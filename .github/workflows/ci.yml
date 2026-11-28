@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    # check-* branches let a head run the full hosted suite before main moves.
+    # check-* branches run the full hosted suite on a commit before main moves to it.
     branches: [main, 'check-*']
   pull_request:
 
