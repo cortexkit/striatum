@@ -106,6 +106,12 @@ Its updated `SHA256SUMS` covers all four JSON files and has SHA-256
 `8831211c65f0bfabe3e6d9fb6642659f07602108481b2a8e64325801b9c58fc8`.
 The byte-pinned decoder tests retain the grade spelling `72.50` in the fixture.
 
+`quality-grades-prefix-v1-c478bb11/` copies the four supplied samples and
+`SHA256SUMS` byte for byte from Fusiform `c478bb11`, branch `train/store-only`.
+The manifest SHA-256 is `3574482d6164dcba57dedbfcd2bf26862b130be11244aeb6c498995b3dbcdc05`.
+The two-entry sample records both grades as `graded_by: "user"`; the other
+three samples are byte-identical to those in `quality-grades-prefix-v1/`.
+
 `colliculus-voice-message-demand/routing-v1-declaration.json` is the supplied
 output of the voice module's own routing/v1 declaration serializer, copied unchanged
 together with its `SHA256SUMS`. Its SHA-256 is
@@ -211,6 +217,12 @@ also exercises a copy of the exhaustion body without the two reset members.
 | Imported path | Source | SHA-256 |
 | --- | --- | --- |
 | `served-payloads-dd928ca5.json` | Fusiform commit `dd928ca5`, supplied served-payload golden | `e1d000b295b29ed53db4effb134586d0391624eba9ee39891378e0fc316a1ac6` |
+
+## Fusiform store-only reader check
+
+| Imported path | Source | SHA-256 |
+| --- | --- | --- |
+| `served-payloads-c478bb11.json` | Fusiform `c478bb11`, branch `train/store-only`, supplied served-payload golden | `5a3891ad5d2f881c70739be8ad6c93eb2dd6306f045337e3c5ae990964f0acee` |
 
 ## Worker-runner unpinned llm_classify routing request
 

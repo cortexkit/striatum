@@ -8,6 +8,7 @@ use std::collections::BTreeMap;
 
 const GOLDEN: &[u8] = include_bytes!("../../fixtures/served-payloads-710f929f.json");
 const ANTIGRAVITY_GOLDEN: &[u8] = include_bytes!("../../fixtures/served-payloads-dd928ca5.json");
+const STORE_ONLY_GOLDEN: &[u8] = include_bytes!("../../fixtures/served-payloads-c478bb11.json");
 
 #[derive(Deserialize)]
 struct Case<'a> {
@@ -153,5 +154,25 @@ fn antigravity_golden_catalog_get_reader_matrix() {
     assert_eq!(
         check_golden(ANTIGRAVITY_GOLDEN, &["catalog.get"]),
         [("catalog.get".to_owned(), 126)].into()
+    );
+}
+
+#[test]
+fn store_only_golden_reader_matrix() {
+    assert_eq!(
+        format!("{:x}", Sha256::digest(STORE_ONLY_GOLDEN)),
+        "5a3891ad5d2f881c70739be8ad6c93eb2dd6306f045337e3c5ae990964f0acee"
+    );
+    assert_eq!(
+        check_golden(
+            STORE_ONLY_GOLDEN,
+            &["catalog.get", "catalog.status", "quality.grades"]
+        ),
+        [
+            ("catalog.get".to_owned(), 126),
+            ("catalog.status".to_owned(), 3),
+            ("quality.grades".to_owned(), 2)
+        ]
+        .into()
     );
 }

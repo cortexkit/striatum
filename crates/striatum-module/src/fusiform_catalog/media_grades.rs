@@ -60,6 +60,12 @@ struct Row {
     graded_by: String,
 }
 
+pub(super) fn is_person_grade_source(graded_by: &str) -> bool {
+    // Fusiform uses `operator` for judgments published in the signed store and
+    // `user` for local overrides. These are the only known sources; ignore unknown values.
+    matches!(graded_by, "operator" | "user")
+}
+
 fn decode(bytes: &[u8]) -> Result<LocalGrades, FusiformCatalogError> {
     if let Some((code, message)) = super::decode::refusal(bytes, true) {
         let reason = FusiformCatalogError::Refused { code, message };
@@ -73,7 +79,7 @@ fn decode(bytes: &[u8]) -> Result<LocalGrades, FusiformCatalogError> {
         .map_err(FusiformCatalogError::Json)?;
     let mut result = LocalGrades::default();
     for row in reply.grades {
-        if row.graded_by != "operator"
+        if !is_person_grade_source(&row.graded_by)
             || !KINDS.contains(&row.kind.as_str())
             || !row.model.starts_with("local:")
         {
@@ -331,7 +337,7 @@ mod tests {
     }
 
     #[test]
-    fn search_grade_is_per_kind_operator_only_and_search_row_only() {
+    fn search_grade_requires_person_provenance_and_a_per_kind_search_row() {
         for (model_type, key, graded_by, grade, expected) in [
             (
                 "search",
@@ -340,9 +346,23 @@ mod tests {
                 json!(91),
                 Some(91.0),
             ),
+            (
+                "search",
+                "quality.grade.search",
+                "user",
+                json!(89),
+                Some(89.0),
+            ),
             ("chat", "quality.grade.search", "operator", json!(91), None),
             ("search", "quality.grade", "operator", json!(91), None),
             ("search", "quality.grade.search", "creator", json!(91), None),
+            (
+                "search",
+                "quality.grade.search",
+                "inferred",
+                json!(91),
+                None,
+            ),
             ("search", "quality.grade.search", "operator", json!(0), None),
             (
                 "search",
@@ -365,7 +385,8 @@ mod tests {
             );
             assert_eq!(
                 snapshot.media_grade("search", "google/gemini-4-hydrogen"),
-                expected
+                expected,
+                "{model_type} / {key} / {graded_by}"
             );
             assert_eq!(
                 snapshot.media_grade("transcribe", "google/gemini-4-hydrogen"),
@@ -375,12 +396,14 @@ mod tests {
     }
 
     #[test]
-    fn decision_grade_is_operator_only_and_requires_a_decision_or_classifier_row() {
+    fn decision_grade_requires_person_provenance_and_a_decision_or_classifier_row() {
         for (kind, graded_by, grade, expected) in [
             ("chat", "operator", json!(91), None),
             ("decision", "operator", json!(91), Some(91.0)),
             ("classifier", "operator", json!(83), Some(83.0)),
+            ("decision", "user", json!(87), Some(87.0)),
             ("decision", "creator", json!(91), None),
+            ("decision", "inferred", json!(91), None),
             ("decision", "operator", json!(0), None),
         ] {
             let snapshot = snapshot(
@@ -397,34 +420,43 @@ mod tests {
 
     #[test]
     fn local_grade_serializer_samples_decode_and_remain_byte_pinned() {
-        let samples = [
-            (
-                include_bytes!("../../fixtures/quality-grades-prefix-v1/local-empty.json")
-                    .as_slice(),
-                "40df85311d94ce03d87573c79d993e2c933ab960dd5a4645d18ced3a31c3168a",
-            ),
-            (
-                include_bytes!("../../fixtures/quality-grades-prefix-v1/local-two-entries.json")
-                    .as_slice(),
-                "3de8894c93f50f93983f36ef9a60048f95d4fca4b37b8edc487b158d90ecc898",
-            ),
-            (
+        check_local_grade_serializer_samples(
+            [
+                include_bytes!("../../fixtures/quality-grades-prefix-v1/local-empty.json"),
+                include_bytes!("../../fixtures/quality-grades-prefix-v1/local-two-entries.json"),
                 include_bytes!(
                     "../../fixtures/quality-grades-prefix-v1/prefix-and-model-refused.json"
-                )
-                .as_slice(),
-                "fc534fd9411c447af4e7ae8a889066ab1ab4736f98e1d037e39d6fe461f6983e",
-            ),
-            (
+                ),
                 include_bytes!(
                     "../../fixtures/quality-grades-prefix-v1/prefix-unsupported-older.json"
-                )
-                .as_slice(),
-                "c6a66747e16f7548fda8da1d9f939abd119cabae672265526e116ee025a44185",
-            ),
+                ),
+            ],
+            "3de8894c93f50f93983f36ef9a60048f95d4fca4b37b8edc487b158d90ecc898",
+        );
+    }
+
+    #[test]
+    fn store_only_local_grade_serializer_samples_decode_and_remain_byte_pinned() {
+        check_local_grade_serializer_samples(
+            [
+                include_bytes!("../../fixtures/quality-grades-prefix-v1-c478bb11/local-empty.json"),
+                include_bytes!("../../fixtures/quality-grades-prefix-v1-c478bb11/local-two-entries.json"),
+                include_bytes!("../../fixtures/quality-grades-prefix-v1-c478bb11/prefix-and-model-refused.json"),
+                include_bytes!("../../fixtures/quality-grades-prefix-v1-c478bb11/prefix-unsupported-older.json"),
+            ],
+            "b29ca61dff20da53d0b2db67f4861cca5b1da791d1db7c2fc6835c28dca0d516",
+        );
+    }
+
+    fn check_local_grade_serializer_samples(samples: [&[u8]; 4], two_entries_digest: &str) {
+        let digests = [
+            "40df85311d94ce03d87573c79d993e2c933ab960dd5a4645d18ced3a31c3168a",
+            two_entries_digest,
+            "fc534fd9411c447af4e7ae8a889066ab1ab4736f98e1d037e39d6fe461f6983e",
+            "c6a66747e16f7548fda8da1d9f939abd119cabae672265526e116ee025a44185",
         ];
         use sha2::{Digest, Sha256};
-        for (index, (bytes, digest)) in samples.into_iter().enumerate() {
+        for (index, (bytes, digest)) in samples.into_iter().zip(digests).enumerate() {
             assert_eq!(format!("{:x}", Sha256::digest(bytes)), digest);
             let sample: Value = serde_json::from_slice(bytes).unwrap();
             let payload = match index {
@@ -451,7 +483,7 @@ mod tests {
     }
 
     #[test]
-    fn local_grade_decoder_enforces_operator_kind_and_positive_number_checks() {
+    fn local_grade_decoder_checks_person_provenance_kind_and_positive_number() {
         for grade in [
             Value::Null,
             json!(0),
@@ -466,6 +498,7 @@ mod tests {
         }
         for (kind, by, model) in [
             ("speech", "creator", "local:apple/m"),
+            ("speech", "inferred", "local:apple/m"),
             ("realtime", "operator", "local:apple/m"),
             ("transcription", "operator", "apple/m"),
         ] {

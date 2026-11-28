@@ -313,17 +313,17 @@ impl CatalogPage {
             decommissioned: BTreeMap::new(),
             retained: BTreeSet::new(),
         };
-        let operator = snapshot
+        let has_person_grades = snapshot
             .quality_scores
             .as_ref()
-            .is_some_and(|scores| scores.graded_by == "operator");
+            .is_some_and(|scores| media_grades::is_person_grade_source(&scores.graded_by));
         let mut unreadable = Vec::new();
         for (key, row) in self.models.0 {
             let row = *row;
             if let Some(model) = row.decommissioned {
                 snapshot.decommissioned.insert(key.clone(), model);
             }
-            if operator {
+            if has_person_grades {
                 if let Some(grade) = row.grade {
                     snapshot.grades.insert(key.clone(), grade);
                 }
