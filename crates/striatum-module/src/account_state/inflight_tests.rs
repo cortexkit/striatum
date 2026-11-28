@@ -193,6 +193,61 @@ fn inflight_counts_reservations_runs_principals_and_stored_models() {
 }
 
 #[test]
+fn inflight_reservations_only_share_a_hold_for_the_same_principal_and_nonempty_conversation() {
+    let mut ledger = InflightLedger::default();
+    for (id, principal, hash) in [
+        ("one", "p", "conversation"),
+        ("two", "p", "conversation"),
+        ("three", "q", "conversation"),
+        ("four", "p", ""),
+        ("five", "p", ""),
+    ] {
+        let mut admission = row(id, T);
+        admission.principal = principal.into();
+        admission.conversation_hash = hash.into();
+        ledger.update(&admission, T);
+    }
+    assert_eq!(ledger.count("provider", "a", InflightScope::Account, T), 4);
+    let caps = crate::concurrency_caps::tests::inputs("account", serde_json::json!({})).resolved;
+    assert!(!ledger.conversation(&caps, "provider", "a", "m1", "p", "", T));
+}
+
+#[test]
+fn inflight_started_runs_merge_through_shared_conversations_in_the_same_scope() {
+    let mut ledger = InflightLedger::default();
+    let started = |id, hash: &str, run_id: &str, model: &str| {
+        let mut started = row(id, T);
+        started.conversation_hash = hash.into();
+        started.run_id = Some(run_id.into());
+        started.model = model.into();
+        started.state = "started".into();
+        started.started_at = Some(T);
+        started
+    };
+    ledger.update(&started("one", "first", "run-a", "m1"), T);
+    ledger.update(&started("two", "first", "run-b", "m1"), T);
+    assert_eq!(ledger.count("provider", "a", InflightScope::Account, T), 1);
+
+    // The row on m2 links otherwise separate m1 holds only in the account scope.
+    let mut bridge = started("three", "second", "run-b", "m2");
+    let bridge_expires = T + 1_000;
+    bridge.started_at = Some(bridge_expires - 30 * MINUTE);
+    ledger.update(&bridge, T);
+    let mut other = row("four", T);
+    other.conversation_hash = "second".into();
+    ledger.update(&other, T);
+    assert_eq!(ledger.count("provider", "a", InflightScope::Account, T), 1);
+    assert_eq!(
+        ledger.count("provider", "a", InflightScope::AccountModel("m1"), T),
+        2
+    );
+    assert_eq!(
+        ledger.count("provider", "a", InflightScope::Account, bridge_expires),
+        2
+    );
+}
+
+#[test]
 fn inflight_renewals_group_by_conversation_and_cap_count_until_the_last_closes() {
     let (_scratch, store, owner) = fixture("inflight-renewal");
     let mut original = row("original", T);
@@ -410,30 +465,38 @@ fn oracle_count(
                 }
         })
         .collect();
-    active
+    let same_conversation = |row: &AccountAdmissionRow, other: &AccountAdmissionRow| {
+        row.principal == other.principal
+            && !row.conversation_hash.is_empty()
+            && row.conversation_hash == other.conversation_hash
+    };
+    let (mut ungrouped, renewals): (Vec<_>, Vec<_>) = active
+        .into_iter()
+        .partition(|row| row.request_mode != "renew");
+    let mut holds = renewals
         .iter()
         .enumerate()
         .filter(|(index, row)| {
-            if row.request_mode == "renew" {
-                !active.iter().any(|other| {
-                    other.request_mode != "renew"
-                        && other.principal == row.principal
-                        && other.conversation_hash == row.conversation_hash
-                }) && !active[..*index].iter().any(|other| {
-                    other.request_mode == "renew"
-                        && other.principal == row.principal
-                        && other.conversation_hash == row.conversation_hash
-                })
-            } else {
-                row.run_id.is_none()
-                    || !active[..*index].iter().any(|other| {
-                        other.request_mode != "renew"
-                            && other.principal == row.principal
-                            && other.run_id == row.run_id
-                    })
-            }
+            !ungrouped
+                .iter()
+                .chain(&renewals[..*index])
+                .any(|other| same_conversation(row, other))
         })
-        .count()
+        .count();
+    // Grow one group at a time by searching for rows linked to each member.
+    while let Some(first) = ungrouped.pop() {
+        holds += 1;
+        let mut linked = vec![first];
+        while let Some(row) = linked.pop() {
+            linked.extend(ungrouped.extract_if(.., |other| {
+                same_conversation(row, other)
+                    || (row.principal == other.principal
+                        && row.run_id.is_some()
+                        && row.run_id == other.run_id)
+            }));
+        }
+    }
+    holds
 }
 
 #[test]
