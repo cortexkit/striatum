@@ -1293,7 +1293,7 @@ fn decode_catalog_get_legacy(bytes: &[u8]) -> Result<CatalogSnapshot, FusiformCa
         if reply
             .quality_scores
             .as_ref()
-            .is_some_and(|scores| scores.graded_by == "operator")
+            .is_some_and(|scores| media_grades::is_person_grade_source(&scores.graded_by))
         {
             media_grades.insert(served_key.clone(), media_grades::catalog_row(&entry));
             if let (Some(elo), Some(eq)) = (
@@ -2072,7 +2072,7 @@ pub(crate) fn apply_mapped_catalog(
             snapshot
                 .quality_scores
                 .as_ref()
-                .is_some_and(|scores| scores.graded_by == "operator"),
+                .is_some_and(|scores| media_grades::is_person_grade_source(&scores.graded_by)),
             &grades,
             &decommissioned,
         )

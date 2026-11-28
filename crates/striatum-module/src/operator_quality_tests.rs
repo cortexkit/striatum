@@ -119,6 +119,39 @@ fn pinned_fusiform_operator_quality_payload_decodes() {
 }
 
 #[test]
+fn catalog_applies_user_quality_scores_and_ignores_unknown_provenance() {
+    let rig = Rig::new("catalog-user-quality");
+    let store = rig.store();
+    let route = "vendor/quality-test";
+    let catalog = |graded_by| {
+        decode_catalog_get(
+            &serde_json::to_vec(&json!({
+                "catalog_version": 9, "resolved_at_ms": 123,
+                "models": {(route): {
+                    "existence": "present", "quality.elo": 1284, "quality.eq": 1599.8
+                }},
+                "quality_scores": {"graded_by": graded_by, "graded_at_ms": 123}
+            }))
+            .unwrap(),
+        )
+        .unwrap()
+    };
+
+    apply_mapped_catalog(&store, &catalog("user"), None, Some("vendor")).unwrap();
+    assert_eq!(
+        store.operator_quality().unwrap().get(route),
+        Some(&striatum_store::OperatorQuality {
+            model: route.into(),
+            elo: 1284.0,
+            eq: 1599.8,
+        })
+    );
+
+    apply_mapped_catalog(&store, &catalog("inferred"), None, Some("vendor")).unwrap();
+    assert!(store.operator_quality().unwrap().is_empty());
+}
+
+#[test]
 fn operator_quality_precedence_and_anthropic_platform_mapping() {
     quality_precedence_for_mapping("anthropic", "anthropic-platform");
 }
