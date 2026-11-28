@@ -89,6 +89,33 @@ async fn model_cap_allows_a_second_admit_for_an_open_run() {
 }
 
 #[tokio::test]
+async fn model_cap_admits_another_conversation_while_the_next_step_is_reserved() {
+    let _clock = crate::InjectedClock::set(NOW);
+    let (harness, _) = setup("synthetic", false);
+    catalog_caps(&harness, true);
+    let runner = harness.bind(reserved("class-runner"), None).await;
+
+    let first = admitted_on(&runner, &model_request("model", "first")).await;
+    assert_eq!(first["account"]["account_id"], A);
+    start_admission(&runner, "first", "first-run").await;
+
+    let mut next = model_request("model", "first-next");
+    next["conversation_key"] = json!("first");
+    next["mode"] = json!("admit");
+    let reserved = admitted_on(&runner, &next).await;
+    assert_eq!(reserved["account"]["account_id"], A);
+
+    let second = admitted_on(&runner, &model_request("model", "second")).await;
+    assert_eq!(second["account"]["account_id"], A);
+    assert_concurrency_full(
+        &runner
+            .call("route.account_for", &model_request("model", "third"))
+            .await,
+        NOW + 30_000,
+    );
+}
+
+#[tokio::test]
 async fn catalog_per_model_admission_limits_fallback_and_override_without_changing_shadow_replies()
 {
     let _clock = crate::InjectedClock::set(NOW);
@@ -147,7 +174,7 @@ async fn catalog_per_model_admission_limits_fallback_and_override_without_changi
             let mut body = model_request("model", &format!("override-{i}"));
             // Let the refused conversation retry first so its waiter does not
             // reserve the newly available slot against a different conversation.
-            if i == keyed_count {
+            if enforced && i == keyed_count {
                 body["conversation_key"] = json!("keyed-third");
             }
             admitted_on(&runner, &body).await;

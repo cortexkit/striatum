@@ -21,6 +21,44 @@ fn next_free(
 }
 
 #[test]
+fn inflight_next_step_reservation_shares_the_started_conversations_hold_until_its_last_deadline() {
+    let caps = inputs("account", json!({"models":{"google/m1":{"limit":2}}})).resolved;
+    let mut ledger = InflightLedger::default();
+    let started_expires = T + 30 * MINUTE;
+    let now = started_expires - 10_000;
+    let reservation_expires = now + MINUTE;
+    let other_expires = started_expires + MINUTE;
+    let scope = caps.cap_count("google", "a", "m1");
+
+    for (id, at) in [("first", T), ("second", T + MINUTE)] {
+        let mut started = google(id, at);
+        started.state = "started".into();
+        started.run_id = Some(format!("run-{id}"));
+        started.started_at = Some(at);
+        ledger.update(&started, now);
+    }
+    let mut next = google("first-next", now);
+    next.conversation_hash = "conversation-first".into();
+    ledger.update(&next, now);
+
+    let count = |at| ledger.count_for_scope(&caps, "google", "a", scope, at);
+    assert_eq!(count(now), 2);
+    assert_eq!(count(started_expires), 2);
+    assert_eq!(count(reservation_expires - 1), 2);
+    assert_eq!(count(reservation_expires), 1);
+    assert_eq!(
+        ledger.next_free_at(&caps, "google", "a", "m1", 2, now),
+        Some(reservation_expires),
+    );
+    let mut deadlines = ledger.deadlines(&caps, "google", "a", scope, now);
+    deadlines.sort_unstable();
+    assert_eq!(
+        deadlines,
+        [started_expires, reservation_expires, other_expires]
+    );
+}
+
+#[test]
 fn reset_finds_the_first_fall_below_the_cap_not_the_first_closing_row() {
     let caps = inputs("account", json!({"providers":{"google":{"limit":1}}})).resolved;
     assert_eq!(caps.cap("google", "a", "m1").limit, Some(1));

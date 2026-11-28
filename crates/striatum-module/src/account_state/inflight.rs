@@ -38,6 +38,48 @@ struct InflightEntry {
     until_ms: i64,
 }
 
+/// A run can link different conversations, and a conversation can link
+/// different runs. Count each connected group as one hold.
+#[derive(Default)]
+struct HoldGroups {
+    // Each node stores its parent; only roots use the group size.
+    nodes: Vec<(usize, usize)>,
+    count: usize,
+}
+
+impl HoldGroups {
+    fn add(&mut self) -> usize {
+        let hold = self.nodes.len();
+        self.nodes.push((hold, 1));
+        self.count += 1;
+        hold
+    }
+
+    fn root(&mut self, mut hold: usize) -> usize {
+        while self.nodes[hold].0 != hold {
+            let parent = self.nodes[hold].0;
+            self.nodes[hold].0 = self.nodes[parent].0;
+            hold = self.nodes[hold].0;
+        }
+        hold
+    }
+
+    fn join(&mut self, left: usize, right: usize) {
+        if left == right {
+            return;
+        }
+        let (mut left, mut right) = (self.root(left), self.root(right));
+        if left != right {
+            if self.nodes[left].1 < self.nodes[right].1 {
+                std::mem::swap(&mut left, &mut right);
+            }
+            self.nodes[right].0 = left;
+            self.nodes[left].1 += self.nodes[right].1;
+            self.count -= 1;
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct InflightLedger {
     // A command copies an account bucket, not its immutable keys or payloads.
@@ -354,6 +396,9 @@ impl InflightLedger {
         conversation: &str,
         now: i64,
     ) -> bool {
+        if conversation.is_empty() {
+            return false;
+        }
         let model = crate::account_selection::normalize(model);
         let scope = caps.cap_count(provider, account, &model);
         self.accounts
@@ -384,9 +429,8 @@ impl InflightLedger {
     /// The earliest instant after `now` at which this model's cap count is
     /// below `cap` with no further command, or `None` when no entry in it closes
     /// soon enough to free a slot. Counts are evaluated at each entry deadline
-    /// rather than subtracting one per closing row: a renewal beside its
-    /// conversation's run, or a second row of one run, closes without
-    /// removing a hold, and an over-cap count must fall more than once.
+    /// rather than subtracting one per closing row: closing a row may leave
+    /// its conversation held by another row, or split a group of linked rows.
     pub(crate) fn next_free_at(
         &self,
         caps: &crate::concurrency_caps::ResolvedCaps,
@@ -416,7 +460,7 @@ impl InflightLedger {
     }
 
     /// The instants after `now` at which an entry of this cap count closes,
-    /// the only instants at which its count can fall with no further command.
+    /// the only instants at which its count can change with no further command.
     pub(crate) fn deadlines(
         &self,
         caps: &crate::concurrency_caps::ResolvedCaps,
@@ -468,27 +512,39 @@ impl InflightLedger {
         else {
             return 0;
         };
-        let mut runs = BTreeSet::new();
-        let mut conversations = BTreeSet::new();
+        let mut holds = HoldGroups::default();
+        let mut runs = BTreeMap::new();
+        let mut conversations = BTreeMap::new();
         let mut renewals = BTreeSet::new();
-        let mut ungrouped = 0;
         for entry in entries
             .values()
             .filter(|entry| now < entry.until_ms && includes(entry))
         {
-            let conversation = (&entry.principal, &entry.conversation_hash);
+            // An empty stored hash provides no conversation identity, so
+            // it cannot link two admissions.
+            let conversation = (!entry.conversation_hash.is_empty())
+                .then_some((&entry.principal, &entry.conversation_hash));
             if entry.renewal {
-                renewals.insert(conversation);
-            } else {
-                conversations.insert(conversation);
-                if let Some(run) = &entry.run_id {
-                    runs.insert((&entry.principal, run));
+                if let Some(conversation) = conversation {
+                    renewals.insert(conversation);
                 } else {
-                    ungrouped += 1;
+                    holds.add();
                 }
+                continue;
+            }
+            let hold = holds.add();
+            if let Some(conversation) = conversation {
+                holds.join(hold, *conversations.entry(conversation).or_insert(hold));
+            }
+            if let Some(run) = &entry.run_id {
+                holds.join(hold, *runs.entry((&entry.principal, run)).or_insert(hold));
             }
         }
-        ungrouped + runs.len() + renewals.difference(&conversations).count()
+        holds.count
+            + renewals
+                .iter()
+                .filter(|conversation| !conversations.contains_key(*conversation))
+                .count()
     }
 
     #[cfg(test)]

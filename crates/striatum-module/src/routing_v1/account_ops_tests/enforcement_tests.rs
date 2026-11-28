@@ -346,13 +346,12 @@ async fn enforced_head_calls_take_room_first_keep_affinity_and_never_wait() {
     admitted_on(&head_runner, &on(A, "kept")).await;
     admitted_on(&runner, &on(A, "filler")).await;
     lines();
-    // Kept on its affinity account: a head call stays there, over the cap,
-    // while B is empty.
+    // The head call stays on its affinity account at the cap while B is empty.
     let mut kept = fresh("kept-head");
     kept["conversation_key"] = json!("kept");
     let stayed = admitted_on(&head_runner, &kept).await;
     assert_eq!(stayed["account"]["account_id"], A);
-    assert_eq!((count(&harness, A, NOW), count(&harness, B, NOW)), (3, 0));
+    assert_eq!((count(&harness, A, NOW), count(&harness, B, NOW)), (2, 0));
     // No affinity: a head call takes a free sibling first, for a runner
     // module's call and for a call the head scope authorises.
     for (route, id) in [(&head_runner, "runner-head"), (&scoped, "scope-head")] {
