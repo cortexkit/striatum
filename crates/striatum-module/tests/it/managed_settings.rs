@@ -18,7 +18,10 @@ use tokio::{
     time::timeout,
 };
 
-pub(super) const DEADLINE: Duration = Duration::from_secs(10);
+// A hang detector for a spawned `ck-striatum`, not a speed bound. On hosted
+// Windows runners several of these processes start at once, each migrating a
+// fresh store, and startup there has taken more than 10 s.
+pub(super) const DEADLINE: Duration = Duration::from_secs(60);
 const CHANNEL: u16 = 317;
 const EPOCH: u32 = 42;
 
