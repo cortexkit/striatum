@@ -42,7 +42,7 @@ fn restart(
 ) -> (Arc<SqliteRouteStateStore>, Arc<StateOwner>) {
     drop(owner);
     drop(store);
-    let store = open(scratch, "retention-restart");
+    let store = open(scratch);
     let owner = install(&store, now);
     (store, owner)
 }

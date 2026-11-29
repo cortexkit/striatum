@@ -303,7 +303,7 @@ fn replay_state_schema_requires_every_table_to_be_explicitly_classified() {
     let conn = rusqlite::Connection::open(harness.store_path()).unwrap();
     let history = frozen_audit::open_archive(&harness);
     check_tables(&conn, &history).unwrap();
-    assert_eq!((INCLUDED_TABLES.len(), EXCLUDED_TABLES.len()), (38, 22));
+    assert_eq!((INCLUDED_TABLES.len(), EXCLUDED_TABLES.len()), (38, 23));
     let captured = snapshot(&harness);
     assert_eq!(
         captured

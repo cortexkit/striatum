@@ -20,9 +20,10 @@ fn keyed_admission_prune_seeks_reservations_and_started_runs() {
             "SEARCH p USING INDEX account_continue_by_reservation (principal=? AND reservation_id=?)",
             "SEARCH s USING INDEX account_admission_started_by_run (principal=? AND run_id=? AND provider=? AND account_id=?)",
         ] {
-            assert!(plan.iter().any(|line| line.contains(range)), "missing {range}: {plan:?}");
+            assert!(plan.iter().any(|line| normalize_plan_line(line).contains(range)), "missing {range}: {plan:?}");
         }
         assert!(!plan.iter().any(|line| line.contains("MATERIALIZE sources")), "{plan:?}");
+        assert!(!plan.iter().any(|line| line.starts_with("SCAN ") && !line.starts_with("SCAN json_each VIRTUAL TABLE ")), "{plan:?}");
         Ok(())
     }).unwrap();
 }

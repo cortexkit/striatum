@@ -214,11 +214,11 @@ fn pool_key_retention_reads_index_ranges() {
                 let plan = query_plan(conn, sql, &[100.into(), 8.into()]);
                 assert!(
                     plan.iter()
-                        .any(|line| line.contains(&format!("USING INDEX {index} (<expr><?)"))),
+                        .any(|line| normalize_plan_line(line).contains(&format!("USING INDEX {index} (<expr><?)"))),
                     "{plan:?}"
                 );
                 assert!(
-                    !plan.iter().any(|line| line.starts_with("SCAN")),
+                    !plan.iter().any(|line| line.starts_with("SCAN") || line.starts_with("USE TEMP B-TREE")),
                     "{plan:?}"
                 );
             }
