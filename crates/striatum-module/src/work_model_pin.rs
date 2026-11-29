@@ -2,6 +2,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 
+use cortexkit_role_routing::select::RouteRef;
 use striatum_core::model_facts::{fact_to_route, ModelFact, ModelRequirements};
 use striatum_core::model_router::{
     admit_routes_with_score_policy, evaluate_model_route_with_concurrency, SelectModelRouteInput,
@@ -31,51 +32,58 @@ fn refuse(code: &str, message: String) -> Refusal {
 /// Split the model part of a pin into the catalog model id and the reasoning
 /// tier the caller named, if any. A catalog id that itself contains a colon
 /// (for example a model size) is kept whole; only an additional suffix is a tier.
-pub(crate) fn split_model_and_variant<'a>(
+pub(crate) fn split_model_and_variant<'a, 'f>(
     provider: &str,
     requested_model: &'a str,
-    facts: &[ModelFact],
+    facts: impl IntoIterator<Item = &'f ModelFact>,
 ) -> (&'a str, Option<&'a str>) {
+    let Some((id, tier)) = requested_model.rsplit_once(':') else {
+        return (requested_model, None);
+    };
     if facts
-        .iter()
+        .into_iter()
         .any(|fact| fact.provider_id == provider && fact.model_id == requested_model)
     {
         (requested_model, None)
     } else {
-        requested_model
-            .rsplit_once(':')
-            .map_or((requested_model, None), |(id, tier)| (id, Some(tier)))
+        (id, Some(tier))
     }
 }
 
-/// The reasoning tier a `provider/model:variant` pin names explicitly.
-pub(crate) fn named_variant(pin: &str, facts: &[ModelFact]) -> Option<String> {
+/// Parse a pin against catalog identities before using it as a route key.
+pub(crate) fn parse_pin<'f>(
+    pin: &str,
+    facts: impl IntoIterator<Item = &'f ModelFact>,
+) -> Option<RouteRef> {
     let (provider, requested_model) = pin.split_once('/')?;
-    split_model_and_variant(provider, requested_model, facts)
-        .1
-        .map(str::to_string)
+    let (model, variant) = split_model_and_variant(provider, requested_model, facts);
+    if model == requested_model && model.contains(':') {
+        // The string-only parser cannot validate this as a model without
+        // treating part of the already-matched identity as a variant.
+        if provider.is_empty() || provider.contains(':') || pin.chars().any(char::is_whitespace) {
+            return None;
+        }
+    } else {
+        RouteRef::parse_pin(pin)?;
+    }
+    Some(RouteRef {
+        provider: provider.into(),
+        model: model.into(),
+        variant: variant.map(str::to_owned),
+    })
 }
 
-pub(crate) fn route_keys(
-    pin: &str,
-    explicit: Option<&str>,
-    facts: &[ModelFact],
-) -> (String, String) {
-    let Some((provider, requested_model)) = pin.split_once('/') else {
-        return (pin.into(), pin.into());
-    };
-    let (model, variant) = split_model_and_variant(provider, requested_model, facts);
-    let variant = explicit.or(variant);
-    let variant = variant.or_else(|| {
+pub(crate) fn route_keys(pin: &RouteRef, facts: &[ModelFact]) -> (String, String) {
+    let variant = pin.variant.as_deref().or_else(|| {
         facts
             .iter()
-            .filter(|fact| fact.provider_id == provider && fact.model_id == model)
+            .filter(|fact| fact.provider_id == pin.provider && fact.model_id == pin.model)
             .min_by_key(|fact| usize::from(fact.variant.is_some()))
             .and_then(|fact| fact.variant.as_deref())
     });
     (
-        striatum_core::make_route_key(provider, model, variant),
-        format!("{provider}/{model}"),
+        striatum_core::make_route_key(&pin.provider, &pin.model, variant),
+        striatum_core::make_capacity_key(&pin.provider, &pin.model),
     )
 }
 

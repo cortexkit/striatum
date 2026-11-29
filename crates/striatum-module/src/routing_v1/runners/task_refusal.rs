@@ -24,7 +24,8 @@ pub(crate) fn empty_reachable(
     use cortexkit_role_routing::select::PinFallback;
 
     let pin = pin.filter(|_| request.pin_fallback != Some(PinFallback::Route));
-    let parsed_pin = pin.and_then(cortexkit_role_routing::select::RouteRef::parse_pin);
+    let parsed_pin =
+        pin.and_then(|pin| crate::work_model_pin::parse_pin(pin, facts.iter().copied()));
     let relevant: Vec<_> = facts
         .iter()
         .filter(|fact| {

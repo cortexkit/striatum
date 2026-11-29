@@ -150,6 +150,7 @@ pub(crate) struct Candidates {
 pub(crate) fn select_in_order(
     available: &std::collections::HashSet<String>,
     policy: &crate::config_policy::ConsumerPolicy,
+    facts: &[ModelFact],
     mut attempt: impl FnMut(
         &std::collections::HashSet<String>,
         Option<&str>,
@@ -168,18 +169,14 @@ pub(crate) fn select_in_order(
     let mut earliest_reset: Option<(f64, Option<String>)> = None;
     for pin in policy.ladder.iter().flatten() {
         let (key, variant) = if policy.operator_ladder() {
-            let Some(route) = cortexkit_role_routing::select::RouteRef::parse_pin(pin) else {
+            let Some(route) = crate::work_model_pin::parse_pin(pin, facts) else {
                 continue;
             };
             (format!("{}/{}", route.provider, route.model), route.variant)
         } else {
             (pin.clone(), None)
         };
-        let only = available
-            .iter()
-            .filter(|route| **route == key || route.starts_with(&format!("{key}/")))
-            .cloned()
-            .collect();
+        let only = routes_matching(available, &key);
         match attempt(&only, variant.as_deref(), Some(&key)) {
             Ok(mut selected) => {
                 selected.rejected.retain(|entry| {
@@ -612,14 +609,16 @@ pub(crate) enum OrderFailure<PinE, ScoreE> {
     Score(ScoreE),
 }
 
-/// Routes in `available` that are the named pin or one of its variants.
+/// Routes in `available` that match a canonical route key or its slash-suffixed
+/// variants. Colons in a model id are part of the key, not separators.
 pub(crate) fn routes_matching(
     available: &std::collections::HashSet<String>,
-    pin: &str,
+    key: &str,
 ) -> std::collections::HashSet<String> {
+    let prefix = format!("{key}/");
     available
         .iter()
-        .filter(|key| *key == pin || key.starts_with(&format!("{pin}/")))
+        .filter(|route| *route == key || route.starts_with(&prefix))
         .cloned()
         .collect()
 }
