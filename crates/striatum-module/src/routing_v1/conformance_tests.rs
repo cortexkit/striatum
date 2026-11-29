@@ -2868,7 +2868,7 @@ fn seed_097_completion(harness: &Harness, now: i64) {
     );
 }
 
-// Unix-only: script/split-state-history.sh upgrades stores from before history moved into history.db, and no Windows install is that old.
+// Migrated stores predate the history split; the first open migrates them in place.
 #[cfg(unix)]
 #[tokio::test]
 async fn split_restart_replays_a_completed_admission_before_and_after_moving_history() {
@@ -2884,14 +2884,12 @@ async fn split_restart_replays_a_completed_admission_before_and_after_moving_his
     seed_097_completion(&harness, now);
     let mut harness = Arc::try_unwrap(harness).ok().unwrap();
     let descriptor = dev_descriptor(DEFAULT_MODULE_ID, harness.store_path().to_string_lossy());
-    let path = harness.store_path();
     let placeholder = SqliteRouteStateStore::open(&dev_descriptor(
         "split-placeholder",
         harness.dir.join("placeholder/store.db").to_string_lossy(),
     ))
     .unwrap();
     drop(std::mem::replace(&mut harness.store, Arc::new(placeholder)));
-    striatum_store::run_split_for_test(path.to_str().unwrap(), now);
     harness.store = Arc::new(SqliteRouteStateStore::open(&descriptor).unwrap());
     harness.route_epochs = tokio::sync::Mutex::new(RouteEpochs::new());
     let harness = Arc::new(harness);

@@ -221,7 +221,7 @@ mod tests {
         );
     }
 
-    // Unix-only: script/split-state-history.sh upgrades stores from before history moved into history.db, and no Windows install is that old.
+    // Migrated stores predate the history split; the first open migrates them in place.
     #[cfg(unix)]
     #[test]
     fn catalog_excluded_tables_exist_in_the_migrated_routing_store_schema() {
@@ -237,7 +237,7 @@ mod tests {
         );
         // A fresh state schema retains empty legacy tables. Check the split
         // layout too, or a quota log exclusion against state would falsely pass.
-        striatum_store::run_split_for_test(database.to_str().unwrap(), 1_800_000_000_000);
+        drop(open_route_state_store(&descriptor).expect("open store after migrations"));
         let store = open_route_state_store(&descriptor).expect("open store after migrations");
         assert_catalog_excluded_tables(scratch.path());
         drop(store);
