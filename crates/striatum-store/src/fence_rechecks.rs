@@ -3388,13 +3388,13 @@ mod tests {
             .unwrap());
     }
 
-    // Unix-only: script/split-state-history.sh upgrades stores from before history moved into history.db, and no Windows install is that old.
+    // These stores predate the history split; this rehearses their in-place migration without upgrading past 97.
     #[cfg(unix)]
     #[test]
     fn migrated_model_wall_uses_a_new_refusals_short_retry() {
         migrated_wall_short_retry("route");
     }
-    // Unix-only: script/split-state-history.sh upgrades stores from before history moved into history.db, and no Windows install is that old.
+    // These stores predate the history split; this rehearses their in-place migration without upgrading past 97.
     #[cfg(unix)]
     #[test]
     fn migrated_provider_wall_uses_a_new_refusals_short_retry() {
@@ -3454,7 +3454,7 @@ mod tests {
         let clocks = store.fence_rechecks().unwrap();
         assert!(clocks.iter().any(|f|f.kind=="route" && f.model.as_deref()==Some("other") && f.evidence_at==now+1 && f.next_recheck_at==now+10_000),"provider fanout must not replace an independent model's refusal generation: {clocks:?}");
     }
-    // Unix-only: script/split-state-history.sh upgrades stores from before history moved into history.db, and no Windows install is that old.
+    // These stores predate the history split; this rehearses their in-place migration without upgrading past 97.
     #[cfg(unix)]
     #[test]
     fn migrated_failure_wall_uses_a_new_refusals_short_retry() {
@@ -3487,8 +3487,7 @@ mod tests {
             Ok(())
         }).unwrap();
         drop(old);
-        crate::history::complete_test_upgrade(&descriptor, now);
-        let store = SqliteRouteStateStore::open(&descriptor).unwrap();
+        let store = SqliteRouteStateStore::open_at_version_for_test(&descriptor, 97).unwrap();
         let origins = store.fence_rechecks().unwrap();
         assert_eq!(origins.len(), 1);
         let at = origins[0].due_at() + 1;
@@ -3673,78 +3672,6 @@ mod tests {
             healed,
             (0, None),
             "a success admitted after the refusal still resets the streak and fence"
-        );
-    }
-
-    // Unix-only: script/split-state-history.sh upgrades stores from before history moved into history.db, and no Windows install is that old.
-    #[cfg(unix)]
-    #[test]
-    fn outcome_retry_wall_replaces_migrated_horizon_and_refreshes_evidence() {
-        use striatum_core::{DecisionInput, DecisionOutcomeUpdate, RouteOutcome, RouteStateStore};
-        let scratch = cortexkit_test_support::ScratchDir::new("outcome-wall-generation");
-        let descriptor = crate::dev_descriptor(
-            "outcome-wall-generation",
-            scratch.path().join("store.db").to_string_lossy(),
-        );
-        let now = crate::now_ms();
-        let old = SqliteRouteStateStore::open_at_version_for_test(&descriptor, 81).unwrap();
-        old.store.with_conn(|conn| conn.execute("INSERT INTO model_route_state(route_key,capacity_key,provider_id,model_id,updated_at,last_error_at,quota_exhausted_until)
-            VALUES ('p/m','p/m','p','m',?1,?1,?2)", params![now-100,now+86_400_000])).unwrap();
-        drop(old);
-        crate::history::complete_test_upgrade(&descriptor, now);
-        let store = SqliteRouteStateStore::open(&descriptor).unwrap();
-        let report = |at, seconds| {
-            let id = store
-                .record_decision(&DecisionInput {
-                    selected_route_key: Some("p/m".into()),
-                    selected_provider_id: Some("p".into()),
-                    selected_model_id: Some("m".into()),
-                    ..Default::default()
-                })
-                .unwrap();
-            store
-                .set_decision_outcome(
-                    &id,
-                    &DecisionOutcomeUpdate {
-                        outcome: RouteOutcome::QuotaExhausted {
-                            retry_after_secs: seconds,
-                        },
-                        observed_at_ms: at,
-                        last_error: Some("route capacity".into()),
-                        provider_outcome: None,
-                        failure_backoff: Default::default(),
-                    },
-                )
-                .unwrap();
-        };
-        report(now, 10);
-        let clock = store
-            .fence_rechecks()
-            .unwrap()
-            .into_iter()
-            .find(|o| o.kind == "route")
-            .unwrap();
-        assert_eq!(
-            clock.evidence_at, now,
-            "outcome refusals must stamp their own generation"
-        );
-        assert_eq!(
-            clock.next_recheck_at,
-            now + 10_000,
-            "short retry replaces the migrated raw horizon"
-        );
-        report(now - 1, 3600);
-        let clock = store
-            .fence_rechecks()
-            .unwrap()
-            .into_iter()
-            .find(|o| o.kind == "route")
-            .unwrap();
-        assert_eq!(clock.evidence_at, now);
-        assert_eq!(
-            clock.next_recheck_at,
-            now + 10_000,
-            "a delayed older refusal cannot overwrite the newer one"
         );
     }
 
@@ -4037,7 +3964,7 @@ mod tests {
         );
     }
 
-    // Unix-only: script/split-state-history.sh upgrades stores from before history moved into history.db, and no Windows install is that old.
+    // This checks migration 82's row conversion in place; stores at 97 or older can no longer be upgraded to the current version.
     #[cfg(unix)]
     #[test]
     fn migration_82_converts_quota_now_and_caps_non_quota_once() {
@@ -4102,13 +4029,6 @@ mod tests {
                 .collect::<Vec<_>>()
         );
         drop(store);
-        crate::history::complete_test_upgrade(&descriptor, now);
-        let error = SqliteRouteStateStore::open_at_version_for_test(&descriptor, 81)
-            .err()
-            .unwrap();
-        assert!(error.to_string().contains("store_ahead"));
-        let latest = crate::route_state_migrations().last().unwrap().version;
-        assert!(error.to_string().contains(&latest.to_string()));
     }
 
     #[test]

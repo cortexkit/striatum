@@ -670,7 +670,7 @@ mod wall_generation_tests {
         assert!(clocks.iter().all(|origin| origin.evidence_at == 100));
     }
 
-    // Unix-only: script/split-state-history.sh upgrades stores from before history moved into history.db, and no Windows install is that old.
+    // Migrated pool stores predate the history split; this rehearses their in-place migration without upgrading past 97.
     #[cfg(unix)]
     #[test]
     fn newer_pool_refusal_replaces_a_long_migrated_deadline_with_its_short_retry() {
@@ -684,8 +684,7 @@ mod wall_generation_tests {
         old.store.with_conn(|conn|conn.execute("INSERT INTO pool_key_state(provider,credential_id,walled_until,cooldown_until,updated_at)
             VALUES ('p','key',?1,?1,?2)",params![now+86_400_000,now-100])).unwrap();
         drop(old);
-        crate::history::complete_test_upgrade(&descriptor, now);
-        let store = SqliteRouteStateStore::open(&descriptor).unwrap();
+        let store = SqliteRouteStateStore::open_at_version_for_test(&descriptor, 97).unwrap();
         let origins = store.fence_rechecks().unwrap();
         let probe_at = origins.iter().map(|origin| origin.due_at()).max().unwrap();
         let origins: Vec<_> = store

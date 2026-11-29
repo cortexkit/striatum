@@ -85,7 +85,7 @@ pub(crate) fn moved_table_with_rows(conn: &Connection) -> rusqlite::Result<Optio
 
 pub(crate) fn refuse_moved_rows(conn: &Connection) -> RouteStateResult<()> {
     if let Some(table) = moved_table_with_rows(conn).map_err(err)? {
-        return Err(err(format!("unsplit state database has rows in {table}; stop routing and run script/split-state-history.sh on an offline copy before opening it")));
+        return Err(err(format!("unsplit state database has rows in {table}; this build cannot open pre-split single-file stores (from before 18 Nov 2026); restore a matching split pair from backup")));
     }
     Ok(())
 }

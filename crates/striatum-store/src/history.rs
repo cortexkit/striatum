@@ -673,35 +673,6 @@ impl SqliteRouteStateStore {
     }
 }
 
-#[cfg(all(unix, any(test, feature = "test-support")))]
-pub fn run_split_for_test(path: &str, now: i64) {
-    let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../script/split-state-history.sh");
-    let verifier = std::env::var_os("STRIATUM_SPLIT_VERIFIER")
-        .expect("build the verify_history_split example and set STRIATUM_SPLIT_VERIFIER, or use scripts/rust-test-gate.sh");
-    let output = std::process::Command::new("bash")
-        .arg(script)
-        .args([path, "--now-ms", &now.to_string(), "--verifier"])
-        .arg(verifier)
-        .output()
-        .unwrap();
-    assert!(
-        output.status.success(),
-        "{}\n{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
-}
-
-#[cfg(all(test, unix))]
-pub(super) fn complete_test_upgrade(descriptor: &StorageDescriptor, now: i64) {
-    drop(SqliteRouteStateStore::open_at_version_for_test(descriptor, 97).unwrap());
-    let StorageBackend::Sqlite { path } = &descriptor.backend else {
-        unreachable!()
-    };
-    run_split_for_test(path, now);
-    drop(SqliteRouteStateStore::open(descriptor).unwrap());
-}
-
 impl SqliteRouteStateStore {
     /// Checkpoint the archive on its own connection, never on the state writer.
     pub fn checkpoint_history_wal(&self) -> RouteStateResult<()> {

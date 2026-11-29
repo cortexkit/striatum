@@ -39,7 +39,7 @@ fn split_refuses_unsplit_before_writing_or_creating_history() {
     let before = std::fs::read(&path).unwrap();
     let error = SqliteRouteStateStore::open(&descriptor).err().unwrap();
     assert!(
-        error.to_string().contains("script/split-state-history.sh"),
+        error.to_string().contains("pre-split single-file stores"),
         "{error}"
     );
     assert_eq!(std::fs::read(&path).unwrap(), before);
@@ -265,67 +265,6 @@ fn memory_history_creates_no_lease_files_and_never_borrows_state_writer() {
     assert_eq!(leases(crate_dir), preexisting);
 }
 
-// Unix-only: script/split-state-history.sh upgrades stores from before history moved into history.db, and no Windows install is that old.
-#[cfg(unix)]
-#[test]
-fn split_and_fresh_stores_have_the_same_history_schema_and_ledger() {
-    let scratch = ScratchDir::new("split-schema");
-    let path = scratch.path().join("offline.db");
-    let fresh_path = scratch.path().join("fresh.db");
-    let descriptor = dev_descriptor("split-offline-fixture", path.to_str().unwrap());
-    let old = SqliteRouteStateStore::open_at_version_for_test(&descriptor, 97).unwrap();
-    old.append_quota_readings(&[quota("fixture", NOW)]).unwrap();
-    let table_shapes = |conn: &Connection,
-                        schema: &str|
-     -> rusqlite::Result<Vec<(String, String, String)>> {
-        let mut result = Vec::new();
-        for table in TABLES.lines() {
-            let mut sql = conn.prepare(&format!("SELECT type,name,sql FROM {schema}.sqlite_schema WHERE tbl_name=?1 AND name!='fence_retire_enforcement' AND sql IS NOT NULL ORDER BY type,name"))?;
-            for row in sql.query_map([table], |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, String>(2)?,
-                ))
-            })? {
-                let (kind, name, ddl) = row?;
-                result.push((
-                    kind,
-                    name,
-                    ddl.split_whitespace().collect::<Vec<_>>().join(" "),
-                ));
-            }
-        }
-        Ok(result)
-    };
-    let before = old
-        .with_reader_for_test(|conn| table_shapes(conn, "main"))
-        .unwrap();
-    drop(old);
-    run_split_for_test(path.to_str().unwrap(), NOW);
-    let split = SqliteRouteStateStore::open(&descriptor).unwrap();
-    let schema = |store: &SqliteRouteStateStore| {
-        store.with_history_reader(|conn| {
-        let version: i64 = conn.query_row("SELECT version FROM archive.cortexkit_schema_version WHERE namespace='route_history'",[],|row|row.get(0))?;
-        assert_eq!(version, 1);
-        let mut statement = conn.prepare("SELECT type,name,coalesce(sql,'') FROM archive.sqlite_schema ORDER BY type,name")?;
-        let rows = statement.query_map([], |r| Ok([r.get::<_,String>(0)?,r.get(1)?,r.get(2)?]))?;
-        rows.collect::<rusqlite::Result<Vec<_>>>()
-    }).unwrap()
-    };
-    let archived = split
-        .with_history_reader(|conn| table_shapes(conn, "archive"))
-        .unwrap();
-    assert_eq!(
-        archived, before,
-        "history baseline preserves every v97 table, index and audit trigger definition"
-    );
-    let split_schema = schema(&split);
-    drop(split);
-    let fresh = open(&fresh_path);
-    assert_eq!(schema(&fresh), split_schema);
-}
-
 #[test]
 fn quota_outbox_rolls_back_with_state_and_watermark_lookup_is_keyed() {
     let scratch = ScratchDir::new("split-atomicity");
@@ -491,34 +430,6 @@ fn missing_archive_after_split_is_not_recreated() {
         .expect("must not start without prior history");
     assert!(error.to_string().contains("restore history.db"), "{error}");
     assert!(!history.exists());
-}
-
-// Unix-only: script/split-state-history.sh upgrades stores from before history moved into history.db, and no Windows install is that old.
-#[cfg(unix)]
-#[test]
-fn fresh_and_split_state_have_identical_schema() {
-    let scratch = ScratchDir::new("split-state-schema");
-    let path = scratch.path().join("offline.db");
-    let desc = dev_descriptor("split-state-schema", path.to_str().unwrap());
-    drop(SqliteRouteStateStore::open_at_version_for_test(&desc, 97).unwrap());
-    run_split_for_test(path.to_str().unwrap(), NOW);
-    let migrated = SqliteRouteStateStore::open(&desc).unwrap();
-    let schema = |store: &SqliteRouteStateStore| {
-        store
-            .with_reader_for_test(|c| {
-                let mut q = c.prepare(
-                    "SELECT type,name,coalesce(sql,'') FROM main.sqlite_schema ORDER BY type,name",
-                )?;
-                let rows =
-                    q.query_map([], |r| Ok([r.get::<_, String>(0)?, r.get(1)?, r.get(2)?]))?;
-                rows.collect::<Result<Vec<_>, _>>()
-            })
-            .unwrap()
-    };
-    let staged = schema(&migrated);
-    drop(migrated);
-    let fresh = open(&scratch.path().join("fresh.db"));
-    assert_eq!(schema(&fresh), staged);
 }
 
 #[test]
