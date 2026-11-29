@@ -3960,7 +3960,9 @@ mod tests {
         );
     }
 
-    // This checks migration 82's row conversion in place; stores at 97 or older can no longer be upgraded to the current version.
+    // This checks migration 82's row conversion and stops at version 96. Carrying
+    // these rows past the history split needed the retired split script; routing
+    // refuses to open a pre-split store that still holds such rows.
     #[test]
     fn migration_82_converts_quota_now_and_caps_non_quota_once() {
         let scratch = cortexkit_test_support::ScratchDir::new("fence-migration");
