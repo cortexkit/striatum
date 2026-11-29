@@ -346,20 +346,14 @@ async fn continuation_first_usageless_report_consumes_reservation_for_every_end_
                 .unwrap(),
             0
         );
-        let restart_path = cortexkit_test_support::scratch_root().join(format!(
-            "usageless-continue-{}-{}-{}.db",
-            std::process::id(),
-            outcome,
-            crate::account_selection::now_ms()
-        ));
+        let restart =
+            cortexkit_test_support::ScratchDir::new(&format!("usageless-continue-{outcome}"));
+        let restart_path = restart.join("store.db");
         conn.execute("VACUUM INTO ?1", [restart_path.to_str().unwrap()])
             .unwrap();
         let archive = harness.store_path().with_file_name("history.db");
-        let target = restart_path.with_file_name(format!(
-            "{}.history.db",
-            restart_path.file_name().unwrap().to_string_lossy()
-        ));
-        rusqlite::Connection::open(&archive)
+        let target = restart.join("history.db");
+        rusqlite::Connection::open_with_flags(&archive, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
             .unwrap()
             .execute("VACUUM INTO ?1", [target.to_str().unwrap()])
             .unwrap();
