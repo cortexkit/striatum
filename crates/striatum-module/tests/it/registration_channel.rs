@@ -295,12 +295,15 @@ async fn mint_claims(peer: &mut Box<dyn Stream>, issued: Issued) {
 async fn accept_claimed(mut peer: TcpStream, issued: Issued) -> Option<Value> {
     match authenticate(&mut peer).await {
         // An SDK attempt may be cancelled immediately after dial; no framed
-        // request used that socket's authority.
+        // request used that socket's authority. Windows reports the peer's
+        // abort of such a socket as ConnectionAborted (WSAECONNABORTED).
         Err(AuthError::UnexpectedEof { actual: 0, .. }) => return None,
         Err(AuthError::Io { source, .. })
             if matches!(
                 source.kind(),
-                std::io::ErrorKind::BrokenPipe | std::io::ErrorKind::ConnectionReset
+                std::io::ErrorKind::BrokenPipe
+                    | std::io::ErrorKind::ConnectionReset
+                    | std::io::ErrorKind::ConnectionAborted
             ) =>
         {
             return None
