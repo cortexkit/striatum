@@ -3389,13 +3389,11 @@ mod tests {
     }
 
     // These stores predate the history split; this rehearses their in-place migration without upgrading past 97.
-    #[cfg(unix)]
     #[test]
     fn migrated_model_wall_uses_a_new_refusals_short_retry() {
         migrated_wall_short_retry("route");
     }
     // These stores predate the history split; this rehearses their in-place migration without upgrading past 97.
-    #[cfg(unix)]
     #[test]
     fn migrated_provider_wall_uses_a_new_refusals_short_retry() {
         migrated_wall_short_retry("provider");
@@ -3455,13 +3453,11 @@ mod tests {
         assert!(clocks.iter().any(|f|f.kind=="route" && f.model.as_deref()==Some("other") && f.evidence_at==now+1 && f.next_recheck_at==now+10_000),"provider fanout must not replace an independent model's refusal generation: {clocks:?}");
     }
     // These stores predate the history split; this rehearses their in-place migration without upgrading past 97.
-    #[cfg(unix)]
     #[test]
     fn migrated_failure_wall_uses_a_new_refusals_short_retry() {
         migrated_wall_short_retry("failure");
     }
 
-    #[cfg(unix)]
     fn migrated_wall_short_retry(kind: &str) {
         use striatum_core::{
             DecisionOutcomeUpdate, RouteOutcome, RouteStateStore, RouteStateUpdate,
@@ -3965,7 +3961,6 @@ mod tests {
     }
 
     // This checks migration 82's row conversion in place; stores at 97 or older can no longer be upgraded to the current version.
-    #[cfg(unix)]
     #[test]
     fn migration_82_converts_quota_now_and_caps_non_quota_once() {
         let scratch = cortexkit_test_support::ScratchDir::new("fence-migration");
