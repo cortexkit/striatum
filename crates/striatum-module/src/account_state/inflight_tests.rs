@@ -27,15 +27,15 @@ fn fixture(
     Arc<StateOwner>,
 ) {
     let scratch = cortexkit_test_support::ScratchDir::new(name);
-    let store = open(&scratch, name);
+    let store = open(&scratch);
     let owner = install(&store, T);
     (scratch, store, owner)
 }
 
-fn open(scratch: &cortexkit_test_support::ScratchDir, name: &str) -> Arc<SqliteRouteStateStore> {
+fn open(scratch: &cortexkit_test_support::ScratchDir) -> Arc<SqliteRouteStateStore> {
     Arc::new(
         SqliteRouteStateStore::open(&striatum_store::dev_descriptor(
-            name,
+            crate::DEFAULT_MODULE_ID,
             scratch.path().join("state.db").to_string_lossy(),
         ))
         .unwrap(),
@@ -426,7 +426,7 @@ fn inflight_loader_is_bounded_and_counts_do_not_visit_admission_history() {
     );
     drop(owner);
     drop(store);
-    let restarted = open(&scratch, "inflight-account-local");
+    let restarted = open(&scratch);
     let after = install(&restarted, T);
     assert_eq!(
         after

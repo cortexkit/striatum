@@ -937,6 +937,19 @@ mod regression_tests;
 mod lookup_tests;
 
 #[cfg(test)]
+fn normalize_plan_line(line: &str) -> String {
+    // SQLite 3.54 labels covering-index reads and EXISTS early-outs. Both
+    // preserve or improve the seek; compare the index and bounds, not the label.
+    let line = line.replace("USING COVERING INDEX ", "USING INDEX ");
+    if let Some((alias, rest)) = line.strip_prefix("SEARCH ").and_then(|s| s.split_once(' ')) {
+        if let Some(index) = rest.strip_prefix("EXISTS USING ") {
+            return format!("SEARCH {alias} USING {index}");
+        }
+    }
+    line
+}
+
+#[cfg(test)]
 mod fork_retention_tests {
     use super::*;
 
