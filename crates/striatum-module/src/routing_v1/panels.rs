@@ -283,14 +283,15 @@ async fn seat_panel(
             .and_then(|p| p.seats.iter().find(|s| s.route_key == member.route_key));
         let slot = scored.map_or(seats.len() as u64, |seat| seat.slot as u64);
         let top = policy.top_k as u64;
+        let seat = seat_select(request, member, &catalog)?;
         let admission = match dry {
-            None => admit_seat(request, member, slot, top, caller, deps, &shared)
+            None => admit_seat(seat, request, member, slot, top, caller, deps, &shared)
                 .await?
                 .map(Seat::Live),
             Some(dry) => {
                 let rank = scored.and_then(|seat| seat.rank);
                 evaluate_seat(
-                    request,
+                    seat,
                     member,
                     slot,
                     top,
@@ -353,8 +354,10 @@ async fn seat_panel(
                 max_output_tokens: spare.max_output_tokens,
                 context_window: spare.context_window,
             };
+            let seat = seat_select(request, &member, &catalog)?;
             let admission = match dry {
                 None => admit_seat(
+                    seat,
                     request,
                     &member,
                     slot,
@@ -366,7 +369,7 @@ async fn seat_panel(
                 .await?
                 .map(Seat::Live),
                 Some(dry) => evaluate_seat(
-                    request,
+                    seat,
                     &member,
                     slot,
                     policy.top_k as u64,
@@ -476,15 +479,25 @@ impl<S> SeatAdmission<S> {
 fn seat_select(
     request: &SelectPanelRequest,
     member: &scoring::PanelMember,
+    catalog: &CatalogSeats,
 ) -> Result<(Value, cortexkit_role_routing::select::RouteRef), Refusal> {
     let mut select = serde_json::to_value(request.seat_request(&[])).map_err(store_refusal)?;
-    let mut route = cortexkit_role_routing::select::RouteRef::parse_pin(&member.route_key)
+    // A scorer key uses slash-separated variants, not pin syntax. Recover the
+    // catalog model before adding the seat's variant.
+    let (provider, model) = catalog
+        .capacities
+        .get(&member.route_key)
+        .and_then(|capacity| capacity.split_once('/'))
         .ok_or_else(|| store_refusal("scorer returned an invalid route"))?;
-    route.variant = member
-        .prompt_params
-        .get("variant")
-        .and_then(Value::as_str)
-        .map(str::to_owned);
+    let route = cortexkit_role_routing::select::RouteRef {
+        provider: provider.into(),
+        model: model.into(),
+        variant: member
+            .prompt_params
+            .get("variant")
+            .and_then(Value::as_str)
+            .map(str::to_owned),
+    };
     select["pin"] = json!(route.pin());
     Ok((select, route))
 }
@@ -518,7 +531,9 @@ fn seat_phase(slot: u64, top: u64) -> PanelPhase {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn admit_seat(
+    (select, route): (Value, cortexkit_role_routing::select::RouteRef),
     request: &SelectPanelRequest,
     member: &scoring::PanelMember,
     slot: u64,
@@ -527,7 +542,6 @@ async fn admit_seat(
     deps: &Deps<'_>,
     shared: &super::select::RequestInputs,
 ) -> Result<SeatAdmission, Refusal> {
-    let (select, route) = seat_select(request, member)?;
     let answer = match super::select::panel_seat(&select, caller, deps, shared).await {
         Ok(answer) => serde_json::from_value::<SelectAnswer>(answer).map_err(store_refusal)?,
         Err(refusal) => {
@@ -550,7 +564,7 @@ async fn admit_seat(
 /// select's evaluation path against the dry run's configuration and accounts.
 #[allow(clippy::too_many_arguments)]
 async fn evaluate_seat(
-    request: &SelectPanelRequest,
+    (select, route): (Value, cortexkit_role_routing::select::RouteRef),
     member: &scoring::PanelMember,
     slot: u64,
     top: u64,
@@ -561,7 +575,6 @@ async fn evaluate_seat(
     shared: &super::select::RequestInputs,
     catalog_choice: Option<&super::effort_preview::Choice>,
 ) -> Result<SeatAdmission<EvaluatedSeat>, Refusal> {
-    let (select, route) = seat_select(request, member)?;
     // The seat request's requirements are the inert `iq: 0`; the evaluation's
     // demand must match it, as the live seat check reads it from the request.
     let view = super::select::Evaluation {
@@ -644,9 +657,14 @@ async fn replace(
     }
     let mut legacy_history = state.history.clone();
     for pin in &state.served_history {
-        if let Some(route) = cortexkit_role_routing::select::RouteRef::parse_pin(pin) {
-            legacy_history.remove(&route.route_key());
-        }
+        // The historical base key preserves colons in the model id. Only strip
+        // an effort suffix if the complete pin is not already a base key.
+        let base = if state.history.contains(pin) {
+            pin.as_str()
+        } else {
+            pin.rsplit_once(':').map_or(pin.as_str(), |(base, _)| base)
+        };
+        legacy_history.remove(base);
     }
     let exclude = legacy_history
         .into_iter()
@@ -659,7 +677,7 @@ async fn replace(
         .filter(|s| s.slot != slot)
         .collect();
     let shared = panel_inputs(deps, None)?;
-    let (panel, package_blocked, mut rejected, _, _) = candidates(
+    let (panel, package_blocked, mut rejected, _, catalog) = candidates(
         &state.request,
         &exclude,
         &state.served_history,
@@ -681,6 +699,7 @@ async fn replace(
     );
     for member in &panel.members {
         match admit_seat(
+            seat_select(&state.request, member, &catalog)?,
             &state.request,
             member,
             slot,
@@ -738,6 +757,7 @@ fn panel_inputs(
 
 #[derive(Default)]
 struct CatalogSeats {
+    capacities: HashMap<String, String>,
     choices: HashMap<String, super::effort_preview::Choice>,
     diagnostics: super::effort_preview::Diagnostics,
 }
@@ -1064,7 +1084,7 @@ async fn candidates(
         .map(|fact| (fact_to_route(fact).capacity_key, fact.family.clone()))
         .collect();
     let outcome = live.apply(&mut facts);
-    let catalog = {
+    let mut catalog = {
         let preview = &shared.efforts;
         let declared = consumers.defaults_for(&request.consumer);
         let workload = preview.workload(
@@ -1121,6 +1141,9 @@ async fn candidates(
     let mut evidence = HashMap::new();
     for fact in &facts {
         let route = fact_to_route(fact);
+        catalog
+            .capacities
+            .insert(route.route_key.clone(), route.capacity_key.clone());
         let fit = request
             .package_tokens
             .map(|tokens| package_fit(tokens, fact));
@@ -1173,10 +1196,12 @@ async fn candidates(
     // The scorer groups unlabeled lineages as `other`; the public answer keeps
     // the catalog's absence rather than inventing a family label for it.
     for member in &mut panel.members {
-        if let Some(route) = cortexkit_role_routing::select::RouteRef::parse_pin(&member.route_key)
-        {
-            member.family = families.get(&route.route_key()).cloned().flatten();
-        }
+        member.family = catalog
+            .capacities
+            .get(&member.route_key)
+            .and_then(|capacity| families.get(capacity))
+            .cloned()
+            .flatten();
     }
     let package_blocked = panel
         .shortfall
@@ -1205,12 +1230,12 @@ async fn candidates(
         candidate.reset_at_ms = cause
             .reset_at_ms
             .and_then(|reset| u64::try_from(reset).ok());
-        let capacity = cortexkit_role_routing::select::RouteRef::parse_pin(&cause.model)
-            .map(|route| format!("{}/{}", route.provider, route.model));
-        if let Some((fit, reset)) = evidence
-            .get(&cause.model)
-            .or_else(|| capacity.as_ref().and_then(|key| evidence.get(key)))
-        {
+        if let Some((fit, reset)) = evidence.get(&cause.model).or_else(|| {
+            catalog
+                .capacities
+                .get(&cause.model)
+                .and_then(|key| evidence.get(key))
+        }) {
             if matches!(
                 cause.reason,
                 scoring::PanelCauseReason::PackageTooLarge

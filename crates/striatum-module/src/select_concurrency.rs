@@ -4,8 +4,10 @@ use striatum_core::concurrency_availability::{AccountConcurrency, ConcurrencyAva
 use striatum_core::model_router::{NoRouteError, RouteFailureReason};
 
 pub(crate) fn pin_capacity(pin: &str, facts: &[striatum_core::ModelFact]) -> String {
-    let variant = crate::work_model_pin::named_variant(pin, facts);
-    crate::work_model_pin::route_keys(pin, variant.as_deref(), facts).1
+    crate::work_model_pin::parse_pin(pin, facts).map_or_else(
+        || pin.to_owned(),
+        |route| striatum_core::make_capacity_key(&route.provider, &route.model),
+    )
 }
 
 pub(crate) fn considered(

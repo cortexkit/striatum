@@ -1806,7 +1806,8 @@ async fn select_at_tier_attempt(
         .filter(|key| {
             consumer_policy.mode != Some(crate::config_policy::ConsumerMode::Ladder)
                 || consumer_policy.ladder.iter().flatten().any(|entry| {
-                    RouteRef::parse_pin(entry).is_some_and(|route| route.route_key() == **key)
+                    work_model_pin::parse_pin(entry, &facts)
+                        .is_some_and(|route| route.route_key() == **key)
                 })
         })
         .cloned()
@@ -1925,7 +1926,7 @@ async fn select_at_tier_attempt(
         let request_pin_exempt = inputs.consumer_pinned
             || (request.pin.is_none() && request.pin_slot.is_some())
             || request.pin_origin == Some(PinOrigin::User)
-            || request_pin_is_keep_free_exempt(request.pin.as_deref(), &consumer_policy);
+            || request_pin_is_keep_free_exempt(request.pin.as_deref(), &consumer_policy, &facts);
         let mut request_pin = request.pin.clone().or_else(|| inputs.slot_pin.clone());
         let mut pin_reason = None;
         if request.pin_slot.is_some() && request_pin.is_none() {
@@ -1961,7 +1962,7 @@ async fn select_at_tier_attempt(
             let mut fallback_hold = None;
             let mut ledger_rejected = Vec::new();
             for entry in consumer_policy.ladder.iter().flatten() {
-                let Some(route) = RouteRef::parse_pin(entry) else {
+                let Some(route) = work_model_pin::parse_pin(entry, &facts) else {
                     continue;
                 };
                 let route_key = if consumer_policy.operator_ladder() {
@@ -1969,11 +1970,7 @@ async fn select_at_tier_attempt(
                 } else {
                     route.route_key()
                 };
-                let subset = available
-                    .iter()
-                    .filter(|key| *key == &route_key || key.starts_with(&format!("{route_key}/")))
-                    .cloned()
-                    .collect();
+                let subset = select_policy::routes_matching(&available, &route_key);
                 let variant = consumer_policy
                     .operator_ladder()
                     .then_some(route.variant)
@@ -2049,6 +2046,7 @@ async fn select_at_tier_attempt(
                     select_policy::select_in_order(
                         &usable,
                         &consumer_policy,
+                        &facts,
                         |only, variant, key| {
                             let result =
                                 selection.score_ladder(only, &consumer_policy, variant, key);
@@ -2141,11 +2139,11 @@ async fn select_at_tier_attempt(
             let explicit = match order {
                 select_policy::OrderBasis::RequestPin => request_pin
                     .as_deref()
-                    .and_then(RouteRef::parse_pin)
+                    .and_then(|pin| work_model_pin::parse_pin(pin, &facts))
                     .and_then(|pin| pin.variant),
                 select_policy::OrderBasis::ProjectPin => project_pin
                     .as_deref()
-                    .and_then(RouteRef::parse_pin)
+                    .and_then(|pin| work_model_pin::parse_pin(pin, &facts))
                     .and_then(|pin| pin.variant),
                 select_policy::OrderBasis::Mode => ladder_variant,
                 select_policy::OrderBasis::Continuing => None,
@@ -2210,11 +2208,19 @@ async fn select_at_tier_attempt(
                         .rejected
                         .iter()
                         .any(|row| row.route_key == *key && row.reason == "login_condition")
-                        && RouteRef::parse_pin(key)
-                            .and_then(|route| {
+                        && facts
+                            .iter()
+                            .find(|fact| {
+                                striatum_core::make_route_key(
+                                    &fact.provider_id,
+                                    &fact.model_id,
+                                    fact.variant.as_deref(),
+                                ) == *key
+                            })
+                            .and_then(|fact| {
                                 classes.login_condition_detail(
-                                    &route.provider,
-                                    &route.model,
+                                    &fact.provider_id,
+                                    &fact.model_id,
                                     priced_per_token,
                                 )
                             })
@@ -2247,7 +2253,8 @@ async fn select_at_tier_attempt(
                 }
                 if consumer_policy.mode == Some(crate::config_policy::ConsumerMode::Ladder)
                     && !consumer_policy.ladder.iter().flatten().any(|entry| {
-                        RouteRef::parse_pin(entry).is_some_and(|route| route.route_key() == *key)
+                        work_model_pin::parse_pin(entry, &facts)
+                            .is_some_and(|route| route.route_key() == *key)
                     })
                 {
                     return false;
@@ -2256,7 +2263,7 @@ async fn select_at_tier_attempt(
                     .operator_ladder()
                     .then(|| {
                         consumer_policy.ladder.iter().flatten().find_map(|entry| {
-                            let route = RouteRef::parse_pin(entry)?;
+                            let route = work_model_pin::parse_pin(entry, &facts)?;
                             (format!("{}/{}", route.provider, route.model) == *key)
                                 .then_some(route.variant)
                                 .flatten()
@@ -3405,7 +3412,7 @@ impl<'a> Selection<'a> {
         available: &HashSet<String>,
         keep_free_exempt: bool,
     ) -> Result<SelectedModelRoute, Refusal> {
-        let parsed = RouteRef::parse_pin(pin)
+        let parsed = work_model_pin::parse_pin(pin, self.facts)
             .ok_or_else(|| Refusal::pin_unavailable(pin, PinUnavailableReason::Invalid, None))?;
         if self.facts.iter().any(|fact| {
             fact.decommissioned
@@ -3431,9 +3438,8 @@ impl<'a> Selection<'a> {
                 None,
             ));
         }
-        let variant = work_model_pin::named_variant(pin, self.facts);
-        let (pin_key, pin_capacity) =
-            work_model_pin::route_keys(pin, variant.as_deref(), self.facts);
+        let variant = parsed.variant.as_deref();
+        let (pin_key, pin_capacity) = work_model_pin::route_keys(&parsed, self.facts);
         if self
             .rejections
             .get(&pin_key)
@@ -3442,11 +3448,8 @@ impl<'a> Selection<'a> {
             return Err(price_answer::unknown_refusal());
         }
         let mut snapshot = self.snapshot.clone();
-        let keep_free_exempt = keep_free_exempt
-            && exempt_pinned_keep_free(
-                &mut snapshot,
-                &format!("{}/{}", parsed.provider, parsed.model),
-            );
+        let keep_free_exempt =
+            keep_free_exempt && exempt_pinned_keep_free(&mut snapshot, &pin_capacity);
         let refused = |code: &str, cause: Option<String>, message: String| {
             if code == "login_condition" || cause.as_deref() == Some("login_condition") {
                 if let Some(detail) = self.classes.and_then(|classes| {
@@ -3483,7 +3486,7 @@ impl<'a> Selection<'a> {
                 let recovery = self.pin_account_recovery(
                     &pin_key,
                     &pin_capacity,
-                    variant.as_deref(),
+                    variant,
                     available,
                     &snapshot,
                 );
@@ -3519,7 +3522,7 @@ impl<'a> Selection<'a> {
             self.classifier_order.is_some(),
         )
         .map_err(|refusal| refused(&refusal.code, refusal.cause, refusal.message))?;
-        self.check_eligible_pin(pin, &selected, parsed.variant.as_deref())?;
+        self.check_eligible_pin(pin, &selected, variant)?;
         // Hard pin admission remains shared with legacy selection. Reprice only
         // the admitted route, retaining its real demand's profile bucket.
         let mut input = self.pass().input(available, snapshot.clone());
@@ -3554,22 +3557,20 @@ impl<'a> Selection<'a> {
             .required_capabilities
             .get_or_insert_with(Default::default)
             .min_context = Some(0.0);
-        let mut priced = self
-            .score_input(input, &[], variant.as_deref())
-            .map_err(|error| {
-                if error.reason == RouteFailureReason::ConcurrencyFull {
-                    no_route_refusal(&error, self.now)
-                } else {
-                    refused(
-                        error.reason.as_str(),
-                        error
-                            .rejected
-                            .first()
-                            .map(|rejected| rejected.reason.clone()),
-                        error.refusal_message(),
-                    )
-                }
-            })?;
+        let mut priced = self.score_input(input, &[], variant).map_err(|error| {
+            if error.reason == RouteFailureReason::ConcurrencyFull {
+                no_route_refusal(&error, self.now)
+            } else {
+                refused(
+                    error.reason.as_str(),
+                    error
+                        .rejected
+                        .first()
+                        .map(|rejected| rejected.reason.clone()),
+                    error.refusal_message(),
+                )
+            }
+        })?;
         priced.score.adequacy = selected.score.adequacy;
         priced.score.raw_adequacy = selected.score.raw_adequacy;
         priced.score.metrics = selected.score.metrics;
@@ -3849,18 +3850,16 @@ const PINNED_KEEP_FREE_EXPLANATION: &str = "pinned: keep-free margin not applied
 fn request_pin_is_keep_free_exempt(
     pin: Option<&str>,
     policy: &crate::config_policy::ConsumerPolicy,
+    facts: &[ModelFact],
 ) -> bool {
-    let Some(requested) = pin.and_then(RouteRef::parse_pin) else {
+    let Some(requested) = pin.and_then(|pin| work_model_pin::parse_pin(pin, facts)) else {
         return false;
     };
     // Repeating the consumer's inherited settings choice is still an operator
     // pin. Match the whole route so a different model or effort keeps its reserve.
     let matches = |configured: &str| {
-        RouteRef::parse_pin(configured).is_some_and(|configured| {
-            requested.provider == configured.provider
-                && requested.model == configured.model
-                && requested.variant == configured.variant
-        })
+        work_model_pin::parse_pin(configured, facts)
+            .is_some_and(|configured| requested == configured)
     };
     // Module-declared ladders do not express an operator's model choice.
     policy.pin.as_ref().is_some_and(|pin| {
