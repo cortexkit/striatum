@@ -67,6 +67,101 @@ fn route_key(answer: &Value) -> String {
 }
 
 #[tokio::test]
+async fn pin_prefers_an_exact_colon_model_id_to_a_variant_of_a_decommissioned_model() {
+    const PLAIN: &str = "ollama-cloud/deepseek-v4.1-flash";
+    const COLON: &str = "ollama-cloud/deepseek-v4.1-flash:1017";
+    let (harness, route) = configured().await;
+    let mut catalog = fixture::catalog();
+    let template = catalog
+        .models
+        .iter()
+        .find(|m| m.route_key() == MODEL_A)
+        .unwrap()
+        .clone();
+    for key in [PLAIN, COLON] {
+        let mut model = template.clone();
+        let (provider, id) = key.split_once('/').unwrap();
+        model.provider = provider.into();
+        model.model = id.into();
+        catalog.models.push(model);
+    }
+    for runner in &mut catalog.runners {
+        if runner.route_keys.iter().any(|key| key == MODEL_A) {
+            runner.route_keys.extend([PLAIN.into(), COLON.into()]);
+        }
+    }
+    super::conformance_tests::install_catalog(&harness, &catalog);
+    let snapshot = crate::fusiform_catalog::decode_catalog_get(
+        &serde_json::to_vec(&json!({
+            "catalog_version":91, "resolved_at_ms":123, "models": {
+                (PLAIN): {"existence":"present", "quality.decommissioned":true, "capability.tool_call":true}
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    crate::fusiform_catalog::apply_mapped_catalog(
+        &harness.store(),
+        &snapshot,
+        None,
+        Some("ollama-cloud"),
+    )
+    .unwrap();
+    harness.attach_reasoning_catalog(striatum_store::ReasoningCatalog {
+        models: [COLON, MODEL_A]
+            .into_iter()
+            .map(|key| {
+                (
+                    key.into(),
+                    striatum_store::PublishedEfforts::Published(vec!["high".into()]),
+                )
+            })
+            .collect(),
+    });
+
+    for (pin, model, variant) in [
+        (COLON.to_owned(), COLON, Value::Null),
+        (format!("{COLON}:high"), COLON, json!("high")),
+        (format!("{MODEL_A}:high"), MODEL_A, json!("high")),
+    ] {
+        let pinned = answered(&route, json!({"pin": pin})).await;
+        assert_eq!(pinned["pin_outcome"], "pinned", "{pin}: {pinned}");
+        assert_eq!(route_key(&pinned), model, "{pin}: {pinned}");
+        assert_eq!(pinned["route"]["variant"], variant, "{pin}: {pinned}");
+    }
+
+    let refused = route
+        .call("route.select", &select_body(json!({"pin": PLAIN})))
+        .await;
+    assert_eq!(refused.0, FrameType::Error, "{refused:?}");
+    assert_eq!(refused.1["code"], "pin_unavailable");
+    assert_eq!(
+        refused.1["detail"],
+        json!({"pin": PLAIN, "reason": "decommissioned"})
+    );
+
+    harness.edit_config(|config| {
+        config["panels"]["audit"] = json!({"top_k":1, "by":"iq", "extra":0, "floor":0});
+    });
+    let exclude: Vec<_> = catalog
+        .models
+        .iter()
+        .filter(|model| model.provider != "ollama-cloud")
+        .map(|model| model.route_key())
+        .collect();
+    let panel = route
+        .call(
+            "route.select_panel",
+            &json!({"class":"audit", "consumer":fixture::SUMMARY, "exclude":exclude}),
+        )
+        .await;
+    assert_eq!(panel.0, FrameType::Response, "{panel:?}");
+    let seats = panel.1["result"]["seats"].as_array().unwrap();
+    assert_eq!(seats.len(), 1, "{panel:?}");
+    assert_eq!(route_key(&seats[0]["answer"]), COLON, "{panel:?}");
+}
+
+#[tokio::test]
 async fn an_unservable_pin_falls_back_only_when_asked_and_says_why() {
     let (_harness, route) = configured().await;
     let plain = answered(&route, json!({})).await;
