@@ -202,7 +202,7 @@ fn history_mover_crash_does_not_drop_or_duplicate_readings_or_advance_watermark(
 }
 
 #[test]
-fn memory_history_uses_scratch_leases_and_never_borrows_state_writer() {
+fn memory_history_creates_no_lease_files_and_never_borrows_state_writer() {
     const CHILD: &str = "STRIATUM_MEMORY_HISTORY_TEST_CHILD";
     if std::env::var_os(CHILD).is_some() {
         let store =
@@ -248,7 +248,7 @@ fn memory_history_uses_scratch_leases_and_never_borrows_state_writer() {
     let output = std::process::Command::new(crate::test_exe::current_test_exe().unwrap())
         .args([
             "--exact",
-            "history::tests::memory_history_uses_scratch_leases_and_never_borrows_state_writer",
+            "history::tests::memory_history_creates_no_lease_files_and_never_borrows_state_writer",
         ])
         .current_dir(scratch.path())
         .env(CHILD, "1")
@@ -260,7 +260,8 @@ fn memory_history_uses_scratch_leases_and_never_borrows_state_writer() {
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
-    assert!(!leases(scratch.path()).is_empty());
+    // In-memory stores take in-process leases since cortexkit-store 0.5, not working-directory files.
+    assert!(leases(scratch.path()).is_empty());
     assert_eq!(leases(crate_dir), preexisting);
 }
 
@@ -302,7 +303,7 @@ fn split_and_fresh_stores_have_the_same_history_schema_and_ledger() {
         .unwrap();
     drop(old);
     run_split_for_test(path.to_str().unwrap(), NOW);
-    let split = open(&path);
+    let split = SqliteRouteStateStore::open(&descriptor).unwrap();
     let schema = |store: &SqliteRouteStateStore| {
         store.with_history_reader(|conn| {
         let version: i64 = conn.query_row("SELECT version FROM archive.cortexkit_schema_version WHERE namespace='route_history'",[],|row|row.get(0))?;
@@ -501,7 +502,7 @@ fn fresh_and_split_state_have_identical_schema() {
     let desc = dev_descriptor("split-state-schema", path.to_str().unwrap());
     drop(SqliteRouteStateStore::open_at_version_for_test(&desc, 97).unwrap());
     run_split_for_test(path.to_str().unwrap(), NOW);
-    let migrated = open(&path);
+    let migrated = SqliteRouteStateStore::open(&desc).unwrap();
     let schema = |store: &SqliteRouteStateStore| {
         store
             .with_reader_for_test(|c| {
@@ -616,7 +617,9 @@ fn history_only_prune_does_not_acquire_state_writer_and_history_checkpoint_backf
         history
             .writer
             .with_conn(
-                |conn| conn.pragma_query_value(None, "journal_size_limit", |r| r.get::<_, u64>(0))
+                |conn| conn.pragma_query_value(None, "journal_size_limit", |r| {
+                    crate::sql_integer::get_u64(r, 0)
+                })
             )
             .unwrap(),
         WAL_SIZE_CAP_BYTES
@@ -836,7 +839,9 @@ fn shutdown_history_checkpoint_uses_the_state_wait_bound() {
     history.close_reader_and_checkpoint();
     let timeout: u64 = history
         .writer
-        .with_conn(|c| c.pragma_query_value(None, "busy_timeout", |r| r.get(0)))
+        .with_conn(|c| {
+            c.pragma_query_value(None, "busy_timeout", |r| crate::sql_integer::get_u64(r, 0))
+        })
         .unwrap();
     assert_eq!(timeout, WAL_TRUNCATE_WAIT_BOUND.as_millis() as u64);
 }

@@ -3,7 +3,9 @@
 use rusqlite::{Connection, OpenFlags};
 use std::path::PathBuf;
 use striatum_core::{account_wall::account_scoped_wall, RouteStateStore, RouteWallClass};
-use striatum_store::{dev_descriptor, SqliteRouteStateStore};
+use striatum_store::SqliteRouteStateStore;
+
+mod support;
 
 type Wall = (
     String,
@@ -34,6 +36,10 @@ fn main() {
         !copy.exists(),
         "copy path must be new; existing databases are never opened for writing"
     );
+    assert!(
+        !support::history_path(&copy).exists(),
+        "the copy must not share an existing history database"
+    );
     std::fs::create_dir_all(copy.parent().unwrap()).unwrap();
     let source_conn =
         Connection::open_with_flags(&source, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
@@ -60,11 +66,9 @@ fn main() {
         .unwrap();
     let copy_conn = Connection::open_with_flags(&copy, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
     assert_eq!(walls(&copy_conn), before, "VACUUM copied all wall evidence");
-    let store = SqliteRouteStateStore::open(&dev_descriptor(
-        "account-wall-rehearsal",
-        copy.to_string_lossy(),
-    ))
-    .unwrap();
+    let store =
+        SqliteRouteStateStore::open(&support::descriptor(&copy, "account-wall-rehearsal").unwrap())
+            .unwrap();
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()

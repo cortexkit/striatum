@@ -277,9 +277,9 @@ impl ConnectionStore {
     }
     fn new(backend: Backend) -> Self {
         let metrics = Arc::new(WriterMetrics::default());
-        let install = |conn: &Connection| {
+        let install = |conn: &mut Connection| {
             if matches!(&backend, Backend::Live(_)) {
-                conn.authorizer(Some(writer_authorization));
+                conn.authorizer(Some(writer_authorization))?;
                 let changes = Arc::clone(&metrics);
                 conn.update_hook(Some(move |_, database: &str, table: &str, rowid: i64| {
                     if database == "main" {
@@ -322,14 +322,14 @@ impl ConnectionStore {
                                 .fetch_add(1, Ordering::Relaxed);
                         }
                     }
-                }));
+                }))?;
             }
             let commits = Arc::clone(&metrics);
             conn.commit_hook(Some(move || {
                 commits.pending_commits.fetch_add(1, Ordering::Relaxed);
                 COMMIT_START.with(|start| start.set(Some(std::time::Instant::now())));
                 false
-            }));
+            }))?;
             let rollbacks = Arc::clone(&metrics);
             conn.rollback_hook(Some(move || {
                 // A failed commit may invoke the commit hook before SQLite
@@ -340,13 +340,15 @@ impl ConnectionStore {
                     rollbacks.pending_commits.fetch_sub(1, Ordering::Relaxed);
                 }
                 finish_commit_timing();
-            }));
+            }))?;
             Ok(())
         };
         match &backend {
-            Backend::Live(store) => store.with_conn(install).expect("installing writer hooks"),
+            Backend::Live(store) => store
+                .with_conn_mut(install)
+                .expect("installing writer hooks"),
             #[cfg(any(test, feature = "test-support"))]
-            Backend::Projection(conn) => install(&conn.lock().unwrap()).unwrap(),
+            Backend::Projection(conn) => install(&mut conn.lock().unwrap()).unwrap(),
         }
         Self { backend, metrics }
     }
@@ -427,6 +429,18 @@ impl ConnectionStore {
             }),
             #[cfg(any(test, feature = "test-support"))]
             Backend::Projection(_) => self.with_conn(f),
+        }
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn with_conn_mut<T>(
+        &self,
+        f: impl FnOnce(&mut Connection) -> rusqlite::Result<T>,
+    ) -> Result<T, cortexkit_store::StoreError> {
+        match &self.backend {
+            Backend::Live(store) => store.with_conn_mut(f),
+            Backend::Projection(conn) => f(&mut conn.lock().unwrap_or_else(|p| p.into_inner()))
+                .map_err(|error| cortexkit_store::StoreError::Backend(error.to_string())),
         }
     }
 

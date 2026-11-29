@@ -5,7 +5,7 @@ use std::error::Error;
 use std::path::Path;
 use std::time::Instant;
 use striatum_core::RouteWallClass;
-use striatum_store::{dev_descriptor, BlockParity, FenceRecheck, SqliteRouteStateStore};
+use striatum_store::{BlockParity, FenceRecheck, SqliteRouteStateStore};
 
 #[path = "domain.rs"]
 mod domain;
@@ -113,10 +113,17 @@ fn before(store: &SqliteRouteStateStore, now: i64) -> Result<Before, Box<dyn Err
             ON r.kind=o.kind AND r.origin_key=o.origin_key AND r.evidence=o.evidence WHERE o.kind='observation' AND r.cleared_at IS NOT NULL")?.into_iter().collect();
         let mut authorizations=0;
         for (kind,key,evidence) in &cleared_observations {
-            authorizations+=conn.query_row("SELECT count(*) FROM fence_probe_authorization WHERE kind=?1 AND origin_key=?2 AND evidence=?3",rusqlite::params![kind,key,evidence],|row|row.get::<_,usize>(0))?;
+            authorizations+=conn.query_row("SELECT count(*) FROM fence_probe_authorization WHERE kind=?1 AND origin_key=?2 AND evidence=?3",rusqlite::params![kind,key,evidence],|row| {
+                count_at(row, 0)
+            })?;
         }
         Ok(Before {rows,tombstones,quarantine_metadata:metadata,quarantine_origins:origins,future_provider,future_provider_changed_status:changed,cleared_observations,old_observation_authorizations:authorizations})
     }).map_err(Into::into)
+}
+
+fn count_at(row: &rusqlite::Row<'_>, index: usize) -> rusqlite::Result<usize> {
+    let value: i64 = row.get(index)?;
+    usize::try_from(value).map_err(|_| rusqlite::Error::IntegralValueOutOfRange(index, value))
 }
 
 fn key_description(key: &Key) -> serde_json::Value {
@@ -124,12 +131,13 @@ fn key_description(key: &Key) -> serde_json::Value {
 }
 
 pub(super) fn rehearse(path: &Path, now: i64) -> Result<BlockParity, Box<dyn Error>> {
-    let version = Connection::open(path)?.query_row(
-        "SELECT MAX(version) FROM cortexkit_schema_version WHERE namespace='route_state'",
-        [],
-        |row| row.get::<_, u32>(0),
-    )?;
-    let descriptor = dev_descriptor("block-storage-rehearsal", path.to_string_lossy());
+    let version = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?
+        .query_row(
+            "SELECT MAX(version) FROM cortexkit_schema_version WHERE namespace='route_state'",
+            [],
+            |row| row.get::<_, u32>(0),
+        )?;
+    let descriptor = crate::support::descriptor(path, "block-storage-rehearsal")?;
     let old = SqliteRouteStateStore::open_at_version_for_test(&descriptor, version)?;
     let before = before(&old, now)?;
     let identities = old.block_parity_identities()?;
@@ -174,19 +182,19 @@ pub(super) fn rehearse(path: &Path, now: i64) -> Result<BlockParity, Box<dyn Err
         let tombs=triples(conn,"SELECT kind,origin_key,evidence FROM block WHERE is_origin=1 AND cleared_at IS NOT NULL
             UNION SELECT kind,origin_key,evidence FROM retirement_tombstone")?;
         let mut active=kinds(std::iter::empty());
-        for row in conn.prepare("SELECT kind,count(*) FROM block WHERE is_origin=1 AND cleared_at IS NULL GROUP BY kind")?.query_map([],|row|Ok((row.get::<_,String>(0)?,row.get::<_,usize>(1)?)))? {
+        for row in conn.prepare("SELECT kind,count(*) FROM block WHERE is_origin=1 AND cleared_at IS NULL GROUP BY kind")?.query_map([],|row|Ok((row.get::<_,String>(0)?,count_at(row, 1)?)))? {
             let(kind,count)=row?;active.insert(kind,count);
         }
-        let record_only=conn.query_row("SELECT count(*) FROM block WHERE is_origin=0",[],|row|row.get::<_,usize>(0))?;
+        let record_only=conn.query_row("SELECT count(*) FROM block WHERE is_origin=0",[],|row|count_at(row, 0))?;
         let generation=conn.query_row("SELECT count(*) FROM block b JOIN fence_recheck r
             ON r.kind=b.kind AND r.origin_key=b.origin_key AND r.evidence=b.evidence
             WHERE b.is_origin=1 AND b.managed=1 AND b.cleared_by IS NOT 'removed' AND b.cleared_by IS NOT 'retired'
-            AND b.claim_generation!=r.claim_generation",[],|row|row.get::<_,usize>(0))?;
+            AND b.claim_generation!=r.claim_generation",[],|row|count_at(row, 0))?;
         let mut retired=0;
         let mut authorized=0;
         for(kind,key,evidence) in &before.cleared_observations {
-            retired+=conn.query_row("SELECT count(*) FROM retirement_tombstone WHERE kind=?1 AND origin_key=?2 AND evidence=?3",rusqlite::params![kind,key,evidence],|row|row.get::<_,usize>(0))?;
-            authorized+=conn.query_row("SELECT count(*) FROM probe_authorization WHERE kind=?1 AND origin_key=?2 AND evidence=?3",rusqlite::params![kind,key,evidence],|row|row.get::<_,usize>(0))?;
+            retired+=conn.query_row("SELECT count(*) FROM retirement_tombstone WHERE kind=?1 AND origin_key=?2 AND evidence=?3",rusqlite::params![kind,key,evidence],|row|count_at(row, 0))?;
+            authorized+=conn.query_row("SELECT count(*) FROM probe_authorization WHERE kind=?1 AND origin_key=?2 AND evidence=?3",rusqlite::params![kind,key,evidence],|row|count_at(row, 0))?;
         }
         let version=conn.query_row("SELECT MAX(version) FROM cortexkit_schema_version WHERE namespace='route_state'",[],|row|row.get::<_,u32>(0))?;
         Ok((tombs,active,record_only,generation,retired,authorized,version))

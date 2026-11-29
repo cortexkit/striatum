@@ -453,7 +453,7 @@ fn source_order_allocation_uses_covering_max_seeks_even_with_account_history() {
         .unwrap();
 }
 
-fn provider_check_vm_steps(conn: &Connection, provider: &str) -> rusqlite::Result<usize> {
+fn provider_check_vm_steps(conn: &mut Connection, provider: &str) -> rusqlite::Result<usize> {
     let state = BlockState::load(conn)?;
     let steps = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let counted = steps.clone();
@@ -463,16 +463,21 @@ fn provider_check_vm_steps(conn: &Connection, provider: &str) -> rusqlite::Resul
             counted.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             false
         }),
-    );
+    )?;
     let result = state.check_provider_rows(conn, provider);
-    conn.progress_handler(0, None::<fn() -> bool>);
+    conn.progress_handler(0, None::<fn() -> bool>)?;
     result?;
     Ok(steps.load(std::sync::atomic::Ordering::Relaxed))
 }
 
 #[test]
 fn full_provider_check_does_not_materialize_permanent_history_with_zero_or_one_success_proof() {
-    let (_scratch, store, now) = fixture("whole-provider-history-check");
+    let (scratch, store, now) = fixture("whole-provider-history-check");
+    let mut reader = Connection::open_with_flags(
+        scratch.join("state.db"),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .unwrap();
     let proof = store
         .with_writer_for_test(|conn| {
             let proof = conn.query_row(
@@ -491,9 +496,7 @@ fn full_provider_check_does_not_materialize_permanent_history_with_zero_or_one_s
             Ok(proof)
         })
         .unwrap();
-    let before = store
-        .with_reader_for_test(|conn| provider_check_vm_steps(conn, "cpu-provider-0"))
-        .unwrap();
+    let before = provider_check_vm_steps(&mut reader, "cpu-provider-0").unwrap();
     store
         .with_writer_for_test(|conn| seed_account_history(conn, now))
         .unwrap();
@@ -508,9 +511,7 @@ fn full_provider_check_does_not_materialize_permanent_history_with_zero_or_one_s
                 })
                 .unwrap();
         }
-        let after = store
-            .with_reader_for_test(|conn| provider_check_vm_steps(conn, "cpu-provider-0"))
-            .unwrap();
+        let after = provider_check_vm_steps(&mut reader, "cpu-provider-0").unwrap();
         eprintln!("full provider check baseline_vm_steps={before} history10000_vm_steps={after} success_proof={}",usize::from(restore));
         assert!(after<before+1000,"every SQL statement in the real provider check must stay independent of permanent history, including empty proof sets: before={before}, after={after}, proof={restore}");
     }
@@ -588,7 +589,7 @@ fn diagnostic_account_query_visits_only_held_accounts_after_history_growth() {
         .unwrap();
 }
 
-fn credential_check_vm_steps(conn: &Connection, key: &str) -> rusqlite::Result<usize> {
+fn credential_check_vm_steps(conn: &mut Connection, key: &str) -> rusqlite::Result<usize> {
     let state = BlockState::load(conn)?;
     let steps = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let counted = steps.clone();
@@ -598,29 +599,30 @@ fn credential_check_vm_steps(conn: &Connection, key: &str) -> rusqlite::Result<u
             counted.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             false
         }),
-    );
+    )?;
     let result = state.check_source(conn, "credential", key, "cpu-provider-0");
-    conn.progress_handler(0, None::<fn() -> bool>);
+    conn.progress_handler(0, None::<fn() -> bool>)?;
     result?;
     Ok(steps.load(std::sync::atomic::Ordering::Relaxed))
 }
 
 #[test]
 fn credential_quota_prefix_check_does_not_walk_its_own_permanent_history() {
-    let (_scratch, store, now) = fixture("credential-prefix-history-plan");
+    let (scratch, store, now) = fixture("credential-prefix-history-plan");
+    let mut reader = Connection::open_with_flags(
+        scratch.join("state.db"),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .unwrap();
     let key = serde_json::json!(["cpu-provider-0", "oauth:cpu-0"]).to_string();
-    let before = store
-        .with_reader_for_test(|conn| credential_check_vm_steps(conn, &key))
-        .unwrap();
+    let before = credential_check_vm_steps(&mut reader, &key).unwrap();
     store.with_writer_for_test(|conn| {
         seed_account_history(conn,now)?;
         let prefix=format!("credential-quota:{key}:");
         conn.execute("UPDATE block SET origin_key=json_array(?1||json_extract(origin_key,'$[0]')) WHERE kind='account' AND source_present=0 AND cleared_by='kept' AND json_extract(origin_key,'$[0]') LIKE 'history-%'",[prefix])?;
         Ok(())
     }).unwrap();
-    let after = store
-        .with_reader_for_test(|conn| credential_check_vm_steps(conn, &key))
-        .unwrap();
+    let after = credential_check_vm_steps(&mut reader, &key).unwrap();
     eprintln!(
         "credential prefix whole check baseline_vm_steps={before} history10000_vm_steps={after}"
     );

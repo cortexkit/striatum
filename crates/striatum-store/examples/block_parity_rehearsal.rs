@@ -10,6 +10,7 @@ use striatum_store::{dev_descriptor, SqliteRouteStateStore};
 
 #[path = "block_parity_rehearsal/native.rs"]
 mod native;
+mod support;
 
 fn rehearse(
     source: &Path,
@@ -86,10 +87,13 @@ fn blocks_parity_rehearsal_clones_without_touching_source() {
     assert_eq!(report.active, 15);
     assert_eq!(report.cleared_evidence, 1);
     assert!(report.identities > 0 && report.function_comparisons > 0);
-    let migrated = SqliteRouteStateStore::open(&dev_descriptor(
-        "block-parity-reloaded",
-        scratch.path().join("rehearsal/state.db").to_string_lossy(),
-    ))
+    let migrated = SqliteRouteStateStore::open(
+        &support::descriptor(
+            &scratch.path().join("rehearsal/state.db"),
+            "block-storage-rehearsal",
+        )
+        .unwrap(),
+    )
     .unwrap();
     let loaded = migrated.load_blocks(now).unwrap();
     assert_eq!(

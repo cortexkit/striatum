@@ -17,7 +17,7 @@ const CHAIN: [Migration; 1] = [Migration {
     version: 1,
     statements: include_str!("../history-migrations/001_split_baseline.sql"),
 }];
-const TABLES: &str = include_str!("../history-migrations/tables.txt");
+pub(super) const TABLES: &str = include_str!("../history-migrations/tables.txt");
 const BATCH: usize = 64;
 const QUOTA_PENDING_MS: i64 = 60 * 60 * 1000;
 
@@ -142,7 +142,11 @@ impl History {
                 // A state acknowledgement must never outlive its archive
                 // copy after power loss. State can still commit at NORMAL.
                 conn.pragma_update(None, "synchronous", "FULL")?;
-                conn.pragma_update(None, "journal_size_limit", WAL_SIZE_CAP_BYTES)?;
+                conn.pragma_update(
+                    None,
+                    "journal_size_limit",
+                    crate::sql_integer::bind_u64(WAL_SIZE_CAP_BYTES)?,
+                )?;
                 conn.pragma_update(None, "wal_autocheckpoint", 0)
             })
             .map_err(err)?;
@@ -591,45 +595,38 @@ mod tests;
 #[cfg(any(test, feature = "test-support"))]
 impl SqliteRouteStateStore {
     pub fn watch_history_reads_for_test(&self) -> RouteStateResult<Arc<AtomicU64>> {
-        use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+        use rusqlite::hooks::{AuthContext, Authorization};
         let reads = Arc::new(AtomicU64::new(0));
-        let install = |conn: &Connection, writer: bool| {
-            let reads = Arc::clone(&reads);
+        self.reader_authorizer.set(Some(Arc::clone(&reads)));
+        let install = |conn: &mut Connection, writer: bool| {
+            let watch = self.reader_authorizer.clone();
             conn.authorizer(Some(move |context: AuthContext<'_>| {
-                if let AuthAction::Read { table_name, .. } = context.action {
-                    if context.database_name == Some("archive")
-                        || TABLES.lines().any(|name| name == table_name)
-                    {
-                        reads.fetch_add(1, Ordering::Relaxed);
-                        return Authorization::Deny;
-                    }
+                let verdict = watch.authorize(context);
+                if verdict != Authorization::Allow {
+                    return verdict;
                 }
                 if writer {
                     crate::connection_store::writer_authorization(context)
                 } else {
                     Authorization::Allow
                 }
-            }));
-            Ok(())
+            }))
         };
         self.store
-            .with_conn(|conn| install(conn, true))
+            .with_conn_mut(|conn| install(conn, true))
             .map_err(err)?;
-        self.with_history_test_pool(&|conn| install(conn, false))?;
+        self.flush_history_test_pool()?;
         if let Some(reader) = self.history.as_ref().and_then(|h| h.reader.as_ref()) {
-            install(&reader.lock().unwrap_or_else(|p| p.into_inner()), false).map_err(err)?;
+            install(&mut reader.lock().unwrap_or_else(|p| p.into_inner()), false).map_err(err)?;
         }
         Ok(reads)
     }
 
-    fn with_history_test_pool(
-        &self,
-        f: &impl Fn(&Connection) -> rusqlite::Result<()>,
-    ) -> RouteStateResult<()> {
+    fn flush_history_test_pool(&self) -> RouteStateResult<()> {
+        // A changed watch must also check statements prepared before it was set.
         fn each(
             store: &connection_store::ConnectionStore,
             remaining: usize,
-            f: &impl Fn(&Connection) -> rusqlite::Result<()>,
         ) -> RouteStateResult<()> {
             if remaining == 0 {
                 return Ok(());
@@ -637,8 +634,8 @@ impl SqliteRouteStateStore {
             let mut nested = Ok(());
             store
                 .with_read(|conn| {
-                    f(conn)?;
-                    nested = each(store, remaining - 1, f);
+                    conn.flush_prepared_statement_cache();
+                    nested = each(store, remaining - 1);
                     Ok(())
                 })
                 .map_err(err)?;
@@ -652,28 +649,25 @@ impl SqliteRouteStateStore {
             each(
                 &self.store,
                 cortexkit_store::SqliteOpenOptions::default().read_pool_size,
-                f,
             )?;
         }
         Ok(())
     }
 
     pub fn stop_watching_history_reads_for_test(&self) -> RouteStateResult<()> {
-        let clear = |conn: &Connection| {
+        self.reader_authorizer.set(None);
+        let clear = |conn: &mut Connection| {
             conn.authorizer(
                 None::<fn(rusqlite::hooks::AuthContext<'_>) -> rusqlite::hooks::Authorization>,
-            );
-            Ok(())
+            )
         };
         self.store
-            .with_conn(|conn| {
-                conn.authorizer(Some(crate::connection_store::writer_authorization));
-                Ok(())
+            .with_conn_mut(|conn| {
+                conn.authorizer(Some(crate::connection_store::writer_authorization))
             })
             .map_err(err)?;
-        self.with_history_test_pool(&clear)?;
         if let Some(reader) = self.history.as_ref().and_then(|h| h.reader.as_ref()) {
-            clear(&reader.lock().unwrap_or_else(|p| p.into_inner())).map_err(err)?;
+            clear(&mut reader.lock().unwrap_or_else(|p| p.into_inner())).map_err(err)?;
         }
         Ok(())
     }

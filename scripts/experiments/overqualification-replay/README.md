@@ -52,9 +52,8 @@ mkdir -p /tmp/overq
 python3 extract.py /tmp/overq/decisions.jsonl
 python3 world.py /tmp/overq/decisions.jsonl /tmp/overq/world.json
 python3 mason_tokens.py /tmp/overq/decisions.jsonl /tmp/overq/mason_tokens.json
-# A private copy of the store for the replay (routing may stay running; the
-# backup API takes a consistent snapshot):
-sqlite3 -readonly ~/.local/share/cortexkit/striatum/store.db ".backup /tmp/overq/store.db"
+# Supply a private, cleanly closed snapshot: store.db and its matching
+# history.db, if split. The replay only writes its own disposable duplicate.
 cp replay.rs ../../../crates/striatum-store/examples/overq_replay.rs
 cargo build --release -p striatum-store --example overq_replay
 BIN=../../../target/release/examples/overq_replay

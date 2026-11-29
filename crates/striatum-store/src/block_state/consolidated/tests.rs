@@ -240,7 +240,7 @@ fn captured_physical_rows_equal_reload_after_replace_move_rollback_and_retiremen
     .unwrap();
     let now = crate::now_ms();
     store.seed_block_parity_fixture_for_test(now);
-    store.with_writer_for_test(|conn| {
+    store.with_writer_mut_for_test(|conn| {
         block_storage::install_migration_function(conn)?;
         conn.execute_batch(block_storage::MIGRATION)?;
         conn.execute("INSERT INTO probe_authorization SELECT 'capture-owner',kind,origin_key,evidence,evidence_at,evidence_at,claim_generation FROM block WHERE kind='credential' AND source_present=1",[])?;
@@ -252,12 +252,12 @@ fn captured_physical_rows_equal_reload_after_replace_move_rollback_and_retiremen
                     changed.lock().unwrap().push((index as u8,rowid));
                 }
             }
-        }));
+        }))?;
         conn.authorizer(Some(|context: rusqlite::hooks::AuthContext<'_>| {
             if matches!(context.action,rusqlite::hooks::AuthAction::Delete { table_name } if TABLES.contains(&table_name)) {
                 rusqlite::hooks::Authorization::Ignore
             } else { rusqlite::hooks::Authorization::Allow }
-        }));
+        }))?;
         let mut state = BlockState::load(conn)?;
         let original = state.clone();
         assert!(state.shares_storage_with(&original));

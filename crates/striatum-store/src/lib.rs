@@ -80,6 +80,7 @@ pub use history::open_offline as open_offline_split_copy;
 #[cfg(all(unix, feature = "test-support"))]
 pub use history::run_split_for_test;
 mod route_snapshot;
+mod sql_integer;
 mod sql_real;
 mod store_open;
 #[cfg(any(test, feature = "test-support"))]
@@ -748,7 +749,7 @@ fn migrate_route_state(store: &SqliteStore, migrations: &[Migration]) -> RouteSt
     let block_storage = migrations.iter().any(|migration| migration.version == 96);
     if block_storage {
         store
-            .with_conn(block_storage::install_migration_function)
+            .with_conn_mut(|conn| block_storage::install_migration_function(conn))
             .map_err(err)?;
     }
     // Migration 58 rebuilds account_pin while admissions reference it. SQLite
@@ -764,7 +765,7 @@ fn migrate_route_state(store: &SqliteStore, migrations: &[Migration]) -> RouteSt
     })();
     // Attempt both cleanups even if migration or the other cleanup failed.
     store
-        .with_conn(|conn| {
+        .with_conn_mut(|conn| {
             let foreign_keys = conn.pragma_update(None, "foreign_keys", "ON");
             let function = if block_storage {
                 conn.remove_function("block_migration_quarantined", 3)
@@ -907,10 +908,14 @@ pub struct SqliteRouteStateStore {
     catalog_facts: Mutex<Option<(CatalogFingerprintKey, Vec<CatalogFact>)>>,
     #[cfg(any(test, feature = "test-support"))]
     account_write_transactions: std::sync::Arc<AtomicU64>,
+    #[cfg(any(test, feature = "test-support"))]
+    reader_authorizer: reader_authorizer::HistoryReadWatch,
 }
 
 mod account_writer;
 mod connection_store;
+#[cfg(any(test, feature = "test-support"))]
+mod reader_authorizer;
 pub use account_writer::{AccountCommandError, AccountCommandKind, AccountReply, STATE_DIVERGED};
 mod account_state;
 pub use account_state::{AccountStateBridge, AccountWorkingState, ACCOUNT_STATE_LOAD_PENDING};
@@ -964,6 +969,15 @@ impl SqliteRouteStateStore {
         self.store.with_read(f).map_err(err)
     }
 
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn with_writer_mut_for_test<T>(
+        &self,
+        f: impl FnOnce(&mut Connection) -> rusqlite::Result<T>,
+    ) -> RouteStateResult<T> {
+        let _seeding = crate::block_state::Seeding::begin();
+        self.store.with_conn_mut(f).map_err(err)
+    }
+
     /// The SQL route-state snapshot with its probe clocks evaluated at
     /// `recheck_now`, to compare with the account state's at the same times.
     #[cfg(any(test, feature = "test-support"))]
@@ -989,7 +1003,7 @@ impl SqliteRouteStateStore {
                 .map_err(err)?;
         }
         self.store
-            .with_conn(|connection| connection.busy_handler(handler))
+            .with_conn_mut(|connection| connection.busy_handler(handler))
             .map_err(err)
     }
 

@@ -571,6 +571,7 @@ pub(super) fn step(rig: &Rig, rng: &mut Rng, now: i64) -> &'static str {
                 "account_eligibility",
             ]);
             write(rig, move |conn| {
+                let offset = crate::sql_integer::bind_u64(offset)?;
                 match table {
                     "pool_key_state" => {
                         let key:Option<(String,String)>=conn.query_row("SELECT provider,credential_id FROM pool_key_state ORDER BY rowid LIMIT 1 OFFSET ?1",[offset],|row|Ok((row.get(0)?,row.get(1)?))).optional()?;

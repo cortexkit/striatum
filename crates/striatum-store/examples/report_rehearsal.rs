@@ -1,10 +1,13 @@
-//! Apply routing migrations to an already cloned live-store snapshot, never the live DB.
+//! Apply routing migrations to a disposable duplicate of a cleanly closed
+//! snapshot. The supplied snapshot is never written.
 
 use std::{
     path::Path,
     time::{Instant, SystemTime, UNIX_EPOCH},
 };
-use striatum_store::{dev_descriptor, SqliteRouteStateStore};
+use striatum_store::SqliteRouteStateStore;
+
+mod support;
 
 fn clock_ms() -> i64 {
     SystemTime::now()
@@ -33,16 +36,15 @@ fn schedules(path: &str) -> Vec<(String, String, i64)> {
 }
 
 fn main() {
-    let path = std::env::args().nth(1).expect("cloned snapshot path");
-    assert!(
-        Path::new(&path).is_file(),
-        "rehearsal requires an existing VACUUM INTO copy"
-    );
+    let source = std::env::args_os().nth(1).expect("cloned snapshot path");
+    let scratch = cortexkit_test_support::ScratchDir::new("report-rehearsal");
+    let copy = support::clone_clean_pair(Path::new(&source), scratch.path()).unwrap();
+    let path = copy.to_string_lossy();
+    let descriptor = support::descriptor(&copy, "report-rehearsal").unwrap();
     let before_ms = clock_ms();
     let wal_before = wal_bytes(&path);
     let started = Instant::now();
-    let store =
-        SqliteRouteStateStore::open(&dev_descriptor("report-rehearsal", path.clone())).unwrap();
+    let store = SqliteRouteStateStore::open(&descriptor).unwrap();
     println!("migration wall time: {:?}", started.elapsed());
     println!(
         "WAL bytes before/after migration: {wal_before}/{}",
@@ -83,8 +85,7 @@ fn main() {
         sync_us.iter().sum::<u128>()/sync_us.len() as u128,sync_us[9],sync_us[18],sync_us[19]);
     drop(store);
     let first = schedules(&path);
-    let reopened =
-        SqliteRouteStateStore::open(&dev_descriptor("report-rehearsal", path.clone())).unwrap();
+    let reopened = SqliteRouteStateStore::open(&descriptor).unwrap();
     drop(reopened);
     assert_eq!(
         first,
@@ -93,19 +94,16 @@ fn main() {
     );
     #[cfg(feature = "test-support")]
     {
-        let error = SqliteRouteStateStore::open_at_version_for_test(
-            &dev_descriptor("report-rehearsal", path.clone()),
-            81,
-        )
-        .err()
-        .expect("an older chain must refuse the migrated schema");
+        let error = SqliteRouteStateStore::open_at_version_for_test(&descriptor, 81)
+            .err()
+            .expect("an older chain must refuse the migrated schema");
         assert!(error.to_string().contains("store_ahead"));
         println!("previous-chain guard: {error}");
     }
     #[cfg(not(feature = "test-support"))]
     println!("previous-chain guard skipped: rerun with --features test-support");
     let conn =
-        rusqlite::Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+        rusqlite::Connection::open_with_flags(&copy, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
             .unwrap();
     let mut retired = conn
         .prepare("SELECT kind,COUNT(*) FROM fence_retired_origin GROUP BY kind ORDER BY kind")

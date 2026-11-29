@@ -1,8 +1,11 @@
-//! Rehearse the sparse observation-backoff index on an already cloned snapshot.
+//! Rehearse the sparse observation-backoff index on a disposable duplicate of
+//! a cleanly closed snapshot. The supplied snapshot is never written.
 
 use rusqlite::{params, Connection, OpenFlags, StatementStatus};
 use std::time::Instant;
-use striatum_store::{dev_descriptor, SqliteRouteStateStore, OBSERVATION_BACKOFFS_SQL};
+use striatum_store::{SqliteRouteStateStore, OBSERVATION_BACKOFFS_SQL};
+
+mod support;
 
 fn read_plan(conn: &Connection, now: i64, label: &str) -> Vec<String> {
     let cutoff = now.saturating_sub(24 * 60 * 60_000);
@@ -51,7 +54,9 @@ fn read_plan(conn: &Connection, now: i64, label: &str) -> Vec<String> {
 }
 
 fn main() {
-    let path = std::env::args().nth(1).expect("cloned snapshot path");
+    let source = std::env::args_os().nth(1).expect("cloned snapshot path");
+    let scratch = cortexkit_test_support::ScratchDir::new("backoff-rehearsal");
+    let path = support::clone_clean_pair(std::path::Path::new(&source), scratch.path()).unwrap();
     let conn = Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
     let now: i64 = conn
         .query_row(
@@ -63,7 +68,9 @@ fn main() {
     read_plan(&conn, now, "before");
     drop(conn);
     let started = Instant::now();
-    let store = SqliteRouteStateStore::open(&dev_descriptor("backoff-rehearsal", &path)).unwrap();
+    let store =
+        SqliteRouteStateStore::open(&support::descriptor(&path, "backoff-rehearsal").unwrap())
+            .unwrap();
     println!("migration wall time: {:?}", started.elapsed());
     drop(store);
     let conn = Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();

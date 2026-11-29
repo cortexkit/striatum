@@ -4237,7 +4237,9 @@ fn sync_and_register_decided_on_the_state_equal_sql_over_generated_writes() {
                 .store
                 .with_reader_for_test(|conn| {
                     conn.query_row("SELECT count(*) FROM retirement_tombstone", [], |r| {
-                        r.get::<_, usize>(0)
+                        let count: i64 = r.get(0)?;
+                        usize::try_from(count)
+                            .map_err(|_| rusqlite::Error::IntegralValueOutOfRange(0, count))
                     })
                 })
                 .unwrap()

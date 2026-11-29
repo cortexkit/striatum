@@ -3,6 +3,7 @@
 //! agree on when the stored facts have changed.
 
 use super::*;
+use crate::sql_integer::{bind_u64, get_optional_u64};
 use striatum_core::model_facts::{SpeedTwin, SpeedTwinMode};
 
 /// One catalog row served to read-only consumers. `excluded` stays separate from
@@ -136,7 +137,7 @@ fn calculate_catalog_fingerprint(connection: &Connection) -> rusqlite::Result<St
             eq: scores.eq,
             speed: scores.speed,
             context_window: row.get(7)?,
-            max_output_tokens: row.get(8)?,
+            max_output_tokens: get_optional_u64(row, 8)?,
             cost_tier: row.get(9)?,
             cost_per_mtok_out: row.get(10)?,
             input_rate: row.get(11)?,
@@ -386,7 +387,7 @@ pub(super) fn row_to_fact(row: &Row<'_>) -> rusqlite::Result<ModelFact> {
         family: row.get::<_, Option<String>>("family")?,
         scores,
         context_window: row.get::<_, Option<f64>>("context_window")?,
-        max_output_tokens: row.get::<_, Option<u64>>("max_output_tokens")?,
+        max_output_tokens: get_optional_u64(row, "max_output_tokens")?,
         cost_tier: row.get::<_, Option<f64>>("cost_tier")?,
         cost_per_m_tok_out: row.get::<_, Option<f64>>("cost_per_mtok_out")?,
         input_rate: row.get::<_, Option<f64>>("input_rate")?,
@@ -1308,7 +1309,7 @@ impl crate::AccountTx<'_> {
                                 fact.model_id,
                                 scores_json,
                                 fact.context_window,
-                                fact.max_output_tokens,
+                                fact.max_output_tokens.map(bind_u64).transpose()?,
                                 fact.cost_tier,
                                 fact.cost_per_mtok_out,
                                 fact.input_rate,
@@ -1383,7 +1384,7 @@ impl crate::AccountTx<'_> {
                              WHERE provider_id = ?14 AND model_id = ?15",
                             params![
                                 fact.context_window,
-                                fact.max_output_tokens,
+                                fact.max_output_tokens.map(bind_u64).transpose()?,
                                 fact.cost_tier,
                                 fact.cost_per_mtok_out,
                                 fact.input_rate,
@@ -1531,7 +1532,7 @@ impl crate::AccountTx<'_> {
                          },
                          scores_json,
                          fact.context_window,
-                        fact.max_output_tokens,
+                        fact.max_output_tokens.map(bind_u64).transpose()?,
                         fact.cost_tier,
                         fact.cost_per_m_tok_out,
                         fact.input_rate,

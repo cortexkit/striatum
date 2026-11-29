@@ -432,11 +432,13 @@ impl BlockReadTrace {
                 sink.lock().unwrap().push((kind, table.to_owned(), inner));
             }
             rusqlite::hooks::Authorization::Allow
-        }));
+        }))
+        .expect("install SQL classifier authorizer");
         let prepared = conn.prepare(sql).map(drop);
         conn.authorizer(
             None::<fn(rusqlite::hooks::AuthContext<'_>) -> rusqlite::hooks::Authorization>,
-        );
+        )
+        .expect("clear SQL classifier authorizer");
         let triggers: Vec<String> = conn
             .prepare("SELECT name FROM sqlite_master WHERE type='trigger' UNION SELECT name FROM sqlite_temp_master WHERE type='trigger'")
             .and_then(|mut statement| {

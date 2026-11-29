@@ -86,15 +86,14 @@ fn selection_catalog_and_speed_reads_only_take_the_writer_for_the_change_key() {
     let writer_steps = Arc::new(AtomicU64::new(0));
     let steps = Arc::clone(&writer_steps);
     store
-        .with_writer_for_test(|conn| {
+        .with_writer_mut_for_test(|conn| {
             conn.progress_handler(
                 1,
                 Some(move || {
                     steps.fetch_add(1, Ordering::Relaxed);
                     false
                 }),
-            );
-            Ok(())
+            )
         })
         .unwrap();
     let mut previous = None;
@@ -119,10 +118,7 @@ fn selection_catalog_and_speed_reads_only_take_the_writer_for_the_change_key() {
         previous = Some(snapshot);
     }
     store
-        .with_writer_for_test(|conn| {
-            conn.progress_handler(0, None::<fn() -> bool>);
-            Ok(())
-        })
+        .with_writer_mut_for_test(|conn| conn.progress_handler(0, None::<fn() -> bool>))
         .unwrap();
 }
 
@@ -137,15 +133,14 @@ fn shared_reasoning_catalog_uses_only_the_writer_local_key_check() {
     let writer_steps = Arc::new(AtomicU64::new(0));
     let counter = writer_steps.clone();
     store
-        .with_writer_for_test(|conn| {
+        .with_writer_mut_for_test(|conn| {
             conn.progress_handler(
                 1,
                 Some(move || {
                     counter.fetch_add(1, Ordering::Relaxed);
                     false
                 }),
-            );
-            Ok(())
+            )
         })
         .unwrap();
     let expected = striatum_store::read_reasoning_catalog_offline(&dir.join("store.db")).unwrap();
@@ -175,15 +170,14 @@ fn catalog_inventory_cache_uses_only_the_writer_local_key_check() {
     let writer_steps = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
     let steps = writer_steps.clone();
     store
-        .with_writer_for_test(|conn| {
+        .with_writer_mut_for_test(|conn| {
             conn.progress_handler(
                 1,
                 Some(move || {
                     steps.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     false
                 }),
-            );
-            Ok(())
+            )
         })
         .unwrap();
     for expected_acquisitions in [2, 1] {
@@ -206,10 +200,7 @@ fn catalog_inventory_cache_uses_only_the_writer_local_key_check() {
         );
     }
     store
-        .with_writer_for_test(|conn| {
-            conn.progress_handler(0, None::<fn() -> bool>);
-            Ok(())
-        })
+        .with_writer_mut_for_test(|conn| conn.progress_handler(0, None::<fn() -> bool>))
         .unwrap();
     let key = route_key(&store.get_catalog_facts().unwrap()[0].fact);
     for external in [false, true] {

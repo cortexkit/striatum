@@ -98,6 +98,8 @@ def inventory(connection):
         "user_version": pragma(connection, "user_version"),
         "row_counts": counts,
         "schema": schema,
+        "owner_rows": connection.execute("SELECT * FROM cortexkit_owner ORDER BY id").fetchall()
+        if "cortexkit_owner" in counts else None,
     }
 
 
@@ -209,7 +211,7 @@ def main():
                     print(f"WARNING: {len(violations)} foreign_key_check rows, identical in the source", flush=True)
                 after = inventory(connection)
                 summary("Compacted", after, compacted.stat().st_size)
-                for key in ("row_counts", "schema", "user_version", "page_size"):
+                for key in ("row_counts", "schema", "user_version", "page_size", "owner_rows"):
                     if after[key] != before[key]:
                         raise RuntimeError(f"the copy's {key} differs from the source")
                 if after["page_count"] >= before["page_count"]:

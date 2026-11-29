@@ -29,12 +29,12 @@ cortexkit-role-routing = "=0.8.0"
 cortexkit-role-classifier = "=0.6.0"
 cortexkit-role-routing-conformance = "=0.11.0"
 subc-jsonc = "0.1.1"
-cortexkit-store = "=0.2.4"
+cortexkit-store = "0.5.1"
 cortexkit-store-types = "=0.2.2"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["float_roundtrip"] }
 tracing = "0.1"
-rusqlite = { version = "0.32", features = ["bundled"] }
+rusqlite = { version = "0.43", features = ["bundled"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "sync", "time"] }
 async-nats = { version = "0.50", default-features = false }
 async-trait = "0.1"

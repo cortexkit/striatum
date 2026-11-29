@@ -46,6 +46,35 @@ class SplitStateHistoryTest(unittest.TestCase):
         path.chmod(0o700)
         return path
 
+    def owner_rows(self, path):
+        with closing(sqlite3.connect(path.as_uri() + '?mode=ro&immutable=1', uri=True)) as db:
+            if not db.execute("SELECT 1 FROM sqlite_schema WHERE name='cortexkit_owner'").fetchone():
+                return None
+            return db.execute('SELECT * FROM cortexkit_owner ORDER BY id').fetchall()
+
+    def test_unowned_split_leaves_first_claim_to_the_module(self):
+        # New fixture setup uses the writer API; remove its metadata to model
+        # a v97 input written before ownership was introduced.
+        with closing(sqlite3.connect(self.state)) as db, db:
+            db.execute('DROP TABLE cortexkit_owner')
+        result = self.run_script()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIsNone(self.owner_rows(self.state))
+        self.assertIsNone(self.owner_rows(self.archive))
+        claimed = subprocess.run([self.verifier, '--claim-test-fixture', self.state,
+                                  'striatum', 'runtime-namespace'], text=True, capture_output=True)
+        self.assertEqual(claimed.returncode, 0, claimed.stdout + claimed.stderr)
+        self.assertEqual(self.owner_rows(self.state), [(1, 'striatum', 'runtime-namespace')])
+        self.assertEqual(self.owner_rows(self.archive), [(1, 'striatum-history-history.db', 'route_history')])
+
+    def test_owned_split_preserves_the_input_owner(self):
+        expected = [(1, 'split-verifier-fixture', 'route_state')]
+        self.assertEqual(self.owner_rows(self.state), expected)
+        result = self.run_script()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(self.owner_rows(self.state), expected)
+        self.assertIsNone(self.owner_rows(self.archive))
+
     def test_places_whole_tables_and_seeds_the_watermark(self):
         before, inode = digest(self.state), self.state.stat().st_ino
         result = self.run_script()

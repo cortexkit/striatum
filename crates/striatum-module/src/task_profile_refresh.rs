@@ -465,7 +465,7 @@ mod tests {
             tx.execute(
                 "INSERT INTO cpu_models VALUES(?1,?2,?3,?4,?5)",
                 rusqlite::params![
-                    n,
+                    i64::try_from(n).unwrap(),
                     fact.provider_id,
                     fact.model_id,
                     fact.variant,

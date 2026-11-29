@@ -1045,7 +1045,7 @@ impl AccountTx<'_> {
             crate::writer_entry_trace::enter("account_tx::account_selection::pin_has_started");
         self.conn.query_row(
             "SELECT EXISTS(SELECT 1 FROM account_admission WHERE principal=?1 AND conversation_hash=?2 AND provider=?3 AND pin_id=?4 AND pin_generation=?5 AND started_at IS NOT NULL)",
-            params![affinity.principal, affinity.conversation_hash, affinity.provider, affinity.pin_id, affinity.pin_generation],
+            params![affinity.principal, affinity.conversation_hash, affinity.provider, affinity.pin_id, crate::sql_integer::bind_u64(affinity.pin_generation).map_err(err)?],
             |row| row.get(0),
         ).map_err(err)
     }
@@ -2111,7 +2111,7 @@ impl AccountTx<'_> {
         self.conn.query_row(
             "SELECT EXISTS(SELECT 1 FROM account_admission WHERE pin_id=?1 AND pin_generation=?2
              AND state IN ('reserved', 'started', 'expired'))",
-            params![pin, generation], |row| row.get(0),
+            params![pin, crate::sql_integer::bind_u64(generation).map_err(err)?], |row| row.get(0),
         ).map_err(err)
     }
 

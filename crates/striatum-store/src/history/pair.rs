@@ -128,7 +128,7 @@ fn validate_archive(
 
 fn archive_has_no_rows(conn: &Connection) -> rusqlite::Result<bool> {
     let mut statement = conn.prepare("SELECT name FROM main.sqlite_schema WHERE type='table'
-        AND name NOT GLOB 'sqlite_*' AND name NOT IN ('history_binding','cortexkit_schema_version')")?;
+        AND name NOT GLOB 'sqlite_*' AND name NOT IN ('history_binding','cortexkit_schema_version','cortexkit_owner')")?;
     for name in statement.query_map([], |r| r.get::<_, String>(0))? {
         let table = name?.replace('"', "\"\"");
         if conn.query_row(
@@ -209,7 +209,7 @@ pub(crate) fn migrate_split(
     identity: String,
 ) -> RouteStateResult<()> {
     store
-        .with_conn(|conn| {
+        .with_conn_mut(|conn| {
             conn.create_scalar_function(
                 "history_split_identity",
                 0,
@@ -219,7 +219,7 @@ pub(crate) fn migrate_split(
         })
         .map_err(err)?;
     let outcome = migrate_route_state(store, migrations);
-    let cleanup = store.with_conn(|conn| conn.remove_function("history_split_identity", 0));
+    let cleanup = store.with_conn_mut(|conn| conn.remove_function("history_split_identity", 0));
     outcome?;
     cleanup.map_err(err)
 }

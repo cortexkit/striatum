@@ -22,6 +22,8 @@ ROOT = Path(sys.argv[1])
 MIGRATIONS = ROOT / 'crates/striatum-store'
 HISTORY_TABLES = (MIGRATIONS / 'history-migrations/tables.txt').read_text().splitlines()
 STATE_VERSION = 97
+SPLIT_VERSION = 98
+FINAL_STATE_VERSION = 104
 
 
 def quote(name):
@@ -56,7 +58,22 @@ def counts(connection):
         "SELECT name FROM sqlite_schema WHERE type='table' AND name NOT LIKE 'sqlite_%'"
     )
     return {name: connection.execute(f'SELECT count(*) FROM {quote(name)}').fetchone()[0]
-            for (name,) in tables}
+             for (name,) in tables}
+
+
+def owner_rows(db):
+    if not db.execute("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='cortexkit_owner'").fetchone():
+        return None
+    return db.execute('SELECT * FROM cortexkit_owner ORDER BY id').fetchall()
+
+
+def apply_migration(db, namespace, version, sql):
+    # sqlite3.executescript issues an implicit COMMIT before the script. Open the
+    # transaction inside it so the migration and ledger row still commit together.
+    db.executescript('BEGIN IMMEDIATE;\n' + sql)
+    db.execute('INSERT INTO cortexkit_schema_version (namespace,version,applied_at_unix) VALUES (?,?,?)',
+               (namespace, version, int(time.time())))
+    db.commit()
 
 
 def check_integrity(path):
@@ -70,8 +87,11 @@ def check_integrity(path):
 
 def copy_history(original, history, split_identity):
     history.touch(mode=0o600, exist_ok=False)
-    with connect(history) as db:
-        db.executescript((MIGRATIONS / 'history-migrations/001_split_baseline.sql').read_text())
+    with closing(connect(history)) as db, db:
+        db.execute('CREATE TABLE cortexkit_schema_version (namespace TEXT NOT NULL, '
+                   'version INTEGER NOT NULL, applied_at_unix INTEGER NOT NULL, '
+                   'PRIMARY KEY (namespace, version))')
+        apply_migration(db, 'route_history', 1, (MIGRATIONS / 'history-migrations/001_split_baseline.sql').read_text())
         db.execute('INSERT INTO history_binding VALUES (1, ?, 0)', (split_identity,))
         db.execute('ATTACH DATABASE ? AS source', (original.as_uri() + '?mode=ro&immutable=1',))
         for name in HISTORY_TABLES:
@@ -92,7 +112,7 @@ def stage_state(original, state, history, compact, split_identity):
     with closing(connect(state)) as db, db:
         db.execute('PRAGMA journal_mode=DELETE')
         db.create_function('history_split_identity', 0, lambda: split_identity, deterministic=True)
-        db.executescript((MIGRATIONS / 'migrations/098_history_outbox.sql').read_text())
+        apply_migration(db, 'route_state', SPLIT_VERSION, (MIGRATIONS / 'migrations/098_history_outbox.sql').read_text())
         db.execute('ATTACH DATABASE ? AS archive', (history.as_uri() + '?mode=ro&immutable=1',))
         db.execute('''INSERT INTO quota_reading_moved
                       SELECT account_key, window_key, max(observed_at)
@@ -171,6 +191,7 @@ def main(args):
         require(free_bytes >= required_bytes,
                 f'insufficient free space for split: need about {required_bytes} bytes (scratch state, compact state, and history), have {free_bytes}')
         expected = counts(db)
+        original_owner = owner_rows(db)
     require(set(HISTORY_TABLES) <= expected.keys(), 'missing history-assigned table in original')
 
     with tempfile.TemporaryDirectory(prefix='.split-state-history-', dir=original.parent) as work:
@@ -187,17 +208,23 @@ def main(args):
         state_counts = check_integrity(state_stage)
         history_counts = check_integrity(history_stage)
         state_expected = {name: n for name, n in expected.items() if name not in HISTORY_TABLES}
+        state_expected['cortexkit_schema_version'] += 1
         state_expected.update(pending_account_hold=0, pending_quota_reading_log=0, history_layout=1)
         # This is new state, derived from the shipped history rows rather than copied.
         state_counts.pop('quota_reading_moved')
         require(state_counts == state_expected, 'state table inventory or row-count parity failed')
-        require(history_counts == {**{name: expected[name] for name in HISTORY_TABLES}, 'history_binding': 1},
+        require(history_counts == {**{name: expected[name] for name in HISTORY_TABLES},
+                                   'history_binding': 1, 'cortexkit_schema_version': 1},
                 'history table inventory or row-count parity failed')
         print(f'row-count parity: {len(expected)} tables; {sum(expected.values())} rows', flush=True)
+        with closing(connect(state_stage)) as db, db:
+            for version in range(SPLIT_VERSION + 1, FINAL_STATE_VERSION + 1):
+                migration, = (MIGRATIONS / 'migrations').glob(f'{version:03d}_*.sql')
+                apply_migration(db, 'route_state', version, migration.read_text())
         subprocess.run([args.verifier, str(original), str(state_stage), str(args.now_ms)], check=True)
 
         for path, namespace, expected_version, binding_table in (
-            (state_stage, 'route_state', 104, 'history_layout'),
+            (state_stage, 'route_state', FINAL_STATE_VERSION, 'history_layout'),
             (history_stage, 'route_history', 1, 'history_binding'),
         ):
             identity(path)
@@ -205,6 +232,8 @@ def main(args):
             with closing(connect(path, read_only=True)) as conn:
                 version = conn.execute('SELECT max(version) FROM cortexkit_schema_version WHERE namespace=?', (namespace,)).fetchone()[0]
                 binding = conn.execute(f'SELECT split_identity, move_generation FROM {binding_table} WHERE singleton=1').fetchone()
+                require(owner_rows(conn) == (original_owner if path == state_stage else None),
+                        f'owner changed during split of {path.name}')
             require(binding == (split_identity, 0), f'verifier did not preserve initial split identity and generation in {path.name}')
             require(version == expected_version, f'verifier did not persist {namespace} version {expected_version}: {version}')
             sync(path)

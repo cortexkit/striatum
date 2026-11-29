@@ -610,7 +610,7 @@ mod wall_generation_tests {
                     lease_counts(conn, "p", 101, Some("excluded"))?,
                     [("key".into(), 1)]
                 );
-                let total: usize =
+                let total: i64 =
                     conn.query_row("SELECT count(*) FROM pool_key_lease", [], |row| row.get(0))?;
                 assert_eq!(total, 100_004, "the upgrade must preserve lease history");
                 let plan = conn

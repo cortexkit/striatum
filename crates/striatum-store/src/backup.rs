@@ -198,6 +198,7 @@ pub const BACKUP_REQUIRED_TABLES: &[(&str, &str)] = &[
          admission is decided again",
     ),
     ("cortexkit_schema_version", "migration ledger"),
+    ("cortexkit_owner", "store writer ownership"),
 ];
 
 /// Archival relations backed up from `history.db` rather than the state file.
@@ -221,6 +222,7 @@ pub const BACKUP_HISTORY_REQUIRED_TABLES: &[(&str, &str)] = &[
     ("fence_retired_origin", "frozen retirement audit evidence retained for migration parity and backup verification"),
     ("history_binding", "pairs the archive with state and records its last committed move"),
     ("cortexkit_schema_version", "history migration ledger"),
+    ("cortexkit_owner", "history writer ownership"),
 ];
 
 /// Archive tables that may be restored empty.

@@ -85,7 +85,8 @@ fn decisions(harness: &Harness) -> usize {
     Connection::open(harness.store_path())
         .unwrap()
         .query_row("SELECT count(*) FROM model_route_decisions", [], |row| {
-            row.get(0)
+            let count: i64 = row.get(0)?;
+            Ok(usize::try_from(count).unwrap())
         })
         .unwrap()
 }
