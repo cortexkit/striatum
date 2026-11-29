@@ -1,13 +1,13 @@
 //! Quota-pool identities, the blocks keyed by them, and the account class
 //! frozen at selection.
 //!
-//! A pool key is (window length in minutes, model scope, pool name). The only
-//! cross-source equivalences are the unnamed keys: a report's `five_hour` and
+//! A pool key is (window length in minutes, model scope, pool name). For
+//! aggregate windows, a report's `five_hour` and
 //! `seven_day`, a header's `5h` and `7d`, and a reading's aggregate window of
 //! 300 or 10080 minutes all key as `(300 | 10080, every model, no name)`.
-//! A report naming its model family's producer scope keys as an unnamed family
-//! window, like the corresponding reading. Named pools remain distinct when
-//! their names differ, even at equal length and scope.
+//! A recognized scoped reading identifies its pool by family and length, even
+//! if the report labels it differently. Other named pools remain distinct
+//! when their names differ, even at equal length and scope.
 //!
 //! A block is keyed by (account, pool key); a block with no pool key covers
 //! the whole account and carries a recovery set. Readings are ordered by their
@@ -95,7 +95,8 @@ impl PoolScope {
     }
 }
 
-/// A named pool remains distinct from every other name, even at equal length.
+/// The recorded pool identity; scoped readings can identify a family window
+/// without the report's label.
 /// `None` for the length means unknown, not an aggregate of known windows.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct PoolKey {
@@ -193,16 +194,20 @@ impl PoolKey {
             }
     }
 
-    /// Whether the reading window `reported` speaks for this key. A named key
-    /// is matched by name and scope, and by length only when the key states
-    /// one. An unnamed key of known length is matched by length and scope. An
-    /// unnamed key of unknown length, as migrated family fences are, is
-    /// matched by every window whose scope shares a model with it.
+    /// Whether the reading window `reported` speaks for this key. A recognized
+    /// scoped window names its family directly, so it can match a labeled block
+    /// on that family and length (if known). Other named windows match by exact
+    /// name and covering scope. Unnamed keys with known length match by length
+    /// and covering scope; unnamed, unknown-length legacy keys match by scope
+    /// overlap.
     fn matched_by(&self, reported: &PoolKey) -> bool {
         match (&self.name, self.window_minutes) {
             (Some(name), minutes) => {
-                reported.name.as_ref() == Some(name)
-                    && reported.scope.covers(&self.scope)
+                let scoped = reported.name.is_none()
+                    && matches!(reported.scope, PoolScope::Family(_))
+                    && reported.scope == self.scope;
+                (scoped
+                    || (reported.name.as_ref() == Some(name) && reported.scope.covers(&self.scope)))
                     && minutes.is_none_or(|m| reported.window_minutes == Some(m))
             }
             (None, Some(minutes)) => {

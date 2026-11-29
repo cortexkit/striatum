@@ -9,6 +9,7 @@ const A: &str = "00000000-0000-4000-8000-00000000000a";
 const B: &str = "00000000-0000-4000-8000-00000000000b";
 const A_CREDENTIAL: &str = "oauth:anthropic";
 const B_CREDENTIAL: &str = "oauth:anthropic:second";
+const HEADER_POOL: &str = "seven_day_overage_included";
 const AT: i64 = 1_795_700_000_000;
 const READING_RESET: i64 = 1_795_789_000_000;
 const START: &[u8] =
@@ -18,6 +19,11 @@ const LIMIT: &[u8] =
 
 async fn setup() -> (Arc<Harness>, Route) {
     let harness = Harness::new("relayed-fable-limit");
+    let runner = setup_runner(&harness, RUNNER).await;
+    (harness, runner)
+}
+
+async fn setup_runner(harness: &Arc<Harness>, runner: &str) -> Route {
     let facts = [FABLE, OPUS].map(|model| {
         let mut fact = super::super::account_classes_tests::account_fact("anthropic");
         fact.model_id = model.into();
@@ -29,7 +35,7 @@ async fn setup() -> (Arc<Harness>, Route) {
     });
     harness.install_facts(&facts);
     for fact in &facts {
-        super::super::account_classes_tests::catalog_fact(&harness, fact);
+        super::super::account_classes_tests::catalog_fact(harness, fact);
     }
     let mut credentials = crate::broca_credentials::BrocaCredentials::default();
     credentials.apply_listing(
@@ -61,15 +67,18 @@ async fn setup() -> (Arc<Harness>, Route) {
     harness.set_credentials(credentials);
     harness.edit_config(|config| {
         config["providers"]["anthropic"]["subscription"] = json!(true);
-        config["runners"] = json!([{"module":RUNNER,"via_vault":true}]);
+        config["runners"] = json!([{"module":runner,"via_vault":true}]);
     });
-    let runner = harness.bind(reserved(RUNNER), None).await;
-    (harness, runner)
+    harness.bind(reserved(runner), None).await
 }
 
 fn readings(fetched_at: i64, a_fable_used: f64) {
-    let entries = [(A, 64.0, a_fable_used), (B, 25.0, 15.0)].map(|(account, weekly, fable)| {
-        json!({
+    publish_readings(fetched_at, a_fable_used, 15.0, false);
+}
+
+fn publish_readings(fetched_at: i64, a_fable: f64, b_fable: f64, explicit_scope: bool) {
+    let entries = [(A, 64.0, a_fable), (B, 25.0, b_fable)].map(|(account, weekly, fable)| {
+        let mut reading = json!({
             "provider":"claude", "apiProvider":"anthropic", "account":account,
             "source":"vault", "fetchedAt":crate::account_selection::rfc3339(fetched_at),
             "usage": {
@@ -80,7 +89,11 @@ fn readings(fetched_at: i64, a_fable_used: f64) {
                     "resetsAt":crate::account_selection::rfc3339(READING_RESET)
                 }}]
             }
-        })
+        });
+        if explicit_scope {
+            reading["usage"]["extraRateWindows"][0]["window"]["modelScope"] = json!("subset");
+        }
+        reading
     });
     crate::account_quota::apply_provider_reply(
         &mut crate::ACCOUNT_QUOTA.get().unwrap().lock().unwrap(),
@@ -98,11 +111,28 @@ async fn admit(
     model: &str,
     only_a: bool,
 ) -> (FrameType, Value) {
+    admit_with_pair(
+        runner,
+        id,
+        session,
+        model,
+        only_a.then_some((A, A_CREDENTIAL)),
+    )
+    .await
+}
+
+async fn admit_with_pair(
+    runner: &Route,
+    id: &str,
+    session: &str,
+    model: &str,
+    pair: Option<(&str, &str)>,
+) -> (FrameType, Value) {
     let mut body = json!({"provider":"anthropic", "model":model, "conversation_key":session,
         "admission_id":id, "hold_wait_max_s":0});
-    if only_a {
-        body["candidates"] = json!({"view_digest":"a-only",
-            "accounts":[{"account_id":A,"credential_id":A_CREDENTIAL}]});
+    if let Some((account, credential)) = pair {
+        body["candidates"] = json!({"view_digest":if account == A { "a-only" } else { "b-only" },
+            "accounts":[{"account_id":account,"credential_id":credential}]});
     }
     runner.call("route.account_for", &body).await
 }
@@ -203,4 +233,123 @@ async fn relayed_fable_limit_with_header_clears_on_fresh_insula_reading() {
 #[tokio::test]
 async fn relayed_fable_limit_without_header_clears_on_fresh_insula_reading() {
     exercise_relayed_fable_limit(false).await;
+}
+
+async fn report_header_limit(runner: &Route, pair: (&str, &str), admission: &str) {
+    let admitted = result(admit_with_pair(runner, admission, admission, FABLE, Some(pair)).await);
+    assert_eq!(admitted["account"]["account_id"], pair.0);
+    result(
+        runner
+            .call(
+                "route.account_observe",
+                &json!({"event_id":format!("limit-{admission}"), "kind":"account_limit_exhausted",
+                    "admission_id":admission, "served_account_id":pair.0, "pool":HEADER_POOL,
+                    "resets_at_ms":READING_RESET, "resets_at_source":"header"}),
+            )
+            .await,
+    );
+}
+
+fn header_fences(harness: &Harness) -> Vec<striatum_store::AccountPoolFenceRow> {
+    harness
+        .store()
+        .account_read(|tx| tx.active_pool_fences("anthropic"))
+        .unwrap()
+}
+
+fn assert_header_key(fence: &striatum_store::AccountPoolFenceRow) {
+    assert_eq!(
+        serde_json::to_value(fence.pool_key.as_ref().unwrap()).unwrap(),
+        json!({"window_minutes":null,"scope":{"kind":"family","value":"fable"},"name":HEADER_POOL}),
+    );
+}
+
+#[tokio::test]
+async fn header_named_fable_limit_clears_only_on_fable_headroom() {
+    let _clock = crate::InjectedClock::set(AT as u64);
+    let harness = Harness::new("header-named-fable-limit");
+    let runner = setup_runner(&harness, "broca").await;
+    publish_readings(AT, 45.0, 45.0, true);
+    report_header_limit(&runner, (A, A_CREDENTIAL), "limit-a").await;
+    report_header_limit(&runner, (B, B_CREDENTIAL), "limit-b").await;
+    let fences = header_fences(&harness);
+    assert_eq!(fences.len(), 2);
+    fences.iter().for_each(assert_header_key);
+
+    let later = AT + 60_000;
+    let _later = crate::InjectedClock::set(later as u64);
+    publish_readings(later, 1.0, 100.0, true);
+    let admitted = admit(&runner, "fable-headroom", "fable-headroom", FABLE, false).await;
+    assert_eq!(admitted.0, FrameType::Response, "{}", admitted.1);
+    assert_eq!(admitted.1["result"]["account"]["account_id"], A);
+    let still_full = admit_with_pair(
+        &runner,
+        "fable-full",
+        "fable-full",
+        FABLE,
+        Some((B, B_CREDENTIAL)),
+    )
+    .await;
+    assert_eq!(still_full.0, FrameType::Error, "{}", still_full.1);
+    assert_eq!(still_full.1["code"], "account_pool_exhausted");
+    let fences = header_fences(&harness);
+    assert_eq!(fences.len(), 1);
+    assert_eq!(fences[0].evidence.account_id, B);
+}
+
+#[tokio::test]
+async fn header_named_fable_limit_heals_after_store_reload() {
+    let _clock = crate::InjectedClock::set(AT as u64);
+    let harness = Harness::new("seed-header-named-fable-limit");
+    let runner = setup_runner(&harness, "broca").await;
+    publish_readings(AT, 45.0, 45.0, true);
+    report_header_limit(&runner, (A, A_CREDENTIAL), "before-reload").await;
+
+    let snapshot = cortexkit_test_support::ScratchDir::new("header-named-fable-snapshot");
+    for file in ["store.db", "history.db"] {
+        rusqlite::Connection::open(harness.store_path().with_file_name(file))
+            .unwrap()
+            .execute("VACUUM INTO ?1", [snapshot.join(file).to_str().unwrap()])
+            .unwrap();
+    }
+    drop(runner);
+    drop(harness);
+    let reloaded = Harness::from_template("reload-header-named-fable", &snapshot.join("store.db"));
+    let fences = header_fences(&reloaded);
+    assert_eq!(fences.len(), 1);
+    assert_header_key(&fences[0]);
+    let later = AT + 60_000;
+    let _later = crate::InjectedClock::set(later as u64);
+    let runner = setup_runner(&reloaded, "broca").await;
+    publish_readings(later, 1.0, 100.0, true);
+    let admitted = admit(&runner, "after-reload", "after-reload", FABLE, true).await;
+    assert_eq!(admitted.0, FrameType::Response, "{}", admitted.1);
+    assert_eq!(admitted.1["result"]["account"]["account_id"], A);
+    assert!(header_fences(&reloaded).is_empty());
+}
+
+#[tokio::test]
+async fn header_named_fable_limits_retry_no_later_than_fifteen_minutes() {
+    let _clock = crate::InjectedClock::set(AT as u64);
+    let harness = Harness::new("header-named-fable-retry");
+    let runner = setup_runner(&harness, "broca").await;
+    publish_readings(AT, 45.0, 45.0, true);
+    report_header_limit(&runner, (A, A_CREDENTIAL), "limit-a").await;
+    report_header_limit(&runner, (B, B_CREDENTIAL), "limit-b").await;
+
+    let later = AT + 60_000;
+    let _later = crate::InjectedClock::set(later as u64);
+    publish_readings(later, 100.0, 100.0, true);
+    let refused = admit(&runner, "no-fable-room", "no-fable-room", FABLE, true).await;
+    assert_eq!(refused.0, FrameType::Error, "{}", refused.1);
+    assert_eq!(refused.1["code"], "account_pool_exhausted");
+    let detail = &refused.1["detail"];
+    assert!(detail["exclusions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|row| row["account_id"] == B && row["reason"] == "not_in_runner_candidates"));
+    let reset = detail["reset_at_ms"].as_i64().expect("timed quota refusal");
+    assert!((later..=later + 900_000).contains(&reset), "{}", refused.1);
+    assert_eq!(detail["retry_after_s"], (reset - later + 999) / 1000);
 }
