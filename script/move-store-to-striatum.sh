@@ -82,6 +82,12 @@ def connect(path, mode):
     return sqlite3.connect(path.as_uri() + f"?mode={mode}", uri=True, timeout=0)
 
 
+def owner_rows(connection):
+    if not connection.execute("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='cortexkit_owner'").fetchone():
+        return None
+    return [list(row) for row in connection.execute("SELECT * FROM cortexkit_owner ORDER BY id")]
+
+
 def file_inventory(directory):
     result = {}
     def refuse_unreadable(error):
@@ -207,6 +213,8 @@ def verify_full(backup, base, dry_run):
         # Neither the running store nor the retired source is opened here.
         connection = connect(database, "rw")
         try:
+            if "owner_rows" in record and owner_rows(connection) != record["owner_rows"]:
+                raise RuntimeError("backup clone's store owner differs from the source")
             with timed("count rows in offline clone"):
                 report["row_counts"] = counts(connection)
                 print("Clone row counts: " + json.dumps(report["row_counts"], sort_keys=True))
@@ -298,6 +306,17 @@ def main():
             print("DRY RUN: no files changed; the module, not this script, writes the new engram catalog at startup")
             return 0
 
+        # Read any committed WAL too, but avoid creating sidecars on a clean store.
+        source = old / "store.db"
+        mode = "ro" if source.with_name("store.db-wal").exists() else "ro&immutable=1"
+        connection = connect(source, mode)
+        try:
+            source_owner = owner_rows(connection)
+        finally:
+            connection.close()
+        if source_owner:
+            raise RuntimeError("this move is only for stores from before ownership existed; the source already records a store owner")
+
         with timed("checkpoint WAL (TRUNCATE)"):
             connection = connect(old / "store.db", "rw")
             try:
@@ -324,7 +343,7 @@ def main():
         with timed("record backup manifest"):
             write_json_exclusive(Path(str(backup) + ".manifest.json"), {
                 "backup_mode": args.backup_mode, "backup_path": str(backup.resolve()),
-                "source_store": source_identity, "files": inventory,
+                "source_store": source_identity, "files": inventory, "owner_rows": source_owner,
             })
         restore_instructions(base, old, new, backup, args.backup_mode)
         with timed("recheck stopped modules, conflicts and source identity"):

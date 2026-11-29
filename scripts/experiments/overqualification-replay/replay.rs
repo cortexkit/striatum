@@ -40,7 +40,9 @@ use striatum_core::{
     SelectModelRouteInput, COST_REFERENCE_PER_MTOK, DEFAULT_ROUTING_CONFIG,
     OBJECTIVE_WEIGHT_QUOTA, RELATIVE_SHORTLIST_DELTA,
 };
-use striatum_store::{dev_descriptor, SqliteRouteStateStore};
+use striatum_store::SqliteRouteStateStore;
+
+mod support;
 use serde_json::{json, Value};
 
 const EFFECTIVELY_FREE: f64 = 0.05;
@@ -194,8 +196,12 @@ fn main() {
     let args: Vec<String> = std::env::args().collect();
     let (store_path, decisions_path, config_path, out_path) =
         (&args[1], &args[2], &args[3], &args[4]);
-    let store = SqliteRouteStateStore::open(&dev_descriptor("striatum", store_path))
-        .expect("open store copy");
+    // A rehearsal may claim an unowned duplicate, never its source snapshot.
+    let scratch = cortexkit_test_support::ScratchDir::new("overqualification-replay");
+    let copy = support::clone_clean_pair(std::path::Path::new(store_path), scratch.path())
+        .expect("clone clean store snapshot");
+    let descriptor = support::descriptor(&copy, "overqualification-replay").expect("read copy owner");
+    let store = SqliteRouteStateStore::open(&descriptor).expect("open disposable store copy");
     let config: Value =
         serde_json::from_str(&std::fs::read_to_string(config_path).unwrap()).unwrap();
     let to_map = |v: &Value| -> HashMap<String, f64> {

@@ -49,7 +49,7 @@ fn salt_is_authoritative_and_its_sql_read_negative_control_moves_the_counter() {
     let reads = Arc::new(AtomicU64::new(0));
     let counter = reads.clone();
     store
-        .with_writer_for_test(|conn| {
+        .with_writer_mut_for_test(|conn| {
             conn.authorizer(Some(move |context: rusqlite::hooks::AuthContext<'_>| {
                 if matches!(
                     context.action,
@@ -61,8 +61,7 @@ fn salt_is_authoritative_and_its_sql_read_negative_control_moves_the_counter() {
                     counter.fetch_add(1, Ordering::Relaxed);
                 }
                 rusqlite::hooks::Authorization::Allow
-            }));
-            Ok(())
+            }))
         })
         .unwrap();
     for i in 0..8 {
@@ -432,13 +431,12 @@ fn commit_publishes_exactly_once_before_reply_and_never_while_commit_is_held() {
     let (entered, committing) = mpsc::channel();
     let (resume, held) = mpsc::channel();
     store
-        .with_writer_for_test(|conn| {
+        .with_writer_mut_for_test(|conn| {
             conn.commit_hook(Some(move || {
                 entered.send(()).unwrap();
                 held.recv().unwrap();
                 false
-            }));
-            Ok(())
+            }))
         })
         .unwrap();
     let queued = store
@@ -464,10 +462,7 @@ fn commit_publishes_exactly_once_before_reply_and_never_while_commit_is_held() {
     );
     waiter.join().unwrap();
     store
-        .with_writer_for_test(|conn| {
-            conn.commit_hook(None::<fn() -> bool>);
-            Ok(())
-        })
+        .with_writer_mut_for_test(|conn| conn.commit_hook(None::<fn() -> bool>))
         .unwrap();
 }
 

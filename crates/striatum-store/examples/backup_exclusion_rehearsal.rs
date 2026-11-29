@@ -13,20 +13,19 @@
 use std::path::PathBuf;
 use std::time::Instant;
 
-use rusqlite::Connection;
+use rusqlite::{Connection, OpenFlags};
 use striatum_core::{DecisionOutcomeUpdate, FailureBackoffConfig, RouteOutcome, RouteStateStore};
 use striatum_store::backup::{
     BACKUP_EXCLUDABLE_TABLES, BACKUP_HISTORY_EXCLUDABLE_TABLES, BACKUP_HISTORY_REQUIRED_TABLES,
     BACKUP_REQUIRED_TABLES,
 };
-use striatum_store::{dev_descriptor, SqliteRouteStateStore};
+use striatum_store::SqliteRouteStateStore;
+
+mod support;
 
 fn open(path: &std::path::Path) -> SqliteRouteStateStore {
-    SqliteRouteStateStore::open(&dev_descriptor(
-        "striatum",
-        path.to_string_lossy().into_owned(),
-    ))
-    .expect("open route-state store")
+    SqliteRouteStateStore::open(&support::descriptor(path, "backup-exclusion-rehearsal").unwrap())
+        .expect("open route-state store")
 }
 
 fn scalar<T: rusqlite::types::FromSql>(conn: &Connection, sql: &str) -> T {
@@ -107,7 +106,8 @@ fn main() {
         .expect("supply a cleanly stopped split state database together with history.db");
 
     {
-        let conn = Connection::open(&upgraded).unwrap();
+        let conn =
+            Connection::open_with_flags(&upgraded, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
         let version: i64 = scalar(
             &conn,
             "SELECT MAX(version) FROM cortexkit_schema_version WHERE namespace = 'route_state'",
@@ -121,7 +121,7 @@ fn main() {
         started.elapsed()
     );
 
-    let conn = Connection::open(&upgraded).unwrap();
+    let conn = Connection::open_with_flags(&upgraded, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
     let started = Instant::now();
     let integrity: String = scalar(&conn, "PRAGMA integrity_check");
     println!("integrity_check: {integrity} ({:?})", started.elapsed());
@@ -137,7 +137,7 @@ fn main() {
         .collect::<Result<_, _>>()
         .unwrap();
     println!("foreign keys after open: {foreign_keys:?}");
-    let history = Connection::open(&archive).unwrap();
+    let history = Connection::open_with_flags(&archive, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
     let mut kept_bytes = 0;
     let mut skipped_bytes = 0;
     for (database, (table, _)) in BACKUP_EXCLUDABLE_TABLES

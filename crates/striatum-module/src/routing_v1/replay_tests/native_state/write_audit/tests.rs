@@ -77,7 +77,7 @@ fn excluded_digests(conn: &rusqlite::Connection) -> BTreeMap<String, DigestRows>
 
 // Authorize preparation only on a separate read-only connection. This never
 // replaces the live writer's authorizer or native row-capture update hook.
-fn write_targets(conn: &rusqlite::Connection, sql: &str) -> Result<BTreeSet<String>, String> {
+fn write_targets(conn: &mut rusqlite::Connection, sql: &str) -> Result<BTreeSet<String>, String> {
     let events = Arc::new(Mutex::new(BTreeSet::new()));
     let sink = events.clone();
     conn.authorizer(Some(move |context: rusqlite::hooks::AuthContext<'_>| {
@@ -92,12 +92,14 @@ fn write_targets(conn: &rusqlite::Connection, sql: &str) -> Result<BTreeSet<Stri
             sink.lock().unwrap().insert(table.to_string());
         }
         rusqlite::hooks::Authorization::Allow
-    }));
+    }))
+    .map_err(|error| error.to_string())?;
     let prepared = conn
         .prepare(sql)
         .map(drop)
         .map_err(|error| error.to_string());
-    conn.authorizer(None::<fn(rusqlite::hooks::AuthContext<'_>) -> rusqlite::hooks::Authorization>);
+    conn.authorizer(None::<fn(rusqlite::hooks::AuthContext<'_>) -> rusqlite::hooks::Authorization>)
+        .map_err(|error| error.to_string())?;
     prepared?;
     let found = events.lock().unwrap().clone();
     Ok(found)
@@ -131,7 +133,7 @@ pub(super) fn begin(harness: &Harness, label: &str) -> WriteAudit {
 impl WriteAudit {
     fn report(&self) -> Value {
         let runs = self.profile.take();
-        let side = read_only(&self.path);
+        let mut side = read_only(&self.path);
         let after = excluded_digests(&side);
         let mut counts: BTreeMap<String, usize> = BTreeMap::new();
         for (sql, _) in &runs {
@@ -140,7 +142,7 @@ impl WriteAudit {
         let mut writes: BTreeMap<String, Vec<Value>> = BTreeMap::new();
         let mut unclassified = Vec::new();
         for (sql, count) in &counts {
-            match write_targets(&side, sql) {
+            match write_targets(&mut side, sql) {
                 Ok(targets) => {
                     for table in targets {
                         if EXCLUDED_TABLES.iter().any(|(name, _)| *name == table) {
@@ -223,19 +225,21 @@ impl Drop for WriteAudit {
 #[test]
 fn excluded_write_audit_flags_executed_dml_and_classifies_without_mutating() {
     let harness = Harness::new("replay-excluded-write-plant");
-    let side = read_only(&harness.store_path());
+    let mut side = read_only(&harness.store_path());
     let before = excluded_digests(&side);
-    assert!(write_targets(&side, "SELECT * FROM routing_call_window")
-        .unwrap()
-        .is_empty());
+    assert!(
+        write_targets(&mut side, "SELECT * FROM routing_call_window")
+            .unwrap()
+            .is_empty()
+    );
     assert!(write_targets(
-        &side,
+        &mut side,
         "SELECT writes FROM temp.catalog_facts_writes WHERE singleton = 1"
     )
     .unwrap()
     .is_empty());
     let sql = "UPDATE routing_call_window SET started_at_ms=started_at_ms+1";
-    assert!(write_targets(&side, sql)
+    assert!(write_targets(&mut side, sql)
         .unwrap()
         .contains("routing_call_window"));
     assert_eq!(

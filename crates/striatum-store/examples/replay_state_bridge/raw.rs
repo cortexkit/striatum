@@ -42,7 +42,6 @@ pub(super) fn rows(conn: &Connection, name: &str) -> Result<Value> {
     ))?;
     let columns = query
         .column_names()
-        .iter()
         .skip(1)
         .map(|name| name.to_string())
         .collect::<Vec<_>>();
@@ -80,6 +79,7 @@ pub(super) fn seed(store: &SqliteRouteStateStore, captured: &Value) -> Result<Va
         }
         let mut imported = 0;
         for (name, captured_rows) in captured {
+            if name == "cortexkit_owner" { continue; }
             let available = inventory.get(name).ok_or_else(|| rusqlite::Error::InvalidParameterName(name.clone()))?;
             for captured_row in captured_rows.as_array().ok_or(rusqlite::Error::InvalidQuery)? {
                 let cells = captured_row["cells"].as_object().ok_or(rusqlite::Error::InvalidQuery)?;
@@ -104,6 +104,7 @@ pub(super) fn seed(store: &SqliteRouteStateStore, captured: &Value) -> Result<Va
         // rather than only checking each row immediately after it was seeded.
         let mut differences = Vec::new();
         for (name, expected) in captured {
+            if name == "cortexkit_owner" { continue; }
             let actual = rows(conn, name).map_err(rusqlite::Error::ToSqlConversionFailure)?;
             if actual != *expected {
                 differences.push(json!({"table":name,"expected_raw_sql":expected,"actual_raw_sql":actual}));

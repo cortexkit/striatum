@@ -60,9 +60,13 @@ impl SqliteRouteStateStore {
         // Changing temp_store discards existing TEMP objects, so configure it
         // before installing the catalog write counter and its TEMP triggers.
         store
-            .with_conn(|conn| {
+            .with_conn_mut(|conn| {
                 conn.pragma_update(None, "wal_autocheckpoint", 0)?;
-                conn.pragma_update(None, "journal_size_limit", WAL_SIZE_CAP_BYTES)?;
+                conn.pragma_update(
+                    None,
+                    "journal_size_limit",
+                    crate::sql_integer::bind_u64(WAL_SIZE_CAP_BYTES)?,
+                )?;
                 conn.pragma_update(None, "synchronous", "NORMAL")?;
                 // Savepoint statement journals otherwise create and delete a
                 // temp file per account command once they spill out of memory.
@@ -71,14 +75,18 @@ impl SqliteRouteStateStore {
             .map_err(err)?;
         // A failure here costs only the cache: every fingerprint read finds the
         // tracking missing, computes the value fresh and tries to install it again.
-        if let Err(error) = store.with_conn(install_catalog_change_tracking) {
+        if let Err(error) = store.with_conn_mut(|conn| install_catalog_change_tracking(conn)) {
             tracing::warn!(%error, "catalog change tracking not installed at open; fingerprints are computed fresh until it is");
         }
+        #[cfg(any(test, feature = "test-support"))]
+        let reader_authorizer = {
+            let watch = crate::reader_authorizer::HistoryReadWatch::default();
+            watch.install_on_pool(&store).map_err(err)?;
+            watch
+        };
         // Hold each checkout until the next is configured, filling the lazy pool.
-        // Move this to cortexkit-store 0.4's open_sqlite_with_init hook when upgrading,
-        // so replacements after failed rollbacks get the larger cache too. A rare
-        // replacement keeps SQLite's default cache; configuring every checkout is
-        // more expensive than the larger cache can save.
+        // This leaves the rare replacement after failed rollback on SQLite's
+        // default cache rather than configuring every checkout.
         fn prewarm(store: &SqliteStore, count: usize) -> Result<(), cortexkit_store::StoreError> {
             if count == 0 {
                 return Ok(());
@@ -104,6 +112,10 @@ impl SqliteRouteStateStore {
         )
         .map_err(err)?;
         let mut result = Self::from_inner(connection_store::ConnectionStore::live(store));
+        #[cfg(any(test, feature = "test-support"))]
+        {
+            result.reader_authorizer = reader_authorizer;
+        }
         result.history = archive;
         if !memory {
             let maintenance = Connection::open_with_flags(
@@ -142,6 +154,8 @@ impl SqliteRouteStateStore {
             catalog_cache_identity: AtomicU64::new(next_catalog_cache_identity()),
             #[cfg(any(test, feature = "test-support"))]
             account_write_transactions: std::sync::Arc::new(AtomicU64::new(0)),
+            #[cfg(any(test, feature = "test-support"))]
+            reader_authorizer: Default::default(),
         }
     }
 }
@@ -267,7 +281,6 @@ pub(super) mod tests {
                 )?;
                 let columns: Vec<String> = statement
                     .column_names()
-                    .iter()
                     .map(|name| format!("\"{}\"", name.replace('"', "\"\"")))
                     .collect();
                 let values = statement.query_row([], |row| {

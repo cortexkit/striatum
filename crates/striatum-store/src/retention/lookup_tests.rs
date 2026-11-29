@@ -31,15 +31,14 @@ fn writer_steps<T>(store: &SqliteRouteStateStore, run: impl FnOnce() -> T) -> (T
     let counter = steps.clone();
     store
         .store
-        .with_conn(|conn| {
+        .with_conn_mut(|conn| {
             conn.progress_handler(
                 100,
                 Some(move || {
                     counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     false
                 }),
-            );
-            Ok(())
+            )
         })
         .unwrap();
     let started = std::time::Instant::now();
@@ -47,10 +46,7 @@ fn writer_steps<T>(store: &SqliteRouteStateStore, run: impl FnOnce() -> T) -> (T
     let elapsed = started.elapsed();
     store
         .store
-        .with_conn(|conn| {
-            conn.progress_handler(100, None::<fn() -> bool>);
-            Ok(())
-        })
+        .with_conn_mut(|conn| conn.progress_handler(100, None::<fn() -> bool>))
         .unwrap();
     let steps = steps.load(std::sync::atomic::Ordering::Relaxed);
     // Printed for cost comparisons across builds (`--no-capture`).

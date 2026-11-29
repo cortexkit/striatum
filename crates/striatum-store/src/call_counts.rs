@@ -98,7 +98,7 @@ impl SqliteRouteStateStore {
                      calls=calls+excluded.calls, last_called_at_ms=MAX(last_called_at_ms,excluded.last_called_at_ms)",
                 )?;
                 for ((method,shape,principal),(calls,last)) in &deltas {
-                    insert.execute(params![method,shape,principal,calls,last])?;
+                    insert.execute(params![method,shape,principal,crate::sql_integer::bind_u64(*calls)?,last])?;
                 }
             }
             tx.commit()
@@ -127,7 +127,7 @@ impl SqliteRouteStateStore {
                 "SELECT method, shape, principal, calls, last_called_at_ms FROM routing_call_count ORDER BY method, shape, principal",
             )?;
             let counts = statement.query_map([], |row| Ok(RoutingCallCount {
-                method: row.get(0)?, shape: row.get(1)?, principal: row.get(2)?, calls: row.get(3)?, last_called_at_ms: row.get(4)?,
+                method: row.get(0)?, shape: row.get(1)?, principal: row.get(2)?, calls: crate::sql_integer::get_u64(row, 3)?, last_called_at_ms: row.get(4)?,
             }))?.collect::<rusqlite::Result<Vec<_>>>()?;
             Ok(RoutingCallCounts { started_at_ms, counts })
         }).map_err(err)?;
@@ -202,7 +202,7 @@ mod tests {
                 c.query_row(
                     "SELECT COALESCE(sum(calls),0) FROM routing_call_count",
                     [],
-                    |r| r.get(0),
+                    |r| crate::sql_integer::get_u64(r, 0),
                 )
             })
             .unwrap()

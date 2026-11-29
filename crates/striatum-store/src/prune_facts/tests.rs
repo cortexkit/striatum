@@ -1,6 +1,7 @@
 use super::*;
 use crate::connection_store::StoreStageTiming;
 use crate::{dev_descriptor, RouteStateStore};
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 
 fn rig(label: &str) -> (cortexkit_test_support::ScratchDir, SqliteRouteStateStore) {
@@ -158,12 +159,19 @@ fn prune_keeps_selection_timestamped_before_snapshot_but_inserted_after_it() {
     assert!(store.get_fact_by_route_key("p/old").unwrap().is_none());
 }
 
-fn probe_writer(connection: &Connection, path: std::path::PathBuf) -> Arc<Mutex<Option<bool>>> {
+fn probe_writer(
+    connection: &mut Connection,
+    path: std::path::PathBuf,
+    armed: Arc<std::sync::atomic::AtomicBool>,
+) -> rusqlite::Result<Arc<Mutex<Option<bool>>>> {
     let result = Arc::new(Mutex::new(None));
     let observed = result.clone();
     connection.progress_handler(
         100,
         Some(move || {
+            if !armed.load(Ordering::Relaxed) {
+                return false;
+            }
             let mut observed = observed.lock().unwrap();
             if observed.is_none() {
                 let other = Connection::open(&path).unwrap();
@@ -176,8 +184,8 @@ fn probe_writer(connection: &Connection, path: std::path::PathBuf) -> Arc<Mutex<
             }
             false
         }),
-    );
-    result
+    )?;
+    Ok(result)
 }
 
 #[test]
@@ -189,31 +197,28 @@ fn old_prune_holds_writer_during_scan_but_reader_plan_does_not() {
          INSERT INTO model_route_decisions(id,target_agent,requirements_json,selected_route_key,score_json,rejected_json,anchor_version,created_at)
          SELECT 'extra-'||x,'mason','{}','p/unrelated','{}','[]',1,CAST(strftime('%s','now') AS INTEGER)*1000-1000 FROM n;"
     )).unwrap();
+    let path = scratch.path().join("store.db");
+    let mut reader =
+        Connection::open_with_flags(&path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+    let observed = probe_writer(&mut reader, path.clone(), Arc::new(true.into())).unwrap();
+    let plan = plan_unserved_prune(&reader).unwrap();
+    assert!(!plan.candidates.is_empty());
+    assert_eq!(
+        *observed.lock().unwrap(),
+        Some(true),
+        "another writer can acquire during the reader scan"
+    );
     store
         .store
-        .with_read(|connection| {
-            let observed = probe_writer(connection, scratch.path().join("store.db"));
-            let plan = plan_unserved_prune(connection)?;
-            connection.progress_handler(0, None::<fn() -> bool>);
-            assert!(!plan.candidates.is_empty());
+        .with_conn_mut(|connection| {
+            let armed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let observed = probe_writer(connection, path, Arc::clone(&armed))?;
+            old_prune_after_begin(connection, || {
+                armed.store(true, Ordering::Relaxed);
+            })?;
+            connection.progress_handler(0, None::<fn() -> bool>)?;
             assert_eq!(
                 *observed.lock().unwrap(),
-                Some(true),
-                "another writer can acquire during the reader scan"
-            );
-            Ok(())
-        })
-        .unwrap();
-    store
-        .store
-        .with_conn(|connection| {
-            let mut observed = None;
-            old_prune_after_begin(connection, || {
-                observed = Some(probe_writer(connection, scratch.path().join("store.db")));
-            })?;
-            connection.progress_handler(0, None::<fn() -> bool>);
-            assert_eq!(
-                *observed.unwrap().lock().unwrap(),
                 Some(false),
                 "old scan reserves the writer throughout"
             );

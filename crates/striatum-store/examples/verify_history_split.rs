@@ -10,6 +10,8 @@ use striatum_store::{
     dev_descriptor, open_offline_split_copy, verify_split_evaluation, SqliteRouteStateStore,
 };
 
+mod support;
+
 fn history_path(state: &Path) -> std::path::PathBuf {
     let name = state.file_name().unwrap().to_str().unwrap();
     if matches!(name, "state.db" | "store.db") {
@@ -43,11 +45,28 @@ fn seed_fixture(path: &str) -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
+fn ledger(path: &Path) -> rusqlite::Result<Vec<(String, i64, i64)>> {
+    let conn = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    let mut stmt = conn.prepare(
+        "SELECT namespace, version, applied_at_unix FROM cortexkit_schema_version ORDER BY 1, 2",
+    )?;
+    let rows = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?;
+    rows.collect()
+}
+
 fn main() -> Result<(), Box<dyn Error>> {
     let args: Vec<_> = std::env::args().skip(1).collect();
     if let [flag, path] = args.as_slice() {
         if flag == "--seed-test-fixture" {
             return seed_fixture(path);
+        }
+    }
+    if let [flag, path, module_id, namespace] = args.as_slice() {
+        if flag == "--claim-test-fixture" {
+            let mut descriptor = dev_descriptor(module_id, path);
+            descriptor.storage_namespace.clone_from(namespace);
+            SqliteRouteStateStore::open(&descriptor)?;
+            return Ok(());
         }
     }
     let [original, staged, now] = args.as_slice() else {
@@ -80,8 +99,24 @@ fn main() -> Result<(), Box<dyn Error>> {
     drop(archive);
     drop(candidate);
 
-    let descriptor = dev_descriptor("split-verification", staged);
+    // Real startup claims a database. Run it on a disposable duplicate so the
+    // first writer of the published pair is still the serving module.
+    let staged = Path::new(staged);
+    let scratch = cortexkit_test_support::ScratchDir::new("split-restart-verification");
+    let copy = scratch
+        .path()
+        .join(staged.file_name().ok_or("missing staged basename")?);
+    let copy_history = history_path(&copy);
+    std::fs::copy(staged, &copy)?;
+    std::fs::copy(history_path(staged), &copy_history)?;
+    let before_open = (ledger(&copy)?, ledger(&copy_history)?);
+    let descriptor = support::descriptor(&copy, "split-verification")?;
     let store = SqliteRouteStateStore::open(&descriptor)?;
+    // Every migration commits with a new ledger row, so an unchanged ledger
+    // proves the real runner did not have to finish the staged migration.
+    if (ledger(&copy)?, ledger(&copy_history)?) != before_open {
+        return Err("first writer open ran migrations on the staged split".into());
+    }
     drop(store);
     let start = std::time::Instant::now();
     let reopened = SqliteRouteStateStore::open(&descriptor)?;

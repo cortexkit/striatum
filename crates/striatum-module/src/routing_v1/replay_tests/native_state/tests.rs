@@ -88,6 +88,10 @@ pub(super) const EXCLUDED_TABLES: &[(&str, &str)] = &[
         "bootstrap input: migration ledger, not a request effect",
     ),
     (
+        "cortexkit_owner",
+        "bootstrap input: writer ownership, not a request effect",
+    ),
+    (
         "fusiform_catalog_cursor",
         "bootstrap input: catalog synchronization cursor",
     ),
@@ -191,7 +195,11 @@ pub(super) fn check_tables(
     let actual = read_tables(conn)?;
     let expected_archive: BTreeSet<String> = archived
         .into_iter()
-        .chain(["cortexkit_schema_version", "history_binding"])
+        .chain([
+            "cortexkit_schema_version",
+            "cortexkit_owner",
+            "history_binding",
+        ])
         .map(str::to_owned)
         .collect();
     let archive_tables = read_tables(history)?;
@@ -226,11 +234,7 @@ pub(super) fn snapshot(harness: &Harness) -> Value {
             let mut statement = connection
                 .prepare(&format!("SELECT * FROM \"{source}\""))
                 .unwrap();
-            let columns: Vec<String> = statement
-                .column_names()
-                .iter()
-                .map(|s| s.to_string())
-                .collect();
+            let columns: Vec<String> = statement.column_names().map(|s| s.to_string()).collect();
             let rows = statement
                 .query_map([], |row| {
                     let mut object = serde_json::Map::new();

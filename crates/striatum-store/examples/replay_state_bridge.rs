@@ -59,7 +59,6 @@ fn table(conn: &Connection, name: &str) -> Result<Value> {
     let mut query = conn.prepare(&format!("SELECT * FROM \"{}\"", name.replace('"', "\"\"")))?;
     let columns = query
         .column_names()
-        .iter()
         .map(|name| name.to_string())
         .collect::<Vec<_>>();
     let mut rows = query
@@ -77,7 +76,8 @@ fn table(conn: &Connection, name: &str) -> Result<Value> {
 
 fn schema(conn: &Connection) -> Result<BTreeMap<String, BTreeMap<String, String>>> {
     let mut result = BTreeMap::new();
-    let names=conn.prepare("SELECT name FROM sqlite_schema WHERE type='table' AND name NOT GLOB 'sqlite_*' ORDER BY name")?
+    // A replay imports routing rows, not permission to open the source store.
+    let names=conn.prepare("SELECT name FROM sqlite_schema WHERE type='table' AND name NOT GLOB 'sqlite_*' AND name!='cortexkit_owner' ORDER BY name")?
         .query_map([],|row|row.get::<_,String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
     for name in names {
         let columns = conn
@@ -112,6 +112,7 @@ fn seed(store: &SqliteRouteStateStore, tables: &Value) -> Result<Value> {
             }
         }
         for (name,rows) in tables {
+            if name == "cortexkit_owner" { continue; }
             let available=inventory.get(name).ok_or_else(||rusqlite::Error::InvalidParameterName(format!("unknown old table {name}")))?;
             for (index,row) in rows.as_array().ok_or(rusqlite::Error::InvalidQuery)?.iter().enumerate() {
                 let row=row.as_object().ok_or(rusqlite::Error::InvalidQuery)?;

@@ -2785,12 +2785,12 @@ fn seed_097_facts(harness: &Harness, facts: &[ModelFact]) {
                     fact.model_id,
                     serde_json::to_string(&fact.scores).unwrap(),
                     fact.context_window,
-                    fact.max_output_tokens,
+                    fact.max_output_tokens.map(|value| i64::try_from(value).unwrap()),
                     fact.cost_tier,
                     fact.cost_per_m_tok_out,
                     fact.supports_vision,
                     fact.supports_tool_use,
-                    crate::now_ms(),
+                    i64::try_from(crate::now_ms()).unwrap(),
                 ],
             )
             .unwrap();

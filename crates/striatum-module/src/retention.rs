@@ -1014,8 +1014,8 @@ mod tests {
         let (entered, first_delete) = tokio::sync::oneshot::channel();
         let (release, finish_delete) = mpsc::channel();
         store
-            .with_writer_for_test(|conn| {
-                let mut entered = Some(entered);
+            .with_writer_mut_for_test(|conn| {
+                let entered = std::cell::Cell::new(Some(entered));
                 conn.create_scalar_function(
                     "retention_test_pause_first_delete",
                     0,

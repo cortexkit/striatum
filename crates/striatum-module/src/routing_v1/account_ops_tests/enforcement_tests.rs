@@ -725,7 +725,7 @@ fn fail_commit_after(harness: &Harness, ran: usize, armed: Arc<AtomicBool>) {
     let store = Arc::downgrade(harness.store());
     harness
         .store()
-        .with_writer_for_test(move |conn| {
+        .with_writer_mut_for_test(move |conn| {
             conn.commit_hook(Some(move || {
                 armed.load(Ordering::SeqCst)
                     && store.upgrade().is_some_and(|store| {
@@ -734,8 +734,7 @@ fn fail_commit_after(harness: &Harness, ran: usize, armed: Arc<AtomicBool>) {
                             .len()
                             >= ran
                     })
-            }));
-            Ok(())
+            }))
         })
         .unwrap();
 }
@@ -779,10 +778,7 @@ async fn enforced_store_failures_admit_nothing_and_leave_the_count() {
     armed.store(false, Ordering::SeqCst);
     harness
         .store()
-        .with_writer_for_test(|conn| {
-            conn.commit_hook(None::<fn() -> bool>);
-            Ok(())
-        })
+        .with_writer_mut_for_test(|conn| conn.commit_hook(None::<fn() -> bool>))
         .unwrap();
     for answer in &answers {
         let refusal = answer.as_ref().unwrap_err();

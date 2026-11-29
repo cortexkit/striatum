@@ -1,4 +1,3 @@
-use rusqlite::hooks::{AuthAction, AuthContext, Authorization, TransactionOperation};
 use std::sync::atomic::{AtomicU64, Ordering};
 use striatum_store::{
     dev_descriptor, SqliteRouteStateStore, READER_CACHE_SIZE_KIB, WAL_SIZE_CAP_BYTES,
@@ -13,6 +12,44 @@ fn open(label: &str) -> (cortexkit_test_support::ScratchDir, SqliteRouteStateSto
     ))
     .unwrap();
     (dir, store)
+}
+
+#[test]
+fn bundled_sqlite_has_the_wal_reset_fix() {
+    let (_dir, store) = open("sqlite-wal-reset-fix");
+    let version: String = store
+        .with_writer_for_test(|conn| {
+            conn.query_row("SELECT sqlite_version()", [], |row| row.get(0))
+        })
+        .unwrap();
+    let parts: Vec<u32> = version
+        .split('.')
+        .map(|part| part.parse().unwrap())
+        .collect();
+    assert!(parts.as_slice() >= &[3, 51, 3], "linked SQLite {version}");
+    println!("linked SQLite {version}");
+}
+
+#[test]
+fn routing_writer_owner_rejects_a_different_descriptor() {
+    let scratch = cortexkit_test_support::ScratchDir::new("sqlite-owner");
+    let descriptor = dev_descriptor("striatum", scratch.join("store.db").to_string_lossy());
+    drop(SqliteRouteStateStore::open(&descriptor).unwrap());
+
+    let mut other = descriptor.clone();
+    other.module_id = "not-striatum".into();
+    assert!(matches!(
+        cortexkit_store::open_sqlite(&other),
+        Err(cortexkit_store::StoreError::OwnershipMismatch { .. })
+    ));
+    let mut other = descriptor.clone();
+    other.storage_namespace = "not-route-state".into();
+    assert!(matches!(
+        cortexkit_store::open_sqlite(&other),
+        Err(cortexkit_store::StoreError::OwnershipMismatch { .. })
+    ));
+
+    SqliteRouteStateStore::open(&descriptor).unwrap();
 }
 
 fn all_readers(store: &SqliteRouteStateStore, remaining: usize) {
@@ -58,10 +95,10 @@ fn open_configures_writer_and_every_reader_including_later_checkouts() {
         .with_writer_for_test(|conn| {
             let auto: i64 = conn.pragma_query_value(None, "wal_autocheckpoint", |r| r.get(0))?;
             let sync: i64 = conn.pragma_query_value(None, "synchronous", |r| r.get(0))?;
-            let limit: u64 = conn.pragma_query_value(None, "journal_size_limit", |r| r.get(0))?;
+            let limit: i64 = conn.pragma_query_value(None, "journal_size_limit", |r| r.get(0))?;
             assert_eq!(auto, 0);
             assert_eq!(sync, 1, "SQLite NORMAL is 1");
-            assert_eq!(limit, WAL_SIZE_CAP_BYTES);
+            assert_eq!(u64::try_from(limit).unwrap(), WAL_SIZE_CAP_BYTES);
             Ok(())
         })
         .unwrap();
@@ -127,18 +164,9 @@ fn replacement_reader_after_failed_rollback_still_reads_correctly() {
                 if remaining > 1 {
                     replace(store, remaining - 1);
                 } else {
-                    let discarded = store.with_reader_for_test(|bad| {
-                        bad.authorizer(Some(|ctx: AuthContext<'_>| match ctx.action {
-                            AuthAction::Transaction {
-                                operation: TransactionOperation::Rollback,
-                            } => Authorization::Deny,
-                            AuthAction::Select => Authorization::Deny,
-                            _ => Authorization::Allow,
-                        }));
-                        // Returning an error drops the transaction. Denying its
-                        // rollback leaves it open, so cortexkit-store discards it.
-                        Err::<(), _>(rusqlite::Error::InvalidQuery)
-                    });
+                    // A denied rollback leaves the transaction open, so
+                    // cortexkit-store must discard the connection.
+                    let discarded = store.with_failed_reader_rollback_for_test();
                     assert!(discarded.is_err());
                     store
                         .with_reader_for_test(|fresh| {
@@ -259,8 +287,8 @@ fn reopening_the_writer_reapplies_its_journal_size_limit() {
     .unwrap();
     store
         .with_writer_for_test(|conn| {
-            let limit: u64 = conn.pragma_query_value(None, "journal_size_limit", |r| r.get(0))?;
-            assert_eq!(limit, WAL_SIZE_CAP_BYTES);
+            let limit: i64 = conn.pragma_query_value(None, "journal_size_limit", |r| r.get(0))?;
+            assert_eq!(u64::try_from(limit).unwrap(), WAL_SIZE_CAP_BYTES);
             Ok(())
         })
         .unwrap();

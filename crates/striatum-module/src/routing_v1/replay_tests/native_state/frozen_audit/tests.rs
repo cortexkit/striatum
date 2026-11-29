@@ -33,7 +33,6 @@ fn raw_table(conn: &rusqlite::Connection, table: &str) -> Value {
         .unwrap();
     let columns = query
         .column_names()
-        .iter()
         .map(|name| name.to_string())
         .collect::<Vec<_>>();
     let rows = query

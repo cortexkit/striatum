@@ -599,15 +599,14 @@ fn inflight_batch_sees_prior_commands_and_publishes_only_after_commit() {
     let armed = Arc::new(AtomicBool::new(false));
     let hook_armed = armed.clone();
     store
-        .with_writer_for_test(|conn| {
+        .with_writer_mut_for_test(|conn| {
             conn.commit_hook(Some(move || {
                 if hook_armed.load(Ordering::Relaxed) {
                     committing.send(()).unwrap();
                     held.recv().unwrap();
                 }
                 false
-            }));
-            Ok(())
+            }))
         })
         .unwrap();
     let (entered, running) = mpsc::channel();
@@ -658,10 +657,7 @@ fn inflight_batch_sees_prior_commands_and_publishes_only_after_commit() {
         assert_eq!(command.wait().unwrap(), (i, i + 1));
     }
     store
-        .with_writer_for_test(|conn| {
-            conn.commit_hook(None::<fn() -> bool>);
-            Ok(())
-        })
+        .with_writer_mut_for_test(|conn| conn.commit_hook(None::<fn() -> bool>))
         .unwrap();
     assert_restart_count(&store, &owner, T, 2);
 }
@@ -672,9 +668,8 @@ fn inflight_failed_batch_commit_discards_every_command_and_its_ledger() {
     let armed = Arc::new(AtomicBool::new(false));
     let hook_armed = armed.clone();
     store
-        .with_writer_for_test(|conn| {
-            conn.commit_hook(Some(move || hook_armed.load(Ordering::Relaxed)));
-            Ok(())
+        .with_writer_mut_for_test(|conn| {
+            conn.commit_hook(Some(move || hook_armed.load(Ordering::Relaxed)))
         })
         .unwrap();
     let (entered, running) = mpsc::channel();
@@ -718,10 +713,7 @@ fn inflight_failed_batch_commit_discards_every_command_and_its_ledger() {
         );
     }
     store
-        .with_writer_for_test(|conn| {
-            conn.commit_hook(None::<fn() -> bool>);
-            Ok(())
-        })
+        .with_writer_mut_for_test(|conn| conn.commit_hook(None::<fn() -> bool>))
         .unwrap();
     assert_eq!(counts.recv_timeout(Duration::from_secs(5)).unwrap(), 1);
     assert_eq!(counts.recv_timeout(Duration::from_secs(5)).unwrap(), 2);

@@ -88,7 +88,7 @@ fn keyed_admission_prune_ignores_unrelated_used_offers() {
         scratch.path().join("store.db").to_string_lossy(),
     ))
     .unwrap();
-    store.store.with_conn(|conn| {
+    store.store.with_conn_mut(|conn| {
         conn.execute_batch("INSERT INTO account_pin VALUES
           ('pin','owner','conv','provider',1,'model','account','credential','run_frozen',NULL,'dec',1);
           INSERT INTO account_admission (principal, admission_id, request_fingerprint, request_mode,
@@ -98,21 +98,23 @@ fn keyed_admission_prune_ignores_unrelated_used_offers() {
           VALUES ('owner','due','req','admit','dec','conv','provider','model','account','credential',
             'pin',1,'finished',0,0,0,1,2,3,'{}');")?;
         let key = conn.query_row("SELECT rowid FROM account_admission WHERE admission_id='due'", [], |row| row.get(0))?;
-        let check = || -> rusqlite::Result<(Vec<String>, u64)> {
-            let tx = crate::write_transaction(conn)?;
+        let check = |conn: &mut Connection| -> rusqlite::Result<(Vec<String>, u64)> {
             let steps = Arc::new(AtomicU64::new(0));
             let counter = Arc::clone(&steps);
-            tx.progress_handler(1, Some(move || {
+            conn.progress_handler(1, Some(move || {
                 counter.fetch_add(1, Ordering::Relaxed);
                 false
-            }));
+            }))?;
+            let tx = crate::write_transaction(conn)?;
+            steps.store(0, Ordering::Relaxed);
             let result = crate::AccountTx::sql(&tx).delete_account_admissions_returning(50, &[key], 10_000_000);
-            tx.progress_handler(0, None::<fn() -> bool>);
+            let measured = steps.load(Ordering::Relaxed);
             let ids = result.unwrap().into_iter().map(|row| row.admission_id).collect();
             tx.rollback()?;
-            Ok((ids, steps.load(Ordering::Relaxed)))
+            conn.progress_handler(0, None::<fn() -> bool>)?;
+            Ok((ids, measured))
         };
-        let (empty, base_steps) = check()?;
+        let (empty, base_steps) = check(conn)?;
         assert_eq!(empty, ["due"]);
         let tx = crate::write_transaction(conn)?;
         tx.execute_batch("WITH RECURSIVE ids(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM ids WHERE n<100000)
@@ -127,7 +129,7 @@ fn keyed_admission_prune_ignores_unrelated_used_offers() {
           SELECT principal,admission_id,'{}','{}',run_id,admission_id,'prev-'||admission_id,
             'dec-'||admission_id,400,250 FROM account_admission WHERE admission_id LIKE 'other-%';")?;
         tx.commit()?;
-        let (grown, grown_steps) = check()?;
+        let (grown, grown_steps) = check(conn)?;
         assert_eq!(grown, empty);
         assert!(grown_steps <= base_steps + 100,
             "100,000 unrelated used offers under the same principal: {base_steps} -> {grown_steps} VM steps");

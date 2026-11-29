@@ -115,7 +115,9 @@ pub fn read_counts_offline(path: &Path) -> (Result<u64, String>, Result<u64, Str
         }
     };
     let facts = connection
-        .query_row("SELECT COUNT(*) FROM model_facts", [], |row| row.get(0))
+        .query_row("SELECT COUNT(*) FROM model_facts", [], |row| {
+            crate::sql_integer::get_u64(row, 0)
+        })
         .map_err(|_| "model_facts count cannot be read".into());
     let roster = (|| -> Result<u64, String> {
         let json: Option<String> = connection

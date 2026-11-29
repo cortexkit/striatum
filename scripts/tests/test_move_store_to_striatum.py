@@ -138,9 +138,11 @@ ctypes.CDLL = stubbed_cdll
         self.assertIn("TIMING verify moved store inode and size:", result.stdout)
         self.assertIn("TIMING total:", result.stdout)
         statements = self.sql_log.read_text().splitlines()
-        self.assertEqual(len(statements), 1, statements)
-        self.assertIn("PRAGMA wal_checkpoint(TRUNCATE)", statements[0])
-        self.assertIn(str(self.old / "store.db"), statements[0])
+        source_uri = (self.old / "store.db").as_uri()
+        self.assertEqual(statements, [
+            source_uri + "?mode=ro&immutable=1\tSELECT 1 FROM sqlite_schema WHERE type='table' AND name='cortexkit_owner'",
+            source_uri + "?mode=rw\tPRAGMA wal_checkpoint(TRUNCATE)",
+        ])
         self.assertFalse((self.old / "store.db").exists())
         self.assertFalse((self.old / "engram-catalog.json").exists())
         self.assertFalse((self.new / "engram-catalog.json").exists())
@@ -159,6 +161,19 @@ ctypes.CDLL = stubbed_cdll
         self.assertEqual(record["backup_mode"], "clone")
         self.assertNotEqual((backups[0] / "store.db").stat().st_ino, moved_stat.st_ino)
         self.assertEqual(len(self.clone_log.read_text().splitlines()), 1)
+
+    def test_refuses_an_owned_source_before_checkpoint_or_publication(self):
+        with sqlite3.connect(self.old / "store.db") as database:
+            database.executescript("CREATE TABLE cortexkit_owner (id INTEGER PRIMARY KEY, module_id TEXT, storage_namespace TEXT);"
+                                   "INSERT INTO cortexkit_owner VALUES (1, 'prefrontal-routing', 'route_state');")
+        before = self.tree()
+        result = self.run_script()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("only for stores from before ownership existed", result.stderr)
+        self.assertNotIn("wal_checkpoint", self.sql_log.read_text())
+        self.assertFalse(self.new.exists())
+        self.sql_log.unlink()
+        self.assertEqual(self.tree(), before)
 
     def test_checkpoints_unmerged_wal_without_losing_committed_rows(self):
         # Abrupt process exit preserves committed WAL pages without a last-close checkpoint.
