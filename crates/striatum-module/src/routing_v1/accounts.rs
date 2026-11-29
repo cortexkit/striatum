@@ -1091,8 +1091,9 @@ fn account_refusal(code: &str, message: String, detail: Option<&Value>) -> Refus
 }
 
 /// Credential and route fences share the pool refusal code with quota walls.
-/// Only shorten a mixed pool's hint when its dated exclusions identify the
-/// recovery being named; undated allocator exclusions must all be quota causes.
+/// When exclusions have dates, only shorten the hint if every exclusion at
+/// that deadline is a quota cause. For undated exclusions, disregard rows
+/// that only explain why an account wasn't considered.
 fn quota_recovery_exclusions(exclusions: Option<&Value>, reset: u64) -> bool {
     let Some(exclusions) = exclusions
         .and_then(Value::as_array)
@@ -1116,7 +1117,12 @@ fn quota_recovery_exclusions(exclusions: Option<&Value>, reset: u64) -> bool {
             .collect();
         !recovering.is_empty() && recovering.into_iter().all(quota)
     } else {
-        exclusions.iter().all(quota)
+        // An account the runner didn't offer can't supply a recovery time.
+        let mut relevant = exclusions
+            .iter()
+            .filter(|row| row["reason"].as_str() != Some("not_in_runner_candidates"))
+            .peekable();
+        relevant.peek().is_some() && relevant.all(quota)
     }
 }
 
