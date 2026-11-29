@@ -801,3 +801,26 @@ async fn enforced_store_failures_admit_nothing_and_leave_the_count() {
     assert_eq!(placed(&answers), expected);
     assert_eq!(count(&harness, A, NOW), 1);
 }
+
+#[tokio::test]
+async fn refused_call_line_names_concurrency_full() {
+    // A concurrency refusal is decided on the writer thread, which cannot
+    // update the caller thread's refusal trace. The operator line must still
+    // name the reply's own reason, not the checking stage that passed.
+    let _clock = crate::InjectedClock::set(NOW);
+    let (harness, _) = setup("synthetic", false);
+    caps(&harness, 1, true);
+    let runner = harness.bind(reserved("class-runner"), None).await;
+    admitted_on(&runner, &on(A, "holder")).await;
+    crate::take_operator_warnings();
+    let refused = runner.call("route.account_for", &on(A, "refused")).await;
+    assert_concurrency_full(&refused, NOW + 30_000);
+    let fields: Value = crate::take_operator_warnings()
+        .iter()
+        .filter_map(|line| line.strip_prefix("routing refused an account call: "))
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .find(|fields| fields["admission_id"] == "refused")
+        .expect("concurrency_full refusal log");
+    assert_eq!(fields["code"], "no_route");
+    assert_eq!(fields["reason"], "concurrency_full");
+}
