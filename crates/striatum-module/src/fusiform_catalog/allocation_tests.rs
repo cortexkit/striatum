@@ -139,14 +139,15 @@ fn compare_applied(bytes: Vec<u8>, expected_rows: usize) {
         "every fact, rate and billing input must match"
     );
     let scratch = cortexkit_test_support::ScratchDir::new("catalog-state-equivalence");
-    let open = |name: &str| {
+    let open = |directory: &str| {
         SqliteRouteStateStore::open(&striatum_store::dev_descriptor(
             &format!("catalog-eq-{expected_rows}"),
-            scratch.path().join(name).to_string_lossy(),
+            scratch.join(directory).join("store.db").to_string_lossy(),
         ))
         .unwrap()
     };
-    let seed = open("seed.db");
+    std::fs::create_dir(scratch.join("seed")).unwrap();
+    let seed = open("seed");
     seed.with_writer_for_test(|conn: &Connection| {
         conn.execute_batch("DELETE FROM model_facts; DELETE FROM model_route_state;")
     })
@@ -154,19 +155,23 @@ fn compare_applied(bytes: Vec<u8>, expected_rows: usize) {
     drop(seed);
     // Copy one initialized store, including migration/seed timestamps, so the
     // comparison has identical inputs and does not mask any changed SQL values.
-    for name in ["before.db", "after.db"] {
-        let template = rusqlite::Connection::open(scratch.path().join("seed.db")).unwrap();
+    // Separate directories keep the archive basename (and therefore its
+    // writer identity) unchanged on both copies.
+    for name in ["before", "after"] {
+        let target = scratch.join(name);
+        std::fs::create_dir(&target).unwrap();
+        let template = rusqlite::Connection::open_with_flags(
+            scratch.join("seed/store.db"),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .unwrap();
         template
             .execute(
                 "VACUUM INTO ?1",
-                [scratch.path().join(name).to_string_lossy().as_ref()],
+                [target.join("store.db").to_string_lossy().as_ref()],
             )
             .unwrap();
-        std::fs::copy(
-            scratch.path().join("seed.db.history.db"),
-            scratch.path().join(format!("{name}.history.db")),
-        )
-        .unwrap();
+        std::fs::copy(scratch.join("seed/history.db"), target.join("history.db")).unwrap();
     }
     let apply = |name: &str, snapshot: &Arc<CatalogSnapshot>| {
         let store = open(name);
@@ -174,8 +179,8 @@ fn compare_applied(bytes: Vec<u8>, expected_rows: usize) {
         assert_eq!(store.get_catalog_facts().unwrap().len(), expected_rows);
         store_bytes(&store)
     };
-    let before = apply("before.db", &legacy);
-    let after = apply("after.db", &current);
+    let before = apply("before", &legacy);
+    let after = apply("after", &current);
     assert_eq!(after.len(), before.len());
     assert!(
         after == before,
