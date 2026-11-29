@@ -200,7 +200,15 @@ pub(crate) fn record<R: RefusalReply>(
                 let trace = trace.as_ref().unwrap();
                 // The allocator runs on the writer thread and cannot update
                 // this trace. Its exclusions can show why no account was admitted.
+                // The concurrency refusal is decided there too, so the caller
+                // thread still shows the last checking stage (`service_tier`);
+                // its reply detail carries the reason across the thread hop.
                 let cause = if op == "route.account_for"
+                    && (detail.get("reason").and_then(Value::as_str) == Some("concurrency_full")
+                        || code == "concurrency_full")
+                {
+                    "concurrency_full"
+                } else if op == "route.account_for"
                     && code == "account_pool_exhausted"
                     && matches!(trace.reason, "service_tier" | "candidates_filter")
                     && all_offered_accounts_at_limit(params, &detail)
