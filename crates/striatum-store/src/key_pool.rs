@@ -671,7 +671,6 @@ mod wall_generation_tests {
     }
 
     // Migrated pool stores predate the history split; this rehearses their in-place migration without upgrading past 97.
-    #[cfg(unix)]
     #[test]
     fn newer_pool_refusal_replaces_a_long_migrated_deadline_with_its_short_retry() {
         let scratch = cortexkit_test_support::ScratchDir::new("migrated-pool-short-retry");
