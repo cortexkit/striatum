@@ -37,7 +37,10 @@ const KEY: [u8; 32] = [7; 32];
 const DAEMON: [u8; 16] = [0; 16];
 const DAEMON_VERSION: &str = "0.50.17";
 const NONCE: &str = "legacy-test-nonce";
-const DEADLINE: Duration = Duration::from_secs(12);
+// A hang detector for a spawned `ck-striatum`, not a speed bound. On hosted
+// Windows runners several of these processes start at once, each migrating a
+// fresh store, and startup there has taken more than 12 s.
+const DEADLINE: Duration = Duration::from_secs(60);
 
 struct Rig {
     scratch: ScratchDir,
