@@ -643,6 +643,7 @@ pub struct VaultRoster {
     pub grants: Vec<RosterGrant>,
 }
 
+pub(crate) mod bindings;
 mod listing;
 pub(crate) use listing::{condition_json, restore_credential_listing};
 
@@ -1493,6 +1494,13 @@ pub struct AccountQuotaState {
     pub readings: AccountReadings,
     pub(crate) recent_pace: recent_pace::RecentPace,
     pub roster: Option<VaultRoster>,
+    pub(crate) provider_mappings: BTreeMap<String, Vec<ProviderMapping>>,
+    pub(crate) catalog_providers: BTreeSet<String>,
+    pub(crate) binding_listing: Option<Arc<ScopedCredentialListing>>,
+    /// Only the background publishers take this lock. Both replace the same
+    /// persisted roster, so a vault refresh cannot overwrite a newer binding.
+    pub(crate) roster_write_gate: Arc<Mutex<()>>,
+    pub(crate) logged_inferred: BTreeSet<(String, String)>,
     /// Resolved identities for every listed credential, including API keys
     /// which have no vault account id.
     pub credential_identities: BTreeMap<String, CredentialIdentity>,
@@ -1512,6 +1520,11 @@ impl Default for AccountQuotaState {
             readings: AccountReadings::default(),
             recent_pace: Default::default(),
             roster: None,
+            provider_mappings: BTreeMap::new(),
+            catalog_providers: BTreeSet::new(),
+            binding_listing: None,
+            roster_write_gate: Default::default(),
+            logged_inferred: BTreeSet::new(),
             credential_identities: BTreeMap::new(),
             credential_orgs: BTreeMap::new(),
             roster_poll: RosterPoll::NotPolled,
@@ -1523,6 +1536,66 @@ impl Default for AccountQuotaState {
 }
 
 pub type SharedAccountQuota = Arc<Mutex<AccountQuotaState>>;
+
+#[derive(Debug, Clone)]
+pub(crate) struct ProviderMapping {
+    adapter: String,
+    account: String,
+    provider_ids: Vec<String>,
+    serves: Vec<String>,
+}
+
+fn provider_mappings(listing: &ScopedCredentialListing) -> BTreeMap<String, Vec<ProviderMapping>> {
+    let mut mappings: BTreeMap<String, Vec<_>> = BTreeMap::new();
+    for row in &listing.credentials {
+        let (Some(adapter), Some(account)) = (&row.refresh_adapter, &row.account_id) else {
+            continue;
+        };
+        if row.provider_ids.is_empty() && row.serves.is_empty() {
+            continue;
+        }
+        mappings
+            .entry(row.id.clone())
+            .or_default()
+            .push(ProviderMapping {
+                adapter: adapter.clone(),
+                account: account.clone(),
+                provider_ids: row.provider_ids.clone(),
+                serves: row.serves.clone(),
+            });
+    }
+    mappings
+}
+
+impl AccountQuotaState {
+    /// No mapping means a legacy record. A declared mapping that does not
+    /// resolve to this provider must never fall back to a quota row's vendor.
+    pub(crate) fn vault_credential_serves(
+        &self,
+        identity: &RosterIdentity,
+        credential: &str,
+        provider: &str,
+    ) -> Option<bool> {
+        let mut mappings = self
+            .provider_mappings
+            .get(credential)?
+            .iter()
+            .filter(|mapping| {
+                mapping.adapter == identity.refresh_adapter
+                    && mapping.account == identity.account_id
+            });
+        let first = mappings.next()?;
+        Some(std::iter::once(first).chain(mappings).all(|mapping| {
+            crate::broca_credentials::resolve_provider_mapping(
+                &mapping.provider_ids,
+                &mapping.serves,
+                &self.catalog_providers,
+            )
+            .iter()
+            .any(|vendor| vendor == provider)
+        }))
+    }
+}
 
 /// The account identity routing assigns to one listed vault credential. A
 /// credential without a vault account id is itself the login's account id.
@@ -1678,13 +1751,13 @@ pub fn restore_account_state(store: &SqliteRouteStateStore) -> AccountQuotaState
     }
     match store.account_vault_roster() {
         Ok(Some(row)) => {
-            if let Some(listing) = listing::restore_complete_listing(&row) {
-                state.credential_identities = credential_identities(&listing);
-                state.credential_orgs = credential_orgs(&listing);
-            }
             match serde_json::from_str::<VaultRoster>(&row.roster_json) {
                 Ok(roster) => state.roster = Some(roster),
                 Err(error) => tracing::warn!(error = %error, "persisted vault roster undecodable"),
+            }
+            if let Some(listing) = listing::restore_complete_listing(&row) {
+                state.credential_orgs = credential_orgs(&listing);
+                bindings::restore_bindings(&mut state, listing);
             }
         }
         Ok(None) => {}
@@ -1717,24 +1790,43 @@ pub fn apply_roster_listing(
     listing: &ScopedCredentialListing,
     at_ms: i64,
 ) -> Option<PersistedVaultRoster> {
-    let roster = build_roster(listing, state.roster.as_ref(), at_ms);
-    state.credential_identities = credential_identities(listing);
+    let effective = bindings::carry_bindings(state, listing);
+    let roster = build_roster(&effective, state.roster.as_ref(), at_ms);
+    if state
+        .binding_listing
+        .as_ref()
+        .is_none_or(|previous| previous.view != listing.view)
+    {
+        state.logged_inferred.clear();
+    }
+    state.credential_identities = credential_identities(&effective);
     state.credential_orgs = credential_orgs(listing);
-    let row = serde_json::to_value(&roster).ok().map(|mut value| {
-        // Quota identities omit API keys without account ids. Persist the
-        // full non-secret view too, for admission immediately after restart.
-        value["listing"] = listing::encode_with_orgs(listing, &state.credential_orgs);
+    state.provider_mappings = provider_mappings(&effective);
+    state.binding_listing = Some(Arc::new(listing.clone()));
+    let row = roster_with_listing(&roster, listing, &state.credential_orgs);
+    state.roster = Some(roster);
+    state.roster_poll = RosterPoll::Listed { at_ms };
+    bindings::log_inferred_accounts(state);
+    row
+}
+
+fn roster_with_listing(
+    roster: &VaultRoster,
+    listing: &ScopedCredentialListing,
+    credential_orgs: &BTreeMap<String, String>,
+) -> Option<PersistedVaultRoster> {
+    serde_json::to_value(roster).ok().map(|mut value| {
+        // Keep the vault's original rows alongside any inferred identity so
+        // restore can distinguish an inferred account from a vault assertion.
+        value["listing"] = listing::encode_with_orgs(listing, credential_orgs);
         value["listing_includes_conditions"] = Value::Bool(true);
         value["listing_includes_org_ids"] = Value::Bool(true);
         PersistedVaultRoster {
             view: roster.view.clone(),
             roster_json: value.to_string(),
-            fetched_at: at_ms,
+            fetched_at: roster.fetched_at_ms,
         }
-    });
-    state.roster = Some(roster);
-    state.roster_poll = RosterPoll::Listed { at_ms };
-    row
+    })
 }
 
 fn claim_unknown_credential_warning(credential_ref: &str) -> bool {
@@ -1821,11 +1913,9 @@ pub fn apply_usage_reply(
     ),
     String,
 > {
-    Ok(apply_decoded_usage_reply(
-        state,
-        decode_usage_envelope(body)?,
-        received_at_ms,
-    ))
+    let envelope = decode_usage_envelope(body)?;
+    bindings::stage_new_bindings(state, &envelope);
+    Ok(apply_decoded_usage_reply(state, envelope, received_at_ms))
 }
 
 pub(super) fn apply_decoded_usage_reply(
@@ -1949,7 +2039,16 @@ pub(crate) fn refresh_serving_methods(
     let accounts = state.lock().ok().map(|guard| guard.clone());
     #[cfg(test)]
     after_join_snapshot_for_test();
-    if let (Some(accounts), Ok(catalog)) = (accounts, store.get_selection_catalog()) {
+    if let (Some(mut accounts), Ok(catalog)) = (accounts, store.get_selection_catalog()) {
+        let providers = catalog
+            .facts
+            .iter()
+            .map(|fact| fact.provider_id.clone())
+            .collect();
+        if let Ok(mut state) = state.lock() {
+            state.catalog_providers = providers;
+            accounts.catalog_providers = state.catalog_providers.clone();
+        }
         // The join resolves providers missing their own catalog rows from the
         // cached vault listing and catalog facts, then uses the listed login's
         // authentication method to choose the billing plane.
@@ -2137,21 +2236,39 @@ async fn apply_live_listing(
             Err(error) => credentials.note_failure(error),
         }
     }
-    let roster_row = match state.lock() {
-        Ok(mut guard) => match &listing {
-            Ok(listing) => apply_roster_listing(&mut guard, listing, at_ms),
-            Err(error) => {
-                guard.roster_poll = roster_poll_failure(error, at_ms);
-                None
+    match &listing {
+        Ok(listing) => {
+            let mut persisted = persisted_view.lock().await;
+            let mut last_view = persisted.clone();
+            let (state, store, listing) = (state.clone(), store.clone(), listing.clone());
+            let saved = crate::stage_timing::spawn_job_blocking(move || {
+                let gate = state
+                    .lock()
+                    .map_err(|_| "account cache poisoned")?
+                    .roster_write_gate
+                    .clone();
+                let _write = gate.lock().map_err(|_| "vault roster writer poisoned")?;
+                let row = apply_roster_listing(
+                    &mut *state.lock().map_err(|_| "account cache poisoned")?,
+                    &listing,
+                    at_ms,
+                );
+                if let Some(row) = row {
+                    persist_roster(&store, row, &mut last_view)?;
+                }
+                Ok::<_, String>(last_view)
+            })
+            .await;
+            match saved {
+                Ok(Ok(last_view)) => *persisted = last_view,
+                Ok(Err(error)) => tracing::warn!(error = %error, "vault roster not persisted"),
+                Err(error) => tracing::warn!(error = %error, "vault roster refresh worker failed"),
             }
-        },
-        Err(_) => None,
-    };
-    if let Some(row) = roster_row {
-        if let Err(error) =
-            persist_roster_if_changed(store, row, &mut *persisted_view.lock().await).await
-        {
-            tracing::warn!(error = %error, "vault roster not persisted");
+        }
+        Err(error) => {
+            if let Ok(mut guard) = state.lock() {
+                guard.roster_poll = roster_poll_failure(error, at_ms);
+            }
         }
     }
 
@@ -2207,23 +2324,32 @@ async fn refresh_derived_views(
 
 /// The listing view is the vault's digest, not its poll time. Remember only
 /// successful writes so an unchanged listing retries after a store failure.
+#[cfg(test)]
 pub(crate) async fn persist_roster_if_changed(
     store: &Arc<SqliteRouteStateStore>,
     row: PersistedVaultRoster,
     persisted_view: &mut Option<String>,
 ) -> Result<(), String> {
-    if persisted_view.as_ref() == Some(&row.view) {
-        return Ok(());
-    }
-    let view = row.view.clone();
     let store = Arc::clone(store);
-    crate::stage_timing::spawn_job_blocking(move || {
-        crate::account_writer::put_account_vault_roster(&store, &row)
+    let mut view = persisted_view.clone();
+    *persisted_view = crate::stage_timing::spawn_job_blocking(move || {
+        persist_roster(&store, row, &mut view)?;
+        Ok::<_, String>(view)
     })
     .await
-    .map_err(|e| e.to_string())?
-    .map_err(|e| e.to_string())?;
-    *persisted_view = Some(view);
+    .map_err(|e| e.to_string())??;
+    Ok(())
+}
+
+fn persist_roster(
+    store: &SqliteRouteStateStore,
+    row: PersistedVaultRoster,
+    persisted_view: &mut Option<String>,
+) -> Result<(), String> {
+    if persisted_view.as_ref() != Some(&row.view) {
+        crate::account_writer::put_account_vault_roster(store, &row).map_err(|e| e.to_string())?;
+        *persisted_view = Some(row.view);
+    }
     Ok(())
 }
 
