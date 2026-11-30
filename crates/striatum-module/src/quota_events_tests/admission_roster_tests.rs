@@ -1,0 +1,312 @@
+use super::*;
+use crate::account_selection::{handle, rfc3339, Ctx, OpReply, ACCOUNT_FOR_OP};
+use crate::config_overrides::AccountSelectionFlags;
+use cortexkit_claustrum_client::{ListedCredential, ScopedCredentialListing};
+use striatum_core::accounts::AllocatorPolicy;
+
+pub(crate) const NOW: i64 = 1_795_708_800_000;
+pub(crate) const A: &str = "00000000-0000-4000-8000-00000000001a";
+pub(crate) const B: &str = "00000000-0000-4000-8000-00000000001b";
+pub(crate) const CRED_A: &str = "oauth:anthropic:quota-incident-a";
+pub(crate) const CRED_B: &str = "oauth:anthropic:quota-incident-b";
+
+fn list_logins(live: &LiveQuota, ambiguous: bool) {
+    let login = |credential: &str, account: &str, adapter: &str| ListedCredential {
+        id: credential.into(),
+        credential_type: "oauth".into(),
+        refresh_adapter: Some(adapter.into()),
+        provider_ids: vec![adapter.into()],
+        account_id: Some(account.into()),
+        state: "active".into(),
+        ..Default::default()
+    };
+    let mut credentials = vec![login(CRED_A, A, "anthropic"), login(CRED_B, B, "anthropic")];
+    if ambiguous {
+        credentials.push(login("oauth:openai:other", A, "openai"));
+    }
+    account_quota::apply_roster_listing(
+        &mut live.accounts.lock().unwrap(),
+        &ScopedCredentialListing {
+            credentials,
+            view: if ambiguous { "ambiguous" } else { "initial" }.into(),
+            ..Default::default()
+        },
+        NOW,
+    );
+}
+
+pub(crate) fn claude(account: &str, at: i64) -> Value {
+    let (credential, used) = if account == A {
+        (CRED_A, 5.0)
+    } else {
+        (CRED_B, 50.0)
+    };
+    json!({
+        "provider": "claude", "apiProvider": "anthropic", "account": account,
+        "credentialRef": credential, "accountInfo": {"email": format!("{account}@example.test")},
+        "fetchedAt": rfc3339(at), "usage": {
+            "primary": {"usedPercent": used, "windowMinutes": 300},
+            "secondary": {"usedPercent": used, "windowMinutes": 10080}
+        }
+    })
+}
+
+pub(crate) fn timed_out_claude() -> Value {
+    json!({
+        "provider": "claude", "apiProvider": "anthropic", "credentialRef": CRED_A,
+        "error": "fetch deadline exceeded", "errorClass": "upstream_failed"
+    })
+}
+
+pub(crate) struct AdmissionIngest(LiveQuota);
+
+impl AdmissionIngest {
+    pub(crate) fn new(store: SharedStore, accounts: account_quota::SharedAccountQuota) -> Self {
+        Self(LiveQuota {
+            cache: Default::default(),
+            accounts,
+            store,
+            snapshot_baseline: Default::default(),
+        })
+    }
+
+    pub(crate) async fn snapshot(&self, at: i64, entries: &[Value], complete: bool) {
+        ingest_snapshot(&self.0, at, entries, complete).await;
+    }
+
+    pub(crate) async fn sample(&self, at: i64, entry: Value) {
+        ingest_sample(&self.0, at, entry).await;
+    }
+}
+
+async fn ingest_snapshot(live: &LiveQuota, at: i64, entries: &[Value], complete: bool) {
+    let _clock = crate::InjectedClock::set(at as u64);
+    let mut source = Source {
+        snapshot: serde_json::to_vec(&json!({
+            "result": entries, "completeProviders": if complete { vec!["claude"] } else { vec![] }
+        }))
+        .unwrap(),
+        ..Default::default()
+    };
+    assert!(snapshot(&mut source, live).await);
+}
+
+async fn ingest_sample(live: &LiveQuota, at: i64, sample: Value) {
+    let bus = bus();
+    let mut cursor = Cursor::new(&bus, live).await;
+    let notice = |mut entry: Value, seq| {
+        entry["epoch"] = json!("test-epoch");
+        entry["seq"] = json!(seq);
+        entry
+    };
+    let initial = notice(claude(A, NOW), 1);
+    let mut source = Source {
+        snapshot: serde_json::to_vec(&json!({
+            "result": [initial, claude(B, NOW)], "completeProviders": ["claude"]
+        }))
+        .unwrap(),
+        ..Default::default()
+    };
+    let mut sequence = SequenceState::default();
+    // A fresh consumer first recovers the inventory; the next notice is incremental.
+    for (at, entry) in [(NOW, initial), (at, notice(sample, 2))] {
+        let _clock = crate::InjectedClock::set(at as u64);
+        publish(&bus, &mut source, &entry.to_string()).await;
+        consume_one(&mut cursor, &mut source, live, &mut sequence, SUBJECT)
+            .await
+            .unwrap();
+    }
+    assert_eq!(cursor.acks, 2);
+    assert_eq!(source.snapshots, 1);
+}
+
+fn admit(live: &LiveQuota, at: i64, id: &str, key: &str, pin: Option<&Value>) -> Value {
+    let mut params = json!({
+        "provider": "anthropic", "model": "claude-opus-5-5", "affinity_model": "claude-opus-5-5",
+        "conversation_key": key, "caller": {"runner": "broca", "harness": "test"},
+        "admission_id": id, "mode": "admit", "initial_input_bytes": 1000,
+        "candidates": {"view_digest": "runner-view", "accounts": [
+            {"account_id": A, "credential_id": CRED_A},
+            {"account_id": B, "credential_id": CRED_B}
+        ]}
+    });
+    if let Some(pin) = pin {
+        params["mode"] = json!("renew");
+        params["expected_pin"] = json!({"id": pin["id"], "generation": pin["generation"]});
+    }
+    let body = serde_json::to_vec(&json!({"method": ACCOUNT_FOR_OP, "params": params})).unwrap();
+    let ctx = Ctx {
+        store: &live.store,
+        accounts: Some(&live.accounts),
+        flags: AccountSelectionFlags { enabled: true },
+        policy: &AllocatorPolicy::default(),
+        now_ms: at,
+        classes: None,
+    };
+    match handle(ACCOUNT_FOR_OP, &body, "reserved:broca", &ctx) {
+        OpReply::Result(value) => value,
+        error => panic!("{id}: expected admission, got {error:?}"),
+    }
+}
+
+fn admitted_on_a(reply: &Value, reason: &str) {
+    assert_eq!(reply["reason"]["code"], reason, "{reply}");
+    assert_eq!(reply["account"]["account_id"], A);
+    assert_eq!(reply["account"]["credential_id"], CRED_A);
+}
+
+fn decision(live: &LiveQuota, id: &str) -> (Value, Value) {
+    let row = live
+        .store
+        .account_decisions(striatum_store::DECISION_MODE_SERVE, 20)
+        .unwrap()
+        .into_iter()
+        .find(|row| row.admission_id.as_deref() == Some(id))
+        .unwrap();
+    (
+        serde_json::from_str(row.context_json.as_deref().unwrap()).unwrap(),
+        serde_json::from_str(&row.decision_json).unwrap(),
+    )
+}
+
+fn assert_cold_quota_unknown(live: &LiveQuota, id: &str, reason: &str) {
+    let (context, decision) = decision(live, id);
+    assert_eq!(context["roster"]["account_ids"], json!([A, B]));
+    let note = decision["explanation"]["accounts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|note| note["account_id"] == A)
+        .unwrap();
+    assert!(
+        note["exclusions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|exclusion| exclusion["reason"] == reason),
+        "expected {reason} for A: {note}"
+    );
+}
+
+async fn pin_a(live: &LiveQuota) -> Value {
+    list_logins(live, false);
+    ingest_snapshot(live, NOW, &[claude(A, NOW), claude(B, NOW)], true).await;
+    let first = admit(live, NOW, "initial", "sticky", None);
+    admitted_on_a(&first, "cold_scored");
+    first["pin"].clone()
+}
+
+fn renew_a(live: &LiveQuota, at: i64, id: &str, pin: &Value) {
+    let reply = admit(live, at, id, "sticky", Some(pin));
+    admitted_on_a(&reply, "sticky_hit");
+    assert_eq!(reply["pin"]["id"], pin["id"]);
+    assert_eq!(reply["pin"]["generation"], pin["generation"]);
+}
+
+#[tokio::test]
+async fn claude_outage_shapes_keep_a_sticky_login_and_its_last_good_quota() {
+    let (_scratch, live) = fixture();
+    let pin = pin_a(&live).await;
+    let mut stale = claude(A, NOW);
+    stale["stale"] = json!({"since": rfc3339(NOW + 1_000), "class": "upstream_failed"});
+    ingest_sample(&live, NOW + 1_000, stale.clone()).await;
+    renew_a(&live, NOW + 1_000, "fast-failure", &pin);
+
+    ingest_snapshot(
+        &live,
+        NOW + 2_000,
+        &[timed_out_claude(), claude(B, NOW + 2_000)],
+        false,
+    )
+    .await;
+    {
+        let guard = live.accounts.lock().unwrap();
+        let key = ("claude".into(), A.into());
+        let kept = &guard.readings.readings[&key];
+        assert_eq!(kept.entry["fetchedAt"], stale["fetchedAt"]);
+        assert_eq!(kept.entry["usage"], stale["usage"]);
+        assert_eq!(kept.entry["stale"], stale["stale"]);
+        assert!(!guard.readings.completeness["claude"].last_poll_complete);
+    }
+    renew_a(&live, NOW + 2_000, "deadline", &pin);
+
+    ingest_snapshot(&live, NOW + 3_000, &[stale, claude(B, NOW + 3_000)], true).await;
+    renew_a(&live, NOW + 3_000, "fast-failure-again", &pin);
+}
+
+#[tokio::test]
+async fn claude_outage_deadline_shape_keeps_a_cold_login_with_unknown_quota() {
+    let (_scratch, live) = fixture();
+    list_logins(&live, false);
+    ingest_snapshot(&live, NOW, &[timed_out_claude(), claude(B, NOW)], false).await;
+    {
+        let guard = live.accounts.lock().unwrap();
+        let key = ("claude".into(), A.into());
+        let stored = &guard.readings.readings[&key];
+        assert_eq!(stored.entry, timed_out_claude());
+        assert!(stored.tombstoned_at_ms.is_none());
+    }
+    let reply = admit(&live, NOW, "cold-deadline", "cold", None);
+    assert_eq!(reply["account"]["account_id"], B);
+    assert_cold_quota_unknown(&live, "cold-deadline", "entry_error_class");
+}
+
+#[tokio::test]
+async fn vendorless_sample_does_not_withdraw_a_sticky_vault_login() {
+    let (_scratch, live) = fixture();
+    let pin = pin_a(&live).await;
+    let mut sample = claude(A, NOW + 1_000);
+    sample.as_object_mut().unwrap().remove("apiProvider");
+    ingest_sample(&live, NOW + 1_000, sample).await;
+    renew_a(&live, NOW + 1_000, "vendorless", &pin);
+}
+
+#[tokio::test]
+async fn foreign_vendor_sample_does_not_withdraw_a_sticky_vault_login() {
+    let (_scratch, live) = fixture();
+    let pin = pin_a(&live).await;
+    let mut sample = claude(A, NOW + 1_000);
+    sample["apiProvider"] = json!("openai");
+    ingest_sample(&live, NOW + 1_000, sample).await;
+    renew_a(&live, NOW + 1_000, "foreign", &pin);
+}
+
+#[tokio::test]
+async fn ambiguous_sample_join_does_not_withdraw_a_sticky_vault_login() {
+    let (_scratch, live) = fixture();
+    let pin = pin_a(&live).await;
+    list_logins(&live, true);
+    ingest_sample(&live, NOW + 1_000, claude(A, NOW + 1_000)).await;
+    renew_a(&live, NOW + 1_000, "ambiguous", &pin);
+}
+
+#[tokio::test]
+async fn tombstoned_vendorless_sample_does_not_withdraw_a_sticky_vault_login() {
+    let (_scratch, live) = fixture();
+    let pin = pin_a(&live).await;
+    let mut sample = claude(A, NOW + 1_000);
+    sample.as_object_mut().unwrap().remove("apiProvider");
+    ingest_sample(&live, NOW + 1_000, sample).await;
+    ingest_snapshot(&live, NOW + 2_000, &[claude(B, NOW + 2_000)], true).await;
+    {
+        let guard = live.accounts.lock().unwrap();
+        let key = ("claude".into(), A.into());
+        assert_eq!(
+            guard.readings.readings[&key].tombstoned_at_ms,
+            Some(NOW + 2_000)
+        );
+    }
+    renew_a(&live, NOW + 2_000, "tombstone", &pin);
+}
+
+#[tokio::test]
+async fn foreign_vendor_numbers_are_not_quota_for_a_vault_mapped_login() {
+    let (_scratch, live) = fixture();
+    list_logins(&live, false);
+    let mut foreign = claude(A, NOW);
+    foreign["apiProvider"] = json!("openai");
+    ingest_snapshot(&live, NOW, &[foreign, claude(B, NOW)], true).await;
+    let reply = admit(&live, NOW, "cold-foreign", "cold", None);
+    assert_eq!(reply["account"]["account_id"], B);
+    assert_cold_quota_unknown(&live, "cold-foreign", "quota_missing");
+}

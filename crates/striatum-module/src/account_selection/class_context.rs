@@ -185,6 +185,8 @@ struct ReadingRecord {
 #[derive(Default)]
 struct ReadingIndex {
     accounts: BTreeMap<String, Vec<ReadingRecord>>,
+    tombstones: BTreeMap<String, Vec<account_quota::StoredReading>>,
+    binding_conflicts: BTreeMap<String, Vec<account_quota::StoredReading>>,
     quota_signal: BTreeSet<String>,
 }
 
@@ -243,13 +245,25 @@ impl ClassContext {
             #[cfg(test)]
             count_index_build(1);
             let mut index = ReadingIndex::default();
-            for reading in self
-                .quota
-                .readings
-                .readings
-                .values()
-                .filter(|r| r.tombstoned_at_ms.is_none())
-            {
+            for reading in self.quota.readings.readings.values() {
+                if self.quota.binding_conflict(reading) {
+                    if let Some(credential) = reading.entry["credentialRef"].as_str() {
+                        index
+                            .binding_conflicts
+                            .entry(credential.to_owned())
+                            .or_default()
+                            .push(reading.clone());
+                    }
+                    continue;
+                }
+                if reading.tombstoned_at_ms.is_some() {
+                    index
+                        .tombstones
+                        .entry(reading.account_id.clone())
+                        .or_default()
+                        .push(reading.clone());
+                    continue;
+                }
                 let decoded: Option<AccountEntry> =
                     serde_json::from_value(reading.entry.clone()).ok();
                 let fetched = reading
@@ -1748,13 +1762,47 @@ impl ClassContext {
         let account_id = self.account_id(row).to_owned();
         let capacity = format!("{}/{}", fact.provider_id, fact.model_id);
         let model_pools = self.config.quota_model_pools();
-        let reading = self
-            .reading_index()
+        let index = self.reading_index();
+        for (rows, reason) in [
+            (index.tombstones.get(&account_id), "tombstoned"),
+            (index.binding_conflicts.get(&row.id), "conflicting_account"),
+        ] {
+            for reading in rows.into_iter().flatten() {
+                warn_rejected_quota(&row.id, reading, reason, self.now_ms);
+            }
+        }
+        let reading = index
             .accounts
             .get(&account_id)
             .into_iter()
             .flatten()
-            .filter(|reading| self.quota_serves(&reading.reading, row, fact, &capacity))
+            .filter(|reading| {
+                let reading = &reading.reading;
+                let vendor = reading.routing_provider();
+                let reason = if !self.quota_serves(reading, row, fact, &capacity) {
+                    if vendor.is_none() {
+                        "vendorless"
+                    } else {
+                        "foreign"
+                    }
+                } else if vendor.is_some()
+                    && self.quota.roster.as_ref().is_some_and(|roster| {
+                        let mut matches = roster
+                            .identities
+                            .iter()
+                            .filter(|identity| identity.account_id == account_id);
+                        matches.next().is_some_and(|identity| {
+                            !identity.credential_ids.contains(&row.id) || matches.next().is_some()
+                        })
+                    })
+                {
+                    "ambiguous"
+                } else {
+                    return true;
+                };
+                warn_rejected_quota(&row.id, reading, reason, self.now_ms);
+                false
+            })
             .max_by_key(|reading| reading.fetched);
         let usage = reading
             .and_then(|reading| reading.decoded.as_ref())

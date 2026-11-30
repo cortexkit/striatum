@@ -317,11 +317,18 @@ pub(crate) fn credential_providers(
     row: &ListedCredential,
     catalog: &BTreeSet<String>,
 ) -> Vec<String> {
-    if !row.provider_ids.is_empty() {
-        return row.provider_ids.clone();
+    resolve_provider_mapping(&row.provider_ids, &row.serves, catalog)
+}
+
+pub(crate) fn resolve_provider_mapping(
+    provider_ids: &[String],
+    serves: &[String],
+    catalog: &BTreeSet<String>,
+) -> Vec<String> {
+    if !provider_ids.is_empty() {
+        return provider_ids.to_vec();
     }
-    let vendors: BTreeSet<_> = row
-        .serves
+    let vendors: BTreeSet<_> = serves
         .iter()
         .filter(|vendor| catalog.contains(*vendor))
         .collect();
@@ -877,6 +884,9 @@ impl CredentialData {
             .map(|row| {
                 if let Some(account) = &row.account_id {
                     return (row.id.clone(), Some(account.clone()));
+                }
+                if let Some(account) = quota.inferred_account(row) {
+                    return (row.id.clone(), account.map(str::to_owned));
                 }
                 let providers = credential_providers(row, &self.catalog_providers);
                 let accounts: BTreeSet<_> = quota
