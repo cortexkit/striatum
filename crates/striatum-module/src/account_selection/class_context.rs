@@ -2449,7 +2449,10 @@ impl ClassContext {
         model: &str,
         priced_per_token: bool,
     ) -> (RosterBuild, BTreeMap<String, i64>) {
-        self.build_route_roster(provider, model, priced_per_token, false)
+        let (mut roster, fenced) =
+            self.build_route_roster(provider, model, priced_per_token, false);
+        roster.skip_route_fenced(&fenced);
+        (roster, fenced)
     }
 
     /// Admission applies the condition gate after the decision's tier, size,
@@ -2486,8 +2489,7 @@ impl ClassContext {
             {
                 let view = self.view(row, fact);
                 if let Some(until) = fenced.get(&view.account_id) {
-                    skipped.insert(view.account_id, *until);
-                    continue;
+                    skipped.insert(view.account_id.clone(), *until);
                 }
                 if let Some(existing) = accounts.get_mut(&view.account_id) {
                     existing.credentials.extend(view.credentials);

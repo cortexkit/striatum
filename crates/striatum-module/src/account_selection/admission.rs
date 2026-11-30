@@ -933,8 +933,9 @@ pub(super) fn prepare_and_admit(
             ),
         ));
     }
+    let keep_route_fenced = parsed.fork_of.is_none();
     let (mut roster, route_fenced, class, selection, bound_tier) =
-        match prepare_roster(&parsed, ctx) {
+        match prepare_roster(&parsed, ctx, keep_route_fenced) {
             Ok(prepared) => prepared,
             Err(reply) => return Err(reply),
         };
@@ -955,11 +956,13 @@ pub(super) fn prepare_and_admit(
             bound.route_fenced.clone_from(&route_fenced);
             bound
         });
+    let mut route_refusal = None;
     parsed.service_tier_chosen = if let Some(bound) = &parsed.bound_tier {
         if !roster
             .roster
             .iter()
             .flat_map(|r| &r.accounts)
+            .filter(|account| !route_fenced.contains_key(&account.account_id))
             .any(|account| {
                 account.credentials.iter().any(|credential| {
                     parsed.offers_pair(&account.account_id, &credential.credential_id)
@@ -968,11 +971,14 @@ pub(super) fn prepare_and_admit(
         {
             let refusal =
                 bound_tier_empty_refusal(&parsed, ctx, principal, &provider, class, &roster);
-            return Err(check_held_test(&parsed, refusal));
+            if !may_hold_observation_backoff(&parsed, ctx, &roster, &route_fenced) {
+                return Err(check_held_test(&parsed, refusal));
+            }
+            route_refusal = Some(refusal);
         }
         Some(bound.tier)
     } else {
-        match prepare_service_tier(&mut parsed, ctx, &mut roster, class, None) {
+        match prepare_service_tier(&mut parsed, ctx, &mut roster, class, None, &route_fenced) {
             Ok(tier) => tier,
             Err(reply) => return Err(reply),
         }
@@ -985,23 +991,29 @@ pub(super) fn prepare_and_admit(
         selection.as_ref(),
     ));
     if let Some(reply) = route_fence_refusal(&roster, &route_fenced, &parsed, ctx.now_ms) {
-        return Err(check_held_test(&parsed, because("route_fence", reply)));
+        let reply = because("route_fence", reply);
+        if !may_hold_observation_backoff(&parsed, ctx, &roster, &route_fenced) {
+            return Err(check_held_test(&parsed, reply));
+        }
+        route_refusal.get_or_insert(reply);
     }
     #[cfg(test)]
     run_after_roster_hook(&parsed.admission_id);
-    if !roster.roster.as_ref().is_some_and(|roster| {
-        roster.accounts.iter().any(|account| {
-            parsed.candidates.as_ref().is_none_or(|candidates| {
-                candidates.accounts.iter().any(|candidate| {
-                    candidate.account_id == account.account_id
-                        && account
-                            .credentials
-                            .iter()
-                            .any(|credential| credential.credential_id == candidate.credential_id)
-                })
+    if route_refusal.is_none()
+        && !roster.roster.as_ref().is_some_and(|roster| {
+            roster.accounts.iter().any(|account| {
+                !route_fenced.contains_key(&account.account_id)
+                    && parsed.candidates.as_ref().is_none_or(|candidates| {
+                        candidates.accounts.iter().any(|candidate| {
+                            candidate.account_id == account.account_id
+                                && account.credentials.iter().any(|credential| {
+                                    credential.credential_id == candidate.credential_id
+                                })
+                        })
+                    })
             })
         })
-    }) {
+    {
         if let Some(classes) = ctx.classes.as_ref() {
             if let Some(reply) = empty_roster_refusal(
                 classes,
@@ -1083,6 +1095,8 @@ pub(super) fn prepare_and_admit(
                 &writer_params,
                 &writer_provider,
                 &roster,
+                keep_route_fenced.then_some(&route_fenced),
+                route_refusal.as_ref(),
                 &request_fingerprint,
                 &mut pin_diagnostic,
             )?;
@@ -1206,6 +1220,7 @@ pub(super) fn decision_class(
 pub(super) fn prepare_roster(
     parsed: &AccountForParams,
     ctx: &Ctx<'_>,
+    keep_route_fenced: bool,
 ) -> Result<
     (
         RosterBuild,
@@ -1231,6 +1246,9 @@ pub(super) fn prepare_roster(
         }
         None => roster_for_model(ctx, &provider, Some(&normalize(&parsed.model))),
     };
+    if !keep_route_fenced {
+        roster.skip_route_fenced(&route_fenced);
+    }
     let bound_tier = BoundTier::read(parsed, ctx, &provider, selection.as_ref())?;
     if let (Some(bound), Some(roster)) = (&bound_tier, &mut roster.roster) {
         for account in &mut roster.accounts {
@@ -1487,6 +1505,44 @@ pub(crate) fn preflight_model_for_class_with_reset(
 /// How long a request whose probe claim was refused while every clock
 /// looked due waits before asking again.
 const LOST_PROBE_RETRY_MS: i64 = 1_000;
+const MAX_STICKY_BACKOFF_MS: i64 = 15 * 60_000;
+
+fn short_backoff(until: i64, now: i64) -> bool {
+    until > now && until <= now.saturating_add(MAX_STICKY_BACKOFF_MS)
+}
+
+// Let the admission transaction check for an established pin when preflight
+// would otherwise refuse because every offered login is fenced.
+fn may_hold_observation_backoff(
+    params: &AccountForParams,
+    ctx: &Ctx<'_>,
+    roster: &RosterBuild,
+    route_fenced: &BTreeMap<String, i64>,
+) -> bool {
+    params.fork_of.is_none()
+        && ctx.classes.as_ref().is_some_and(|classes| {
+            roster
+                .roster
+                .iter()
+                .flat_map(|roster| &roster.accounts)
+                .any(|view| {
+                    route_fenced.contains_key(&view.account_id)
+                        && view.credentials.iter().any(|credential| {
+                            params.offers_pair(&view.account_id, &credential.credential_id)
+                                && classes.rechecks.iter().any(|origin| {
+                                    origin.kind == "observation"
+                                        && short_backoff(origin.due_at(), ctx.now_ms)
+                                        && origin.applies(
+                                            &params.provider,
+                                            &view.account_id,
+                                            &credential.credential_id,
+                                            &params.model,
+                                        )
+                                })
+                        })
+                })
+        })
+}
 
 /// When a request whose claim on `origins` was refused may try again: the
 /// latest time any of them opens. A slot another request holds stays closed
@@ -1534,6 +1590,8 @@ pub(super) fn serve(
         params,
         provider,
         roster,
+        None,
+        None,
         request_fingerprint,
         &mut None,
     )
@@ -1547,6 +1605,8 @@ fn serve_with_pin_diagnostic(
     params: &AccountForParams,
     provider: &str,
     roster: &RosterBuild,
+    route_fenced: Option<&BTreeMap<String, i64>>,
+    route_refusal: Option<&OpReply>,
     request_fingerprint: &str,
     pin_diagnostic: &mut Option<Value>,
 ) -> RouteStateResult<OpReply> {
@@ -1558,7 +1618,7 @@ fn serve_with_pin_diagnostic(
     let policy = ctx.provider_policy(provider);
     // An admission not open in memory may be closed in SQL: check by key here,
     // before allocating, so a closed admission replays its stored answer.
-    let existing = if params.admission_id_generated {
+    let existing = if params.admission_id_generated || route_refusal.is_some() {
         tx.open_admission(principal, &params.admission_id)?
     } else {
         tx.admission(principal, &params.admission_id)?
@@ -1583,6 +1643,9 @@ fn serve_with_pin_diagnostic(
         Some(affinity) => tx.pin_has_started(affinity)?,
         None => false,
     };
+    if let Some(reply) = route_refusal.filter(|_| !established) {
+        return Ok(reply.clone());
+    }
     let mut roster = roster.clone();
     // Explicit candidates already bound the choice. Keep their blocked
     // credentials until the atomic probe check can preserve the refusal cause.
@@ -1682,6 +1745,46 @@ fn serve_with_pin_diagnostic(
             .request_input_tokens
             .unwrap_or_else(|| params.initial_input_bytes.div_ceil(4)),
     ) as i64;
+    if let Some(route_fenced) = route_fenced {
+        inputs.route_fenced.extend(route_fenced.keys().cloned());
+        if let Some(pin) = affinity_row.as_ref().filter(|_| established) {
+            let applicable = || {
+                origins.iter().filter(|origin| {
+                    targets(origin, &pin.account_id, &pin.credential_id)
+                        && origin.principal.as_deref().is_none_or(|id| id == principal)
+                        && origin
+                            .admission_id
+                            .as_deref()
+                            .is_none_or(|id| id == params.admission_id)
+                        && origin.size_class.is_none_or(|class| class == size)
+                })
+            };
+            if let Some(until) = applicable()
+                .filter(|origin| origin.kind == "observation")
+                .map(striatum_store::FenceRecheck::due_at)
+                .filter(|until| *until > now)
+                .max()
+            {
+                inputs.route_fenced.insert(pin.account_id.clone());
+                if short_backoff(until, now)
+                    && applicable()
+                        .filter(|origin| {
+                            !matches!(
+                                origin.kind.as_str(),
+                                "observation" | "transient_route" | "principal"
+                            )
+                        })
+                        .all(|origin| {
+                            ctx.classes.as_ref().is_some_and(|classes| {
+                                classes.origin_due(origin, &pin.account_id, &params.model)
+                            })
+                        })
+                {
+                    inputs.pinned_backoff_until_ms = Some(until);
+                }
+            }
+        }
+    }
     let quota_due = |account: &str, credential: &str| {
         striatum_store::FenceRecheck::quota_group_due(
             origins.iter().filter(|origin| {
@@ -2002,6 +2105,12 @@ fn serve_with_pin_diagnostic(
             }
         }
     };
+    if let Some(reply) = route_refusal {
+        if !matches!(&decision.outcome, Outcome::Hold(hold) if hold.basis == striatum_core::accounts::HoldBasis::TransientBackoff)
+        {
+            return Ok(reply.clone());
+        }
+    }
     let prepared_refusal = if !matches!(decision.outcome, Outcome::Admit(_))
         || matches!(
             decision.explanation.affinity,
@@ -2227,31 +2336,32 @@ fn serve_with_pin_diagnostic(
                 created_at: now,
             })?;
             let refresh_adapter = refresh_adapter_for(roster, &hold.account_id);
+            let mut detail = json!({
+                "code": "account_hold",
+                "retry_after_s": hold.retry_after_s,
+                "decision_id": decision_id,
+                "account": {
+                    "provider": provider,
+                    "account_id": hold.account_id,
+                    "credential_id": hold.credential_id,
+                    "refresh_adapter": refresh_adapter,
+                    "method": ctx.classes.as_ref().map_or("oauth", |classes| classes.method(&hold.credential_id)),
+                },
+                "pin": { "id": hold.pin_id, "generation": hold.pin_generation },
+                "reset_at": rfc3339(hold.reset_at_ms),
+                "basis": wire(&hold.basis),
+                "exclusions": wire_exclusions(&decision),
+            });
+            if hold.basis == striatum_core::accounts::HoldBasis::TransientBackoff {
+                detail["transient_retry_at_ms"] = json!(hold.reset_at_ms);
+            }
             Ok(OpReply::typed(
                 "account_hold",
                 format!(
                     "account {} is in a short hold; retry after {} s",
                     hold.account_id, hold.retry_after_s
                 ),
-                fork::hold_detail(
-                    params,
-                    json!({
-                        "code": "account_hold",
-                        "retry_after_s": hold.retry_after_s,
-                        "decision_id": decision_id,
-                        "account": {
-                            "provider": provider,
-                            "account_id": hold.account_id,
-                            "credential_id": hold.credential_id,
-                            "refresh_adapter": refresh_adapter,
-                            "method": ctx.classes.as_ref().map_or("oauth", |classes| classes.method(&hold.credential_id)),
-                        },
-                        "pin": { "id": hold.pin_id, "generation": hold.pin_generation },
-                        "reset_at": rfc3339(hold.reset_at_ms),
-                        "basis": wire(&hold.basis),
-                        "exclusions": wire_exclusions(&decision),
-                    }),
-                ),
+                fork::hold_detail(params, detail),
             ))
         }
         Outcome::Refuse(refusal) => {
