@@ -378,9 +378,20 @@ pub(crate) fn build_fixture(catalog_facts: usize, listed_credentials: usize) -> 
     {
         let shared = harness.credentials();
         let mut credentials = shared.lock().unwrap();
+        let mut quota = crate::ACCOUNT_QUOTA.get().unwrap().lock().unwrap();
+        let bound_listing = quota.binding_listing.as_ref().unwrap();
         let mut rows = credentials.listed_credentials().to_vec();
         for row in &mut rows {
+            // The account ID is missing from this listing, but a binding from
+            // the same vault record version still supplies it.
             row.account_id = None;
+            if let Some(bound) = bound_listing
+                .credentials
+                .iter()
+                .find(|bound| bound.id == row.id)
+            {
+                row.record_version = bound.record_version;
+            }
         }
         credentials.apply_listing(
             &cortexkit_claustrum_client::ScopedCredentialListing {
@@ -390,7 +401,6 @@ pub(crate) fn build_fixture(catalog_facts: usize, listed_credentials: usize) -> 
             },
             now,
         );
-        let mut quota = crate::ACCOUNT_QUOTA.get().unwrap().lock().unwrap();
         for reading in quota.readings.readings.values_mut() {
             let account = catalog
                 .accounts
