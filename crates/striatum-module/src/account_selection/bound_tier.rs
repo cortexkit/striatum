@@ -77,9 +77,10 @@ impl BoundTier {
                         if crate::service_tiers::plan_rate(
                             &credentials.plan_prices,
                             row,
-                            provider,
+                            (provider, &fact.model_id),
                             level,
                             false,
+                            classes.now_ms.max(0) as u64,
                         )
                         .is_none()
                         {

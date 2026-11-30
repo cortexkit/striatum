@@ -709,8 +709,9 @@ impl CredentialData {
     /// Every published plan counts, including unpriced or refused plan rows.
     /// Unknown membership must not be confused with a successfully empty list.
     pub(crate) fn publish_plan_prices(&mut self, prices: &serde_json::Value) {
-        self.concurrency_caps
-            .publish_catalog(prices, crate::now_ms() as i64);
+        let now_ms = crate::now_ms() as i64;
+        self.concurrency_caps.publish_catalog(prices, now_ms);
+        crate::service_tiers::warn_malformed_model_rates(prices, now_ms);
         self.plan_prices = prices.clone();
         self.subscription_plan_providers = prices
             .get("prices")

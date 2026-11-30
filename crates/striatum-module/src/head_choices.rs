@@ -273,9 +273,10 @@ pub(crate) fn choices_for_harness_with_effort_detail(
                     && service_tiers::plan_rate(
                         &credentials.plan_prices,
                         row,
-                        provider,
+                        (provider, model),
                         tier,
                         false,
+                        now_ms,
                     )
                     .is_some()
             }) {

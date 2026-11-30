@@ -1,5 +1,7 @@
 //! Request-local tier eligibility and pricing. Public facts never infer a plan.
 
+use std::sync::{Mutex, OnceLock};
+
 use cortexkit_claustrum_client::ListedCredential;
 use serde_json::Value;
 use striatum_core::{BillingRate, ModelFact};
@@ -29,12 +31,87 @@ fn decimal(value: &Value) -> Option<f64> {
     (rate.is_finite() && rate > 0.0).then_some(rate)
 }
 
+struct ModelRate<'a> {
+    provider: &'a str,
+    plan: &'a str,
+    mode: &'a str,
+    models: &'a [Value],
+    included: f64,
+    credit: Option<f64>,
+    review_by_ms: u64,
+}
+
+impl<'a> ModelRate<'a> {
+    fn parse(entry: &'a Value) -> Option<Self> {
+        let text = |key| entry[key].as_str().filter(|text| !text.trim().is_empty());
+        let provider = text("provider_id")?;
+        let models = entry["models"].as_array()?;
+        if models.is_empty()
+            || !models.iter().all(|model| {
+                model
+                    .as_str()
+                    .and_then(|model| model.split_once('/'))
+                    .is_some_and(|(prefix, name)| prefix == provider && !name.trim().is_empty())
+            })
+        {
+            return None;
+        }
+        text("source_ref")?;
+        text("quote")?;
+        let review_by_ms = entry["review_by_ms"].as_u64()?;
+        if entry["established_at_ms"].as_u64()? > review_by_ms {
+            return None;
+        }
+        let credit = match entry.get("credit_rate") {
+            Some(rate) => Some(decimal(rate)?),
+            None => None,
+        };
+        Some(Self {
+            provider,
+            plan: text("tier")?,
+            mode: text("mode")?,
+            models,
+            included: decimal(&entry["included_usage_rate"])?,
+            credit,
+            review_by_ms,
+        })
+    }
+}
+
+pub(crate) fn warn_malformed_model_rates(prices: &Value, now_ms: i64) {
+    let Some(entries) = prices.get("service_tier_models") else {
+        return;
+    };
+    if !tracing::enabled!(tracing::Level::WARN)
+        || entries.as_array().is_some_and(|entries| {
+            entries
+                .iter()
+                .all(|entry| ModelRate::parse(entry).is_some())
+        })
+    {
+        return;
+    }
+    static WARNINGS: OnceLock<Mutex<crate::account_refusal_log::LogLimiter>> = OnceLock::new();
+    if let Some(suppressed) = WARNINGS
+        .get_or_init(Default::default)
+        .lock()
+        .ok()
+        .and_then(|mut limiter| limiter.admit("fusiform", "malformed_service_tier_models", now_ms))
+    {
+        tracing::warn!(
+            suppressed,
+            "ignoring malformed per-model service tier data from Fusiform"
+        );
+    }
+}
+
 pub(crate) fn plan_rate(
     prices: &Value,
     row: &ListedCredential,
-    provider: &str,
+    (provider, model): (&str, &str),
     tier: &str,
     credits: bool,
+    now_ms: u64,
 ) -> Option<f64> {
     if tier == "standard" {
         return Some(1.0);
@@ -43,6 +120,24 @@ pub(crate) fn plan_rate(
     let (plan_provider, plan) = plan.split_once('/').unwrap_or((provider, plan));
     if plan_provider != provider {
         return None;
+    }
+    if let Some(entries) = prices["service_tier_models"].as_array() {
+        let model_key = format!("{provider}/{model}");
+        if let Some(rate) = entries.iter().filter_map(ModelRate::parse).find(|entry| {
+            entry.provider == provider
+                && entry.plan == plan
+                && entry.mode == tier
+                && now_ms <= entry.review_by_ms
+                && entry.models.iter().any(|model| model == &model_key)
+        }) {
+            // A matching row is authoritative even when it does not state a
+            // rate for credit draw. A plan-wide rate would invent one.
+            return if credits {
+                rate.credit
+            } else {
+                Some(rate.included)
+            };
+        }
     }
     let mut rows = prices["prices"]
         .as_array()?
