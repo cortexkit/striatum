@@ -598,7 +598,7 @@ impl NoRouteError {
                 .or_default()
                 .push(route.clone());
         }
-        groups
+        let mut causes: Vec<_> = groups
             .into_iter()
             .map(|(reason, routes)| BlockingCause {
                 reason,
@@ -616,7 +616,11 @@ impl NoRouteError {
                     .collect(),
                 routes,
             })
-            .collect()
+            .collect();
+        // Callers read the first group as the cause. Put groups blocking adequate
+        // routes first, keeping alphabetical order within each part.
+        causes.sort_by_key(|cause| cause.adequate_routes.is_empty());
+        causes
     }
 
     /// Report every reason selection is blocked. A keep-free margin or operator
