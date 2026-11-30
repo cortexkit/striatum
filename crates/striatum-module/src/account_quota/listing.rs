@@ -39,6 +39,9 @@ pub(super) fn encode_with_orgs(
             if let Some(org_id) = orgs.get(&row.id) {
                 value["org_id"] = json!(org_id);
             }
+            if let Some(incarnation) = &row.incarnation {
+                value["incarnation"] = json!(incarnation);
+            }
             value
         }).collect::<Vec<_>>(),
         "grant_tuples": listing.grant_tuples.iter().map(|grant| json!({
@@ -62,7 +65,8 @@ pub(super) fn persisted_view(row: striatum_store::PersistedVaultRoster) -> Optio
     // it did not yet understand. Replace that snapshot on the first live read.
     (roster["listing_includes_conditions"] == true
         && roster["listing"].is_object()
-        && roster["listing_includes_org_ids"] == true)
+        && roster["listing_includes_org_ids"] == true
+        && roster["listing_includes_incarnation"] == true)
         .then_some(row.view)
 }
 

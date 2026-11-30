@@ -378,9 +378,23 @@ pub(crate) fn build_fixture(catalog_facts: usize, listed_credentials: usize) -> 
     {
         let shared = harness.credentials();
         let mut credentials = shared.lock().unwrap();
+        let mut quota = crate::ACCOUNT_QUOTA.get().unwrap().lock().unwrap();
+        let bound_listing = Arc::make_mut(quota.binding_listing.as_mut().unwrap());
         let mut rows = credentials.listed_credentials().to_vec();
         for row in &mut rows {
+            // The two caches describe the same vault record. Only the quota
+            // roster has the account ID from its earlier binding.
             row.account_id = None;
+            if let Some(bound) = bound_listing
+                .credentials
+                .iter_mut()
+                .find(|bound| bound.id == row.id)
+            {
+                let incarnation = format!("fixture-{}", row.id);
+                bound.incarnation = Some(incarnation.clone());
+                row.incarnation = Some(incarnation);
+                row.record_version = bound.record_version;
+            }
         }
         credentials.apply_listing(
             &cortexkit_claustrum_client::ScopedCredentialListing {
@@ -390,7 +404,6 @@ pub(crate) fn build_fixture(catalog_facts: usize, listed_credentials: usize) -> 
             },
             now,
         );
-        let mut quota = crate::ACCOUNT_QUOTA.get().unwrap().lock().unwrap();
         for reading in quota.readings.readings.values_mut() {
             let account = catalog
                 .accounts
