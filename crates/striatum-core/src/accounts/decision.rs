@@ -84,6 +84,7 @@ pub enum ExclusionReason {
     ConfirmedFence {
         pool: Option<PoolKey>,
     },
+    RouteFenced,
     QuotaMissing,
     EntryErrorClass {
         error_class: String,
@@ -142,7 +143,7 @@ impl ExclusionReason {
             NotInRunnerCandidates => ExclusionTier::Candidacy,
             PrincipalExcluded { .. } => ExclusionTier::Principal,
             ReauthRequired => ExclusionTier::Reauth,
-            ConfirmedFence { .. } => ExclusionTier::Fence,
+            ConfirmedFence { .. } | RouteFenced => ExclusionTier::Fence,
             QuotaMissing
             | EntryErrorClass { .. }
             | StaleClassUnknown { .. }
@@ -229,6 +230,7 @@ pub enum InvalidationReason {
     NotInRunnerCandidates,
     PrincipalExcluded,
     ReauthRequired,
+    RouteFenced,
     /// A confirmed block on an applicable pool (`None`: the whole account)
     /// whose reset is unknown or too far away to hold for.
     ConfirmedExhaustion {
@@ -464,6 +466,7 @@ pub enum HoldBasis {
     ForkParentUnavailable,
     /// A confirmed block on the account (shared state).
     ConfirmedFence,
+    TransientBackoff,
     /// A full-band reading with a window at 100% used (possibly a rounded raw
     /// 0.995).
     /// Soft and local to this conversation: it is not confirmation, creates

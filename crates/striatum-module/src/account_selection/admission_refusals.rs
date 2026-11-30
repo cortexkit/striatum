@@ -156,6 +156,7 @@ pub(super) fn prepare_service_tier(
     roster: &mut RosterBuild,
     class: striatum_core::accounts::AllowedAccountClass,
     held_until: Option<i64>,
+    route_fenced: &BTreeMap<String, i64>,
 ) -> Result<Option<cortexkit_role_routing::service_tier::ServiceTier>, OpReply> {
     use cortexkit_role_routing::service_tier::{fallback, ServiceTier};
     let bound = parsed
@@ -237,7 +238,8 @@ pub(super) fn prepare_service_tier(
         let allowed =
             classes.service_tier_accounts(&normalize(&parsed.provider), &normalize(&parsed.model));
         let eligible = |account: &AccountView, credential: &CredentialRecord| {
-            allowed.contains(&credential.credential_id)
+            !route_fenced.contains_key(&account.account_id)
+                && allowed.contains(&credential.credential_id)
                 && tier_candidate_matches(parsed, account, credential)
         };
         if roster.roster.as_ref().is_some_and(|roster| {
@@ -285,6 +287,7 @@ pub(super) fn route_fence_refusal(
         .roster
         .iter()
         .flat_map(|roster| &roster.accounts)
+        .filter(|view| !fenced.contains_key(&view.account_id))
         .any(|view| {
             params.candidates.as_ref().is_none_or(|candidates| {
                 candidates.accounts.iter().any(|candidate| {
@@ -318,7 +321,7 @@ pub(super) fn route_fence_refusal(
         .roster
         .iter()
         .flat_map(|roster| &roster.accounts)
-        .filter(|view| !wanted(&view.account_id))
+        .filter(|view| !fenced.contains_key(&view.account_id) && !wanted(&view.account_id))
         .collect();
     if !unoffered.is_empty() {
         // The retry belongs to the offered accounts, not the whole route.
