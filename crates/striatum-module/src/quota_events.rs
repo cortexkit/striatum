@@ -152,6 +152,15 @@ impl LiveQuota {
             .lock()
             .map_err(|_| "quota cache poisoned")?
             .clone();
+        // Listing refreshes and learned bindings replace the same persisted
+        // roster. Serialize those writers without holding the request cache lock.
+        let gate = self
+            .accounts
+            .lock()
+            .map_err(|_| "account cache poisoned")?
+            .roster_write_gate
+            .clone();
+        let _write = gate.lock().map_err(|_| "vault roster writer poisoned")?;
         // Stage readings and pace together so neither is published on a store failure.
         let mut accounts = {
             let accounts = self.accounts.lock().map_err(|_| "account cache poisoned")?;
@@ -159,6 +168,10 @@ impl LiveQuota {
                 readings: accounts.readings.clone(),
                 recent_pace: accounts.recent_pace.clone(),
                 credential_identities: accounts.credential_identities.clone(),
+                roster: accounts.roster.clone(),
+                binding_listing: accounts.binding_listing.clone(),
+                credential_orgs: accounts.credential_orgs.clone(),
+                catalog_providers: accounts.catalog_providers.clone(),
                 ..Default::default()
             }
         };
@@ -168,6 +181,7 @@ impl LiveQuota {
             cache.restored_from_ms = None;
         }
         let decoded = account_quota::decode_usage_envelope_value(&envelope)?;
+        let binding = account_quota::bindings::stage_new_bindings(&mut accounts, &decoded);
         let baseline = (!incremental).then(|| InventoryCoverage {
             entries: windows
                 .iter()
@@ -198,6 +212,15 @@ impl LiveQuota {
         self.store
             .apply_quota_delta(&log_rows, &rows, &completeness)
             .map_err(|e| e.to_string())?;
+        if let Some(binding) = binding {
+            crate::account_writer::put_account_vault_roster(&self.store, &binding)
+                .map_err(|e| e.to_string())?;
+            let mut live = self.accounts.lock().map_err(|_| "account cache poisoned")?;
+            live.roster = accounts.roster;
+            live.credential_identities = accounts.credential_identities;
+            live.provider_mappings = accounts.provider_mappings;
+            account_quota::bindings::log_inferred_accounts(&mut live);
+        }
         Ok(CommittedQuota {
             cache,
             readings: accounts.readings,
@@ -1150,6 +1173,8 @@ pub(crate) fn observe_binding(
 #[cfg(test)]
 #[path = "quota_events_tests.rs"]
 mod tests;
+#[cfg(test)]
+pub(crate) use tests::admission_roster_tests as admission_test_ingest;
 
 // The request CPU bench depends on this adapter to measure the real ingestion path.
 #[cfg(test)]
