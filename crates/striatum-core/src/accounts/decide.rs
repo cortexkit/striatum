@@ -808,8 +808,9 @@ impl<'a> Allocator<'a> {
                 .pinned_backoff_until_ms
                 .filter(|until| existing_affinity && *until > self.now)
             {
-                // A short transient pause is not a limit refusal. Wait on the
-                // sticky login rather than rebuilding the prompt cache elsewhere.
+                // A short transient pause is not a limit refusal. Hold the
+                // conversation on its existing affinity until the pause ends,
+                // rather than rebuilding its prompt cache on another login.
                 let seconds = (until.saturating_sub(self.now) as u64).div_ceil(1_000);
                 return AffinityVerdict::Hold(Hold {
                     account_id: affinity.account_id.clone(),
