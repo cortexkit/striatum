@@ -20,6 +20,16 @@ pub struct RosterBuild {
     pub context: Value,
 }
 
+impl RosterBuild {
+    pub(super) fn skip_route_fenced(&mut self, fenced: &BTreeMap<String, i64>) {
+        if let Some(roster) = &mut self.roster {
+            roster
+                .accounts
+                .retain(|view| !fenced.contains_key(&view.account_id));
+        }
+    }
+}
+
 pub(super) fn is_default_record(credential_id: &str) -> bool {
     credential_id.split(':').count() == 2
 }

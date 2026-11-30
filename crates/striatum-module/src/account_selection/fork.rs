@@ -116,7 +116,8 @@ pub(super) fn prepare_and_admit(
         }
     };
     parsed.fork_unqualified = unqualified;
-    parsed.service_tier_chosen = prepare_service_tier(&mut parsed, ctx, &mut roster, class, None)?;
+    parsed.service_tier_chosen =
+        prepare_service_tier(&mut parsed, ctx, &mut roster, class, None, &BTreeMap::new())?;
     parsed.continuation_input = Some(continuation::Inputs::prepare(
         &parsed,
         principal,

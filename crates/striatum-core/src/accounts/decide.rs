@@ -530,6 +530,9 @@ impl<'a> Allocator<'a> {
         if self.budget_blocked(&view.account_id) {
             reasons.push(ExclusionReason::SpendBudget);
         }
+        if self.context.route_fenced.contains(&view.account_id) {
+            reasons.push(ExclusionReason::RouteFenced);
+        }
         for fence in self.fences_for(&view.account_id) {
             if !pools.contains(&&fence.pool) {
                 pools.push(&fence.pool);
@@ -791,6 +794,36 @@ impl<'a> Allocator<'a> {
             return Leave(InvalidationReason::PolicyFloor);
         }
         let fences = self.fences_for(&affinity.account_id);
+        if self.context.route_fenced.contains(&affinity.account_id) {
+            if let Some(fence) = fences.first() {
+                return Leave(InvalidationReason::ConfirmedExhaustion {
+                    pool: fence.pool.clone(),
+                });
+            }
+            if self.budget_blocked(&affinity.account_id) {
+                return Leave(InvalidationReason::SpendBudget);
+            }
+            if let Some(until) = self
+                .context
+                .pinned_backoff_until_ms
+                .filter(|until| existing_affinity && *until > self.now)
+            {
+                // A short transient pause is not a limit refusal. Wait on the
+                // sticky login rather than rebuilding the prompt cache elsewhere.
+                let seconds = (until.saturating_sub(self.now) as u64).div_ceil(1_000);
+                return AffinityVerdict::Hold(Hold {
+                    account_id: affinity.account_id.clone(),
+                    credential_id: affinity.credential_id.clone(),
+                    pin_id: affinity.pin_id.clone(),
+                    pin_generation: affinity.pin_generation,
+                    reset_at_ms: until,
+                    base_retry_after_s: seconds,
+                    retry_after_s: seconds,
+                    basis: HoldBasis::TransientBackoff,
+                });
+            }
+            return Leave(InvalidationReason::RouteFenced);
+        }
         // Rounded quota readings are not refusals: keep an existing session's
         // prompt cache. Synthetic affinities used to compute cold-session
         // holds still obey the reading and the caller and provider wait caps.
@@ -935,7 +968,8 @@ impl<'a> Allocator<'a> {
         let resolved = self
             .roster_usable()
             .then(|| self.resolve(preferred))
-            .flatten();
+            .flatten()
+            .filter(|(view, _)| !self.context.route_fenced.contains(&view.account_id));
         let Some((view, only_credential)) = resolved else {
             self.explanation.import = Some(ImportNote::Rejected {
                 reasons: Vec::new(),
@@ -1133,6 +1167,7 @@ impl<'a> Allocator<'a> {
         let mut evals: Vec<ColdEval> = self
             .views
             .iter()
+            .filter(|view| !self.context.route_fenced.contains(&view.account_id))
             .map(|view| self.evaluate_cold(view))
             .collect();
         if evals.is_empty() {

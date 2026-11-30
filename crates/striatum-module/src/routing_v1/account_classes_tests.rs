@@ -30,6 +30,7 @@ mod fork_class_tests;
 mod listing_repair_race_tests;
 mod paid_anthropic_shape_tests;
 mod pinned_keep_free_tests;
+mod sticky_backoff_tests;
 mod transient_backoff_select_tests;
 
 fn assert_configured_runner_caller_without_writer(harness: &Harness, frame: &subc_protocol::Frame) {

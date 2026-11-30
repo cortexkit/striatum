@@ -44,6 +44,10 @@ pub struct SpendReading {
 #[derive(Debug, Clone, Default)]
 pub struct AllocationContext {
     pub fork_parent: Option<ForkParent>,
+    /// Account-wide route fences exclude cold placement without hiding vault identities.
+    pub route_fenced: BTreeSet<String>,
+    /// The retry time of a short observation backoff on the established pin.
+    pub pinned_backoff_until_ms: Option<EpochMs>,
     pub credential_probe_notes: BTreeMap<String, String>,
     pub credit_backed_billing_probes: BTreeSet<String>,
     pub hold_ok: Option<bool>,
