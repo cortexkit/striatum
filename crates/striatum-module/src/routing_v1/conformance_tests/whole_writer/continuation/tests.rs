@@ -163,7 +163,9 @@ impl World {
             tx.finish_continuations(&p, &a, &r, now)
         });
         self.command("continuation/finished SQL replay", move |tx| {
-            striatum_store::AccountTx::finish_continuations(tx, &principal, &original, &run, now)
+            striatum_store::AccountTx::finish_continuations(
+                tx, &principal, &original, &run, now, None,
+            )
         });
     }
 }

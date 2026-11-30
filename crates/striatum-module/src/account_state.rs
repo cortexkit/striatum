@@ -1215,35 +1215,27 @@ impl AccountCommand<'_> {
         reported_run: Option<&str>,
         now: i64,
     ) -> RouteStateResult<Option<bool>> {
-        // The finish transition removes the open row that holds the cutoff.
-        let cutoff = self
-            .admission_state()
-            .and_then(|state| state.open_admission(observer, &admission.admission_id))
-            .map(|open| open.rowid);
+        #[cfg(test)]
+        let _writer_entry =
+            striatum_store::writer_entry_trace::enter("account_command::finish_run");
+        let principal = &admission.principal;
+        let run = admission.run_id.as_deref();
+        // Find the cutoff before the finish removes the named row from the open set.
+        let earlier = match run {
+            Some(run)
+                if observer == principal
+                    && reported_run.is_none_or(|reported| reported == run)
+                    && matches!(admission.state.as_str(), "started" | "reserved" | "expired") =>
+            {
+                self.earlier_run_steps(principal, &admission.admission_id, run)?
+            }
+            _ => Vec::new(),
+        };
         if !self.mark_admission_finished(observer, &admission.admission_id, now)? {
             return Ok(None);
         }
-        let principal = &admission.principal;
-        let Some(run) = admission.run_id.as_deref() else {
+        let Some(run) = run else {
             return self.end_lease_after_finish(admission, now).map(Some);
-        };
-        let earlier = if observer == principal
-            && reported_run.is_none_or(|reported| reported == run)
-        {
-            match self.admission_state() {
-                Some(state) => state.earlier_started_admissions(
-                    principal,
-                    run,
-                    cutoff.expect("a mirrored finish transitioned an open admission"),
-                ),
-                // Private copies do not install the in-memory account state.
-                None => {
-                    self.sql
-                        .earlier_started_admissions(principal, run, &admission.admission_id)?
-                }
-            }
-        } else {
-            Vec::new()
         };
         // Close all of the earlier steps before testing for open admissions
         // on any shared pin, so a sibling cannot keep that pin's lease alive.
@@ -1263,6 +1255,40 @@ impl AccountCommand<'_> {
             )?;
         }
         Ok(Some(lease_ended))
+    }
+
+    fn earlier_run_steps(
+        &self,
+        principal: &str,
+        admission_id: &str,
+        run: &str,
+    ) -> RouteStateResult<Vec<(AccountAdmissionRow, i64)>> {
+        if let Some(state) = self.admission_state() {
+            return Ok(state
+                .open_admission(principal, admission_id)
+                .map_or_else(Vec::new, |open| {
+                    state.earlier_started_admissions(principal, run, open.rowid)
+                }));
+        }
+        // A private copy has no live index, but its snapshot has the same rowids.
+        let open = self.sql.load_admission_group()?.open;
+        let Some(cutoff) = open
+            .iter()
+            .find(|open| open.row.principal == principal && open.row.admission_id == admission_id)
+            .map(|open| open.rowid)
+        else {
+            return Ok(Vec::new());
+        };
+        Ok(open
+            .into_iter()
+            .filter(|open| {
+                open.rowid < cutoff
+                    && open.row.principal == principal
+                    && open.row.state == "started"
+                    && open.row.run_id.as_deref() == Some(run)
+            })
+            .map(|open| (open.row, cutoff))
+            .collect())
     }
 
     pub(crate) fn put_affinity(
@@ -1475,13 +1501,9 @@ impl AccountCommand<'_> {
         let _writer_entry =
             striatum_store::writer_entry_trace::enter("account_command::finish_continuations");
         if self.state.is_none() {
-            return self.sql.finish_continuations_before(
-                principal,
-                admission,
-                run,
-                now,
-                before_rowid,
-            );
+            return self
+                .sql
+                .finish_continuations(principal, admission, run, now, before_rowid);
         }
         self.decide(|state| {
             state.finish_continuations(principal, admission, run, now, before_rowid)

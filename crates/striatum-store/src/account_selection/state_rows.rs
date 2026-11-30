@@ -235,33 +235,6 @@ fn collect<T>(
 }
 
 impl AccountTx<'_> {
-    /// A run ID is assigned when an admission starts. Look up only the run's
-    /// still-started admissions, using insertion order even when steps share
-    /// a clock tick. Return the finishing row's rowid for the same cutoff on
-    /// any continuation reservations.
-    pub fn earlier_started_admissions(
-        &self,
-        principal: &str,
-        run_id: &str,
-        finishing_id: &str,
-    ) -> RouteStateResult<Vec<(AccountAdmissionRow, i64)>> {
-        collect(
-            self.conn,
-            &format!(
-                "SELECT {ADMISSION_COLUMNS}, cutoff.rowid
-                 FROM (SELECT rowid FROM account_admission
-                       WHERE principal=?1 AND admission_id=?3) cutoff
-                 CROSS JOIN account_admission AS earlier INDEXED BY account_admission_started_by_run
-                 WHERE earlier.principal=?1 AND earlier.run_id=?2 AND earlier.state='started'
-                   AND earlier.rowid < cutoff.rowid
-                 ORDER BY earlier.rowid"
-            ),
-            params![principal, run_id, finishing_id],
-            |row| Ok((admission_from_row(row)?, row.get(ADMISSION_COLUMN_COUNT)?)),
-        )
-        .map_err(err)
-    }
-
     /// Rowid of the row the previous INSERT on this connection created. The
     /// admission and continuation indexes order by it exactly as SQL does.
     pub fn last_insert_rowid(&self) -> i64 {
@@ -272,8 +245,8 @@ impl AccountTx<'_> {
         self.conn.last_insert_rowid()
     }
 
-    /// Load the admission group's rows for the module's state. Must run in
-    /// the writer's read-only load transaction.
+    /// Load the admission group's rows. Live stores use the writer's read-only
+    /// load transaction; a private copy can read its own transaction snapshot.
     pub fn load_admission_group(&self) -> RouteStateResult<AdmissionGroupRows> {
         #[cfg(any(test, feature = "test-support"))]
         let _writer_entry = crate::writer_entry_trace::enter(

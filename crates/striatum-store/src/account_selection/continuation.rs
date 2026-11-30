@@ -276,17 +276,8 @@ impl AccountTx<'_> {
     }
 
     /// The original admission owns every reservation accumulated by the run.
+    /// A swept step only settles reservations inserted before `before_rowid`.
     pub fn finish_continuations(
-        &self,
-        principal: &str,
-        admission: &str,
-        run: &str,
-        now: i64,
-    ) -> RouteStateResult<()> {
-        self.finish_continuations_before(principal, admission, run, now, None)
-    }
-
-    pub fn finish_continuations_before(
         &self,
         principal: &str,
         admission: &str,
