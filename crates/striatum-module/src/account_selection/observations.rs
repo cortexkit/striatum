@@ -567,10 +567,10 @@ fn apply_bound_observation(
         "run_finished" => {
             // Read while the admission is still open: finishing closes it.
             let size_class = tx.admission_size_class(principal, id)?;
-            let release_unanswered = if tx.mark_admission_finished(principal, id, now)? {
+            let release_unanswered = if let Some(lease_ended) =
+                tx.finish_run(principal, admission, parsed.run_id.as_deref(), now)?
+            {
                 effects.push(json!({ "effect": "admission_finished" }));
-                let lease_ended =
-                    tx.settle_finished_run(admission, parsed.run_id.as_deref(), now)?;
                 effects.push(json!({ "effect": "lease_ended", "lease_ended": lease_ended }));
                 let media = tx
                     .decision_context(&admission.decision_id)?

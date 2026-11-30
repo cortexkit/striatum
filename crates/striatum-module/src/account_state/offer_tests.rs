@@ -251,8 +251,9 @@ fn settling_finished_run_stops_at_the_finishing_admission() {
 
     run(&store, T + 1, |tx| {
         let finishing = tx.admission("p", "finishing")?.unwrap();
-        tx.mark_admission_finished("p", "finishing", T + 1)?;
-        tx.settle_finished_run(&finishing, Some("run"), T + 1)?;
+        assert!(tx
+            .finish_run("p", &finishing, Some("run"), T + 1)?
+            .is_some());
         for (principal, id, state) in [
             ("p", "original", "finished"),
             ("p", "early-offer", "released"),

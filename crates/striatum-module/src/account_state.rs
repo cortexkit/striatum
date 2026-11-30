@@ -1207,19 +1207,41 @@ impl AccountCommand<'_> {
 
     /// A later step's finish also closes earlier steps, but is not evidence
     /// about how they served. Keep those changes limited to their lifecycle.
-    pub(crate) fn settle_finished_run(
+    /// `None` means the named admission did not transition.
+    pub(crate) fn finish_run(
         &mut self,
+        observer: &str,
         admission: &AccountAdmissionRow,
         reported_run: Option<&str>,
         now: i64,
-    ) -> RouteStateResult<bool> {
+    ) -> RouteStateResult<Option<bool>> {
+        // The finish transition removes the open row that holds the cutoff.
+        let cutoff = self
+            .admission_state()
+            .and_then(|state| state.open_admission(observer, &admission.admission_id))
+            .map(|open| open.rowid);
+        if !self.mark_admission_finished(observer, &admission.admission_id, now)? {
+            return Ok(None);
+        }
         let principal = &admission.principal;
         let Some(run) = admission.run_id.as_deref() else {
-            return self.end_lease_after_finish(admission, now);
+            return self.end_lease_after_finish(admission, now).map(Some);
         };
-        let earlier = if reported_run.is_none_or(|reported| reported == run) {
-            self.sql
-                .earlier_started_admissions(principal, run, &admission.admission_id)?
+        let earlier = if observer == principal
+            && reported_run.is_none_or(|reported| reported == run)
+        {
+            match self.admission_state() {
+                Some(state) => state.earlier_started_admissions(
+                    principal,
+                    run,
+                    cutoff.expect("a mirrored finish transitioned an open admission"),
+                ),
+                // Private copies do not install the in-memory account state.
+                None => {
+                    self.sql
+                        .earlier_started_admissions(principal, run, &admission.admission_id)?
+                }
+            }
         } else {
             Vec::new()
         };
@@ -1240,7 +1262,7 @@ impl AccountCommand<'_> {
                 Some(*cutoff),
             )?;
         }
-        Ok(lease_ended)
+        Ok(Some(lease_ended))
     }
 
     pub(crate) fn put_affinity(
