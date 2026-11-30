@@ -246,7 +246,8 @@ impl AccountTx<'_> {
     }
 
     /// Load the admission group's rows. Live stores use the writer's read-only
-    /// load transaction; a private copy can read its own transaction snapshot.
+    /// load transaction; a store copy opened without the live in-memory state
+    /// (what-if and rehearsal tools) reads within its own transaction.
     pub fn load_admission_group(&self) -> RouteStateResult<AdmissionGroupRows> {
         #[cfg(any(test, feature = "test-support"))]
         let _writer_entry = crate::writer_entry_trace::enter(
