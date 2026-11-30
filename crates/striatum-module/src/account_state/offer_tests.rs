@@ -225,6 +225,50 @@ fn succession_covers_other_admissions_but_finish_reaches_only_its_own_chain() {
 }
 
 #[test]
+fn settling_finished_run_stops_at_the_finishing_admission() {
+    let (_scratch, store, owner) = fixture("finish-sweep-cutoff");
+    original(&store);
+    let mut other_principal = row("other-principal", T);
+    other_principal.principal = "other".into();
+    reserve(&store, other_principal, T);
+    start(&store, "other", "other-principal", "run", T);
+    reserve(&store, row("no-run", T), T);
+    run(&store, T, |tx| {
+        tx.mark_admission_started("p", "no-run", None, T, false)
+    })
+    .unwrap();
+
+    run(&store, T, |tx| {
+        offer(tx, "early-offer", "original", "decision-original", "b", T)
+    })
+    .unwrap();
+    reserve(&store, row("finishing", T), T);
+    start(&store, "p", "finishing", "run", T);
+    run(&store, T, |tx| {
+        offer(tx, "late-offer", "original", "decision-original", "c", T)
+    })
+    .unwrap();
+
+    run(&store, T + 1, |tx| {
+        let finishing = tx.admission("p", "finishing")?.unwrap();
+        tx.mark_admission_finished("p", "finishing", T + 1)?;
+        tx.settle_finished_run(&finishing, Some("run"), T + 1)?;
+        for (principal, id, state) in [
+            ("p", "original", "finished"),
+            ("p", "early-offer", "released"),
+            ("p", "late-offer", "reserved"),
+            ("p", "no-run", "started"),
+            ("other", "other-principal", "started"),
+        ] {
+            assert_eq!(tx.admission(principal, id)?.unwrap().state, state, "{id}");
+        }
+        Ok(())
+    })
+    .unwrap();
+    counts(&store, &owner, T + 1, [2, 0, 1]);
+}
+
+#[test]
 fn renewal_stays_on_departed_account_until_its_own_window_closes() {
     let (_scratch, store, owner) = fixture("offer-renewal");
     original(&store);

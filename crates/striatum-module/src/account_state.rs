@@ -1205,6 +1205,44 @@ impl AccountCommand<'_> {
         Ok(changed)
     }
 
+    /// A later step's finish also closes earlier steps, but is not evidence
+    /// about how they served. Keep those changes limited to their lifecycle.
+    pub(crate) fn settle_finished_run(
+        &mut self,
+        admission: &AccountAdmissionRow,
+        reported_run: Option<&str>,
+        now: i64,
+    ) -> RouteStateResult<bool> {
+        let principal = &admission.principal;
+        let Some(run) = admission.run_id.as_deref() else {
+            return self.end_lease_after_finish(admission, now);
+        };
+        let earlier = if reported_run.is_none_or(|reported| reported == run) {
+            self.sql
+                .earlier_started_admissions(principal, run, &admission.admission_id)?
+        } else {
+            Vec::new()
+        };
+        // Close all of the earlier steps before testing for open admissions
+        // on any shared pin, so a sibling cannot keep that pin's lease alive.
+        for (step, _) in &earlier {
+            self.mark_admission_finished(principal, &step.admission_id, now)?;
+        }
+        let lease_ended = self.end_lease_after_finish(admission, now)?;
+        self.finish_continuations(principal, &admission.admission_id, run, now)?;
+        for (step, cutoff) in &earlier {
+            self.end_lease_after_finish(step, now)?;
+            self.finish_continuations_before(
+                principal,
+                &step.admission_id,
+                run,
+                now,
+                Some(*cutoff),
+            )?;
+        }
+        Ok(lease_ended)
+    }
+
     pub(crate) fn put_affinity(
         &mut self,
         row: &AccountAffinityRow,
@@ -1400,15 +1438,32 @@ impl AccountCommand<'_> {
         run: &str,
         now: i64,
     ) -> RouteStateResult<()> {
+        self.finish_continuations_before(principal, admission, run, now, None)
+    }
+
+    fn finish_continuations_before(
+        &mut self,
+        principal: &str,
+        admission: &str,
+        run: &str,
+        now: i64,
+        before_rowid: Option<i64>,
+    ) -> RouteStateResult<()> {
         #[cfg(test)]
         let _writer_entry =
             striatum_store::writer_entry_trace::enter("account_command::finish_continuations");
         if self.state.is_none() {
-            return self
-                .sql
-                .finish_continuations(principal, admission, run, now);
+            return self.sql.finish_continuations_before(
+                principal,
+                admission,
+                run,
+                now,
+                before_rowid,
+            );
         }
-        self.decide(|state| state.finish_continuations(principal, admission, run, now))
+        self.decide(|state| {
+            state.finish_continuations(principal, admission, run, now, before_rowid)
+        })
     }
 
     /// The working state supplies the probe authorizations' owners and
