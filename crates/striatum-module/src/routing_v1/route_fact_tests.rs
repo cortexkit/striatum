@@ -216,7 +216,7 @@ async fn route_fact_uses_its_exact_publisher_principal() {
     let (bus, mut cursor) = bus(&handler).await;
     cursor.expect_finished = false;
     let body = json!({"op":"route.report","params":{"decision_id":answer["decision_id"],"outcome":"completed"}});
-    for module in ["prefrontal-core", "prefrontal"] {
+    for module in ["plexus", "prefrontal"] {
         let bytes = publish(&bus, module, module, &body).await;
         consume(&handler, &mut cursor, &bytes).await;
     }
@@ -224,7 +224,7 @@ async fn route_fact_uses_its_exact_publisher_principal() {
     let cache = handler.quota_cache.lock().unwrap();
     let publishers = &cache.consumer.route_facts.publishers;
     assert_eq!(publishers["prefrontal"].applied, 1);
-    assert_eq!(publishers["prefrontal-core"].refused, 1);
+    assert_eq!(publishers["plexus"].refused, 1);
 }
 
 #[test]
@@ -460,7 +460,6 @@ async fn fact_capability_absent_until_all_filters_exist() {
             "ck.box_test.event.broca.route_fact.v1",
             "ck.box_test.event.thalamus-harness.route_fact.v1",
             "ck.box_test.event.colliculus.route_fact.v1",
-            "ck.box_test.event.prefrontal-core.route_fact.v1",
             "ck.box_test.event.prefrontal.route_fact.v1",
             "ck.box_test.event.plexus.route_fact.v1",
         ]
@@ -494,6 +493,48 @@ async fn fact_capability_absent_until_all_filters_exist() {
         );
     }
     drop(harness);
+}
+
+#[test]
+fn fact_capability_accepts_live_m_striatum_filter_set() {
+    // The bus manifest renamed the prefrontal-core route-fact publisher to
+    // prefrontal, so the live m_striatum durable carries no prefrontal-core
+    // subject. The capability must stay advertised on exactly that live filter
+    // set, and stay withdrawn when any of its filters is missing.
+    let names = AccountNames::derive("box_test").unwrap();
+    let live: Vec<String> = [
+        "event.insula.>",
+        "event.broca.route_fact.v1",
+        "event.thalamus-harness.route_fact.v1",
+        "event.colliculus.route_fact.v1",
+        "event.prefrontal.route_fact.v1",
+        "event.plexus.route_fact.v1",
+        "event.fusiform.catalog_changed.v1",
+    ]
+    .iter()
+    .map(|relative| format!("ck.box_test.{relative}"))
+    .collect();
+    assert!(
+        live.iter()
+            .all(|subject| !subject.contains("prefrontal-core")),
+        "{live:?}"
+    );
+    assert!(route_facts::filters_ready(
+        &names,
+        Some("m_striatum"),
+        &live
+    ));
+    let missing_prefrontal: Vec<String> = live
+        .iter()
+        .filter(|subject| !subject.contains("event.prefrontal.route_fact"))
+        .cloned()
+        .collect();
+    assert_eq!(missing_prefrontal.len() + 1, live.len());
+    assert!(!route_facts::filters_ready(
+        &names,
+        Some("m_striatum"),
+        &missing_prefrontal
+    ));
 }
 
 #[tokio::test]
@@ -544,9 +585,8 @@ async fn fact_report_stream_and_direct_delivery_apply_usage_once() {
     let _clock = crate::InjectedClock::set(NOW);
     for stream_first in [false, true] {
         let (harness, _runner, _) = fixture().await;
-        harness
-            .edit_config(|config| config["consumers"]["mason"]["owner"] = json!("prefrontal-core"));
-        let owner = harness.bind(reserved("prefrontal-core"), None).await;
+        harness.edit_config(|config| config["consumers"]["mason"]["owner"] = json!("prefrontal"));
+        let owner = harness.bind(reserved("prefrontal"), None).await;
         let selected = result(
             owner
                 .call(
@@ -559,7 +599,7 @@ async fn fact_report_stream_and_direct_delivery_apply_usage_once() {
         let handler = harness.fact_handler();
         let (bus, mut cursor) = bus(&handler).await;
         cursor.expect_finished = false;
-        let bytes = publish(&bus, "prefrontal-core", "report", &body).await;
+        let bytes = publish(&bus, "prefrontal", "report", &body).await;
         if stream_first {
             consume(&handler, &mut cursor, &bytes).await;
         }
@@ -579,25 +619,25 @@ async fn fact_report_stream_and_direct_delivery_apply_usage_once() {
         assert_eq!(cursor.acks, 1);
         assert_publisher(
             &handler,
-            "prefrontal-core",
+            "prefrontal",
             [u64::from(stream_first), u64::from(!stream_first), 0, 0],
             stream_first.then_some(NOW),
         );
-        let bytes = publish(&bus, "prefrontal-core", "report-again", &body).await;
+        let bytes = publish(&bus, "prefrontal", "report-again", &body).await;
         consume(&handler, &mut cursor, &bytes).await;
         assert_publisher(
             &handler,
-            "prefrontal-core",
+            "prefrontal",
             [u64::from(stream_first), 1 + u64::from(!stream_first), 0, 0],
             stream_first.then_some(NOW),
         );
         let mut next_run = body.clone();
         next_run["params"]["usage"]["run_id"] = json!("second-run");
-        let bytes = publish(&bus, "prefrontal-core", "report-next-run", &next_run).await;
+        let bytes = publish(&bus, "prefrontal", "report-next-run", &next_run).await;
         consume(&handler, &mut cursor, &bytes).await;
         assert_publisher(
             &handler,
-            "prefrontal-core",
+            "prefrontal",
             [
                 1 + u64::from(stream_first),
                 1 + u64::from(!stream_first),
