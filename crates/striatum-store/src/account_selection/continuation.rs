@@ -276,7 +276,9 @@ impl AccountTx<'_> {
     }
 
     /// The original admission owns every reservation accumulated by the run.
-    /// A swept step only settles reservations inserted before `before_rowid`.
+    /// When a run's finish also closes one of its earlier steps, only
+    /// reservations whose rows were inserted before `before_rowid` (the
+    /// finishing admission's row) are settled.
     pub fn finish_continuations(
         &self,
         principal: &str,

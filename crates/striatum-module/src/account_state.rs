@@ -1270,7 +1270,9 @@ impl AccountCommand<'_> {
                     state.earlier_started_admissions(principal, run, open.rowid)
                 }));
         }
-        // A private copy has no live index, but its snapshot has the same rowids.
+        // Store copies opened without the live in-memory account state (what-if
+        // and rehearsal tools) have no index, so read the open admissions from
+        // the store; their rowids match the index's.
         let open = self.sql.load_admission_group()?.open;
         let Some(cutoff) = open
             .iter()
