@@ -942,10 +942,15 @@ async fn prepare_selection(
     if !crate::broca_credentials::wait_for_billing_catalog(deps.broca_credentials, BILLING_WAIT)
         .await
     {
-        return Err(provider_refusal(
+        // Like every other `routing_not_ready` answer: nothing was chosen or
+        // admitted, so the caller may simply ask again in a moment.
+        let mut refusal = provider_refusal(
             "routing_not_ready",
             "routing pricing is awaiting its first billing-plane load; retry shortly",
-        ));
+        );
+        refusal.detail.insert("retryable".into(), json!(true));
+        refusal.detail.insert("retry_after_ms".into(), json!(1000));
+        return Err(refusal);
     }
 
     // Payment class comes only from the resolved consumer policy, not from the

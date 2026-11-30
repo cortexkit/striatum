@@ -1241,6 +1241,12 @@ async fn a_slow_billing_plane_answers_routing_not_ready_within_the_v1_bound() {
     let waited = started.elapsed();
     assert_eq!(reply.0, FrameType::Error, "{}", reply.1);
     assert_eq!(reply.1["code"], "routing_not_ready", "{}", reply.1);
+    assert_eq!(
+        reply.1["detail"],
+        json!({"retryable": true, "retry_after_ms": 1000}),
+        "{}",
+        reply.1
+    );
     assert!(
         waited < Duration::from_secs(2),
         "the typed refusal must beat a caller's 3 s timeout, waited {waited:?}"
