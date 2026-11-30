@@ -378,6 +378,8 @@ impl Chain {
 pub(crate) struct AdmissionState {
     pub(crate) open: ShardedMap<RowKey, Arc<OpenAdmission>>,
     open_by_pin: ShardedMap<(String, u64), u64>,
+    /// (Principal, run ID) to its started admission IDs in insertion order.
+    started_by_run: ShardedMap<RowKey, Arc<BTreeMap<i64, String>>>,
     /// Keyed by (provider, account id).
     pub(crate) demand: ShardedMap<(SharedText, SharedText), Arc<AccountDemand>>,
     pub(crate) latest: ShardedMap<ConversationKey, Arc<compact_rows::Latest>>,
@@ -482,7 +484,7 @@ impl AdmissionState {
                 row: compact_rows::admission(row.row),
             };
             if open.row.state == "started" {
-                state.add_started_pin(&open.row.pin_id, 1);
+                state.index_started(&open.row, open.rowid);
             }
             state.add_open_pin(&open.row.pin_id, open.row.pin_generation, 1);
             state.open.insert(
@@ -715,8 +717,31 @@ impl AdmissionState {
         }
     }
 
-    fn add_started_pin(&mut self, pin_id: &str, delta: i64) {
-        Self::add_count(&mut self.started_by_pin, pin_id.to_owned(), delta);
+    fn index_started(&mut self, row: &compact_rows::Admission, rowid: i64) {
+        Self::add_count(&mut self.started_by_pin, row.pin_id.clone(), 1);
+        let Some(run) = &row.run_id else { return };
+        let run = key(&row.principal, run);
+        if let Some(steps) = self.started_by_run.get_mut(&run) {
+            Arc::make_mut(steps).insert(rowid, row.admission_id.clone());
+        } else {
+            self.started_by_run.insert(
+                run,
+                Arc::new(BTreeMap::from([(rowid, row.admission_id.clone())])),
+            );
+        }
+    }
+
+    fn unindex_started(&mut self, row: &compact_rows::Admission, rowid: i64) {
+        Self::add_count(&mut self.started_by_pin, row.pin_id.clone(), -1);
+        let Some(run) = &row.run_id else { return };
+        let run = key(&row.principal, run);
+        if let Some(steps) = self.started_by_run.get_mut(&run) {
+            let steps = Arc::make_mut(steps);
+            steps.remove(&rowid);
+            if steps.is_empty() {
+                self.started_by_run.remove(&run);
+            }
+        }
     }
 
     fn add_open_pin(&mut self, pin: &str, generation: u64, delta: i64) {
@@ -843,19 +868,18 @@ impl AdmissionState {
             1,
         );
         if matches!(row.state.as_str(), "reserved" | "started" | "expired") {
+            let open = OpenAdmission {
+                row: compact_rows::admission(row.clone()),
+                input_size_class: None,
+                model_decision_id: None,
+                rowid,
+            };
             self.add_open_pin(&row.pin_id, row.pin_generation, 1);
             if row.state == "started" {
-                self.add_started_pin(&row.pin_id, 1);
+                self.index_started(&open.row, rowid);
             }
-            self.open.insert(
-                key(&row.principal, &row.admission_id),
-                Arc::new(OpenAdmission {
-                    row: compact_rows::admission(row.clone()),
-                    input_size_class: None,
-                    model_decision_id: None,
-                    rowid,
-                }),
-            );
+            self.open
+                .insert(key(&row.principal, &row.admission_id), Arc::new(open));
         }
     }
 
@@ -928,14 +952,17 @@ impl AdmissionState {
             return false;
         }
         let open = self.open.get(&id).expect("checked above");
+        let rowid = open.rowid;
         let mut row = open.row.clone();
         let from = row.state.to_string();
         let was_charged = row.charged;
         let was_started = row.started_at.is_some();
         let was_state_started = row.state == "started";
         change(&mut row);
-        if was_state_started != (row.state == "started") {
-            self.add_started_pin(&row.pin_id, if was_state_started { -1 } else { 1 });
+        match (was_state_started, row.state == "started") {
+            (false, true) => self.index_started(&row, rowid),
+            (true, false) => self.unindex_started(&row, rowid),
+            _ => {}
         }
         if !was_started && row.started_at.is_some() {
             self.add_pin_started(
@@ -1481,7 +1508,7 @@ impl AdmissionState {
             if let Some(open) = self.open.remove(&id) {
                 self.add_open_pin(&open.row.pin_id, open.row.pin_generation, -1);
                 if open.row.state == "started" {
-                    self.add_started_pin(&open.row.pin_id, -1);
+                    self.unindex_started(&open.row, open.rowid);
                 }
                 self.closing.push(id.clone());
             }
@@ -1670,6 +1697,26 @@ impl AdmissionState {
 // Request-path reads. Each answers exactly what the named SQL query answers
 // over the rows this state mirrors.
 impl AdmissionState {
+    pub(crate) fn earlier_started_admissions(
+        &self,
+        principal: &str,
+        run: &str,
+        cutoff: i64,
+    ) -> Vec<(AccountAdmissionRow, i64)> {
+        let Some(steps) = self.started_by_run.get(&key(principal, run)) else {
+            return Vec::new();
+        };
+        steps
+            .range(..cutoff)
+            .map(|(_, id)| {
+                let open = self
+                    .open_admission(principal, id)
+                    .expect("the run index contains only open admissions");
+                (compact_rows::expand_admission(&open.row), cutoff)
+            })
+            .collect()
+    }
+
     pub(crate) fn open_admission(
         &self,
         principal: &str,
