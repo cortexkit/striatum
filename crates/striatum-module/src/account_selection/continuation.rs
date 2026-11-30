@@ -217,7 +217,7 @@ pub(crate) fn continue_account_with_call(
         Err(_) => None,
     };
     let prepared = parsed.as_ref().map(|params| {
-        let (mut roster, fenced, class, _, _) = prepare_roster(params, ctx)?;
+        let (mut roster, fenced, class, _, _) = prepare_roster(params, ctx, false)?;
         if let (Some(input), Some(classes), Some(roster)) = (&input, &ctx.classes, &mut roster.roster) {
             for account in &mut roster.accounts {
                 account.credentials.retain(|credential| input.compatible(classes, &credential.credential_id));
@@ -254,7 +254,7 @@ pub(crate) fn continue_account_with_call(
                 }))
                 .filter(|until| *until > ctx.now_ms)
                 .min();
-            let chosen = prepare_service_tier(&mut params, ctx, &mut roster, class, held_until)?;
+            let chosen = prepare_service_tier(&mut params, ctx, &mut roster, class, held_until, &fenced)?;
             if input.is_some() && chosen != params.service_tier {
                 return Err(bound_service_tier_refusal(&params));
             }
@@ -331,7 +331,7 @@ pub(crate) fn continue_account_with_call(
                 now_ms: ctx.now_ms,
                 classes: Some(classes),
             };
-            prepare_roster(params, &reset_ctx)
+            prepare_roster(params, &reset_ctx, false)
                 .ok()
                 .map(|(roster, _, _, _, _)| roster)
         }

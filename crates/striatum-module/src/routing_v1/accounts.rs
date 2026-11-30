@@ -924,7 +924,10 @@ fn account_refusal(code: &str, message: String, detail: Option<&Value>) -> Refus
     };
     let mut refusal = match code {
         "account_hold" => {
-            let mut refusal = Refusal::account_hold(wait_until().unwrap_or_else(now_ms));
+            let retry_at = detail
+                .and_then(|detail| detail["transient_retry_at_ms"].as_u64())
+                .or_else(wait_until);
+            let mut refusal = Refusal::account_hold(retry_at.unwrap_or_else(now_ms));
             if let Some(reason) = detail
                 .and_then(|detail| detail.get("reason"))
                 .and_then(Value::as_str)
