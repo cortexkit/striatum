@@ -286,3 +286,14 @@ cases; the pool ids and plans are synthetic. The files were checked against the
 supplied manifest before import; the manifest itself has SHA-256
 `d7c7cba095cfe8da67352de2e9c8cad60383542f6888faf7039e32386373114c`, and each file's
 own SHA-256 is listed in `astrocyte-spend-multiplier-report-v2/SHA256SUMS`.
+
+## Fusiform per-model service tiers
+
+`fusiform-plan-prices-64bce392.json` extracts four `plan.prices` cases from the
+Fusiform repository's `crates/fusiform-module/fixtures/served-payloads.json`,
+supplied from commit `64bce392`. The source SHA-256 was verified as
+`f4be8206d2ba52e86bf87511fb44f5d2b63f9e92478b76dd6da6bfa0e3004cbe`.
+The case bytes are unchanged; only the enclosing object and trailing separator
+were adjusted to include just `Pro 200 Sol Ultrafast`, `before model speed tiers`,
+`current model speed tiers`, and `every curated row`. The extract's SHA-256 is
+`5107eef6ae97614c557be8ea65bd99fa55af12584b3bbddcc841f8cc98af0b59`.

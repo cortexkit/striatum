@@ -899,9 +899,10 @@ impl ClassContext {
                     if let Some(rate) = crate::service_tiers::plan_rate(
                         &self.credentials.plan_prices,
                         row,
-                        &fact.provider_id,
+                        (&fact.provider_id, &fact.model_id),
                         tier,
                         credits,
+                        self.now_ms.max(0) as u64,
                     ) {
                         candidates.push((row.id.clone(), rate));
                     } else {

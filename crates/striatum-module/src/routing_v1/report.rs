@@ -557,9 +557,10 @@ fn prepare_usage(
             let rate = crate::service_tiers::plan_rate(
                 &credentials.plan_prices,
                 row,
-                &fact.provider_id,
+                (&fact.provider_id, &fact.model_id),
                 tier,
                 credits,
+                now,
             )?;
             crate::service_tiers::price_fact(
                 &credentials,

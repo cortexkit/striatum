@@ -14,6 +14,7 @@ use super::{
 use crate::broca_credentials::BrocaCredentials;
 mod finish_rollback_tests;
 mod follow_up_tests;
+mod model_rates_tests;
 mod unservable_tests;
 
 const NOW: u64 = 1_800_000_000_000;
@@ -1683,7 +1684,7 @@ fn service_tier_plan_facts_fail_closed_and_credit_draw_uses_credit_rate() {
     let (_, credentials) = setup(&["pro_500"], true, true);
     let row = &credentials.listed_credentials()[0];
     let rate = |prices: &Value, credits| {
-        crate::service_tiers::plan_rate(prices, row, "openai", "ultrafast", credits)
+        crate::service_tiers::plan_rate(prices, row, ("openai", MODEL), "ultrafast", credits, NOW)
     };
     assert_eq!(rate(&credentials.plan_prices, false), Some(8.0));
     assert_eq!(rate(&credentials.plan_prices, true), Some(6.0));
