@@ -1821,6 +1821,7 @@ fn roster_with_listing(
         value["listing"] = listing::encode_with_orgs(listing, credential_orgs);
         value["listing_includes_conditions"] = Value::Bool(true);
         value["listing_includes_org_ids"] = Value::Bool(true);
+        value["listing_includes_incarnation"] = Value::Bool(true);
         PersistedVaultRoster {
             view: roster.view.clone(),
             roster_json: value.to_string(),
