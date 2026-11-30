@@ -194,6 +194,36 @@ pub fn allocator_roster(state: &AccountQuotaState, provider: &str, now_ms: i64) 
     allocator_roster_for_model(state, provider, None, now_ms, &[])
 }
 
+pub(super) fn warn_rejected_quota(
+    credential_id: &str,
+    reading: &account_quota::StoredReading,
+    reason: &'static str,
+    now_ms: i64,
+) {
+    use std::sync::{Mutex, OnceLock};
+
+    static WARNINGS: OnceLock<Mutex<crate::account_refusal_log::LogLimiter>> = OnceLock::new();
+    if !tracing::enabled!(tracing::Level::WARN) {
+        return;
+    }
+    let suppressed = WARNINGS
+        .get_or_init(Default::default)
+        .lock()
+        .ok()
+        .and_then(|mut limiter| limiter.admit(credential_id, "rejected_quota", now_ms));
+    if let Some(suppressed) = suppressed {
+        tracing::warn!(
+            credential_id,
+            provider = %reading.provider,
+            account_id = %reading.account_id,
+            api_provider = reading.routing_provider().unwrap_or("none"),
+            reason,
+            suppressed,
+            "account quota row rejected for a vault login"
+        );
+    }
+}
+
 pub(super) fn allocator_roster_for_model(
     state: &AccountQuotaState,
     provider: &str,
@@ -210,10 +240,14 @@ pub(super) fn allocator_roster_for_model(
                 account_quota::identity_for_reading(vault, reading),
                 reading.routing_provider(),
             ) {
-                vendors
-                    .entry(&identity.refresh_adapter)
-                    .or_default()
-                    .insert(vendor);
+                if identity.credential_ids.iter().any(|credential| {
+                    state.vault_credential_serves(identity, credential, vendor) != Some(false)
+                }) {
+                    vendors
+                        .entry(&identity.refresh_adapter)
+                        .or_default()
+                        .insert(vendor);
+                }
             }
         }
     }
@@ -245,7 +279,21 @@ pub(super) fn allocator_roster_for_model(
         .gaps
         .vault_only
         .iter()
-        .filter(|gap| adapters.contains(gap.refresh_adapter.as_str()))
+        .filter(|gap| {
+            state
+                .roster
+                .iter()
+                .flat_map(|vault| &vault.identities)
+                .any(|identity| {
+                    identity.account_id == gap.account_id
+                        && identity.refresh_adapter == gap.refresh_adapter
+                        && identity.credential_ids.iter().any(|credential| {
+                            state
+                                .vault_credential_serves(identity, credential, provider)
+                                .unwrap_or_else(|| adapters.contains(gap.refresh_adapter.as_str()))
+                        })
+                })
+        })
         .map(|gap| {
             json!({
                 "account_id": gap.account_id,
@@ -261,33 +309,79 @@ pub(super) fn allocator_roster_for_model(
         accounts: vault
             .identities
             .iter()
-            .filter(|identity| {
-                let matching: Vec<_> = state
-                    .readings
-                    .readings
-                    .values()
-                    .filter(|reading| reading.account_id == identity.account_id)
-                    .collect();
-                if matching.is_empty() {
-                    return adapters.contains(identity.refresh_adapter.as_str());
-                }
-                // A vendorless, ambiguous or conflicting reading cannot borrow
-                // a sibling's vendor, including through sticky affinity.
-                matching.iter().all(|reading| {
-                    reading.routing_provider() == Some(provider)
-                        && account_quota::identity_for_reading(vault, reading) == Some(*identity)
-                })
-            })
-            .map(|identity| {
-                let reading = state
-                    .readings
-                    .readings
-                    .values()
-                    .filter(|reading| {
-                        reading.account_id == identity.account_id
-                            && reading.routing_provider() == Some(provider)
+            .filter_map(|identity| {
+                let matching = || {
+                    state
+                        .readings
+                        .readings
+                        .values()
+                        .filter(|reading| reading.account_id == identity.account_id)
+                };
+                // Only legacy credentials need Insula to infer their vendor.
+                // An explicit vault mapping establishes membership independently of quota.
+                let legacy_serves = || {
+                    let mut rows = matching().peekable();
+                    if rows.peek().is_none() {
+                        return adapters.contains(identity.refresh_adapter.as_str());
+                    }
+                    rows.all(|reading| {
+                        reading.routing_provider() == Some(provider)
+                            && account_quota::identity_for_reading(vault, reading) == Some(identity)
                     })
-                    .filter(|reading| reading.tombstoned_at_ms.is_none())
+                };
+                let credentials: Vec<_> = identity
+                    .credential_ids
+                    .iter()
+                    .filter(|credential| {
+                        state
+                            .vault_credential_serves(identity, credential, provider)
+                            .unwrap_or_else(legacy_serves)
+                    })
+                    .map(|credential_id| CredentialRecord {
+                        credential_id: credential_id.clone(),
+                        default_record: is_default_record(credential_id),
+                        needs_reauth: !identity.active_credential_ids.contains(credential_id),
+                    })
+                    .collect();
+                if credentials.is_empty() {
+                    return None;
+                }
+                for reading in state.readings.readings.values().filter(|reading| {
+                    reading.account_id != identity.account_id && state.binding_conflict(reading)
+                }) {
+                    if let Some(reference) = reading.entry["credentialRef"].as_str() {
+                        if credentials
+                            .iter()
+                            .any(|credential| credential.credential_id == reference)
+                        {
+                            warn_rejected_quota(reference, reading, "conflicting_account", now_ms);
+                        }
+                    }
+                }
+                let reading = matching()
+                    .filter(|reading| {
+                        // A vendorless, ambiguous or conflicting row cannot lend its
+                        // quota to this login, even when the vault says it serves the vendor.
+                        let reason = if reading.tombstoned_at_ms.is_some() {
+                            "tombstoned"
+                        } else if state.binding_conflict(reading) {
+                            "conflicting_account"
+                        } else if reading.routing_provider().is_none() {
+                            "vendorless"
+                        } else if reading.routing_provider() != Some(provider) {
+                            "foreign"
+                        } else if account_quota::identity_for_reading(vault, reading)
+                            != Some(identity)
+                        {
+                            "ambiguous"
+                        } else {
+                            return true;
+                        };
+                        for credential in &credentials {
+                            warn_rejected_quota(&credential.credential_id, reading, reason, now_ms);
+                        }
+                        false
+                    })
                     .max_by_key(|reading| {
                         (
                             reading
@@ -332,19 +426,11 @@ pub(super) fn allocator_roster_for_model(
                 } else {
                     ModelReach::All
                 };
-                AccountView {
+                Some(AccountView {
                     account_id: identity.account_id.clone(),
                     routing_provider: provider.to_string(),
                     refresh_adapter: identity.refresh_adapter.clone(),
-                    credentials: identity
-                        .credential_ids
-                        .iter()
-                        .map(|credential_id| CredentialRecord {
-                            credential_id: credential_id.clone(),
-                            default_record: is_default_record(credential_id),
-                            needs_reauth: !identity.active_credential_ids.contains(credential_id),
-                        })
-                        .collect(),
+                    credentials,
                     model_reach,
                     quota: reading.and_then(|reading| {
                         quota_reading_for_model(
@@ -354,7 +440,7 @@ pub(super) fn allocator_roster_for_model(
                             model_pools,
                         )
                     }),
-                }
+                })
             })
             .collect(),
     });
