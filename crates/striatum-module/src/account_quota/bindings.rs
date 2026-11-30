@@ -9,6 +9,18 @@ fn learns_account(row: &ListedCredential) -> bool {
     row.auth_method.as_deref().unwrap_or(&row.credential_type) == "oauth"
 }
 
+fn same_vault_record(previous: &ListedCredential, current: &ListedCredential) -> bool {
+    // A token refresh changes the record version; incarnation changes only
+    // when the vault recreates a credential under the same ID.
+    match (&previous.incarnation, &current.incarnation) {
+        (Some(old), Some(new)) => old == new,
+        // An older vault or roster may omit incarnation. A matching version
+        // also lets the first live listing supply the missing incarnation.
+        (None, _) => previous.record_version == current.record_version,
+        (Some(_), None) => false,
+    }
+}
+
 impl AccountQuotaState {
     /// An outer `None` is an old snapshot without a listing. A current listing
     /// with no binding must not infer a different account on every request.
@@ -20,7 +32,7 @@ impl AccountQuotaState {
         let old = listed
             .credentials
             .iter()
-            .find(|old| old.id == row.id && old.record_version == row.record_version);
+            .find(|old| old.id == row.id && same_vault_record(old, row));
         Some(old.and_then(|old| {
             old.account_id
                 .as_deref()
@@ -110,7 +122,6 @@ pub(crate) fn stage_new_bindings(
         if !learns_account(row)
             || rows.next().is_some()
             || row.account_id.is_some()
-            || bound_account(Some(previous), credential).is_some()
             || !crate::broca_credentials::resolve_provider_mapping(
                 &row.provider_ids,
                 &row.serves,
@@ -118,6 +129,14 @@ pub(crate) fn stage_new_bindings(
             )
             .iter()
             .any(|provider| provider == vendor)
+        {
+            continue;
+        }
+        // Stale usage can preserve quota, but cannot prove that the credential
+        // now reads a different account. Legacy rows have no incarnation to
+        // establish continuity beyond their exact vault version.
+        if bound_account(Some(previous), credential).is_some()
+            && (entry.stale.is_some() || row.incarnation.is_none())
         {
             continue;
         }
@@ -136,12 +155,18 @@ pub(crate) fn stage_new_bindings(
             })
             .or_insert(Some(account));
     }
-    if !learned.values().any(Option::is_some) {
+    learned.retain(|credential, account| {
+        account.is_some_and(|id| bound_account(Some(previous), credential) != Some(id))
+    });
+    if learned.is_empty() {
         return None;
     }
     let effective = effective_listing(&listing, |row| {
-        bound_account(Some(previous), &row.id)
-            .or_else(|| learned.get(row.id.as_str()).copied().flatten())
+        learned
+            .get(row.id.as_str())
+            .copied()
+            .flatten()
+            .or_else(|| bound_account(Some(previous), &row.id))
             .map(str::to_owned)
     });
     let roster = build_roster(&effective, Some(previous), previous.fetched_at_ms);
