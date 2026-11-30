@@ -442,6 +442,121 @@ async fn account_cap_allows_a_second_admit_for_an_open_run() {
     );
 }
 
+#[tokio::test]
+async fn run_finished_frees_earlier_steps_from_the_account_cap() {
+    let _clock = crate::InjectedClock::set(NOW);
+    let (harness, _) = setup("synthetic", false);
+    caps(&harness, 2, true);
+    let runner = harness.bind(reserved("class-runner"), None).await;
+    assert_eq!(
+        admitted_on(&runner, &on(A, "other")).await["account"]["account_id"],
+        A
+    );
+    start_admission(&runner, "other", "other-run").await;
+
+    for (offset, id) in ["step-1", "step-2", "step-3"].into_iter().enumerate() {
+        let _clock = crate::InjectedClock::set(NOW + offset as u64);
+        let mut step = on(A, id);
+        step["conversation_key"] = json!("stepped-conversation");
+        step["mode"] = json!("admit");
+        assert_eq!(
+            admitted_on(&runner, &step).await["account"]["account_id"],
+            A
+        );
+        start_admission(&runner, id, "stepped-run").await;
+    }
+
+    let _clock = crate::InjectedClock::set(NOW + 3);
+    assert_eq!(count(&harness, A, NOW + 3), 2);
+    let replacement = on(A, "replacement");
+    assert_concurrency_full(
+        &runner.call("route.account_for", &replacement).await,
+        NOW + 3 + 30_000,
+    );
+
+    finish_admission(&runner, "step-3", "stepped-run").await;
+    let replacement = runner.call("route.account_for", &replacement).await;
+    assert_eq!(response(&replacement)["account"]["account_id"], A);
+    assert_eq!(
+        count(&harness, A, NOW + 3),
+        2,
+        "the other run still holds a slot"
+    );
+
+    let _clock = crate::InjectedClock::set(NOW + 4);
+    let late = runner.call("route.account_observe", &json!({
+        "event_id":"late-step-1-finish", "kind":"run_finished", "admission_id":"step-1", "run_id":"stepped-run"
+    })).await;
+    assert_eq!(
+        response(&late)["observation"]["effects"],
+        json!([json!({"effect":"none","state":"finished"}).to_string()])
+    );
+    assert_eq!(
+        count(&harness, A, NOW + 4),
+        2,
+        "the late finish changes no holds"
+    );
+    let conn = Connection::open(harness.store_path()).unwrap();
+    for id in ["step-1", "step-2", "step-3"] {
+        let (finished_at, charged): (Option<i64>, bool) = conn.query_row(
+            "SELECT finished_at, charged FROM account_admission WHERE principal='reserved:class-runner' AND admission_id=?1",
+            [id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        ).unwrap();
+        assert_eq!(finished_at, Some((NOW + 3) as i64));
+        assert!(charged, "the started step keeps its demand");
+    }
+    assert_concurrency_full(
+        &runner
+            .call("route.account_for", &on(A, "still-blocked"))
+            .await,
+        NOW + 4 + 30_000,
+    );
+}
+
+#[tokio::test]
+async fn run_finished_frees_earlier_steps_after_an_account_move() {
+    let _clock = crate::InjectedClock::set(NOW);
+    let (harness, _) = setup("synthetic", false);
+    caps(&harness, 1, true);
+    let runner = harness.bind(reserved("class-runner"), None).await;
+    let first = admitted_on(&runner, &on(A, "before-move")).await;
+    assert_eq!(first["account"]["account_id"], A);
+    start_admission(&runner, "before-move", "moved-run").await;
+
+    let mut moved = on(B, "after-move");
+    moved["conversation_key"] = json!("before-move");
+    moved["mode"] = json!("reassign");
+    moved["expected_pin"] =
+        json!({"id":first["pin"]["id"],"generation":first["pin"]["generation"]});
+    assert_eq!(
+        admitted_on(&runner, &moved).await["account"]["account_id"],
+        B
+    );
+    start_admission(&runner, "after-move", "moved-run").await;
+    let mut later = on(B, "later-step");
+    later["conversation_key"] = json!("before-move");
+    later["mode"] = json!("admit");
+    assert_eq!(
+        admitted_on(&runner, &later).await["account"]["account_id"],
+        B
+    );
+    start_admission(&runner, "later-step", "moved-run").await;
+    assert_eq!((count(&harness, A, NOW), count(&harness, B, NOW)), (1, 1));
+
+    finish_admission(&runner, "after-move", "moved-run").await;
+    assert_eq!(
+        admitted_on(&runner, &on(A, "replacement")).await["account"]["account_id"],
+        A
+    );
+    assert_eq!(
+        count(&harness, B, NOW),
+        1,
+        "a later step still holds its slot"
+    );
+    crate::account_state::assert_published_equals_fresh_load(harness.store(), "finished moved run");
+}
+
 fn renew(conversation: &str, id: &str, admitted: &Value) -> Value {
     let mut body = on(A, id);
     body["conversation_key"] = json!(conversation);

@@ -50,6 +50,7 @@ pub struct AdmissionScanRow {
 /// admission row in whatever state it is in.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReservationRef {
+    pub rowid: i64,
     pub pin_id: String,
     pub account_id: String,
     pub credential_id: String,
@@ -186,7 +187,7 @@ const PARTIAL_OFFER_ROW: &str = "NOT ((decision_id IS NULL AND reservation_id IS
 
 const CONTINUATION_COLUMNS: &str = "c.rowid, c.principal, c.selection_id, c.run_id, \
      c.admission_id, c.previous_decision_id, c.decision_id, c.reservation_id, c.valid_until_ms, \
-     c.used_at_ms, c.released_at_ms, r.pin_id, r.account_id, r.credential_id";
+     c.used_at_ms, c.released_at_ms, r.pin_id, r.account_id, r.credential_id, r.rowid";
 
 fn continuation_from_row(row: &Row<'_>) -> rusqlite::Result<ContinuationStateRow> {
     let pin_id: Option<String> = row.get(11)?;
@@ -204,6 +205,7 @@ fn continuation_from_row(row: &Row<'_>) -> rusqlite::Result<ContinuationStateRow
         released_at_ms: row.get(10)?,
         reservation: match pin_id {
             Some(pin_id) => Some(ReservationRef {
+                rowid: row.get(14)?,
                 pin_id,
                 account_id: row.get(12)?,
                 credential_id: row.get(13)?,
@@ -233,6 +235,33 @@ fn collect<T>(
 }
 
 impl AccountTx<'_> {
+    /// A run ID is assigned when an admission starts. Look up only the run's
+    /// still-started admissions, using insertion order even when steps share
+    /// a clock tick. Return the finishing row's rowid for the same cutoff on
+    /// any continuation reservations.
+    pub fn earlier_started_admissions(
+        &self,
+        principal: &str,
+        run_id: &str,
+        finishing_id: &str,
+    ) -> RouteStateResult<Vec<(AccountAdmissionRow, i64)>> {
+        collect(
+            self.conn,
+            &format!(
+                "SELECT {ADMISSION_COLUMNS}, cutoff.rowid
+                 FROM (SELECT rowid FROM account_admission
+                       WHERE principal=?1 AND admission_id=?3) cutoff
+                 CROSS JOIN account_admission AS earlier INDEXED BY account_admission_started_by_run
+                 WHERE earlier.principal=?1 AND earlier.run_id=?2 AND earlier.state='started'
+                   AND earlier.rowid < cutoff.rowid
+                 ORDER BY earlier.rowid"
+            ),
+            params![principal, run_id, finishing_id],
+            |row| Ok((admission_from_row(row)?, row.get(ADMISSION_COLUMN_COUNT)?)),
+        )
+        .map_err(err)
+    }
+
     /// Rowid of the row the previous INSERT on this connection created. The
     /// admission and continuation indexes order by it exactly as SQL does.
     pub fn last_insert_rowid(&self) -> i64 {

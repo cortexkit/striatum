@@ -569,12 +569,9 @@ fn apply_bound_observation(
             let size_class = tx.admission_size_class(principal, id)?;
             let release_unanswered = if tx.mark_admission_finished(principal, id, now)? {
                 effects.push(json!({ "effect": "admission_finished" }));
-                // Finishing one run cannot take the pin from another open run.
-                let lease_ended = tx.end_lease_after_finish(admission, now)?;
+                let lease_ended =
+                    tx.settle_finished_run(admission, parsed.run_id.as_deref(), now)?;
                 effects.push(json!({ "effect": "lease_ended", "lease_ended": lease_ended }));
-                if let Some(run) = &admission.run_id {
-                    tx.finish_continuations(&admission.principal, id, run, now)?;
-                }
                 let media = tx
                     .decision_context(&admission.decision_id)?
                     .and_then(|context| serde_json::from_str::<Value>(&context).ok())

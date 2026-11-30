@@ -1156,6 +1156,7 @@ impl AdmissionState {
         self.open
             .get(&key(principal, reservation_id))
             .map(|open| ReservationRef {
+                rowid: open.rowid,
                 pin_id: open.row.pin_id.clone(),
                 account_id: open.row.account_id.to_string(),
                 credential_id: open.row.credential_id.to_string(),
@@ -1397,6 +1398,7 @@ impl AdmissionState {
         admission_id: &str,
         run_id: &str,
         now: i64,
+        before_rowid: Option<i64>,
     ) {
         let Some(rows) = self
             .chains
@@ -1406,20 +1408,24 @@ impl AdmissionState {
             return;
         };
         for row in rows.values() {
+            let reservation = self
+                .reservation_ref(principal, &row.reservation_id)
+                .or_else(|| row.reservation.clone());
+            if before_rowid
+                .is_some_and(|cutoff| reservation.as_ref().is_none_or(|r| r.rowid >= cutoff))
+            {
+                continue;
+            }
             if row.used {
-                let pin = self
-                    .reservation_ref(principal, &row.reservation_id)
-                    .or(row.reservation.clone())
-                    .map(|reservation| reservation.pin_id);
-                if let Some(pin) = pin {
+                if let Some(reservation) = reservation {
                     self.finish(principal, &row.reservation_id, now);
-                    self.end_lease(&pin, now);
+                    self.end_lease(&reservation.pin_id, now);
                 }
             } else {
                 self.release_continued_reservation(
                     principal,
                     &row.reservation_id,
-                    row.reservation.clone(),
+                    reservation,
                     now,
                 );
             }

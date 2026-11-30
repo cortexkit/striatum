@@ -319,6 +319,30 @@ async fn fork_of_finished_parent_uses_one_keyed_read_and_keeps_affinity() {
 }
 
 #[tokio::test]
+async fn fork_of_swept_step_keeps_the_closed_parent_affinity() {
+    let _clock = crate::InjectedClock::set(NOW);
+    let (harness, _) = fixture();
+    let runner = harness.bind(reserved("class-runner"), None).await;
+    parent_with_id(&runner, "first-step").await;
+    let _clock = crate::InjectedClock::set(NOW + 1);
+    parent_with_id(&runner, "last-step").await;
+    super::enforcement_tests::finish_admission(&runner, "last-step", "head-run").await;
+
+    for (parent, fork) in [
+        ("first-step", "fork-of-swept"),
+        ("last-step", "fork-of-finished"),
+    ] {
+        // Both parents must resolve through the closed-parent lookup.
+        parent_reads(&harness, "reserved:class-runner", parent, PARENT, 1);
+        let reply = runner
+            .call("route.account_for", &fork_request(fork, parent))
+            .await;
+        assert_eq!(response(&reply)["account"]["account_id"], PARENT);
+        assert_eq!(response(&reply)["account"]["credential_id"], PARENT);
+    }
+}
+
+#[tokio::test]
 async fn fork_of_refuses_parent_block_and_needs_sign_in_without_fallback() {
     let _clock = crate::InjectedClock::set(NOW);
     for needs_sign_in in [false, true] {

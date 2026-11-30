@@ -283,6 +283,17 @@ impl AccountTx<'_> {
         run: &str,
         now: i64,
     ) -> RouteStateResult<()> {
+        self.finish_continuations_before(principal, admission, run, now, None)
+    }
+
+    pub fn finish_continuations_before(
+        &self,
+        principal: &str,
+        admission: &str,
+        run: &str,
+        now: i64,
+        before_rowid: Option<i64>,
+    ) -> RouteStateResult<()> {
         #[cfg(any(test, feature = "test-support"))]
         let _writer_entry = crate::writer_entry_trace::enter(
             "account_tx::account_selection::continuation::finish_continuations",
@@ -290,11 +301,13 @@ impl AccountTx<'_> {
         let reservations: Vec<(String, bool)> = self
             .conn
             .prepare(
-                "SELECT reservation_id,used_at_ms IS NOT NULL FROM account_continue
-             WHERE principal=?1 AND admission_id=?2 AND run_id=?3 AND reservation_id IS NOT NULL",
+                "SELECT reservation_id,used_at_ms IS NOT NULL FROM account_continue c
+             WHERE principal=?1 AND admission_id=?2 AND run_id=?3 AND reservation_id IS NOT NULL
+               AND (?4 IS NULL OR (SELECT a.rowid FROM account_admission a
+                    WHERE a.principal=c.principal AND a.admission_id=c.reservation_id) < ?4)",
             )
             .map_err(err)?
-            .query_map(params![principal, admission, run], |row| {
+            .query_map(params![principal, admission, run, before_rowid], |row| {
                 Ok((row.get(0)?, row.get(1)?))
             })
             .map_err(err)?
