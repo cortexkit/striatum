@@ -36,8 +36,13 @@ struct Rig {
 
 impl Rig {
     async fn start(cap: bool, file: &str) -> Self {
+        Self::start_with(cap, file, |_| {}).await
+    }
+
+    async fn start_with(cap: bool, file: &str, prepare: impl FnOnce(&Path)) -> Self {
         let scratch = ScratchDir::new("routing-settings-wire");
         let root = scratch.path();
+        prepare(root);
         let xdg = root.join("conf");
         let config = xdg.join("cortexkit").join("striatum.jsonc");
         std::fs::create_dir_all(config.parent().unwrap()).unwrap();
@@ -131,11 +136,19 @@ impl Rig {
     }
 
     async fn bind(&mut self) {
-        self.send(FrameType::Request, 81, json!({
+        self.bind_as(None).await;
+    }
+
+    async fn bind_as(&mut self, principal: Option<Value>) {
+        let mut bind = json!({
             "op": "route.bind", "route_channel": CHANNEL, "epoch": EPOCH,
             "target": {"kind": "management_surface", "module_id": "striatum"},
             "identity": {"project_root": self._scratch.path(), "harness": "test", "session": "settings"}
-        })).await;
+        });
+        if let Some(principal) = principal {
+            bind["principal"] = principal;
+        }
+        self.send(FrameType::Request, 81, bind).await;
         let frame = recv(&mut self.peer).await;
         assert_eq!(
             (frame.header.ty, frame.header.corr),
@@ -288,6 +301,118 @@ async fn capable_daemon_gets_a_declaration_without_a_startup_flag() {
         &rig.finish().await,
         "managed (daemon advertised config.gate)",
     );
+}
+
+#[tokio::test]
+async fn account_request_before_settings_reaches_account_handler_after_startup() {
+    use cortexkit_role_routing::account::{
+        parse_account_for_request_serving, Account, AccountForAnswer, AccountPin, AccountReason,
+        AccountReasonCode, Admission,
+    };
+    use striatum_store::{dev_descriptor, SqliteRouteStateStore, V1Recorded};
+
+    const RUNNER: &str = "settings-test-runner";
+    let params = json!({"provider":"deepseek", "model":"model", "conversation_key":"conversation",
+        "admission_id":"admission", "decision_id":"decision"});
+    let request = parse_account_for_request_serving::<&str>(&params, &[]).unwrap();
+    let now = std::time::UNIX_EPOCH.elapsed().unwrap().as_millis() as u64;
+    let expected = serde_json::to_value(AccountForAnswer::new(
+        Admission {
+            id: request.admission_id.clone(),
+            state: "reserved".into(),
+        },
+        Account {
+            provider: request.provider.clone(),
+            account_id: "account".into(),
+            credential_id: "apikey:deepseek".into(),
+            method: "apikey".into(),
+        },
+        AccountPin::new(
+            "pin",
+            1,
+            now + 120_000,
+            now + 60_000,
+            now + 120_000,
+            request.mode(),
+        ),
+        AccountReason {
+            code: AccountReasonCode::parse("cold_scored"),
+            decision_id: "decision".into(),
+            policy_version: "2".into(),
+            quota_fetched_at_ms: None,
+            quota_age_band: "unknown".into(),
+        },
+    ))
+    .unwrap();
+    // Replay a previously granted admission so the ordinary account handler can
+    // return a successful answer without requiring a live vault or catalog.
+    let mut rig = Rig::start_with(true, "{}", |root| {
+        let store = SqliteRouteStateStore::open(&dev_descriptor(
+            "striatum",
+            root.join("store.db").to_str().unwrap(),
+        ))
+        .unwrap();
+        store
+            .v1_record_admission(
+                &format!("reserved:{RUNNER}"),
+                &request.admission_id,
+                &V1Recorded {
+                    body_json: serde_json::to_string(&request.normalized()).unwrap(),
+                    answer_json: expected.to_string(),
+                },
+                now as i64,
+            )
+            .unwrap();
+    })
+    .await;
+    let declare = rig.declare().await;
+    rig.send(
+        FrameType::Response,
+        declare.header.corr,
+        vector!("config_declare_reply"),
+    )
+    .await;
+    let get = rig.request("config.get").await;
+    rig.bind_as(Some(json!({"kind":"reserved", "module_id":RUNNER})))
+        .await;
+    rig.send_on(
+        FrameType::Request,
+        CHANNEL,
+        EPOCH,
+        82,
+        json!({"method":"route.account_for", "params":params}),
+    )
+    .await;
+    // PONG proves routing has read the request while the settings view is missing.
+    rig.send(FrameType::Ping, 800, Value::Null).await;
+    let first = recv(&mut rig.peer).await;
+    let answered_early = first.header.corr == 82;
+    if !answered_early {
+        assert_eq!((first.header.ty, first.header.corr), (FrameType::Pong, 800));
+    }
+    rig.send(
+        FrameType::Response,
+        get.header.corr,
+        json!({"op":"config.get", "active":{
+            "generation":4, "effective":{"runners":[{"module":RUNNER,"via_vault":true}]},
+            "sources":{}, "layers":[], "status":"active"
+        }, "pending":null}),
+    )
+    .await;
+    let answer = if answered_early {
+        first
+    } else {
+        recv(&mut rig.peer).await
+    };
+    let reply = body(&answer);
+    assert_eq!(
+        (answer.header.ty, answer.header.corr),
+        (FrameType::Response, 82),
+        "{reply}"
+    );
+    assert_eq!(reply["result"], expected);
+    assert!(!answered_early, "routing answered before settings arrived");
+    rig.finish().await;
 }
 
 #[tokio::test]

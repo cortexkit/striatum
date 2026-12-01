@@ -456,7 +456,7 @@ where
     };
     let mut route_epochs = RouteEpochs::new();
     let mut read_half = Some(read_half);
-    let pending_frame = if let Some(session) = &mut settings {
+    let (mut pending_frame, mut held) = if let Some(session) = &mut settings {
         let ready = tokio::select! {
             () = writer.closed() => return Ok(()),
             ready = managed_settings::wait_until_ready(
@@ -464,11 +464,11 @@ where
             ) => ready,
         };
         match ready? {
-            Some(frame) => Some(frame),
+            Some(ready) => (Some(ready.next), ready.held),
             None => return Ok(()),
         }
     } else {
-        None
+        (None, Default::default())
     };
     let background::BackgroundState {
         mut loops,
@@ -482,8 +482,12 @@ where
     ));
 
     let mut profiles_started = false;
-    let mut first_frame = match pending_frame {
-        Some(frame) => Some(
+    let result = loop {
+        // Dispatch requests read during the settings wait before reading more
+        // traffic, even if the preserved stream read is still incomplete.
+        let next = if let Some(frame) = held.pop_front() {
+            Ok(Some(frame))
+        } else if let Some(frame) = pending_frame.take() {
             background::frame_or_loop_stop(
                 async {
                     let (reader, result) = frame.await;
@@ -493,17 +497,9 @@ where
                 &mut loops,
                 Some(&writer),
             )
-            .await,
-        ),
-        None => None,
-    };
-    let result = loop {
-        let next = match first_frame.take() {
-            Some(result) => result,
-            None => {
-                next_frame_or_loop_stop(read_half.as_mut().unwrap(), &mut loops, Some(&writer))
-                    .await
-            }
+            .await
+        } else {
+            next_frame_or_loop_stop(read_half.as_mut().unwrap(), &mut loops, Some(&writer)).await
         };
         let frame = match next {
             Ok(Some(frame)) => frame,
