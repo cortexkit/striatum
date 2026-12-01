@@ -1480,7 +1480,7 @@ fn prompt_cache_providers_cache() -> &'static Mutex<HashMap<PathBuf, PromptCache
 #[serde(deny_unknown_fields)]
 #[schemars(title = "Routing")]
 struct RoutingConfigFile {
-    /// Scheduling priority by consumer name. The most specific dotted name wins.
+    /// Set scheduling priority for each consumer, using the most specific dotted name.
     #[serde(default)]
     #[schemars(title = "Consumer priorities")]
     consumer_priorities: BTreeMap<String, crate::config_policy::PriorityClass>,
@@ -1502,11 +1502,11 @@ struct RoutingConfigFile {
     #[serde(default)]
     #[schemars(title = "Runners routing may use")]
     runners: Vec<RunnerPolicy>,
-    /// Full caller identities allowed to mark a model choice as made by the user. An empty list allows nobody.
+    /// Allow these callers to mark a model choice as made by the user.
     #[serde(default = "default_pin_origin_callers")]
     #[schemars(title = "Callers allowed to mark user choices")]
     pin_origin_callers: Vec<String>,
-    /// Names of operator-facing agents allowed to use reserved subscription quota. Case is ignored.
+    /// Names of operator-facing agents allowed to use reserved subscription quota, ignoring case.
     #[serde(default)]
     #[schemars(title = "Agents allowed to use reserved quota")]
     head_agents: Vec<String>,
@@ -1771,7 +1771,7 @@ pub struct AccountSelectionFlags {
 #[derive(Debug, Deserialize, Serialize, Default, Clone, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct CatalogSection {
-    /// Time between model catalog refreshes, in milliseconds. Must be at least 1.
+    /// Set how often to refresh the model catalog.
     #[serde(default)]
     #[schemars(range(min = 1))]
     #[schemars(title = "Refresh interval (milliseconds)")]
@@ -1785,32 +1785,32 @@ struct CatalogSection {
 /// a bad value here never rejects the rest of the file.
 #[derive(Debug, Deserialize, Serialize, Default, Clone, JsonSchema)]
 struct RetentionSection {
-    /// Days to keep account selections after their last activity. Minimum 7 days.
+    /// Set how many days to keep account selections after their last activity.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(with = "Option<u64>", range(min = 7))]
     #[schemars(title = "Account selections (days)")]
     account_selection_days: Option<serde_json::Value>,
-    /// Days to keep reports from model runners. Minimum 1 day.
+    /// Set how many days to keep reports from model runners.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(with = "Option<u64>", range(min = 1))]
     #[schemars(title = "Runner reports (days)")]
     account_observation_days: Option<serde_json::Value>,
-    /// Days to keep the summary of each routing decision. Minimum 1 day.
+    /// Set how many days to keep routing decision summaries.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(with = "Option<u64>", range(min = 1))]
     #[schemars(title = "Routing decision summaries (days)")]
     model_route_decisions_days: Option<serde_json::Value>,
-    /// Days to keep full scores and quota details for each routing decision. Minimum 1 day.
+    /// Set how many days to keep full scores and quota details for routing decisions.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(with = "Option<u64>", range(min = 1))]
     #[schemars(title = "Full routing decision details (days)")]
     model_route_decisions_full_detail_days: Option<serde_json::Value>,
-    /// Keep full scoring details for one decision in this many until its summary expires. Set to 0 to keep no long-term samples.
+    /// Keep full scoring details for one decision in this many until its summary expires.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(with = "Option<u64>")]
     #[schemars(title = "Long-term detail sampling (one in N)")]
     model_route_decisions_full_detail_sample_one_in: Option<serde_json::Value>,
-    /// Days to keep usage records for individual requests. Minimum 7 days.
+    /// Set how many days to keep usage records for individual requests.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(with = "Option<u64>", range(min = 7))]
     #[schemars(title = "Request usage records (days)")]
@@ -1851,7 +1851,7 @@ struct ModelRoutingSection {
     #[serde(default)]
     #[schemars(title = "Model overrides")]
     models: HashMap<String, ModelFactOverride>,
-    /// Set how quickly the reasoning quality target rises as a request asks for more. Use a number greater than 0.
+    /// Set how quickly the reasoning quality target rises as a request asks for more.
     #[serde(default)]
     #[schemars(transform = positive_number)]
     #[schemars(title = "How quickly the reasoning target rises")]
@@ -1860,11 +1860,11 @@ struct ModelRoutingSection {
     #[serde(default)]
     #[schemars(title = "Penalty for using stronger models")]
     overqualification: OverqualificationSection,
-    /// Minimum fit for choosing a fallback model when none meets the quality target. Use a score from 0 to 1.
+    /// Set the minimum fit score, from 0 to 1, for a fallback model when none meets the quality target.
     #[serde(default)]
     #[schemars(title = "Minimum fit for a fallback model")]
     min_best_effort_adequacy: Option<f64>,
-    /// Number of failed sends in a row before temporarily avoiding a route. Must be at least 1.
+    /// Avoid a route temporarily after this many failed sends in a row.
     #[serde(default)]
     #[schemars(range(min = 1))]
     #[schemars(title = "Failures before a route is avoided")]
@@ -1873,7 +1873,7 @@ struct ModelRoutingSection {
     /// avoid these providers when a cache-capable adequate route exists.
     #[serde(skip)]
     providers_without_prompt_cache: Vec<String>,
-    /// Divide estimated subscription costs by these provider-specific numbers. Use numbers greater than 0; a provider's own setting takes precedence.
+    /// Divide estimated subscription costs by provider-specific numbers greater than 0; provider settings take precedence.
     #[serde(default, skip_serializing)]
     #[schemars(title = "Subscription cost divisors")]
     subscription_multipliers: HashMap<String, f64>,
@@ -1923,15 +1923,15 @@ struct OverqualificationSection {
     #[serde(default)]
     #[schemars(title = "Penalty method")]
     mode: OverqualificationMode,
-    /// How far the model's reasoning score may exceed the target before adding a penalty. In additive mode only; use 0 or more. If omitted in additive mode, uses 40.
+    /// Allow this much reasoning quality above the target before adding a penalty.
     #[schemars(range(min = 0))]
     #[schemars(title = "Extra reasoning score allowed without penalty")]
     threshold: Option<f64>,
-    /// Extra reasoning score needed to double the penalty. In additive mode only; use a number greater than 0. If omitted in additive mode, uses 10.
+    /// Set how much extra reasoning quality doubles the penalty.
     #[schemars(transform = positive_number)]
     #[schemars(title = "Extra reasoning score to double the penalty")]
     doubling: Option<f64>,
-    /// Starting penalty before it grows with excess reasoning quality. In additive mode only; use 0 or more. If omitted in additive mode, uses 0.05.
+    /// Set the starting penalty for reasoning quality above the request's target.
     #[schemars(range(min = 0))]
     #[schemars(title = "Starting penalty")]
     base: Option<f64>,

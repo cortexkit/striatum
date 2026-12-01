@@ -117,7 +117,7 @@
         },
         "enforcement_enabled": {
           "default": false,
-          "description": "Enforce the limits. When disabled, counts are visible but requests are not blocked by these limits.",
+          "description": "Choose whether requests over these limits are blocked or only counted.",
           "title": "Enforce request limits",
           "type": "boolean",
           "x-ck-apply": "live",
@@ -200,7 +200,7 @@
       "properties": {
         "poll_ms": {
           "default": 1800000,
-          "description": "Time between model catalog refreshes, in milliseconds. Must be at least 1.",
+          "description": "Set how often to refresh the model catalog.",
           "minimum": 1,
           "title": "Refresh interval (milliseconds)",
           "type": "integer",
@@ -597,7 +597,7 @@
           ]
         },
         "hold_when_reset_within": {
-          "description": "Wait for an account only if its quota resets within this time. Use seconds (`s`), minutes (`m`), or hours (`h`). Omit to use the request's wait limit.",
+          "description": "Wait for an account only when its quota will reset within this time.",
           "pattern": "^\\+?[0-9]+[smh]$",
           "title": "Longest time to wait for a quota reset",
           "type": "string",
@@ -610,7 +610,7 @@
         },
         "max_hold": {
           "default": "3600s",
-          "description": "Longest time a request may wait for an account. Use seconds (`s`), minutes (`m`), or hours (`h`).",
+          "description": "Set the longest time a request may wait for an account.",
           "pattern": "^\\+?[0-9]+[smh]$",
           "title": "Maximum wait for an account",
           "type": "string",
@@ -680,7 +680,7 @@
           "x-ck-required": false
         },
         "spend_budget_reset_at_ms": {
-          "description": "Scheduled spending-limit reset as milliseconds since the Unix epoch. Omit for no scheduled reset.",
+          "description": "Schedule when the account spending limit resets.",
           "title": "Spending limit reset (Unix milliseconds)",
           "type": "integer",
           "x-ck-apply": "live",
@@ -690,7 +690,7 @@
           "x-ck-required": false
         },
         "spend_budget_usd": {
-          "description": "Maximum account spending in US dollars. Use a positive amount or omit for no spending limit.",
+          "description": "Set a positive spending limit in US dollars for the account.",
           "title": "Spending limit (USD)",
           "type": "number",
           "x-ck-apply": "live",
@@ -711,7 +711,7 @@
         },
         "unknown_reset_retry": {
           "default": "900s",
-          "description": "Wait this long before retrying an account whose reset time is unknown. Use seconds (`s`), minutes (`m`), or hours (`h`).",
+          "description": "Wait this long before retrying an account with an unknown quota reset time.",
           "pattern": "^\\+?[0-9]+[smh]$",
           "title": "Retry delay when reset time is unknown",
           "type": "string",
@@ -942,7 +942,7 @@
       "description": "Additive mode (default) preserves the tunable cost term. Cost-scaled mode\nmultiplies selection cost by the fixed core curve, bounded to 1..20; custom\nthreshold/doubling/base values are refused in that mode.",
       "properties": {
         "base": {
-          "description": "Starting penalty before it grows with excess reasoning quality. In additive mode only; use 0 or more. If omitted in additive mode, uses 0.05.",
+          "description": "Set the starting penalty for reasoning quality above the request's target.",
           "minimum": 0,
           "title": "Starting penalty",
           "type": "number",
@@ -953,7 +953,7 @@
           "x-ck-required": false
         },
         "doubling": {
-          "description": "Extra reasoning score needed to double the penalty. In additive mode only; use a number greater than 0. If omitted in additive mode, uses 10.",
+          "description": "Set how much extra reasoning quality doubles the penalty.",
           "exclusiveMinimum": 0,
           "title": "Extra reasoning score to double the penalty",
           "type": "number",
@@ -978,7 +978,7 @@
           ]
         },
         "threshold": {
-          "description": "How far the model's reasoning score may exceed the target before adding a penalty. In additive mode only; use 0 or more. If omitted in additive mode, uses 40.",
+          "description": "Allow this much reasoning quality above the target before adding a penalty.",
           "minimum": 0,
           "title": "Extra reasoning score allowed without penalty",
           "type": "number",
@@ -997,7 +997,7 @@
       "properties": {
         "audit": {
           "$ref": "#/$defs/PanelPolicy",
-          "description": "Model selection for audit panels. Omit to use the built-in audit policy.",
+          "description": "Customize model selection for audit panels.",
           "title": "Audit panel",
           "x-ck-apply": "live",
           "x-ck-layers": [
@@ -1007,7 +1007,7 @@
         },
         "design_review": {
           "$ref": "#/$defs/PanelPolicy",
-          "description": "Model selection for design review panels. Omit to use the built-in design review policy.",
+          "description": "Customize model selection for design review panels.",
           "title": "Design review panel",
           "x-ck-apply": "live",
           "x-ck-layers": [
@@ -1017,7 +1017,7 @@
         },
         "diagnose": {
           "$ref": "#/$defs/PanelPolicy",
-          "description": "Model selection for diagnosis panels. Omit to use the built-in diagnosis policy.",
+          "description": "Customize model selection for diagnosis panels.",
           "title": "Diagnosis panel",
           "x-ck-apply": "live",
           "x-ck-layers": [
@@ -1027,7 +1027,7 @@
         },
         "evaluate": {
           "$ref": "#/$defs/PanelPolicy",
-          "description": "Model selection for evaluation panels. Omit to use the built-in evaluation policy.",
+          "description": "Customize model selection for evaluation panels.",
           "title": "Evaluation panel",
           "x-ck-apply": "live",
           "x-ck-layers": [
@@ -1037,7 +1037,7 @@
         },
         "explain": {
           "$ref": "#/$defs/PanelPolicy",
-          "description": "Model selection for explanation panels. Omit to use the built-in explanation policy.",
+          "description": "Customize model selection for explanation panels.",
           "title": "Explanation panel",
           "x-ck-apply": "live",
           "x-ck-layers": [
@@ -1047,7 +1047,7 @@
         },
         "lab": {
           "$ref": "#/$defs/PanelPolicy",
-          "description": "Model selection for lab panels. Omit to use the built-in lab policy.",
+          "description": "Customize model selection for lab panels.",
           "title": "Lab panel",
           "x-ck-apply": "live",
           "x-ck-layers": [
@@ -1057,7 +1057,7 @@
         },
         "spec": {
           "$ref": "#/$defs/PanelPolicy",
-          "description": "Model selection for specification panels. Omit to use the built-in specification policy.",
+          "description": "Customize model selection for specification panels.",
           "title": "Specification panel",
           "x-ck-apply": "live",
           "x-ck-layers": [
@@ -1100,7 +1100,7 @@
           ]
         },
         "extra_by": {
-          "description": "How to choose the additional models. Required when the additional count is above 0.",
+          "description": "Choose how additional models are selected when the additional count is above zero.",
           "enum": [
             "random",
             "iq",
@@ -1116,7 +1116,7 @@
           "x-ck-required": false
         },
         "floor": {
-          "description": "Minimum quality score for a panel seat, from 0 to 100. Omit to use the request's quality rules.",
+          "description": "Set the minimum quality score for a panel seat, or omit it to use the request's quality rules.",
           "maximum": 100,
           "minimum": 0,
           "title": "Minimum panel quality score",
@@ -1191,7 +1191,7 @@
           "x-ck-required": false
         },
         "hold_when_reset_within": {
-          "description": "Wait for an account only if its quota resets within this time. Use seconds (`s`), minutes (`m`), or hours (`h`). Omit to use the request's wait limit.",
+          "description": "Wait for an account only when its quota will reset within this time.",
           "pattern": "^\\+?[0-9]+[smh]$",
           "title": "Longest time to wait for a quota reset",
           "type": "string",
@@ -1203,7 +1203,7 @@
           "x-ck-required": false
         },
         "max_hold": {
-          "description": "Longest time a request may wait for an account. Use seconds (`s`), minutes (`m`), or hours (`h`).",
+          "description": "Set the longest time a request may wait for an account.",
           "pattern": "^\\+?[0-9]+[smh]$",
           "title": "Maximum wait for an account",
           "type": "string",
@@ -1274,7 +1274,7 @@
           "x-ck-required": false
         },
         "spend_budget_reset_at_ms": {
-          "description": "Scheduled spending-limit reset as milliseconds since the Unix epoch. Omit for no scheduled reset.",
+          "description": "Schedule when the account spending limit resets.",
           "title": "Spending limit reset (Unix milliseconds)",
           "type": "integer",
           "x-ck-apply": "live",
@@ -1284,7 +1284,7 @@
           "x-ck-required": false
         },
         "spend_budget_usd": {
-          "description": "Maximum account spending in US dollars. Use a positive amount or omit for no spending limit.",
+          "description": "Set a positive spending limit in US dollars for the account.",
           "title": "Spending limit (USD)",
           "type": "number",
           "x-ck-apply": "live",
@@ -1304,7 +1304,7 @@
           "x-ck-required": false
         },
         "unknown_reset_retry": {
-          "description": "Wait this long before retrying an account whose reset time is unknown. Use seconds (`s`), minutes (`m`), or hours (`h`).",
+          "description": "Wait this long before retrying an account with an unknown quota reset time.",
           "pattern": "^\\+?[0-9]+[smh]$",
           "title": "Retry delay when reset time is unknown",
           "type": "string",
@@ -1529,7 +1529,7 @@
       "properties": {
         "account_observation_days": {
           "default": 7,
-          "description": "Days to keep reports from model runners. Minimum 1 day.",
+          "description": "Set how many days to keep reports from model runners.",
           "minimum": 1,
           "title": "Runner reports (days)",
           "type": "integer",
@@ -1540,7 +1540,7 @@
         },
         "account_selection_days": {
           "default": 30,
-          "description": "Days to keep account selections after their last activity. Minimum 7 days.",
+          "description": "Set how many days to keep account selections after their last activity.",
           "minimum": 7,
           "title": "Account selections (days)",
           "type": "integer",
@@ -1551,7 +1551,7 @@
         },
         "model_route_decisions_days": {
           "default": 30,
-          "description": "Days to keep the summary of each routing decision. Minimum 1 day.",
+          "description": "Set how many days to keep routing decision summaries.",
           "minimum": 1,
           "title": "Routing decision summaries (days)",
           "type": "integer",
@@ -1562,7 +1562,7 @@
         },
         "model_route_decisions_full_detail_days": {
           "default": 2,
-          "description": "Days to keep full scores and quota details for each routing decision. Minimum 1 day.",
+          "description": "Set how many days to keep full scores and quota details for routing decisions.",
           "minimum": 1,
           "title": "Full routing decision details (days)",
           "type": "integer",
@@ -1573,7 +1573,7 @@
         },
         "model_route_decisions_full_detail_sample_one_in": {
           "default": 20,
-          "description": "Keep full scoring details for one decision in this many until its summary expires. Set to 0 to keep no long-term samples.",
+          "description": "Keep full scoring details for one decision in this many until its summary expires.",
           "minimum": 0,
           "title": "Long-term detail sampling (one in N)",
           "type": "integer",
@@ -1584,7 +1584,7 @@
         },
         "model_route_usage_days": {
           "default": 30,
-          "description": "Days to keep usage records for individual requests. Minimum 7 days.",
+          "description": "Set how many days to keep usage records for individual requests.",
           "minimum": 7,
           "title": "Request usage records (days)",
           "type": "integer",
@@ -1753,7 +1753,7 @@
     },
     "consecutive_terminal_failure_threshold": {
       "default": 3,
-      "description": "Number of failed sends in a row before temporarily avoiding a route. Must be at least 1.",
+      "description": "Avoid a route temporarily after this many failed sends in a row.",
       "minimum": 1,
       "title": "Failures before a route is avoided",
       "type": "integer",
@@ -1764,7 +1764,7 @@
     },
     "consumer_priorities": {
       "default": {},
-      "description": "Scheduling priority by consumer name. The most specific dotted name wins.",
+      "description": "Set scheduling priority for each consumer, using the most specific dotted name.",
       "patternProperties": {
         "^\\S+$": {
           "description": "Scheduling priority for this consumer.",
@@ -1818,7 +1818,7 @@
     },
     "demand_exponent": {
       "default": 0.35,
-      "description": "Set how quickly the reasoning quality target rises as a request asks for more. Use a number greater than 0.",
+      "description": "Set how quickly the reasoning quality target rises as a request asks for more.",
       "exclusiveMinimum": 0,
       "title": "How quickly the reasoning target rises",
       "type": "number",
@@ -1829,7 +1829,7 @@
     },
     "head_agents": {
       "default": [],
-      "description": "Names of operator-facing agents allowed to use reserved subscription quota. Case is ignored.",
+      "description": "Names of operator-facing agents allowed to use reserved subscription quota, ignoring case.",
       "items": {
         "description": "Name of one agent allowed to use reserved quota.",
         "type": "string",
@@ -1848,7 +1848,7 @@
     },
     "min_best_effort_adequacy": {
       "default": 0.6,
-      "description": "Minimum fit for choosing a fallback model when none meets the quality target. Use a score from 0 to 1.",
+      "description": "Set the minimum fit score, from 0 to 1, for a fallback model when none meets the quality target.",
       "title": "Minimum fit for a fallback model",
       "type": "number",
       "x-ck-apply": "live",
@@ -1904,7 +1904,7 @@
       "default": [
         "reserved:prefrontal"
       ],
-      "description": "Full caller identities allowed to mark a model choice as made by the user. An empty list allows nobody.",
+      "description": "Allow these callers to mark a model choice as made by the user.",
       "items": {
         "description": "Full identity of one trusted caller.",
         "type": "string",
@@ -1993,7 +1993,7 @@
     },
     "subscription_multipliers": {
       "default": {},
-      "description": "Divide estimated subscription costs by these provider-specific numbers. Use numbers greater than 0; a provider's own setting takes precedence.",
+      "description": "Divide estimated subscription costs by provider-specific numbers greater than 0; provider settings take precedence.",
       "patternProperties": {
         "^[^/\\s]+$": {
           "description": "Positive number to divide this provider's estimated subscription cost by.",

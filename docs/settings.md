@@ -1,0 +1,355 @@
+# Routing settings
+
+Routing controls how requests select models and accounts, how many requests run at once, and how long routing history is kept. Each heading below is a setting's key path, with its full guidance; the desktop Settings page shows a shorter summary.
+
+## accounts
+
+Default account selection and spending rules, unless a provider overrides them.
+
+## accounts.floors
+
+Minimum remaining quota for individual quota pools.
+
+## accounts.hold_when_reset_within
+
+Wait for an account only if its quota resets within this time. Use seconds (`s`), minutes (`m`), or hours (`h`). Omit to use the request's wait limit.
+
+## accounts.max_hold
+
+Longest time a request may wait for an account. Use seconds (`s`), minutes (`m`), or hours (`h`).
+
+## accounts.metered_fallback
+
+Allow this provider to use a pay-per-token account when its subscription accounts are unavailable.
+
+## accounts.order
+
+Preferred account order, listed by account ID.
+
+## accounts.ordered
+
+For ordered selection, try main accounts first (`main-first`) or fallback accounts first (`fallback-first`).
+
+## accounts.paid_credits
+
+Allow calls to draw on the account's paid credits.
+
+## accounts.soft_quota_remaining_percent
+
+Prefer accounts with at least this percentage of quota remaining, from 0 to 100.
+
+## accounts.spend_budget_reset_at_ms
+
+Scheduled spending-limit reset as milliseconds since the Unix epoch. Omit for no scheduled reset.
+
+## accounts.spend_budget_usd
+
+Maximum account spending in US dollars. Use a positive amount or omit for no spending limit.
+
+## accounts.strategy
+
+How to choose among available accounts: `sticky`, `round_robin`, `hybrid`, or `ordered`.
+
+## accounts.unknown_reset_retry
+
+Wait this long before retrying an account whose reset time is unknown. Use seconds (`s`), minutes (`m`), or hours (`h`).
+
+## catalog
+
+Settings for refreshing the model catalog.
+
+## catalog.poll_ms
+
+Time between model catalog refreshes, in milliseconds. Must be at least 1.
+
+## concurrency
+
+Limits on the number of requests running at once.
+
+## concurrency.accounts
+
+Limits by provider/account.
+
+## concurrency.enforcement_enabled
+
+Enforce the limits. When disabled, counts are visible but requests are not blocked by these limits.
+
+## concurrency.models
+
+Limits by provider/model.
+
+## concurrency.plans
+
+Limits by provider/plan.
+
+## concurrency.providers
+
+Limits by provider ID.
+
+## consecutive_terminal_failure_threshold
+
+Number of failed sends in a row before temporarily avoiding a route. Must be at least 1.
+
+## consumer_priorities
+
+Scheduling priority by consumer name. The most specific dotted name wins.
+
+## consumers
+
+Routing preferences by consumer name.
+
+## demand_exponent
+
+Set how quickly the reasoning quality target rises as a request asks for more. Use a number greater than 0.
+
+## head_agents
+
+Names of operator-facing agents allowed to use reserved subscription quota. Case is ignored.
+
+## min_best_effort_adequacy
+
+Minimum fit for choosing a fallback model when none meets the quality target. Use a score from 0 to 1.
+
+## models
+
+Override catalog values or routing rules by provider/model or provider/model/variant.
+
+## overqualification
+
+How much to discourage using a stronger model than a request needs.
+
+## overqualification.base
+
+Starting penalty before it grows with excess reasoning quality. In additive mode only; use 0 or more. If omitted in additive mode, uses 0.05.
+
+## overqualification.doubling
+
+Extra reasoning score needed to double the penalty. In additive mode only; use a number greater than 0. If omitted in additive mode, uses 10.
+
+## overqualification.mode
+
+Add a fixed-scale penalty (`additive`) or multiply the estimated cost (`cost_scaled`).
+
+## overqualification.threshold
+
+How far the model's reasoning score may exceed the target before adding a penalty. In additive mode only; use 0 or more. If omitted in additive mode, uses 40.
+
+## panels
+
+How many models to choose and how to rank them for each panel type.
+
+## panels.audit
+
+Model selection for audit panels. Omit to use the built-in audit policy.
+
+## panels.audit.by
+
+Rank the leading models by reasoning quality, collaboration quality, or cost.
+
+## panels.audit.extra
+
+Number of additional models to select, from 0 to 8 minus the leading count.
+
+## panels.audit.extra_by
+
+How to choose the additional models. Required when the additional count is above 0.
+
+## panels.audit.floor
+
+Minimum quality score for a panel seat, from 0 to 100. Omit to use the request's quality rules.
+
+## panels.audit.top_k
+
+Number of leading models to select, from 1 to 8.
+
+## panels.design_review
+
+Model selection for design review panels. Omit to use the built-in design review policy.
+
+## panels.design_review.by
+
+Rank the leading models by reasoning quality, collaboration quality, or cost.
+
+## panels.design_review.extra
+
+Number of additional models to select, from 0 to 8 minus the leading count.
+
+## panels.design_review.extra_by
+
+How to choose the additional models. Required when the additional count is above 0.
+
+## panels.design_review.floor
+
+Minimum quality score for a panel seat, from 0 to 100. Omit to use the request's quality rules.
+
+## panels.design_review.top_k
+
+Number of leading models to select, from 1 to 8.
+
+## panels.diagnose
+
+Model selection for diagnosis panels. Omit to use the built-in diagnosis policy.
+
+## panels.diagnose.by
+
+Rank the leading models by reasoning quality, collaboration quality, or cost.
+
+## panels.diagnose.extra
+
+Number of additional models to select, from 0 to 8 minus the leading count.
+
+## panels.diagnose.extra_by
+
+How to choose the additional models. Required when the additional count is above 0.
+
+## panels.diagnose.floor
+
+Minimum quality score for a panel seat, from 0 to 100. Omit to use the request's quality rules.
+
+## panels.diagnose.top_k
+
+Number of leading models to select, from 1 to 8.
+
+## panels.evaluate
+
+Model selection for evaluation panels. Omit to use the built-in evaluation policy.
+
+## panels.evaluate.by
+
+Rank the leading models by reasoning quality, collaboration quality, or cost.
+
+## panels.evaluate.extra
+
+Number of additional models to select, from 0 to 8 minus the leading count.
+
+## panels.evaluate.extra_by
+
+How to choose the additional models. Required when the additional count is above 0.
+
+## panels.evaluate.floor
+
+Minimum quality score for a panel seat, from 0 to 100. Omit to use the request's quality rules.
+
+## panels.evaluate.top_k
+
+Number of leading models to select, from 1 to 8.
+
+## panels.explain
+
+Model selection for explanation panels. Omit to use the built-in explanation policy.
+
+## panels.explain.by
+
+Rank the leading models by reasoning quality, collaboration quality, or cost.
+
+## panels.explain.extra
+
+Number of additional models to select, from 0 to 8 minus the leading count.
+
+## panels.explain.extra_by
+
+How to choose the additional models. Required when the additional count is above 0.
+
+## panels.explain.floor
+
+Minimum quality score for a panel seat, from 0 to 100. Omit to use the request's quality rules.
+
+## panels.explain.top_k
+
+Number of leading models to select, from 1 to 8.
+
+## panels.lab
+
+Model selection for lab panels. Omit to use the built-in lab policy.
+
+## panels.lab.by
+
+Rank the leading models by reasoning quality, collaboration quality, or cost.
+
+## panels.lab.extra
+
+Number of additional models to select, from 0 to 8 minus the leading count.
+
+## panels.lab.extra_by
+
+How to choose the additional models. Required when the additional count is above 0.
+
+## panels.lab.floor
+
+Minimum quality score for a panel seat, from 0 to 100. Omit to use the request's quality rules.
+
+## panels.lab.top_k
+
+Number of leading models to select, from 1 to 8.
+
+## panels.spec
+
+Model selection for specification panels. Omit to use the built-in specification policy.
+
+## panels.spec.by
+
+Rank the leading models by reasoning quality, collaboration quality, or cost.
+
+## panels.spec.extra
+
+Number of additional models to select, from 0 to 8 minus the leading count.
+
+## panels.spec.extra_by
+
+How to choose the additional models. Required when the additional count is above 0.
+
+## panels.spec.floor
+
+Minimum quality score for a panel seat, from 0 to 100. Omit to use the request's quality rules.
+
+## panels.spec.top_k
+
+Number of leading models to select, from 1 to 8.
+
+## pin_origin_callers
+
+Full caller identities allowed to mark a model choice as made by the user. An empty list allows nobody.
+
+## providers
+
+Routing and account settings by provider ID.
+
+## quota_model_pools
+
+Additional quota pools that apply only to models with a matching name prefix.
+
+## retention
+
+How long to keep routing and account history, and how much scoring detail to keep.
+
+## retention.account_observation_days
+
+Days to keep reports from model runners. Minimum 1 day.
+
+## retention.account_selection_days
+
+Days to keep account selections after their last activity. Minimum 7 days.
+
+## retention.model_route_decisions_days
+
+Days to keep the summary of each routing decision. Minimum 1 day.
+
+## retention.model_route_decisions_full_detail_days
+
+Days to keep full scores and quota details for each routing decision. Minimum 1 day.
+
+## retention.model_route_decisions_full_detail_sample_one_in
+
+Keep full scoring details for one decision in this many until its summary expires. Set to 0 to keep no long-term samples.
+
+## retention.model_route_usage_days
+
+Days to keep usage records for individual requests. Minimum 7 days.
+
+## runners
+
+Modules that can run models, in order of preference.
+
+## subscription_multipliers
+
+Divide estimated subscription costs by these provider-specific numbers. Use numbers greater than 0; a provider's own setting takes precedence.
