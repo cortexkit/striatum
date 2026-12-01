@@ -69,12 +69,13 @@ async fn connect(path: &Path) -> Result<ConnectedBus, String> {
     let consumer = SubcConsumer::connect(path, ConsumerOptions::default())
         .await
         .map_err(|e| e.to_string())?;
-    let client = BusClient::connect(
-        Arc::new(consumer),
-        BusClientOptions::new(crate::DEFAULT_MODULE_ID).map_err(|e| e.to_string())?,
-    )
-    .await
-    .map_err(|e| e.to_string())?;
+    let mut options = BusClientOptions::new(crate::DEFAULT_MODULE_ID).map_err(|e| e.to_string())?;
+    // Let the quota loop back off and reconnect so it can poll Insula as soon
+    // as the first dial fails instead of waiting for the SDK's startup retries.
+    options.startup_grace = Duration::ZERO;
+    let client = BusClient::connect(Arc::new(consumer), options)
+        .await
+        .map_err(|e| e.to_string())?;
     let client = Arc::new(client);
     let multiplier_task = tokio::spawn({
         let client = Arc::clone(&client);
