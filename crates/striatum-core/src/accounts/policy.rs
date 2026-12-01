@@ -1,10 +1,11 @@
 //! Provider-independent account policy and per-admission facts.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
-use super::{CreditExpiry, EpochMs, PoolKey};
+use super::{AccountView, CreditExpiry, EpochMs, PoolKey};
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -48,6 +49,9 @@ pub struct AllocationContext {
     pub route_fenced: BTreeSet<String>,
     /// The retry time of a short observation backoff on the established pin.
     pub pinned_backoff_until_ms: Option<EpochMs>,
+    /// A live account view excluded from continuation placement, used only to
+    /// explain why an affinity to that exact login was left.
+    pub continuation_pin_view: Option<Arc<AccountView>>,
     pub credential_probe_notes: BTreeMap<String, String>,
     pub credit_backed_billing_probes: BTreeSet<String>,
     pub hold_ok: Option<bool>,

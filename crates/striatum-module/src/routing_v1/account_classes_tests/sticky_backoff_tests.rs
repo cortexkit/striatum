@@ -9,23 +9,25 @@ const LOGIN_B: &str = "oauth:anthropic:b";
 const CONVERSATION: &str = "sticky-chat";
 const RETRY_AT: u64 = NOW + 5_000;
 
-async fn fixture() -> (Arc<Harness>, Route, Route) {
-    let harness = Harness::new("sticky-backoff");
+fn subscription_fact() -> striatum_core::ModelFact {
     let mut fact = account_fact("anthropic");
     fact.model_id = MODEL.into();
     fact.auth_methods = Some(vec!["oauth".into()]);
     let plane = fact.billing_plane.as_mut().unwrap();
     plane.auth_method = "oauth".into();
     plane.kind = "subscription".into();
-    harness.install_facts(&[fact.clone()]);
-    catalog_fact(&harness, &fact);
+    fact
+}
+
+fn set_logins(harness: &Harness, view: &str, logins: &[(&str, &str)]) {
+    let fact = subscription_fact();
     let mut credentials = BrocaCredentials::default();
     credentials.apply_listing(
         &ScopedCredentialListing {
-            view: "subscription-logins".into(),
-            credentials: [(LOGIN_A, ACCOUNT_A), (LOGIN_B, ACCOUNT_B)]
-                .into_iter()
-                .map(|(login, account)| ListedCredential {
+            view: view.into(),
+            credentials: logins
+                .iter()
+                .map(|&(login, account)| ListedCredential {
                     id: login.into(),
                     account_id: Some(account.into()),
                     state: "active".into(),
@@ -48,6 +50,18 @@ async fn fixture() -> (Arc<Harness>, Route, Route) {
     credentials.publish_plan_prices(&json!({"prices":[]}));
     publish_fixture_providers(&mut credentials, "broca", &["anthropic"], true);
     harness.set_credentials(credentials);
+}
+
+async fn fixture() -> (Arc<Harness>, Route, Route) {
+    let harness = Harness::new("sticky-backoff");
+    let fact = subscription_fact();
+    harness.install_facts(&[fact.clone()]);
+    catalog_fact(&harness, &fact);
+    set_logins(
+        &harness,
+        "subscription-logins",
+        &[(LOGIN_A, ACCOUNT_A), (LOGIN_B, ACCOUNT_B)],
+    );
     harness.edit_config(|config| {
         config["runners"] = json!([
             {"module":"thalamus-harness","via_vault":true},
@@ -69,9 +83,13 @@ fn response(reply: (FrameType, Value)) -> Value {
 }
 
 fn decision(harness: &Harness, answer: &Value) -> Value {
+    stored_decision(harness, &answer["reason"]["decision_id"])
+}
+
+fn stored_decision(harness: &Harness, id: &Value) -> Value {
     let row = harness
         .store()
-        .account_decision(answer["reason"]["decision_id"].as_str().unwrap())
+        .account_decision(id.as_str().unwrap())
         .unwrap()
         .unwrap();
     serde_json::from_str(&row.decision_json).unwrap()
@@ -92,6 +110,11 @@ async fn head_and_broca_run(thalamus: &Route, broca: &Route) -> Value {
             .await,
     );
 
+    start_broca_run(broca).await;
+    head["pin"].clone()
+}
+
+async fn start_broca_run(broca: &Route) -> Value {
     let mut run = admission(CONVERSATION, "broca-admission");
     run["warm_credential"] = json!(LOGIN_A);
     let run = response(broca.call("route.account_for", &run).await);
@@ -105,7 +128,7 @@ async fn head_and_broca_run(thalamus: &Route, broca: &Route) -> Value {
             )
             .await,
     );
-    head["pin"].clone()
+    run
 }
 
 async fn report_backoff(broca: &Route, retry_at: u64) {
@@ -156,16 +179,79 @@ async fn sticky_head_backoff_holds_then_reuses_the_same_pin() {
 }
 
 async fn report_limit(broca: &Route, reset_at: u64) {
+    report_limit_window(broca, "five_hour", reset_at).await;
+}
+
+async fn report_limit_window(broca: &Route, window: &str, reset_at: u64) {
     response(
         broca
             .call(
                 "route.account_observe",
                 &json!({"event_id":"limit", "kind":"account_limit_exhausted",
                     "admission_id":"broca-admission", "served_account_id":ACCOUNT_A,
-                    "limit_window":"five_hour", "observed_at_ms":NOW,
+                    "limit_window":window, "observed_at_ms":NOW,
                     "resets_at_ms":reset_at, "resets_at_source":"header"}),
             )
             .await,
+    );
+}
+
+async fn continue_broca_run(broca: &Route, admitted: &Value, reset_at: u64) -> Value {
+    let request = json!({
+        "mode":"continue", "run_id":"broca-run", "admission_id":"broca-admission",
+        "conversation_key":CONVERSATION, "previous_decision_id":admitted["reason"]["decision_id"],
+        "selection_id":"broca-seven-day-wall",
+        "exhausted":{
+            "account":admitted["account"]["account_id"],
+            "credential_id":admitted["account"]["credential_id"],
+            "limit_window":"seven_day", "observed_at_ms":NOW, "resets_at_ms":reset_at
+        }
+    });
+    let offer = response(broca.call("route.account_for", &request).await);
+    assert_eq!(offer["kind"], "offer", "{offer}");
+    assert_eq!(offer["account"], ACCOUNT_B, "{offer}");
+    assert_eq!(offer["credential_id"], LOGIN_B, "{offer}");
+    offer
+}
+
+#[tokio::test]
+async fn broca_continuation_records_confirmed_account_exhaustion() {
+    let _clock = crate::InjectedClock::set(NOW);
+    let (harness, _, broca) = fixture().await;
+    let admitted = start_broca_run(&broca).await;
+    let reset_at = NOW + 24 * 3_600_000;
+    report_limit_window(&broca, "seven_day", reset_at).await;
+
+    let offer = continue_broca_run(&broca, &admitted, reset_at).await;
+    let decision = stored_decision(&harness, &offer["decision_id"]);
+    assert_eq!(
+        decision["explanation"]["roster"]["account_ids"],
+        json!([ACCOUNT_B])
+    );
+    let affinity = &decision["explanation"]["affinity"];
+    assert_eq!(affinity["kind"], "invalidated", "{affinity}");
+    assert_eq!(
+        affinity["reason"]["reason"], "confirmed_exhaustion",
+        "{affinity}"
+    );
+}
+
+#[tokio::test]
+async fn broca_continuation_records_identity_withdrawn_after_vault_removes_login() {
+    let _clock = crate::InjectedClock::set(NOW);
+    let (harness, _, broca) = fixture().await;
+    let admitted = start_broca_run(&broca).await;
+    let reset_at = NOW + 24 * 3_600_000;
+    report_limit_window(&broca, "seven_day", reset_at).await;
+    set_logins(&harness, "login-a-withdrawn", &[(LOGIN_B, ACCOUNT_B)]);
+
+    let offer = continue_broca_run(&broca, &admitted, reset_at).await;
+    let decision = stored_decision(&harness, &offer["decision_id"]);
+    let affinity = &decision["explanation"]["affinity"];
+    assert_eq!(affinity["kind"], "invalidated", "{affinity}");
+    assert_eq!(
+        affinity["reason"]["reason"], "identity_withdrawn",
+        "{affinity}"
     );
 }
 
