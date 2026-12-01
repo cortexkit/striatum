@@ -285,6 +285,7 @@ pub struct CredentialData {
     billing_loaded: Arc<tokio::sync::Notify>,
     listing_loaded: Arc<(Mutex<bool>, std::sync::Condvar)>,
     pub(crate) catalog_snapshot: Option<Arc<crate::fusiform_catalog::CatalogSnapshot>>,
+    pub(crate) catalog_retirements: Arc<crate::fusiform_catalog::CatalogRetirements>,
     pub(crate) catalog_wake: Arc<tokio::sync::Notify>,
     pub(crate) catalog_rebind_wake: Arc<tokio::sync::Notify>,
     pub(crate) connection_file_path: Option<std::path::PathBuf>,

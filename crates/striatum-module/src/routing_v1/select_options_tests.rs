@@ -3,11 +3,14 @@
 //! the plain select for [`fixture::SUMMARY`] answers the cheapest model,
 //! `example-provider/model-b`, and every model meets the plain demand.
 
+use std::sync::Arc;
+
 use cortexkit_role_routing_conformance::fixture;
 use serde_json::{json, Value};
+use striatum_core::RouteStateStore;
 use subc_protocol::FrameType;
 
-use super::conformance_tests::Route;
+use super::conformance_tests::{reserved, Harness, Route};
 use super::dispatch_tests::configured;
 
 const MODEL_A: &str = "example-provider/model-a";
@@ -21,6 +24,218 @@ fn select_body(extra: Value) -> Value {
         body[key] = value.clone();
     }
     body
+}
+
+fn apply_retirement_catalog(harness: &Harness, version: u64, existence: Option<&str>) {
+    let models = existence.map_or_else(
+        || json!({}),
+        |existence| {
+            json!({(MODEL_B): {
+                "existence": existence, "capability.tool_call": true,
+                "limit.context": 200000, "limit.output": 32000,
+                "wire.api": "anthropic.messages",
+                "rate.output": {"state":"priced","currency":"USD","units":2,"exponent":0}
+            }})
+        },
+    );
+    let snapshot = crate::fusiform_catalog::decode_catalog_get(
+        &serde_json::to_vec(&json!({
+            "catalog_version": version, "resolved_at_ms": version,
+            "models": models,
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    crate::fusiform_catalog::apply_mapped_catalog(
+        harness.store(),
+        &snapshot,
+        Some(&harness.credentials()),
+        Some("example-provider"),
+    )
+    .unwrap();
+}
+
+async fn place_override(operator: &Route, key: &str) {
+    let (provider, model) = key.split_once('/').unwrap();
+    let reply = operator
+        .call(
+            "route.model_upsert",
+            &json!({"providerID":provider,"modelID":model,"elo":1789,"eq":1654,"notes":"operator placement"}),
+        )
+        .await;
+    assert_eq!(reply.0, FrameType::Response, "{reply:?}");
+}
+
+async fn head_choices_include(harness: &Arc<Harness>, key: &str) -> bool {
+    let runner = fixture::catalog()
+        .runners
+        .into_iter()
+        .find(|runner| runner.starts_sessions && runner.route_keys.iter().any(|route| route == key))
+        .expect("a fixture runner hosts the model");
+    let (provider, model) = key.split_once('/').unwrap();
+    let caller = harness.bind(reserved("occipital"), None).await;
+    let reply = caller
+        .call(
+            "route.head_choices",
+            &json!({"runner_module":runner.module}),
+        )
+        .await;
+    assert_eq!(reply.0, FrameType::Response, "{reply:?}");
+    reply.1["result"]["models"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|row| row["provider"] == provider && row["model"] == model)
+}
+
+#[tokio::test]
+async fn catalog_retirement_disables_overridden_route_in_head_choices_selection_and_pins() {
+    let (harness, route) = configured().await;
+    let operator = harness.bind(json!({"kind":"direct"}), None).await;
+    apply_retirement_catalog(&harness, 91, Some("present"));
+    place_override(&operator, MODEL_B).await;
+    assert!(head_choices_include(&harness, MODEL_B).await);
+    assert_eq!(route_key(&answered(&route, json!({})).await), MODEL_B);
+    assert_eq!(
+        route_key(&answered(&route, json!({"pin":MODEL_B})).await),
+        MODEL_B
+    );
+
+    apply_retirement_catalog(&harness, 92, Some("absent"));
+
+    let listed = head_choices_include(&harness, MODEL_B).await;
+    let auto_pick = route_key(&answered(&route, json!({})).await);
+    let pin = route
+        .call("route.select", &select_body(json!({"pin":MODEL_B})))
+        .await;
+    assert!(
+        !listed && auto_pick != MODEL_B && pin.0 == FrameType::Error,
+        "retired override still offered: picker={listed}, auto pick={auto_pick}, pin={pin:?}"
+    );
+    assert_eq!(pin.1["code"], "pin_unavailable");
+    assert_eq!(
+        pin.1["detail"],
+        json!({"pin":MODEL_B,"reason":"decommissioned"})
+    );
+}
+
+#[tokio::test]
+async fn catalog_does_not_retire_an_override_it_never_served() {
+    let (harness, route) = configured().await;
+    let operator = harness.bind(json!({"kind":"direct"}), None).await;
+    apply_retirement_catalog(&harness, 91, Some("present"));
+    place_override(&operator, MODEL_A).await;
+    place_override(&operator, MODEL_B).await;
+    harness.edit_config(|config| {
+        for key in [MODEL_A, MODEL_B] {
+            config["models"][key] = json!({"pin_only":false});
+        }
+    });
+    apply_retirement_catalog(&harness, 92, Some("absent"));
+
+    assert!(head_choices_include(&harness, MODEL_A).await);
+    let restricted = answered(&route, json!({"available_routes":[MODEL_A, MODEL_B]})).await;
+    assert_eq!(route_key(&restricted), MODEL_A);
+    assert_eq!(
+        route_key(&answered(&route, json!({"pin":MODEL_A})).await),
+        MODEL_A
+    );
+    let presence = harness
+        .operator_config()
+        .model_config_presence(harness.store(), Some(&harness.credentials()))
+        .unwrap();
+    assert!(presence.dormant_keys.contains(&MODEL_A.into()));
+    assert!(presence.dormant_keys.contains(&MODEL_B.into()));
+    assert!(presence.manual_upsert_keys.contains(MODEL_A));
+    assert!(!presence.manual_upsert_keys.contains(MODEL_B));
+}
+
+#[tokio::test]
+async fn catalog_relisting_lifts_retirement_and_preserves_override_scores_and_notes() {
+    let (harness, route) = configured().await;
+    let operator = harness.bind(json!({"kind":"direct"}), None).await;
+    apply_retirement_catalog(&harness, 91, Some("present"));
+    place_override(&operator, MODEL_B).await;
+    apply_retirement_catalog(&harness, 92, Some("absent"));
+    for (version, existence) in [(93, None), (94, Some("unknown"))] {
+        apply_retirement_catalog(&harness, version, existence);
+        assert!(!head_choices_include(&harness, MODEL_B).await);
+        let pin = route
+            .call("route.select", &select_body(json!({"pin":MODEL_B})))
+            .await;
+        assert_eq!(
+            pin.1["detail"],
+            json!({"pin":MODEL_B,"reason":"decommissioned"})
+        );
+    }
+
+    apply_retirement_catalog(&harness, 95, Some("present"));
+
+    assert!(head_choices_include(&harness, MODEL_B).await);
+    assert_eq!(route_key(&answered(&route, json!({})).await), MODEL_B);
+    assert_eq!(
+        route_key(&answered(&route, json!({"pin":MODEL_B})).await),
+        MODEL_B
+    );
+    let fact = harness
+        .store()
+        .get_fact_by_route_key(MODEL_B)
+        .unwrap()
+        .unwrap();
+    assert_eq!((fact.scores.elo, fact.scores.eq), (1789.0, 1654.0));
+    assert_eq!(
+        fact.score_provenance,
+        striatum_core::ScoreProvenance::Override
+    );
+    assert_eq!(fact.notes.as_deref(), Some("operator placement"));
+}
+
+#[tokio::test]
+async fn catalog_apply_rebuilds_retirement_after_restore() {
+    let (harness, _) = configured().await;
+    let restored_credentials = harness.credentials().lock().unwrap().clone();
+    let operator = harness.bind(json!({"kind":"direct"}), None).await;
+    apply_retirement_catalog(&harness, 91, Some("present"));
+    place_override(&operator, MODEL_B).await;
+    apply_retirement_catalog(&harness, 92, Some("absent"));
+
+    let template = cortexkit_test_support::ScratchDir::new("catalog-retirement-restore");
+    for file in ["store.db", "history.db"] {
+        rusqlite::Connection::open(harness.store_path().with_file_name(file))
+            .unwrap()
+            .execute("VACUUM INTO ?1", [template.join(file).to_str().unwrap()])
+            .unwrap();
+    }
+    let config =
+        serde_json::from_slice(&std::fs::read(harness.config_path_for_test()).unwrap()).unwrap();
+    drop(operator);
+    drop(harness);
+    let restored = Harness::from_template("catalog-retirement", &template.join("store.db"));
+    restored.edit_config(|out| *out = config);
+    restored.set_credentials(restored_credentials);
+    assert_eq!(
+        restored
+            .store()
+            .get_fact_by_route_key(MODEL_B)
+            .unwrap()
+            .unwrap()
+            .score_provenance,
+        striatum_core::ScoreProvenance::Override
+    );
+
+    apply_retirement_catalog(&restored, 92, Some("absent"));
+
+    assert!(!head_choices_include(&restored, MODEL_B).await);
+    let route = restored.bind(reserved(fixture::CONSUMER), None).await;
+    let pin = route
+        .call("route.select", &select_body(json!({"pin":MODEL_B})))
+        .await;
+    assert_eq!(pin.0, FrameType::Error, "{pin:?}");
+    assert_eq!(pin.1["code"], "pin_unavailable");
+    assert_eq!(
+        pin.1["detail"],
+        json!({"pin":MODEL_B,"reason":"decommissioned"})
+    );
 }
 
 #[tokio::test]

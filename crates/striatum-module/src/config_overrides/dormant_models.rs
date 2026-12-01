@@ -60,6 +60,11 @@ impl LiveConfig {
                 .map_err(|_| "credential cache poisoned".to_owned())?;
             let served_targets = credentials.catalog_targets(&served);
             let manual_targets = credentials.catalog_targets(&manual);
+            manual.retain(|fact| {
+                !credentials
+                    .catalog_retirements
+                    .contains(&fact.provider_id, &fact.model_id)
+            });
             striatum_core::score_alias::append_alias_rows(&mut served, &served_targets);
             striatum_core::score_alias::append_alias_rows(&mut manual, &manual_targets);
         }

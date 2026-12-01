@@ -1229,9 +1229,12 @@ mod decode;
 pub(crate) mod efforts;
 mod media_grades;
 mod refresh;
+mod retirements;
 mod speed_twins;
+
 #[cfg(test)]
 pub(crate) use media_grades::{count_calls, inherit_calls};
+pub(crate) use retirements::CatalogRetirements;
 
 #[cfg(test)]
 pub(crate) fn decode_catalog_get(
@@ -2083,6 +2086,7 @@ pub(crate) fn apply_mapped_catalog(
             .map_err(|_| error("credential cache poisoned"))?;
         credentials.wire_apis = snapshot.wire_apis.clone();
         credentials.wire_api_models = snapshot.wire_api_models.clone();
+        Arc::make_mut(&mut credentials.catalog_retirements).apply(snapshot);
         let changed = credentials
             .catalog_snapshot
             .as_ref()
