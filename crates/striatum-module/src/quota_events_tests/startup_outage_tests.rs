@@ -3,8 +3,8 @@ use serde_json::{json, Value};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use subc_protocol::{Frame, FrameType};
 use subc_transport::{authenticate_server, write_frame};
-use tokio::net::{TcpListener, TcpSocket, TcpStream};
-use tokio::time::{pause, resume, timeout, timeout_at, Instant};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::time::timeout;
 
 const KEY: [u8; 32] = [7; 32];
 const DAEMON: [u8; 16] = [0; 16];
@@ -59,10 +59,7 @@ async fn open_route(mut stream: TcpStream, module: &str) -> TcpStream {
 async fn unreachable_bus_at_start_polls_insula_after_the_first_dial() {
     let (scratch, live) = fixture();
     let daemon = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    // Reserve a port without listening so the kernel refuses every dial and
-    // another test cannot start a server at the address.
-    let bus = TcpSocket::new_v4().unwrap();
-    bus.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let bus = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let path = scratch.path().join("connection.json");
     std::fs::write(
         &path,
@@ -85,19 +82,8 @@ async fn unreachable_bus_at_start_polls_insula_after_the_first_dial() {
 
     assert!(!fact_stream_advertised(&live).await);
     let verify = async {
-        let (mut issuer, issue) = timeout(Duration::from_secs(5), async {
-            let mut issuer = accept_route(&daemon, "ckbus").await;
-            let issue = read_request(&mut issuer, 7).await;
-            (issuer, issue)
-        })
-        .await
-        .unwrap_or_else(|_| {
-            let cache = live.cache.lock().unwrap();
-            panic!(
-                "did not receive the credential request: {:?}",
-                cache.consumer.last_error
-            );
-        });
+        let mut issuer = accept_route(&daemon, "ckbus").await;
+        let issue = read_request(&mut issuer, 7).await;
         let body: Value = serde_json::from_slice(&issue.body).unwrap();
         assert_eq!(body["method"], "ckbus.credential");
         let expires = SystemTime::now()
@@ -105,10 +91,6 @@ async fn unreachable_bus_at_start_polls_insula_after_the_first_dial() {
             .unwrap()
             .as_secs()
             + 900;
-        // Keep the mock daemon's IPC handshakes on the running clock so socket
-        // readiness cannot race a timer that Tokio advances while idle.
-        pause();
-        let issued = Instant::now();
         reply(
             &mut issuer,
             &issue,
@@ -119,36 +101,50 @@ async fn unreachable_bus_at_start_polls_insula_after_the_first_dial() {
             }}),
         )
         .await;
-        // Allow a single attempt and the start of the direct connection, not
-        // the fifteen-second attach timeout that would mask the SDK's retries.
-        let (direct, _) = timeout_at(issued + Duration::from_secs(6), daemon.accept())
-            .await
-            .expect(
-                "Insula usage.get must start after one failed dial, without SDK startup retries",
-            )
-            .unwrap();
+        let (dial, _) = tokio::select! {
+            biased;
+            result = daemon.accept() => {
+                result.unwrap();
+                panic!("direct route opened before the first NATS dial failed");
+            }
+            result = bus.accept() => result.unwrap(),
+        };
+        // Reset the first connection before any NATS greeting. Unlike dialing
+        // an unlistened port, the test controls when the connection fails.
+        dial.set_zero_linger().unwrap();
+        drop(dial);
+
+        let direct = async {
+            let mut insula = accept_route(&daemon, "insula").await;
+            let poll = read_request(&mut insula, 7).await;
+            (insula, poll)
+        };
+        // Routing's reconnect loop can't redial while the first usage.get is
+        // in flight. A second connection before that call is a bus client retry.
+        let (mut insula, poll) = tokio::select! {
+            biased;
+            result = bus.accept() => {
+                result.unwrap();
+                panic!("SDK retried the NATS dial before Insula usage.get");
+            }
+            result = direct => result,
+        };
+        let body: Value = serde_json::from_slice(&poll.body).unwrap();
+        assert_eq!(body["method"], "usage.get");
         let error = live.cache.lock().unwrap().consumer.last_error.clone();
         assert!(
             error
                 .as_deref()
                 .is_some_and(|error| error.contains("IO error")),
-            "the issued credential must reach the NATS dial: {error:?}"
+            "the NATS dial must fail with a transport error: {error:?}"
         );
         assert!(!fact_stream_advertised(&live).await);
-        resume();
-        timeout(Duration::from_secs(5), async {
-            let mut insula = open_route(direct, "insula").await;
-            let poll = read_request(&mut insula, 7).await;
-            let body: Value = serde_json::from_slice(&poll.body).unwrap();
-            assert_eq!(body["method"], "usage.get");
-            reply(&mut insula, &poll, json!({"result": []})).await;
-        })
-        .await
-        .expect("receive the direct Insula usage.get call");
-        assert!(!fact_stream_advertised(&live).await);
+        reply(&mut insula, &poll, json!({"result": []})).await;
     };
     tokio::select! {
-        () = verify => {},
+        result = timeout(Duration::from_secs(30), verify) => {
+            result.expect("startup outage fixture did not finish");
+        }
         () = delivery_loop(path, &live, scratch.path().to_owned(), catalog_handler(&live)) => {
             panic!("quota delivery loop stopped during startup");
         }
