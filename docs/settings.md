@@ -128,13 +128,13 @@ Override catalog values or routing rules by provider/model or provider/model/var
 
 ## models.*
 
-One per-model override. Every field is optional: a present field is operator-owned, while a withdrawn field returns to its non-override authority.
+One per-model override. Every field is optional. A field set here replaces the value from the model catalog; remove it and the catalog's value applies again.
 
 ## overqualification
 
 How much to discourage using a stronger model than a request needs.
 
-Additive mode (default) preserves the tunable cost term. Cost-scaled mode multiplies selection cost by the fixed core curve, bounded to 1..20; custom threshold/doubling/base values are refused in that mode.
+Additive mode (the default) adds a penalty you tune with `threshold`, `doubling` and `base`. Cost-scaled mode instead multiplies a model's selection cost by a curve built into routing: the further a model's quality exceeds the request's target, the larger the multiplier, from 1 up to 20. In cost-scaled mode, custom `threshold`, `doubling` and `base` values are refused.
 
 ## overqualification.base
 
