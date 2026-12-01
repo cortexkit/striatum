@@ -11,6 +11,8 @@ use striatum_store::{dev_descriptor, SqliteRouteStateStore};
 
 #[path = "quota_events_tests/admission_roster_tests.rs"]
 pub(crate) mod admission_roster_tests;
+#[path = "quota_events_tests/startup_outage_tests.rs"]
+mod startup_outage_tests;
 
 #[tokio::test(start_paused = true)]
 async fn metadata_timeouts_keep_insula_and_catalog_deliveries_alive_without_reconnect() {
