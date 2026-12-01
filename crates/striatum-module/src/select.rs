@@ -1151,7 +1151,10 @@ async fn handle_select_panel(
     // subscriptionKeys, prices and admits panel candidates.
     let catalog_targets = broca_credentials
         .lock()
-        .map(|credentials| credentials.catalog_targets(&prepared.facts))
+        .map(|credentials| {
+            credentials.catalog_retirements.overlay(&mut prepared.facts);
+            credentials.catalog_targets(&prepared.facts)
+        })
         .unwrap_or_default();
     striatum_core::score_alias::append_alias_rows(&mut prepared.facts, &catalog_targets);
     prepared.facts.retain(|fact| fact.mode_of.is_none());

@@ -125,6 +125,51 @@ async fn decommissioned_panel_candidate_is_not_seated_or_named_in_shortfall() {
 }
 
 #[tokio::test]
+async fn catalog_retirement_excludes_overridden_panel_candidate() {
+    let (harness, route, mut request) = configured().await;
+    harness.edit_config(|config| {
+        config["panels"]["audit"] = json!({"top_k":5,"by":"iq","extra":0,"floor":0});
+    });
+    request.as_object_mut().unwrap().remove("temperatures");
+    // The fixture installs stored overrides for all five panel routes.
+    let apply = |version, existence| {
+        let snapshot = crate::fusiform_catalog::decode_catalog_get(
+            &serde_json::to_vec(&json!({
+                "catalog_version":version, "resolved_at_ms":version,
+                "models":{"example-provider/panel-0":{
+                    "existence":existence, "model.lineage":"claude", "capability.tool_call":true,
+                    "limit.context":200000, "limit.output":32000
+                }}
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        crate::fusiform_catalog::apply_mapped_catalog(
+            harness.store(),
+            &snapshot,
+            Some(&harness.credentials()),
+            Some("example-provider"),
+        )
+        .unwrap();
+    };
+    apply(91, "present");
+    assert!(panel(&route, &request)
+        .await
+        .seats
+        .iter()
+        .any(|seat| seat.answer.route.model == "panel-0"));
+
+    apply(92, "absent");
+
+    let answer = panel(&route, &request).await;
+    assert_eq!(answer.seats.len(), 4, "{answer:?}");
+    assert!(answer
+        .seats
+        .iter()
+        .all(|seat| seat.answer.route.model != "panel-0"));
+}
+
+#[tokio::test]
 async fn new_panel_inserts_final_state_without_update() {
     let (h, route, request) = configured().await;
     let connection = rusqlite::Connection::open(h.store_path()).unwrap();
