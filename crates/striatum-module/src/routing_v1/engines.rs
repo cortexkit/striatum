@@ -350,6 +350,7 @@ fn select_request(
     let mut candidates: Vec<EngineCandidate<EvalScore, FactNumber>> = Vec::new();
     let credentials = deps.broca_credentials.lock().map_err(store_refusal)?;
     let catalog = credentials.catalog_snapshot.clone();
+    let retirements = credentials.catalog_retirements.clone();
     let joined = evaluation.as_ref().map_or_else(
         || super::consumers::media_routes(&credentials),
         |view| view.joined.clone(),
@@ -423,13 +424,16 @@ fn select_request(
             }
             return false;
         }
-        let allowed = !catalog.as_ref().is_some_and(|catalog| {
-            catalog.is_decommissioned(&format!("{catalog_provider}/{model}"))
-        }) && !inputs.facts.iter().any(|fact| {
-            fact.decommissioned
-                && (fact.provider_id == provider || fact.provider_id == catalog_provider)
-                && fact.model_id == model
-        });
+        let allowed = !retirements.contains(provider, model)
+            && !retirements.contains(catalog_provider, model)
+            && !catalog.as_ref().is_some_and(|catalog| {
+                catalog.is_decommissioned(&format!("{catalog_provider}/{model}"))
+            })
+            && !inputs.facts.iter().any(|fact| {
+                fact.decommissioned
+                    && (fact.provider_id == provider || fact.provider_id == catalog_provider)
+                    && fact.model_id == model
+            });
         if !allowed && evaluation.is_some() && candidate.engine.kind == request.kind {
             excluded.insert(format!("{provider}/{model}"), "decommissioned".to_owned());
         }

@@ -657,14 +657,17 @@ impl RequestInputs {
         live_config: std::sync::Arc<config_overrides::LiveConfig>,
         operator_config: std::sync::Arc<config_overrides::LiveConfig>,
     ) -> Result<Self, Refusal> {
-        let (catalog_snapshot, facts) = deps
+        let (catalog_snapshot, mut facts) = deps
             .store
             .get_facts_with_observed_speed_and_generation(now_ms() as f64, live_config.pricing())
             .map_err(store_refusal)?;
         let catalog_targets = deps
             .broca_credentials
             .lock()
-            .map(|credentials| credentials.catalog_targets(&facts))
+            .map(|credentials| {
+                credentials.catalog_retirements.overlay(&mut facts);
+                credentials.catalog_targets(&facts)
+            })
             .unwrap_or_default();
         #[cfg(test)]
         count_input_build(&operator_config, 0);
