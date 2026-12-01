@@ -117,6 +117,7 @@ pub(crate) fn choices_for_harness_with_effort_detail(
         workloads: Default::default(),
     };
     let mut facts = serving_catalog.facts.clone();
+    credentials.catalog_retirements.overlay(&mut facts);
     let aliases = credentials.catalog_targets(&facts);
     striatum_core::score_alias::append_alias_rows(&mut facts, &aliases);
     facts.retain(|fact| fact.mode_of.is_none());
