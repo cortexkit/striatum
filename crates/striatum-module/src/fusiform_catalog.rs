@@ -1229,12 +1229,10 @@ mod decode;
 pub(crate) mod efforts;
 mod media_grades;
 mod refresh;
-mod retirements;
+pub(crate) mod retirements;
 mod speed_twins;
-
 #[cfg(test)]
 pub(crate) use media_grades::{count_calls, inherit_calls};
-pub(crate) use retirements::CatalogRetirements;
 
 #[cfg(test)]
 pub(crate) fn decode_catalog_get(

@@ -32,9 +32,9 @@ Any other change to an existing expected value, fixture or assertion comes to yo
 - **Migrations** take the next free number in `crates/striatum-store/migrations`. Never edit a migration that has been applied; write a new one. Your head rehearses migrations on a copy of the live store.
 - **Settings schema:** regenerate it with `ck-striatum --print-config-schema`; never edit it by hand.
 - **Tests** take temporary paths from `cortexkit-test-support` and never touch the live store or `$HOME`. When live data is needed, use a read-only export supplied by the repository maintainers.
-- **Test file names** end in `_tests.rs` (or are `tests.rs`). The provider-literal census skips only those names, so a test module with any other name fails `every_scanned_file_is_read_except_test_modules`.
+- **Test file names** end in `_tests.rs` (or are `tests.rs`). The gate's scan for hard-coded provider names in source skips only those names, so a test module with any other name fails `every_scanned_file_is_read_except_test_modules`.
 - **Account request handling** (`route.account_for`, runner observations and releases) reads only in-memory account state. The admission SQL read census fails any database read on those paths.
-- **Database writes** go through existing writer entry points. The whole-writer census fails a writer path that no generated replay exercises. Never weaken either census to pass it.
+- **Database writes** go through existing writer entry points. The whole-writer census test drives randomized request sequences through the real handlers, and fails any writer path those sequences never reach. Never weaken either census to pass it.
 - **Comments** explain why the code is the way it is, for an engineer with none of your context. Never cite task ids, audit finding numbers or plan labels.
 
 ## Delivery
