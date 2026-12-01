@@ -1,6 +1,6 @@
 # Routing settings
 
-Routing controls how requests select models and accounts, how many requests run at once, and how long routing history is kept. Each heading below is a setting's key path, with its full guidance; the desktop Settings page shows a shorter summary.
+Routing controls how requests select models and accounts, how many requests run at once, and how long routing history is kept. Each heading below is a setting's key path, with its full guidance; the desktop Settings page shows a shorter summary. An asterisk (`*`) in a key path stands for one named entry or list item.
 
 ## accounts
 
@@ -98,6 +98,18 @@ Scheduling priority by consumer name. The most specific dotted name wins.
 
 Routing preferences by consumer name.
 
+## consumers.*.projects.*.pin
+
+Prefer this model in the project, as provider/model or provider/model:variant. Remove the project entry for ordinary selection.
+
+## consumers.*.runners.*
+
+A runner module `routing/v1` answers with (`runners[]`). Listed in preference order: the first listed runner that can serve the answered route is named.
+
+## consumers.*.runners.*.routes
+
+Routes this runner may use, as provider, provider/model, or provider/model/variant. Omit to allow every route the runner supports.
+
 ## demand_exponent
 
 Set how quickly the reasoning quality target rises as a request asks for more. Use a number greater than 0.
@@ -114,9 +126,15 @@ Minimum fit for choosing a fallback model when none meets the quality target. Us
 
 Override catalog values or routing rules by provider/model or provider/model/variant.
 
+## models.*
+
+One per-model override. Every field is optional: a present field is operator-owned, while a withdrawn field returns to its non-override authority.
+
 ## overqualification
 
 How much to discourage using a stronger model than a request needs.
+
+Additive mode (default) preserves the tunable cost term. Cost-scaled mode multiplies selection cost by the fixed core curve, bounded to 1..20; custom threshold/doubling/base values are refused in that mode.
 
 ## overqualification.base
 
@@ -322,6 +340,8 @@ Additional quota pools that apply only to models with a matching name prefix.
 
 How long to keep routing and account history, and how much scoring detail to keep.
 
+How long the routing store keeps each history table, in whole days, and how many decisions keep full scoring detail. The retention pass rereads this block every minute. A value that is not a whole number keeps its default and one below its minimum is raised to it, each with a warning, so a bad value here never rejects the rest of the file.
+
 ## retention.account_observation_days
 
 Days to keep reports from model runners. Minimum 1 day.
@@ -349,6 +369,14 @@ Days to keep usage records for individual requests. Minimum 7 days.
 ## runners
 
 Modules that can run models, in order of preference.
+
+## runners.*
+
+A runner module `routing/v1` answers with (`runners[]`). Listed in preference order: the first listed runner that can serve the answered route is named.
+
+## runners.*.routes
+
+Routes this runner may use, as provider, provider/model, or provider/model/variant. Omit to allow every route the runner supports.
 
 ## subscription_multipliers
 
