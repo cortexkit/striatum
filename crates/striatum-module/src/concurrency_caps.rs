@@ -71,7 +71,7 @@ pub(crate) struct ModelCapOverride {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
 #[serde(default, deny_unknown_fields)]
 pub(crate) struct CapSettings {
-    /// Enforce the limits. When disabled, counts are visible but requests are not blocked by these limits.
+    /// Choose whether requests over these limits are blocked or only counted.
     #[schemars(title = "Enforce request limits")]
     pub(crate) enforcement_enabled: bool,
     /// Limits by provider ID.

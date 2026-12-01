@@ -79,7 +79,7 @@ pub struct PanelPolicy {
     #[schemars(range(min = 0, max = 7))]
     #[schemars(title = "Number of additional models")]
     pub extra: u8,
-    /// How to choose the additional models. Required when the additional count is above 0.
+    /// Choose how additional models are selected when the additional count is above zero.
     #[serde(
         default,
         deserialize_with = "present_value",
@@ -87,7 +87,7 @@ pub struct PanelPolicy {
     )]
     #[schemars(title = "Selection of additional models")]
     pub extra_by: Option<ExtraRanking>,
-    /// Minimum quality score for a panel seat, from 0 to 100. Omit to use the request's quality rules.
+    /// Set the minimum quality score for a panel seat, or omit it to use the request's quality rules.
     #[serde(
         default,
         deserialize_with = "present_value",
@@ -123,7 +123,7 @@ impl PanelPolicy {
 #[derive(Debug, Default, Clone, Deserialize, Serialize, JsonSchema, PartialEq, Eq)]
 #[serde(default, deny_unknown_fields)]
 pub struct PanelPolicies {
-    /// Model selection for audit panels. Omit to use the built-in audit policy.
+    /// Customize model selection for audit panels.
     #[serde(
         default,
         deserialize_with = "present_value",
@@ -131,7 +131,7 @@ pub struct PanelPolicies {
     )]
     #[schemars(title = "Audit panel")]
     pub audit: Option<PanelPolicy>,
-    /// Model selection for design review panels. Omit to use the built-in design review policy.
+    /// Customize model selection for design review panels.
     #[serde(
         default,
         deserialize_with = "present_value",
@@ -139,7 +139,7 @@ pub struct PanelPolicies {
     )]
     #[schemars(title = "Design review panel")]
     pub design_review: Option<PanelPolicy>,
-    /// Model selection for diagnosis panels. Omit to use the built-in diagnosis policy.
+    /// Customize model selection for diagnosis panels.
     #[serde(
         default,
         deserialize_with = "present_value",
@@ -147,7 +147,7 @@ pub struct PanelPolicies {
     )]
     #[schemars(title = "Diagnosis panel")]
     pub diagnose: Option<PanelPolicy>,
-    /// Model selection for evaluation panels. Omit to use the built-in evaluation policy.
+    /// Customize model selection for evaluation panels.
     #[serde(
         default,
         deserialize_with = "present_value",
@@ -155,7 +155,7 @@ pub struct PanelPolicies {
     )]
     #[schemars(title = "Evaluation panel")]
     pub evaluate: Option<PanelPolicy>,
-    /// Model selection for explanation panels. Omit to use the built-in explanation policy.
+    /// Customize model selection for explanation panels.
     #[serde(
         default,
         deserialize_with = "present_value",
@@ -163,7 +163,7 @@ pub struct PanelPolicies {
     )]
     #[schemars(title = "Explanation panel")]
     pub explain: Option<PanelPolicy>,
-    /// Model selection for specification panels. Omit to use the built-in specification policy.
+    /// Customize model selection for specification panels.
     #[serde(
         default,
         deserialize_with = "present_value",
@@ -171,7 +171,7 @@ pub struct PanelPolicies {
     )]
     #[schemars(title = "Specification panel")]
     pub spec: Option<PanelPolicy>,
-    /// Model selection for lab panels. Omit to use the built-in lab policy.
+    /// Customize model selection for lab panels.
     #[serde(
         default,
         deserialize_with = "present_value",
@@ -447,19 +447,19 @@ pub struct ProviderAccountsPolicy {
     /// Minimum remaining quota for individual quota pools.
     #[schemars(title = "Minimum quotas by pool")]
     pub floors: Option<Vec<AccountPoolFloor>>,
-    /// Longest time a request may wait for an account. Use seconds (`s`), minutes (`m`), or hours (`h`).
+    /// Set the longest time a request may wait for an account.
     #[schemars(title = "Maximum wait for an account")]
     pub max_hold: Option<AccountDuration>,
-    /// Wait for an account only if its quota resets within this time. Use seconds (`s`), minutes (`m`), or hours (`h`). Omit to use the request's wait limit.
+    /// Wait for an account only when its quota will reset within this time.
     #[schemars(title = "Longest time to wait for a quota reset")]
     pub hold_when_reset_within: Option<AccountDuration>,
-    /// Wait this long before retrying an account whose reset time is unknown. Use seconds (`s`), minutes (`m`), or hours (`h`).
+    /// Wait this long before retrying an account with an unknown quota reset time.
     #[schemars(title = "Retry delay when reset time is unknown")]
     pub unknown_reset_retry: Option<AccountDuration>,
-    /// Maximum account spending in US dollars. Use a positive amount or omit for no spending limit.
+    /// Set a positive spending limit in US dollars for the account.
     #[schemars(title = "Spending limit (USD)")]
     pub spend_budget_usd: Option<f64>,
-    /// Scheduled spending-limit reset as milliseconds since the Unix epoch. Omit for no scheduled reset.
+    /// Schedule when the account spending limit resets.
     #[schemars(title = "Spending limit reset (Unix milliseconds)")]
     pub spend_budget_reset_at_ms: Option<i64>,
     /// Allow calls to draw on the account's paid credits.
