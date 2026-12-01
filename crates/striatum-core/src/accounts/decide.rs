@@ -437,14 +437,20 @@ impl<'a> Allocator<'a> {
     /// module omits its own fence from allocation and atomically advances its
     /// recheck clock at admission, leaving the stored evidence in place.
     fn fences_for(&self, account_id: &str) -> Vec<&'a Fence> {
+        let reading = self
+            .view_for(account_id)
+            .and_then(|view| view.quota.as_ref());
+        self.fences_for_reading(account_id, reading)
+    }
+
+    fn fences_for_reading(
+        &self,
+        account_id: &str,
+        reading: Option<&QuotaReading>,
+    ) -> Vec<&'a Fence> {
         if self.using_credits(account_id) {
             return Vec::new();
         }
-        let reading = self
-            .views
-            .iter()
-            .find(|view| view.account_id == account_id)
-            .and_then(|view| view.quota.as_ref());
         let mut fences: Vec<&Fence> = self
             .state
             .fences
@@ -457,6 +463,22 @@ impl<'a> Allocator<'a> {
             .collect();
         fences.sort_by_key(|fence| std::cmp::Reverse(fence.observed_at_ms));
         fences
+    }
+
+    fn fence_or_budget_reason(
+        &self,
+        account_id: &str,
+        fences: &[&Fence],
+    ) -> Option<InvalidationReason> {
+        fences
+            .first()
+            .map(|fence| InvalidationReason::ConfirmedExhaustion {
+                pool: fence.pool.clone(),
+            })
+            .or_else(|| {
+                self.budget_blocked(account_id)
+                    .then_some(InvalidationReason::SpendBudget)
+            })
     }
 
     // ---- hard filters (step 1 and step 3's non-quota exclusions) -------
@@ -737,6 +759,25 @@ impl<'a> Allocator<'a> {
         let view = match &self.state.roster {
             Some(_) => {
                 let Some(view) = self.view_for(&affinity.account_id) else {
+                    // A continuation cannot reuse the exhausted account, but
+                    // leaving it out of placement does not withdraw its login.
+                    if let Some(view) =
+                        self.context
+                            .continuation_pin_view
+                            .as_deref()
+                            .filter(|view| {
+                                view.account_id == affinity.account_id
+                                    && view.credentials.iter().any(|record| {
+                                        record.credential_id == affinity.credential_id
+                                    })
+                            })
+                    {
+                        let fences = self.fences_for_reading(&view.account_id, view.quota.as_ref());
+                        if let Some(reason) = self.fence_or_budget_reason(&view.account_id, &fences)
+                        {
+                            return Leave(reason);
+                        }
+                    }
                     return Leave(InvalidationReason::IdentityWithdrawn);
                 };
                 let bound = view
@@ -795,13 +836,8 @@ impl<'a> Allocator<'a> {
         }
         let fences = self.fences_for(&affinity.account_id);
         if self.context.route_fenced.contains(&affinity.account_id) {
-            if let Some(fence) = fences.first() {
-                return Leave(InvalidationReason::ConfirmedExhaustion {
-                    pool: fence.pool.clone(),
-                });
-            }
-            if self.budget_blocked(&affinity.account_id) {
-                return Leave(InvalidationReason::SpendBudget);
+            if let Some(reason) = self.fence_or_budget_reason(&affinity.account_id, &fences) {
+                return Leave(reason);
             }
             if let Some(until) = self
                 .context

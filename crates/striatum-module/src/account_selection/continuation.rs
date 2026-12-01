@@ -337,6 +337,20 @@ pub(crate) fn continue_account_with_call(
         }
         _ => None,
     };
+    // The failed login stays out of the offer roster. Keep its current vault
+    // binding and quota reading separately so the allocator can explain a move
+    // without treating the admission's stored login as proof it still exists.
+    let continuation_pin_view = previous.as_ref().and_then(|previous| {
+        let classes = ctx.classes.as_ref()?;
+        let fact = classes.fact_for(&previous.provider, &previous.model)?;
+        let login = classes
+            .credentials
+            .listed_credentials()
+            .iter()
+            .find(|row| row.id == request.exhausted.credential_id && row.state == "active")?;
+        (classes.account_id(login) == request.exhausted.account)
+            .then(|| std::sync::Arc::new(classes.view(login, fact)))
+    });
     // Read quota state before taking the store writer lock, as ordinary observations do.
     let roster_facts: BTreeMap<_, _> = previous
         .iter()
@@ -526,7 +540,10 @@ pub(crate) fn continue_account_with_call(
             // Bind the offered account only after creating its model decision, so the
             // previous decision keeps the credential and account that actually served it.
             params.model_decision_id = None;
-            let result = serve(tx,&scoped,principal,params,provider,&roster,&fingerprint(params))?;
+            let result = serve_with_pin_diagnostic(
+                tx, &scoped, principal, params, provider, &roster, None, None,
+                continuation_pin_view.clone(), &fingerprint(params), &mut None,
+            )?;
             match result {
                 OpReply::Result(result) => {
                     let id = result["reason"]["decision_id"].as_str().unwrap();

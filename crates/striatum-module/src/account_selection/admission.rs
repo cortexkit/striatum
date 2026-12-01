@@ -1097,6 +1097,7 @@ pub(super) fn prepare_and_admit(
                 &roster,
                 keep_route_fenced.then_some(&route_fenced),
                 route_refusal.as_ref(),
+                None,
                 &request_fingerprint,
                 &mut pin_diagnostic,
             )?;
@@ -1592,13 +1593,14 @@ pub(super) fn serve(
         roster,
         None,
         None,
+        None,
         request_fingerprint,
         &mut None,
     )
 }
 
 #[allow(clippy::too_many_arguments)]
-fn serve_with_pin_diagnostic(
+pub(super) fn serve_with_pin_diagnostic(
     tx: &mut crate::account_state::AccountCommand<'_>,
     ctx: &CommandContext,
     principal: &str,
@@ -1607,6 +1609,7 @@ fn serve_with_pin_diagnostic(
     roster: &RosterBuild,
     route_fenced: Option<&BTreeMap<String, i64>>,
     route_refusal: Option<&OpReply>,
+    continuation_pin_view: Option<std::sync::Arc<AccountView>>,
     request_fingerprint: &str,
     pin_diagnostic: &mut Option<Value>,
 ) -> RouteStateResult<OpReply> {
@@ -1684,6 +1687,7 @@ fn serve_with_pin_diagnostic(
             classes.allocation_context(provider, &params.model)
         });
     inputs.hold_ok = params.hold_ok;
+    inputs.continuation_pin_view = continuation_pin_view;
     if let (Some(classes), Some(roster)) = (&ctx.classes, &roster.roster) {
         inputs.credit_expiry_by_credential = classes.expiring_org_credits(roster);
     }
