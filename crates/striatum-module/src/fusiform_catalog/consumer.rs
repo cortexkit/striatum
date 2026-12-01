@@ -28,8 +28,8 @@ pub(super) struct CatalogGetArguments {
     /// retired is then simply missing from the reply. A missing model updates
     /// nothing, so a fact row for it stayed present-and-routable after the
     /// upstream withdrew it: the whole kimi-for-coding provider went absent on
-    /// 2026-09-18 and its scored seat kept being rostered while Broca refused
-    /// every open. Retired models are requested so their absence is written.
+    /// 2026-09-18, and routing kept picking its models while Broca refused
+    /// every run on them. Retired models are requested so their absence is written.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub(super) include_retired: bool,
     #[serde(skip_serializing_if = "std::ops::Not::not")]

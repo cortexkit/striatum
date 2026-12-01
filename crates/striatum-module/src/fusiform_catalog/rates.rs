@@ -13,8 +13,8 @@ use super::{error, FusiformCatalogError};
 /// carries an amount (currency/units/exponent), `stated_zero` and `unpriced`
 /// carry no amount at all. The first live catalog page decoded with a flat
 /// struct that required `currency` and failed on the first non-priced rate
-/// (`missing field currency`), so the consumer never reached; this shape is
-/// the producer's, not a guess.
+/// (`missing field currency`), so the whole catalog failed to load; this shape
+/// is the producer's, not a guess.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(tag = "state", rename_all = "snake_case")]
 pub(super) enum CatalogRate {
