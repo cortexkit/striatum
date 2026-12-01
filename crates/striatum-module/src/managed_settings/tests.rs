@@ -3,6 +3,8 @@ use cortexkit_test_support::ScratchDir;
 use serde_json::json;
 use subc_client_rs::config::{ConfigLayer, ConfigLayerSnapshot};
 
+mod startup_hold;
+
 fn snapshot(document: &str) -> ConfigLayerSnapshot {
     ConfigLayerSnapshot::file(
         "striatum",

@@ -10,11 +10,12 @@ mod tests;
 pub(super) use projects::{project_view, RequestViews};
 pub(super) use session::{Session, PROJECTS_CAPABILITY, WAITING};
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Duration;
 
 use serde_json::Value;
 use subc_client_rs::config::{
@@ -22,7 +23,7 @@ use subc_client_rs::config::{
     ConfigStatus, ConfigView, FieldChange, Layer, LayerValue, RecordedValue, Schema,
     ValidationContext,
 };
-use tokio::{io::AsyncRead, sync::mpsc};
+use tokio::{io::AsyncRead, sync::mpsc, time::Instant};
 
 use crate::{
     background::read_next_frame,
@@ -271,6 +272,15 @@ fn source_at(sources: Option<&BTreeMap<String, Layer>>, path: &str) -> Layer {
 
 type FrameRead<R> = (R, Result<Option<Frame>, ModuleError>);
 type NextFrame<'a, R> = Pin<Box<dyn Future<Output = FrameRead<R>> + Send + 'a>>;
+type HeldRequest = (Instant, Frame);
+
+const STARTUP_HOLD_TIME: Duration = Duration::from_secs(3);
+const STARTUP_HOLD_LIMIT: usize = 256;
+
+pub(super) struct Ready<'a, R> {
+    pub(super) next: NextFrame<'a, R>,
+    pub(super) held: VecDeque<Frame>,
+}
 
 async fn read_owned<R: AsyncRead + Unpin>(mut reader: R) -> FrameRead<R> {
     let frame = read_next_frame(&mut reader).await;
@@ -286,17 +296,28 @@ pub(super) async fn wait_until_ready<'a, R: AsyncRead + Unpin + Send + 'a>(
     epochs: &mut RouteEpochs,
     catalog_health: &SharedCatalogHealth,
     quota_cache: &SharedQuotaCache,
-) -> Result<Option<NextFrame<'a, R>>, ModuleError> {
+) -> Result<Option<Ready<'a, R>>, ModuleError> {
     let credentials = Arc::new(Mutex::new(BrocaCredentials::default()));
+    let mut held = VecDeque::<HeldRequest>::new();
     loop {
         let mut next = Box::pin(read_owned(reader));
-        let (returned_reader, frame) = tokio::select! {
-            biased;
-            ready = session.ready() => {
-                ready?;
-                return Ok(Some(next));
+        let (returned_reader, frame) = loop {
+            let deadline = held.front().map(|(deadline, _)| *deadline);
+            tokio::select! {
+                biased;
+                () = wait_for_hold_deadline(deadline) => {
+                    let (_, frame) = held.pop_front().expect("only a held request has a deadline");
+                    refuse_unready_request(writer, frame).await?;
+                }
+                ready = session.ready() => {
+                    ready?;
+                    return Ok(Some(Ready {
+                        next,
+                        held: held.into_iter().map(|(_, frame)| frame).collect(),
+                    }));
+                }
+                read = &mut next => break read,
             }
-            read = &mut next => read,
         };
         reader = returned_reader;
         let Some(frame) = frame? else { return Ok(None) };
@@ -306,7 +327,10 @@ pub(super) async fn wait_until_ready<'a, R: AsyncRead + Unpin + Send + 'a>(
         let header = frame.header;
         match header.ty {
             FrameType::Goodbye if header.channel == 0 => return Ok(None),
-            FrameType::Goodbye => clear_route_epoch(epochs, header.channel, header.epoch),
+            FrameType::Goodbye => {
+                clear_route_epoch(epochs, header.channel, header.epoch);
+                drop_unbound_requests(&mut held, epochs);
+            }
             FrameType::Ping if header.channel == 0 => send_pong(writer, &frame).await?,
             FrameType::Request if header.channel == 0 => {
                 handle_control_request_with_readiness(
@@ -318,26 +342,75 @@ pub(super) async fn wait_until_ready<'a, R: AsyncRead + Unpin + Send + 'a>(
                     quota_cache,
                     Some(WAITING),
                 )
-                .await?
+                .await?;
+                drop_unbound_requests(&mut held, epochs);
             }
             FrameType::Request if epochs.get(&header.channel) == Some(&header.epoch) => {
-                send_route_error_body(
-                    writer,
-                    header.ver,
-                    header.channel,
-                    header.epoch,
-                    header.corr,
-                    ErrorBody {
-                        code: "routing_not_ready".into(),
-                        message: format!("{WAITING}; retry shortly"),
-                        detail: Some(
-                            serde_json::json!({"retryable": true, "retry_after_ms": 1000}),
-                        ),
-                    },
-                )
-                .await?;
+                if held.len() == STARTUP_HOLD_LIMIT {
+                    refuse_unready_request(writer, frame).await?;
+                } else {
+                    held.push_back((Instant::now() + STARTUP_HOLD_TIME, frame));
+                }
             }
             _ => {}
         }
     }
+}
+
+async fn wait_for_hold_deadline(deadline: Option<Instant>) {
+    match deadline {
+        Some(deadline) => tokio::time::sleep_until(deadline).await,
+        None => std::future::pending().await,
+    }
+}
+
+fn drop_unbound_requests(held: &mut VecDeque<HeldRequest>, epochs: &RouteEpochs) {
+    held.retain(|(_, frame)| epochs.get(&frame.header.channel) == Some(&frame.header.epoch));
+}
+
+async fn refuse_unready_request(
+    writer: &mpsc::Sender<Frame>,
+    frame: Frame,
+) -> Result<(), ModuleError> {
+    let request = crate::routing_v1::parse_route_body(&frame.body).unwrap_or(Value::Null);
+    let body = if request["method"] == crate::account_selection::ACCOUNT_FOR_OP {
+        let params = &request["params"];
+        let exclusions: Vec<_> = params["candidates"]["accounts"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|candidate| {
+                serde_json::json!({
+                    "account_id": candidate["account_id"],
+                    "reason": "routing just started and hasn't received its settings yet"
+                })
+            })
+            .collect();
+        let code = "account_selection_unavailable";
+        ErrorBody {
+            code: code.into(),
+            message: "Routing is awaiting its first settings view; retry shortly.".into(),
+            detail: Some(serde_json::json!({
+                "code": code, "retry_after_s": 1, "retry_after_ms": 1000,
+                "cause": "settings_not_loaded", "decision_id": params["decision_id"],
+                "exclusions": exclusions
+            })),
+        }
+    } else {
+        ErrorBody {
+            code: "routing_not_ready".into(),
+            message: format!("{WAITING}; retry shortly"),
+            detail: Some(serde_json::json!({"retryable": true, "retry_after_ms": 1000})),
+        }
+    };
+    let header = frame.header;
+    send_route_error_body(
+        writer,
+        header.ver,
+        header.channel,
+        header.epoch,
+        header.corr,
+        body,
+    )
+    .await
 }
