@@ -321,9 +321,7 @@ impl ExcludeGroups {
             .unwrap_or_default()
     }
 }
-/// A runner module `routing/v1` answers with (`runners[]`).
-/// Listed in preference order: the first listed runner that can serve the
-/// answered route is named.
+/// Configure a module that can run selected models; earlier runners are preferred when available.
 #[derive(Debug, Clone, Deserialize, Serialize, JsonSchema, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct RunnerPolicy {
@@ -335,7 +333,7 @@ pub struct RunnerPolicy {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(title = "Harness")]
     pub harness: Option<String>,
-    /// Routes this runner may use, as provider, provider/model, or provider/model/variant. Omit to allow every route the runner supports.
+    /// Choose the providers, models, or variants this runner may use, or omit this setting to allow every route it supports.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(title = "Allowed routes")]
     pub routes: Option<Vec<String>>,
@@ -526,7 +524,7 @@ pub enum BelowBarPolicy {
 #[derive(Debug, Clone, Default, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ProjectPolicy {
-    /// Prefer this model in the project, as provider/model or provider/model:variant. Remove the project entry for ordinary selection.
+    /// In this project, prefer provider/model or provider/model:variant; remove the entry for ordinary selection.
     #[schemars(title = "Preferred model")]
     pub pin: String,
 }

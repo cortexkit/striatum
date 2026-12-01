@@ -1778,11 +1778,7 @@ struct CatalogSection {
     poll_ms: Option<u64>,
 }
 
-/// How long the routing store keeps each history table, in whole days, and
-/// how many decisions keep full scoring detail. The retention pass rereads
-/// this block every minute. A value that is not a whole number keeps its
-/// default and one below its minimum is raised to it, each with a warning, so
-/// a bad value here never rejects the rest of the file.
+/// Choose how many days to keep routing history and how long to retain full scoring details.
 #[derive(Debug, Deserialize, Serialize, Default, Clone, JsonSchema)]
 struct RetentionSection {
     /// Set how many days to keep account selections after their last activity.
@@ -1913,9 +1909,7 @@ impl Default for ModelRoutingSection {
     }
 }
 
-/// Additive mode (default) preserves the tunable cost term. Cost-scaled mode
-/// multiplies selection cost by the fixed core curve, bounded to 1..20; custom
-/// threshold/doubling/base values are refused in that mode.
+/// Discourage models with more reasoning quality than the request needs.
 #[derive(Debug, Deserialize, Serialize, Default, Clone, Copy, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct OverqualificationSection {
@@ -1970,8 +1964,7 @@ impl OverqualificationSection {
     }
 }
 
-/// One per-model override. Every field is optional: a present field is operator-owned,
-/// while a withdrawn field returns to its non-override authority.
+/// Customize catalog details and routing rules for one model; omitted fields keep their usual values.
 #[derive(Debug, Deserialize, Serialize, Default, Clone, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct ModelFactOverride {

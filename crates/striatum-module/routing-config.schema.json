@@ -482,7 +482,7 @@
     },
     "ConsumerRunnerPolicy": {
       "additionalProperties": false,
-      "description": "A runner module `routing/v1` answers with (`runners[]`).\nListed in preference order: the first listed runner that can serve the\nanswered route is named.",
+      "description": "Configure a module that can run selected models; earlier runners are preferred when available.",
       "properties": {
         "harness": {
           "description": "Restrict this entry to one of the runner's named execution environments.",
@@ -510,7 +510,7 @@
           "x-ck-required": true
         },
         "routes": {
-          "description": "Routes this runner may use, as provider, provider/model, or provider/model/variant. Omit to allow every route the runner supports.",
+          "description": "Choose the providers, models, or variants this runner may use, or omit this setting to allow every route it supports.",
           "items": {
             "description": "One route or group of routes, as provider, provider/model, or provider/model/variant.",
             "type": "string",
@@ -752,7 +752,7 @@
     },
     "ModelFactOverride": {
       "additionalProperties": false,
-      "description": "One per-model override. Every field is optional: a present field is operator-owned,\nwhile a withdrawn field returns to its non-override authority.",
+      "description": "Customize catalog details and routing rules for one model; omitted fields keep their usual values.",
       "properties": {
         "context_window_tokens": {
           "description": "Override the context window in tokens. Use a number greater than 0, or omit to use the catalog size.",
@@ -939,7 +939,7 @@
     },
     "OverqualificationSection": {
       "additionalProperties": false,
-      "description": "Additive mode (default) preserves the tunable cost term. Cost-scaled mode\nmultiplies selection cost by the fixed core curve, bounded to 1..20; custom\nthreshold/doubling/base values are refused in that mode.",
+      "description": "Discourage models with more reasoning quality than the request needs.",
       "properties": {
         "base": {
           "description": "Set the starting penalty for reasoning quality above the request's target.",
@@ -1151,7 +1151,7 @@
       "additionalProperties": false,
       "properties": {
         "pin": {
-          "description": "Prefer this model in the project, as provider/model or provider/model:variant. Remove the project entry for ordinary selection.",
+          "description": "In this project, prefer provider/model or provider/model:variant; remove the entry for ordinary selection.",
           "title": "Preferred model",
           "type": "string",
           "x-ck-apply": "live",
@@ -1525,7 +1525,7 @@
       "unevaluatedProperties": false
     },
     "RetentionSection": {
-      "description": "How long the routing store keeps each history table, in whole days, and\nhow many decisions keep full scoring detail. The retention pass rereads\nthis block every minute. A value that is not a whole number keeps its\ndefault and one below its minimum is raised to it, each with a warning, so\na bad value here never rejects the rest of the file.",
+      "description": "Choose how many days to keep routing history and how long to retain full scoring details.",
       "properties": {
         "account_observation_days": {
           "default": 7,
@@ -1599,7 +1599,7 @@
     },
     "RunnerPolicy": {
       "additionalProperties": false,
-      "description": "A runner module `routing/v1` answers with (`runners[]`).\nListed in preference order: the first listed runner that can serve the\nanswered route is named.",
+      "description": "Configure a module that can run selected models; earlier runners are preferred when available.",
       "properties": {
         "harness": {
           "description": "Restrict this entry to one of the runner's named execution environments.",
@@ -1623,7 +1623,7 @@
           "x-ck-required": true
         },
         "routes": {
-          "description": "Routes this runner may use, as provider, provider/model, or provider/model/variant. Omit to allow every route the runner supports.",
+          "description": "Choose the providers, models, or variants this runner may use, or omit this setting to allow every route it supports.",
           "items": {
             "description": "One route or group of routes, as provider, provider/model, or provider/model/variant.",
             "type": "string",
