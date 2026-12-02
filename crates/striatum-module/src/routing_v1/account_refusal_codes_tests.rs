@@ -687,7 +687,9 @@ async fn route_fence_lists_only_offered_accounts_and_keeps_long_retry() {
     let later = NOW + 3_600_000;
     let first = json!({"account_id":"oauth-account", "credential_id":"oauth:test"});
     let second = json!({"account_id":"also-offered-account", "credential_id":"oauth:also-offered"});
-    // Both backoffs outlast the 15-minute quota recheck, which must not shorten the refusal.
+    // Both backoffs end later than 15 minutes from now. Routing shortens a
+    // refusal's retry time to its 15-minute quota recheck only when quota is
+    // the cause, so these refusals must keep the backoff's own longer time.
     for (id, candidate, retry) in [
         ("long-backoff-first", &first, soon),
         ("long-backoff-second", &second, later),
