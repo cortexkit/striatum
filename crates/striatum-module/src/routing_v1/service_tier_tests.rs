@@ -143,6 +143,23 @@ fn select(tier: &str) -> Value {
     json!({"consumer":"mason","requirements":{"iq":30},"service_tier":tier})
 }
 
+fn use_metered_plane(credentials: &mut BrocaCredentials) {
+    let plane = json!({
+        "plane":{"provider_id":"openai","auth_method":"oauth","kind":"upstream"},
+        "models":{(format!("openai/{MODEL}")):{
+            "rate.input":{"state":"priced","currency":"USD","units":2,"exponent":0},
+            "rate.output":{"state":"priced","currency":"USD","units":10,"exponent":0}
+        }},
+    });
+    credentials.publish_billing_catalog(
+        credentials
+            .billing_catalog
+            .clone()
+            .with_test_plane(&serde_json::to_vec(&plane).unwrap())
+            .with_wire_apis(&credentials.wire_apis),
+    );
+}
+
 fn select_sol(tier: &str) -> Value {
     let mut request = select(tier);
     request["pin"] = json!("openai/gpt-6.1-sol");
@@ -952,7 +969,7 @@ async fn account_service_tier_bound_decision_keeps_exact_tier_or_refuses() {
 #[tokio::test]
 async fn account_service_tier_requires_calling_runner_and_model_support() {
     let _clock = crate::InjectedClock::set(NOW);
-    for missing in ["runner", "model"] {
+    for missing in ["runner", "model", "plan"] {
         let (harness, mut credentials) = setup(&["pro_200"], true, true);
         if missing == "runner" {
             let declaration = credentials.runner_declarations[RUNNER].clone();
@@ -975,7 +992,7 @@ async fn account_service_tier_requires_calling_runner_and_model_support() {
                     {"module":"other-tier-runner","via_vault":true}
                 ]);
             });
-        } else {
+        } else if missing == "model" {
             let mut catalog =
                 served()["catalog.get — provider default endpoint"]["response"].clone();
             catalog["models"][format!("openai/{MODEL}")]
@@ -988,6 +1005,17 @@ async fn account_service_tier_requires_calling_runner_and_model_support() {
                     .clone()
                     .with_test_catalog(&serde_json::to_vec(&catalog).unwrap()),
             );
+            use_metered_plane(&mut credentials);
+        } else {
+            let mut prices = served()["plan.prices — every curated row"]["response"].clone();
+            let plan = prices["prices"]
+                .as_array_mut()
+                .unwrap()
+                .iter_mut()
+                .find(|price| price["provider_id"] == "openai" && price["tier"] == "pro_200")
+                .unwrap();
+            plan["service_tiers"]["tiers"] = json!([]);
+            credentials.publish_plan_prices(&prices);
         }
         harness.set_credentials(credentials);
         let runner = harness.bind(reserved(RUNNER), None).await;
@@ -1523,8 +1551,16 @@ async fn service_tier_sol_pro_500_selects_ultrafast_and_admits_only_eligible_acc
 #[tokio::test]
 async fn service_tier_missing_model_mode_or_runner_level_falls_back() {
     let _clock = crate::InjectedClock::set(NOW);
-    for (model, runner) in [(false, true), (true, false)] {
-        let (harness, _) = setup(&["pro_500"], model, runner);
+    for (plan, model, runner) in [
+        ("pro_500", false, true),
+        ("pro_500", true, false),
+        ("pro_200", true, true),
+    ] {
+        let (harness, mut credentials) = setup(&[plan], model, runner);
+        if !model {
+            use_metered_plane(&mut credentials);
+            harness.set_credentials(credentials);
+        }
         let route = harness.bind(reserved("tier-owner"), None).await;
         let reply = route.call("route.select", &select("ultrafast")).await;
         assert_eq!(reply.0, FrameType::Response, "{}", reply.1);

@@ -538,6 +538,15 @@ impl CredentialData {
             .unwrap_or_else(|| self.wire_apis.get(&model).map(String::as_str))
     }
 
+    pub(crate) fn is_subscription_plane(&self, fact: &ModelFact, auth_method: &str) -> bool {
+        let provider = self
+            .priced_targets
+            .get(&fact.provider_id)
+            .unwrap_or(&fact.provider_id);
+        self.billing_catalog
+            .is_subscription_plane(provider, auth_method)
+    }
+
     #[cfg(test)]
     pub(crate) fn row_serves_wire_api(&self, fact: &ModelFact, auth_method: &str) -> bool {
         let provider = self

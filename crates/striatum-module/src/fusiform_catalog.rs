@@ -421,6 +421,12 @@ struct PlaneDescriptor {
     review_by_ms: Option<i64>,
 }
 
+impl PlaneDescriptor {
+    fn is_subscription(&self) -> bool {
+        self.kind == "quota_proxy"
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 struct BillingRule {
     model: String,
@@ -590,11 +596,18 @@ impl PlaneCatalog {
         }
     }
 
+    pub(crate) fn is_subscription_plane(&self, provider: &str, auth_method: &str) -> bool {
+        matches!(
+            self.pages.get(&(provider.into(), auth_method.into())),
+            Some(PlaneReply::Served(page)) if page.plane.is_subscription()
+        )
+    }
+
     pub(crate) fn subscription_plan_providers(&self) -> BTreeSet<String> {
         self.pages
             .values()
             .filter_map(|reply| match reply {
-                PlaneReply::Served(page) if page.plane.kind == "quota_proxy" => {
+                PlaneReply::Served(page) if page.plane.is_subscription() => {
                     Some(page.plane.provider_id.clone())
                 }
                 _ => None,

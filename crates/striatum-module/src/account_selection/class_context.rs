@@ -857,11 +857,25 @@ impl ClassContext {
                             .and_then(|method| self.credentials.wire_api(fact, method)),
                     })
                 };
-            if crate::service_tiers::model_offers(&self.credentials, fact, tier) {
-                if class.rows.is_empty() {
-                    rejections.push(reject("account", None));
-                }
+            if class.rows.is_empty() {
+                let check = if crate::service_tiers::model_offers(&self.credentials, fact, tier) {
+                    "account"
+                } else {
+                    "model"
+                };
+                rejections.push(reject(check, None));
+            } else {
                 for row in class.rows {
+                    if !crate::service_tiers::model_offers_for_credential(
+                        &self.credentials,
+                        fact,
+                        row,
+                        tier,
+                        self.now_ms.max(0) as u64,
+                    ) {
+                        rejections.push(reject("model", Some(row)));
+                        continue;
+                    }
                     if sticky_credential.is_some_and(|id| id != row.id)
                         || !self.usable_candidate(row, fact, true)
                     {
@@ -909,8 +923,6 @@ impl ClassContext {
                         rejections.push(reject("plan", Some(row)));
                     }
                 }
-            } else {
-                rejections.push(reject("model", None));
             }
             // Accounts on one route share its standard prices. Keep only the
             // least expensive eligible draw, so later allocation cannot silently

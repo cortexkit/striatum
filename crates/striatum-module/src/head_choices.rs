@@ -259,11 +259,12 @@ pub(crate) fn choices_for_harness_with_effort_detail(
         for tier in ["fast", "ultrafast"] {
             if reachable_credentials.iter().any(|row| {
                 row.condition.is_none()
-                    && service_tiers::model_offers_for_method(
+                    && service_tiers::model_offers_for_credential(
                         credentials,
                         fact,
-                        row.auth_method.as_deref(),
+                        row,
                         tier,
+                        now_ms,
                     )
                     && broca_credentials::credential_serves_fact(row, fact, &providers, credentials)
                     && fact
