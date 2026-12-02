@@ -514,8 +514,9 @@ async fn route_fence_is_exhausted_with_its_reset_on_both_entrypoints() {
         "message":format!("a failed report closed synthetic/model on every account this request may use until {}",
             account_selection::rfc3339((NOW + 15 * 60_000) as i64)),
         "detail":{"code":"account_pool_exhausted","retry_after_s":900,"decision_id":null,
-            "exclusions":[],"reset_at_ms":NOW + 15 * 60_000},
-    })).unwrap(), "without an unoffered sibling the refusal bytes stay unchanged");
+            "exclusions":[{"account_id":"oauth-account","reason":"route_fenced","reset_at_ms":NOW + 15 * 60_000}],
+            "reset_at_ms":NOW + 15 * 60_000},
+    })).unwrap(), "the refusal names the fenced account without changing the retry timing");
 }
 
 #[tokio::test]
@@ -651,6 +652,94 @@ async fn route_fence_names_eligible_accounts_outside_the_offered_set() {
         json!(["oauth:test"])
     );
     assert_eq!(fields["reason"], "route_fence");
+}
+
+#[tokio::test]
+async fn route_fence_lists_only_offered_accounts_and_keeps_long_retry() {
+    let _clock = crate::InjectedClock::set(NOW);
+    let (harness, mut credentials) = setup("synthetic", false);
+    let mut rows = credentials.listed_credentials().to_vec();
+    let template = rows
+        .iter()
+        .find(|row| row.id == "oauth:test")
+        .unwrap()
+        .clone();
+    for (account, credential) in [
+        ("also-offered-account", "oauth:also-offered"),
+        ("unoffered-account", "oauth:unoffered"),
+    ] {
+        let mut row = template.clone();
+        row.id = credential.into();
+        row.account_id = Some(account.into());
+        rows.push(row);
+    }
+    credentials.apply_listing(
+        &cortexkit_claustrum_client::ScopedCredentialListing {
+            view: "long-route-fences".into(),
+            credentials: rows,
+            ..Default::default()
+        },
+        NOW,
+    );
+    harness.set_credentials(credentials);
+    let runner = harness.bind(reserved(RUNNER), None).await;
+    let soon = NOW + 2_700_001;
+    let later = NOW + 3_600_000;
+    let first = json!({"account_id":"oauth-account", "credential_id":"oauth:test"});
+    let second = json!({"account_id":"also-offered-account", "credential_id":"oauth:also-offered"});
+    // Both backoffs outlast the 15-minute quota recheck, which must not shorten the refusal.
+    for (id, candidate, retry) in [
+        ("long-backoff-first", &first, soon),
+        ("long-backoff-second", &second, later),
+    ] {
+        let mut request = v1_request("synthetic", id);
+        request["candidates"] = json!({"view_digest":id, "accounts":[candidate]});
+        let admitted = runner.call("route.account_for", &request).await;
+        assert_eq!(admitted.0, FrameType::Response, "{}", admitted.1);
+        let observed = runner
+            .call(
+                "route.account_observe",
+                &json!({"event_id":id, "kind":"transient_backoff", "admission_id":id,
+                    "served_account_id":candidate["account_id"], "retry_at_ms":retry}),
+            )
+            .await;
+        assert_eq!(observed.0, FrameType::Response, "{}", observed.1);
+    }
+
+    let later_exclusion =
+        json!({"account_id":"also-offered-account", "reason":"route_fenced", "reset_at_ms":later});
+    let soon_exclusion =
+        json!({"account_id":"oauth-account", "reason":"route_fenced", "reset_at_ms":soon});
+    for (id, offered, reset, retry, exclusions) in [
+        (
+            "both-offered",
+            json!([first, second]),
+            soon,
+            2701,
+            json!([later_exclusion, soon_exclusion]),
+        ),
+        (
+            "only-later-offered",
+            json!([second]),
+            later,
+            3600,
+            json!([later_exclusion]),
+        ),
+    ] {
+        let mut request = v1_request("synthetic", id);
+        request["candidates"] = json!({"view_digest":id, "accounts":offered});
+        let refused = runner.call("route.account_for", &request).await;
+        assert_eq!(refused.0, FrameType::Error, "{}", refused.1);
+        assert_eq!(refused.1["code"], "account_pool_exhausted");
+        let detail = &refused.1["detail"];
+        assert_eq!(detail["reset_at_ms"], reset);
+        assert_eq!(detail["retry_after_s"], retry);
+        assert_eq!(
+            detail["eligible_accounts_not_offered"],
+            json!({"count":1, "credential_ids":["oauth:unoffered"]})
+        );
+        assert_eq!(detail["exclusions"], exclusions);
+    }
 }
 
 #[test]

@@ -302,19 +302,22 @@ pub(super) fn route_fence_refusal(
     {
         return None;
     }
-    let until = fenced
-        .iter()
-        .filter(|(account, _)| wanted(account))
-        .map(|(_, until)| *until)
-        .min()?;
+    let wanted_fences = fenced.iter().filter(|(account, _)| wanted(account));
+    let until = wanted_fences.clone().map(|(_, until)| *until).min()?;
     let retry_after_s = u64::try_from(until.saturating_sub(now))
         .unwrap_or(0)
         .div_ceil(1000);
+    // An account's deadline can combine fences from several credentials.
+    let exclusions: Vec<_> = wanted_fences
+        .map(|(account_id, reset_at_ms)| {
+            json!({"account_id": account_id, "reason": "route_fenced", "reset_at_ms": reset_at_ms})
+        })
+        .collect();
     let mut detail = json!({
         "code": "account_pool_exhausted",
         "retry_after_s": retry_after_s,
         "decision_id": null,
-        "exclusions": [],
+        "exclusions": exclusions,
         "reset_at_ms": until,
     });
     let unoffered: Vec<_> = roster
