@@ -20,10 +20,35 @@ fn prices(case: &str) -> Value {
 }
 
 fn setup_models(prices: &Value) -> Arc<Harness> {
-    let (harness, mut credentials) = setup(&["pro_200"], true, true);
+    model_rate_fixture(prices, &["pro_200"], "oauth", true)
+}
+
+fn model_rate_fixture(
+    prices: &Value,
+    plans: &[&str],
+    method: &str,
+    api_has_ultrafast: bool,
+) -> Arc<Harness> {
+    let (kind, wire) = match method {
+        "chatgpt" => ("quota_proxy", "openai.chatgpt_responses"),
+        "apikey" => ("upstream", "openai.responses"),
+        "oauth" => ("quota_proxy", "openai.responses"),
+        _ => panic!("unknown fixture method {method}"),
+    };
+    let (harness, mut credentials) = setup_for_method(plans, true, true, method, wire);
     let listing = ScopedCredentialListing {
         view: "model-rate-accounts".into(),
-        credentials: credentials.listed_credentials().to_vec(),
+        credentials: credentials
+            .listed_credentials()
+            .iter()
+            .cloned()
+            .map(|mut row| {
+                if method == "apikey" {
+                    row.credential_type = method.into();
+                }
+                row
+            })
+            .collect(),
         ..Default::default()
     };
     credentials.apply_listing(&listing, crate::now_ms());
@@ -38,19 +63,29 @@ fn setup_models(prices: &Value) -> Arc<Harness> {
         .into_iter()
         .map(|model| striatum_core::ModelFact {
             model_id: model.into(),
+            billing_plane: standard.billing_plane.clone().map(|mut plane| {
+                plane.kind = kind.into();
+                plane
+            }),
             ..standard.clone()
         })
         .collect();
 
-    // Keep the model and runner gates open for all three models to isolate
-    // the account plan's offer. Only the plan prices come from the new capture.
     let mut catalog = served()["catalog.get — provider default endpoint"]["response"].clone();
-    let legacy = catalog["models"][format!("openai/{MODEL}")].clone();
+    let mut legacy = catalog["models"][format!("openai/{MODEL}")].clone();
+    // The API catalog has no Ultrafast price for these models, and subscription
+    // planes carry no mode rates because they never bill those API charges.
+    if !api_has_ultrafast {
+        legacy
+            .as_object_mut()
+            .unwrap()
+            .retain(|key, _| !key.ends_with(".mode.ultrafast"));
+    }
     for model in [SOL, ASTRA] {
         catalog["models"][format!("openai/{model}")] = legacy.clone();
         credentials
             .wire_apis
-            .insert(format!("openai/{model}"), "openai.responses".into());
+            .insert(format!("openai/{model}"), wire.into());
     }
     let bytes = serde_json::to_vec(&catalog).unwrap();
     let snapshot = decode_catalog_get(&bytes).unwrap();
@@ -71,7 +106,7 @@ fn setup_models(prices: &Value) -> Arc<Harness> {
         })
         .collect();
     let plane = serde_json::to_vec(&json!({
-        "plane":{"provider_id":"openai","auth_method":"oauth","kind":"quota_proxy"},
+        "plane":{"provider_id":"openai","auth_method":method,"kind":kind},
         "models":plane_models,
     }))
     .unwrap();
@@ -88,6 +123,9 @@ fn setup_models(prices: &Value) -> Arc<Harness> {
         &json!({"generation":"model-rate-fixture", "entries":[{"provider":"openai", "models":[MODEL,SOL,ASTRA]}]}),
     );
     harness.set_credentials(credentials);
+    if method == "apikey" {
+        harness.edit_config(|config| config["providers"]["openai"]["subscription"] = json!(false));
+    }
     harness
 }
 
@@ -172,6 +210,147 @@ async fn head_choices_service_tier_ultrafast_is_model_specific() {
             .unwrap_or_else(|| panic!("missing {model}: {reply}"));
         assert_eq!(choice["service_tiers"], expected, "{model}");
     }
+}
+
+#[tokio::test]
+async fn head_choices_service_tier_uses_subscription_plan_without_api_ultrafast() {
+    let _clock = crate::InjectedClock::set(CAPTURED_AT);
+    let mut observed = Vec::new();
+    for (method, plan, model_rates) in [
+        ("chatgpt", "plus", true),
+        ("chatgpt", "pro_100", true),
+        ("chatgpt", "pro_200", true),
+        ("chatgpt", "pro_500", true),
+        ("chatgpt", "pro_500", false),
+        // Even a tier-entitled listing cannot offer an unquoted metered tier.
+        ("apikey", "pro_500", true),
+    ] {
+        let mut prices = prices(CURRENT);
+        if !model_rates {
+            prices
+                .as_object_mut()
+                .unwrap()
+                .remove("service_tier_models");
+        }
+        let harness = model_rate_fixture(&prices, &[plan], method, false);
+        let caller = harness.bind(reserved("occipital"), None).await;
+        let (kind, reply) = caller
+            .call("route.head_choices", &json!({"runner_module":RUNNER}))
+            .await;
+        assert_eq!(kind, FrameType::Response, "{reply}");
+        let models = reply["result"]["models"].as_array().unwrap();
+        let choice = |model| {
+            models
+                .iter()
+                .find(|row| row["provider"] == "openai" && row["model"] == model)
+                .unwrap_or_else(|| panic!("missing {model} for {method}/{plan}: {reply}"))
+        };
+        for model in [SOL, ASTRA] {
+            assert_eq!(
+                choice(model)["billing"],
+                if method == "apikey" {
+                    "per_token"
+                } else {
+                    "subscription"
+                }
+            );
+        }
+        observed.push((
+            method,
+            plan,
+            model_rates,
+            choice(SOL)["service_tiers"].clone(),
+            choice(ASTRA)["service_tiers"].clone(),
+        ));
+    }
+    let fast = json!(["fast", "standard"]);
+    let ultrafast = json!(["fast", "standard", "ultrafast"]);
+    assert_eq!(
+        observed,
+        [
+            ("chatgpt", "plus", true, fast.clone(), fast.clone()),
+            ("chatgpt", "pro_100", true, fast.clone(), fast.clone()),
+            ("chatgpt", "pro_200", true, ultrafast.clone(), fast.clone()),
+            ("chatgpt", "pro_500", true, ultrafast.clone(), ultrafast),
+            ("chatgpt", "pro_500", false, fast.clone(), fast.clone()),
+            ("apikey", "pro_500", true, fast.clone(), fast),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn select_service_tier_uses_subscription_plan_without_api_ultrafast() {
+    let _clock = crate::InjectedClock::set(CAPTURED_AT);
+    let harness = model_rate_fixture(&prices(CURRENT), &["pro_200"], "chatgpt", false);
+    let route = harness.bind(reserved("tier-owner"), None).await;
+    assert_eq!(
+        select_model(&route, ASTRA, "ultrafast").await["service_tier_chosen"],
+        "fast"
+    );
+    let mut request = select("ultrafast");
+    request["pin"] = json!(format!("openai/{SOL}:xhigh"));
+    request["detail"] = json!(true);
+    let (kind, reply) = route.call("route.select", &request).await;
+    assert_eq!(kind, FrameType::Response, "{reply}");
+    let selection = &reply["result"];
+    assert_eq!(selection["route"]["model"], SOL);
+    assert_eq!(selection["service_tier_chosen"], "ultrafast");
+    // The served subscription plane prices standard at $10 per million output tokens.
+    assert_eq!(selection_draw(selection), 60.0);
+    let runner = harness.bind(reserved(RUNNER), None).await;
+    let (kind, admitted) = runner
+        .call(
+            "route.account_for",
+            &json!({
+                "provider":"openai", "model":SOL, "conversation_key":"sol", "admission_id":"sol",
+                "decision_id":selection["decision_id"],
+            }),
+        )
+        .await;
+    assert_eq!(kind, FrameType::Response, "{admitted}");
+    assert_eq!(admitted["result"]["service_tier_chosen"], "ultrafast");
+    assert_eq!(admitted["result"]["account"]["credential_id"], "chatgpt:0");
+}
+
+#[tokio::test]
+async fn bound_service_tier_uses_subscription_plan_without_api_ultrafast() {
+    let _clock = crate::InjectedClock::set(CAPTURED_AT);
+    let harness = model_rate_fixture(&prices(CURRENT), &["pro_200", "pro_500"], "chatgpt", false);
+    let route = harness.bind(reserved("tier-owner"), None).await;
+    let decision = select_model(&route, ASTRA, "standard").await;
+    let id = decision["decision_id"].as_str().unwrap();
+    let runner = harness.bind(reserved(RUNNER), None).await;
+    let request = |admission_id| {
+        json!({
+            "provider":"openai", "model":ASTRA, "conversation_key":admission_id,
+            "admission_id":admission_id, "decision_id":id,
+        })
+    };
+    // Exercise admission's own revalidation even if selection cannot yet bind
+    // Ultrafast, as with a decision issued before a plan or catalog refresh.
+    harness
+        .store()
+        .record_service_tier(id, "ultrafast", &["chatgpt:0".into(), "chatgpt:1".into()])
+        .unwrap();
+    let (kind, admitted) = runner.call("route.account_for", &request("eligible")).await;
+    assert_eq!(kind, FrameType::Response, "{admitted}");
+    assert_eq!(admitted["result"]["service_tier_chosen"], "ultrafast");
+    assert_eq!(admitted["result"]["account"]["credential_id"], "chatgpt:1");
+    harness
+        .store()
+        .record_service_tier(id, "ultrafast", &["chatgpt:0".into()])
+        .unwrap();
+    let (kind, refused) = runner
+        .call("route.account_for", &request("ineligible"))
+        .await;
+    assert_eq!(kind, FrameType::Error, "{refused}");
+    assert_eq!(refused["code"], "account_unservable");
+    assert_eq!(refused["detail"]["reason"], "bound_tier_unavailable");
+    assert!(harness
+        .store()
+        .v1_admission(&format!("reserved:{RUNNER}"), "ineligible")
+        .unwrap()
+        .is_none());
 }
 
 #[tokio::test]

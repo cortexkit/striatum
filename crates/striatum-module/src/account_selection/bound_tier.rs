@@ -67,14 +67,20 @@ impl BoundTier {
                 } else if let Some((classes, registry, Some(fact))) = &checks {
                     let credentials = &classes.credentials;
                     let level = tier.as_str();
-                    if !crate::service_tiers::model_offers(credentials, fact, level) {
-                        Some("model_tier_unavailable")
-                    } else if let Some(row) = credentials
+                    if let Some(row) = credentials
                         .listed_credentials()
                         .iter()
                         .find(|row| row.id == id)
                     {
-                        if crate::service_tiers::plan_rate(
+                        if !crate::service_tiers::model_offers_for_credential(
+                            credentials,
+                            fact,
+                            row,
+                            level,
+                            classes.now_ms.max(0) as u64,
+                        ) {
+                            Some("model_tier_unavailable")
+                        } else if crate::service_tiers::plan_rate(
                             &credentials.plan_prices,
                             row,
                             (provider, &fact.model_id),

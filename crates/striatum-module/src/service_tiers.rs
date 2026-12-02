@@ -105,6 +105,36 @@ pub(crate) fn warn_malformed_model_rates(prices: &Value, now_ms: i64) {
     }
 }
 
+fn plan_name<'a>(row: &'a ListedCredential, provider: &str) -> Option<&'a str> {
+    let plan = row.plan_tier.as_deref()?;
+    match plan.split_once('/') {
+        Some((plan_provider, plan)) if plan_provider == provider => Some(plan),
+        Some(_) => None,
+        None => Some(plan),
+    }
+}
+
+fn model_plan_rate<'a>(
+    prices: &'a Value,
+    (provider, model): (&str, &str),
+    plan: &str,
+    tier: &str,
+    now_ms: u64,
+) -> Option<ModelRate<'a>> {
+    let model_key = format!("{provider}/{model}");
+    prices["service_tier_models"]
+        .as_array()?
+        .iter()
+        .filter_map(ModelRate::parse)
+        .find(|entry| {
+            entry.provider == provider
+                && entry.plan == plan
+                && entry.mode == tier
+                && now_ms <= entry.review_by_ms
+                && entry.models.iter().any(|model| model == &model_key)
+        })
+}
+
 pub(crate) fn plan_rate(
     prices: &Value,
     row: &ListedCredential,
@@ -116,28 +146,15 @@ pub(crate) fn plan_rate(
     if tier == "standard" {
         return Some(1.0);
     }
-    let plan = row.plan_tier.as_deref()?;
-    let (plan_provider, plan) = plan.split_once('/').unwrap_or((provider, plan));
-    if plan_provider != provider {
-        return None;
-    }
-    if let Some(entries) = prices["service_tier_models"].as_array() {
-        let model_key = format!("{provider}/{model}");
-        if let Some(rate) = entries.iter().filter_map(ModelRate::parse).find(|entry| {
-            entry.provider == provider
-                && entry.plan == plan
-                && entry.mode == tier
-                && now_ms <= entry.review_by_ms
-                && entry.models.iter().any(|model| model == &model_key)
-        }) {
-            // A matching row is authoritative even when it does not state a
-            // rate for credit draw. A plan-wide rate would invent one.
-            return if credits {
-                rate.credit
-            } else {
-                Some(rate.included)
-            };
-        }
+    let plan = plan_name(row, provider)?;
+    if let Some(rate) = model_plan_rate(prices, (provider, model), plan, tier, now_ms) {
+        // A matching row is authoritative even when it does not state a
+        // rate for credit draw. A plan-wide rate would invent one.
+        return if credits {
+            rate.credit
+        } else {
+            Some(rate.included)
+        };
     }
     let mut rows = prices["prices"]
         .as_array()?
@@ -198,7 +215,34 @@ pub(crate) fn model_offers(credentials: &BrocaCredentials, fact: &ModelFact, tie
     )
 }
 
-pub(crate) fn model_offers_for_method(
+pub(crate) fn model_offers_for_credential(
+    credentials: &BrocaCredentials,
+    fact: &ModelFact,
+    row: &ListedCredential,
+    tier: &str,
+    now_ms: u64,
+) -> bool {
+    let method = row.auth_method.as_deref();
+    if model_offers_for_method(credentials, fact, method, tier) {
+        return true;
+    }
+    // Subscription planes can omit API mode prices. An explicit model entry
+    // on the login's plan can establish the offer; a plan-wide rate is only
+    // a pricing fallback, not proof that the plan offers the tier for this model.
+    method.is_some_and(|method| credentials.is_subscription_plane(fact, method))
+        && plan_name(row, &fact.provider_id).is_some_and(|plan| {
+            model_plan_rate(
+                &credentials.plan_prices,
+                (&fact.provider_id, &fact.model_id),
+                plan,
+                tier,
+                now_ms,
+            )
+            .is_some()
+        })
+}
+
+fn model_offers_for_method(
     credentials: &BrocaCredentials,
     fact: &ModelFact,
     auth_method: Option<&str>,
