@@ -961,12 +961,18 @@ fn printed_operation_kinds() -> Vec<PrintedManifestOperation> {
 /// The catalog and route-state tables are machine-global, so `identity_scope` is
 /// empty and the identity binding requires nothing. The routing module owns this
 /// schema and is the sole writer for its provider and route cooldown state.
+/// The person-facing module name, from the fleet's approved list of plain names.
+pub(crate) const DISPLAY_NAME: &str = "AI Model Routing";
+
 pub(crate) fn manifest(module_id: &str) -> ModuleManifest {
     // `ModuleManifest` is `#[non_exhaustive]`, so this module constructs it
     // with the builder. It provides the routing/v1, scope-workdir and
     // flow-scopes capabilities and requires none.
     // Build provenance comes from the module's build script.
     ModuleManifest::builder(module_id, env!("CARGO_PKG_VERSION"))
+        // The name `ck`, the desktop app and the phone show for this module.
+        .display_name(Some(DISPLAY_NAME.into()))
+        .expect("the display name constant is valid plain text")
         .trust_tier(Some(TrustTier::FirstParty))
         .provenance(declared_provenance())
         .bindings(Some(Bindings {
