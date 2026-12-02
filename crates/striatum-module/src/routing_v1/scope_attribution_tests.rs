@@ -185,3 +185,13 @@ fn the_manifest_provides_the_scope_workdir_capability() {
         declared.provides
     );
 }
+
+#[test]
+fn the_manifest_declares_the_person_facing_name() {
+    assert_eq!(
+        crate::manifest(crate::DEFAULT_MODULE_ID)
+            .display_name
+            .as_deref(),
+        Some("AI Model Routing")
+    );
+}
