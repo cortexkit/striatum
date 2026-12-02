@@ -222,7 +222,8 @@ async fn head_choices_service_tier_uses_subscription_plan_without_api_ultrafast(
         ("chatgpt", "pro_200", true),
         ("chatgpt", "pro_500", true),
         ("chatgpt", "pro_500", false),
-        // Even a tier-entitled listing cannot offer an unquoted metered tier.
+        // An API-key login stays on the metered rule: even with a plan that
+        // lists Ultrafast, it gets no tier the API catalog has no price for.
         ("apikey", "pro_500", true),
     ] {
         let mut prices = prices(CURRENT);
