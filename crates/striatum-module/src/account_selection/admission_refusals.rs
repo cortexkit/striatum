@@ -307,7 +307,9 @@ pub(super) fn route_fence_refusal(
     let retry_after_s = u64::try_from(until.saturating_sub(now))
         .unwrap_or(0)
         .div_ceil(1000);
-    // An account's deadline can combine fences from several credentials.
+    // One entry per account, not per credential: an account's deadline can
+    // combine fences on several of its credentials, so no single credential
+    // would be the right one to name.
     let exclusions: Vec<_> = wanted_fences
         .map(|(account_id, reset_at_ms)| {
             json!({"account_id": account_id, "reason": "route_fenced", "reset_at_ms": reset_at_ms})
