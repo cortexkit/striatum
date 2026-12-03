@@ -12,6 +12,8 @@ use serde_json::{json, Value};
 
 pub(crate) mod multiplier;
 #[cfg(test)]
+mod plan_names_tests;
+#[cfg(test)]
 mod pool_value_tests;
 mod pool_values;
 mod saved_resets;
