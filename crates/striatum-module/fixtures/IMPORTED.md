@@ -297,3 +297,17 @@ The case bytes are unchanged; only the enclosing object and trailing separator
 were adjusted to include just `Pro 200 Sol Ultrafast`, `before model speed tiers`,
 `current model speed tiers`, and `every curated row`. The extract's SHA-256 is
 `5107eef6ae97614c557be8ea65bd99fa55af12584b3bbddcc841f8cc98af0b59`.
+
+## Fusiform plan-names reader check
+
+`plan-names-v1/` copies two `plan.prices` replies byte for byte from the
+Fusiform plan-names reader samples, 3 Dec 2026, `fusiform-protocol` 0.94.0:
+the whole-reply `all-providers.json` (14 rows, 10 with `name`, all with
+`provider_name`) and the provider-filtered `anthropic.json` (3 rows, all with
+both members). Source:
+`.cortexkit/internal-docs/contract-ref/fusiform-plan-names-1203/`.
+
+| Imported path | SHA-256 |
+| --- | --- |
+| `plan-names-v1/all-providers.json` | `6c31b37a15d7e2bff4be40449ee494f305d7b75d7ece4f474b45bb76c790be88` |
+| `plan-names-v1/anthropic.json` | `c66fbb9d26739f31e773fec6172be4d08a3e7e1bdec3392d47ebcf3f63c7fd4b` |
