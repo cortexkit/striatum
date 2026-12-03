@@ -6,7 +6,7 @@ AI Model Routing decides which AI model and which of your accounts serve each mo
 
 - **Chooses a model for each request.** A request says how much reasoning and collaboration quality it needs, plus any requirements such as context size, image support or tools. Routing keeps the models that are good enough, then prefers the one that costs least, counting subscription quota by how scarce it is. Among models that cost next to nothing it prefers the stronger, then the faster.
 - **Chooses an account for each run.** When you have several logins for one provider, routing picks the account that should serve the run. It keeps a conversation on the same account until the provider actually refuses it for a limit, so the provider's prompt cache for that conversation keeps working.
-- **Protects your money.** Routing spends subscription quota automatically. Pay-per-use models, billed per token through an API key or gateway, run only when a caller names them or your settings allow them to be chosen automatically (see [Security](#security)).
+- **Protects your money.** Routing spends subscription quota automatically. Pay-per-use models, billed per token through an API key or gateway, run only when a caller names them or your settings allow them to be chosen automatically, with two exceptions described under [Security](#security).
 - **Keeps quota for you.** You can reserve part of each provider's weekly quota for the sessions you talk to directly, keep a minimum of quota free in particular pools, and cap how many requests run at once.
 - **Avoids failing routes.** After repeated failed sends on a route, routing avoids it for a while and then tries it again.
 - **Records and explains its decisions.** Every decision is stored with the chosen route, the models it turned down and why, the quota it saw, and the outcome once the run reports back.
@@ -118,7 +118,7 @@ Common tasks, written as settings file entries:
 The features are the same on macOS, Linux and Windows. Only file locations differ:
 
 - **macOS and Linux:** the settings file is `~/.config/cortexkit/striatum.jsonc` (or `$XDG_CONFIG_HOME/cortexkit/striatum.jsonc`). The store files are in `~/.local/share/cortexkit/striatum/` (or `$XDG_DATA_HOME/cortexkit/striatum/`).
-- **Windows:** the settings file is `%APPDATA%\cortexkit\striatum.jsonc`. The store files are in `%APPDATA%\cortexkit\striatum\`. If `XDG_CONFIG_HOME` or `XDG_DATA_HOME` is set, it is used instead, as on the other platforms.
+- **Windows:** the settings file is `%APPDATA%\cortexkit\striatum.jsonc`. The store files are in `%LOCALAPPDATA%\cortexkit\striatum\` (or `%USERPROFILE%\AppData\Local\cortexkit\striatum\` when `LOCALAPPDATA` isn't set), so they stay on this computer rather than roaming with your profile. If `XDG_CONFIG_HOME` or `XDG_DATA_HOME` is set, it is used instead, as on the other platforms.
 
 ## Security
 
@@ -130,7 +130,7 @@ The features are the same on macOS, Linux and Windows. Only file locations diffe
 
 - Subscription quota is used automatically.
 - Credit balances on a subscription account are used automatically only when every usable subscription account for that provider has used up its quota, or is held back by routing's reserve. Turn this off with `/accounts/paid_credits`.
-- Pay-per-use billing (an API key or a gateway billed per token) is used only when a caller names the model, or when you allow it: `pin_only: false` or `subscription: true` on the provider or model, or `metered_fallback: true` on a provider's accounts. `/accounts/spend_budget_usd` caps what an account may spend.
+- Pay-per-use billing (an API key or a gateway billed per token) is used only when a caller names the model, or when you allow it: `pin_only: false` or `subscription: true` on the provider or model, or `metered_fallback: true` on a provider's accounts. Speech engines and classification requests are exceptions; see the known limits below. `/accounts/spend_budget_usd` caps what an account may spend.
 
 **What it stores.** Routing keeps two SQLite files in its data folder (see [Features](#features) for the folder on each platform):
 
@@ -145,8 +145,8 @@ Retention settings decide how long most records stay (see `/retention`). The fil
 
 **Known limits.**
 
-- The pay-per-use rule above covers language models. Remote speech and transcription engines for Voice and Media are chosen automatically even when they are billed per use, because they have no subscription alternative. Block one with `not_for` if you don't want it used.
-- Classification and extraction calls choose their models through a separate path that the pay-per-use rule doesn't cover.
+- The pay-per-use rule above covers language models. Remote speech and transcription engines for Voice and Media are chosen automatically even when they are billed per use, because they have no subscription alternative; a provider's `pin_only` doesn't stop them. To keep one out, set `not_for` on its provider or model, or `pin_only: true` on the model.
+- Classification requests (short labelling calls that Model Runner makes) don't get the built-in rule that pay-per-use models must be named, so routing can choose a per-token classification model by itself. Setting `pin_only: true` on the provider or model, or `not_for`, still keeps it out.
 - Quota readings come from Usage Limits and can be minutes old, so a run can still reach a provider's limit. Routing stops using an account once the provider refuses it, but it can't stop the provider from charging credits you allowed.
 - Concurrency limits are only counted, not enforced, until you turn on `/concurrency/enforcement_enabled`.
 
