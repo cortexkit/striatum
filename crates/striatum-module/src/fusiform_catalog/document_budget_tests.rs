@@ -1,10 +1,14 @@
 //! Fusiform document-budget reader check: `catalog.get` model rows may now
 //! carry `limit.document_bytes_per_request`, the combined size of all file
 //! inputs in one request. Routing keeps no such bound, so the fact must pass
-//! through the live intake without changing anything routing derives. The
-//! fixtures are single-model replies copied byte for byte from the Fusiform
-//! document-budget samples (see `fixtures/document-budget-v1/` and
-//! `fixtures/IMPORTED.md`); only the gpt-6.2-sol row carries the new fact.
+//! through the live intake without changing anything routing derives.
+//!
+//! The three single-model samples only prove a reply carrying the fact parses
+//! and its route stays accounted for: those fact-filtered rows carry no
+//! `existence`, so no fact row decodes and the route waits in `retained`. The
+//! `openai-gpt-6.1-sol` reply is a full row (`existence: present` beside the
+//! new fact) and proves the decoded facts themselves are unchanged. See
+//! `fixtures/document-budget-v1/` and `fixtures/IMPORTED.md`.
 
 use super::decode::CatalogPage;
 use super::CatalogSnapshot;
@@ -23,50 +27,14 @@ fn live_intake(label: &str, bytes: &[u8]) -> Arc<CatalogSnapshot> {
         .unwrap_or_else(|error| panic!("{label}: live intake finishes the snapshot: {error}"))
 }
 
-/// Feed one fixture through the live intake, then feed the same reply with the
-/// new fact removed from every model row, and require identical derivations.
-/// `carries_new_fact` names whether the fixture row holds the fact, so the
-/// comparison cannot pass on a fixture that never carried it.
-fn check_sample(route: &str, bytes: &[u8], carries_new_fact: bool) {
-    let payload: Value = serde_json::from_slice(bytes)
-        .unwrap_or_else(|error| panic!("{route}: fixture is JSON: {error}"));
-    let row = payload["models"][route]
-        .as_object()
-        .unwrap_or_else(|| panic!("{route}: fixture names its model row"));
-    if carries_new_fact {
-        assert_eq!(
-            row.get(NEW_FACT),
-            Some(&Value::from(50_000_000u64)),
-            "{route}: fixture must carry the new fact under test"
-        );
-    } else {
-        assert!(
-            !row.contains_key(NEW_FACT),
-            "{route}: fixture must pin the shape without the new fact"
-        );
-    }
-    let (provider, model) = route
-        .split_once('/')
-        .expect("sample route is provider/model");
-
-    let with_fact = live_intake(route, bytes);
-    // The row survives intake with the unrecognised fact present. These
-    // fact-filtered rows carry no `existence`, so no fact row decodes; the
-    // route then waits in `retained`, which keeps the refresh from treating an
-    // unreadable entry as evidence the model is gone.
-    assert!(
-        with_fact.model(route).is_some()
-            || with_fact
-                .retained
-                .contains(&(provider.to_owned(), model.to_owned())),
-        "{route}: model is present after intake"
-    );
-
+/// Remove the new fact from every model row, returning the stripped reply and
+/// how many rows carried it.
+fn strip_new_fact(payload: &Value) -> (Vec<u8>, usize) {
     let mut stripped = payload.clone();
     let mut removed = 0;
     for row in stripped["models"]
         .as_object_mut()
-        .expect("fixture has model rows")
+        .expect("reply has model rows")
         .values_mut()
     {
         if row
@@ -78,19 +46,23 @@ fn check_sample(route: &str, bytes: &[u8], carries_new_fact: bool) {
             removed += 1;
         }
     }
-    assert_eq!(
+    (
+        serde_json::to_vec(&stripped).expect("stripped reply serializes"),
         removed,
-        usize::from(carries_new_fact),
-        "{route}: stripping must remove the fact exactly where the fixture carries it"
-    );
-    let without_fact = live_intake(
-        route,
-        &serde_json::to_vec(&stripped).expect("stripped reply serializes"),
-    );
+    )
+}
 
+/// Every derivation the intake produces must match with and without the fact:
+/// loaded model facts, login methods, speed twins, rates, unreadable-entry
+/// warnings, retirements, grades, and wire facts.
+fn assert_derivations_equal(
+    label: &str,
+    with_fact: &CatalogSnapshot,
+    without_fact: &CatalogSnapshot,
+) {
     assert_eq!(
         with_fact.facts, without_fact.facts,
-        "{route}: loaded model facts are identical"
+        "{label}: loaded model facts are identical"
     );
     assert_eq!(
         with_fact
@@ -113,74 +85,123 @@ fn check_sample(route: &str, bytes: &[u8], carries_new_fact: bool) {
                 fact.login_methods_documented
             ))
             .collect::<Vec<_>>(),
-        "{route}: login methods are identical"
+        "{label}: login methods are identical"
     );
     assert_eq!(
         with_fact.speed_twin_ids().collect::<Vec<_>>(),
         without_fact.speed_twin_ids().collect::<Vec<_>>(),
-        "{route}: speed twins are identical"
+        "{label}: speed twins are identical"
     );
     assert_eq!(
         with_fact.rates, without_fact.rates,
-        "{route}: rates are identical"
+        "{label}: rates are identical"
     );
     assert_eq!(
         with_fact.retained, without_fact.retained,
-        "{route}: unreadable-entry warnings are identical"
+        "{label}: unreadable-entry warnings are identical"
     );
     assert_eq!(
         with_fact.decommissioned, without_fact.decommissioned,
-        "{route}: retirements are identical"
+        "{label}: retirements are identical"
     );
     assert_eq!(
         with_fact.grades, without_fact.grades,
-        "{route}: operator grades are identical"
+        "{label}: operator grades are identical"
     );
     assert_eq!(
         with_fact.media_grades, without_fact.media_grades,
-        "{route}: media grades are identical"
+        "{label}: media grades are identical"
     );
     assert_eq!(
         with_fact.media_rates, without_fact.media_rates,
-        "{route}: media rates are identical"
+        "{label}: media rates are identical"
     );
     assert_eq!(
         with_fact.audio_input_prices, without_fact.audio_input_prices,
-        "{route}: audio input prices are identical"
+        "{label}: audio input prices are identical"
     );
     assert_eq!(
         with_fact.video_facts, without_fact.video_facts,
-        "{route}: video facts are identical"
+        "{label}: video facts are identical"
     );
     assert_eq!(
         with_fact.wire_apis, without_fact.wire_apis,
-        "{route}: wire families are identical"
+        "{label}: wire families are identical"
     );
     assert_eq!(
         with_fact.wire_api_models, without_fact.wire_api_models,
-        "{route}: wire endpoints are identical"
+        "{label}: wire endpoints are identical"
     );
     assert_eq!(
         with_fact.model_kinds, without_fact.model_kinds,
-        "{route}: model kinds are identical"
+        "{label}: model kinds are identical"
     );
     assert_eq!(
         with_fact.quality_scores, without_fact.quality_scores,
-        "{route}: quality scores are identical"
+        "{label}: quality scores are identical"
     );
     assert_eq!(
         with_fact.cursor, without_fact.cursor,
-        "{route}: cursor is identical"
+        "{label}: cursor is identical"
     );
     assert_eq!(
         with_fact, without_fact,
-        "{route}: whole snapshots are identical"
+        "{label}: whole snapshots are identical"
     );
+}
+
+/// Feed one fact-filtered sample through the live intake, then the same reply
+/// with the new fact removed, and require identical snapshots. This only
+/// proves the reply parses and the route stays accounted for: without
+/// `existence` no fact row decodes, so the route waits in `retained`.
+/// `carries_new_fact` names whether the fixture row holds the fact, so the
+/// comparison cannot pass on a fixture that never carried it.
+fn check_filtered_sample(route: &str, bytes: &[u8], carries_new_fact: bool) {
+    let payload: Value =
+        serde_json::from_slice(bytes).unwrap_or_else(|error| panic!("{route}: fixture is JSON"));
+    let row = payload["models"][route]
+        .as_object()
+        .unwrap_or_else(|| panic!("{route}: fixture names its model row"));
+    if carries_new_fact {
+        assert_eq!(
+            row.get(NEW_FACT),
+            Some(&Value::from(50_000_000u64)),
+            "{route}: fixture must carry the new fact under test"
+        );
+    } else {
+        assert!(
+            !row.contains_key(NEW_FACT),
+            "{route}: fixture must pin the shape without the new fact"
+        );
+    }
+    let (provider, model) = route
+        .split_once('/')
+        .expect("sample route is provider/model");
+
+    let with_fact = live_intake(route, bytes);
+    // The route survives intake with the unrecognised fact present: the row
+    // cannot decode without `existence`, so the refresh keeps it in `retained`
+    // instead of treating an unreadable entry as evidence the model is gone.
+    assert!(
+        with_fact
+            .retained
+            .contains(&(provider.to_owned(), model.to_owned())),
+        "{route}: model route is retained after intake"
+    );
+
+    let (stripped, removed) = strip_new_fact(&payload);
+    assert_eq!(
+        removed,
+        usize::from(carries_new_fact),
+        "{route}: stripping must remove the fact exactly where the fixture carries it"
+    );
+    let without_fact = live_intake(route, &stripped);
+    assert_derivations_equal(route, &with_fact, &without_fact);
 }
 
 #[test]
 fn document_budget_fact_leaves_gpt_6_2_sol_intake_unchanged() {
-    check_sample(
+    check_filtered_sample(
         "openai/gpt-6.2-sol",
         include_bytes!("../../fixtures/document-budget-v1/openai-gpt-6.2-sol.json"),
         true,
@@ -189,14 +210,55 @@ fn document_budget_fact_leaves_gpt_6_2_sol_intake_unchanged() {
 
 #[test]
 fn replies_without_the_fact_decode_unchanged() {
-    check_sample(
+    check_filtered_sample(
         "openai/gpt-5.4-mini",
         include_bytes!("../../fixtures/document-budget-v1/openai-gpt-5.4-mini.json"),
         false,
     );
-    check_sample(
+    check_filtered_sample(
         "anthropic/claude-opus-5-5",
         include_bytes!("../../fixtures/document-budget-v1/anthropic-claude-opus-5-5.json"),
         false,
     );
+}
+
+#[test]
+fn document_budget_fact_leaves_full_row_facts_unchanged() {
+    let route = "openai/gpt-6.1-sol";
+    let bytes = include_bytes!("../../fixtures/document-budget-v1/openai-gpt-6.1-sol.json");
+    let payload: Value = serde_json::from_slice(bytes).expect("full-row fixture is JSON");
+    let models = payload["models"]
+        .as_object()
+        .expect("full-row fixture has model rows");
+    // The fixture must really exercise the new fact on a decoded row, or the
+    // comparison below would pass on rows that never carried it.
+    let carriers: Vec<&str> = models
+        .iter()
+        .filter(|(_, row)| row.get("existence").is_some() && row.get(NEW_FACT).is_some())
+        .map(|(name, _)| name.as_str())
+        .collect();
+    assert_eq!(
+        carriers,
+        [route],
+        "full-row fixture must decode one row carrying the new fact"
+    );
+
+    let with_fact = live_intake(route, bytes);
+    // Unlike the fact-filtered samples, this row decodes: the model carrying
+    // the new fact must be present in the loaded facts, not only retained.
+    for carrier in &carriers {
+        assert!(
+            with_fact.model(carrier).is_some(),
+            "{carrier}: row carrying the new fact is present in facts after intake"
+        );
+    }
+
+    let (stripped, removed) = strip_new_fact(&payload);
+    assert_eq!(
+        removed,
+        carriers.len(),
+        "{route}: stripping must remove the fact exactly where the fixture carries it"
+    );
+    let without_fact = live_intake(route, &stripped);
+    assert_derivations_equal(route, &with_fact, &without_fact);
 }

@@ -327,3 +327,10 @@ The large `served-payloads.json` golden from that directory is not imported.
 | `document-budget-v1/openai-gpt-6.2-sol.json` | `94fe7b90cecfd47ac81fa1c23a0f24a096b8ab8a381aac666355ba2ea8ec16a1` |
 | `document-budget-v1/openai-gpt-5.4-mini.json` | `6f1f2b5241dbdddfb01b484d0cef3ba7e3ea0138df93369115938423e925527f` |
 | `document-budget-v1/anthropic-claude-opus-5-5.json` | `bb1dc0af1cc151ed6ec4e1f5550de726d69ca7d0ecc787956a0bf16e262e22d3` |
+| `document-budget-v1/openai-gpt-6.1-sol.json` | `3104eb85af6211034cf54e9a781f5e0baebc5f0d85bb0720bbe046923035d5dd` |
+
+`document-budget-v1/openai-gpt-6.1-sol.json` is the exact `response` value of
+the full-row case `catalog.get — cache lifetimes openai/gpt-6.1-sol` from
+`.cortexkit/internal-docs/contract-ref/fusiform-document-budget-1203/served-payloads.json`
+(one model, `existence: present` beside `limit.document_bytes_per_request`),
+with bytes unchanged.
