@@ -1720,6 +1720,7 @@ dependencies = [
  "striatum-core",
  "striatum-store",
  "subc-client-rs",
+ "subc-config",
  "subc-jsonc",
  "subc-os",
  "subc-protocol",
@@ -1767,9 +1768,9 @@ dependencies = [
 
 [[package]]
 name = "subc-config"
-version = "0.1.4"
+version = "0.1.14"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4b1c7e045035226b4ae17ef997e0c0e9cdc909c03e091f4d9df1c8102750a20e"
+checksum = "300932f2c1615e6cf4f92bec3fea47522a83c4f211a4c2be29fb716a31ee84d6"
 dependencies = [
  "regex",
  "ryu",
