@@ -16,6 +16,9 @@ from zipfile import ZIP_DEFLATED, BadZipFile, ZipFile
 BINARY = "ck-striatum"
 TARGETS = ("darwin-arm64", "linux-x64", "linux-arm64", "windows-x64", "windows-arm64")
 TRIPLET = r"(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)"
+# The public documentation page ships with every release so the documentation
+# site can publish the page that matches the installed version.
+PAGE = "module-striatum.md"
 
 
 def archive_path(directory, target):
@@ -113,12 +116,28 @@ def assemble(args):
                 raise ValueError(f"{path}: ZIP integrity check failed")
         shutil.copyfile(path, args.output / path.name)
         shutil.copyfile(sidecar, args.output / sidecar.name)
+    attach_page(args.page, args.output)
 
     manifest: dict[str, object] = {"binaries": {BINARY: {"reports": args.revision}}}
     if floor is not None:
         manifest["requires_core"] = floor
     (args.output / "release-manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
-    print(f"Verified {len(archives)} ZIPs and sidecars; prepared {len(list(args.output.iterdir()))} files in {args.output}")
+    expected = files | {PAGE, f"{PAGE}.sha256", "release-manifest.json"}
+    prepared = {path.name for path in args.output.iterdir()}
+    if prepared != expected:
+        raise ValueError(f"wrong release inventory: missing {sorted(expected - prepared)}; unexpected {sorted(prepared - expected)}")
+    print(f"Verified {len(archives)} ZIPs and sidecars; prepared {len(prepared)} files in {args.output}")
+
+
+def attach_page(source, output):
+    """Copy the module page under its release name with a checksum sidecar."""
+    text = source.read_bytes()
+    if not text.strip():
+        raise ValueError(f"{source}: the module page is empty")
+    text.decode("utf-8")
+    page = output / PAGE
+    page.write_bytes(text)
+    (output / f"{PAGE}.sha256").write_bytes(checksum(page))
 
 
 def main():
@@ -137,6 +156,7 @@ def main():
     assembly.add_argument("directory", type=Path)
     assembly.add_argument("output", type=Path)
     assembly.add_argument("revision")
+    assembly.add_argument("--page", type=Path, required=True, help="Markdown module page to attach as " + PAGE)
     assembly.add_argument("--dry-run", action="store_true")
     commands.add_parser("check-floor")
     args = parser.parse_args()

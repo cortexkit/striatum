@@ -1,0 +1,894 @@
+# AI Model Routing
+
+AI Model Routing decides which AI model and which of your accounts serve each model call that CortexKit makes. When an agent starts work, a runner opens a session or a voice feature needs a speech engine, the module making the call asks routing, and routing answers with a model, an account and its reasons. It weighs how capable each model is against what the request needs, what each option costs, how much quota your subscriptions have left, how fast models respond, and which routes have recently failed. Routing works without any setup, and its settings let you steer it.
+
+## What it does
+
+- **Chooses a model for each request.** A request says how much reasoning and collaboration quality it needs, plus any requirements such as context size, image support or tools. Routing keeps the models that are good enough, then prefers the one that costs least, counting subscription quota by how scarce it is. Among models that cost next to nothing it prefers the stronger, then the faster.
+- **Chooses an account for each run.** When you have several logins for one provider, routing picks the account that should serve the run. It keeps a conversation on the same account until the provider actually refuses it for a limit, so the provider's prompt cache for that conversation keeps working.
+- **Protects your money.** Routing spends subscription quota automatically. Pay-per-use models, billed per token through an API key or gateway, run only when a caller names them or your settings allow them to be chosen automatically (see [Security](#security)).
+- **Keeps quota for you.** You can reserve part of each provider's weekly quota for the sessions you talk to directly, keep a minimum of quota free in particular pools, and cap how many requests run at once.
+- **Avoids failing routes.** After repeated failed sends on a route, routing avoids it for a while and then tries it again.
+- **Records and explains its decisions.** Every decision is stored with the chosen route, the models it turned down and why, the quota it saw, and the outcome once the run reports back.
+
+Modules that ask routing for models or accounts:
+
+- **Agent Coordination** asks routing to choose models for agents, worker launches and panels (several models answering the same question), and forwards model outcomes and usage back to it.
+- **Model Runner** and **Third-Party Harnesses** (the runner for OpenCode, Pi and Claude Code) ask routing which account to send each run on and report how the run went.
+- **Voice and Media** asks routing to choose speech and transcription engines.
+
+Routing reads its facts from other modules and owns none of them:
+
+- **Model Catalog** (required for normal routing): which models exist, their prices, limits, capabilities and quality grades.
+- **Credential Vault** (required for normal routing): which logins exist and which providers each one serves. Routing reads this metadata only, never a key or token.
+- **Usage Limits** (optional): how much quota each account has used.
+- **Spending Tracker** (optional): measured values for subscription plans, used to compare a subscription's cost with pay-per-use prices.
+
+## How to use it
+
+Routing is installed and run by the CortexKit daemon with the rest of CortexKit. It works with no settings at all: it learns models from the Model Catalog and logins from the Credential Vault, and serves requests as soon as those have loaded.
+
+You can change routing's settings in the desktop app's Settings screen, or in the settings file (see [Settings](#settings)). After editing the file, check it:
+
+```sh
+ck-striatum --check-config
+```
+
+Common tasks, written as settings file entries:
+
+**Let routing choose a pay-per-use model by itself.** Models billed per token are used only when named, unless you opt them in. Set `pin_only` to `false` on the model or its provider:
+
+```jsonc
+{
+  "models": {
+    "example-provider/example-model": { "pin_only": false }
+  }
+}
+```
+
+**Keep a provider or model away from some callers.** Callers are identified by consumer names, which are dotted (a rule for `example` also covers `example.child`). Use `not_for` to block names, or `only_for` to allow only the names listed:
+
+```jsonc
+{
+  "providers": {
+    "example-provider": { "not_for": ["example.consumer"] }
+  }
+}
+```
+
+**Prefer one model for a caller, everywhere or in one project:**
+
+```jsonc
+{
+  "consumers": {
+    "example.consumer": {
+      "pin": { "model": "example-provider/example-model" },
+      "projects": {
+        "example-project-id": { "pin": "example-provider/other-model" }
+      }
+    }
+  }
+}
+```
+
+**Choose which runner a project uses.** Runner placement and service speed are the only settings a workspace or project may change. Put them in `.cortexkit/striatum.jsonc` at the workspace or project root. The runner must also be listed in your own settings, or be one CortexKit enrolls automatically:
+
+```jsonc
+{
+  "consumers": {
+    "example.consumer": {
+      "runners": [{ "module": "example-runner" }]
+    }
+  }
+}
+```
+
+**Reserve quota for your own sessions.** Keep 20% of a provider's weekly quota free for the agent sessions you talk to, so background workers can't use it up:
+
+```jsonc
+{
+  "providers": {
+    "example-provider": { "keep_free_percent": 20 }
+  }
+}
+```
+
+**Stop drawing on credit balances.** When every subscription account for a provider has used up its quota, routing may let new work draw on credits held on those accounts. Turn that off with `"accounts": { "paid_credits": false }`, for all providers or under one provider's `accounts`.
+
+**Cap parallel requests.** Set limits under `concurrency`, then turn on `concurrency.enforcement_enabled`. While enforcement is off, routing only counts requests against the limits.
+
+**See what routing is doing.** Run `ck health striatum` to see whether routing is healthy, and why if not.
+
+## Features
+
+- Demand-based model choice: a request's reasoning and collaboration levels (0 to 100) are compared against the strongest model available, and routing chooses among models that meet that target.
+- A fixed model list per caller, as an alternative to demand-based choice (`mode: "ladder"`).
+- Model pins per caller and per project, with optional reasoning variants.
+- Panels: several models chosen for one question, ranked by reasoning quality, collaboration quality or cost, with extra seats drawn at random if you want them.
+- Subscription-aware pricing: a subscription route is priced by the list cost of a typical task on that model, divided by the plan's measured value and multiplied by how scarce the quota is. Quota that would otherwise expire unused is cheap; quota close to a limit is expensive.
+- Account selection with four strategies (`sticky`, `round_robin`, `hybrid`, `ordered`), per-provider overrides, quota floors, spending limits and same-account waits.
+- Same-account waits: when a conversation's account is blocked and its quota resets soon, routing can ask the runner to wait instead of moving the conversation, if the wait is shorter than both the runner's prompt-cache lifetime and your limit.
+- Reserved quota for the sessions you talk to (`keep_free_percent`).
+- Concurrency caps by provider, plan, model and account.
+- Service speeds (`standard`, `fast`, `ultrafast`) where a plan and runner support them, falling back to slower speeds, never faster.
+- Failure backoff: after three failed sends in a row on a route (by default), routing avoids it for ten minutes, doubling up to one hour. Local network errors, failures before sending and content-policy refusals don't count.
+- Observed speed: once routing has enough recent usage reports for a model, their measured speed replaces the catalog's figure.
+- Decision history with explanations, kept for 30 days by default.
+
+The features are the same on macOS, Linux and Windows. Only file locations differ:
+
+- **macOS and Linux:** the settings file is `~/.config/cortexkit/striatum.jsonc` (or `$XDG_CONFIG_HOME/cortexkit/striatum.jsonc`). The store files are in `~/.local/share/cortexkit/striatum/` (or `$XDG_DATA_HOME/cortexkit/striatum/`).
+- **Windows:** the settings file is `%APPDATA%\cortexkit\striatum.jsonc`. The store files are in `%APPDATA%\cortexkit\striatum\`. If `XDG_CONFIG_HOME` or `XDG_DATA_HOME` is set, it is used instead, as on the other platforms.
+
+## Security
+
+**What it can reach.** Routing makes no network connections of its own and never calls an AI provider; the runners send the requests. It talks only to other CortexKit modules, through the CortexKit daemon, and it reads only its own settings and store files.
+
+**Credentials.** Routing reads the Credential Vault's list of logins it is allowed to see: login IDs, the providers each serves, the sign-in method, and plan and display labels. It never asks the vault for a key or token, so a secret never passes through routing.
+
+**Spending.** Routing chooses on its own only routes paid for by a subscription. Specifically:
+
+- Subscription quota is used automatically.
+- Credit balances on a subscription account are used automatically only when every usable subscription account for that provider has used up its quota, or is held back by routing's reserve. Turn this off with `/accounts/paid_credits`.
+- Pay-per-use billing (an API key or a gateway billed per token) is used only when a caller names the model, or when you allow it: `pin_only: false` or `subscription: true` on the provider or model, or `metered_fallback: true` on a provider's accounts. `/accounts/spend_budget_usd` caps what an account may spend.
+
+**What it stores.** Routing keeps two SQLite files in its data folder (see [Features](#features) for the folder on each platform):
+
+- `store.db`, the live state: routing decisions with their explanations, which account serves each conversation, usage records (token counts, timings and cost estimates), reports from runners, the latest quota readings, the login metadata described above, and model facts including any scores you set.
+- `history.db`, the history of account limits: refusals and limit evidence for each account, waits, and a log of quota readings kept for three days.
+
+Retention settings decide how long most records stay (see `/retention`). The files aren't encrypted; anyone who can read your user account's files can read them.
+
+**Who can change what.** Your own settings file can change everything. A workspace or project settings file can change only a consumer's runners and service speeds; the CortexKit daemon refuses any other field there. A request can't pick a project for itself: routing uses the project the CortexKit daemon attaches to the caller. Previewing decisions and clearing recorded login refusals are available only to you, from this computer or your phone. Only the callers listed in `/pin_origin_callers` can mark a model choice as made by you.
+
+**Approvals.** Routing asks for no approvals. It runs nothing and sends nothing to providers; it only answers which model and account to use.
+
+**Known limits.**
+
+- The pay-per-use rule above covers language models. Remote speech and transcription engines for Voice and Media are chosen automatically even when they are billed per use, because they have no subscription alternative. Block one with `not_for` if you don't want it used.
+- Classification and extraction calls choose their models through a separate path that the pay-per-use rule doesn't cover.
+- Quota readings come from Usage Limits and can be minutes old, so a run can still reach a provider's limit. Routing stops using an account once the provider refuses it, but it can't stop the provider from charging credits you allowed.
+- Concurrency limits are only counted, not enforced, until you turn on `/concurrency/enforcement_enabled`.
+
+## Settings
+
+Change these settings in the desktop app's Settings screen, or in the settings file: `~/.config/cortexkit/striatum.jsonc` on macOS and Linux, `%APPDATA%\cortexkit\striatum.jsonc` on Windows (see [Features](#features)). The file is JSON with comments. A workspace or project can add `.cortexkit/striatum.jsonc` at its root, but only for `/consumers/runners`, `/consumers/service_tier` and `/consumers/service_tiers`. The CortexKit daemon merges defaults, your file, the workspace file and the project file, in that order; lists replace each other whole and objects merge key by key.
+
+Every setting applies live: routing picks up a saved change without a restart and uses it from the next request. A decision already made keeps the values it was made with.
+
+Each heading below is the setting's key. Where a key passes through a name you choose, such as a provider ID or a consumer name, that part is left out: `/providers/prompt_cache` means `providers.<provider ID>.prompt_cache` in the file. Consumer names are dotted, and a consumer setting applies to the consumer and every name below it (`example` covers `example.child`) unless the more specific name sets it too.
+
+### `/accounts`
+
+Default account selection and spending rules for every provider. A provider can override any of them under `/providers/accounts`.
+
+### `/accounts/floors`
+
+Minimum remaining quota for individual quota pools. Routing doesn't start new work on an account whose remaining quota in a pool is below that pool's floor. A list of entries with the fields below. Default: empty.
+
+### `/accounts/floors/model`
+
+The model this floor applies to. Omit it to apply the floor to every model using the pool. Text.
+
+### `/accounts/floors/pool`
+
+Name of the quota pool. Give a pool name, a window length, or both. Text.
+
+### `/accounts/floors/remaining_percent`
+
+Minimum quota that must remain in the pool, from 0 to 100 percent. Required in each entry.
+
+### `/accounts/floors/window_minutes`
+
+Length of the quota window this floor applies to, in minutes (0 or more). Give a window length, a pool name, or both.
+
+### `/accounts/hold_when_reset_within`
+
+Wait for a blocked account only if its quota resets within this time. Write a whole number followed by `s` (seconds), `m` (minutes) or `h` (hours), for example `30m`. Default: none, so the request's own wait limit applies.
+
+### `/accounts/max_hold`
+
+Longest time a request may wait for an account, written like `3600s`, `60m` or `1h`. Waiting is useful because it keeps a conversation on the account whose prompt cache it already has. Default: `3600s`.
+
+### `/accounts/metered_fallback`
+
+Allow a provider to use a pay-per-token account when its subscription accounts are unavailable. `true` or `false`. Default: `false`.
+
+### `/accounts/order`
+
+Preferred account order, as a list of account IDs. Used by the `ordered` strategy and to break ties. Default: empty.
+
+### `/accounts/ordered`
+
+For the `ordered` strategy: `main-first` tries accounts in `/accounts/order` order; `fallback-first` reverses that order. Default: `main-first`.
+
+### `/accounts/paid_credits`
+
+Allow runs to draw on credits held on a subscription account once every usable subscription account has used up its quota or is held back by routing's reserve. `true` or `false`. Default: `true`.
+
+### `/accounts/soft_quota_remaining_percent`
+
+Prefer accounts with at least this percentage of quota remaining, from 0 to 100. Default: none.
+
+### `/accounts/spend_budget_reset_at_ms`
+
+When the account spending limit resets, as milliseconds since the Unix epoch. Default: none, so the limit never resets on a schedule.
+
+### `/accounts/spend_budget_usd`
+
+Maximum account spending in US dollars, as a positive amount. Default: none, so there is no spending limit.
+
+### `/accounts/strategy`
+
+How to choose among available accounts:
+
+- `sticky` keeps each conversation on its account, and puts new conversations on the account with the most headroom.
+- `hybrid` keeps each conversation on its account, and puts new conversations on the account with the fewest runs in progress.
+- `round_robin` puts each run on the account with the fewest runs in progress, without keeping conversations on an account.
+- `ordered` always tries accounts in the order set by `/accounts/order` and `/accounts/ordered`, and never waits for a blocked account.
+
+Default: `sticky`.
+
+### `/accounts/unknown_reset_retry`
+
+How long to wait before trying an account again when its quota reset time is unknown, written like `900s`, `15m` or `1h`. Default: `900s`.
+
+### `/catalog`
+
+Settings for refreshing model information from the Model Catalog.
+
+### `/catalog/poll_ms`
+
+Time between Model Catalog refreshes, in milliseconds, at least 1. Default: `1800000` (30 minutes).
+
+### `/concurrency`
+
+Limits on how many requests run at once. Each limit map below is keyed by a name you choose. When several limits match a request, the most specific one wins whole: account, then model, then plan, then provider, then the limit published in the Model Catalog.
+
+### `/concurrency/accounts`
+
+Limits by account, keyed `provider/account ID`. Each entry has `limit` and optional `scope`. Default: empty.
+
+### `/concurrency/accounts/limit`
+
+Maximum simultaneous requests on this account: a whole number of at least 1, or `"none"` to remove the cap. Required in each entry.
+
+### `/concurrency/accounts/scope`
+
+How to count requests for this limit: `account` counts all requests on the account together; `account_model` counts each model on the account separately. Omit it to inherit the less specific setting.
+
+### `/concurrency/enforcement_enabled`
+
+Block requests over these limits (`true`), or only count them (`false`). Default: `false`.
+
+### `/concurrency/models`
+
+Limits by model, keyed `provider/model`. Each entry has `limit`. A model limit always counts that model separately on each account. Default: empty.
+
+### `/concurrency/models/limit`
+
+Maximum simultaneous requests on this model: a whole number of at least 1, or `"none"` to remove the cap. Required in each entry.
+
+### `/concurrency/plans`
+
+Limits by subscription plan, keyed `provider/plan`. Each entry has `limit` and optional `scope`. Default: empty.
+
+### `/concurrency/plans/limit`
+
+Maximum simultaneous requests on each account with this plan: a whole number of at least 1, or `"none"` to remove the cap. Required in each entry.
+
+### `/concurrency/plans/scope`
+
+`account` or `account_model`, as for `/concurrency/accounts/scope`. Omit it to inherit the less specific setting.
+
+### `/concurrency/providers`
+
+Limits by provider, keyed by provider ID. Each entry has `limit` and optional `scope`. Default: empty.
+
+### `/concurrency/providers/limit`
+
+Maximum simultaneous requests on each of this provider's accounts: a whole number of at least 1, or `"none"` to remove the cap. Required in each entry.
+
+### `/concurrency/providers/scope`
+
+`account` or `account_model`, as for `/concurrency/accounts/scope`. Omit it to inherit the less specific setting.
+
+### `/consecutive_terminal_failure_threshold`
+
+Number of failed sends in a row before routing temporarily avoids a route. The avoidance starts at ten minutes and doubles up to one hour. A whole number of at least 1. Default: `3`.
+
+### `/consumer_priorities`
+
+Scheduling priority by consumer name, as a map from consumer name to `interactive`, `blocking`, `worker` or `background`. The most specific dotted name wins, and these settings beat what a module declares for its consumers. Consumers without a declared or set priority are `worker`. Priorities change nothing while `/concurrency/enforcement_enabled` is off; with enforcement on, `interactive` consumers are never refused for a full concurrency limit. Default: empty.
+
+### `/consumers`
+
+Routing preferences by consumer name. A consumer is a named kind of caller, such as one kind of agent or one feature of a module; names are dotted, and a setting on a name also applies to the names below it. Each entry may contain the fields below. Default: empty.
+
+### `/consumers/below_bar`
+
+What to do when no model meets the request's quality target: decline the request (`refuse`) or use the best available model (`best_effort`). Applies to automatic choices only; a named model is unaffected. Default: depends on the consumer; most use `best_effort`.
+
+### `/consumers/context_tokens`
+
+Minimum context capacity in tokens that the chosen model must have. A whole number, 0 or more. Default: none.
+
+### `/consumers/eq`
+
+Minimum collaboration quality requested, from 0 to 100. Default: none, so the consumer's own request decides.
+
+### `/consumers/iq`
+
+Minimum reasoning quality requested, from 0 to 100. Default: none, so the consumer's own request decides.
+
+### `/consumers/ladder`
+
+Ordered list of models to try when `/consumers/mode` is `ladder`, each written as `provider/model` or `provider/model:variant`. Routing tries them in order and refuses when none can serve; it doesn't fall back to automatic choice. Entries here may be models that are otherwise only used when named. Default: none.
+
+### `/consumers/max_output_tokens`
+
+Minimum output capacity in tokens that the chosen model must have. A whole number, 0 or more. Default: none.
+
+### `/consumers/mode`
+
+How to choose a model: `demand` chooses one for each request from its quality needs; `ladder` follows `/consumers/ladder`. Default: none, so `demand` unless the consumer declares otherwise.
+
+### `/consumers/owner`
+
+The module responsible for this consumer. Omit it to use the owner the consumer declares.
+
+### `/consumers/pay_per_token`
+
+`true` limits this consumer to routes priced per token. Default: none (not limited).
+
+### `/consumers/pin`
+
+A model to prefer for this consumer, with fields `model` and `variant`.
+
+### `/consumers/pin/model`
+
+The model to prefer, written as `provider/model`. Required when `pin` is set.
+
+### `/consumers/pin/variant`
+
+An optional named variant of the model, such as a reasoning level. Omit it to use the model's usual variant.
+
+### `/consumers/projects`
+
+Model preferences for this consumer in particular projects, keyed by project ID. Default: empty.
+
+### `/consumers/projects/pin`
+
+In this project, prefer this model, written as `provider/model` or `provider/model:variant`. Remove the project entry to return to ordinary selection. Required in each entry.
+
+### `/consumers/runner`
+
+Name of the module you prefer to run this consumer's models.
+
+### `/consumers/runners`
+
+Replaces the global runner list (`/runners`) for this consumer and its dotted names, in order of preference. An empty list allows no runner. This setting can also be set in a workspace or project file. Each entry has the fields below.
+
+### `/consumers/runners/harness`
+
+Limit this entry to one of the runner's named execution environments.
+
+### `/consumers/runners/module`
+
+Name of the runner module. Required in each entry. In a workspace or project file, the module must also be in your global `/runners` list or be enrolled automatically.
+
+### `/consumers/runners/routes`
+
+The routes this runner may use, as `provider`, `provider/model` or `provider/model/variant`. Omit it to allow every route the runner supports.
+
+### `/consumers/runners/tool_capabilities`
+
+Tools this runner can provide, named by capability tags such as `code.read/v1`. Only your own settings file may set this. Default: empty.
+
+### `/consumers/runners/via_vault`
+
+`true` requires an available account credential from the Credential Vault before choosing this runner. Only your own settings file may set this. Default: `false`.
+
+### `/consumers/service_tier`
+
+Service speed to request for this consumer: `standard`, `fast` or `ultrafast`. A faster speed is used only where the plan and the runner support it; otherwise routing steps down to a slower one. Omit it to follow the broader routing policy. Can also be set in a workspace or project file.
+
+### `/consumers/service_tiers`
+
+Service speed for particular providers or models, as a map from a provider ID or model ID to `standard`, `fast` or `ultrafast`. Can also be set in a workspace or project file.
+
+### `/consumers/tool_capabilities`
+
+Tools the chosen runner must provide, as a list of capability tags. Default: none.
+
+### `/consumers/workload`
+
+Name of the kind of work this consumer does, used with the Model Catalog's per-workload advice (for example which reasoning level to use). Omit it when the consumer declares no workload. An unknown name is treated as none.
+
+### `/demand_exponent`
+
+How quickly the reasoning quality target rises as a request asks for more. The target is the strongest available model's score times (demand ÷ 100) raised to this power. A number greater than 0. Default: `0.35`.
+
+### `/head_agents`
+
+Names of the agents you talk to directly that may use reserved subscription quota. Case is ignored. Default: empty.
+
+### `/min_best_effort_adequacy`
+
+Minimum fit, from 0 to 1, for choosing a fallback model when no model meets the quality target. Default: `0.6`.
+
+### `/models`
+
+Overrides by model, keyed `provider/model` or `provider/model/variant`. A field set here replaces the value from the Model Catalog; remove it and the catalog's value applies again. Every field is optional. Default: empty.
+
+### `/models/context_window_tokens`
+
+The model's context window in tokens. A number greater than 0. Omit it to use the catalog's size.
+
+### `/models/cost_per_mtok_out`
+
+Price in US dollars per million output tokens, 0 or more. Omit it to use the catalog's price.
+
+### `/models/elo`
+
+The model's reasoning score. A number greater than 0. Omit it to use the catalog's score.
+
+### `/models/eq`
+
+The model's collaboration score. A number greater than 0. Omit it to use the catalog's score.
+
+### `/models/not_for`
+
+Consumers that may not use this model, with their dotted names. Omit it to inherit the broader block list.
+
+### `/models/only_for`
+
+Consumers that alone may use this model, with their dotted names. Omit it to inherit the broader allow list.
+
+### `/models/output_tokens_per_second`
+
+Generation speed in output tokens per second, 0 or more. Omit it to use the measured or catalog speed.
+
+### `/models/pin_only`
+
+`true` makes routing use this model only when a caller names it; `false` lets routing choose it automatically, including a pay-per-use model. Omit it to follow the provider's setting or the billing rule. A model's value overrides its provider's.
+
+### `/models/pin_only_for`
+
+Consumers, with their dotted names, for which this model is used only when named.
+
+### `/models/service_tier`
+
+Service speed to request for this model: `standard`, `fast` or `ultrafast`. Omit it to follow the broader routing policy.
+
+### `/models/speed_multiplier`
+
+Multiplies the speed used to compare this model with others. A number greater than 0 and at most 2.
+
+### `/models/subscription`
+
+`true` treats this model as covered by a flat-rate subscription, so routing may choose it automatically. `false` leaves the account's billing information in charge. Omit it to follow the provider and the account's billing information.
+
+### `/models/subscription_multiplier`
+
+Ignored. Set `/providers/subscription_multiplier` instead.
+
+### `/models/vision`
+
+Whether the model can read images. Omit it to use the catalog's answer.
+
+### `/overqualification`
+
+How much to discourage using a stronger model than a request needs. In `additive` mode (the default) routing adds a penalty that you tune with `threshold`, `doubling` and `base`. In `cost_scaled` mode it instead multiplies a model's cost by a built-in curve: the further the model's quality exceeds the target, the larger the multiplier, from 1 up to 20. In `cost_scaled` mode, `threshold`, `doubling` and `base` are refused.
+
+### `/overqualification/base`
+
+Starting penalty before it grows with excess reasoning quality. Additive mode only; 0 or more, and 0 turns the penalty off. Default in additive mode: `0.05`.
+
+### `/overqualification/doubling`
+
+Extra reasoning score that doubles the penalty. Additive mode only; a number greater than 0. Default in additive mode: `10`.
+
+### `/overqualification/mode`
+
+`additive` adds a penalty on a fixed scale; `cost_scaled` multiplies the estimated cost. Default: `additive`.
+
+### `/overqualification/threshold`
+
+How far a model's reasoning score may exceed the target before the penalty starts. Additive mode only; 0 or more. Default in additive mode: `40`.
+
+### `/panels`
+
+How many models to choose, and how to rank them, for each kind of panel. A panel asks several models the same question. Each panel kind below is optional; omit it to use that kind's built-in policy. A panel can seat at most 8 models.
+
+### `/panels/audit`
+
+Model selection for audit panels, with the fields below. Omit it to use the built-in audit policy.
+
+### `/panels/audit/by`
+
+Rank the leading models by reasoning quality (`iq`), collaboration quality (`eq`) or cost (`cost`). Required when `/panels/audit` is set.
+
+### `/panels/audit/extra`
+
+Number of additional models to add after the leading ones, from 0 to 8 minus `top_k`. Default: `0`.
+
+### `/panels/audit/extra_by`
+
+How to choose the additional models: `random`, `iq`, `eq` or `cost`. Required when `extra` is above 0.
+
+### `/panels/audit/floor`
+
+Minimum quality score for a seat on the panel, from 0 to 100. Omit it to use the request's quality rules.
+
+### `/panels/audit/top_k`
+
+Number of leading models to select, from 1 to 8. Required when `/panels/audit` is set.
+
+### `/panels/design_review`
+
+Model selection for design review panels, with the fields below. Omit it to use the built-in design review policy.
+
+### `/panels/design_review/by`
+
+Rank the leading models by reasoning quality (`iq`), collaboration quality (`eq`) or cost (`cost`). Required when `/panels/design_review` is set.
+
+### `/panels/design_review/extra`
+
+Number of additional models to add after the leading ones, from 0 to 8 minus `top_k`. Default: `0`.
+
+### `/panels/design_review/extra_by`
+
+How to choose the additional models: `random`, `iq`, `eq` or `cost`. Required when `extra` is above 0.
+
+### `/panels/design_review/floor`
+
+Minimum quality score for a seat on the panel, from 0 to 100. Omit it to use the request's quality rules.
+
+### `/panels/design_review/top_k`
+
+Number of leading models to select, from 1 to 8. Required when `/panels/design_review` is set.
+
+### `/panels/diagnose`
+
+Model selection for diagnosis panels, with the fields below. Omit it to use the built-in diagnosis policy.
+
+### `/panels/diagnose/by`
+
+Rank the leading models by reasoning quality (`iq`), collaboration quality (`eq`) or cost (`cost`). Required when `/panels/diagnose` is set.
+
+### `/panels/diagnose/extra`
+
+Number of additional models to add after the leading ones, from 0 to 8 minus `top_k`. Default: `0`.
+
+### `/panels/diagnose/extra_by`
+
+How to choose the additional models: `random`, `iq`, `eq` or `cost`. Required when `extra` is above 0.
+
+### `/panels/diagnose/floor`
+
+Minimum quality score for a seat on the panel, from 0 to 100. Omit it to use the request's quality rules.
+
+### `/panels/diagnose/top_k`
+
+Number of leading models to select, from 1 to 8. Required when `/panels/diagnose` is set.
+
+### `/panels/evaluate`
+
+Model selection for evaluation panels, with the fields below. Omit it to use the built-in evaluation policy.
+
+### `/panels/evaluate/by`
+
+Rank the leading models by reasoning quality (`iq`), collaboration quality (`eq`) or cost (`cost`). Required when `/panels/evaluate` is set.
+
+### `/panels/evaluate/extra`
+
+Number of additional models to add after the leading ones, from 0 to 8 minus `top_k`. Default: `0`.
+
+### `/panels/evaluate/extra_by`
+
+How to choose the additional models: `random`, `iq`, `eq` or `cost`. Required when `extra` is above 0.
+
+### `/panels/evaluate/floor`
+
+Minimum quality score for a seat on the panel, from 0 to 100. Omit it to use the request's quality rules.
+
+### `/panels/evaluate/top_k`
+
+Number of leading models to select, from 1 to 8. Required when `/panels/evaluate` is set.
+
+### `/panels/explain`
+
+Model selection for explanation panels, with the fields below. Omit it to use the built-in explanation policy.
+
+### `/panels/explain/by`
+
+Rank the leading models by reasoning quality (`iq`), collaboration quality (`eq`) or cost (`cost`). Required when `/panels/explain` is set.
+
+### `/panels/explain/extra`
+
+Number of additional models to add after the leading ones, from 0 to 8 minus `top_k`. Default: `0`.
+
+### `/panels/explain/extra_by`
+
+How to choose the additional models: `random`, `iq`, `eq` or `cost`. Required when `extra` is above 0.
+
+### `/panels/explain/floor`
+
+Minimum quality score for a seat on the panel, from 0 to 100. Omit it to use the request's quality rules.
+
+### `/panels/explain/top_k`
+
+Number of leading models to select, from 1 to 8. Required when `/panels/explain` is set.
+
+### `/panels/lab`
+
+Model selection for lab panels, with the fields below. Omit it to use the built-in lab policy.
+
+### `/panels/lab/by`
+
+Rank the leading models by reasoning quality (`iq`), collaboration quality (`eq`) or cost (`cost`). Required when `/panels/lab` is set.
+
+### `/panels/lab/extra`
+
+Number of additional models to add after the leading ones, from 0 to 8 minus `top_k`. Default: `0`.
+
+### `/panels/lab/extra_by`
+
+How to choose the additional models: `random`, `iq`, `eq` or `cost`. Required when `extra` is above 0.
+
+### `/panels/lab/floor`
+
+Minimum quality score for a seat on the panel, from 0 to 100. Omit it to use the request's quality rules.
+
+### `/panels/lab/top_k`
+
+Number of leading models to select, from 1 to 8. Required when `/panels/lab` is set.
+
+### `/panels/spec`
+
+Model selection for specification panels, with the fields below. Omit it to use the built-in specification policy.
+
+### `/panels/spec/by`
+
+Rank the leading models by reasoning quality (`iq`), collaboration quality (`eq`) or cost (`cost`). Required when `/panels/spec` is set.
+
+### `/panels/spec/extra`
+
+Number of additional models to add after the leading ones, from 0 to 8 minus `top_k`. Default: `0`.
+
+### `/panels/spec/extra_by`
+
+How to choose the additional models: `random`, `iq`, `eq` or `cost`. Required when `extra` is above 0.
+
+### `/panels/spec/floor`
+
+Minimum quality score for a seat on the panel, from 0 to 100. Omit it to use the request's quality rules.
+
+### `/panels/spec/top_k`
+
+Number of leading models to select, from 1 to 8. Required when `/panels/spec` is set.
+
+### `/pin_origin_callers`
+
+The callers allowed to mark a model choice as made by you, each written as the caller's full identity as the CortexKit daemon reports it. A choice marked this way is treated as your own pick rather than an automatic one. An empty list allows nobody. Default: Agent Coordination only.
+
+### `/providers`
+
+Routing and account settings by provider, keyed by provider ID. Each entry may contain the fields below. Default: empty.
+
+### `/providers/accounts`
+
+Account selection and spending rules for this provider, overriding `/accounts`. Each field below works like the field of the same name under `/accounts`; a field you leave out keeps the `/accounts` value.
+
+### `/providers/accounts/floors`
+
+This provider's minimum remaining quota for individual quota pools, replacing `/accounts/floors`. Each entry has the fields below.
+
+### `/providers/accounts/floors/model`
+
+The model this floor applies to. Omit it to apply the floor to every model using the pool.
+
+### `/providers/accounts/floors/pool`
+
+Name of the quota pool. Give a pool name, a window length, or both.
+
+### `/providers/accounts/floors/remaining_percent`
+
+Minimum quota that must remain in the pool, from 0 to 100 percent. Required in each entry.
+
+### `/providers/accounts/floors/window_minutes`
+
+Length of the quota window in minutes (0 or more). Give a window length, a pool name, or both.
+
+### `/providers/accounts/hold_when_reset_within`
+
+Wait for one of this provider's accounts only if its quota resets within this time, written like `30m`. Omit it to use `/accounts/hold_when_reset_within`.
+
+### `/providers/accounts/max_hold`
+
+Longest time a request may wait for one of this provider's accounts, written like `3600s`, `60m` or `1h`. Omit it to use `/accounts/max_hold`.
+
+### `/providers/accounts/metered_fallback`
+
+Allow this provider to use a pay-per-token account when its subscription accounts are unavailable. `true` or `false`. Default: `false`.
+
+### `/providers/accounts/order`
+
+This provider's preferred account order, as a list of account IDs. Omit it to use `/accounts/order`.
+
+### `/providers/accounts/ordered`
+
+`main-first` or `fallback-first`, as for `/accounts/ordered`. Omit it to use the `/accounts` value.
+
+### `/providers/accounts/paid_credits`
+
+Allow this provider's runs to draw on subscription account credits, as for `/accounts/paid_credits`. Omit it to use the `/accounts` value.
+
+### `/providers/accounts/soft_quota_remaining_percent`
+
+Prefer this provider's accounts with at least this percentage of quota remaining, from 0 to 100. Omit it to use the `/accounts` value.
+
+### `/providers/accounts/spend_budget_reset_at_ms`
+
+When this provider's account spending limit resets, as milliseconds since the Unix epoch. Omit it to use the `/accounts` value.
+
+### `/providers/accounts/spend_budget_usd`
+
+Maximum spending in US dollars for this provider's accounts, as a positive amount. Omit it to use the `/accounts` value.
+
+### `/providers/accounts/strategy`
+
+`sticky`, `round_robin`, `hybrid` or `ordered`, as described under `/accounts/strategy`. Omit it to use the `/accounts` value.
+
+### `/providers/accounts/unknown_reset_retry`
+
+How long to wait before trying one of this provider's accounts again when its reset time is unknown, written like `15m`. Omit it to use the `/accounts` value.
+
+### `/providers/banked_resets`
+
+How saved quota resets (offered by some plans to refill a weekly window) affect pricing. `emergency` counts one only when an account is nearly out of weekly quota; `capacity` counts every unexpired saved reset as an extra weekly window. This changes how routing prices the provider, not when an account can serve: an account at its limit still waits until you apply the reset. Default: `emergency`.
+
+### `/providers/keep_free_percent`
+
+Percentage of each account's weekly quota to keep free for the sessions you talk to directly, from 0 to 100. Background workers can't use that share; your own sessions can. Workers are also refused when an account's quota reading is missing and this is above 0. Default: `0`.
+
+### `/providers/models`
+
+The models this provider may serve. Omit it to allow every model the provider offers.
+
+### `/providers/not_for`
+
+Consumers that may not use this provider, with their dotted names. Omit it to inherit the broader block list.
+
+### `/providers/only_for`
+
+Consumers that alone may use this provider, with their dotted names. Omit it to inherit the broader allow list.
+
+### `/providers/pin_only`
+
+`true` makes routing use this provider's models only when a caller names them; `false` lets routing choose them automatically, including pay-per-use billing. Omit it to follow the billing rule: pay-per-use providers are used only when named, subscriptions automatically.
+
+### `/providers/pin_only_for`
+
+Consumers, with their dotted names, for which this provider's models are used only when named.
+
+### `/providers/prompt_cache`
+
+Allow this provider to use cached prompts when available. Default: `true`.
+
+### `/providers/service_tier`
+
+Service speed to request for this provider: `standard`, `fast` or `ultrafast`. Omit it to follow the broader routing policy.
+
+### `/providers/subscription`
+
+`true` treats this provider as a flat-rate subscription, so routing may choose its models automatically; it doesn't override an explicit `pin_only: true`. Omit it to use the account's billing information.
+
+### `/providers/subscription_multiplier`
+
+Divide the estimated cost of using this provider's subscription by this number, greater than 0. Used when the Spending Tracker has no current measured value for the plan. Takes precedence over `/subscription_multipliers`.
+
+### `/quota_model_pools`
+
+Additional quota pools that apply only to models whose names start with a given prefix, for plans that give some models their own quota. A list of entries with the fields below. Default: empty.
+
+### `/quota_model_pools/model_prefix`
+
+Beginning of the model name this pool applies to. Required in each entry.
+
+### `/quota_model_pools/pool`
+
+Name of the additional quota pool used by matching models. Required in each entry.
+
+### `/retention`
+
+How long routing keeps its history, in whole days, and how much scoring detail it keeps. Routing rereads these values every minute. A value that isn't a whole number keeps its default, and a value below its minimum is raised to the minimum, each with a warning, so a bad value here never rejects the rest of the file.
+
+### `/retention/account_observation_days`
+
+Days to keep reports from model runners. At least 1. Default: `7`.
+
+### `/retention/account_selection_days`
+
+Days to keep account selections after their last activity. At least 7. Default: `30`.
+
+### `/retention/model_route_decisions_days`
+
+Days to keep the summary of each routing decision. At least 1. Default: `30`.
+
+### `/retention/model_route_decisions_full_detail_days`
+
+Days to keep the full scores and quota details of each routing decision. After that, routing keeps the summary and the chosen route's detail. At least 1. Default: `2`.
+
+### `/retention/model_route_decisions_full_detail_sample_one_in`
+
+Keep full scoring detail for one decision in this many for as long as its summary is kept. `0` keeps no long-term samples. Default: `20`.
+
+### `/retention/model_route_usage_days`
+
+Days to keep usage records for individual requests. At least 7. Default: `30`.
+
+### `/runners`
+
+The modules that can run models, in order of preference. Among the runners that can serve the chosen route, routing names the first one listed. CortexKit's own runners are enrolled automatically; third-party runners must be listed here. Each entry has the fields below. Default: empty.
+
+### `/runners/harness`
+
+Limit this entry to one of the runner's named execution environments.
+
+### `/runners/module`
+
+Name of the runner module. Required in each entry.
+
+### `/runners/routes`
+
+The routes this runner may use, as `provider`, `provider/model` or `provider/model/variant`. Omit it to allow every route the runner supports.
+
+### `/runners/tool_capabilities`
+
+Tools this runner can provide, named by capability tags such as `code.read/v1`. Default: empty.
+
+### `/runners/via_vault`
+
+`true` requires an available account credential from the Credential Vault before choosing this runner. Default: `false`.
+
+### `/subscription_multipliers`
+
+Divide estimated subscription costs by these numbers, as a map from provider ID to a number greater than 0. A provider's own `/providers/subscription_multiplier` takes precedence. Default: empty.
+
+## Commands
+
+Routing adds no commands to `ck`. Its program, `ck-striatum`, has these one-off modes for checking it by hand:
+
+- `ck-striatum --check-config` checks your routing settings file without starting routing, and prints the file's path and a short summary.
+- `ck-striatum --print-config-schema` prints the settings schema as JSON.
+- `ck-striatum --print-manifest` prints the module's manifest as JSON.
+- `ck-striatum config-convert <input> <output>` converts a settings file written in an older format to the current one, checks the result, and writes it to `<output>`.
+
+## Troubleshooting
+
+`ck doctor` checks that its program is installed and that it runs healthy. Run `ck health striatum` for detail. Routing reports itself degraded, with the reason, when:
+
+- its pricing information hasn't loaded yet ("routing pricing not ready");
+- its quota readings have gone stale ("quota snapshot stale"); routing then treats quota as unknown;
+- it skipped login entries from the Credential Vault that it couldn't read, or is working without a current list of logins.
+
+The health details also show whether the Model Catalog has been reached, how many logins routing knows, and when quota was last refreshed.
+
+**When another module is down.**
+
+- **Model Catalog:** routing keeps the models it already knows and retries. Until the first catalog has loaded, model pickers get a "not ready, try again" answer.
+- **Credential Vault:** routing keeps the last list of logins it saw, restored from its store after a restart. Before it has any list, account requests get a "try again in 3 seconds" answer.
+- **Usage Limits:** a missing quota reading doesn't count as an exhausted account, so routing keeps serving without quota information. Readings older than 15 minutes stop counting. If `/providers/keep_free_percent` is above 0, workers are refused on accounts with no reading.
+- **Spending Tracker:** routing prices subscriptions with `/providers/subscription_multiplier` or `/subscription_multipliers` instead, or with a value of 1 when neither is set.
+
+**Common problems.**
+
+- **A pay-per-use model is never chosen.** Models billed per token are used only when named. Set `pin_only: false` on the model or provider, or name the model in the request.
+- **A new model is never chosen automatically.** Routing chooses a model automatically only once it has a quality score from the Model Catalog or from `/models/elo`. Models the catalog marks as deprecated are refused.
+- **A model or provider is skipped for a while.** After `/consecutive_terminal_failure_threshold` failed sends in a row, routing avoids the route for ten minutes, doubling up to one hour. A successful run resets the count.
+- **A conversation stays on a nearly full account.** This is intended: routing moves a conversation only when the provider refuses the account for a limit, to keep its prompt cache. Use `/accounts/floors` or `/accounts/soft_quota_remaining_percent` to steer new conversations away from accounts earlier.
+- **A workspace or project settings file has no effect.** Those files may set only `/consumers/runners`, `/consumers/service_tier` and `/consumers/service_tiers`. The CortexKit daemon refuses a file that sets anything else; `ck config status` shows the refusal.
+- **Your settings file is rejected.** Run `ck-striatum --check-config` to see what is wrong with it.
+- **More detail in the logs.** Routing writes warnings and errors to its error output. Set `STRIATUM_LOG` (or `RUST_LOG`) to a level such as `info` or `debug` for more.

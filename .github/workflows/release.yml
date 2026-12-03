@@ -199,7 +199,7 @@ jobs:
           path: built-assets
           merge-multiple: true
 
-      - name: Verify inventory, checksums and manifest inputs
+      - name: Verify inventory, checksums and manifest inputs, and attach the module page
         shell: bash
         env:
           RELEASE_REVISION: ${{ needs.verify.outputs.revision }}
@@ -208,7 +208,8 @@ jobs:
           if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
             flags+=(--dry-run)
           fi
-          python3 scripts/release/assets.py assemble built-assets release-assets "$RELEASE_REVISION" "${flags[@]}"
+          python3 scripts/release/assets.py assemble built-assets release-assets "$RELEASE_REVISION" \
+            --page docs/module/striatum.md "${flags[@]}"
 
       - uses: actions/upload-artifact@v4
         with:

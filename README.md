@@ -122,7 +122,9 @@ test the module.
 `linux-arm64`, `windows-x64` and `windows-arm64`. Each archive contains the `ck-striatum` binary
 (`ck-striatum.exe` on Windows); the macOS binaries are signed with Developer ID
 and notarized. Each release also includes a `release-manifest.json` with the
-build's Git revision and the minimum supported core version. A release is only
+build's Git revision and the minimum supported core version, and the module's
+public documentation page as `module-striatum.md` with its own
+`module-striatum.md.sha256` sidecar. A release is only
 published from a commit whose test suite passed natively on all five targets.
 
 Download the ZIP and its `.zip.sha256` sidecar to the same directory, then verify
