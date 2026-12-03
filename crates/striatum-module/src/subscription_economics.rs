@@ -25,9 +25,8 @@ use striatum_core::{
     model_facts::{make_capacity_key, RoutePricing},
     model_router::ModelRouteStateSnapshot,
     subscription::{
-        free_before_reset::{AccountWindows, PreviewPool},
-        MeasuredValue, PlanMeasurements, QuotaAccount, QuotaConstraint, SubscriptionPlan,
-        SubscriptionPool, DEFAULT_PLAN_FEE_USD,
+        free_before_reset::AccountWindows, MeasuredValue, PlanMeasurements, QuotaAccount,
+        QuotaConstraint, SubscriptionPlan, SubscriptionPool, DEFAULT_PLAN_FEE_USD,
     },
     ModelFact,
 };
@@ -36,7 +35,6 @@ use striatum_core::{
 struct EconomicsCache {
     pools: HashMap<String, SubscriptionPool>,
     plan_values: HashMap<String, ProviderValues>,
-    recent_pace: HashMap<String, Arc<Vec<Vec<AccountWindows>>>>,
     unpriced_tiers: BTreeSet<String>,
     refreshed_at_ms: i64,
 }
@@ -648,15 +646,21 @@ fn build_accounts(
         }
     }
     for ((provider, _), build) in plans {
-        let plans = &mut out.pools.get_mut(&provider).unwrap().plans;
+        let pool = out.pools.get_mut(&provider).unwrap();
         if let Some(values) = build.values {
             out.plan_values
                 .entry(provider.clone())
                 .or_default()
-                .insert(plans.len(), values);
+                .insert(pool.plans.len(), values);
         }
-        plans.push(build.plan);
-        Arc::make_mut(out.recent_pace.entry(provider).or_default()).push(build.pace);
+        pool.plans.push(build.plan);
+        Arc::make_mut(
+            &mut pool
+                .free_before_reset
+                .get_or_insert_with(Default::default)
+                .plans,
+        )
+        .push(build.pace);
     }
     out
 }
@@ -898,38 +902,6 @@ fn overlay_economics(
     );
 }
 
-pub(crate) fn overlay_free_before_reset(
-    snapshot: &mut ModelRouteStateSnapshot,
-    facts: &[ModelFact],
-    now: i64,
-    pricing: &RoutePricing,
-) {
-    let economics = cache()
-        .lock()
-        .map(|c| Arc::clone(&c.economics))
-        .unwrap_or_default();
-    let mut pools = economics.pools.clone();
-    for fact in facts {
-        let pool = pools
-            .entry(fact.provider_id.clone())
-            .or_insert_with(|| SubscriptionPool {
-                provider: fact.provider_id.clone(),
-                ..Default::default()
-            });
-        if pool.free_before_reset.is_none() {
-            pool.free_before_reset = Some(PreviewPool {
-                plans: economics
-                    .recent_pace
-                    .get(&fact.provider_id)
-                    .cloned()
-                    .unwrap_or_default(),
-                scope: None,
-            });
-        }
-    }
-    overlay_pools_with_values(pools, &economics.plan_values, snapshot, facts, now, pricing);
-}
-
 #[cfg(test)]
 pub(crate) fn test_account_pools(
     state: &AccountQuotaState,
@@ -970,19 +942,8 @@ pub(crate) fn test_pools_with_recent_pace(
     mut others: HashMap<String, SubscriptionPool>,
     now: i64,
 ) -> impl Drop {
-    struct Restore(Arc<EconomicsCache>);
-    impl Drop for Restore {
-        fn drop(&mut self) {
-            cache().lock().unwrap().economics = self.0.clone();
-        }
-    }
-    let mut economics = build(state, &Value::Null, &Value::Null, now);
-    others.extend(economics.pools);
-    economics.pools = others;
-    Restore(std::mem::replace(
-        &mut cache().lock().unwrap().economics,
-        Arc::new(economics),
-    ))
+    others.extend(test_account_pools(state, &Value::Null, now));
+    test_pools(others)
 }
 
 #[cfg(test)]
@@ -1110,9 +1071,9 @@ fn pool_for_scope(pool: &Arc<SubscriptionPool>, family: &'static str) -> Arc<Sub
     // Keep the provider budget shared. Only models that use the same scope
     // share this narrower projection of its accounts and window pressure.
     let mut scoped = (**pool).clone();
-    if let Some(preview) = &mut scoped.free_before_reset {
-        // The same catalog scope decides which of the sidecar's windows bind.
-        preview.scope = Some(family);
+    if let Some(pace) = &mut scoped.free_before_reset {
+        // The same catalog scope selects the pace readings for these windows.
+        pace.scope = Some(family);
     }
     for account in scoped.plans.iter_mut().flat_map(|plan| &mut plan.accounts) {
         for (scope, window) in std::mem::take(&mut account.scoped_windows) {

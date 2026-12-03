@@ -35,6 +35,7 @@ use crate::routing_config::{
 use crate::slot_saturation::{
     pick_unsaturated, ConcurrencySlots, SlotSaturation, REASON_PROVIDER_SATURATED,
 };
+use crate::subscription::free_before_reset::{FreeResetKey, ResetProjection};
 use crate::task_profile::{TaskProfile, TokenVector};
 use crate::usage_facts::{use_basket_permitted, CLASS_PRODUCER, COUNTERS_PRODUCER};
 
@@ -1279,6 +1280,7 @@ pub(crate) fn compute_objective(
     is_subscription: bool,
     basis: CostBasis<'_>,
     head: bool,
+    allow_free_before_reset: bool,
 ) -> (ObjectiveBreakdown, Vec<String>) {
     if let CostBasis::TaskProfile {
         profile,
@@ -1292,6 +1294,7 @@ pub(crate) fn compute_objective(
             profile,
             omit_cache_write,
             head,
+            allow_free_before_reset,
         );
     }
     let mut notes: Vec<String> = Vec::new();
@@ -1416,11 +1419,12 @@ pub(crate) fn compute_objective(
                 CostBasis::TaskProfile { .. } => unreachable!("task profiles were priced above"),
             };
             if let Some(list_usd) = list_usd {
-                if let Some(mut pricing) = pool.price(
+                if let Some(mut pricing) = pool.price_with_reset_rule(
                     list_usd,
                     route.fact.subscription_multiplier,
                     pool.keep_free_percent,
                     head,
+                    allow_free_before_reset,
                 ) {
                     if matches!(basis, CostBasis::OutputOnly) {
                         pricing.price_unit = "million output tokens";
@@ -1490,6 +1494,7 @@ fn compute_profile_objective(
     profile: &TaskProfile,
     omit_cache_write: bool,
     head: bool,
+    allow_free_before_reset: bool,
 ) -> (ObjectiveBreakdown, Vec<String>) {
     let (list_cost_usd, omitted_dimensions, unpriced_dimensions) =
         profile_list_price(&route.fact, profile.tokens, omit_cache_write);
@@ -1499,11 +1504,12 @@ fn compute_profile_objective(
     let pool = runtime.subscription_pool.as_deref().unwrap_or(&empty_pool);
     let pricing = if is_subscription {
         list_cost_usd.and_then(|list| {
-            pool.price(
+            pool.price_with_reset_rule(
                 list,
                 route.fact.subscription_multiplier,
                 pool.keep_free_percent,
                 head,
+                allow_free_before_reset,
             )
         })
     } else {
@@ -1854,12 +1860,12 @@ fn apply_overqualification(
     if term <= 0.0 {
         return;
     }
-    // An additive surcharge would make an approved zero price nonzero before
+    // An additive surcharge would make a zero price nonzero before
     // the reset tie-break. Quality has already decided which routes qualify.
     if objective
         .subscription_pricing
         .as_ref()
-        .is_some_and(|price| price.free_reset_ms().is_some())
+        .is_some_and(|price| price.free_reset_key().is_some())
     {
         return;
     }
@@ -1973,8 +1979,7 @@ pub struct RouteEvaluation {
 #[derive(Debug, serde::Serialize)]
 pub struct EvaluatedRoute {
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub free_before_reset_preview:
-        Option<Box<crate::subscription::free_before_reset::PricePreview>>,
+    pub free_before_reset: Option<Box<ResetProjection>>,
     pub route: String,
     pub fit: BTreeMap<ModelMetric, MetricFit>,
     pub adequacy: f64,
@@ -2310,8 +2315,15 @@ fn admit_and_price_shortlist(
             } else {
                 cached_read_term
             };
-            let (mut breakdown, mut notes) =
-                compute_objective(&a.route, &a.runtime, is_sub, basis, input.target_is_head);
+            let (mut breakdown, mut notes) = compute_objective(
+                &a.route,
+                &a.runtime,
+                is_sub,
+                basis,
+                input.target_is_head,
+                // Expiring quota must not change which below-bar route wins.
+                !best_effort,
+            );
             if !use_profiles {
                 record_cold_start_pricing(&mut breakdown, &a.route.fact, basis, is_sub);
             }
@@ -2338,29 +2350,15 @@ fn admit_and_price_shortlist(
             .filter_map(|s| {
                 let a = &admissible[s.idx];
                 a.adequacy.clears_adequacy_floor().then(|| EvaluatedRoute {
-                    free_before_reset_preview: s
+                    free_before_reset: s
                         .objective
                         .subscription_pricing
                         .as_ref()
-                        .and_then(|p| p.free_before_reset.clone())
-                        .or_else(|| {
-                            (s.objective.subscription_covered
-                                && a.runtime
-                                    .subscription_pool
-                                    .as_ref()
-                                    .is_some_and(|pool| pool.free_before_reset.is_some()))
-                            .then(|| {
-                                let price = s.objective.task_pricing.as_ref();
-                                Box::new(crate::subscription::free_before_reset::PricePreview {
-                                    final_cost_usd: price.and_then(|p| p.final_cost_usd),
-                                    pressure: price.map(|p| p.pressure),
-                                    weekly_pressure: price.and_then(|p| p.weekly_pressure),
-                                    short_window_pressure: price
-                                        .and_then(|p| p.short_window_pressure),
-                                    ..Default::default()
-                                })
-                            })
-                        }),
+                        .and_then(|p| p.free_before_reset.as_ref())
+                        .filter(|reset| {
+                            reset.window.is_some() || !reset.binding_short_windows.is_empty()
+                        })
+                        .cloned(),
                     route: a.route.route_key.clone(),
                     fit: a.adequacy.metrics.clone(),
                     adequacy: a.adequacy.adequacy,
@@ -2639,17 +2637,13 @@ pub fn evaluate_model_route_with_concurrency(
                     return std::cmp::Ordering::Equal;
                 }
                 let free_key = |index: usize| {
-                    let price = scored[index].objective.subscription_pricing.as_ref()?;
-                    Some((price.free_reset_ms()?, price.list_cost_usd))
+                    scored[index]
+                        .objective
+                        .subscription_pricing
+                        .as_ref()?
+                        .free_reset_key()
                 };
-                match (free_key(a), free_key(b)) {
-                    (Some((reset_a, list_a)), Some((reset_b, list_b))) => reset_a
-                        .cmp(&reset_b)
-                        .then_with(|| list_a.total_cmp(&list_b)),
-                    (Some(_), None) => std::cmp::Ordering::Less,
-                    (None, Some(_)) => std::cmp::Ordering::Greater,
-                    (None, None) => std::cmp::Ordering::Equal,
-                }
+                FreeResetKey::compare(free_key(a), free_key(b))
             })
         });
         positions
@@ -3493,6 +3487,7 @@ mod task_profile_pricing_tests {
                 omit_cache_write: false,
             },
             false,
+            true,
         );
         let pricing = objective.task_pricing.unwrap();
         close(pricing.list_cost_usd.unwrap(), 1.0);
@@ -3599,6 +3594,7 @@ mod task_profile_pricing_tests {
                     omit_cache_write: false,
                 },
                 head,
+                true,
             );
             let pricing = objective.task_pricing.as_ref().unwrap();
             close(pricing.list_cost_usd.unwrap(), 0.84);

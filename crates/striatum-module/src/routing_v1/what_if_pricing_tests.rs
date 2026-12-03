@@ -606,7 +606,7 @@ fn kimi_join_ignores_another_credential() {
 }
 
 #[tokio::test]
-async fn free_before_reset_preview_prices_kimis_expiring_week_at_zero() {
+async fn live_route_select_and_what_if_price_kimis_expiring_week_at_zero() {
     let _clock = crate::InjectedClock::set(KIMI_NOW as u64);
     let (harness, scenario, fixture) = setup(false);
     let listing = install_key_only_kimi(&harness);
@@ -650,33 +650,28 @@ async fn free_before_reset_preview_prices_kimis_expiring_week_at_zero() {
             )
             .unwrap()
     };
-    let before_preview = live_score().await;
+    let before_sweep = live_score().await;
+    let score: Value = serde_json::from_str(&before_sweep).unwrap();
+    assert_eq!(score["objective"]["taskPricing"]["finalCostUsd"], 0.0);
     let operator = operator(&harness).await;
     let answer = operator
         .what_if_with_profiles(
-            &json!({"consumer":"prefrontal.mason","iqs":[50],"free_before_reset_preview":true}),
+            &json!({"consumer":"prefrontal.mason","iqs":[50]}),
             &kimi_lookup("prefrontal.mason", &fixture),
         )
         .await
-        .expect("opt-in free-before-reset comparison");
+        .unwrap();
     let kimi = answer["results"][0]["adequate"]
         .as_array()
         .unwrap()
         .iter()
         .find(|row| row["route"] == KIMI_ROUTE)
         .unwrap();
-    assert!(kimi["task_pricing"]["finalCostUsd"].as_f64().unwrap() > 0.0);
-    assert_eq!(kimi["free_before_reset_preview"]["free_before_reset"], true);
-    assert_eq!(kimi["free_before_reset_preview"]["final_cost_usd"], 0.0);
-    assert_eq!(
-        kimi["free_before_reset_preview"]["pace_points_per_hour"],
-        1.0
-    );
-    assert_eq!(
-        answer["results"][0]["free_before_reset_pick"]["route"],
-        KIMI_ROUTE
-    );
-    assert_eq!(live_score().await.as_bytes(), before_preview.as_bytes());
+    assert_eq!(kimi["task_pricing"]["finalCostUsd"], 0.0);
+    assert_eq!(kimi["free_before_reset"]["free_before_reset"], true);
+    assert_eq!(kimi["free_before_reset"]["pace_points_per_hour"], 1.0);
+    assert_eq!(answer["results"][0]["pick"]["route"], KIMI_ROUTE);
+    assert_eq!(live_score().await.as_bytes(), before_sweep.as_bytes());
 }
 
 #[tokio::test]
