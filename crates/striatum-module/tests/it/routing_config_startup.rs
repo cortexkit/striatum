@@ -473,7 +473,8 @@ fn check_config_binary_prints_five_anonymous_count_lines_offline() {
 #[test]
 fn check_config_binary_reads_the_store_in_windows_data_home_without_home() {
     let home = Home::new();
-    let appdata = home.0.join("Test AppData");
+    let local_appdata = home.0.join("Test Local AppData");
+    let roaming_appdata = home.0.join("Test Roaming AppData");
     let profile = home.0.join("Test User Profile");
     let override_home = home.0.join("Test XDG Data");
     let seed = |data: &Path, count| {
@@ -487,19 +488,25 @@ fn check_config_binary_reads_the_store_in_windows_data_home_without_home() {
                 .unwrap();
         }
     };
-    seed(&appdata, 1);
-    seed(&profile.join("AppData").join("Roaming"), 2);
+    seed(&local_appdata, 1);
+    seed(&profile.join("AppData").join("Local"), 2);
     seed(&override_home, 3);
+    // Module data lives in local app data, like the daemon's; a store under
+    // the roaming APPDATA folder is never the default.
+    seed(&roaming_appdata, 4);
+    seed(&profile.join("AppData").join("Roaming"), 5);
 
-    let run = |appdata: Option<&Path>, xdg: Option<&Path>, count| {
+    let run = |local_appdata: Option<&Path>, xdg: Option<&Path>, count| {
         let mut command = home.command(true);
         command
             .env_remove("HOME")
             .env_remove("XDG_DATA_HOME")
+            .env_remove("LOCALAPPDATA")
+            .env("APPDATA", &roaming_appdata)
             .env("USERPROFILE", &profile)
             .arg("--check-config");
-        if let Some(appdata) = appdata {
-            command.env("APPDATA", appdata);
+        if let Some(local_appdata) = local_appdata {
+            command.env("LOCALAPPDATA", local_appdata);
         }
         if let Some(xdg) = xdg {
             command.env("XDG_DATA_HOME", xdg);
@@ -513,7 +520,7 @@ fn check_config_binary_reads_the_store_in_windows_data_home_without_home() {
             "{text}"
         );
     };
-    run(Some(&appdata), None, 1);
+    run(Some(&local_appdata), None, 1);
     run(None, None, 2);
-    run(Some(&appdata), Some(&override_home), 3);
+    run(Some(&local_appdata), Some(&override_home), 3);
 }
