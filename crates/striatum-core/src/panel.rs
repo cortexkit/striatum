@@ -18,6 +18,7 @@ use crate::model_router::{
 use crate::package_ceiling::seat_package_ceiling;
 use crate::provider_model_spec::ExclusionPolicy;
 use crate::routing_config::{demand_bar, RoutingConfig, DEFAULT_ROUTING_CONFIG};
+use crate::subscription::free_before_reset::FreeResetKey;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -438,6 +439,7 @@ struct Candidate {
     route: ModelRoute,
     prompt_params: Map<String, Value>,
     selection_cost: f64,
+    free_reset: Option<FreeResetKey>,
     speed_score: f64,
     metered_cost: f64,
 }
@@ -1019,6 +1021,7 @@ fn select_panel_admitted_inner(
             is_subscription,
             CostBasis::OutputOnly,
             false,
+            true,
         );
         candidates.push(Candidate {
             price_unknown: objective.price_unknown,
@@ -1026,6 +1029,10 @@ fn select_panel_admitted_inner(
             route: admitted.route,
             prompt_params: params,
             selection_cost: objective.selection_cost,
+            free_reset: objective
+                .subscription_pricing
+                .as_ref()
+                .and_then(|p| p.free_reset_key()),
             speed_score: objective.speed_score,
         });
     }
@@ -1704,8 +1711,7 @@ fn iq_cost_order(a: &Candidate, b: &Candidate) -> Ordering {
         .scores
         .elo
         .total_cmp(&a.route.fact.scores.elo)
-        .then_with(|| a.price_unknown.cmp(&b.price_unknown))
-        .then_with(|| a.selection_cost.total_cmp(&b.selection_cost))
+        .then_with(|| price_order(a, b))
         .then_with(|| b.speed_score.total_cmp(&a.speed_score))
         .then_with(|| a.metered_cost.total_cmp(&b.metered_cost))
         .then_with(|| a.route.route_key.cmp(&b.route.route_key))
@@ -1717,8 +1723,7 @@ fn iq_lineage_order(a: &Candidate, b: &Candidate) -> Ordering {
         .scores
         .elo
         .total_cmp(&a.route.fact.scores.elo)
-        .then_with(|| a.price_unknown.cmp(&b.price_unknown))
-        .then_with(|| a.selection_cost.total_cmp(&b.selection_cost))
+        .then_with(|| price_order(a, b))
         .then_with(|| b.speed_score.total_cmp(&a.speed_score))
         .then_with(|| a.metered_cost.total_cmp(&b.metered_cost))
         .then_with(|| a.route.fact.family.cmp(&b.route.fact.family))
@@ -1726,12 +1731,17 @@ fn iq_lineage_order(a: &Candidate, b: &Candidate) -> Ordering {
 }
 
 fn cost_primary_order(a: &Candidate, b: &Candidate) -> Ordering {
-    a.price_unknown
-        .cmp(&b.price_unknown)
-        .then_with(|| a.selection_cost.total_cmp(&b.selection_cost))
+    price_order(a, b)
         .then_with(|| b.speed_score.total_cmp(&a.speed_score))
         .then_with(|| a.metered_cost.total_cmp(&b.metered_cost))
         .then_with(|| a.route.route_key.cmp(&b.route.route_key))
+}
+
+fn price_order(a: &Candidate, b: &Candidate) -> Ordering {
+    a.price_unknown
+        .cmp(&b.price_unknown)
+        .then_with(|| a.selection_cost.total_cmp(&b.selection_cost))
+        .then_with(|| FreeResetKey::compare(a.free_reset, b.free_reset))
 }
 
 fn sibling_group_key(route: &ModelRoute, capacity_keys: &HashSet<String>) -> String {

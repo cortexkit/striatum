@@ -54,7 +54,7 @@ pub struct SubscriptionPool {
     /// Count saved windows in pricing only; account admission still uses live quota.
     pub banked_as_capacity: bool,
     pub now_ms: i64,
-    pub free_before_reset: Option<free_before_reset::PreviewPool>,
+    pub free_before_reset: Option<free_before_reset::PoolPace>,
 }
 
 pub mod free_before_reset;
@@ -119,7 +119,7 @@ pub struct SubscriptionPricing {
     pub banked_resets_applied: u64,
     pub plan_tier: Option<String>,
     #[serde(skip)]
-    pub free_before_reset: Option<Box<free_before_reset::PricePreview>>,
+    pub free_before_reset: Option<Box<free_before_reset::ResetProjection>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -450,6 +450,17 @@ impl SubscriptionPool {
         keep_free: f64,
         head: bool,
     ) -> Option<SubscriptionPricing> {
+        self.price_with_reset_rule(list_usd, operator, keep_free, head, true)
+    }
+
+    pub(crate) fn price_with_reset_rule(
+        &self,
+        list_usd: f64,
+        operator: Option<f64>,
+        keep_free: f64,
+        head: bool,
+        allow_free_before_reset: bool,
+    ) -> Option<SubscriptionPricing> {
         let budgets: Vec<_> = self
             .plans
             .iter()
@@ -509,7 +520,7 @@ impl SubscriptionPool {
         } else {
             resolve_value(operator, None, self.now_ms)
         };
-        let pricing = |points, pressure: PlanPressure, banked, tier, preview| SubscriptionPricing {
+        let pricing = |points, pressure: PlanPressure, banked, tier, reset| SubscriptionPricing {
             value_multiplier: value,
             value_source: source.clone(),
             plan_values: plan_values.clone(),
@@ -522,7 +533,7 @@ impl SubscriptionPool {
             available_points: points,
             banked_resets_applied: banked,
             plan_tier: tier,
-            free_before_reset: preview,
+            free_before_reset: reset,
         };
         if self.plans.is_empty() {
             return (head || keep_free == 0.0)
@@ -537,42 +548,37 @@ impl SubscriptionPool {
                 {
                     return None;
                 }
-                let preview = self.free_before_reset.as_ref().map(|pool| {
-                    let (projected, mut preview) = pool.project(
-                        index,
-                        plan,
-                        pressure,
-                        if head { 0.0 } else { keep_free },
-                        self.now_ms,
-                    );
-                    pressure = projected;
-                    preview.final_cost_usd = Some(list_usd / value * pressure.plan);
-                    preview.pressure = Some(pressure.plan);
-                    preview.weekly_pressure = Some(pressure.weekly);
-                    preview.short_window_pressure = pressure.short_window;
-                    Box::new(preview)
-                });
-                Some(pricing(
-                    points,
-                    pressure,
-                    banked,
-                    plan.tier.clone(),
-                    preview,
-                ))
+                let reset = self
+                    .free_before_reset
+                    .as_ref()
+                    .filter(|_| allow_free_before_reset)
+                    .map(|pool| {
+                        let (projected, reset) = pool.project(
+                            index,
+                            plan,
+                            pressure,
+                            if head { 0.0 } else { keep_free },
+                            self.now_ms,
+                        );
+                        pressure = projected;
+                        Box::new(reset)
+                    });
+                Some(pricing(points, pressure, banked, plan.tier.clone(), reset))
             })
             .min_by(|a, b| {
                 a.dollars().total_cmp(&b.dollars()).then_with(|| {
-                    a.free_reset_ms()
-                        .unwrap_or(i64::MAX)
-                        .cmp(&b.free_reset_ms().unwrap_or(i64::MAX))
+                    free_before_reset::FreeResetKey::compare(a.free_reset_key(), b.free_reset_key())
                 })
             })
     }
 }
 
 impl SubscriptionPricing {
-    pub(crate) fn free_reset_ms(&self) -> Option<i64> {
-        self.free_before_reset.as_ref()?.free_reset_ms
+    pub(crate) fn free_reset_key(&self) -> Option<free_before_reset::FreeResetKey> {
+        Some(free_before_reset::FreeResetKey {
+            reset_ms: self.free_before_reset.as_ref()?.free_reset_ms?,
+            list_usd: self.list_cost_usd,
+        })
     }
 
     pub fn dollars(&self) -> f64 {

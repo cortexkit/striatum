@@ -1,19 +1,25 @@
 use super::*;
 use crate::account_quota::{apply_usage_reply, AccountQuotaState};
+use cortexkit_claustrum_client::ScopedCredentialListing;
 use striatum_core::subscription::free_before_reset::HOUR_MS;
 
 const GROK_PROVIDER: &str = "xai";
 const GROK_ROUTE: &str = "xai/grok-4.7";
+const SECOND_GROK_LOGIN: &str = "second-grok-login";
 
-fn install_grok(harness: &std::sync::Arc<Harness>) {
+fn grok_fact() -> striatum_core::ModelFact {
     let mut fact = kimi_fact();
     fact.provider_id = GROK_PROVIDER.into();
     fact.model_id = "grok-4.7".into();
     fact.cost_per_m_tok_out = Some(20.0);
     fact.input_rate = Some(5.0);
     fact.cache_read_rate = Some(1.0);
+    fact
+}
+
+fn install_grok(harness: &std::sync::Arc<Harness>) {
     let mut facts = harness.store().get_facts().unwrap();
-    facts.push(fact);
+    facts.push(grok_fact());
     harness.install_facts(&facts);
     harness.edit_config(|config| {
         config["providers"][GROK_PROVIDER] = json!({
@@ -46,6 +52,176 @@ fn push(state: &mut AccountQuotaState, at: i64, entry: Value) {
     .unwrap();
 }
 
+fn add_second_grok_login(listing: &mut ScopedCredentialListing) {
+    let mut second = listing
+        .credentials
+        .iter()
+        .find(|row| row.provider_ids.iter().any(|id| id == GROK_PROVIDER))
+        .unwrap()
+        .clone();
+    second.id = "second-grok-credential".into();
+    second.account_id = Some(SECOND_GROK_LOGIN.into());
+    listing.credentials.push(second);
+}
+
+fn publish_listing(harness: &Harness, listing: &ScopedCredentialListing) {
+    let shared = harness.credentials();
+    let mut credentials = shared.lock().unwrap();
+    assert!(credentials.apply_listing(listing, KIMI_NOW as u64));
+    credentials.set_watch_confirmed(Some(&listing.view));
+    let facts = harness.store().get_facts().unwrap();
+    credentials.refresh_serving_methods(&Default::default(), &facts, KIMI_NOW, &[]);
+}
+
+#[tokio::test]
+async fn live_route_select_spends_an_expiring_week_only_with_surplus_quota() {
+    let _clock = crate::InjectedClock::set(KIMI_NOW as u64);
+    let harness = Harness::new("live-expiring-week");
+    let grok = grok_fact();
+    let mut chatgpt = kimi_fact();
+    chatgpt.provider_id = "openai".into();
+    chatgpt.model_id = "gpt-6.1-sol".into();
+    chatgpt.cost_per_m_tok_out = Some(10.0);
+    harness.edit_config(|config| {
+        config["runners"] = json!([{"module":"broca"}]);
+        config["consumers"]["prefrontal.mason"]["mode"] = json!("demand");
+        config["providers"][GROK_PROVIDER] = json!({
+            "subscription":true,"subscription_multiplier":1,"models":[grok.model_id],
+        });
+        config["providers"]["openai"] = json!({
+            "subscription":true,"subscription_multiplier":34.5,"models":[chatgpt.model_id],
+        });
+    });
+    harness.install_facts(&[grok, chatgpt]);
+    let consumer = harness.bind(reserved(fixture::CONSUMER), None).await;
+    let grok_reset = KIMI_NOW + 29 * HOUR_MS / 2;
+    let earlier = KIMI_NOW - 2 * HOUR_MS;
+    for (earlier_used, winner) in [(52.0, "openai"), (60.0, GROK_PROVIDER)] {
+        let mut state = AccountQuotaState::default();
+        push(
+            &mut state,
+            earlier,
+            grok_reading(earlier, grok_reset, earlier_used, None),
+        );
+        push(
+            &mut state,
+            KIMI_NOW,
+            grok_reading(KIMI_NOW, grok_reset, 60.0, None),
+        );
+        let date = crate::account_selection::rfc3339;
+        push(
+            &mut state,
+            KIMI_NOW,
+            json!({
+                "provider":"openai","apiProvider":"openai","account":"catalog-account-openai-apikey",
+                "source":"vault","fetchedAt":date(KIMI_NOW),
+                "usage":{"primary":{"usedPercent":90.0,"windowMinutes":10080,"resetsAt":date(KIMI_NOW + 48 * HOUR_MS)}}
+            }),
+        );
+        let _pools = crate::subscription_economics::test_pools_with_recent_pace(
+            &state,
+            Default::default(),
+            KIMI_NOW,
+        );
+        publish_kimi_state(state);
+        let (frame, reply) = consumer
+            .call(
+                "route.select",
+                &json!({"consumer":"prefrontal.mason","requirements":{"iq":50},"detail":true}),
+            )
+            .await;
+        assert_eq!(frame, FrameType::Response, "{reply}");
+        assert_eq!(
+            reply["result"]["route"]["provider"], winner,
+            "weekly use two hours earlier: {earlier_used}%"
+        );
+    }
+}
+
+#[tokio::test]
+async fn live_route_select_only_prices_a_pooled_tier_at_zero_if_both_logins_qualify() {
+    let _clock = crate::InjectedClock::set(KIMI_NOW as u64);
+    let (harness, scenario, fixture) = setup(false);
+    install_grok(&harness);
+    let mut listing = install_key_only_kimi(&harness);
+    add_second_grok_login(&mut listing);
+    listing.view = "pooled-grok".into();
+    publish_listing(&harness, &listing);
+    drop(scenario);
+
+    let consumer = harness.bind(reserved(fixture::CONSUMER), None).await;
+    let reset = KIMI_NOW + 12 * HOUR_MS;
+    let earlier = KIMI_NOW - 2 * HOUR_MS;
+    for (second_earlier, free) in [(52.0, false), (60.0, true)] {
+        let mut state = kimi_state(&listing, false);
+        for (at, second_used) in [(earlier, second_earlier), (KIMI_NOW, 60.0)] {
+            let first = grok_reading(at, reset, 60.0, None);
+            let mut second = grok_reading(at, reset, second_used, None);
+            second["account"] = json!(SECOND_GROK_LOGIN);
+            let reply = serde_json::to_vec(&json!({"result":[first, second]})).unwrap();
+            apply_usage_reply(&mut state, &reply, at).unwrap();
+        }
+        let _pools = crate::subscription_economics::test_pools_with_recent_pace(
+            &state,
+            scenario_pools(&fixture, false),
+            KIMI_NOW,
+        );
+        publish_kimi_state(state);
+        let (frame, reply) = consumer.call("route.select", &json!({
+            "consumer":"prefrontal.mason","requirements":{"iq":50},"pin":GROK_ROUTE,"detail":true,
+        })).await;
+        assert_eq!(frame, FrameType::Response, "{reply}");
+        let price = &reply["result"]["detail"]["score"]["objective"]["subscriptionPricing"];
+        assert_eq!(price["availablePoints"], 80.0, "{price}");
+        assert_eq!(
+            price["planPressure"].as_f64().unwrap() == 0.0,
+            free,
+            "{price}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn live_route_select_ignores_only_unusable_logins_without_a_reading_for_free_pricing() {
+    let _clock = crate::InjectedClock::set(KIMI_NOW as u64);
+    let (harness, scenario, fixture) = setup(false);
+    install_grok(&harness);
+    let mut listing = install_key_only_kimi(&harness);
+    add_second_grok_login(&mut listing);
+    drop(scenario);
+    let consumer = harness.bind(reserved(fixture::CONSUMER), None).await;
+    let reset = KIMI_NOW + 12 * HOUR_MS;
+    for (second_login_state, expected_pressure) in [
+        ("active", 12.0 / 168.0 / 0.4_f64.powi(2)),
+        ("disabled", 0.0),
+    ] {
+        listing.credentials.last_mut().unwrap().state = second_login_state.into();
+        listing.view = format!("pooled-grok-{second_login_state}");
+        publish_listing(&harness, &listing);
+        let mut state = kimi_state(&listing, false);
+        for at in [KIMI_NOW - 2 * HOUR_MS, KIMI_NOW] {
+            push(&mut state, at, grok_reading(at, reset, 60.0, None));
+        }
+        let _pools = crate::subscription_economics::test_pools_with_recent_pace(
+            &state,
+            scenario_pools(&fixture, false),
+            KIMI_NOW,
+        );
+        publish_kimi_state(state);
+        let (frame, reply) = consumer.call("route.select", &json!({
+            "consumer":"prefrontal.mason","requirements":{"iq":50},"pin":GROK_ROUTE,"detail":true,
+        })).await;
+        assert_eq!(frame, FrameType::Response, "{reply}");
+        let price = &reply["result"]["detail"]["score"]["objective"]["subscriptionPricing"];
+        assert_eq!(price["availablePoints"], 40.0, "{price}");
+        let pressure = price["planPressure"].as_f64().unwrap();
+        assert!(
+            (pressure - expected_pressure).abs() < 1e-12,
+            "{second_login_state}: {price}"
+        );
+    }
+}
+
 fn candidate<'a>(row: &'a Value, route: &str) -> &'a Value {
     row["adequate"]
         .as_array()
@@ -53,6 +229,32 @@ fn candidate<'a>(row: &'a Value, route: &str) -> &'a Value {
         .iter()
         .find(|candidate| candidate["route"] == route)
         .unwrap_or_else(|| panic!("{route} not adequate: {row}"))
+}
+
+#[tokio::test]
+async fn what_if_explains_an_observed_reset_even_without_enough_pace() {
+    let _clock = crate::InjectedClock::set(KIMI_NOW as u64);
+    let (harness, scenario, fixture) = setup(false);
+    install_grok(&harness);
+    let listing = install_key_only_kimi(&harness);
+    drop(scenario);
+    let mut state = kimi_state(&listing, false);
+    let no_reading = sweep(&harness, &fixture, state.clone()).await;
+    assert!(candidate(&no_reading, GROK_ROUTE)
+        .get("free_before_reset")
+        .is_none());
+
+    push(
+        &mut state,
+        KIMI_NOW,
+        grok_reading(KIMI_NOW, KIMI_NOW + HOUR_MS, 60.0, None),
+    );
+    let single_reading = sweep(&harness, &fixture, state).await;
+    let reset = &candidate(&single_reading, GROK_ROUTE)["free_before_reset"];
+    assert_eq!(reset["window"], "primary");
+    assert_eq!(reset["plan_is_free"], false);
+    assert_eq!(reset["free_before_reset"], false);
+    assert!(reset["pace_points_per_hour"].is_null());
 }
 
 async fn sweep(
@@ -77,7 +279,7 @@ async fn sweep(
     operator(harness)
         .await
         .what_if_with_profiles(
-            &json!({"consumer":"prefrontal.mason","iqs":[50],"free_before_reset_preview":true}),
+            &json!({"consumer":"prefrontal.mason","iqs":[50]}),
             &with_grok,
         )
         .await
@@ -86,7 +288,7 @@ async fn sweep(
 }
 
 #[tokio::test]
-async fn quota_events_with_reset_jitter_show_pace_in_what_if_preview() {
+async fn quota_events_with_reset_jitter_show_pace_in_what_if() {
     let _clock = crate::InjectedClock::set(KIMI_NOW as u64);
     let (harness, scenario, fixture) = setup(false);
     install_grok(&harness);
@@ -120,10 +322,11 @@ async fn quota_events_with_reset_jitter_show_pace_in_what_if_preview() {
 
     let state = accounts.lock().unwrap().clone();
     let row = sweep(&harness, &fixture, state).await;
-    let price = &candidate(&row, GROK_ROUTE)["free_before_reset_preview"];
+    let grok = candidate(&row, GROK_ROUTE);
+    let price = &grok["free_before_reset"];
     assert_eq!(price["pace_points_per_hour"], 4.0, "{price}");
     assert_eq!(price["free_before_reset"], true);
-    assert_eq!(price["final_cost_usd"], 0.0);
+    assert_eq!(grok["task_pricing"]["finalCostUsd"], 0.0);
 }
 
 #[tokio::test]
@@ -134,11 +337,17 @@ async fn grok_overtakes_a_cheaper_route_and_free_ties_spend_the_soonest_reset() 
     let listing = install_key_only_kimi(&harness);
     harness.edit_config(|config| {
         config["consumers"]["prefrontal.mason"]["mode"] = json!("demand");
+        config["panels"]["audit"] = json!({"top_k":1,"by":"cost","extra":0,"floor":0});
     });
     drop(scenario);
     let grok_reset = KIMI_NOW + HOUR_MS;
     let old = KIMI_NOW - HOUR_MS;
     for kimi_reset in [None, Some(KIMI_NOW + 2 * HOUR_MS), Some(grok_reset)] {
+        let (expected_route, expected_provider) = if kimi_reset == Some(grok_reset) {
+            (KIMI_ROUTE, KIMI_PROVIDER)
+        } else {
+            (GROK_ROUTE, GROK_PROVIDER)
+        };
         let mut state = kimi_state(&listing, false);
         for (at, grok_used, kimi_used) in [(old, 15.0, 5.0), (KIMI_NOW, 16.0, 6.0)] {
             push(
@@ -157,41 +366,66 @@ async fn grok_overtakes_a_cheaper_route_and_free_ties_spend_the_soonest_reset() 
                 push(&mut state, at, reading);
             }
         }
-        let row = sweep(&harness, &fixture, state).await;
+        let row = sweep(&harness, &fixture, state.clone()).await;
         let grok = candidate(&row, GROK_ROUTE);
         let kimi = candidate(&row, KIMI_ROUTE);
-        let price = &grok["free_before_reset_preview"];
+        let price = &grok["free_before_reset"];
         assert!(
             grok["task_pricing"]["listCostUsd"].as_f64().unwrap()
                 > kimi["task_pricing"]["listCostUsd"].as_f64().unwrap()
         );
-        assert_ne!(row["pick"]["route"], GROK_ROUTE);
         assert_eq!(price["window"], "primary");
         assert_eq!(price["pace_points_per_hour"], 1.0);
         assert_eq!(price["hours_to_reset"], 1.0);
         assert_eq!(price["projected_leftover_points"], 83.0);
         assert_eq!(price["free_before_reset"], true);
-        assert_eq!(price["final_cost_usd"], 0.0);
+        assert_eq!(grok["task_pricing"]["finalCostUsd"], 0.0);
         assert_eq!(
-            kimi["free_before_reset_preview"]["free_before_reset"],
+            kimi["free_before_reset"]["free_before_reset"],
             kimi_reset.is_some()
         );
         assert_eq!(
-            row["free_before_reset_pick"]["route"],
-            if kimi_reset == Some(grok_reset) {
-                KIMI_ROUTE
-            } else {
-                GROK_ROUTE
-            },
+            row["pick"]["route"], expected_route,
             "Kimi reset: {kimi_reset:?}; pick: {}; Grok: {grok}; Kimi: {kimi}",
-            row["free_before_reset_pick"]
+            row["pick"]
+        );
+
+        let _pools = crate::subscription_economics::test_pools_with_recent_pace(
+            &state,
+            scenario_pools(&fixture, false),
+            KIMI_NOW,
+        );
+        let consumer = harness.bind(reserved(fixture::CONSUMER), None).await;
+        let (frame, reply) = consumer
+            .call(
+                "route.select",
+                &json!({"consumer":"prefrontal.mason","requirements":{"iq":50}}),
+            )
+            .await;
+        assert_eq!(frame, FrameType::Response, "{reply}");
+        assert_eq!(
+            reply["result"]["route"]["provider"], expected_provider,
+            "Kimi reset: {kimi_reset:?}"
+        );
+        let (frame, panel) = consumer
+            .call(
+                "route.select_panel",
+                &json!({
+                    "class":"audit","consumer":"prefrontal.mason","seed":"fixed",
+                    "available_routes":[GROK_ROUTE,KIMI_ROUTE],
+                }),
+            )
+            .await;
+        assert_eq!(frame, FrameType::Response, "{panel}");
+        assert_eq!(
+            panel["result"]["seats"][0]["answer"]["route"]["provider"], expected_provider,
+            "Kimi reset: {kimi_reset:?}; {panel}"
         );
     }
 }
 
 #[tokio::test]
-async fn preview_keeps_today_for_missing_short_corrected_or_non_surplus_pace_and_binding_short_window(
-) {
+async fn what_if_prices_missing_short_corrected_or_non_surplus_pace_and_binding_short_window() {
     let _clock = crate::InjectedClock::set(KIMI_NOW as u64);
     let (harness, scenario, fixture) = setup(false);
     install_grok(&harness);
@@ -266,24 +500,24 @@ async fn preview_keeps_today_for_missing_short_corrected_or_non_surplus_pace_and
         }
         let row = sweep(&harness, &fixture, state).await;
         let grok = candidate(&row, GROK_ROUTE);
-        let preview = &grok["free_before_reset_preview"];
-        assert_eq!(preview["free_before_reset"], short, "{label}: {grok}");
-        assert_eq!(
-            preview["final_cost_usd"], grok["task_pricing"]["finalCostUsd"],
+        let price = &grok["task_pricing"];
+        if latest.is_some() {
+            assert_eq!(
+                grok["free_before_reset"]["free_before_reset"], short,
+                "{label}: {grok}"
+            );
+        } else {
+            assert!(grok.get("free_before_reset").is_none(), "{label}: {grok}");
+        }
+        assert!(
+            price["finalCostUsd"].as_f64().unwrap() > 0.0,
             "{label}: {grok}"
         );
-        assert_eq!(
-            row["free_before_reset_pick"]["route"], row["pick"]["route"],
-            "{label}: {row}"
-        );
         if short {
-            assert_eq!(preview["weekly_pressure"], 0.0);
+            assert_eq!(price["weeklyPressure"], 0.0);
+            assert_eq!(price["pressure"], price["shortWindowPressure"]);
             assert_eq!(
-                preview["pressure"],
-                grok["task_pricing"]["shortWindowPressure"]
-            );
-            assert_eq!(
-                preview["binding_short_windows"][0]["projected_leftover_points"],
+                grok["free_before_reset"]["binding_short_windows"][0]["projected_leftover_points"],
                 0.0
             );
         }

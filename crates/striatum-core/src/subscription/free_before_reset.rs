@@ -1,4 +1,5 @@
-use std::collections::BTreeMap;
+use std::cmp::Ordering;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use serde::Serialize;
@@ -24,15 +25,18 @@ pub struct AccountWindows {
     pub scoped: Vec<(&'static str, WindowReading)>,
 }
 
-/// Read-only sidecar, ordered like the plan and account vectors of its pool.
+/// Recent readings, ordered like the plan and account vectors of the quota pool.
 #[derive(Debug, Clone, Default, PartialEq)]
-pub struct PreviewPool {
+pub struct PoolPace {
     pub plans: Arc<Vec<Vec<AccountWindows>>>,
     pub scope: Option<&'static str>,
+    /// Request-local tiers with an eligible login whose quota is unknown.
+    /// An unknown tier can use any compatible plan.
+    pub unobserved_tiers: BTreeSet<Option<String>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
-pub struct WindowPreview {
+pub struct WindowProjection {
     pub window: String,
     pub window_minutes: i64,
     pub resets_at_ms: i64,
@@ -43,41 +47,67 @@ pub struct WindowPreview {
 }
 
 impl WindowReading {
-    fn project(&self, now: i64) -> WindowPreview {
+    fn surplus(&self, now: i64) -> (f64, Option<f64>, bool) {
         let hours_to_reset = (self.resets_at_ms - now) as f64 / HOUR_MS as f64;
         let leftover = self
             .pace_points_per_hour
             .map(|pace| 100.0 - self.used_percent - pace * hours_to_reset);
-        WindowPreview {
+        let free = hours_to_reset > 0.0
+            && hours_to_reset <= 24.0
+            && leftover.is_some_and(|points| points > 5.0);
+        (hours_to_reset, leftover, free)
+    }
+
+    fn project(&self, now: i64) -> WindowProjection {
+        let (hours_to_reset, leftover, free_before_reset) = self.surplus(now);
+        WindowProjection {
             window: self.name.clone(),
             window_minutes: self.window_minutes,
             resets_at_ms: self.resets_at_ms,
             pace_points_per_hour: self.pace_points_per_hour,
             hours_to_reset,
             projected_leftover_points: leftover,
-            free_before_reset: hours_to_reset > 0.0
-                && hours_to_reset <= 24.0
-                && leftover.is_some_and(|points| points > 5.0),
+            free_before_reset,
         }
     }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize)]
-pub struct PricePreview {
+pub struct ResetProjection {
     pub window: Option<String>,
     pub window_minutes: Option<i64>,
     pub resets_at_ms: Option<i64>,
     pub pace_points_per_hour: Option<f64>,
     pub hours_to_reset: Option<f64>,
     pub projected_leftover_points: Option<f64>,
-    pub binding_short_windows: Vec<WindowPreview>,
+    pub binding_short_windows: Vec<WindowProjection>,
     pub free_before_reset: bool,
-    pub final_cost_usd: Option<f64>,
-    pub pressure: Option<f64>,
-    pub weekly_pressure: Option<f64>,
-    pub short_window_pressure: Option<f64>,
+    pub plan_is_free: bool,
+    pub unobserved_usable_login: bool,
     #[serde(skip)]
-    pub free_reset_ms: Option<i64>,
+    pub(super) free_reset_ms: Option<i64>,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct FreeResetKey {
+    pub(super) reset_ms: i64,
+    pub(super) list_usd: f64,
+}
+
+impl FreeResetKey {
+    // At equal zero cost, spend the quota that expires first. Use the actual
+    // list price for equally urgent quota, not the normalized comparison cost.
+    pub(crate) fn compare(a: Option<Self>, b: Option<Self>) -> Ordering {
+        match (a, b) {
+            (Some(a), Some(b)) => a
+                .reset_ms
+                .cmp(&b.reset_ms)
+                .then_with(|| a.list_usd.total_cmp(&b.list_usd)),
+            (Some(_), None) => Ordering::Less,
+            (None, Some(_)) => Ordering::Greater,
+            (None, None) => Ordering::Equal,
+        }
+    }
 }
 
 // Admission can choose any spendable member, so the pool is free only if every
@@ -86,8 +116,8 @@ pub struct PricePreview {
 struct WindowPool {
     count: usize,
     free_count: usize,
-    earliest: Option<WindowPreview>,
-    first_not_free: Option<WindowPreview>,
+    earliest: Option<WindowProjection>,
+    first_not_free: Option<WindowProjection>,
 }
 
 impl WindowPool {
@@ -117,7 +147,7 @@ impl WindowPool {
         self.count > 0 && self.count == self.free_count
     }
 
-    fn representative(self) -> Option<WindowPreview> {
+    fn representative(self) -> Option<WindowProjection> {
         let free = self.is_free();
         let mut window = self.first_not_free.or(self.earliest)?;
         window.free_before_reset = free;
@@ -125,15 +155,31 @@ impl WindowPool {
     }
 }
 
-impl PreviewPool {
+impl PoolPace {
+    /// Skip account checks when no observed window could reduce the price.
+    pub fn has_surplus_reading(&self, now: i64) -> bool {
+        self.plans.iter().flatten().any(|account| {
+            account
+                .weekly
+                .iter()
+                .chain(&account.short)
+                .chain(
+                    account.scoped.iter().filter_map(|(scope, window)| {
+                        (Some(*scope) == self.scope).then_some(window)
+                    }),
+                )
+                .any(|window| window.surplus(now).2)
+        })
+    }
+
     pub(super) fn project(
         &self,
         index: usize,
         plan: &SubscriptionPlan,
-        today: PlanPressure,
+        normal: PlanPressure,
         margin: f64,
         now: i64,
-    ) -> (PlanPressure, PricePreview) {
+    ) -> (PlanPressure, ResetProjection) {
         let readings = self.plans.get(index);
         let mut weekly = WindowPool::default();
         let mut short = BTreeMap::<i64, WindowPool>::new();
@@ -162,6 +208,18 @@ impl PreviewPool {
                     .add(reading, now);
             }
         }
+        let unobserved_usable_login = !self.unobserved_tiers.is_empty()
+            && (plan.tier.is_none()
+                || self.unobserved_tiers.contains(&None)
+                || self.unobserved_tiers.contains(&plan.tier));
+        if unobserved_usable_login {
+            // The allocator can fall back to this login. Keep normal pressure
+            // without treating the login as additional measured quota.
+            weekly.add(None, now);
+            for pool in short.values_mut() {
+                pool.add(None, now);
+            }
+        }
         let mut window = weekly.representative();
         let weekly_free = window.as_ref().is_some_and(|w| w.free_before_reset);
         let mut binding_short_windows = Vec::new();
@@ -180,8 +238,10 @@ impl PreviewPool {
             short_pressure = Some(short_pressure.map_or(pressure, |other| other.max(pressure)));
             binding_short_windows.extend(sample);
         }
-        let pressure =
-            PlanPressure::new(if weekly_free { 0.0 } else { today.weekly }, short_pressure);
+        let pressure = PlanPressure::new(
+            if weekly_free { 0.0 } else { normal.weekly },
+            short_pressure,
+        );
         let free_reset_ms = if pressure.plan == 0.0 {
             if let Some(earliest) = binding_short_windows.iter().min_by_key(|w| w.resets_at_ms) {
                 if window
@@ -197,7 +257,7 @@ impl PreviewPool {
         };
         (
             pressure,
-            PricePreview {
+            ResetProjection {
                 free_before_reset: window.as_ref().is_some_and(|w| w.free_before_reset),
                 window_minutes: window.as_ref().map(|w| w.window_minutes),
                 resets_at_ms: window.as_ref().map(|w| w.resets_at_ms),
@@ -208,8 +268,9 @@ impl PreviewPool {
                     .and_then(|w| w.projected_leftover_points),
                 window: window.map(|w| w.window),
                 binding_short_windows,
+                plan_is_free: free_reset_ms.is_some(),
+                unobserved_usable_login,
                 free_reset_ms,
-                ..Default::default()
             },
         )
     }

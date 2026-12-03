@@ -466,6 +466,7 @@ fn order_candidates(pool: Vec<AdmittedRoute>, input: &SeatRouteInput<'_>) -> Vec
                 is_subscription,
                 CostBasis::OutputOnly,
                 false,
+                true,
             );
             SeatCandidate {
                 metered_cost: normalized_metered_cost(&admitted.route.fact),
@@ -482,6 +483,19 @@ fn order_candidates(pool: Vec<AdmittedRoute>, input: &SeatRouteInput<'_>) -> Vec
                 a.objective
                     .selection_cost
                     .total_cmp(&b.objective.selection_cost)
+            })
+            .then_with(|| {
+                let free_key = |candidate: &SeatCandidate| {
+                    candidate
+                        .objective
+                        .subscription_pricing
+                        .as_ref()?
+                        .free_reset_key()
+                };
+                crate::subscription::free_before_reset::FreeResetKey::compare(
+                    free_key(a),
+                    free_key(b),
+                )
             })
             .then_with(|| b.objective.speed_score.total_cmp(&a.objective.speed_score))
             .then_with(|| a.metered_cost.total_cmp(&b.metered_cost))

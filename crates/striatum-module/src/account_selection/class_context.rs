@@ -2721,6 +2721,18 @@ impl ClassContext {
     ) -> Vec<String> {
         #[cfg(test)]
         SELECT_ELIGIBILITY_PROBES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.allocator_eligible_accounts(provider, model, priced, |account| {
+            Some(account.account_id.clone())
+        })
+    }
+
+    fn allocator_eligible_accounts<T>(
+        &self,
+        provider: &str,
+        model: &str,
+        priced: bool,
+        consider: impl Fn(&AccountView) -> Option<T>,
+    ) -> Vec<T> {
         let Some(roster) = self.roster_for(provider, model, priced).roster else {
             return Vec::new();
         };
@@ -2731,6 +2743,7 @@ impl ClassContext {
             .accounts
             .iter()
             .filter_map(|account| {
+                let result = consider(account)?;
                 let mut only = roster.clone();
                 only.accounts = vec![account.clone()];
                 let decision = striatum_core::accounts::decide_with_context(
@@ -2751,9 +2764,30 @@ impl ClassContext {
                     self.now_ms,
                     &inputs,
                 );
-                matches!(decision.outcome, Outcome::Admit(_)).then(|| account.account_id.clone())
+                matches!(decision.outcome, Outcome::Admit(_)).then_some(result)
             })
             .collect()
+    }
+
+    fn account_tiers_without_quota(&self, provider: &str, model: &str) -> BTreeSet<Option<String>> {
+        self.allocator_eligible_accounts(provider, model, false, |account| {
+            account.quota.is_none().then(|| {
+                account
+                    .credentials
+                    .iter()
+                    .map(|credential| {
+                        self.credentials
+                            .listed_credentials()
+                            .iter()
+                            .find(|row| row.id == credential.credential_id)
+                            .and_then(|row| row.plan_tier.clone())
+                    })
+                    .collect::<Vec<_>>()
+            })
+        })
+        .into_iter()
+        .flatten()
+        .collect()
     }
 
     /// Inspect the requesting payment class with the allocator's own filters.
@@ -2953,16 +2987,36 @@ impl ClassContext {
         defer_pool_pin: bool,
     ) {
         for fact in facts {
+            let capacity = striatum_core::make_capacity_key(&fact.provider_id, &fact.model_id);
+            if !priced {
+                if let Some(pool) = snapshot
+                    .by_capacity
+                    .get_mut(&capacity)
+                    .and_then(|state| state.subscription_pool.as_mut())
+                    .filter(|pool| {
+                        pool.free_before_reset
+                            .as_ref()
+                            .is_some_and(|pace| pace.has_surplus_reading(pool.now_ms))
+                    })
+                {
+                    let tiers = self.account_tiers_without_quota(&fact.provider_id, &fact.model_id);
+                    if !tiers.is_empty() {
+                        std::sync::Arc::make_mut(pool)
+                            .free_before_reset
+                            .as_mut()
+                            .unwrap()
+                            .unobserved_tiers
+                            .extend(tiers);
+                    }
+                }
+            }
             if defer_pool_pin && self.targets.contains_key(&fact.provider_id) {
                 continue;
             }
             if let Some(mark) = self.refusal_mark(fact, priced) {
                 snapshot
                     .by_capacity
-                    .entry(striatum_core::make_capacity_key(
-                        &fact.provider_id,
-                        &fact.model_id,
-                    ))
+                    .entry(capacity)
                     .or_default()
                     .credential_refusal = Some(mark);
             }
