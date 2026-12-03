@@ -311,3 +311,19 @@ both members). Source:
 | --- | --- |
 | `plan-names-v1/all-providers.json` | `6c31b37a15d7e2bff4be40449ee494f305d7b75d7ece4f474b45bb76c790be88` |
 | `plan-names-v1/anthropic.json` | `c66fbb9d26739f31e773fec6172be4d08a3e7e1bdec3392d47ebcf3f63c7fd4b` |
+
+## Fusiform document-budget reader check
+
+`document-budget-v1/` copies three single-model `catalog.get` replies byte for
+byte from the Fusiform document-budget reader samples, 3 Dec 2026. Only
+`openai-gpt-6.2-sol.json` carries the new `limit.document_bytes_per_request`
+fact (the combined size of all file inputs in one request); the other two pin
+the shape without `limit.document_bytes_per_request`. Source:
+`.cortexkit/internal-docs/contract-ref/fusiform-document-budget-1203/`.
+The large `served-payloads.json` golden from that directory is not imported.
+
+| Imported path | SHA-256 |
+| --- | --- |
+| `document-budget-v1/openai-gpt-6.2-sol.json` | `94fe7b90cecfd47ac81fa1c23a0f24a096b8ab8a381aac666355ba2ea8ec16a1` |
+| `document-budget-v1/openai-gpt-5.4-mini.json` | `6f1f2b5241dbdddfb01b484d0cef3ba7e3ea0138df93369115938423e925527f` |
+| `document-budget-v1/anthropic-claude-opus-5-5.json` | `bb1dc0af1cc151ed6ec4e1f5550de726d69ca7d0ecc787956a0bf16e262e22d3` |

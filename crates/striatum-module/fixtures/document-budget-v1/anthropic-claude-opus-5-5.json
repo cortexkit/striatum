@@ -1,0 +1,10 @@
+{
+  "catalog_version": 0,
+  "models": {
+    "anthropic/claude-opus-5-5": {
+      "limit.request_bytes": 128000000
+    }
+  },
+  "resolved_at_ms": -1,
+  "source": "models.dev"
+}
