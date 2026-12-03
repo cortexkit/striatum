@@ -37,6 +37,8 @@ use crate::winner_ladder::{self, LadderSources};
 pub(crate) mod allocation_tests;
 mod consumer;
 mod decode;
+#[cfg(test)]
+mod document_budget_tests;
 pub(crate) mod efforts;
 mod media_grades;
 mod plan_concurrency;

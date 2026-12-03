@@ -1,0 +1,23 @@
+{
+  "catalog_version": 0,
+  "login_methods": [
+    {
+      "auth_methods": [
+        "apikey",
+        "chatgpt"
+      ],
+      "model": "openai/gpt-6.2-sol",
+      "review_by_ms": 1800144000000,
+      "source_ref": "https://developers.openai.com/codex/models"
+    }
+  ],
+  "models": {
+    "openai/gpt-6.2-sol": {
+      "limit.document_bytes": 50000000,
+      "limit.document_bytes_per_request": 50000000,
+      "limit.request_bytes": 512000000
+    }
+  },
+  "resolved_at_ms": -1,
+  "source": "models.dev"
+}
