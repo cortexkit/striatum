@@ -157,8 +157,8 @@ fn assert_derivations_equal(
 /// `carries_new_fact` names whether the fixture row holds the fact, so the
 /// comparison cannot pass on a fixture that never carried it.
 fn check_filtered_sample(route: &str, bytes: &[u8], carries_new_fact: bool) {
-    let payload: Value =
-        serde_json::from_slice(bytes).unwrap_or_else(|error| panic!("{route}: fixture is JSON"));
+    let payload: Value = serde_json::from_slice(bytes)
+        .unwrap_or_else(|error| panic!("{route}: fixture is JSON: {error}"));
     let row = payload["models"][route]
         .as_object()
         .unwrap_or_else(|| panic!("{route}: fixture names its model row"));
