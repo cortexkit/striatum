@@ -15,6 +15,13 @@ pub(super) async fn async_main(
     store: &mut Option<SharedStore>,
 ) -> Result<(), ModuleError> {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
+    if args.iter().any(|arg| arg == "--help" || arg == "-h") {
+        // `--help` wins over every mode flag, including `config-convert`
+        // below: it prints usage and exits 0 without reading config,
+        // writing anything or connecting.
+        print!("{}", help_text());
+        return Ok(());
+    }
     if args.first().is_some_and(|arg| arg == "config-convert") {
         if args.len() != 3 {
             return Err(ModuleError::Message(format!(
@@ -44,6 +51,10 @@ pub(super) async fn async_main(
         let _ = subc_os::launch_nonce();
     }
     let connection_file_path = match mode? {
+        StartupMode::Help => {
+            print!("{}", help_text());
+            return Ok(());
+        }
         StartupMode::PrintManifest => return print_manifest(),
         StartupMode::CheckConfig => {
             let module_id = crate::startup_settings::module_id_from_env();
@@ -75,8 +86,55 @@ pub(super) async fn async_main(
     result
 }
 
+/// Every dash-prefixed option the binary accepts. The unknown-option check
+/// accepts exactly these (plus the `--subc=<file>` spelling), and `--help`
+/// describes all of them, so accepting a new flag means listing it here and
+/// describing it in [`help_text`]; the help tests fail otherwise.
+pub(super) const KNOWN_OPTIONS: &[&str] = &[
+    "--subc",
+    "--check-config",
+    "--print-manifest",
+    "--print-config-schema",
+    "--account-quota-dry-run",
+    "--capture",
+    "--help",
+    "-h",
+];
+
+/// Plain usage text for `--help` and `-h`. It names the binary (AI Model
+/// Routing, normally started by the CortexKit daemon) and gives each flag a
+/// one-line description. Printing it reads nothing, writes nothing and
+/// connects to nothing.
+pub(super) fn help_text() -> String {
+    [
+        "ck-striatum: AI Model Routing, normally started by the CortexKit daemon",
+        "",
+        "Usage:",
+        "  ck-striatum --subc <connection-file>",
+        "  ck-striatum --check-config",
+        "  ck-striatum --print-manifest",
+        "  ck-striatum --print-config-schema",
+        "  ck-striatum --account-quota-dry-run --subc <connection-file> [--capture <dir>]",
+        "  ck-striatum config-convert <input> <output>",
+        "  ck-striatum --help",
+        "",
+        "Flags:",
+        "  --subc <connection-file> (or --subc=<connection-file>): serve routing over the daemon connection described by the file.",
+        "  --check-config: check the routing config file offline and exit.",
+        "  --print-manifest: print the module manifest declared in HELLO as JSON and exit.",
+        "  --print-config-schema: print the routing config JSON Schema and exit.",
+        "  --account-quota-dry-run: fetch Insula once as an ordinary consumer and print the account views as JSON; writes no store and consults no vault.",
+        "  --capture <dir>: with --account-quota-dry-run, save the raw usage reply under <dir>/usage-get-all.json.",
+        "  config-convert <input> <output>: convert an old-shape routing config file to the current shape.",
+        "  -h, --help: print this help and exit.",
+    ]
+    .join("\n")
+        + "\n"
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum StartupMode {
+    Help,
     PrintManifest,
     CheckConfig,
     PrintConfigSchema,
@@ -147,6 +205,9 @@ pub(super) fn parse_startup_mode(
     args: impl IntoIterator<Item = OsString>,
 ) -> Result<StartupMode, ModuleError> {
     let args = args.into_iter().collect::<Vec<_>>();
+    if args.iter().any(|arg| arg == "--help" || arg == "-h") {
+        return Ok(StartupMode::Help);
+    }
     if args.iter().any(|arg| arg == "--managed-settings") {
         return Err(ModuleError::Message(
             "--managed-settings has been removed; routing now follows the daemon's config.gate capability"
@@ -178,6 +239,7 @@ pub(super) fn parse_startup_mode(
             "--print-manifest must be used without other arguments".into(),
         ));
     }
+    reject_unknown_options(&args)?;
     if args.iter().any(|arg| arg == "--account-quota-dry-run") {
         let capture_dir = args
             .iter()
@@ -196,6 +258,35 @@ pub(super) fn parse_startup_mode(
     parse_subc_arg(args).map(|connection_file_path| StartupMode::Serve {
         connection_file_path,
     })
+}
+
+/// Refuse any dash-prefixed argument the binary does not accept, naming it
+/// and pointing at `--help`. Values following `--subc` and `--capture` are
+/// consumed as values, never mistaken for options; a missing value is still
+/// reported by its own flag's error, which names the flag that needs it.
+fn reject_unknown_options(args: &[OsString]) -> Result<(), ModuleError> {
+    let mut index = 0;
+    while index < args.len() {
+        let arg = &args[index];
+        if arg == "--subc" || arg == "--capture" {
+            index += 2;
+            continue;
+        }
+        if KNOWN_OPTIONS.iter().any(|known| arg == *known)
+            || arg.to_str().is_some_and(|text| text.starts_with("--subc="))
+        {
+            index += 1;
+            continue;
+        }
+        if arg.to_string_lossy().starts_with('-') {
+            return Err(ModuleError::Message(format!(
+                "unknown option \"{}\"; run with --help for usage",
+                arg.to_string_lossy()
+            )));
+        }
+        index += 1;
+    }
+    Ok(())
 }
 
 fn parse_subc_arg(args: impl IntoIterator<Item = OsString>) -> Result<PathBuf, ModuleError> {

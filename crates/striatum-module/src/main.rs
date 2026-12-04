@@ -270,9 +270,16 @@ fn resolve_storage_descriptor(
         .into_owned();
     Ok(dev_descriptor(module_id, path))
 }
-fn main() -> Result<(), ModuleError> {
+fn main() {
+    // Print startup and option errors as plain text (Display), never as Rust
+    // `Debug`: returning `Result` from `main` would render each error as
+    // `Error: Message("...")` instead of the message itself. The exit
+    // code stays non-zero.
     initialize_logging();
-    shutdown::run_main()
+    if let Err(error) = shutdown::run_main() {
+        eprintln!("{error}");
+        std::process::exit(1);
+    }
 }
 
 fn initialize_logging() {
