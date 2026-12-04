@@ -171,6 +171,12 @@ The `learned_org` case includes a top-level `org_id` on an Anthropic API key
 with no account identity. SHA-256:
 `4ff7e45c2839f71873c1ca12ffe5ea3e15d35897e3610bb884a26a6f0329b691`.
 
+`claustrum-list-scoped-claude-combined-account-v1.json` copies the Credential
+Vault's `credential.list_scoped` reply byte for byte from the
+`claude-combined-account-1204` capture recorded 4 Dec 2026. The active Claude
+login has a combined account UUID and organization UUID. SHA-256:
+`cc512b43c3dbc7bff585e24ed8c681fe171733df5b52debf325077e3aa59262e`.
+
 ## Worker-runner split output-cap harness
 
 `broca-output-cap-harness-1124/routing-slot.json` preserves the exact proposed
