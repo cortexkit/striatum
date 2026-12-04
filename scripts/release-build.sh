@@ -15,8 +15,20 @@ if [[ -n "$dirty" ]]; then
 fi
 
 echo "building at $revision"
+artifact_dir="${CARGO_TARGET_DIR:-target}"
+build=(build --locked --release)
+case "${1:-}" in
+    '') ;;
+    x86_64-unknown-linux-gnu|aarch64-unknown-linux-gnu)
+        # Build bundled SQLite and the executable against the same glibc floor
+        # rather than the newer glibc on the build runner.
+        build=(zigbuild --locked --release --target "$1.2.28")
+        artifact_dir="$artifact_dir/$1"
+        ;;
+    *) echo "unsupported Linux release target: $1" >&2; exit 1 ;;
+esac
 CK_BUILD_GIT_SHA="$revision" CK_BUILD_GIT_DIRTY=false \
-    cargo build --locked --release -p striatum-module --bin ck-striatum
+    cargo "${build[@]}" -p striatum-module --bin ck-striatum
 
 after_revision=$(git rev-parse HEAD)
 dirty=$(git status --porcelain)
@@ -47,7 +59,7 @@ python_cmd=python3
 case "$(uname -s)" in
     MINGW*|MSYS*|CYGWIN*) suffix=.exe; python_cmd=python ;;
 esac
-artifact_dir="${CARGO_TARGET_DIR:-target}/release"
+artifact_dir="$artifact_dir/release"
 binary="ck-striatum$suffix"
 probe="$probe_dir/ckdev-striatum$suffix"
 ln "$artifact_dir/$binary" "$probe" 2>/dev/null || cp "$artifact_dir/$binary" "$probe"

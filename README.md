@@ -126,6 +126,9 @@ build's Git revision and the minimum supported core version, and the module's
 public documentation page as `module-striatum.md` with its own
 `module-striatum.md.sha256` sidecar. A release is only
 published from a commit whose test suite passed natively on all five targets.
+Linux release binaries are built with `cargo zigbuild` targeting glibc 2.28.
+The release checks both the built binary and the copy in the ZIP for glibc
+requirements newer than 2.28.
 
 Download the ZIP and its `.zip.sha256` sidecar to the same directory, then verify
 the ZIP before extracting it. For example:

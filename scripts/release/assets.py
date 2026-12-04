@@ -15,6 +15,7 @@ from zipfile import ZIP_DEFLATED, BadZipFile, ZipFile
 
 BINARY = "ck-striatum"
 TARGETS = ("darwin-arm64", "linux-x64", "linux-arm64", "windows-x64", "windows-arm64")
+GLIBC_FLOOR = (2, 28)
 TRIPLET = r"(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)"
 # The public documentation page ships with every release so the documentation
 # site can publish the page that matches the installed version.
@@ -60,6 +61,26 @@ def probe(path, flag):
     return subprocess.check_output([str(path), flag], text=True, timeout=15).strip()
 
 
+def check_glibc(binary, *, label=None):
+    label = label or binary
+    version_info = subprocess.check_output(
+        ["readelf", "--wide", "--version-info", "--", str(binary)],
+        env=dict(os.environ, LC_ALL="C"), text=True,
+    )
+    # Version needs put Name before Flags. Version definitions put Flags
+    # first and describe exports, not the glibc required at runtime.
+    versions = re.findall(r"^\s*0x[0-9a-f]+:\s+Name: GLIBC_([0-9]+(?:\.[0-9]+)+)\s+Flags:", version_info, re.M)
+    required = max((tuple(map(int, version.split("."))) for version in versions), default=None)
+    if required is None:
+        print(f"{label}: no GLIBC version requirements")
+        return
+    version = ".".join(map(str, required))
+    floor = ".".join(map(str, GLIBC_FLOOR))
+    if required > GLIBC_FLOOR:
+        raise ValueError(f"{label}: requires GLIBC_{version}, above the GLIBC_{floor} limit")
+    print(f"{label}: requires GLIBC_{version} (limit GLIBC_{floor})")
+
+
 def verify_target(args):
     validate_revision(args.revision)
     path = archive_path(args.directory, args.target)
@@ -71,6 +92,8 @@ def verify_target(args):
         with archive.open(member) as source, executable.open("xb") as destination:
             shutil.copyfileobj(source, destination)
         executable.chmod(0o755)
+        if args.target.startswith("linux-"):
+            check_glibc(executable, label=f"{path.name}:{member.filename}")
         manifest = json.loads(probe(executable, "--print-manifest"))["manifest"]
         version = manifest["module_version"]
         revision = manifest["provenance"]["build_git_sha"]
@@ -152,6 +175,8 @@ def main():
     verification.add_argument("target", choices=TARGETS)
     verification.add_argument("version")
     verification.add_argument("revision")
+    glibc = commands.add_parser("check-glibc")
+    glibc.add_argument("binary", type=Path)
     assembly = commands.add_parser("assemble")
     assembly.add_argument("directory", type=Path)
     assembly.add_argument("output", type=Path)
@@ -165,6 +190,8 @@ def main():
             pack(args)
         elif args.command == "verify-target":
             verify_target(args)
+        elif args.command == "check-glibc":
+            check_glibc(args.binary)
         elif args.command == "assemble":
             assemble(args)
         elif args.command == "check-floor":
