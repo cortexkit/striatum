@@ -188,6 +188,18 @@ impl Drop for SqliteRouteStateStore {
         if let Some(progress) = progress {
             progress.step("close state writer and reader pool");
         }
+        if self.history.is_some() && self.maintenance.is_some() {
+            // The store backend runs another best-effort TRUNCATE when its writer
+            // drops. Once routing's writers have finished, that checkpoint should
+            // use the same short lock wait as the maintenance connection, not
+            // the serving budget for ordinary reads and writes.
+            if let Err(error) = self
+                .store
+                .with_conn(|conn| conn.busy_timeout(crate::WAL_TRUNCATE_WAIT_BOUND))
+            {
+                tracing::warn!(%error, "could not bound the state writer close checkpoint wait");
+            }
+        }
     }
 }
 
