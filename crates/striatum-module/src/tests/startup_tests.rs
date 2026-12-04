@@ -86,7 +86,10 @@ fn version_flag_answers_alone_or_beside_other_flags() {
             OsString::from("connection.json"),
             OsString::from("--version"),
         ],
-        vec![OsString::from("--check-config"), OsString::from("--version")],
+        vec![
+            OsString::from("--check-config"),
+            OsString::from("--version"),
+        ],
     ] {
         assert_eq!(parse_startup_mode(args).unwrap(), StartupMode::Version);
     }
