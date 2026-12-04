@@ -747,7 +747,7 @@ fn shutdown_history_checkpoint_uses_the_state_wait_bound() {
     );
     assert_eq!(store.move_history_batch(NOW).unwrap(), 1);
     let history = store.history.as_mut().unwrap();
-    history.close_reader_and_checkpoint();
+    history.close_reader_and_checkpoint(None);
     let timeout: u64 = history
         .writer
         .with_conn(|c| {

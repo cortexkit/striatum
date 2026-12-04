@@ -5,9 +5,12 @@ use std::{
     time::{Duration, Instant},
 };
 
+use striatum_store::StoreCloseProgress;
+
 use crate::{operator_commands::async_main, ModuleError};
 
 const CLOSE_LIMIT: Duration = Duration::from_secs(5);
+const STORE_CLOSE: &str = "SQLite store close";
 
 pub(super) fn run_main() -> Result<(), ModuleError> {
     let shutdown = Shutdown::default();
@@ -22,10 +25,10 @@ pub(super) fn run_main() -> Result<(), ModuleError> {
     shutdown.waiting_for("Tokio runtime shutdown");
     drop(runtime);
     if let Some(store) = store {
-        shutdown.waiting_for("SQLite store close");
-        drop(Arc::try_unwrap(store).map_err(|_| {
-            ModuleError::Message("routing shutdown left a live store owner".into())
-        })?);
+        shutdown.waiting_for(STORE_CLOSE);
+        Arc::try_unwrap(store)
+            .map_err(|_| ModuleError::Message("routing shutdown left a live store owner".into()))?
+            .close_with_progress(&shutdown.store_close);
     }
     shutdown.set_phase(None);
     result
@@ -37,6 +40,7 @@ pub(super) fn run_main() -> Result<(), ModuleError> {
 pub(super) struct Shutdown {
     completed: OnceLock<mpsc::Sender<()>>,
     phase: Arc<Mutex<Option<(&'static str, Instant)>>>,
+    store_close: StoreCloseProgress,
 }
 
 impl Shutdown {
@@ -45,6 +49,7 @@ impl Shutdown {
             let deadline = Instant::now() + CLOSE_LIMIT;
             let (completed, wait) = mpsc::channel();
             let phase = Arc::clone(&self.phase);
+            let store_close = self.store_close.clone();
             if let Err(error) = std::thread::Builder::new()
                 .name("routing-shutdown".into())
                 .spawn(move || {
@@ -57,6 +62,12 @@ impl Shutdown {
                                 "[striatum] shutdown phase: {name} ({:?})",
                                 started.elapsed()
                             );
+                            if name == STORE_CLOSE {
+                                let steps = store_close
+                                    .snapshot()
+                                    .unwrap_or_else(|| "progress unavailable".into());
+                                eprintln!("[striatum] SQLite store close steps: {steps}");
+                            }
                         }
                         report_live_work();
                         eprintln!(

@@ -177,11 +177,17 @@ impl History {
             .map_err(err)
     }
 
-    pub(super) fn close_reader_and_checkpoint(&mut self) {
+    pub(super) fn close_reader_and_checkpoint(&mut self, progress: Option<&StoreCloseProgress>) {
+        if let Some(progress) = progress {
+            progress.step("close attached history reader");
+        }
         if self.reader.take().is_some() {
+            if let Some(progress) = progress {
+                progress.step("checkpoint history through history writer");
+            }
             if let Err(error) = self.writer.with_conn(|conn| {
                 conn.busy_timeout(WAL_TRUNCATE_WAIT_BOUND)?;
-                checkpoint_on_close(conn)
+                checkpoint_on_close(conn, progress)
             }) {
                 tracing::warn!(%error, "could not checkpoint routing history on shutdown");
             }
@@ -451,9 +457,21 @@ pub(super) fn hold_source(conn: &Connection) -> rusqlite::Result<String> {
     })
 }
 
-pub(super) fn checkpoint_on_close(conn: &Connection) -> rusqlite::Result<()> {
-    let busy: i64 = conn.query_row("PRAGMA main.wal_checkpoint(TRUNCATE)", [], |row| row.get(0))?;
-    if busy != 0 {
+pub(super) fn checkpoint_on_close(
+    conn: &Connection,
+    progress: Option<&StoreCloseProgress>,
+) -> rusqlite::Result<()> {
+    let result = conn.query_row("PRAGMA main.wal_checkpoint(TRUNCATE)", [], |row| {
+        Ok(close_diagnostics::Checkpoint {
+            busy: row.get(0)?,
+            wal_frames: row.get(1)?,
+            backfilled_frames: row.get(2)?,
+        })
+    })?;
+    if let Some(progress) = progress {
+        progress.checkpoint(result);
+    }
+    if result.busy != 0 {
         return Err(rusqlite::Error::SqliteFailure(
             rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_BUSY),
             Some("WAL truncate blocked by another connection".into()),

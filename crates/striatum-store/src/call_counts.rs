@@ -160,20 +160,33 @@ impl SqliteRouteStateStore {
 
 impl Drop for SqliteRouteStateStore {
     fn drop(&mut self) {
+        let progress = self.close_progress.as_ref();
+        if let Some(progress) = progress {
+            progress.step("flush routing call counts");
+        }
         if let Err(error) = self.flush_routing_calls() {
             tracing::warn!(%error, "routing call counts could not be flushed on store close");
         }
         if let Some(history) = self.history.as_mut() {
             // Stop queued writes before checkpointing. Drop the read-only
             // attachment before either writable connection goes away.
+            if let Some(progress) = progress {
+                progress.step("join account writer");
+            }
             drop(self.account_writer.take());
-            history.close_reader_and_checkpoint();
+            history.close_reader_and_checkpoint(progress);
             if let Some(maintenance) = self.maintenance.as_mut() {
+                if let Some(progress) = progress {
+                    progress.step("checkpoint state through maintenance connection");
+                }
                 let conn = maintenance.get_mut().unwrap_or_else(|p| p.into_inner());
-                if let Err(error) = crate::history::checkpoint_on_close(conn) {
+                if let Err(error) = crate::history::checkpoint_on_close(conn, progress) {
                     tracing::warn!(%error, "could not checkpoint routing state on shutdown");
                 }
             }
+        }
+        if let Some(progress) = progress {
+            progress.step("close state writer and reader pool");
         }
     }
 }

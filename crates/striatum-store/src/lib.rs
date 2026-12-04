@@ -854,6 +854,9 @@ pub fn dev_descriptor(module_id: &str, sqlite_path: impl Into<String>) -> Storag
 pub struct SqliteRouteStateStore {
     catalog_cache_identity: AtomicU64,
     store: std::sync::Arc<connection_store::ConnectionStore>,
+    // Drop markers stay next to the fields they time without moving any SQLite
+    // handles. The field order is also the order Rust closes the handles.
+    after_state_writer: close_diagnostics::NextCloseStep,
     account_writer: std::sync::OnceLock<account_writer::AccountWriter>,
     account_state: std::sync::Arc<std::sync::OnceLock<std::sync::Arc<dyn AccountStateBridge>>>,
     /// Single-flight retries of a failed account state load: held while one
@@ -862,8 +865,12 @@ pub struct SqliteRouteStateStore {
     /// How many single-flight retries have finished. Read without the lock,
     /// so a caller can tell that a retry finished while it waited.
     account_state_retries: AtomicU64,
+    before_maintenance: close_diagnostics::NextCloseStep,
     maintenance: Option<Mutex<Connection>>,
+    after_maintenance: close_diagnostics::NextCloseStep,
     history: Option<history::History>,
+    after_history: close_diagnostics::NextCloseStep,
+    close_progress: Option<StoreCloseProgress>,
     call_counts: call_counts::RoutingCallBuffer,
     /// Class vectors are means over every complete token profile in a seven-day
     /// window, recomputed from the whole population on every route selection
@@ -907,6 +914,8 @@ pub struct SqliteRouteStateStore {
 }
 
 mod account_writer;
+mod close_diagnostics;
+pub use close_diagnostics::StoreCloseProgress;
 mod connection_store;
 #[cfg(any(test, feature = "test-support"))]
 mod reader_authorizer;
