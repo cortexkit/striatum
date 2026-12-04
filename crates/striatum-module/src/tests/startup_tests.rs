@@ -3,7 +3,9 @@
 use std::ffi::OsString;
 
 use super::*;
-use crate::operator_commands::{capture_account_quota_reply, parse_startup_mode, StartupMode};
+use crate::operator_commands::{
+    capture_account_quota_reply, help_text, parse_startup_mode, StartupMode, KNOWN_OPTIONS,
+};
 
 // This case uses a POSIX FIFO to make a filesystem write wait for a reader.
 #[cfg(unix)]
@@ -72,6 +74,101 @@ fn startup_refuses_removed_managed_settings_flag() {
         error.contains("--managed-settings has been removed"),
         "{error}"
     );
+}
+
+#[test]
+fn help_flag_wins_over_every_mode_flag() {
+    for args in [
+        vec![OsString::from("--help")],
+        vec![OsString::from("-h")],
+        vec![OsString::from("--check-config"), OsString::from("--help")],
+        vec![OsString::from("--print-manifest"), OsString::from("-h")],
+        vec![
+            OsString::from("--print-config-schema"),
+            OsString::from("--help"),
+        ],
+        vec![
+            OsString::from("--subc"),
+            OsString::from("connection.json"),
+            OsString::from("--help"),
+        ],
+        vec![
+            OsString::from("--account-quota-dry-run"),
+            OsString::from("--subc"),
+            OsString::from("connection.json"),
+            OsString::from("-h"),
+        ],
+        // Help wins even next to an unknown flag: usage answers first,
+        // refusal comes only from a real start attempt.
+        vec![OsString::from("--bogus"), OsString::from("--help")],
+    ] {
+        assert_eq!(parse_startup_mode(args).unwrap(), StartupMode::Help);
+    }
+}
+
+#[test]
+fn unknown_options_are_refused_by_name() {
+    for unknown in ["--bogus", "--halp", "-z", "--SUBC"] {
+        let error = parse_startup_mode([OsString::from(unknown)])
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains(&format!("unknown option \"{unknown}\"")),
+            "{error}"
+        );
+        assert!(error.contains("--help"), "{error}");
+    }
+    // An unknown flag next to a valid mode is still named, instead of being
+    // masked by the missing-connection-file refusal it used to trigger.
+    let error = parse_startup_mode([
+        OsString::from("--subc"),
+        OsString::from("connection.json"),
+        OsString::from("--bogus"),
+    ])
+    .unwrap_err()
+    .to_string();
+    assert!(error.contains(r#"unknown option "--bogus""#), "{error}");
+    assert!(error.contains("--help"), "{error}");
+}
+
+#[test]
+fn known_option_values_are_never_mistaken_for_unknown_options() {
+    // `--subc` and `--capture` consume the next argument as a value, even
+    // when it starts with a dash, and report its absence themselves. Here
+    // the first `--capture` takes the second as its directory, exactly as
+    // the dry-run parser reads it; the point is neither is refused as an
+    // unknown option.
+    assert_eq!(
+        parse_startup_mode([
+            OsString::from("--account-quota-dry-run"),
+            OsString::from("--subc"),
+            OsString::from("--capture"),
+            OsString::from("--capture"),
+            OsString::from("directory"),
+        ])
+        .unwrap(),
+        StartupMode::AccountQuotaDryRun {
+            connection_file_path: std::path::PathBuf::from("--capture"),
+            capture_dir: Some(std::path::PathBuf::from("--capture")),
+        }
+    );
+    let error = parse_startup_mode([OsString::from("--subc")])
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("--subc requires a value"), "{error}");
+}
+
+#[test]
+fn help_text_describes_every_accepted_flag() {
+    // The help test reads the parser's own flag table, so accepting a flag
+    // without describing it here fails this test.
+    let help = help_text();
+    assert!(help.contains("AI Model Routing"), "{help}");
+    assert!(help.contains("daemon"), "{help}");
+    for flag in KNOWN_OPTIONS {
+        assert!(help.contains(flag), "help must describe {flag}:\n{help}");
+    }
+    assert!(help.contains("config-convert"), "{help}");
 }
 
 #[test]
