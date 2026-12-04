@@ -184,10 +184,10 @@ impl Rig {
         let stderr = String::from_utf8(output.stderr).unwrap();
         assert!(output.status.success(), "{stderr}");
         // A caller can enable just the shutdown target to time successful exits.
-        for line in stderr
-            .lines()
-            .filter(|line| line.starts_with("DEBUG shutdown phase completed "))
-        {
+        for line in stderr.lines().filter(|line| {
+            line.starts_with("DEBUG shutdown phase completed ")
+                || line.starts_with("DEBUG SQLite close step completed: ")
+        }) {
             eprintln!("{line}");
         }
         stderr
