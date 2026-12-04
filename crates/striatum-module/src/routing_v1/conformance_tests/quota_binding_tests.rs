@@ -2,6 +2,7 @@ use super::*;
 use crate::quota_events::admission_test_ingest::{
     claude, timed_out_claude, AdmissionIngest, A, B, CRED_A, CRED_B, NOW,
 };
+use cortexkit_claustrum_client::{decode_list_scoped_reply, ScopedCredentialListing};
 
 const OTHER_ACCOUNT: &str = "00000000-0000-4000-8000-00000000002a";
 const MODEL: &str = "claude-opus-5-5";
@@ -24,6 +25,17 @@ impl Fixture {
 
     async fn with_incarnation(incarnation: Option<&str>) -> Self {
         let _clock = crate::InjectedClock::set(NOW as u64);
+        let mut fixture = Self::empty();
+        fixture.list(NOW, 1, incarnation, None);
+        fixture.bind().await;
+        fixture
+            .ingest
+            .snapshot(NOW, &[claude(A, NOW), claude(B, NOW)], true)
+            .await;
+        fixture
+    }
+
+    fn empty() -> Self {
         let harness = Harness::new("quota-binding");
         let mut fact = super::super::account_classes_tests::account_fact("anthropic");
         fact.model_id = MODEL.into();
@@ -34,28 +46,25 @@ impl Fixture {
         super::super::account_classes_tests::catalog_fact(&harness, &fact);
         let accounts = crate::ACCOUNT_QUOTA.get().unwrap().clone();
         let ingest = AdmissionIngest::new(harness.store.clone(), accounts);
-        let mut fixture = Self {
+        Self {
             harness,
             credentials: BrocaCredentials::default(),
             ingest,
             fact,
             route: None,
-        };
-        fixture.list(NOW, 1, incarnation, None);
-        fixture.harness.edit_config(|config| {
+        }
+    }
+
+    async fn bind(&mut self) {
+        self.harness.edit_config(|config| {
             config["runners"] = json!([{"module": RUNNER, "via_vault": true}]);
             config["providers"]["anthropic"]["subscription"] = json!(true);
         });
-        fixture.route = Some(fixture.harness.bind(reserved(RUNNER), None).await);
-        fixture
-            .ingest
-            .snapshot(NOW, &[claude(A, NOW), claude(B, NOW)], true)
-            .await;
-        fixture
+        self.route = Some(self.harness.bind(reserved(RUNNER), None).await);
     }
 
     fn list(&mut self, at: i64, version: u64, incarnation: Option<&str>, explicit_a: Option<&str>) {
-        let listing = cortexkit_claustrum_client::decode_list_scoped_reply(json!({
+        let listing = decode_list_scoped_reply(json!({
             "view": format!("{}-v{version}", incarnation.unwrap_or("legacy")), "credentials": [
                 {"id": CRED_A, "type": "oauth", "auth_method": "oauth", "state": "active",
                     "incarnation": incarnation, "record_version": version, "operations":["get","list"], "refresh_adapter":"anthropic", "serves":["anthropic"],
@@ -74,12 +83,16 @@ impl Fixture {
         assert_eq!(listing.credentials[0].account_id.as_deref(), explicit_a);
         assert_eq!(listing.credentials[0].record_version, version);
         assert_eq!(listing.credentials[0].incarnation.as_deref(), incarnation);
+        self.apply_listing(at, &listing);
+    }
+
+    fn apply_listing(&mut self, at: i64, listing: &ScopedCredentialListing) {
         let accounts = crate::ACCOUNT_QUOTA.get().unwrap();
         let roster =
-            account_quota::apply_roster_listing(&mut accounts.lock().unwrap(), &listing, at)
+            account_quota::apply_roster_listing(&mut accounts.lock().unwrap(), listing, at)
                 .unwrap();
         crate::account_writer::put_account_vault_roster(self.harness.store(), &roster).unwrap();
-        self.credentials.apply_listing(&listing, at as u64);
+        self.credentials.apply_listing(listing, at as u64);
         self.credentials.refresh_serving_methods(
             &accounts.lock().unwrap(),
             &[self.fact.clone()],
@@ -145,6 +158,104 @@ fn assert_sticky_on_a(reply: &Value) {
     assert_eq!(reply["reason"]["code"], "sticky_hit", "{reply}");
     assert_eq!(reply["account"]["account_id"], A, "{reply}");
     assert_eq!(reply["account"]["credential_id"], CRED_A, "{reply}");
+}
+
+#[tokio::test]
+async fn recorded_claude_combined_account_joins_only_exact_usage_and_stays_sticky() {
+    const REPLY: &[u8] = include_bytes!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/fixtures/claustrum-list-scoped-claude-combined-account-v1.json"
+    ));
+    const COMBINED: &str =
+        "11111111-2222-4333-8444-555555555555:66666666-7777-4888-9999-000000000000";
+    const BARE: &str = "11111111-2222-4333-8444-555555555555";
+    const LOGIN: &str = "oauth:anthropic:example";
+
+    let _clock = crate::InjectedClock::set(NOW as u64);
+    let listing = decode_list_scoped_reply(serde_json::from_slice(REPLY).unwrap()).unwrap();
+    assert!(listing.undecodable_credentials.is_empty());
+    let [row] = listing.credentials.as_slice() else {
+        panic!(
+            "expected one vault login, got {}",
+            listing.credentials.len()
+        );
+    };
+    assert_eq!(row.id, LOGIN);
+    assert_eq!(row.state, "active");
+    assert_eq!(row.account_id.as_deref(), Some(COMBINED));
+
+    let mut fixture = Fixture::empty();
+    fixture.apply_listing(NOW, &listing);
+    fixture.bind().await;
+    let route = fixture.route.as_ref().unwrap();
+    let request = |id: &str, conversation: &str| {
+        json!({
+            "provider": "anthropic", "model": MODEL, "conversation_key": conversation,
+            "admission_id": id, "initial_input_bytes": 1000, "head_turn": true,
+            "candidates": {"view_digest": listing.view, "accounts": [
+                {"account_id": row.account_id, "credential_id": row.id}
+            ]}
+        })
+    };
+    let reading = |account, at| {
+        let mut entry = claude(account, at);
+        // Make account the only identity the usage reading can join on.
+        entry.as_object_mut().unwrap().remove("credentialRef");
+        entry
+    };
+    fixture
+        .ingest
+        .snapshot(NOW, &[reading(BARE, NOW)], true)
+        .await;
+    let bare = route
+        .call("route.account_for", &request("bare-usage", "bare"))
+        .await;
+    let decision = fixture.decision("bare-usage");
+    assert_eq!(
+        decision["explanation"]["roster"]["account_ids"],
+        json!([COMBINED]),
+        "{bare:?}"
+    );
+    assert_eq!(
+        decision["explanation"]["accounts"][0]["exclusions"],
+        json!([{"reason": "quota_missing"}]),
+        "{decision}"
+    );
+
+    let at = NOW + 1_000;
+    let _clock = crate::InjectedClock::set(at as u64);
+    fixture
+        .ingest
+        .snapshot(at, &[reading(COMBINED, at)], true)
+        .await;
+    let first = route
+        .call("route.account_for", &request("exact-usage", "sticky"))
+        .await;
+    assert_eq!(first.0, FrameType::Response, "{first:?}");
+    let first = &first.1["result"];
+    assert_eq!(first["account"]["account_id"], COMBINED, "{first}");
+    assert_eq!(first["account"]["credential_id"], LOGIN, "{first}");
+    assert_eq!(first["reason"]["code"], "cold_scored", "{first}");
+    let decision = fixture.decision("exact-usage");
+    let note = &decision["explanation"]["accounts"][0];
+    assert_eq!(note["account_id"], COMBINED, "{note}");
+    assert!(
+        note["window_weights"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|window| window["used_percent"] == 50.0),
+        "expected the matching Insula reading to score the login: {note}"
+    );
+
+    let sticky = route
+        .call("route.account_for", &request("sticky-reuse", "sticky"))
+        .await;
+    assert_eq!(sticky.0, FrameType::Response, "{sticky:?}");
+    let sticky = &sticky.1["result"];
+    assert_eq!(sticky["reason"]["code"], "sticky_hit", "{sticky}");
+    assert_eq!(sticky["account"], first["account"], "{sticky}");
+    assert_eq!(sticky["pin"]["id"], first["pin"]["id"], "{sticky}");
 }
 
 #[tokio::test]
