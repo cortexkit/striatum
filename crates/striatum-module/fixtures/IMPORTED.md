@@ -276,6 +276,20 @@ JSON samples were verified against the supplied manifest before import.
 | `broca-runner-serves-1126/role-describe-serves.json` | `ee737df8a5b7dac07983e1d10433cc62412a4469b5bfe896f64223d5a261bf31` |
 | `broca-runner-serves-1126/SHA256SUMS` | `086a261ba4217d9015b2d904d3ac0c892d4f8aa22898440149b9a8e171babb0d` |
 
+## Broca single-harness reader check
+
+`broca-one-harness-1203/` copies Broca 0.4.183's 3 Dec 2026 test-rig output
+byte for byte from `.cortexkit/internal-docs/contract-ref/broca-one-harness-1203/`.
+The rig ran the real Model Runner against a synthetic catalog. The captures are
+the HELLO `routing/v1` slot and the reply bodies from default `role.describe`
+and `role.describe {"serves": true}`.
+
+| Imported path | SHA-256 |
+| --- | --- |
+| `broca-one-harness-1203/hello-routing-slot.json` | `2a69b3d6af26c4f44dbb83b23eecdde6c1b3f532cb0c6ae5a34b18b7a61fe2be` |
+| `broca-one-harness-1203/role-describe.json` | `d2c218553bb518c1809e3669ec502e732701b1ae9be9c324c74ae32bebf1c399` |
+| `broca-one-harness-1203/role-describe-serves.json` | `894e330b334e5405c64f989c50df9cc9620ba78f98b67a7c5d56de01428b3b81` |
+
 ## Astrocyte per-pool plan values
 
 `astrocyte-spend-multiplier-report-v2/` copies Astrocyte's
