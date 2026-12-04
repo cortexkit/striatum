@@ -732,6 +732,50 @@ fn refuses_recorded_098_without_a_complete_layout() {
 }
 
 #[test]
+fn shutdown_state_checkpoint_replaces_the_serving_busy_handler() {
+    thread_local! {
+        static SERVING_HANDLER_CALLED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
+    fn serving_busy_handler(_attempt: i32) -> bool {
+        SERVING_HANDLER_CALLED.set(true);
+        false
+    }
+
+    let scratch = ScratchDir::new("state-close-timeout");
+    let path = scratch.path().join("store.db");
+    let store = open(&path);
+    let reader = Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+    reader
+        .execute_batch("BEGIN; SELECT * FROM sqlite_schema;")
+        .unwrap();
+    // This commit creates WAL frames newer than the reader's snapshot.
+    store
+        .record_routing_call("route.explain", "test", "test")
+        .unwrap();
+    assert_eq!(store.flush_routing_calls().unwrap(), 1);
+    store
+        .store
+        .with_conn_mut(|conn| {
+            let (logged, backfilled): (i64, i64) =
+                conn.query_row("PRAGMA main.wal_checkpoint(PASSIVE)", [], |row| {
+                    Ok((row.get(1)?, row.get(2)?))
+                })?;
+            assert!(logged > backfilled, "reader did not pin the WAL");
+            // Detect use of the serving handler without waiting for its retries.
+            conn.busy_handler(Some(serving_busy_handler))
+        })
+        .unwrap();
+
+    drop(store);
+    reader.execute_batch("COMMIT").unwrap();
+    assert!(
+        !SERVING_HANDLER_CALLED.get(),
+        "final state checkpoint invoked the serving busy handler"
+    );
+}
+
+#[test]
 fn shutdown_history_checkpoint_uses_the_state_wait_bound() {
     let scratch = ScratchDir::new("history-close-timeout");
     let mut store = open(&scratch.path().join("store.db"));
