@@ -253,9 +253,10 @@ impl Wire {
         let (kind, body) = match serde_json::from_slice::<ConfigReviewRequest>(&frame.body) {
             Ok(request) => {
                 let settings = Arc::clone(&self.settings);
-                let reply = tokio::task::spawn_blocking(move || settings.config_review(request))
-                    .await
-                    .map_err(|error| ModuleError::Message(format!("config.review: {error}")))?;
+                let reply =
+                    crate::shutdown::spawn_blocking(move || settings.config_review(request))
+                        .await
+                        .map_err(|error| ModuleError::Message(format!("config.review: {error}")))?;
                 (FrameType::Response, serde_json::to_vec(&reply))
             }
             Err(_) => (
@@ -410,7 +411,7 @@ impl Driver {
         let settings = Arc::clone(&self.wire.settings);
         let view = Arc::new(view);
         let delivered = Arc::clone(&view);
-        tokio::task::spawn_blocking(move || settings.config_apply(&delivered))
+        crate::shutdown::spawn_blocking(move || settings.config_apply(&delivered))
             .await
             .map_err(|error| vec![format!("config.apply: {error}")])??;
         self.wire
@@ -517,7 +518,7 @@ impl Wire {
 
 async fn load_files(path: &Path) -> Result<(), ModuleError> {
     let path = path.to_owned();
-    tokio::task::spawn_blocking(move || Settings::config_files(&path))
+    crate::shutdown::spawn_blocking(move || Settings::config_files(&path))
         .await
         .map_err(|error| ModuleError::Message(format!("reading routing settings: {error}")))?
 }

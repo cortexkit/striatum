@@ -50,7 +50,10 @@ impl BackgroundLoops {
     where
         F: std::future::Future<Output = ()> + Send + 'static,
     {
-        let handle = self.tasks.spawn(task);
+        let handle = self.tasks.spawn(async move {
+            let _active = crate::shutdown::ActiveWork::task(name);
+            task.await;
+        });
         self.names.insert(handle.id(), name);
     }
 
@@ -155,7 +158,7 @@ pub(super) async fn start(
     // Restore both quota identities and the full credential listing before any
     // request can run. Store reads belong on the blocking pool, not Tokio workers.
     let restore_store = Arc::clone(store);
-    let (restored, mut credentials) = tokio::task::spawn_blocking(move || {
+    let (restored, mut credentials) = crate::shutdown::spawn_blocking(move || {
         let state = account_quota::restore_account_state(restore_store.as_ref());
         let mut credentials = BrocaCredentials::default();
         account_quota::restore_credential_listing(restore_store.as_ref(), &mut credentials);
@@ -222,7 +225,7 @@ pub(super) async fn start(
         Arc::clone(&broca_credentials),
         config.config_path.clone(),
     );
-    tokio::task::spawn_blocking(move || {
+    crate::shutdown::spawn_blocking(move || {
         account_quota::refresh_serving_methods(
             &join_state,
             &join_store,

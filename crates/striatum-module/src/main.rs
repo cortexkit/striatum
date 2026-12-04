@@ -304,7 +304,10 @@ async fn run(
     };
     let (mut read_half, write_half) = tokio::io::split(stream);
     let (tx, rx) = mpsc::channel::<Frame>(EGRESS_BUFFER);
-    let writer = tokio::spawn(drain_writer(write_half, rx));
+    let writer = tokio::spawn(async move {
+        let _active = shutdown::ActiveWork::task("supervisor writer");
+        drain_writer(write_half, rx).await
+    });
 
     // Quota delivery runs off the selection hot path. Bus notices fetch bodies
     // over independent outbound insula connections; route.select only reads the
@@ -328,6 +331,7 @@ async fn run(
     )
     .await;
     shutdown.begin();
+    shutdown.waiting_for("supervisor writer drain");
     drop(read_half);
     drop(tx);
 
@@ -337,6 +341,7 @@ async fn run(
     // The writer closes only after the in-flight request handlers have dropped
     // their reply senders. Flush their final diagnostic increments together.
     if let Some(store) = store {
+        shutdown.waiting_for("final routing call count flush");
         background::flush_call_counts(Arc::clone(store)).await;
     }
     match (loop_result, writer_result) {
@@ -419,7 +424,7 @@ where
     // never on a runtime worker. A failed load does not stop the module: the
     // writer stays up, and each account request or Tick loads again.
     let loading = Arc::clone(store);
-    match tokio::task::spawn_blocking(move || account_state::initialize(loading.as_ref())).await {
+    match shutdown::spawn_blocking(move || account_state::initialize(loading.as_ref())).await {
         Ok(Ok(())) => {}
         Ok(Err(error)) => tracing::error!(
             %error,
@@ -553,6 +558,7 @@ where
     };
     drop(claims);
     drop(settings);
+    shutdown.waiting_for("background loop joins and final quota snapshot flush");
     shutdown.begin();
     let flushed = quota_events::finish_clean_exit(loops, quota_cache, Arc::clone(store))
         .await

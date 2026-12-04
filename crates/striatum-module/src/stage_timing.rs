@@ -10,15 +10,22 @@ static SERIALIZATION_NS: AtomicU64 = AtomicU64::new(0);
 
 /// Carry the current background pass into the blocking pool and merge only its
 /// completed work. The scope is restored before the pool reuses the thread.
-pub(crate) async fn spawn_job_blocking<F, T>(f: F) -> Result<T, tokio::task::JoinError>
+#[track_caller]
+pub(crate) fn spawn_job_blocking<F, T>(
+    f: F,
+) -> impl std::future::Future<Output = Result<T, tokio::task::JoinError>>
 where
     F: FnOnce() -> T + Send + 'static,
     T: Send + 'static,
 {
-    let (result, work) =
-        tokio::task::spawn_blocking(striatum_store::job_timing::blocking(f)).await?;
-    striatum_store::job_timing::record(work);
-    Ok(result)
+    let caller = std::panic::Location::caller();
+    async move {
+        let (result, work) =
+            crate::shutdown::spawn_blocking_at(caller, striatum_store::job_timing::blocking(f))
+                .await?;
+        striatum_store::job_timing::record(work);
+        Ok(result)
+    }
 }
 
 #[cfg(test)]
