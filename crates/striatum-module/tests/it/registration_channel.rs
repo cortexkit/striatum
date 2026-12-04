@@ -127,6 +127,7 @@ impl Rig {
                 .unwrap(),
             ),
             machine_id: None,
+            resume_token: None,
         };
         reply(peer, hello, FrameType::HelloAck, ack).await;
     }

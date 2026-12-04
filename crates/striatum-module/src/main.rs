@@ -603,9 +603,8 @@ async fn send_hello(
         // Advertise health.check: the daemon's prober is capability-gated and only probes
         // modules that DECLARE the op: answering it (handle_control_request) is not enough.
         // The daemon likewise requires config.review to be advertised before it can ask
-        // for a review. Mirror subc-client-rs 0.41.1: advertise config.review in HELLO
-        // (src/lib.rs:2829-2844, 3837-3845), then send config.declare only if HELLO_ACK
-        // lists config.gate (src/config.rs:187).
+        // for a review. The module advertises config.review here and sends
+        // config.declare only if the daemon advertises config.gate in HELLO_ACK.
         control_ops: Some(vec![
             MODULE_CONTROL_OP_HEALTH_CHECK.to_owned(),
             CONFIG_REVIEW_OP.to_owned(),
@@ -615,6 +614,10 @@ async fn send_hello(
         } else {
             hello_launch_nonce()?
         },
+        // Keep the initial handshake: this loop does not resume a session or offer
+        // optional capabilities on the control connection.
+        module_capabilities: None,
+        resume_token: None,
     })
     .map_err(ModuleError::Json)?;
     let frame = Frame::build(FrameType::Hello, control_flags(), 0, 0, HELLO_CORR, body)
@@ -979,6 +982,8 @@ pub(crate) fn manifest(module_id: &str) -> ModuleManifest {
         // The name `ck`, the desktop app and the phone show for this module.
         .display_name(Some(DISPLAY_NAME.into()))
         .expect("the display name constant is valid plain text")
+        .module_name(Some("Striatum".into()))
+        .expect("the module name is valid plain text")
         .trust_tier(Some(TrustTier::FirstParty))
         .provenance(declared_provenance())
         .bindings(Some(Bindings {

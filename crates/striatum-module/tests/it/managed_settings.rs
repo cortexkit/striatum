@@ -249,6 +249,7 @@ pub(super) async fn launch_with_ack(
             .unwrap(),
         ),
         machine_id: None,
+        resume_token: None,
     };
     let ack = Frame::build_with_version(
         ver,

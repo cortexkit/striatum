@@ -683,6 +683,7 @@ async fn health_check_reports_degraded_naming_the_stale_quota_age() {
         status,
         detail,
         metrics,
+        summary: _,
     } = health_report_for(walled_codex_cache_aged(7 * 60 * 60_000 + 5 * 60_000)).await
     else {
         panic!("health.check answers with a health report");
@@ -735,6 +736,7 @@ async fn health_check_reports_unmapped_credentials_without_degrading_and_joins_s
         status,
         detail,
         metrics,
+        summary: _,
     } = health_report_for_with_credentials(
         walled_codex_cache_aged(QUOTA_STALE_AFTER_MS + 60_000),
         &broca_credentials,
@@ -763,6 +765,7 @@ async fn health_check_reports_unmapped_credentials_without_degrading_and_joins_s
         status,
         detail,
         metrics,
+        summary: _,
     } = health_report_for_with_credentials(QuotaCache::default(), &broca_credentials).await
     else {
         panic!("health.check answers with a health report");
