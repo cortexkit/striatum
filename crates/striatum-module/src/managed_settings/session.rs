@@ -78,6 +78,7 @@ impl Session {
         crate::info_operator(format!("[striatum] {WAITING}"));
         let connection_file = connection_file.to_owned();
         let task = tokio::spawn(async move {
+            crate::logging::startup_phase("managed settings task entered");
             enum InitialGet {
                 Fetch,
                 Probed(Result<ConfigGetReply, ConfigError>),

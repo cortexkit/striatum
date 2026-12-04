@@ -8,9 +8,10 @@ use std::process::{Command, Output};
 use subc_client_rs::config::CONFIG_GATE_CAPABILITY;
 use subc_protocol::{Flags, Frame, FrameType, Priority, SUBC_MODULE_ID_ENV};
 use subc_transport::{read_frame, write_frame};
-use tokio::{process::Child, time::timeout};
+use tokio::time::timeout;
 
 use super::managed_settings::{launch_with_ack, DEADLINE};
+use super::routing_child_tests::{RoutingChild, StartupTrace};
 
 struct Home(cortexkit_test_support::ScratchDir);
 
@@ -44,12 +45,20 @@ impl Home {
     }
 
     async fn run_with_file_settings(&self) -> Output {
-        let (child, _peer, _) = launch_with_ack(&self.0, self.command(true), vec![]).await;
+        let (child, _peer, _) = launch_with_ack(
+            &self.0,
+            self.command(true),
+            vec![],
+            &mut StartupTrace::new(),
+        )
+        .await;
         wait_for_output(child).await
     }
 
     async fn assert_file_settings_serve(&self, command: Command) {
-        let (child, mut peer, hello) = launch_with_ack(&self.0, command, vec![]).await;
+        let mut startup = StartupTrace::new();
+        let (child, mut peer, hello) =
+            launch_with_ack(&self.0, command, vec![], &mut startup).await;
         let control_frame = |ty, corr| {
             Frame::build_with_version(
                 hello.header.ver,
@@ -67,7 +76,7 @@ impl Home {
             read_frame(&mut peer).await
         })
         .await
-        .expect("routing did not answer PING");
+        .unwrap_or_else(|_| panic!("routing did not answer PING\n{startup}{}", child.stderr()));
         let pong = match reply {
             Ok(Some(frame)) => frame,
             other => {
@@ -107,7 +116,7 @@ impl Home {
     }
 }
 
-async fn wait_for_output(child: Child) -> Output {
+async fn wait_for_output(mut child: RoutingChild) -> Output {
     timeout(DEADLINE, child.wait_with_output())
         .await
         .expect("routing did not exit")
@@ -219,8 +228,13 @@ async fn non_default_module_id_reads_and_declares_its_own_settings_file() {
         "{report}"
     );
 
-    let (child, mut peer, hello) =
-        launch_with_ack(&home.0, command(), vec![CONFIG_GATE_CAPABILITY.into()]).await;
+    let (child, mut peer, hello) = launch_with_ack(
+        &home.0,
+        command(),
+        vec![CONFIG_GATE_CAPABILITY.into()],
+        &mut StartupTrace::new(),
+    )
+    .await;
     let declare = timeout(DEADLINE, read_frame(&mut peer))
         .await
         .unwrap()

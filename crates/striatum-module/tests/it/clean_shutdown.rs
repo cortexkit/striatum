@@ -3,7 +3,6 @@
 use std::{
     io,
     path::Path,
-    process::Stdio,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
@@ -12,6 +11,8 @@ use serde_json::json;
 use subc_protocol::{Flags, Frame, FrameType, ModuleHelloAckBody, Priority};
 use subc_transport::{authenticate_server, read_frame, write_frame};
 use tokio::{io::AsyncWriteExt, net::TcpListener, process::Command, time::timeout};
+
+use super::routing_child_tests::{trace_child_startup, RoutingChild, StartupTrace};
 
 #[tokio::test]
 async fn clean_shutdown_on_goodbye_leaves_no_sqlite_sidecars() {
@@ -36,7 +37,9 @@ enum Stop {
 }
 
 async fn assert_store_closed(stop: Stop) {
+    let mut startup = StartupTrace::new();
     let scratch = ScratchDir::new("routing-clean-shutdown");
+    startup.mark("scratch ready");
     let root = scratch.path();
     let state = root.join("store.db");
     let archive = root.join("history.db");
@@ -58,22 +61,31 @@ async fn assert_store_closed(stop: Stop) {
     );
 
     let binary = stage_test_binary(Path::new(env!("CARGO_BIN_EXE_ck-striatum")));
-    let mut module = Command::from(fenced_command(&binary, root))
-        .current_dir(root)
-        .arg("--subc")
-        .arg(&connection_file)
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true)
-        .spawn()
-        .expect("start ck-striatum");
+    startup.mark("executable staged");
+    let mut command = fenced_command(&binary, root);
+    trace_child_startup(&mut command);
+    let mut module = RoutingChild::spawn(
+        Command::from(command)
+            .current_dir(root)
+            .arg("--subc")
+            .arg(&connection_file),
+    )
+    .expect("start ck-striatum");
+    startup.mark("spawn returned");
+    let stderr = module.stderr();
 
     let ready = timeout(Duration::from_secs(10), async {
         let (mut peer, _) = listener.accept().await?;
+        startup.mark("TCP accepted");
         authenticate_server(&mut peer, &key, &daemon, "0.40.0", Duration::from_secs(2))
             .await
-            .unwrap();
-        let hello = read_frame(&mut peer).await.unwrap().expect("module HELLO");
+            .map_err(io::Error::other)?;
+        startup.mark("authenticated");
+        let hello = read_frame(&mut peer)
+            .await
+            .map_err(io::Error::other)?
+            .ok_or_else(|| io::Error::other("expected module HELLO"))?;
+        startup.mark("HELLO received");
         assert_eq!(hello.header.ty, FrameType::Hello);
         let ver = hello.header.ver;
         write_frame(
@@ -99,19 +111,28 @@ async fn assert_store_closed(stop: Stop) {
             ),
         )
         .await
-        .unwrap();
+        .map_err(io::Error::other)?;
+        startup.mark("HELLO_ACK sent");
         // The module answers PING only once the store and all serving loops are up.
         write_frame(&mut peer, &control_frame(ver, FrameType::Ping, vec![]))
             .await
-            .unwrap();
-        let pong = read_frame(&mut peer).await.unwrap().expect("module PONG");
+            .map_err(io::Error::other)?;
+        startup.mark("PING sent");
+        let pong = read_frame(&mut peer)
+            .await
+            .map_err(io::Error::other)?
+            .ok_or_else(|| io::Error::other("expected module PONG"))?;
         assert_eq!(pong.header.ty, FrameType::Pong);
         Ok::<_, io::Error>((peer, ver))
     });
-    let (mut peer, ver) = tokio::select! {
-        status = module.wait() => panic!("ck-striatum exited before serving: {status:?}"),
-        ready = ready => ready.expect("ck-striatum startup timed out").unwrap(),
+    let result = tokio::select! {
+        status = module.wait() => Err(format!("ck-striatum exited before serving: {status:?}")),
+        ready = ready => match ready {
+            Ok(result) => result.map_err(|error| error.to_string()),
+            Err(_) => Err("ck-striatum startup timed out".into()),
+        },
     };
+    let (mut peer, ver) = result.unwrap_or_else(|error| panic!("{error}\n{startup}{stderr}"));
 
     let sidecars = [
         "store.db-wal",

@@ -3,7 +3,6 @@
 use std::{
     collections::HashSet,
     path::Path,
-    process::Stdio,
     sync::{Arc, Mutex},
 };
 
@@ -28,10 +27,12 @@ use subc_transport::{authenticate_server, read_frame, write_frame, AuthError};
 use tokio::{
     io::{AsyncRead, AsyncWrite},
     net::{TcpListener, TcpStream},
-    process::{Child, Command},
+    process::Command,
     task::JoinSet,
-    time::{timeout, Duration},
+    time::{timeout, timeout_at, Duration, Instant},
 };
+
+use super::routing_child_tests::RoutingChild;
 
 const KEY: [u8; 32] = [7; 32];
 const DAEMON: [u8; 16] = [0; 16];
@@ -77,14 +78,12 @@ impl Rig {
             .arg("--subc")
             .arg(root.join("connection.json"))
             .env("SUBC_LAUNCH_NONCE", NONCE)
-            .env(DAEMON_PID_ENV, std::process::id().to_string())
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped());
+            .env(DAEMON_PID_ENV, std::process::id().to_string());
         command
     }
 
     #[cfg(unix)]
-    async fn launch(&self) -> (Child, impl Stream) {
+    async fn launch(&self) -> (RoutingChild, impl Stream) {
         let (peer, inherited, descriptor) = registration_socketpair().unwrap();
         let mut slots = ChildDescriptorSlots::default();
         slots.channel(inherited).unwrap();
@@ -99,7 +98,7 @@ impl Rig {
     }
 
     #[cfg(windows)]
-    async fn launch(&self) -> (Child, impl Stream) {
+    async fn launch(&self) -> (RoutingChild, impl Stream) {
         let pipe = RegistrationPipe::new().unwrap();
         let mut command = self.command();
         command.env(HANDOFF_ENV, pipe.name());
@@ -110,7 +109,12 @@ impl Rig {
         })
         .await
         .unwrap()
-        .unwrap();
+        .unwrap_or_else(|error| {
+            panic!(
+                "routing registration pipe did not connect: {error}\n{}",
+                child.stderr()
+            )
+        });
         (child, peer)
     }
 
@@ -133,8 +137,8 @@ impl Rig {
     }
 }
 
-fn spawn(command: std::process::Command) -> Child {
-    Command::from(command).kill_on_drop(true).spawn().unwrap()
+fn spawn(command: std::process::Command) -> RoutingChild {
+    RoutingChild::spawn(&mut Command::from(command)).unwrap()
 }
 
 trait Stream: AsyncRead + AsyncWrite + Unpin + Send {}
@@ -176,7 +180,7 @@ async fn reply(
     write_frame(peer, &frame).await.unwrap();
 }
 
-async fn stop(child: Child, peer: &mut (impl AsyncWrite + Unpin), ver: u8) {
+async fn stop(mut child: RoutingChild, peer: &mut (impl AsyncWrite + Unpin), ver: u8) {
     let goodbye = Frame::build_with_version(
         ver,
         FrameType::Goodbye,
@@ -219,7 +223,7 @@ async fn assert_hello_uses_private_channel() {
             _ = rig.tcp.accept() => panic!("module dialed the connection-file endpoint for registration"),
             hello = async { auth(&mut socket).await; recv(&mut socket).await } => hello,
         }
-    }).await.unwrap();
+    }).await.unwrap_or_else(|_| panic!("routing did not send private HELLO\n{}", child.stderr()));
     assert_eq!(hello.header.ty, FrameType::Hello);
     let body = serde_json::from_slice::<Value>(&hello.body).unwrap();
     assert_eq!(body["manifest"]["module_id"], "striatum");
@@ -233,12 +237,14 @@ async fn broken_channel_fails_instead_of_dialing_tcp() {
     let rig = Rig::new().await;
     let mut command = rig.command();
     command.env(HANDOFF_ENV, "broken");
-    let output = timeout(DEADLINE, async {
+    let deadline = Instant::now() + DEADLINE;
+    let mut child = spawn(command);
+    let output = timeout_at(deadline, async {
         tokio::select! {
             _ = rig.tcp.accept() => panic!("module fell back to the TCP endpoint after a broken handoff"),
-            output = spawn(command).wait_with_output() => output.unwrap(),
+            output = child.wait_with_output() => output.unwrap(),
         }
-    }).await.unwrap();
+    }).await.unwrap_or_else(|_| panic!("routing did not reject broken handoff\n{}", child.stderr()));
     assert!(!output.status.success());
     let stderr = String::from_utf8_lossy(&output.stderr);
     #[cfg(unix)]
@@ -264,7 +270,7 @@ async fn legacy_hello_still_dials_tcp_and_presents_launch_nonce() {
         (peer, hello)
     })
     .await
-    .unwrap();
+    .unwrap_or_else(|_| panic!("routing did not send legacy HELLO\n{}", child.stderr()));
     assert_eq!(hello.header.ty, FrameType::Hello);
     assert_eq!(
         serde_json::from_slice::<Value>(&hello.body).unwrap()["launch_nonce"],
@@ -391,7 +397,7 @@ async fn accept_claimed(mut peer: TcpStream, issued: Issued) -> Option<Value> {
 #[tokio::test]
 async fn quota_and_sdk_present_minted_claims_before_route_traffic() {
     let rig = Rig::new().await;
-    let (_child, mut socket) = rig.launch().await;
+    let (child, mut socket) = rig.launch().await;
     let (mut primary, hello): (Box<dyn Stream>, _) = timeout(DEADLINE, async {
         tokio::select! {
             // Let a TCP-registering implementation start so this test fails on
@@ -408,7 +414,12 @@ async fn quota_and_sdk_present_minted_claims_before_route_traffic() {
         }
     })
     .await
-    .unwrap();
+    .unwrap_or_else(|_| {
+        panic!(
+            "routing did not send HELLO before claim traffic\n{}",
+            child.stderr()
+        )
+    });
     assert_eq!(hello.header.ty, FrameType::Hello);
     rig.ack(&mut primary, &hello).await;
     let issued: Issued = Arc::default();
@@ -434,6 +445,7 @@ async fn quota_and_sdk_present_minted_claims_before_route_traffic() {
     .await;
     assert!(
         result.is_ok(),
-        "observed claims and route traffic: Insula={quota}, SDK bus={sdk}"
+        "observed claims and route traffic: Insula={quota}, SDK bus={sdk}\n{}",
+        child.stderr()
     );
 }
