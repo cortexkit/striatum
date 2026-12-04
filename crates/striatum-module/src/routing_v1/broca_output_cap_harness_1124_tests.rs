@@ -35,7 +35,7 @@ const PROPOSED: Slot = Slot {
 };
 const QUICK: &[u8] =
     include_bytes!("../../fixtures/broca-runner-serves-1126/hello-routing-slot.json");
-const BASAL: &[u8] = br#"{"consumer":"broca.complete.basal.run","requirements":{"iq":30,"max_output_tokens":16,"input_tokens":200,"max_cost_usd":0.01},"runners":["broca"]}"#;
+pub(super) const BASAL: &[u8] = br#"{"consumer":"broca.complete.basal.run","requirements":{"iq":30,"max_output_tokens":16,"input_tokens":200,"max_cost_usd":0.01},"runners":["broca"]}"#;
 
 struct Slot {
     bytes: &'static [u8],
@@ -88,7 +88,7 @@ fn publish_fixture_serves(harness: &Harness, split: bool, allow_opencode: bool) 
     harness.publish_runner_serves("broca", &json!({"generation":generation,"harnesses":lists}));
 }
 
-fn model(provider: &str, model: &str, method: &str, kind: &str) -> ModelFact {
+pub(super) fn model(provider: &str, model: &str, method: &str, kind: &str) -> ModelFact {
     let mut fact = crate::tests::fact(provider, model);
     fact.auth_methods = Some(vec![method.into()]);
     fact.max_output_tokens = Some(32_000);
@@ -115,7 +115,7 @@ fn setup(include_metered: bool) -> Arc<Harness> {
     setup_with_models("broca-output-cap-harness", &facts)
 }
 
-fn setup_with_models(label: &str, facts: &[ModelFact]) -> Arc<Harness> {
+pub(super) fn setup_with_models(label: &str, facts: &[ModelFact]) -> Arc<Harness> {
     let harness = Harness::new(label);
     // Migrations seed unrelated models; only the fixture routes should be present.
     for fact in harness.store().get_facts().unwrap() {
