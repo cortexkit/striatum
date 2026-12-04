@@ -119,10 +119,10 @@ fn stderr(output: Output) -> String {
     String::from_utf8(output.stderr).unwrap()
 }
 
-fn debug_path_fragment(path: &Path) -> String {
-    // main returns a Debug-formatted error, so backslashes are escaped.
-    let quoted = format!("{:?}", path.to_str().unwrap());
-    quoted[1..quoted.len() - 1].to_owned()
+/// The path fragment an option error prints: `main` renders errors with
+/// `Display`, so the message holds the plain path, backslashes unescaped.
+fn displayed_path_fragment(path: &Path) -> String {
+    path.display().to_string()
 }
 
 async fn invalid_startup(document: &str, token: &str) {
@@ -188,7 +188,10 @@ async fn check_config_refuses_a_consumer_name_the_declared_schema_rejects() {
     home.assert_file_settings_serve(home.command(true)).await;
 
     let message = stderr(home.run_with_args(true, &["--check-config"]));
-    assert!(message.contains(&debug_path_fragment(&path)), "{message}");
+    assert!(
+        message.contains(&displayed_path_fragment(&path)),
+        "{message}"
+    );
     assert!(
         message.contains("/consumer_priorities/broca classifier"),
         "{message}"
@@ -341,7 +344,7 @@ async fn striatum_invalid_settings_file_refuses_startup_and_check_config() {
         assert!(
             message.contains(&format!(
                 "invalid config in {}",
-                debug_path_fragment(&primary)
+                displayed_path_fragment(&primary)
             )),
             "{message}"
         );
