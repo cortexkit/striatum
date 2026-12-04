@@ -206,7 +206,10 @@ pub fn new_decision_id() -> String {
     format!("dec_{}", short_id())
 }
 
-/// Decision IDs survive process restarts and can be compared across machines.
+/// 128 bits from the OS random source. Callers and other modules key durable state
+/// on decision ids (admissions, reports, child session names), so an id must never
+/// repeat, across routing restarts and across computers alike; a clock or process
+/// counter can't promise that.
 pub(super) fn short_id() -> String {
     #[cfg(any(test, feature = "test-support"))]
     if let Some(inputs) = replay::current() {
