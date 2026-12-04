@@ -2132,12 +2132,13 @@ pub async fn account_quota_loop(
         std::env::temp_dir().join(format!("{}-account-quota", crate::DEFAULT_MODULE_ID));
     let _ = std::fs::create_dir_all(&project_root);
     let restore_store = Arc::clone(&store);
-    let persisted_view = tokio::task::spawn_blocking(move || restore_store.account_vault_roster())
-        .await
-        .ok()
-        .and_then(Result::ok)
-        .flatten()
-        .and_then(listing::persisted_view);
+    let persisted_view =
+        crate::shutdown::spawn_blocking(move || restore_store.account_vault_roster())
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .flatten()
+            .and_then(listing::persisted_view);
     let persisted_view = Arc::new(tokio::sync::Mutex::new(persisted_view));
     let latest_listing = Arc::new(Mutex::new(None));
     let maintenance_wake = Arc::new(tokio::sync::Notify::new());

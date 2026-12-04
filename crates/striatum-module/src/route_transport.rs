@@ -354,7 +354,7 @@ where
     let handler = routing_v1::inherit_capabilities(Box::pin(handler));
     #[cfg(test)]
     let test_thread = TestThreadState::capture();
-    let outcome = tokio::task::spawn_blocking(move || {
+    let outcome = crate::shutdown::spawn_blocking(move || {
         #[cfg(test)]
         let _test_thread = test_thread.install();
         runtime.block_on(handler)

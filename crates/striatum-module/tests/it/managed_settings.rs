@@ -52,6 +52,9 @@ impl Rig {
         command
             .env("XDG_CONFIG_HOME", &xdg)
             .env_remove("SUBC_MODULE_ID");
+        if let Some(log) = std::env::var_os("STRIATUM_LOG") {
+            command.env("STRIATUM_LOG", log);
+        }
         let capabilities = if cap {
             vec![CONFIG_GATE_CAPABILITY.into()]
         } else {
@@ -180,6 +183,13 @@ impl Rig {
             .unwrap();
         let stderr = String::from_utf8(output.stderr).unwrap();
         assert!(output.status.success(), "{stderr}");
+        // A caller can enable just the shutdown target to time successful exits.
+        for line in stderr
+            .lines()
+            .filter(|line| line.starts_with("DEBUG shutdown phase completed "))
+        {
+            eprintln!("{line}");
+        }
         stderr
     }
 }
