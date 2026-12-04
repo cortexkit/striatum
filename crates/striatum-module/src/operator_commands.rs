@@ -4,10 +4,10 @@
 use std::{ffi::OsString, path::PathBuf};
 
 use crate::{
-    account_quota, config_convert, config_overrides, print_manifest, quota_consumer::QuotaConsumer,
-    registration_session, route_transport::run_route_handler_off_async_workers,
-    routing_clock::now_ms, run, shutdown, startup_settings::ModuleConfig, ModuleError, SharedStore,
-    DEFAULT_MODULE_ID,
+    account_quota, config_convert, config_overrides, print_manifest, print_manifest_bare,
+    quota_consumer::QuotaConsumer, registration_session,
+    route_transport::run_route_handler_off_async_workers, routing_clock::now_ms, run, shutdown,
+    startup_settings::ModuleConfig, ModuleError, SharedStore, DEFAULT_MODULE_ID,
 };
 
 pub(super) async fn async_main(
@@ -56,6 +56,7 @@ pub(super) async fn async_main(
             return Ok(());
         }
         StartupMode::PrintManifest => return print_manifest(),
+        StartupMode::Manifest => return print_manifest_bare(),
         StartupMode::CheckConfig => {
             let module_id = crate::startup_settings::module_id_from_env();
             let path = config_overrides::config_path(&module_id).map_err(ModuleError::Message)?;
@@ -94,6 +95,7 @@ pub(super) const KNOWN_OPTIONS: &[&str] = &[
     "--subc",
     "--check-config",
     "--print-manifest",
+    "--manifest",
     "--print-config-schema",
     "--account-quota-dry-run",
     "--capture",
@@ -113,6 +115,7 @@ pub(super) fn help_text() -> String {
         "  ck-striatum --subc <connection-file>",
         "  ck-striatum --check-config",
         "  ck-striatum --print-manifest",
+        "  ck-striatum --manifest",
         "  ck-striatum --print-config-schema",
         "  ck-striatum --account-quota-dry-run --subc <connection-file> [--capture <dir>]",
         "  ck-striatum config-convert <input> <output>",
@@ -122,6 +125,7 @@ pub(super) fn help_text() -> String {
         "  --subc <connection-file> (or --subc=<connection-file>): serve routing over the daemon connection described by the file.",
         "  --check-config: check the routing config file offline and exit.",
         "  --print-manifest: print the module manifest declared in HELLO as JSON and exit.",
+        "  --manifest: print only the manifest object HELLO registers (without the --print-manifest wrapper), as JSON, and exit.",
         "  --print-config-schema: print the routing config JSON Schema and exit.",
         "  --account-quota-dry-run: fetch Insula once as an ordinary consumer and print the account views as JSON; writes no store and consults no vault.",
         "  --capture <dir>: with --account-quota-dry-run, save the raw usage reply under <dir>/usage-get-all.json.",
@@ -136,6 +140,9 @@ pub(super) fn help_text() -> String {
 pub(super) enum StartupMode {
     Help,
     PrintManifest,
+    /// The bare `ModuleManifest` HELLO registers, for `ck daemon lint`:
+    /// same object as `--print-manifest`'s `manifest` member, no wrapper.
+    Manifest,
     CheckConfig,
     PrintConfigSchema,
     /// Read Insula once as an ordinary consumer and print the account views it
@@ -237,6 +244,14 @@ pub(super) fn parse_startup_mode(
     if args.iter().any(|arg| arg == "--print-manifest") {
         return Err(ModuleError::Message(
             "--print-manifest must be used without other arguments".into(),
+        ));
+    }
+    if args.as_slice() == [OsString::from("--manifest")] {
+        return Ok(StartupMode::Manifest);
+    }
+    if args.iter().any(|arg| arg == "--manifest") {
+        return Err(ModuleError::Message(
+            "--manifest must be used without other arguments".into(),
         ));
     }
     reject_unknown_options(&args)?;

@@ -946,6 +946,15 @@ fn print_manifest() -> Result<(), ModuleError> {
     Ok(())
 }
 
+/// `--manifest` output: exactly the `ModuleManifest` HELLO registers, so
+/// `ck daemon lint` can check it offline without a connection file.
+fn print_manifest_bare() -> Result<(), ModuleError> {
+    let output = serde_json::to_string(&manifest(&startup_settings::module_id_from_env()))
+        .map_err(ModuleError::Json)?;
+    println!("{output}");
+    Ok(())
+}
+
 fn printed_manifest_json(module_id: &str) -> Result<String, ModuleError> {
     serde_json::to_string(&PrintedManifest {
         manifest: manifest(module_id),

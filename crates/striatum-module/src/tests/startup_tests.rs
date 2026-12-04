@@ -156,6 +156,33 @@ fn known_option_values_are_never_mistaken_for_unknown_options() {
         .unwrap_err()
         .to_string();
     assert!(error.contains("--subc requires a value"), "{error}");
+    // The daemon launches every module with `--subc <file>` last: flags
+    // before the trailing pair still parse.
+    assert_eq!(
+        parse_startup_mode([
+            OsString::from("--account-quota-dry-run"),
+            OsString::from("--capture"),
+            OsString::from("directory"),
+            OsString::from("--subc"),
+            OsString::from("connection.json"),
+        ])
+        .unwrap(),
+        StartupMode::AccountQuotaDryRun {
+            connection_file_path: std::path::PathBuf::from("connection.json"),
+            capture_dir: Some(std::path::PathBuf::from("directory")),
+        }
+    );
+}
+
+#[test]
+fn manifest_mode_prints_the_bare_registered_manifest() {
+    assert_eq!(
+        parse_startup_mode([OsString::from("--manifest")]).unwrap(),
+        StartupMode::Manifest
+    );
+    assert!(
+        parse_startup_mode([OsString::from("--manifest"), OsString::from("--subc=x")]).is_err()
+    );
 }
 
 #[test]

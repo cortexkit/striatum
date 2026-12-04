@@ -7,6 +7,8 @@
 use std::path::Path;
 use std::process::{Command, Output};
 
+use subc_protocol::SUBC_MODULE_ID_ENV;
+
 /// Every flag `operator_commands::KNOWN_OPTIONS` accepts, plus the
 /// `config-convert` positional mode: `--help` must describe all of them, so a
 /// flag added without help text fails `help_lists_every_flag`.
@@ -17,6 +19,7 @@ const KNOWN_FLAGS: &[&str] = &[
     "--print-config-schema",
     "--account-quota-dry-run",
     "--capture",
+    "--manifest",
     "--help",
     "-h",
     "config-convert",
@@ -25,7 +28,11 @@ const KNOWN_FLAGS: &[&str] = &[
 fn run(args: &[&str]) -> Output {
     let binary =
         cortexkit_test_support::stage_test_binary(Path::new(env!("CARGO_BIN_EXE_ck-striatum")));
-    Command::new(&binary).args(args).output().unwrap()
+    let mut command = Command::new(&binary);
+    // `--manifest` derives the module id from the environment: drop the
+    // override so the assertion below reads the default `striatum`.
+    command.env_remove(SUBC_MODULE_ID_ENV);
+    command.args(args).output().unwrap()
 }
 
 fn help_stdout(args: &[&str]) -> String {
@@ -53,6 +60,22 @@ fn check_config_help_prints_the_help() {
     for flag in KNOWN_FLAGS {
         assert!(text.contains(flag), "{text}");
     }
+}
+
+#[test]
+fn manifest_prints_the_registered_manifest_object() {
+    let output = run(&["--manifest"]);
+    assert!(output.status.success(), "{output:?}");
+    assert!(output.stderr.is_empty(), "{output:?}");
+    let manifest: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(manifest["module_id"], "striatum");
+    assert_eq!(manifest["module_name"], "Striatum");
+    // The same object HELLO registers: `--print-manifest` wraps it in a
+    // `manifest` member, `--manifest` prints it bare.
+    let wrapped = run(&["--print-manifest"]);
+    assert!(wrapped.status.success(), "{wrapped:?}");
+    let wrapped: serde_json::Value = serde_json::from_slice(&wrapped.stdout).unwrap();
+    assert_eq!(wrapped["manifest"], manifest);
 }
 
 #[test]
