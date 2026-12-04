@@ -749,7 +749,7 @@ fn shutdown_state_checkpoint_replaces_the_serving_busy_handler() {
     reader
         .execute_batch("BEGIN; SELECT * FROM sqlite_schema;")
         .unwrap();
-    // This commit creates WAL frames newer than the reader's snapshot.
+    // Recording and flushing this routing call writes WAL frames newer than the reader's snapshot.
     store
         .record_routing_call("route.explain", "test", "test")
         .unwrap();
