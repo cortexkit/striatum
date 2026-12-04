@@ -1737,6 +1737,7 @@ dependencies = [
  "cortexkit-store",
  "cortexkit-store-types",
  "cortexkit-test-support",
+ "getrandom 0.4.3",
  "rusqlite",
  "serde",
  "serde_json",

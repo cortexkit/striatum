@@ -206,20 +206,15 @@ pub fn new_decision_id() -> String {
     format!("dec_{}", short_id())
 }
 
-/// A short unique-ish id (12 hex chars), process-monotonic + time-seeded. Avoids a
-/// uuid dependency for decision ids (their uniqueness needs are local).
+/// Decision IDs survive process restarts and can be compared across machines.
 pub(super) fn short_id() -> String {
     #[cfg(any(test, feature = "test-support"))]
     if let Some(inputs) = replay::current() {
         return inputs.next_id();
     }
-    static COUNTER: AtomicU64 = AtomicU64::new(0);
-    let n = COUNTER.fetch_add(1, Ordering::Relaxed);
-    let t = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos() as u64)
-        .unwrap_or(0);
-    format!("{:08x}{:04x}", t & 0xffff_ffff, n & 0xffff)
+    let mut bytes = [0; 16];
+    getrandom::fill(&mut bytes).expect("OS randomness is required to mint routing IDs");
+    format!("{:032x}", u128::from_be_bytes(bytes))
 }
 
 impl SqliteRouteStateStore {
@@ -593,6 +588,17 @@ mod tests {
     use crate::store_open::tests::{
         insert_ledger_row, observed_speed_test_store, remove_observed_speed_test_store,
     };
+
+    #[test]
+    fn new_decision_id_encodes_128_random_bits() {
+        let id = new_decision_id();
+        let suffix = id.strip_prefix("dec_").expect("decision ID prefix");
+        assert_eq!(suffix.len(), 32, "decision ID must have a 128-bit suffix");
+        assert!(suffix
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')));
+        assert_ne!(id, new_decision_id());
+    }
 
     /// The head-history query as it read the decision ledger before migration
     /// 054: no index covers it, so it visits every ledger row. Kept here as the
