@@ -4,7 +4,8 @@ use std::ffi::OsString;
 
 use super::*;
 use crate::operator_commands::{
-    capture_account_quota_reply, help_text, parse_startup_mode, StartupMode, KNOWN_OPTIONS,
+    capture_account_quota_reply, help_text, parse_startup_mode, version_text, StartupMode,
+    KNOWN_OPTIONS,
 };
 
 // This case uses a POSIX FIFO to make a filesystem write wait for a reader.
@@ -73,6 +74,31 @@ fn startup_refuses_removed_managed_settings_flag() {
     assert!(
         error.contains("--managed-settings has been removed"),
         "{error}"
+    );
+}
+
+#[test]
+fn version_flag_answers_alone_or_beside_other_flags() {
+    for args in [
+        vec![OsString::from("--version")],
+        vec![
+            OsString::from("--subc"),
+            OsString::from("connection.json"),
+            OsString::from("--version"),
+        ],
+        vec![OsString::from("--check-config"), OsString::from("--version")],
+    ] {
+        assert_eq!(parse_startup_mode(args).unwrap(), StartupMode::Version);
+    }
+    // Help still wins when both are asked for.
+    assert_eq!(
+        parse_startup_mode([OsString::from("--version"), OsString::from("-h")]).unwrap(),
+        StartupMode::Help
+    );
+    let version = version_text();
+    assert!(
+        version.starts_with(&format!("ck-striatum {} (", env!("CARGO_PKG_VERSION"))),
+        "{version}"
     );
 }
 
