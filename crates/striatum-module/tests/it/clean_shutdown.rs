@@ -93,6 +93,7 @@ async fn assert_store_closed(stop: Stop) {
                         .unwrap(),
                     ),
                     machine_id: None,
+                    resume_token: None,
                 })
                 .unwrap(),
             ),

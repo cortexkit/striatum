@@ -185,6 +185,14 @@ fn default_manifest_registers_striatum() {
 }
 
 #[test]
+fn manifest_publishes_the_display_name_and_project_name() {
+    let printed: serde_json::Value =
+        serde_json::from_str(&printed_manifest_json(DEFAULT_MODULE_ID).unwrap()).unwrap();
+    assert_eq!(printed["manifest"]["display_name"], "AI Model Routing");
+    assert_eq!(printed["manifest"]["module_name"], "Striatum");
+}
+
+#[test]
 fn print_manifest_carries_the_whole_manifest_and_the_operation_kinds() {
     let printed: serde_json::Value =
         serde_json::from_str(&printed_manifest_json("print-manifest-test").unwrap()).unwrap();
