@@ -1310,17 +1310,25 @@ impl CredentialData {
 
     pub fn health_report(&self, now_ms: u64) -> HealthReport {
         let mut report = HealthReport::ok();
-        report.detail = self.fallback_reason(now_ms).or_else(|| {
-            (self.unreadable > 0).then(|| {
-                format!(
-                    "{} reachability: {} unreadable credential rows skipped",
-                    crate::legacy_wire::BROCA,
-                    self.unreadable
-                )
-            })
-        });
-        if report.detail.is_some() {
-            report.status = HealthStatus::Degraded;
+        // A fresh computer has no sign-ins yet: the vault answered and listed
+        // nothing. That is the normal first start, not a fault, so it stays
+        // ok and only says why nothing is routable yet. Logins that exist but
+        // map to no catalog provider still degrade health below.
+        if self.listing_is_fresh(now_ms) && self.listed.is_empty() && self.unreadable == 0 {
+            report.detail = Some("no model sign-ins in the vault yet".into());
+        } else {
+            report.detail = self.fallback_reason(now_ms).or_else(|| {
+                (self.unreadable > 0).then(|| {
+                    format!(
+                        "{} reachability: {} unreadable credential rows skipped",
+                        crate::legacy_wire::BROCA,
+                        self.unreadable
+                    )
+                })
+            });
+            if report.detail.is_some() {
+                report.status = HealthStatus::Degraded;
+            }
         }
         report.metrics = Some(serde_json::json!({
             "activeCredentials": self.active,
@@ -2543,6 +2551,27 @@ mod tests {
     }
 
     #[test]
+    fn fresh_vault_with_no_sign_ins_reports_ok() {
+        // A first start on a new computer: the vault answers with no rows.
+        let mut cache = BrocaCredentials::default();
+        cache.apply_listing(&listing(vec![]), crate::now_ms());
+
+        let report = cache.health_report(crate::now_ms());
+        assert_eq!(report.status, HealthStatus::Ok);
+        assert_eq!(
+            report.detail.as_deref(),
+            Some("no model sign-ins in the vault yet")
+        );
+        // Before the vault has answered at all, health still says so.
+        let unanswered = BrocaCredentials::default().health_report(crate::now_ms());
+        assert_eq!(unanswered.status, HealthStatus::Degraded);
+        assert_eq!(
+            unanswered.detail.as_deref(),
+            Some("broca reachability unknown: credential listing unavailable")
+        );
+    }
+
+    #[test]
     fn no_mapped_credentials_degrades_health_and_falls_back_to_catalog() {
         let mut cache = BrocaCredentials::default();
         cache.apply_listing(
@@ -2613,9 +2642,13 @@ mod tests {
             cache.served_routes(&facts(), MAX_AGE_MS + 4).0,
             ["anthropic/m1", "uncredentialed/m2"]
         );
+        // The new view lists no sign-ins at all, which health reports as the
+        // normal no-sign-ins state rather than a fault.
+        let report = cache.health_report(MAX_AGE_MS + 4);
+        assert_eq!(report.status, HealthStatus::Ok);
         assert_eq!(
-            cache.health_report(MAX_AGE_MS + 4).status,
-            HealthStatus::Degraded
+            report.detail.as_deref(),
+            Some("no model sign-ins in the vault yet")
         );
     }
 
