@@ -55,6 +55,10 @@ pub(super) async fn async_main(
             print!("{}", help_text());
             return Ok(());
         }
+        StartupMode::Version => {
+            println!("{}", version_text());
+            return Ok(());
+        }
         StartupMode::PrintManifest => return print_manifest(),
         StartupMode::Manifest => return print_manifest_bare(),
         StartupMode::CheckConfig => {
@@ -99,9 +103,27 @@ pub(super) const KNOWN_OPTIONS: &[&str] = &[
     "--print-config-schema",
     "--account-quota-dry-run",
     "--capture",
+    "--version",
     "--help",
     "-h",
 ];
+
+/// One line for `--version`: the binary name, its package version and the
+/// commit it was built from (`-dirty` when built from uncommitted changes).
+/// `ck setup` runs every placed program with `--version` and expects exit 0
+/// with a name and a version, so printing it reads nothing and connects to
+/// nothing.
+pub(super) fn version_text() -> String {
+    let revision = env!("PREFRONTAL_BUILD_GIT_SHA");
+    let commit = if revision == "unknown" {
+        "commit unknown".to_owned()
+    } else if env!("PREFRONTAL_BUILD_GIT_DIRTY") == "true" {
+        format!("{revision}-dirty")
+    } else {
+        revision.to_owned()
+    };
+    format!("ck-striatum {} ({commit})", env!("CARGO_PKG_VERSION"))
+}
 
 /// Plain usage text for `--help` and `-h`. It names the binary (AI Model
 /// Routing, normally started by the CortexKit daemon) and gives each flag a
@@ -119,6 +141,7 @@ pub(super) fn help_text() -> String {
         "  ck-striatum --print-config-schema",
         "  ck-striatum --account-quota-dry-run --subc <connection-file> [--capture <dir>]",
         "  ck-striatum config-convert <input> <output>",
+        "  ck-striatum --version",
         "  ck-striatum --help",
         "",
         "Flags:",
@@ -130,6 +153,7 @@ pub(super) fn help_text() -> String {
         "  --account-quota-dry-run: fetch Insula once as an ordinary consumer and print the account views as JSON; writes no store and consults no vault.",
         "  --capture <dir>: with --account-quota-dry-run, save the raw usage reply under <dir>/usage-get-all.json.",
         "  config-convert <input> <output>: convert an old-shape routing config file to the current shape.",
+        "  --version: print the program name, version and build commit, and exit.",
         "  -h, --help: print this help and exit.",
     ]
     .join("\n")
@@ -139,6 +163,7 @@ pub(super) fn help_text() -> String {
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum StartupMode {
     Help,
+    Version,
     PrintManifest,
     /// The bare `ModuleManifest` HELLO registers, for `ck daemon lint`:
     /// same object as `--print-manifest`'s `manifest` member, no wrapper.
@@ -214,6 +239,11 @@ pub(super) fn parse_startup_mode(
     let args = args.into_iter().collect::<Vec<_>>();
     if args.iter().any(|arg| arg == "--help" || arg == "-h") {
         return Ok(StartupMode::Help);
+    }
+    // Like help, `--version` answers whatever else is on the line: it is a
+    // question about the binary, not a mode that needs its arguments.
+    if args.iter().any(|arg| arg == "--version") {
+        return Ok(StartupMode::Version);
     }
     if args.iter().any(|arg| arg == "--managed-settings") {
         return Err(ModuleError::Message(
