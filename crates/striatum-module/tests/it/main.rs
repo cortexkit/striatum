@@ -6,4 +6,5 @@ mod managed_settings;
 mod module_page_tests;
 mod real_daemon_e2e;
 mod registration_channel;
+mod routing_child_tests;
 mod routing_config_startup;

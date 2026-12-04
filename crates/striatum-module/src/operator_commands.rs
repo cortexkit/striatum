@@ -43,6 +43,7 @@ pub(super) async fn async_main(
     } else {
         None
     };
+    crate::logging::startup_phase("registration handoff checked");
     // Read the launch nonce before anything else can spawn a process: until
     // this first read, the pipe the daemon handed it over on is inheritable,
     // so a child spawned earlier would receive it. The result is cached for
@@ -50,6 +51,7 @@ pub(super) async fn async_main(
     if registration.is_none() {
         let _ = subc_os::launch_nonce();
     }
+    crate::logging::startup_phase("launch nonce checked");
     let connection_file_path = match mode? {
         StartupMode::Help => {
             print!("{}", help_text());

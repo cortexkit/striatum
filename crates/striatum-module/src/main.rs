@@ -276,6 +276,7 @@ fn main() {
     // `Error: Message("...")` instead of the message itself. The exit
     // code stays non-zero.
     initialize_logging();
+    logging::startup_phase("entered main");
     if let Err(error) = shutdown::run_main() {
         eprintln!("{error}");
         std::process::exit(1);
@@ -309,6 +310,7 @@ async fn run(
     } else {
         Box::new(connect_to_subc(&config.connection_file_path).await?)
     };
+    logging::startup_phase("supervisor authenticated");
     let (mut read_half, write_half) = tokio::io::split(stream);
     let (tx, rx) = mpsc::channel::<Frame>(EGRESS_BUFFER);
     let writer = tokio::spawn(async move {
@@ -362,6 +364,7 @@ async fn run(
 async fn connect_to_subc(connection_file_path: &PathBuf) -> Result<TcpStream, ModuleError> {
     let conn = connection_file::read(connection_file_path)
         .map_err(|e| ModuleError::Message(format!("reading connection file: {e}")))?;
+    logging::startup_phase("connection file read");
     let endpoint = conn
         .endpoints
         .first()
@@ -370,6 +373,7 @@ async fn connect_to_subc(connection_file_path: &PathBuf) -> Result<TcpStream, Mo
     let mut stream = TcpStream::connect(&addr)
         .await
         .map_err(|e| ModuleError::Message(format!("connect {addr}: {e}")))?;
+    logging::startup_phase("TCP connected");
     authenticate_client(&mut stream, &conn, std::time::Duration::from_secs(2))
         .await
         .map_err(|e| ModuleError::Message(format!("authenticate: {e}")))?;
@@ -390,6 +394,7 @@ where
     R: AsyncRead + Unpin + Send,
 {
     send_hello(&writer, config, registered).await?;
+    logging::startup_phase("HELLO queued");
     let ack = tokio::select! {
         () = writer.closed() => return Ok(()),
         ack = expect_hello_ack(&mut read_half) => ack,
@@ -401,6 +406,7 @@ where
             error
         }
     })?;
+    logging::startup_phase("HELLO_ACK received");
     let claims = registered
         .then(|| registration_session::ClaimSession::install(&writer, ack.negotiated_ver))
         .transpose()?;
@@ -417,6 +423,7 @@ where
             "[striatum] settings source: file (daemon did not advertise config.gate)".into(),
         );
         check_config_at(config_path)?;
+        logging::startup_phase("file settings loaded");
     }
 
     // Open the route-state store from the daemon-delivered descriptor (or the dev
@@ -424,6 +431,7 @@ where
     // 33-fact seed, once). The store backs route.select's facts + runtime snapshot.
     let descriptor = resolve_storage_descriptor(&ack.storage, &config.module_id)?;
     let store = &*store.insert(engram_catalog::open_route_state_store(&descriptor)?);
+    logging::startup_phase("route state store and backup catalog opened");
     // HELLO negotiates the storage descriptor supplied by HELLO_ACK, so it
     // cannot wait for loading. Do not start background tasks or dispatch queued
     // requests until account state is published; early requests wait, not fail.
@@ -441,6 +449,7 @@ where
             return Err(ModuleError::Message(format!("load account state: {error}")));
         }
     }
+    logging::startup_phase("account state load finished");
     // Pinned selects check a pinned variant against the reasoning efforts the
     // stored catalog publishes; give the settings layer that catalog now that
     // the store is open.
@@ -452,6 +461,7 @@ where
     if let Ok(mut guard) = quota_cache.lock() {
         *guard = restore_quota_cache(store.as_ref());
     }
+    logging::startup_phase("reasoning catalog attached and quota cache restored");
     let mut settings = if daemon_has_config_gate {
         Some(managed_settings::Session::start(
             &config.module_id,
@@ -488,6 +498,7 @@ where
         override_path,
         operator_config_path,
     } = background::start(config, store, &quota_cache, &catalog_health).await?;
+    logging::startup_phase("background startup finished");
 
     let min_band: SharedMinBand = Arc::new(std::sync::Mutex::new(
         config_overrides::live_config(&override_path).min_band(),

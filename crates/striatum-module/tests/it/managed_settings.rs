@@ -2,7 +2,6 @@
 
 use std::{
     path::{Path, PathBuf},
-    process::Stdio,
     sync::atomic::{AtomicU64, Ordering},
     time::Duration,
 };
@@ -14,9 +13,11 @@ use subc_protocol::{Flags, Frame, FrameType, ModuleHelloAckBody, Priority};
 use subc_transport::{authenticate_server, read_frame, write_frame};
 use tokio::{
     net::{TcpListener, TcpStream},
-    process::{Child, Command},
+    process::Command,
     time::timeout,
 };
+
+use super::routing_child_tests::{trace_child_startup, RoutingChild, StartupTrace};
 
 // A hang detector for a spawned `ck-striatum`, not a speed bound. On hosted
 // Windows runners several of these processes start at once, each migrating a
@@ -27,10 +28,11 @@ const EPOCH: u32 = 42;
 
 struct Rig {
     peer: TcpStream,
-    child: Child,
+    child: RoutingChild,
     hello_control_ops: Value,
     ver: u8,
     config: PathBuf,
+    startup: StartupTrace,
     _scratch: ScratchDir,
 }
 
@@ -40,7 +42,9 @@ impl Rig {
     }
 
     async fn start_with(cap: bool, file: &str, prepare: impl FnOnce(&Path)) -> Self {
+        let mut startup = StartupTrace::new();
         let scratch = ScratchDir::new("routing-settings-wire");
+        startup.mark("scratch ready");
         let root = scratch.path();
         prepare(root);
         let xdg = root.join("conf");
@@ -48,6 +52,7 @@ impl Rig {
         std::fs::create_dir_all(config.parent().unwrap()).unwrap();
         std::fs::write(&config, file).unwrap();
         let binary = stage_test_binary(Path::new(env!("CARGO_BIN_EXE_ck-striatum")));
+        startup.mark("executable staged");
         let mut command = fenced_command(&binary, root);
         command
             .env("XDG_CONFIG_HOME", &xdg)
@@ -60,13 +65,14 @@ impl Rig {
         } else {
             vec![]
         };
-        let (child, peer, hello) = launch_with_ack(root, command, capabilities).await;
+        let (child, peer, hello) = launch_with_ack(root, command, capabilities, &mut startup).await;
         Self {
             peer,
             child,
             hello_control_ops: body(&hello)["control_ops"].clone(),
             ver: hello.header.ver,
             config,
+            startup,
             _scratch: scratch,
         }
     }
@@ -96,8 +102,13 @@ impl Rig {
 
     async fn ping(&mut self) {
         self.send(FrameType::Ping, 800, Value::Null).await;
-        let frame = recv(&mut self.peer).await;
+        let frame = self.receive(DEADLINE, "module did not reply to PING").await;
         assert_eq!((frame.header.ty, frame.header.corr), (FrameType::Pong, 800));
+    }
+
+    async fn receive(&mut self, deadline: Duration, on_timeout: &str) -> Frame {
+        let result = timeout(deadline, read_frame(&mut self.peer)).await;
+        expect_frame(result, on_timeout, &self.startup, &self.child)
     }
 
     async fn request(&mut self, op: &str) -> Frame {
@@ -105,11 +116,9 @@ impl Rig {
     }
 
     async fn request_within(&mut self, op: &str, deadline: Duration) -> Frame {
-        let frame = timeout(deadline, read_frame(&mut self.peer))
-            .await
-            .unwrap_or_else(|_| panic!("module did not send {op}"))
-            .unwrap()
-            .expect("module closed connection");
+        let frame = self
+            .receive(deadline, &format!("module did not send {op}"))
+            .await;
         assert_eq!(
             (frame.header.ty, frame.header.channel, frame.header.epoch),
             (FrameType::Request, 0, 0)
@@ -152,7 +161,7 @@ impl Rig {
             bind["principal"] = principal;
         }
         self.send(FrameType::Request, 81, bind).await;
-        let frame = recv(&mut self.peer).await;
+        let frame = self.receive(DEADLINE, "module did not reply to bind").await;
         assert_eq!(
             (frame.header.ty, frame.header.corr),
             (FrameType::Response, 81)
@@ -170,7 +179,9 @@ impl Rig {
             }),
         )
         .await;
-        let frame = recv(&mut self.peer).await;
+        let frame = self
+            .receive(DEADLINE, "module did not reply to explain")
+            .await;
         assert_eq!((frame.header.ty, frame.header.corr), (FrameType::Error, 82));
         body(&frame)
     }
@@ -196,9 +207,10 @@ impl Rig {
 
 pub(super) async fn launch_with_ack(
     root: &Path,
-    command: std::process::Command,
+    mut command: std::process::Command,
     capabilities: Vec<String>,
-) -> (Child, TcpStream, Frame) {
+    startup: &mut StartupTrace,
+) -> (RoutingChild, TcpStream, Frame) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let key = [7_u8; 32];
     let daemon = [0_u8; 16];
@@ -215,26 +227,41 @@ pub(super) async fn launch_with_ack(
     })
     .to_string();
     super::connection_file::write_private(&connection, metadata.as_bytes());
-    let mut child = Command::from(command)
-        .current_dir(root)
-        .arg("--subc")
-        .arg(&connection)
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true)
-        .spawn()
-        .unwrap();
+    trace_child_startup(&mut command);
+    let mut child = RoutingChild::spawn(
+        Command::from(command)
+            .current_dir(root)
+            .arg("--subc")
+            .arg(&connection),
+    )
+    .unwrap();
+    startup.mark("spawn returned");
     let (mut peer, _) = tokio::select! {
-        accepted = timeout(DEADLINE, listener.accept()) => accepted.expect("routing did not connect").unwrap(),
+        accepted = timeout(DEADLINE, listener.accept()) => accepted
+            .unwrap_or_else(|_| panic!("routing did not connect\n{startup}{}", child.stderr()))
+            .unwrap(),
         stopped = child.wait() => {
             let output = child.wait_with_output().await.unwrap();
-            panic!("routing stopped before connecting: {stopped:?}: {}", String::from_utf8_lossy(&output.stderr));
+            panic!("routing stopped before connecting: {stopped:?}\n{startup}{}", String::from_utf8_lossy(&output.stderr));
         },
     };
+    startup.mark("TCP accepted");
     authenticate_server(&mut peer, &key, &daemon, "0.50.17", Duration::from_secs(2))
         .await
-        .unwrap();
-    let hello = recv(&mut peer).await;
+        .unwrap_or_else(|error| {
+            panic!(
+                "routing authentication failed: {error}\n{startup}{}",
+                child.stderr()
+            )
+        });
+    startup.mark("authenticated");
+    let hello = expect_frame(
+        timeout(DEADLINE, read_frame(&mut peer)).await,
+        "module did not send HELLO",
+        startup,
+        &child,
+    );
+    startup.mark("HELLO received");
     assert_eq!(hello.header.ty, FrameType::Hello);
     let ver = hello.header.ver;
     let ack = ModuleHelloAckBody {
@@ -262,7 +289,23 @@ pub(super) async fn launch_with_ack(
     )
     .unwrap();
     write_frame(&mut peer, &ack).await.unwrap();
+    startup.mark("HELLO_ACK sent");
     (child, peer, hello)
+}
+
+fn expect_frame<E: std::fmt::Display>(
+    result: Result<Result<Option<Frame>, E>, tokio::time::error::Elapsed>,
+    on_timeout: &str,
+    startup: &StartupTrace,
+    child: &RoutingChild,
+) -> Frame {
+    let message = match result {
+        Ok(Ok(Some(frame))) => return frame,
+        Ok(Ok(None)) => "module closed connection".into(),
+        Ok(Err(error)) => error.to_string(),
+        Err(_) => on_timeout.into(),
+    };
+    panic!("{message}\n{startup}{}", child.stderr());
 }
 
 async fn recv(peer: &mut TcpStream) -> Frame {
@@ -606,6 +649,21 @@ async fn old_daemon_uses_the_file_without_sending_a_declaration() {
         &rig.finish().await,
         "file (daemon did not advertise config.gate)",
     );
+}
+
+#[tokio::test]
+async fn file_settings_with_many_warnings_still_answer_ping() {
+    // Routing warns for every retired per-route multiplier before it starts
+    // serving. The warnings together are larger than a subprocess pipe buffer.
+    let multipliers: serde_json::Map<String, Value> = (0..2048)
+        .map(|index| (format!("fixture/model-{index}"), json!(1)))
+        .collect();
+    let document = json!({"subscription_multipliers": multipliers});
+    let mut rig = Rig::start(false, &document.to_string()).await;
+    rig.ping().await;
+    let stderr = rig.finish().await;
+    assert_eq!(stderr.matches("ignored per-route multiplier").count(), 2048);
+    assert!(stderr.len() > 64 * 1024);
 }
 
 #[tokio::test]

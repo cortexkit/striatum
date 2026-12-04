@@ -13,6 +13,12 @@ pub(crate) fn install() {
     let _ = tracing::subscriber::set_global_default(StderrSubscriber::from_env());
 }
 
+pub(crate) fn startup_phase(phase: &'static str) {
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    tracing::debug!(target: "striatum::startup", phase,
+        elapsed = ?START.get_or_init(std::time::Instant::now).elapsed(), "startup phase");
+}
+
 struct StderrSubscriber {
     filter: Filter,
     next_span: AtomicU64,
