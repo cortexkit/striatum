@@ -20,6 +20,9 @@ use striatum_store::{
     SqliteRouteStateStore,
 };
 
+#[path = "builtin_grades_tests.rs"]
+mod builtin_grades_tests;
+
 static N: AtomicU64 = AtomicU64::new(0);
 
 /// A unique temp rig: a fresh sqlite path + lease dir per test (no cross-test
@@ -49,6 +52,11 @@ impl Rig {
     fn open(&self) -> SqliteRouteStateStore {
         let d = dev_descriptor("striatum", self.db_path());
         SqliteRouteStateStore::open(&d).expect("open store")
+    }
+
+    fn open_before_builtin_grade_removal(&self) -> SqliteRouteStateStore {
+        let d = dev_descriptor("striatum", self.db_path());
+        SqliteRouteStateStore::open_at_version_for_test(&d, 104).expect("open version 104")
     }
 }
 
@@ -100,7 +108,17 @@ fn fact(provider: &str, model: &str) -> ModelFact {
     }
 }
 
-/// Catalog size after all migrations: 33 (001) + 9 gpt-5.6 (004) + 1 grok-4.5 (006)
+fn place_qwen_for_admission(store: &SqliteRouteStateStore) {
+    let mut qwen = fact("alibaba-token-plan", "qwen3.8-max-preview");
+    qwen.scores = ModelScores {
+        elo: 1721.0,
+        eq: 1895.0,
+        speed: 45.0,
+    };
+    store.upsert_fact(&qwen, FactSource::Override).unwrap();
+}
+
+/// Catalog size through migration 104: 33 (001) + 9 gpt-5.6 (004) + 1 grok-4.5 (006)
 /// − 12 opencode-go + 12 ollama-cloud (007) + 1 fable-5 (008) = 44.
 // 43 rebased rows (007) + fable-5 (008) + kimi k3 (009) + qwen3.8-max (010)
 // + 14 alibaba-token-plan text models (013) - 11 pruned to the real
@@ -114,9 +132,9 @@ fn fact(provider: &str, model: &str) -> ModelFact {
 const CATALOG_LEN: usize = 46;
 
 #[test]
-fn migration_seeds_the_curated_catalog_on_first_open() {
+fn migrations_through_104_seed_the_curated_catalog_on_first_open() {
     let rig = Rig::new("seed");
-    let store = rig.open();
+    let store = rig.open_before_builtin_grade_removal();
     let facts = store.get_facts().unwrap();
     assert_eq!(
         facts.len(),
@@ -229,7 +247,7 @@ fn catalog_fingerprint_changes_when_only_price_changes() {
 #[test]
 fn catalog_fingerprint_is_stable_across_a_shuffled_no_op_reseed() {
     let rig = Rig::new("catalog-fingerprint-reseed");
-    let store = rig.open();
+    let store = rig.open_before_builtin_grade_removal();
     let fingerprint = store.catalog_fingerprint().unwrap();
     let mut facts = store.get_facts().unwrap();
     for fact in &facts {
@@ -286,7 +304,7 @@ fn decision_rows_carry_the_live_catalog_fingerprint() {
 #[test]
 fn migration_025_marks_known_vision_families_and_leaves_qwen_unverified() {
     let rig = Rig::new("known-vision-capabilities");
-    let facts = rig.open().get_facts().unwrap();
+    let facts = rig.open_before_builtin_grade_removal().get_facts().unwrap();
     let vision = |provider: &str, model: &str| {
         facts
             .iter()
@@ -304,7 +322,7 @@ fn migration_025_marks_known_vision_families_and_leaves_qwen_unverified() {
 #[test]
 fn migration_012_seeds_output_caps_and_leaves_unknown_routes_uncapped() {
     let rig = Rig::new("max-output-tokens");
-    let facts = rig.open().get_facts().unwrap();
+    let facts = rig.open_before_builtin_grade_removal().get_facts().unwrap();
     let cap = |route_key: &str| {
         facts
             .iter()
@@ -325,20 +343,11 @@ fn migration_012_seeds_output_caps_and_leaves_unknown_routes_uncapped() {
 }
 
 #[test]
-fn seed_runs_once_not_re_inserted_on_reopen() {
+fn bundled_facts_do_not_return_on_reopen() {
     let rig = Rig::new("once");
-    {
-        let store = rig.open();
-        assert_eq!(store.get_facts().unwrap().len(), CATALOG_LEN);
-    } // drop releases the single-writer lease
-      // Reopen the same DB: the migrations are recorded as applied, so the seeds do
-      // NOT re-run (no duplicate-key crash, count unchanged).
+    drop(rig.open());
     let store = rig.open();
-    assert_eq!(
-        store.get_facts().unwrap().len(),
-        CATALOG_LEN,
-        "seed must not re-run on reopen"
-    );
+    assert!(store.get_facts().unwrap().is_empty());
 }
 
 #[test]
@@ -386,7 +395,7 @@ fn migration_004_preserves_a_preseeded_override() {
         .unwrap();
     }
 
-    let store = SqliteRouteStateStore::open(&descriptor).expect("remaining migrations apply");
+    let store = rig.open_before_builtin_grade_removal();
     let sol = store
         .get_fact_by_route_key("openai/gpt-5.6-sol")
         .unwrap()
@@ -472,10 +481,16 @@ fn delete_fact_removes_it() {
 fn capacity_keys_for_provider() {
     let rig = Rig::new("capkeys");
     let store = rig.open();
-    // Seeded anthropic has several models → several capacity keys.
+    for (provider, model) in [("anthropic", "a"), ("anthropic", "b"), ("other", "c")] {
+        store
+            .upsert_fact(&fact(provider, model), FactSource::Override)
+            .unwrap();
+    }
     let keys = store.get_capacity_keys_for_provider("anthropic").unwrap();
-    assert!(keys.contains(&"anthropic/claude-opus-4-8".to_string()));
-    assert!(keys.len() >= 2);
+    assert_eq!(
+        keys.into_iter().collect::<std::collections::BTreeSet<_>>(),
+        ["anthropic/a".to_string(), "anthropic/b".to_string()].into()
+    );
 }
 
 #[test]
@@ -584,6 +599,7 @@ fn quota_outcome_retry_after_cools_route_until_the_reported_reset_mutation_proof
     const RETRY_AFTER_SECS: u64 = 9 * 60 + 40;
     let rig = Rig::new("quota-outcome-retry-after");
     let store = rig.open();
+    place_qwen_for_admission(&store);
     let decision_id = selected_decision(&store, "dec-quota-outcome", ROUTE);
 
     set_outcome(
@@ -867,6 +883,7 @@ fn three_consecutive_session_failures_cool_qwen_by_name_and_preserve_quota_wall(
         "Access to model denied. Please make sure you are eligible for using the model.";
     let rig = Rig::new("consecutive-failure-backoff");
     let store = rig.open();
+    place_qwen_for_admission(&store);
     store
         .update_route_state(
             ROUTE,
@@ -2493,8 +2510,7 @@ fn migration_007_rebases_catalog_and_preserves_overrides() {
         .unwrap();
     }
 
-    // Full open applies migration 007.
-    let store = SqliteRouteStateStore::open(&descriptor).expect("migration 007 applies");
+    let store = rig.open_before_builtin_grade_removal();
     let facts = store.get_facts().unwrap();
     assert_eq!(facts.len(), CATALOG_LEN);
 
@@ -2594,7 +2610,7 @@ fn speed_multiplier_applies_after_observed_speed_overlay() {
 #[test]
 fn migration_008_seeds_fable_for_roster_seating_without_entering_routing() {
     let rig = Rig::new("fable-seed");
-    let store = rig.open();
+    let store = rig.open_before_builtin_grade_removal();
     let facts = store.get_facts().unwrap();
     let fable = facts
         .iter()
@@ -2613,7 +2629,7 @@ fn migration_008_seeds_fable_for_roster_seating_without_entering_routing() {
 #[test]
 fn migration_009_seeds_kimi_k3_one_notch_below_opus() {
     let rig = Rig::new("kimi-k3-seed");
-    let store = rig.open();
+    let store = rig.open_before_builtin_grade_removal();
     let facts = store.get_facts().unwrap();
     let opus = facts
         .iter()
@@ -2634,7 +2650,7 @@ fn migration_009_seeds_kimi_k3_one_notch_below_opus() {
 #[test]
 fn migrations_seed_and_rescore_qwen38_max_into_the_k3_band() {
     let rig = Rig::new("qwen38-max-seed");
-    let store = rig.open();
+    let store = rig.open_before_builtin_grade_removal();
     let facts = store.get_facts().unwrap();
     let k3 = facts
         .iter()
@@ -2851,7 +2867,7 @@ fn provider_fanout_failure_rolls_back_provider_state_and_route_changes() {
 #[test]
 fn migration_022_renames_every_capability_key_and_applies_resolved_elos() {
     let rig = Rig::new("elo-rescore");
-    let store = rig.open();
+    let store = rig.open_before_builtin_grade_removal();
     let facts = store.get_facts().unwrap();
     assert_eq!(facts.len(), CATALOG_LEN);
     let elo = |route_key: &str| {
@@ -2947,7 +2963,7 @@ fn migration_104_retires_inferred_scores_without_removing_catalog_facts() {
         .unwrap();
     drop(connection);
 
-    let migrated = rig.open();
+    let migrated = rig.open_before_builtin_grade_removal();
     let legacy = migrated
         .get_fact_by_route_key("custom/legacy")
         .unwrap()
@@ -3012,10 +3028,14 @@ fn unscored_rows_retain_provenance_in_the_fact_loader() {
 }
 
 #[test]
-fn fusiform_precedence_updates_seed_facts_but_preserves_scores_and_same_field_overrides() {
+fn fusiform_precedence_updates_unscored_facts_and_preserves_same_field_overrides() {
     let rig = Rig::new("fusiform-precedence");
     let store = rig.open();
     let route_key = make_route_key("anthropic", "claude-opus-4-5", None);
+    let mut existing = fact("anthropic", "claude-opus-4-5");
+    existing.scores = ModelScores::default();
+    existing.confidence = Confidence::Unknown;
+    store.upsert_fact(&existing, FactSource::Unscored).unwrap();
     let initial = store.get_fact_by_route_key(&route_key).unwrap().unwrap();
     let initial_elo = initial.scores.elo;
     assert_eq!(initial.supports_vision, Some(true));
@@ -3129,8 +3149,8 @@ fn fusiform_precedence_updates_seed_facts_but_preserves_scores_and_same_field_ov
 
 #[test]
 fn fusiform_catalog_keys_on_provider_and_model_never_bare_model_id() {
-    // Two operator-known providers (both seeded in the catalog) serve the same
-    // model spelling: two rows, keyed on the pair, never a bare-id merge.
+    // Two providers serve the same model spelling: two rows, keyed on the
+    // pair, never a bare-id merge.
     let rig = Rig::new("fusiform-pair-key");
     let store = rig.open();
     let fact = |provider: &str| FusiformFactUpdate {
@@ -3159,12 +3179,13 @@ fn fusiform_catalog_keys_on_provider_and_model_never_bare_model_id() {
         lineage: None,
     };
     store
-        .apply_fusiform_catalog(
+        .apply_fusiform_catalog_for_providers(
             &[fact("anthropic"), fact("openai")],
             FusiformCatalogCursor {
                 catalog_version: 7,
                 resolved_at_ms: 700,
             },
+            &["anthropic".to_string(), "openai".to_string()].into(),
         )
         .unwrap();
 
@@ -3187,6 +3208,9 @@ fn fusiform_first_sight_rows_are_minted_only_under_operator_known_providers() {
     // only under a provider that already has any fact row; the rest are not stored.
     let rig = Rig::new("fusiform-provider-scope");
     let store = rig.open();
+    store
+        .upsert_fact(&fact("anthropic", "known"), FactSource::Override)
+        .unwrap();
     let fact = |provider: &str, model: &str| FusiformFactUpdate {
         auth_methods: None,
         login_methods_documented: false,
@@ -3216,6 +3240,7 @@ fn fusiform_first_sight_rows_are_minted_only_under_operator_known_providers() {
         .apply_fusiform_catalog(
             &[
                 fact("302ai", "MiniMax-M2.7"),
+                fact("openai", "gpt-5.6-sol"),
                 fact("anthropic", "claude-never-seen"),
                 fact("anthropic", "claude-opus-5-fast"),
             ],
@@ -3230,6 +3255,7 @@ fn fusiform_first_sight_rows_are_minted_only_under_operator_known_providers() {
         !rows.iter().any(|row| row.fact.provider_id == "302ai"),
         "an unknown provider's model must not be stored"
     );
+    assert!(rows.iter().all(|row| row.fact.provider_id != "openai"));
     let minted = rows
         .iter()
         .find(|row| row.fact.model_id == "claude-never-seen")
@@ -3251,6 +3277,9 @@ fn withdrawn_model_leaves_the_routable_set_and_is_never_minted_on_first_sight() 
     let rig = Rig::new("fusiform-withdrawn");
     let store = rig.open();
     let route_key = make_route_key("anthropic", "claude-opus-4-5", None);
+    store
+        .upsert_fact(&fact("anthropic", "claude-opus-4-5"), FactSource::Seed)
+        .unwrap();
     let withdrawn = |provider: &str, model: &str| FusiformFactUpdate {
         auth_methods: None,
         login_methods_documented: false,
@@ -3336,6 +3365,9 @@ fn withdrawn_model_leaves_the_routable_set_and_is_never_minted_on_first_sight() 
 fn fusiform_apply_treats_a_pair_minted_earlier_in_the_batch_as_stored() {
     let rig = Rig::new("fusiform-batch-repeat");
     let store = rig.open();
+    store
+        .upsert_fact(&fact("anthropic", "known"), FactSource::Override)
+        .unwrap();
     let entry = |provider: &str, model: &str, context_window: f64| FusiformFactUpdate {
         auth_methods: None,
         login_methods_documented: false,
@@ -3444,6 +3476,14 @@ fn class_obs(
 fn get_facts_with_observed_speed_computes_class_vector_arithmetic_mean_over_trailing_window() {
     let rig = Rig::new("class-vector-mean");
     let store = rig.open();
+    for i in 0..CATALOG_LEN {
+        store
+            .upsert_fact(
+                &fact(&format!("p-{}", i % 2), &format!("m-{i}")),
+                FactSource::Override,
+            )
+            .unwrap();
+    }
     let now = 10_000_000.0;
 
     let mut total_fresh_input = 0.0;
@@ -4521,10 +4561,22 @@ fn new_routes_inherit_the_provider_wall_cause_through_the_insert_trigger() {
 fn migration_83_preserves_unknown_classification_and_catalog_refreshes_all_variants() {
     let rig = Rig::new("model-classification");
     let descriptor = dev_descriptor("striatum", rig.db_path());
+    let key = "anthropic/claude-opus-4-5";
     let old = SqliteRouteStateStore::open_at_version_for_test(&descriptor, 82).unwrap();
     drop(old);
+    // Keep this legacy fact through the upgrade as a local override so the
+    // classification test exercises the current schema.
+    assert_eq!(
+        rusqlite::Connection::open(rig.db_path())
+            .unwrap()
+            .execute(
+                "UPDATE model_facts SET source = 'override' WHERE route_key = ?1",
+                [key]
+            )
+            .unwrap(),
+        1
+    );
     let store = rig.open();
-    let key = "anthropic/claude-opus-4-5";
     let initial = store.get_fact_by_route_key(key).unwrap().unwrap();
     assert_eq!(initial.model_type, None);
     assert_eq!(initial.model_kind, None);
@@ -4722,7 +4774,7 @@ fn migration_100_clears_legacy_defaults_without_removing_explicit_fact_rows() {
         count() > 1,
         "old schema must include the historical seed defaults"
     );
-    let store = SqliteRouteStateStore::open(&descriptor).unwrap();
+    let store = SqliteRouteStateStore::open_at_version_for_test(&descriptor, 104).unwrap();
     assert_eq!(count(), 0, "all persisted default variants must be removed");
     let rows = store.get_facts().unwrap();
     let explicit = rows

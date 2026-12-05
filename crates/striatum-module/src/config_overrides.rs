@@ -2844,11 +2844,13 @@ mod tests {
         let db_path = root.join("store.sqlite");
         let config_path = root.join("striatum.jsonc");
         let descriptor = dev_descriptor(label, db_path.to_string_lossy().into_owned());
-        (
-            root,
-            config_path,
-            SqliteRouteStateStore::open(&descriptor).unwrap(),
-        )
+        let store = SqliteRouteStateStore::open(&descriptor).unwrap();
+        let base = model_facts_seed()
+            .iter()
+            .find(|fact| fact.provider_id == "anthropic" && fact.model_id == "claude-opus-4-5")
+            .unwrap();
+        store.upsert_fact(base, FactSource::Seed).unwrap();
+        (root, config_path, store)
     }
 
     #[test]
@@ -3038,11 +3040,9 @@ mod tests {
             db_path.to_string_lossy().into_owned(),
         ))
         .unwrap();
-        let route_key = make_route_key(
-            &model_facts_seed()[0].provider_id,
-            &model_facts_seed()[0].model_id,
-            model_facts_seed()[0].variant.as_deref(),
-        );
+        let base = &model_facts_seed()[0];
+        store.upsert_fact(base, FactSource::Seed).unwrap();
+        let route_key = make_route_key(&base.provider_id, &base.model_id, base.variant.as_deref());
         let connection = rusqlite::Connection::open(&db_path).unwrap();
         connection
             .execute(
@@ -3136,7 +3136,8 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let db_path = dir.join("store.db");
         let descriptor = dev_descriptor("striatum", db_path.to_string_lossy().into_owned());
-        let store = SqliteRouteStateStore::open(&descriptor).expect("open test store");
+        let store = SqliteRouteStateStore::open_at_version_for_test(&descriptor, 104)
+            .expect("open a store with the migration-seeded Opus 5 fact");
 
         // Round 1: config carries an override for a MIGRATION-ONLY model
         // (opus-5 is in the store via migration 018/024, not the JSON seed).

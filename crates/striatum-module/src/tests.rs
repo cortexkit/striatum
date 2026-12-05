@@ -92,6 +92,21 @@ pub(super) fn fact(provider: &str, model: &str) -> ModelFact {
     }
 }
 
+fn install_openai_panel_facts(store: &SqliteRouteStateStore) {
+    for (model, elo, eq, speed) in [
+        ("gpt-5.6-sol", 1838.0, 1610.0, 55.0),
+        ("gpt-5.6-sol-pro", 1838.0, 1610.0, 15.0),
+        ("gpt-5.5", 1690.0, 1596.5, 58.0),
+    ] {
+        let mut openai = fact("openai", model);
+        openai.family = Some("gpt".into());
+        openai.scores = ModelScores { elo, eq, speed };
+        openai.context_window = Some(1_050_000.0);
+        openai.max_output_tokens = Some(128_000);
+        store.upsert_fact(&openai, FactSource::Override).unwrap();
+    }
+}
+
 pub(super) fn usage(v: serde_json::Value) -> ProviderUsage {
     serde_json::from_value(v).expect("provider usage")
 }
