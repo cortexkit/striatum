@@ -121,6 +121,8 @@ pub(crate) const PARENT_FAILURE_PRUNE_SQL: &str =
 /// started, or started and not yet finished.
 const LIVE_ADMISSION_STATES: &str = "('reserved', 'started')";
 
+mod v1;
+
 /// What one routing/v1 decision retention batch deleted: decision bindings,
 /// and the report records that went with them.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -506,8 +508,9 @@ impl SqliteRouteStateStore {
         before: i64,
         limit: usize,
     ) -> RouteStateResult<V1DecisionRetentionBatch> {
+        let keys = self.plan_v1_retention(v1::Replay::Decision, before, limit)?;
         self.account_command(crate::AccountCommandKind::Maintenance, move |tx| {
-            tx.prune_v1_decisions(before, limit)
+            tx.prune_v1_decisions(before, &keys)
         })
     }
 
@@ -516,17 +519,7 @@ impl SqliteRouteStateStore {
     /// Without its binding a report on that decision is refused as unknown,
     /// so the record can no longer answer a replay.
     pub fn prune_orphan_v1_reports(&self, before: i64, limit: usize) -> RouteStateResult<usize> {
-        self.retention_write(|tx| {
-            tx.execute(
-                "DELETE FROM routing_v1_report WHERE rowid IN ( \
-                   SELECT rowid FROM routing_v1_report INDEXED BY routing_v1_report_by_created \
-                   WHERE created_at_ms < ?1 \
-                     AND NOT EXISTS (SELECT 1 FROM routing_v1_decision d \
-                       WHERE d.decision_id = routing_v1_report.decision_id) \
-                   ORDER BY created_at_ms LIMIT ?2)",
-                params![before, limit_param(limit)],
-            )
-        })
+        self.prune_orphan_v1_replays(v1::Replay::Report, before, limit)
     }
 
     /// Delete at most `limit` per-delivery report records created before
@@ -537,18 +530,7 @@ impl SqliteRouteStateStore {
         before: i64,
         limit: usize,
     ) -> RouteStateResult<usize> {
-        self.retention_write(|tx| {
-            tx.execute(
-                "DELETE FROM routing_v1_report_delivery WHERE rowid IN ( \
-                   SELECT rowid FROM routing_v1_report_delivery \
-                     INDEXED BY routing_v1_report_delivery_by_created \
-                   WHERE created_at_ms < ?1 \
-                     AND NOT EXISTS (SELECT 1 FROM routing_v1_decision d \
-                       WHERE d.decision_id = routing_v1_report_delivery.decision_id) \
-                   ORDER BY created_at_ms LIMIT ?2)",
-                params![before, limit_param(limit)],
-            )
-        })
+        self.prune_orphan_v1_replays(v1::Replay::Delivery, before, limit)
     }
 
     /// Delete at most `limit` routing/v1 admission replay records created
@@ -557,8 +539,9 @@ impl SqliteRouteStateStore {
     /// the model decision its body cites, so a runner re-sending an admission
     /// for a run still in flight gets the first answer back.
     pub fn prune_v1_admissions(&self, before: i64, limit: usize) -> RouteStateResult<usize> {
+        let keys = self.plan_v1_retention(v1::Replay::Admission, before, limit)?;
         self.account_command(crate::AccountCommandKind::Maintenance, move |tx| {
-            tx.prune_v1_admissions(before, limit)
+            tx.prune_v1_admissions(before, &keys)
         })
     }
 
@@ -1266,33 +1249,16 @@ impl crate::AccountTx<'_> {
     pub fn prune_v1_decisions(
         &self,
         before: i64,
-        limit: usize,
+        keys: &[i64],
     ) -> RouteStateResult<V1DecisionRetentionBatch> {
         #[cfg(any(test, feature = "test-support"))]
         let _writer_entry =
             crate::writer_entry_trace::enter("account_tx::retention::prune_v1_decisions");
-        if limit == 0 {
+        if keys.is_empty() {
             return Ok(V1DecisionRetentionBatch::default());
         }
         self.retention_write(|tx| {
-            let ids: Vec<String> = {
-                let mut statement = tx.prepare(&format!(
-                    "SELECT decision_id FROM routing_v1_decision \
-                       INDEXED BY routing_v1_decision_by_created \
-                     WHERE created_at_ms < ?1 AND expires_at_ms < ?1 \
-                       AND NOT EXISTS (SELECT 1 FROM account_admission a \
-                         WHERE a.model_decision_id = routing_v1_decision.decision_id \
-                           AND a.state IN {LIVE_ADMISSION_STATES}) \
-                       AND NOT EXISTS (SELECT 1 FROM account_continue c \
-                         WHERE c.decision_id = routing_v1_decision.decision_id) \
-                       AND NOT EXISTS (SELECT 1 FROM account_continue c \
-                         WHERE c.previous_decision_id = routing_v1_decision.decision_id) \
-                     ORDER BY created_at_ms LIMIT ?2"
-                ))?;
-                let rows =
-                    statement.query_map(params![before, limit_param(limit)], |row| row.get(0))?;
-                rows.collect::<rusqlite::Result<_>>()?
-            };
+            let ids = v1::Replay::decision_ids(tx, before, keys)?;
             let mut batch = V1DecisionRetentionBatch::default();
             let mut deliveries =
                 tx.prepare("DELETE FROM routing_v1_report_delivery WHERE decision_id = ?1")?;
@@ -1308,29 +1274,14 @@ impl crate::AccountTx<'_> {
         })
     }
 
-    pub fn prune_v1_admissions(&self, before: i64, limit: usize) -> RouteStateResult<usize> {
+    pub fn prune_v1_admissions(&self, before: i64, keys: &[i64]) -> RouteStateResult<usize> {
         #[cfg(any(test, feature = "test-support"))]
         let _writer_entry =
             crate::writer_entry_trace::enter("account_tx::retention::prune_v1_admissions");
-        self.retention_write(|tx| {
-            tx.execute(
-                &format!(
-                    "DELETE FROM routing_v1_admission WHERE rowid IN ( \
-                       SELECT v.rowid FROM routing_v1_admission v \
-                         INDEXED BY routing_v1_admission_by_created \
-                       WHERE v.created_at_ms < ?1 \
-                         AND NOT EXISTS (SELECT 1 FROM account_admission a \
-                           WHERE a.principal = v.principal AND a.admission_id = v.admission_id \
-                             AND a.state IN {LIVE_ADMISSION_STATES}) \
-                         AND NOT EXISTS (SELECT 1 FROM account_admission a \
-                           WHERE a.model_decision_id = CASE WHEN json_valid(v.body_json) \
-                               THEN json_extract(v.body_json, '$.decision_id') END \
-                             AND a.state IN {LIVE_ADMISSION_STATES}) \
-                       ORDER BY v.created_at_ms LIMIT ?2)"
-                ),
-                params![before, limit_param(limit)],
-            )
-        })
+        if keys.is_empty() {
+            return Ok(0);
+        }
+        self.retention_write(|tx| v1::Replay::Admission.delete_keys(tx, before, keys))
     }
 
     pub fn prune_v1_affinities(&self, before: i64, limit: usize) -> RouteStateResult<usize> {
