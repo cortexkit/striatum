@@ -1015,10 +1015,26 @@ pub(super) fn prepare_and_admit(
         })
     {
         if let Some(classes) = ctx.classes.as_ref() {
+            let model = normalize(&parsed.model);
+            if finish
+                .as_ref()
+                .is_some_and(|record| record.first_catalog_pending)
+                && classes.fact_for(&provider, &model).is_none()
+            {
+                let reason = "routing hasn't loaded its first model catalog yet";
+                return Err(because(
+                    "first_catalog_pending",
+                    OpReply::typed(
+                        "account_selection_unavailable",
+                        "Routing hasn't loaded its first model catalog yet. Retry in 3 seconds.",
+                        service_tier_refusal_detail(&parsed, reason, Some(3_000)),
+                    ),
+                ));
+            }
             if let Some(reply) = empty_roster_refusal(
                 classes,
                 &provider,
-                &normalize(&parsed.model),
+                &model,
                 class == striatum_core::accounts::AllowedAccountClass::PricedPerTokenOnly,
                 &route_fenced,
                 ctx.now_ms,

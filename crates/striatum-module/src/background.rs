@@ -155,17 +155,19 @@ pub(super) async fn start(
     quota_cache: &SharedQuotaCache,
     catalog_health: &SharedCatalogHealth,
 ) -> Result<BackgroundState, ModuleError> {
-    // Restore both quota identities and the full credential listing before any
-    // request can run. Store reads belong on the blocking pool, not Tokio workers.
+    // Restore quota identities, the full credential listing and catalog readiness
+    // before requests run. Store reads belong on the blocking pool, not Tokio workers.
     let restore_store = Arc::clone(store);
     let (restored, mut credentials) = crate::shutdown::spawn_blocking(move || {
         let state = account_quota::restore_account_state(restore_store.as_ref());
         let mut credentials = BrocaCredentials::default();
         account_quota::restore_credential_listing(restore_store.as_ref(), &mut credentials);
-        (state, credentials)
+        credentials.restore_catalog_cursor(restore_store.as_ref())?;
+        Ok::<_, striatum_core::RouteStateStoreError>((state, credentials))
     })
     .await
-    .map_err(|error| ModuleError::Message(format!("restore account roster: {error}")))?;
+    .map_err(|error| ModuleError::Message(format!("restore routing startup state: {error}")))?
+    .map_err(|error| ModuleError::Message(format!("restore Fusiform catalog cursor: {error}")))?;
     credentials.connection_file_path = Some(config.connection_file_path.clone());
     let broca_credentials = Arc::new(Mutex::new(credentials));
     let account_state = Arc::new(Mutex::new(restored));

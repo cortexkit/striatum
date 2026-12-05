@@ -648,3 +648,37 @@ async fn first_release_pending_status_zero_leaves_cursor_eligible_for_first_rele
         .await;
     assert_release_installed(&harness);
 }
+
+#[tokio::test(start_paused = true)]
+async fn first_release_pending_restart_with_zero_keeps_missing_model_classification() {
+    let harness = Harness::new("catalog-first-release-restart");
+    prepare_pick(&harness);
+    let (_release_clock, _clock_task) = hold_clock();
+    let mut peer = Peer::start(
+        &harness,
+        PeerSchedule {
+            start: Instant::now(),
+            release_at: Duration::from_secs(600),
+            serve_empty_version_zero: true,
+            delay_grades: false,
+        },
+    )
+    .await;
+    peer.expect(0, &["get", "grades", "plane"]).await;
+    drop(peer);
+
+    // Discard the process-local snapshot, then run the same cursor restore
+    // as startup. A version-zero cursor means a catalog has already loaded.
+    prepare_pick(&harness);
+    let credentials = harness.credentials();
+    let mut guard = credentials.lock().unwrap();
+    assert!(guard.catalog_snapshot.is_none());
+    guard.restore_catalog_cursor(harness.store()).unwrap();
+    drop(guard);
+
+    let runner = harness.bind(reserved(RUNNER), None).await;
+    let (kind, answer) = runner.call("route.account_for", &account_request()).await;
+    assert_eq!(kind, FrameType::Error, "{answer}");
+    assert_eq!(answer["code"], "auth_required", "{answer}");
+    assert!(answer["detail"].get("retry_after_s").is_none(), "{answer}");
+}
