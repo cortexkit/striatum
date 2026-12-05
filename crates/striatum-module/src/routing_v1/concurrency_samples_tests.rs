@@ -24,6 +24,10 @@ async fn capture(stem: &str) -> Sample {
     let _clock = crate::InjectedClock::set(START);
     let _ids = striatum_store::replay::Inputs::new(START as i64).install();
     let (harness, _) = setup("synthetic", false);
+    if stem == "select" {
+        // Reproduce the rejected-route diagnostics recorded in the select.reply.json sample.
+        crate::tests::install_archived_catalog_fixture(harness.store());
+    }
     if stem == "basal-flow-select" {
         // The shared harness seeds a larger catalog; none of it belongs in this
         // publicly pinned Basal sample.

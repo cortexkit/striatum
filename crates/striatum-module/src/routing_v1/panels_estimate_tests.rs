@@ -415,6 +415,8 @@ async fn panel_estimate_retains_project_settings_and_refuses_foreign_stamp() {
 async fn panel_estimate_serving_bytes_match_vectors() {
     let _clock = crate::InjectedClock::set(NOW);
     let (harness, route) = configured().await;
+    // Reproduce the catalog for the route-select-panel-estimate-v1 wire vectors.
+    crate::tests::install_archived_catalog_fixture(harness.store());
     let directory = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../test-vectors/route-select-panel-estimate-v1");
     let update = std::env::var_os("UPDATE_ROUTE_SELECT_PANEL_ESTIMATE_VECTORS").is_some();

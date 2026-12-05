@@ -66,7 +66,7 @@ impl Drop for Rig {
     }
 }
 
-fn fact(provider: &str, model: &str) -> ModelFact {
+pub(super) fn fact(provider: &str, model: &str) -> ModelFact {
     ModelFact {
         billing_plane: None,
         auth_methods: None,

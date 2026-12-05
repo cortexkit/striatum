@@ -7,7 +7,7 @@ use striatum_core::RouteStateStore;
 use subc_protocol::FrameType;
 
 use super::conformance_tests::{reserved, Harness, Route};
-use super::dispatch_tests::configured;
+use super::dispatch_tests::{configured, configured_with};
 
 #[path = "what_if_concurrency_tests.rs"]
 mod concurrency;
@@ -95,7 +95,11 @@ async fn decommissioned_what_if_excludes_route_from_adequacy_and_keeps_reason() 
 #[tokio::test]
 async fn s8a3_what_if_matches_recorded_base_response_without_live_commands() {
     let _clock = crate::InjectedClock::set(1_800_000_000_000);
-    let (harness, _) = configured().await;
+    let (harness, _) = configured_with(|harness| {
+        // Reproduce the catalog used by s8a3-what-if-base.json before adding the scenario's routes.
+        crate::tests::install_archived_catalog_fixture(harness.store());
+    })
+    .await;
     prepare_runner_preview(&harness);
     let operator = operator(&harness).await;
     Connection::open(harness.store_path().with_file_name("history.db")).unwrap().execute_batch(
@@ -830,6 +834,12 @@ fn live_seats(answer: &cortexkit_role_routing::panel::SelectPanelAnswer) -> Vec<
 #[tokio::test]
 async fn panel_seats_skip_evidence_but_what_if_keeps_full_evidence() {
     let (harness, owner, _) = panel_harness().await;
+    // Give the full evidence pass a scored route that no runner offers.
+    let excluded = crate::tests::fact("unoffered-provider", "model");
+    harness
+        .store()
+        .upsert_fact(&excluded, striatum_core::FactSource::Override)
+        .unwrap();
     let operator = operator(&harness).await;
     let config = harness.config_path_for_test();
     let before = super::select::evidence_passes(&config);

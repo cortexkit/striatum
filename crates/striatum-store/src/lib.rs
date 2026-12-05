@@ -107,6 +107,8 @@ mod task_usage;
 mod transactions;
 use transactions::write_transaction;
 #[cfg(test)]
+mod model_fact_fixture_tests;
+#[cfg(test)]
 mod transaction_contention_tests;
 
 #[cfg(any(test, feature = "test-support"))]

@@ -1668,7 +1668,11 @@ fn unpublished_unpriced_and_refused_rates_remain_absent_and_zero_is_served() {
     let rig = Rig::new("zero-and-absent-rates");
     let store = rig.store();
     store
-        .apply_fusiform_catalog(&snapshot.facts, snapshot.cursor)
+        .apply_fusiform_catalog_for_providers(
+            &snapshot.facts,
+            snapshot.cursor,
+            &["anthropic".into()].into(),
+        )
         .unwrap();
     use striatum_core::RouteStateStore as _;
     let stored = store
@@ -1786,7 +1790,11 @@ fn fixture_catalog_rates_reach_the_model_fact_used_by_selection_cost() {
     let store = rig.store();
     let snapshot = decode_catalog_get(&get_reply("catalog.get — one model, current")).unwrap();
     store
-        .apply_fusiform_catalog(&snapshot.facts, snapshot.cursor)
+        .apply_fusiform_catalog_for_providers(
+            &snapshot.facts,
+            snapshot.cursor,
+            &["anthropic".into()].into(),
+        )
         .unwrap();
 
     let fact = store
@@ -1806,7 +1814,11 @@ fn bootstrap_creates_unscored_pair_with_payload_vision_without_defaulting_unknow
     let store = rig.store();
     let current = decode_catalog_get(&get_reply("catalog.get — one model, current")).unwrap();
     store
-        .apply_fusiform_catalog(&current.facts, current.cursor)
+        .apply_fusiform_catalog_for_providers(
+            &current.facts,
+            current.cursor,
+            &["anthropic".into()].into(),
+        )
         .unwrap();
     let row = store
         .get_catalog_facts()

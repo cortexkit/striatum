@@ -31,8 +31,14 @@ fn quota(fresh: bool) {
     *crate::ACCOUNT_QUOTA.get().unwrap().lock().unwrap() = state;
 }
 
-async fn fixture_with_repairs() -> (Arc<Harness>, Route) {
-    let (harness, _) = configured().await;
+async fn fixture_with_repairs(recorded_catalog: bool) -> (Arc<Harness>, Route) {
+    let (harness, _) = configured_with(|harness| {
+        if recorded_catalog {
+            // Reproduce the catalog for s8c-sweep-sql-base.json and the s8c-quota-*-sql-base.json references.
+            crate::tests::install_archived_catalog_fixture(harness.store());
+        }
+    })
+    .await;
     prepare_runner_preview(&harness);
     super::super::conformance_tests::install_panel_families(&harness, &fixture::catalog());
     harness.edit_config(|config| {
@@ -156,7 +162,7 @@ fn golden(name: &str, answer: &Value) {
 #[tokio::test]
 async fn s8c_sweep_matches_sql_base_and_reads_one_state_without_commands() {
     let _clock = crate::InjectedClock::set(NOW as u64);
-    let (harness, operator) = fixture_with_repairs().await;
+    let (harness, operator) = fixture_with_repairs(true).await;
     let state = crate::account_state::snapshot(harness.store()).unwrap();
     let before = rows(&harness);
     let trace = harness.store().trace_account_reads_for_test().unwrap();
@@ -193,7 +199,7 @@ async fn s8c_sweep_matches_sql_base_and_reads_one_state_without_commands() {
 async fn s8c_quota_replacement_after_classification_and_heal_is_sweep_local() {
     let _clock = crate::InjectedClock::set(NOW as u64);
     for panel in [false, true] {
-        let (harness, operator) = fixture_with_repairs().await;
+        let (harness, operator) = fixture_with_repairs(true).await;
         let initial = crate::account_state::snapshot(harness.store()).unwrap();
         let before = rows(&harness);
         let calls = Arc::new(AtomicUsize::new(0));
@@ -546,7 +552,7 @@ async fn s8c_capped_sweep_reuses_the_account_snapshot() {
 #[tokio::test]
 async fn a_route_state_write_during_a_sweep_leaves_its_later_evaluations_alone() {
     let _clock = crate::InjectedClock::set(NOW as u64);
-    let (harness, _) = fixture_with_repairs().await;
+    let (harness, _) = fixture_with_repairs(false).await;
     let sweep = crate::account_selection::Sweep::capture(harness.store()).unwrap();
     let before = sweep.route_snapshot(NOW as f64).unwrap();
     let route = before
@@ -582,7 +588,7 @@ async fn a_route_state_write_during_a_sweep_leaves_its_later_evaluations_alone()
 #[tokio::test]
 async fn what_if_cleared_account_source_drops_its_clock_like_sql_without_live_writes() {
     let _clock = crate::InjectedClock::set(NOW as u64);
-    let (harness, operator) = fixture_with_repairs().await;
+    let (harness, operator) = fixture_with_repairs(false).await;
     harness
         .store()
         .account_transaction(|tx| tx.sync_fence_rechecks(crate::account_selection::now_ms()))

@@ -136,7 +136,14 @@ async fn the_manifest_registers_every_advertised_and_v1_only_operation() {
 
 /// A harness with the kit's consumers and catalog, and a consumer route.
 pub(super) async fn configured() -> (std::sync::Arc<Harness>, Route) {
+    configured_with(|_| {}).await
+}
+
+pub(super) async fn configured_with(
+    before_install: impl FnOnce(&Harness),
+) -> (std::sync::Arc<Harness>, Route) {
     let harness = Harness::new("dispatch");
+    before_install(&harness);
     let consumers: Vec<String> = fixture::consumers()
         .into_iter()
         .map(|consumer| consumer.id)

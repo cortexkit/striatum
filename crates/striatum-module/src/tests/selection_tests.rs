@@ -400,7 +400,8 @@ async fn n_pick_wire_matches_policy_fixture_and_decision_explanation() {
     let request = vectors["nPick"]["request"].as_str().unwrap();
     let rig = Rig::new("n-pick-wire");
     let store = Arc::new(rig.open_store());
-    install_archived_panel_wire_catalog(&store);
+    // Reproduce the input catalog for the archived nPick reply in select-panel-wire.json.
+    install_archived_catalog_fixture(&store);
     let response = run_route_wire_request(&store, serde_json::from_str(request).unwrap()).await;
     assert_eq!(response.header.ty, FrameType::Response);
     let response_value: serde_json::Value = serde_json::from_slice(&response.body).unwrap();
@@ -455,22 +456,6 @@ async fn n_pick_wire_matches_policy_fixture_and_decision_explanation() {
 
     let decisions = store.get_decisions_for_task("panel-wire-n-pick").unwrap();
     assert_eq!(decisions.len(), 1);
-}
-
-/// Reproduce the catalog used to record the archived nPick reply in
-/// `select-panel-wire.json`, without running the request on an old schema.
-fn install_archived_panel_wire_catalog(store: &SqliteRouteStateStore) {
-    let archive = Rig::new("archived-panel-wire-catalog");
-    let descriptor = dev_descriptor(
-        DEFAULT_MODULE_ID,
-        archive.dir.join("store.db").to_string_lossy().into_owned(),
-    );
-    let catalog = SqliteRouteStateStore::open_at_version_for_test(&descriptor, 104).unwrap();
-    let facts = catalog.get_facts().unwrap();
-    assert_eq!(facts.len(), 46, "archived panel wire input");
-    for fact in facts {
-        store.upsert_fact(&fact, FactSource::Seed).unwrap();
-    }
 }
 
 #[tokio::test]

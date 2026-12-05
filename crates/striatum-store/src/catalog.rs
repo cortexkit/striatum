@@ -1565,16 +1565,24 @@ impl crate::AccountTx<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::model_fact_fixture_tests::fixture_model_fact;
 
     fn fingerprint_test_store(
         scratch: &cortexkit_test_support::ScratchDir,
         label: &str,
     ) -> SqliteRouteStateStore {
-        SqliteRouteStateStore::open(&dev_descriptor(
+        let store = SqliteRouteStateStore::open(&dev_descriptor(
             label,
             scratch.path().join("store.db").to_string_lossy(),
         ))
-        .unwrap()
+        .unwrap();
+        store
+            .upsert_fact(
+                &fixture_model_fact("fingerprint", "existing"),
+                FactSource::Seed,
+            )
+            .unwrap();
+        store
     }
 
     /// The fingerprint hashed from `model_facts` as it is now, bypassing the cache.
@@ -1642,7 +1650,7 @@ mod tests {
         let scratch = cortexkit_test_support::ScratchDir::new("catalog-fingerprint-cache");
         let store = fingerprint_test_store(&scratch, "catalog-fingerprint-cache");
         let mut seen = Vec::new();
-        assert_fingerprint_follows(&store, "seeded catalog", &mut seen);
+        assert_fingerprint_follows(&store, "initial catalog", &mut seen);
 
         let mut fact = store.get_facts().unwrap().remove(0);
         let route_key = striatum_core::make_route_key(
