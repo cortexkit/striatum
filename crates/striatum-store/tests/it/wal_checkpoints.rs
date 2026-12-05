@@ -14,6 +14,30 @@ fn open(label: &str) -> (cortexkit_test_support::ScratchDir, SqliteRouteStateSto
     (dir, store)
 }
 
+fn assert_migration_wals_empty(dir: &cortexkit_test_support::ScratchDir) {
+    // Measure while the store's connections are still open: closing the last
+    // connection would checkpoint the WAL and hide any leftover migration frames.
+    let bytes = ["store.db-wal", "history.db-wal"]
+        .map(|name| std::fs::metadata(dir.join(name)).unwrap().len());
+    assert_eq!(bytes, [0, 0], "state and history WAL bytes after open");
+}
+
+#[test]
+fn fresh_store_opens_with_empty_migration_wals() {
+    let (dir, _store) = open("wal-fresh-migrations");
+    assert_migration_wals_empty(&dir);
+}
+
+#[test]
+fn upgraded_store_opens_with_empty_migration_wals() {
+    let dir = cortexkit_test_support::ScratchDir::new("wal-upgrade-migrations");
+    let descriptor = dev_descriptor("wal-checkpoints", dir.join("store.db").to_string_lossy());
+    // Version 97 predates the split, so this upgrade writes to both databases.
+    drop(SqliteRouteStateStore::open_at_version_for_test(&descriptor, 97).unwrap());
+    let _store = SqliteRouteStateStore::open(&descriptor).unwrap();
+    assert_migration_wals_empty(&dir);
+}
+
 #[test]
 fn bundled_sqlite_has_the_wal_reset_fix() {
     let (_dir, store) = open("sqlite-wal-reset-fix");
