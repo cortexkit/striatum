@@ -5,10 +5,11 @@ status-level = "slow"
 final-status-level = "slow"
 slow-timeout = { period = "120s", terminate-after = 2, grace-period = "60s" }
 
-# Hosted runners run generated writes, all orderings of admission facts, the
-# serving-index differential over every fact, payment and probe combination, and
-# conformance suites in parallel on fewer cores. Keep the early warning, but
-# allow those tests more time to finish before treating them as hung.
+# Hosted runners run generated writes and admission sequences, all orderings of
+# admission facts, attempt reports against their legacy twins, the serving-index
+# differential over every fact, payment and probe combination, and conformance
+# suites in parallel on fewer cores. Keep the early warning, but allow those
+# tests more time to finish before treating them as hung.
 [[profile.ci.overrides]]
 filter = '''
     (package(=striatum-module) and (
@@ -16,8 +17,11 @@ filter = '''
         | test(/::whole_writer::generated_request_groups_compare_all_state_after_every_real_step$/)
         | test(/::order_tests::every_(legacy_)?admission_fact_order_has_the_in_order_end_state$/)
         | test(=account_selection::class_context::serving_index_tests::serving_index_differential_all_facts_payments_probes_and_continuations)
+        | test(=account_state::admission_tests::generated_admission_sequences_with_pruning_match_a_fresh_load)
+        | test(=routing_v1::report::attempt_tests::attempt_effects_match_legacy_twins_and_typed_account_additions)
     )) | (package(=striatum-store) and (
         test(=block_state::tests::the_route_state_snapshot_from_memory_equals_sql_over_generated_route_writes)
+        | test(=block_state::tests::a_pool_decision_on_a_state_stale_in_any_one_input_runs_again_on_a_fresh_load)
         | test(=block_storage::tests::registered_block_migration_opens_fresh_and_older_chains_without_leaving_its_function)
     ))
 '''
