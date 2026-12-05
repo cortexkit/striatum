@@ -346,6 +346,44 @@ fn manifest_publishes_the_display_name_and_project_name() {
 }
 
 #[test]
+fn manifest_declares_the_phone_operations_connected_devices_supplied() {
+    // Connected Devices' file for routing: these declarations replace hand
+    // grants, so a release phone can use the picker and dictation unprompted.
+    let supplied: serde_json::Value = serde_json::from_str(include_str!(
+        "../../fixtures/callosum-phone-declarations-1205/striatum.json"
+    ))
+    .unwrap();
+    let manifest = serde_json::to_value(manifest(DEFAULT_MODULE_ID)).unwrap();
+    assert_eq!(
+        manifest["provider_declarations"],
+        supplied["provider_declarations"]
+    );
+    assert_eq!(
+        manifest["hosts_third_party_code"],
+        supplied["hosts_third_party_code"]
+    );
+    // The daemon refuses HELLO when these declarations break its bounds.
+    subc_protocol::provider_declarations::validate_hello_provider_declarations(
+        &serde_json::json!({ "manifest": manifest }),
+    )
+    .unwrap();
+    // A declared name routing doesn't serve would open nothing on the phone.
+    let served = served_operations()
+        .into_iter()
+        .map(|operation| operation.name)
+        .collect::<std::collections::HashSet<_>>();
+    for operation in manifest["provider_declarations"]["callosum"]["phone_operations"]
+        .as_array()
+        .unwrap()
+    {
+        assert!(
+            served.contains(operation["name"].as_str().unwrap()),
+            "{operation}"
+        );
+    }
+}
+
+#[test]
 fn print_manifest_carries_the_whole_manifest_and_the_operation_kinds() {
     let printed: serde_json::Value =
         serde_json::from_str(&printed_manifest_json("print-manifest-test").unwrap()).unwrap();

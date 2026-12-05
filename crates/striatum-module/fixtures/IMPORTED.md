@@ -354,3 +354,15 @@ the full-row case `catalog.get — cache lifetimes openai/gpt-6.1-sol` from
 `.cortexkit/internal-docs/contract-ref/fusiform-document-budget-1203/served-payloads.json`
 (one model, `existence: present` beside `limit.document_bytes_per_request`),
 with bytes unchanged.
+
+## Connected Devices phone declarations
+
+`callosum-phone-declarations-1205/striatum.json` copies Connected Devices'
+ready-made declaration file for routing byte for byte from
+`CortexKit-scratch/phone-declarations-1205/striatum.json` (posted 5 Dec 2026).
+It lists the operations a paired release phone already had by hand grant. The
+file matched its entry in that folder's `SHA256SUMS` before import.
+
+| Imported path | SHA-256 |
+| --- | --- |
+| `callosum-phone-declarations-1205/striatum.json` | `bbd2007286bbe8ed62a2fe4b6c064b7c37e515487a203a0b4bf963edd6104f0a` |
