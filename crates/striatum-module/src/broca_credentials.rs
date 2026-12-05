@@ -276,7 +276,8 @@ pub struct CredentialData {
     // treated as legacy until it first declares again.
     pub(crate) runner_declarations_seen: BTreeSet<String>,
     pub(crate) runner_retained_declarations: BTreeSet<String>,
-    pub(crate) first_party_runners:
+    // Spawn identities for daemon-verified modules with a live runner declaration.
+    pub(crate) catalog_enrolled_runners:
         BTreeMap<String, crate::routing_v1::runners::enrollment::Identity>,
     pub(crate) runner_catalog_wake: Arc<tokio::sync::Notify>,
     pub(crate) runner_service_tiers:

@@ -927,6 +927,10 @@ fn report_harness_limits_once(
     }
 }
 
+fn catalog_entry_verified(entry: &serde_json::Value) -> bool {
+    entry["nonce_verified"] == true || entry["first_party"] == true
+}
+
 /// Read the current trusted declarations. DescribeCache retains absent configured
 /// runners briefly; a present row that loses trust or withdraws facts is not retained.
 pub(crate) fn declarations_from_catalog(
@@ -937,15 +941,7 @@ pub(crate) fn declarations_from_catalog(
         .into_iter()
         .flatten()
         .filter_map(|entry| {
-            if entry
-                .get("nonce_verified")
-                .and_then(serde_json::Value::as_bool)
-                != Some(true)
-                && entry
-                    .get("first_party")
-                    .and_then(serde_json::Value::as_bool)
-                    != Some(true)
-            {
+            if !catalog_entry_verified(entry) {
                 return None;
             }
             let module = entry.get("module_id")?.as_str()?;
@@ -1014,15 +1010,7 @@ pub(crate) fn tier_discovery_modules(
         .into_iter()
         .flatten()
         .filter_map(|entry| {
-            if entry
-                .get("nonce_verified")
-                .and_then(serde_json::Value::as_bool)
-                != Some(true)
-                && entry
-                    .get("first_party")
-                    .and_then(serde_json::Value::as_bool)
-                    != Some(true)
-            {
+            if !catalog_entry_verified(entry) {
                 return None;
             }
             let module = entry.get("module_id")?.as_str()?;

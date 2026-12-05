@@ -62,8 +62,10 @@ dotted descendants:
 ```
 
 Replace the example names with a registered consumer and a runner enrolled in
-the user settings or auto-enrolled as first-party. An empty list allows no
-runner. See [the routing specification](docs/specs/model-routing.md#runner-placement)
+the user settings or automatically enrolled from the daemon's catalog. Routing
+automatically enrolls modules the daemon started and verified that declare a
+`routing/v1` runner slot. The consumer uses only the runners on its list; an
+empty list allows no runner. See [the routing specification](docs/specs/model-routing.md#runner-placement)
 for validation and precedence.
 
 Tracing warnings and errors go to stderr. The default threshold is `warn`.

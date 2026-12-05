@@ -577,12 +577,12 @@ async fn project_routes_and_harnesses_cannot_widen_a_global_entry() {
 }
 
 #[tokio::test]
-async fn project_may_choose_an_auto_enrolled_first_party_runner() {
+async fn project_may_choose_an_auto_enrolled_verified_runner() {
     let harness = fixture_with_runners(&HARNESSES);
     harness.edit_config(|config| config["runners"] = json!([{"module":"broca"}]));
     let config = harness.operator_config();
     super::super::runners::DescribeCache::default().catalog(
-        &json!([{"module_id":AGENT,"first_party":true,"incarnation":"daemon-a","spawn":7,
+        &json!([{"module_id":AGENT,"nonce_verified":true,"first_party":false,"incarnation":"daemon-a","spawn":7,
         "role_declarations":{"routing/v1":{"runner":{
             "harnesses":HARNESSES
         }}}}]),

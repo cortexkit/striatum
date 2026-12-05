@@ -104,7 +104,7 @@ Prefer this model in the project, as provider/model or provider/model:variant. R
 
 ## consumers.*.runners.*
 
-A runner module `routing/v1` answers with (`runners[]`). Listed in preference order: the first listed runner that can serve the answered route is named.
+A runner module this consumer may use. A consumer's `runners` list replaces the global list, including automatically enrolled runners: omit a runner to keep this consumer's work off it, or use an empty list to allow no runner. The first listed runner that can serve the chosen route is named.
 
 ## consumers.*.runners.*.routes
 
@@ -368,7 +368,7 @@ Days to keep usage records for individual requests. Minimum 7 days.
 
 ## runners
 
-Modules that can run models, in order of preference.
+Explicit settings for modules that can run models, in order of preference. A module is enrolled automatically when the daemon started and verified it and it declares a `routing/v1` runner slot. An explicit entry takes precedence for that module. Catalog enrollment adds no tool capabilities and does not require a Vault credential; it does not grant access to logins.
 
 ## runners.*
 

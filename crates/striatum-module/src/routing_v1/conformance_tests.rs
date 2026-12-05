@@ -53,12 +53,12 @@ mod broca_complete_tests;
 #[path = "conformance_tests/case_shards/tests.rs"]
 pub(super) mod case_shards;
 mod continuation_tests;
-mod first_party_tests;
 mod first_release_pending_tests;
 #[path = "media_conformance.rs"]
 mod media_conformance;
 mod project_runner_tests;
 mod quota_binding_tests;
+mod runner_enrollment_tests;
 mod warm_credential_tests;
 mod zero_config_tests;
 
