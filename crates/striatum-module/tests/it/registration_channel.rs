@@ -23,7 +23,7 @@ use subc_protocol::{
     },
     Flags, Frame, FrameType, ModuleHelloAckBody, Priority,
 };
-use subc_transport::{authenticate_server, read_frame, write_frame, AuthError};
+use subc_transport::{authenticate_server, read_frame, write_frame, AuthError, FrameIoError};
 use tokio::{
     io::{AsyncRead, AsyncWrite},
     net::{TcpListener, TcpStream},
@@ -317,7 +317,7 @@ async fn accept_claimed(mut peer: TcpStream, issued: Issued) -> Option<Value> {
         }
         result => result.unwrap(),
     }
-    let first = read_frame(&mut peer).await.unwrap()?;
+    let first = next_consumer_frame(&mut peer).await?;
     assert_eq!(first.header.ty, FrameType::Request);
     assert_eq!((first.header.channel, first.header.epoch), (0, 0));
     let body: Value = serde_json::from_slice(&first.body).unwrap();
@@ -338,7 +338,7 @@ async fn accept_claimed(mut peer: TcpStream, issued: Issued) -> Option<Value> {
     )
     .await;
     let (req, body) = loop {
-        let req = read_frame(&mut peer).await.unwrap()?;
+        let req = next_consumer_frame(&mut peer).await?;
         let body: Value = serde_json::from_slice(&req.body).unwrap();
         match body["op"].as_str() {
             Some("server.describe") => {
@@ -392,6 +392,28 @@ async fn accept_claimed(mut peer: TcpStream, issued: Issued) -> Option<Value> {
         .await;
     }
     Some(body)
+}
+
+/// Reads the next frame a consumer sends before its route traffic, or `None`
+/// once that consumer has gone. A consumer may give up an attempt after
+/// presenting its claim. If it closes with one of our replies still unread, the
+/// OS resets the connection instead of ending it cleanly (Windows reports an
+/// abort), so those mean the same as a clean close here.
+async fn next_consumer_frame(peer: &mut TcpStream) -> Option<Frame> {
+    match read_frame(peer).await {
+        Ok(frame) => frame,
+        Err(FrameIoError::Io(source))
+            if matches!(
+                source.kind(),
+                std::io::ErrorKind::BrokenPipe
+                    | std::io::ErrorKind::ConnectionReset
+                    | std::io::ErrorKind::ConnectionAborted
+            ) =>
+        {
+            None
+        }
+        Err(error) => panic!("reading a consumer frame: {error:?}"),
+    }
 }
 
 #[tokio::test]
