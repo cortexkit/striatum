@@ -328,6 +328,12 @@ fn canonical_gaps_list_scored_routes_with_no_stated_identity() {
     let rig = Rig::new("gaps");
     let store = rig.open();
     ingest(&store, &live_catalog());
+    store
+        .upsert_fact(
+            &super::route_state_store::fact("local", "uncharted"),
+            FactSource::Override,
+        )
+        .unwrap();
     place(&store, "meta/muse-spark-1.3", 1810.0, 1520.0);
     place(&store, "google/gemini-3.5-flash", 1700.0, 1400.0);
     let gaps = store.list_canonical_gaps().unwrap();
@@ -350,7 +356,7 @@ fn canonical_gaps_list_scored_routes_with_no_stated_identity() {
         .unwrap();
     assert!(flash.fusiform_served);
     assert_eq!(flash.source, "override");
-    // Seeded rows Fusiform has never served are gaps as well, marked unserved.
+    // Local placements Fusiform has never served are gaps as well, marked unserved.
     assert!(gaps.iter().any(|row| !row.fusiform_served));
 }
 

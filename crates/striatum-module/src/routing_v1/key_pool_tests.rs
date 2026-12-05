@@ -367,7 +367,14 @@ fn harness_with_pool_keys(
     methods: Option<&[&str]>,
     additional_keys: &[ListedCredential],
 ) -> Arc<Harness> {
-    let harness = Harness::new("key-pool");
+    configure_pool_keys(Harness::new("key-pool"), methods, additional_keys)
+}
+
+fn configure_pool_keys(
+    harness: Arc<Harness>,
+    methods: Option<&[&str]>,
+    additional_keys: &[ListedCredential],
+) -> Arc<Harness> {
     let facts = routing_facts();
     harness.install_facts(&facts);
     let updates: Vec<_> = facts
@@ -1320,7 +1327,10 @@ fn a_legacy_launch_that_loses_its_route_probe_is_told_when_to_retry() {
 async fn s8c_pool_wall_and_open_offer_match_the_sql_reference() {
     let now = 1_800_000_000_000;
     let _clock = crate::InjectedClock::set(now);
-    let harness = harness_with_routed_accounts(Some(&["apikey"]));
+    let harness = Harness::new("key-pool-sql-reference");
+    // Reproduce the catalog for s8c-pool-wall-open-offer-sql-base.json.
+    crate::tests::install_archived_catalog_fixture(harness.store());
+    let harness = configure_pool_keys(harness, Some(&["apikey"]), &[]);
     let operator = harness.bind(json!({"kind":"direct"}), None).await;
     let request = json!({"consumer":"mason","iqs":[0,30,100]});
     let (ty, plain) = operator.call("route.what_if", &request).await;

@@ -107,6 +107,21 @@ fn install_openai_panel_facts(store: &SqliteRouteStateStore) {
     }
 }
 
+/// Copy the catalog input used by historical recordings into a current-schema test store.
+pub(super) fn install_archived_catalog_fixture(store: &SqliteRouteStateStore) {
+    let archive = Rig::new("archived-catalog-fixture");
+    let descriptor = dev_descriptor(
+        DEFAULT_MODULE_ID,
+        archive.dir.join("store.db").to_string_lossy().into_owned(),
+    );
+    let catalog = SqliteRouteStateStore::open_at_version_for_test(&descriptor, 104).unwrap();
+    let facts = catalog.get_facts().unwrap();
+    assert_eq!(facts.len(), 46, "archived catalog input");
+    for fact in facts {
+        store.upsert_fact(&fact, FactSource::Seed).unwrap();
+    }
+}
+
 pub(super) fn usage(v: serde_json::Value) -> ProviderUsage {
     serde_json::from_value(v).expect("provider usage")
 }

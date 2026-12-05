@@ -738,7 +738,7 @@ pub(super) mod tests {
             .with_conn(|connection| {
                 for (route_key, spelling, _) in fixtures {
                     connection.execute(
-                        "UPDATE model_facts SET family = ?2 WHERE route_key = ?1",
+                        "UPDATE model_facts SET family = ?2, source = 'override' WHERE route_key = ?1",
                         params![route_key, spelling],
                     )?;
                 }
@@ -777,7 +777,7 @@ pub(super) mod tests {
         legacy
             .with_conn(|connection| {
                 connection.execute(
-                    "UPDATE model_facts SET family = 'mystery-family' WHERE route_key = 'openai/gpt-5.4'",
+                    "UPDATE model_facts SET family = 'mystery-family', source = 'override' WHERE route_key = 'openai/gpt-5.4'",
                     [],
                 )
             })

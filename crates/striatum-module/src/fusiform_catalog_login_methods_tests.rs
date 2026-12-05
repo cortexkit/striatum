@@ -66,7 +66,11 @@ mod login_methods_tests {
     fn apply(store: &SqliteRouteStateStore, reply: &Value) -> Vec<striatum_core::ModelFact> {
         let snapshot = decode_catalog_get(&serde_json::to_vec(reply).unwrap()).unwrap();
         store
-            .apply_fusiform_catalog(&snapshot.facts, snapshot.cursor)
+            .apply_fusiform_catalog_for_providers(
+                &snapshot.facts,
+                snapshot.cursor,
+                &["openai".into(), "anthropic".into(), "google".into()].into(),
+            )
             .unwrap();
         store
             .get_facts()
@@ -273,8 +277,13 @@ mod login_methods_tests {
         let rig = Rig::new("antigravity-golden");
         let store = rig.store();
         let updates: Vec<_> = aliases.into_values().chain([plain.clone()]).collect();
-        store.apply_fusiform_catalog(&updates, snapshot.cursor).unwrap();
-        // The store opens with seeded facts. Test only the captured models.
+        store
+            .apply_fusiform_catalog_for_providers(
+                &updates,
+                snapshot.cursor,
+                &["google".into()].into(),
+            )
+            .unwrap();
         let facts: Vec<_> = store
             .get_facts()
             .unwrap()
@@ -389,7 +398,7 @@ mod login_methods_tests {
     }
 
     #[test]
-    fn additive_coverage_migration_keeps_existing_rows_and_curated_policy() {
+    fn additive_coverage_migration_keeps_curated_policy_when_bundled_rows_are_removed() {
         let rig = Rig::new("login-migration");
         let path = rig.dir.join("route.db");
         let descriptor = striatum_store::dev_descriptor(
@@ -408,12 +417,9 @@ mod login_methods_tests {
             .unwrap();
         connection
             .execute(
-                "UPDATE model_facts SET auth_methods_json='[\"oauth\"]' WHERE route_key=?1",
+                "UPDATE model_facts SET auth_methods_json='[\"oauth\"]', source='override' WHERE route_key=?1",
                 [&key],
             )
-            .unwrap();
-        let count: i64 = connection
-            .query_row("SELECT COUNT(*) FROM model_facts", [], |row| row.get(0))
             .unwrap();
         drop(connection);
         let store = rig.store();
@@ -430,7 +436,7 @@ mod login_methods_tests {
                 .query_row("SELECT COUNT(*) FROM model_facts", [], |row| row
                     .get::<_, i64>(0))
                 .unwrap(),
-            count
+            1
         );
         assert_eq!(
             connection

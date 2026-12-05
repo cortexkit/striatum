@@ -53,6 +53,8 @@ async fn every_core_outcome_keeps_the_recorded_cooldown_penalty_affinity_and_fen
     for case in cases("report_outcome") {
         let _clock = crate::InjectedClock::set(2_000);
         let (harness, route) = core("core-outcome-state").await;
+        // Reproduce the initial route-state rows in routing-wire/states.json's report_outcome cases.
+        crate::tests::install_archived_catalog_fixture(harness.store());
         harness
             .store()
             .update_route_state("p/m", "p/m", &Default::default())

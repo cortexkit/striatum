@@ -730,6 +730,22 @@ async fn live_route_select_prices_kimis_expiring_week() {
 async fn credential_ref_kimi_reading_drives_mason_and_effort_preview_sweeps() {
     let _clock = crate::InjectedClock::set(KIMI_NOW as u64);
     let (harness, before_pools, fixture) = setup(false);
+    // A low-cost competitor can win while Kimi's quota is under pressure.
+    let mut competitor = crate::tests::fact("ollama-cloud", "deepseek-v4-flash:0731");
+    competitor.family = Some("deepseek".into());
+    competitor.scores = striatum_core::ModelScores {
+        elo: 1610.0,
+        eq: 1494.2,
+        speed: 113.0,
+    };
+    competitor.context_window = Some(1_000_000.0);
+    competitor.cost_tier = Some(0.0);
+    competitor.cost_per_m_tok_out = Some(0.28);
+    competitor.supports_vision = Some(false);
+    harness
+        .store()
+        .upsert_fact(&competitor, striatum_core::FactSource::Override)
+        .unwrap();
     let listing = install_key_only_kimi(&harness);
     let operator = operator(&harness).await;
     let levels: Vec<f64> = (0..=100).map(|level| level as f64).collect();

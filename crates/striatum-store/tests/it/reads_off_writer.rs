@@ -9,6 +9,18 @@ fn store(dir: &cortexkit_test_support::ScratchDir) -> SqliteRouteStateStore {
     .unwrap()
 }
 
+fn populate_catalog(store: &SqliteRouteStateStore) {
+    for i in 0..46 {
+        let fact = super::route_state_store::fact(
+            &format!("test-provider-{}", i % 3),
+            &format!("model-{i}"),
+        );
+        store
+            .upsert_fact(&fact, striatum_core::FactSource::Override)
+            .unwrap();
+    }
+}
+
 fn route_key(fact: &striatum_core::ModelFact) -> String {
     striatum_core::model_facts::make_route_key(
         &fact.provider_id,
@@ -83,6 +95,7 @@ fn selection_catalog_and_speed_reads_only_take_the_writer_for_the_change_key() {
     };
     let dir = cortexkit_test_support::ScratchDir::new("selection-reads-off-writer");
     let store = store(&dir);
+    populate_catalog(&store);
     let writer_steps = Arc::new(AtomicU64::new(0));
     let steps = Arc::clone(&writer_steps);
     store
@@ -130,6 +143,7 @@ fn shared_reasoning_catalog_uses_only_the_writer_local_key_check() {
     };
     let dir = cortexkit_test_support::ScratchDir::new("reasoning-catalog-off-writer");
     let store = store(&dir);
+    populate_catalog(&store);
     let writer_steps = Arc::new(AtomicU64::new(0));
     let counter = writer_steps.clone();
     store
@@ -167,6 +181,7 @@ fn shared_reasoning_catalog_uses_only_the_writer_local_key_check() {
 fn catalog_inventory_cache_uses_only_the_writer_local_key_check() {
     let dir = cortexkit_test_support::ScratchDir::new("catalog-off-writer");
     let store = store(&dir);
+    populate_catalog(&store);
     let writer_steps = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
     let steps = writer_steps.clone();
     store

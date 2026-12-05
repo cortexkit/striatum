@@ -1,4 +1,5 @@
 use super::*;
+use crate::model_fact_fixture_tests::fixture_model_fact;
 use std::cell::RefCell;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::Duration;
@@ -118,7 +119,8 @@ fn clear_route_cooldowns_waits_for_the_writer() {
 #[test]
 fn prune_unserved_unpicked_facts_waits_for_the_writer() {
     let (scratch, store) = test_store("prune-facts-contention");
-    let fact = store.get_facts().unwrap().remove(0);
+    let fact = fixture_model_fact("test-provider", "prune-model");
+    store.upsert_fact(&fact, FactSource::Seed).unwrap();
     let route = fact_to_route(&fact).route_key;
     store
         .store
@@ -140,7 +142,8 @@ fn prune_unserved_unpicked_facts_waits_for_the_writer() {
 #[test]
 fn upsert_fact_waits_for_the_writer() {
     let (scratch, store) = test_store("upsert-fact-contention");
-    let mut fact = store.get_facts().unwrap().remove(0);
+    let mut fact = fixture_model_fact("test-provider", "upsert-model");
+    store.upsert_fact(&fact, FactSource::Seed).unwrap();
     fact.context_window = Some(123456.0);
     let route = fact_to_route(&fact).route_key;
     let store = assert_writer_waits(store, &scratch.path().join("store.db"), move |store| {
@@ -159,7 +162,8 @@ fn upsert_fact_waits_for_the_writer() {
 #[test]
 fn clear_operator_fact_fields_waits_for_the_writer() {
     let (scratch, store) = test_store("clear-fields-contention");
-    let fact = store.get_facts().unwrap().remove(0);
+    let fact = fixture_model_fact("test-provider", "clear-model");
+    store.upsert_fact(&fact, FactSource::Seed).unwrap();
     let route = fact_to_route(&fact).route_key;
     store
         .mark_operator_fact_fields(&route, &[CatalogFactField::ContextWindow])

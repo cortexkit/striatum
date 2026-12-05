@@ -8,13 +8,21 @@ mod class_panel_policy {
     }
 
     impl PanelRig {
-        fn new(mut config: serde_json::Value) -> Self {
+        fn new(config: serde_json::Value) -> Self {
+            Self::with_initial_catalog(config, |_| {})
+        }
+
+        fn with_initial_catalog(
+            mut config: serde_json::Value,
+            install: impl FnOnce(&SqliteRouteStateStore),
+        ) -> Self {
             if config.get("model_routing").is_none() {
                 config["model_routing"] = json!({});
             }
             config["model_routing"]["demand_exponent"] = json!(1.0);
             let rig = Rig::new("class-panel-policy");
             let store: SharedStore = Arc::new(rig.open_store());
+            install(&store);
             let path = rig.dir.join("routing.jsonc");
             crate::test_config::write(&path, config.to_string()).unwrap();
             for (provider, model, family, elo) in [
@@ -168,7 +176,11 @@ mod class_panel_policy {
         }}});
         // Keep the archived policy as input provenance. Supply its efforts from
         // catalog rows when replaying against today's selection pipeline.
-        let rig = PanelRig::new(json!({"consumers":{"prefrontal.athena":{"workload":"reason"}}}));
+        // Reproduce the catalog for panels.golden.json.
+        let rig = PanelRig::with_initial_catalog(
+            json!({"consumers":{"prefrontal.athena":{"workload":"reason"}}}),
+            install_archived_catalog_fixture,
+        );
         rig.efforts("openai/gpt-6-astra", "xhigh", &[("reason", "xhigh")]);
         rig.efforts("anthropic/a", "high", &[("reason", "high")]);
         let mut panels = Vec::new();
