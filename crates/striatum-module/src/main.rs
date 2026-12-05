@@ -1030,8 +1030,9 @@ pub(crate) fn manifest(module_id: &str) -> ModuleManifest {
         .expect("the module name is valid plain text")
         .trust_tier(Some(TrustTier::FirstParty))
         // Routing runs no third-party code in its own process. Without this
-        // explicit `false`, Connected Devices would ignore the phone
-        // declarations below and fall back to the gate-approved list.
+        // explicit `false`, Connected Devices ignores the phone declarations
+        // below and offers a phone only what the daemon's configuration gate
+        // approved, which is nothing on an install the gate hasn't stamped.
         .hosts_third_party_code(false)
         .provider_declarations(Some(phone_declarations()))
         .provenance(declared_provenance())
