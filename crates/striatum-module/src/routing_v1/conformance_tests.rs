@@ -54,6 +54,7 @@ mod broca_complete_tests;
 pub(super) mod case_shards;
 mod continuation_tests;
 mod first_party_tests;
+mod first_release_pending_tests;
 #[path = "media_conformance.rs"]
 mod media_conformance;
 mod project_runner_tests;
