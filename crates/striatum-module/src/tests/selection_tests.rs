@@ -280,6 +280,12 @@ async fn a_broca_panel_with_no_reachability_source_seats_a_catalog_route_and_say
     live.family = Some("qwen".into());
     live.scores.elo = 10_000.0;
     store.upsert_fact(&live, FactSource::Override).unwrap();
+    for family in ["kimi", "glm", "minimax"] {
+        let mut sibling = fact("livebroca", family);
+        sibling.family = Some(family.into());
+        sibling.scores.elo = 1800.0;
+        store.upsert_fact(&sibling, FactSource::Override).unwrap();
+    }
     let broca_credentials = empty_broca_credentials();
     let response = run_route_wire_request_with_paths(
         &store,
@@ -392,7 +398,10 @@ fn decision_explanation(store: &SharedStore, result: &serde_json::Value) -> Stri
 async fn n_pick_wire_matches_policy_fixture_and_decision_explanation() {
     let vectors = select_panel_wire_vectors();
     let request = vectors["nPick"]["request"].as_str().unwrap();
-    let (response, _rig, store) = run_select_panel_wire_request("n-pick-wire", request).await;
+    let rig = Rig::new("n-pick-wire");
+    let store = Arc::new(rig.open_store());
+    install_archived_panel_wire_catalog(&store);
+    let response = run_route_wire_request(&store, serde_json::from_str(request).unwrap()).await;
     assert_eq!(response.header.ty, FrameType::Response);
     let response_value: serde_json::Value = serde_json::from_slice(&response.body).unwrap();
     let decision_id = response_value["result"]["decisionID"].as_str().unwrap();
@@ -448,6 +457,22 @@ async fn n_pick_wire_matches_policy_fixture_and_decision_explanation() {
     assert_eq!(decisions.len(), 1);
 }
 
+/// Reproduce the catalog used to record the archived nPick reply in
+/// `select-panel-wire.json`, without running the request on an old schema.
+fn install_archived_panel_wire_catalog(store: &SqliteRouteStateStore) {
+    let archive = Rig::new("archived-panel-wire-catalog");
+    let descriptor = dev_descriptor(
+        DEFAULT_MODULE_ID,
+        archive.dir.join("store.db").to_string_lossy().into_owned(),
+    );
+    let catalog = SqliteRouteStateStore::open_at_version_for_test(&descriptor, 104).unwrap();
+    let facts = catalog.get_facts().unwrap();
+    assert_eq!(facts.len(), 46, "archived panel wire input");
+    for fact in facts {
+        store.upsert_fact(&fact, FactSource::Seed).unwrap();
+    }
+}
+
 #[tokio::test]
 async fn automatic_panel_requests_obey_caller_exclusions_with_or_without_a_package_size() {
     let vectors = select_panel_wire_vectors();
@@ -459,8 +484,10 @@ async fn automatic_panel_requests_obey_caller_exclusions_with_or_without_a_packa
         if let Some(tokens) = package_tokens {
             request["params"]["packageTokens"] = json!(tokens);
         }
-        let (response, _rig, _store) =
-            run_select_panel_wire_request("caller-exclusion", &request.to_string()).await;
+        let rig = Rig::new("caller-exclusion");
+        let store = Arc::new(rig.open_store());
+        install_openai_panel_facts(&store);
+        let response = run_route_wire_request(&store, request).await;
         assert_eq!(response.header.ty, FrameType::Response);
         let body: serde_json::Value = serde_json::from_slice(&response.body).unwrap();
         assert_eq!(body["result"]["members"], json!([]));
@@ -616,6 +643,7 @@ async fn select_panel_serves_full_contract_shape() {
 
     let rig = Rig::new("select-panel-contract");
     let store = Arc::new(rig.open_store());
+    install_openai_panel_facts(&store);
     let quota_cache = Arc::new(Mutex::new(QuotaCache::default()));
     let request = json!({
         "method": ROUTE_SELECT_PANEL_OP,

@@ -13,6 +13,8 @@ use serde_json::{json, Value};
 use super::conformance_tests::{install_catalog, reserved, Harness, Route};
 use super::dispatch_tests::configured;
 
+#[path = "replay_tests/builtin_grades_delta_tests.rs"]
+mod builtin_grades_delta;
 #[path = "replay_tests/effort_delta_tests.rs"]
 mod effort_delta;
 pub(super) use effort_delta::cleared_catalog_fingerprint;
@@ -147,7 +149,7 @@ async fn replay(file: &str) {
         }
         if file == "report-outcomes" {
             let digest = cleared_catalog_fingerprint(&harness);
-            assert_eq!(digest, "fdf01bf739c43b32");
+            assert_eq!(digest, builtin_grades_delta::CATALOG_FINGERPRINT);
             fingerprint = Some(digest);
         }
         let runner = harness.bind(reserved(fixture::RUNNER_ONE), None).await;
@@ -271,7 +273,10 @@ pub(super) fn assert_or_record_with_fingerprint(
             effort_delta::apply(
                 file,
                 &mut expected,
-                fingerprint.expect("frozen state replay needs its catalog fingerprint"),
+                builtin_grades_delta::before(
+                    file,
+                    fingerprint.expect("frozen state replay needs its catalog fingerprint"),
+                ),
             );
             project_additive_pricing_members(&mut observed);
             project_additive_pricing_members(&mut expected);
@@ -287,6 +292,7 @@ pub(super) fn assert_or_record_with_fingerprint(
                     "catalog effort metadata must not reorder capacity-exhausted decisions in {state}");
             }
         }
+        builtin_grades_delta::apply(file, &mut expected);
         assert!(
             observed == expected,
             "routing replay differs: {file}: {}",
@@ -1136,7 +1142,7 @@ async fn replay_availability_cases() {
         let _inputs = striatum_store::replay::Inputs::new(NOW).install();
         let (harness, route) = configured().await;
         let digest = cleared_catalog_fingerprint(&harness);
-        assert_eq!(digest, "fdf01bf739c43b32");
+        assert_eq!(digest, builtin_grades_delta::CATALOG_FINGERPRINT);
         fingerprint = Some(digest);
         let _state_write_audit = audit_state_writes(&harness, &format!("availability-{scenario}"));
         let key = "example-subscription/model-c";

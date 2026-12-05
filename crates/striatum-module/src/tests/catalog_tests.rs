@@ -163,11 +163,14 @@ async fn route_model_fact_reads_a_seed_absent_anthropic_fact_from_the_live_store
             "claude-opus-5 must remain absent from the frozen seed so this test proves the live store is authoritative"
         );
 
-    let (response, _rig, _store) = run_select_panel_wire_request(
-        "live-model-fact-anthropic",
-        &serde_json::to_string(&request).unwrap(),
-    )
-    .await;
+    let rig = Rig::new("live-model-fact-anthropic");
+    let store = Arc::new(rig.open_store());
+    let mut opus = fact("anthropic", "claude-opus-5");
+    opus.family = Some("claude".into());
+    opus.context_window = Some(1_000_000.0);
+    opus.max_output_tokens = Some(64_000);
+    store.upsert_fact(&opus, FactSource::Override).unwrap();
+    let response = run_route_wire_request(&store, request).await;
     assert_eq!(response.header.ty, FrameType::Response);
     let body: serde_json::Value = serde_json::from_slice(&response.body).unwrap();
     assert_eq!(

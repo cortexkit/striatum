@@ -771,6 +771,7 @@ fn the_outcome_report_ignores_unknown_fields() {
 async fn a_panel_seat_provider_reset_leaves_the_model_selectable() {
     let rig = Rig::new("panel-seat-provider-reset");
     let store = Arc::new(rig.open_store());
+    install_openai_panel_facts(&store);
     let request = json!({
         "method": ROUTE_SELECT_PANEL_OP,
         "params": {
