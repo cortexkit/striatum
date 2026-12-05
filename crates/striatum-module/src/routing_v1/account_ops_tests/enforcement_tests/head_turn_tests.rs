@@ -3,7 +3,7 @@
 use super::*;
 
 #[tokio::test]
-async fn head_turn_auto_enrolled_first_party_runner_is_trusted_on_both_surfaces() {
+async fn head_turn_auto_enrolled_verified_runner_is_trusted_on_both_surfaces() {
     let _clock = crate::InjectedClock::set(NOW);
     for legacy in [false, true] {
         let (harness, _) = setup("synthetic", false);
@@ -15,7 +15,7 @@ async fn head_turn_auto_enrolled_first_party_runner_is_trusted_on_both_surfaces(
             let shared = harness.credentials();
             let mut credentials = shared.lock().unwrap();
             crate::routing_v1::runners::DescribeCache::default().catalog(
-                &json!([{"module_id":"class-runner","first_party":true,
+                &json!([{"module_id":"class-runner","nonce_verified":true,"first_party":false,
                 "incarnation":"daemon-a","spawn":7,
                 "role_declarations":{"routing/v1":{"runner":{}}}}]),
                 &[],

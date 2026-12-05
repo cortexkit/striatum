@@ -74,7 +74,7 @@ impl DescribeCache {
         }
         super::enrollment::replace_catalog(modules, credentials);
         let auto_enrolled: BTreeSet<_> = credentials
-            .first_party_runners
+            .catalog_enrolled_runners
             .keys()
             .filter(|module| !policies.iter().any(|policy| policy.module == **module))
             .cloned()
