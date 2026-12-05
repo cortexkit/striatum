@@ -2057,6 +2057,129 @@ fn catalog_page(model: &str, quality_scores: Option<Value>) -> CatalogPage {
 }
 
 #[test]
+fn catalog_release_matches_the_narrow_decision_index() {
+    let before_rig = Rig::new("catalog-narrow-decision-index");
+    let after_rig = Rig::new("catalog-covering-decision-index");
+    let before = SqliteRouteStateStore::open_at_version_for_test(
+        &striatum_store::dev_descriptor(
+            "fusiform-catalog-test",
+            before_rig.dir.join("route.db").to_string_lossy(),
+        ),
+        105,
+    )
+    .unwrap();
+    let after = after_rig.store();
+
+    let snapshot = |released| {
+        let mut models = serde_json::Map::new();
+        for n in 0..64 {
+            if released && n == 1 {
+                continue;
+            }
+            let mut row = readable_entry(32_000 + n);
+            if released && (2..=3).contains(&n) {
+                row["existence"] = json!("absent");
+                row["quality.decommissioned"] = json!(true);
+            }
+            if released && (7..=9).contains(&n) {
+                row["rate.output"]["units"] = json!(3);
+            }
+            models.insert(format!("test/model-{n:03}"), row);
+        }
+        if released {
+            models.insert("test/new-model".into(), readable_entry(32_000));
+        }
+        let page = json!({
+            "source": "fusiform",
+            "catalog_version": if released { 43 } else { 42 },
+            "resolved_at_ms": 42_000,
+            "models": models,
+        });
+        decode::CatalogPage::read(&serde_json::to_vec(&page).unwrap(), true)
+            .unwrap()
+            .finish()
+            .unwrap()
+    };
+    let initial = snapshot(false);
+    let release = snapshot(true);
+    let decision_time = now_ms() as i64;
+    let replay = |store: &SqliteRouteStateStore| {
+        let credentials = crate::broca_credentials::SharedBrocaCredentials::default();
+        let health = Arc::new(Mutex::new(CatalogReachHealth::new(1_000)));
+        store
+            .with_writer_for_test(|conn| {
+                conn.execute_batch("DELETE FROM model_route_state; DELETE FROM model_facts;")
+            })
+            .unwrap();
+        let _clock = striatum_store::replay::Inputs::new(42_000).install();
+        apply_mapped_catalog(store, &initial, Some(&credentials), Some("test")).unwrap();
+        store
+            .with_writer_for_test(|conn| {
+                conn.execute(
+                    "INSERT INTO model_route_decisions
+                     (id,target_agent,requirements_json,selected_route_key,score_json,rejected_json,anchor_version,created_at)
+                     VALUES ('recent','test','{}','test/model-002','{}','[]',1,?1),
+                            ('old','test','{}','test/model-003','{}','[]',1,?1-31*86400000),
+                            ('refused','test','{}',NULL,'{}','[]',1,?1)",
+                    [decision_time],
+                )
+            })
+            .unwrap();
+        let _clock = striatum_store::replay::Inputs::new(43_000).install();
+        apply_mapped_catalog(store, &release, Some(&credentials), Some("test")).unwrap();
+        report_unserved_routes(store, &health).unwrap();
+        assert_eq!(
+            health.lock().unwrap().unserved_routes,
+            ["test/model-001", "test/model-002", "test/model-003"]
+        );
+        assert!(store
+            .get_fact_by_route_key("test/model-001")
+            .unwrap()
+            .is_none());
+        assert!(store
+            .get_fact_by_route_key("test/model-002")
+            .unwrap()
+            .is_some());
+        assert!(store
+            .get_fact_by_route_key("test/model-003")
+            .unwrap()
+            .is_none());
+        let credentials = credentials.lock().unwrap();
+        let retired: Vec<_> = (0..64)
+            .map(|n| format!("model-{n:03}"))
+            .filter(|model| credentials.catalog_retirements.contains("test", model))
+            .collect();
+        assert_eq!(retired, ["model-002", "model-003"]);
+    };
+    replay(&before);
+    replay(&after);
+
+    for sql in [
+        "SELECT * FROM model_facts ORDER BY route_key",
+        "SELECT * FROM model_route_state ORDER BY route_key",
+        "SELECT * FROM model_route_decisions ORDER BY id",
+        "SELECT * FROM fusiform_catalog_cursor",
+        "SELECT * FROM routing_operator_decommissioned ORDER BY route_key",
+    ] {
+        let rows = |store: &SqliteRouteStateStore| {
+            store
+                .with_reader_for_test(|conn| {
+                    let mut statement = conn.prepare(sql)?;
+                    let columns = statement.column_count();
+                    let rows = statement.query_map([], |row| {
+                        (0..columns)
+                            .map(|col| row.get::<_, rusqlite::types::Value>(col))
+                            .collect::<rusqlite::Result<Vec<_>>>()
+                    })?;
+                    rows.collect::<rusqlite::Result<Vec<_>>>()
+                })
+                .unwrap()
+        };
+        assert_eq!(rows(&before), rows(&after), "{sql}");
+    }
+}
+
+#[test]
 fn catalog_pages_merge_quality_disclosures_and_apply() {
     let scores = |time| Some(json!({"graded_by": "operator", "graded_at_ms": time}));
     let mut whole = catalog_page("first", scores(100));
