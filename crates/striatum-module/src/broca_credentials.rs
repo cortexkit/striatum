@@ -123,6 +123,21 @@ impl BrocaCredentials {
         }
     }
 
+    pub(crate) fn restore_catalog_cursor(
+        &mut self,
+        store: &striatum_store::SqliteRouteStateStore,
+    ) -> Result<(), striatum_core::RouteStateStoreError> {
+        Arc::make_mut(&mut self.inner).restored_catalog_cursor =
+            store.fusiform_catalog_cursor()?.is_some();
+        Ok(())
+    }
+
+    pub(crate) fn awaiting_first_catalog(&self) -> bool {
+        // A cursor is written with the full set of facts, and a live snapshot
+        // is published after application. Version zero can be a valid cursor.
+        !self.restored_catalog_cursor && self.catalog_snapshot.is_none()
+    }
+
     #[cfg(test)]
     pub(crate) fn api_test_credentials(facts: &[ModelFact]) -> Self {
         Self {
@@ -284,6 +299,7 @@ pub struct CredentialData {
     subscription_plan_providers: Option<HashSet<String>>,
     billing_loaded: Arc<tokio::sync::Notify>,
     listing_loaded: Arc<(Mutex<bool>, std::sync::Condvar)>,
+    restored_catalog_cursor: bool,
     pub(crate) catalog_snapshot: Option<Arc<crate::fusiform_catalog::CatalogSnapshot>>,
     pub(crate) catalog_retirements: Arc<crate::fusiform_catalog::retirements::CatalogRetirements>,
     pub(crate) catalog_wake: Arc<tokio::sync::Notify>,
