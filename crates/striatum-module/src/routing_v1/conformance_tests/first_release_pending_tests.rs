@@ -568,6 +568,42 @@ fn account_request() -> Value {
 }
 
 #[tokio::test(start_paused = true)]
+async fn first_release_pending_account_admission_is_retryable_with_a_loaded_listing() {
+    let harness = Harness::new("catalog-first-release-account");
+    prepare_pick(&harness);
+    let (_release_clock, _clock_task) = hold_clock();
+    let mut peer = Peer::start(
+        &harness,
+        PeerSchedule {
+            start: Instant::now(),
+            release_at: Duration::from_secs(3),
+            serve_empty_version_zero: false,
+            delay_grades: false,
+        },
+    )
+    .await;
+    peer.expect(0, &["get"]).await;
+    let runner = harness.bind(reserved(RUNNER), None).await;
+    let request = account_request();
+    let (kind, answer) = runner.call("route.account_for", &request).await;
+    assert_eq!(
+        kind,
+        FrameType::Error,
+        "first-release account admission: {answer}"
+    );
+    assert_eq!(answer["code"], "account_selection_unavailable", "{answer}");
+    assert_eq!(answer["detail"]["retry_after_s"], 3, "{answer}");
+    advance(Duration::from_secs(3)).await;
+    peer.expect(3, &["get", "grades", "plane"]).await;
+    let (kind, answer) = runner.call("route.account_for", &request).await;
+    assert_eq!(kind, FrameType::Response, "{answer}");
+    assert_eq!(
+        answer["result"]["account"]["credential_id"], "release-key",
+        "{answer}"
+    );
+}
+
+#[tokio::test(start_paused = true)]
 async fn first_release_pending_status_zero_leaves_cursor_eligible_for_first_release() {
     let case: StatusCase<'_> = serde_json::from_slice(STATUS).unwrap();
     assert_eq!(
