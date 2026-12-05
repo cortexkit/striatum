@@ -35,6 +35,27 @@ fn legacy_request(provider: &str, id: &str, key: &str) -> Value {
     })
 }
 
+fn restore_loaded_catalog(harness: &Harness) {
+    // The test already installed its facts. Record and restore the cursor
+    // without replacing those rows, so missing models exercise post-load policy.
+    harness
+        .store()
+        .apply_fusiform_catalog(
+            &[],
+            striatum_store::FusiformCatalogCursor {
+                catalog_version: 0,
+                resolved_at_ms: NOW as i64,
+            },
+        )
+        .unwrap();
+    harness
+        .credentials()
+        .lock()
+        .unwrap()
+        .restore_catalog_cursor(harness.store())
+        .unwrap();
+}
+
 fn legacy_provider_reply(
     harness: &Harness,
     credentials: BrocaCredentials,
@@ -73,6 +94,7 @@ async fn unknown_account_provider_is_invalid_with_unique_model_provider_suggesti
     let _clock = crate::InjectedClock::set(NOW);
     let (harness, _) = setup("google", false);
     harness.install_facts(&[crate::tests::fact("google", GEMINI)]);
+    restore_loaded_catalog(&harness);
     let runner = harness.bind(reserved(RUNNER), None).await;
     let mut request = v1_request("antigravity", "unknown-provider");
     request["model"] = json!(GEMINI);
@@ -122,6 +144,7 @@ async fn known_account_provider_without_credentials_or_model_keeps_auth_required
         NOW,
     );
     harness.set_credentials(credentials.clone());
+    restore_loaded_catalog(&harness);
     let runner = harness.bind(reserved(RUNNER), None).await;
     for model in ["model", "no-catalog-row"] {
         let mut request = v1_request("google", model);
@@ -177,6 +200,7 @@ async fn account_provider_alias_and_company_gateway_are_known_without_model_rows
         Some("anthropic")
     );
     harness.set_credentials(credentials.clone());
+    restore_loaded_catalog(&harness);
     let runner = harness.bind(reserved(RUNNER), None).await;
     for provider in ["anthropic-platform", "company-gateway"] {
         let mut request = v1_request(provider, provider);
@@ -199,6 +223,7 @@ async fn unknown_account_provider_does_not_guess_between_multiple_model_provider
         crate::tests::fact("google", GEMINI),
         crate::tests::fact("other-vendor", GEMINI),
     ]);
+    restore_loaded_catalog(&harness);
     let runner = harness.bind(reserved(RUNNER), None).await;
     for model in [GEMINI, "no-catalog-row"] {
         let mut request = v1_request("antigravity", model);
@@ -874,6 +899,7 @@ async fn class_aware_legacy_matches_v1_for_empty_and_fenced() {
     // An unknown provider is a caller error on both entrypoints, not a login.
     {
         let (harness, credentials) = setup("synthetic", false);
+        restore_loaded_catalog(&harness);
         let shared = Arc::new(std::sync::Mutex::new(credentials));
         let runner = harness.bind(reserved(RUNNER), None).await;
         let refused = runner

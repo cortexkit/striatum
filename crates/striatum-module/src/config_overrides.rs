@@ -2254,7 +2254,7 @@ pub(crate) fn read_routing_config_value(path: &Path) -> Result<Option<serde_json
 /// Read `min_best_effort_adequacy` from the routing config file, validating and
 /// clamping the value. Returns `None` when absent or the file is missing.
 /// Poll cadence for the Fusiform catalog consumer. Missing configuration uses
-/// ten minutes; zero is refused because it would create a reconnect hot loop.
+/// thirty minutes; zero is refused because it would create a reconnect hot loop.
 #[cfg(test)]
 pub fn read_catalog_poll_ms(path: &Path) -> Result<u64, String> {
     let doc = match std::fs::read_to_string(path) {

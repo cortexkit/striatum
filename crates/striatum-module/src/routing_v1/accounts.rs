@@ -483,6 +483,12 @@ fn account_for_inner(
                 params,
             )));
         }
+        // Sample readiness before taking the facts view. Otherwise a request
+        // could pair old, empty facts with readiness from the just-applied catalog.
+        let first_catalog_pending = deps
+            .broca_credentials
+            .lock()
+            .is_ok_and(|credentials| credentials.awaiting_first_catalog());
         let mut ctx = account_ctx(deps, flags, &policy)
             .map_err(|refusal| account_unavailable(refusal.message))?;
         if engine_decision || media_caller {
@@ -518,6 +524,7 @@ fn account_for_inner(
             request,
             body_json,
             bound_tier,
+            first_catalog_pending,
         };
         match account_selection::admission::account_for_parsed(
             parsed,
@@ -569,6 +576,7 @@ pub(crate) struct AdmissionRecord {
     request: AccountForRequest,
     body_json: String,
     bound_tier: Option<String>,
+    pub(crate) first_catalog_pending: bool,
     #[cfg(test)]
     answer_mutation: Option<fn(&mut Value)>,
 }
