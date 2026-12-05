@@ -73,7 +73,7 @@ Common tasks, written as settings file entries:
 }
 ```
 
-**Choose which runner a project uses.** Runner placement and service speed are the only settings a workspace or project may change. Put them in `.cortexkit/striatum.jsonc` at the workspace or project root. The runner must also be listed in your own settings. A workspace file counts only when the workspace's folder is approved in Agents and Projects (`ck workspaces root` approves it after you confirm); an unapproved workspace's file is ignored:
+**Choose which runner a project uses.** Runner placement and service speed are the only settings a workspace or project may change. Put them in `.cortexkit/striatum.jsonc` at the workspace or project root. The runner must either be listed in your own settings or be enrolled automatically from the daemon's catalog. A workspace file counts only when the workspace's folder is approved in Agents and Projects (`ck workspaces root` approves it after you confirm); an unapproved workspace's file is ignored:
 
 ```jsonc
 {
@@ -369,7 +369,7 @@ Name of the module you prefer to run this consumer's models.
 
 ### `/consumers/runners`
 
-Replaces the global runner list (`/runners`) for this consumer and its dotted names, in order of preference. An empty list allows no runner. This setting can also be set in a workspace or project file. Each entry has the fields below.
+Replaces the global runner list, including automatically enrolled runners, for this consumer and its dotted names. List only the runners you want it to use, in order of preference. An empty list allows no runner. This setting can also be set in a workspace or project file. Each entry has the fields below.
 
 ### `/consumers/runners/harness`
 
@@ -377,7 +377,7 @@ Limit this entry to one of the runner's named execution environments.
 
 ### `/consumers/runners/module`
 
-Name of the runner module. Required in each entry. In a workspace or project file, the module must also be in your global `/runners` list.
+Name of the runner module. Required in each entry. In a workspace or project file, the module must either be in your global `/runners` list or be enrolled automatically from the daemon's catalog.
 
 ### `/consumers/runners/routes`
 
@@ -833,7 +833,7 @@ Days to keep usage records for individual requests. At least 7. Default: `30`.
 
 ### `/runners`
 
-The modules that can run models, in order of preference. Among the runners that can serve the chosen route, routing names the first one listed. A runner must be listed here before routing places work on it. Each entry has the fields below. Default: empty.
+Explicit settings for modules that can run models, in order of preference. Routing automatically enrolls modules the daemon started and verified that declare a `routing/v1` runner slot. An entry here takes precedence for the same module. Automatically enrolled runners follow the listed runners, with no tool capabilities or requirement for a Vault credential. Routing does not give runners secrets; the Credential Vault decides which modules can read a login. Each entry has the fields below. Default: empty.
 
 ### `/runners/harness`
 

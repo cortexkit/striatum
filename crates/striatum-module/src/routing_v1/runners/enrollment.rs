@@ -36,7 +36,7 @@ pub(crate) async fn describe(
     let expected = credentials
         .lock()
         .expect("credentials lock")
-        .first_party_runners
+        .catalog_enrolled_runners
         .get(module)
         .cloned()
         .filter(|_| !settings.iter().any(|policy| policy.module == module));
@@ -79,8 +79,7 @@ pub(crate) struct Identity {
 impl Identity {
     pub(super) fn accepts(&self, target: Option<&RouteOpenTarget>) -> bool {
         target.is_some_and(|target| {
-            target.first_party
-                && target.kind == RouteOpenTargetKind::Spawn
+            target.kind == RouteOpenTargetKind::Spawn
                 && self.incarnation.as_ref() == Some(&target.incarnation)
                 && self.spawn.is_some()
                 && self.spawn == target.spawn
@@ -105,15 +104,17 @@ pub(super) fn policies_at(
     policies
 }
 
-/// An unavailable declaration affects selection, not whether a project may
-/// name a module that the user already enrolled.
+/// A project may name an enrolled module even when its declaration is
+/// unavailable for selection.
 pub(crate) fn enrolled(
     settings: &[RunnerPolicy],
     credentials: &BrocaCredentials,
 ) -> Vec<RunnerPolicy> {
     let mut policies = settings.to_vec();
-    for module in credentials.first_party_runners.keys() {
+    for module in credentials.catalog_enrolled_runners.keys() {
         if !settings.iter().any(|policy| policy.module == *module) {
+            // Routing gives runners no secrets. The vault decides which modules
+            // can read a login, independently of routing enrollment.
             policies.push(RunnerPolicy {
                 module: module.clone(),
                 harness: None,
@@ -138,22 +139,23 @@ pub(super) fn declaration_available_at(
 }
 
 pub(super) fn replace_catalog(modules: &Value, credentials: &mut BrocaCredentials) {
-    credentials.first_party_runners = modules
+    credentials.catalog_enrolled_runners = modules
         .as_array()
         .into_iter()
         .flatten()
         .filter_map(|entry| {
             let module = entry["module_id"].as_str()?;
-            (entry["first_party"] == true && credentials.runner_declarations.contains_key(module))
-                .then(|| {
-                    (
-                        module.to_owned(),
-                        Identity {
-                            incarnation: entry["incarnation"].as_str().map(str::to_owned),
-                            spawn: entry["spawn"].as_u64(),
-                        },
-                    )
-                })
+            (super::catalog_entry_verified(entry)
+                && credentials.runner_declarations.contains_key(module))
+            .then(|| {
+                (
+                    module.to_owned(),
+                    Identity {
+                        incarnation: entry["incarnation"].as_str().map(str::to_owned),
+                        spawn: entry["spawn"].as_u64(),
+                    },
+                )
+            })
         })
         .collect::<BTreeMap<_, _>>();
 }
