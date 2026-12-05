@@ -12,7 +12,7 @@ pub const MIN_TASKS: usize = 20;
 pub const TRIM_PERCENT: usize = 5;
 pub const PROFILE_WINDOW_MS: i64 = 30 * 24 * 60 * 60 * 1_000;
 pub const TASK_CLOSE_MS: i64 = 24 * 60 * 60 * 1_000;
-pub const PROFILE_REFRESH_MS: i64 = 15 * 60 * 1_000;
+pub const PROFILE_REFRESH_MS: i64 = 60 * 60 * 1_000;
 
 /// Levels tried in declaration order with at least `MIN_TASKS` tasks before
 /// trimming. ScaledFamily also requires supported fleet-bucket and fleet-workload
@@ -424,6 +424,11 @@ pub fn compute_profile(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn task_profile_refresh_interval_is_one_hour() {
+        assert_eq!(PROFILE_REFRESH_MS, 3_600_000);
+    }
 
     #[test]
     fn batched_refresh_matches_full_recompute_over_randomized_history_edits() {

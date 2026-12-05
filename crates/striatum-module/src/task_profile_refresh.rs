@@ -421,6 +421,79 @@ mod tests {
     }
 
     #[test]
+    fn refreshed_snapshot_matches_generated_closed_history() {
+        let rig = Rig::new("generated-closed-history");
+        let facts = [rig.model("p", "served"), rig.model("p", "unseen")];
+        let mut expected_rows = Vec::new();
+        let observed_at = NOW - 2 * TASK_CLOSE_MS;
+        for (workload, iq) in [("alpha", 31), ("beta", 71)] {
+            let start = expected_rows.len();
+            for i in (0..24).rev() {
+                let task_ref = format!("task-{i:02}");
+                let execution = format!("z-{workload}-{task_ref}");
+                let earliest = format!("a-{workload}-{task_ref}");
+                for (id, demand) in [(&execution, 95), (&earliest, iq)] {
+                    rig.store
+                        .record_decision_with_task_ref(
+                            &DecisionInput {
+                                decision_id: Some(id.clone()),
+                                consumer: Some(workload.into()),
+                                target_agent: "worker".into(),
+                                selected_model_id: Some("served".into()),
+                                requirements_json: serde_json::json!({"iq": demand}).to_string(),
+                                ..Default::default()
+                            },
+                            None,
+                            None,
+                            Some(&task_ref),
+                        )
+                        .unwrap();
+                }
+                let tokens = f64::from(100 + i);
+                rig.usage(&execution, &execution, "p", "served", tokens, observed_at);
+                expected_rows.push(ClosedTaskUsage {
+                    workload: workload.into(),
+                    task_ref,
+                    provider_id: Some("p".into()),
+                    selected_model_id: Some("served".into()),
+                    selected_variant: None,
+                    iq_bucket: Some(iq / 10),
+                    multi_model: false,
+                    multi_provider: false,
+                    totals: striatum_store::TaskTokenTotals {
+                        fresh_input: Some(tokens),
+                        cached_read: Some(0.0),
+                        cache_write: None,
+                        output_excluding_reasoning: Some(tokens),
+                        reasoning: Some(0.0),
+                    },
+                    closed_at_ms: observed_at,
+                });
+            }
+            expected_rows[start..].reverse();
+        }
+        // Make the decision timestamps tie so the id, not insertion order,
+        // decides which IQ to use for both workloads sharing each task reference.
+        rusqlite::Connection::open(rig.dir.join("routing.sqlite"))
+            .unwrap()
+            .execute(
+                "UPDATE model_route_decisions SET created_at = ?1",
+                [observed_at - 1],
+            )
+            .unwrap();
+
+        assert_eq!(rig.store.closed_task_usage(NOW).unwrap(), expected_rows);
+        let expected = build_snapshot(&expected_rows, &facts);
+        let actual = refresh(&rig.store, &rig.config, NOW, None).unwrap();
+        assert_eq!(expected.cells.len(), 22);
+        assert_eq!(actual.cells, expected.cells);
+        assert_eq!(
+            actual.providers_without_cache_write_reports,
+            HashSet::from(["p".into()])
+        );
+    }
+
+    #[test]
     #[ignore = "live-sized CPU comparison; run in release with --ignored --nocapture"]
     fn live_sized_profile_refresh_cpu() {
         live_sized_profile_refresh(false);
