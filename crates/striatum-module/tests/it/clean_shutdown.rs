@@ -7,7 +7,10 @@ use std::{
 };
 
 use cortexkit_test_support::{fenced_command, stage_test_binary, ScratchDir};
+use rusqlite::{Connection, OpenFlags};
 use serde_json::json;
+use striatum_core::{route_state_store::QuotaReadingLogRow, RouteStateStore};
+use striatum_store::SqliteRouteStateStore;
 use subc_protocol::{Flags, Frame, FrameType, ModuleHelloAckBody, Priority};
 use subc_transport::{authenticate_server, read_frame, write_frame};
 use tokio::{io::AsyncWriteExt, net::TcpListener, process::Command, time::timeout};
@@ -43,6 +46,7 @@ async fn assert_store_closed(stop: Stop) {
     let root = scratch.path();
     let state = root.join("store.db");
     let archive = root.join("history.db");
+    let wal_readers = seed_dirty_wals(&state, &archive);
     let connection_file = root.join("connection.json");
     let key = [7_u8; 32];
     let daemon = [0_u8; 16];
@@ -133,6 +137,7 @@ async fn assert_store_closed(stop: Stop) {
         },
     };
     let (mut peer, ver) = result.unwrap_or_else(|error| panic!("{error}\n{startup}{stderr}"));
+    drop(wal_readers);
 
     let sidecars = [
         "store.db-wal",
@@ -191,6 +196,42 @@ async fn assert_store_closed(stop: Stop) {
         .filter(|name| root.join(name).exists())
         .collect();
     assert!(remaining.is_empty(), "clean shutdown left {remaining:?}");
+}
+
+fn seed_dirty_wals(state: &Path, archive: &Path) -> [Connection; 2] {
+    // The store now empties the migration WAL at open, so seed writer frames before launch.
+    let store = SqliteRouteStateStore::open(&striatum_store::dev_descriptor(
+        "striatum",
+        state.to_str().unwrap(),
+    ))
+    .unwrap();
+    let readers = [state, archive].map(|path| {
+        let reader = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+        reader
+            .execute_batch("BEGIN; SELECT count(*) FROM sqlite_schema;")
+            .unwrap();
+        reader
+    });
+    assert_eq!(
+        store
+            .append_quota_readings(&[QuotaReadingLogRow {
+                account_key: "fixture/account".into(),
+                window_key: "window".into(),
+                observed_at: 1,
+                used_percent: 15.0,
+                raw_used_percent: None,
+                resets_at: None,
+                window_minutes: Some(60),
+                banked_credit_count: None,
+                fetched_at: None,
+                stale: None,
+            }])
+            .unwrap(),
+        1
+    );
+    assert_eq!(store.move_history_batch(2 * 60 * 60 * 1000).unwrap(), 1);
+    drop(store);
+    readers
 }
 
 fn control_frame(ver: u8, ty: FrameType, body: Vec<u8>) -> Frame {

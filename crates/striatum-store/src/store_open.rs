@@ -20,10 +20,10 @@ impl SqliteRouteStateStore {
             history::inspect_files(path)?;
         }
         let store = open_sqlite(descriptor).map_err(err)?;
+        let recorded = store
+            .with_conn(|conn| history::version(conn, ROUTE_STATE_NAMESPACE))
+            .map_err(err)?;
         let mut archive = if split {
-            let recorded = store
-                .with_conn(|conn| history::version(conn, ROUTE_STATE_NAMESPACE))
-                .map_err(err)?;
             if recorded > 0 && recorded < history::STATE_MIGRATION.version {
                 let before_split = migrations
                     .iter()
@@ -57,6 +57,24 @@ impl SqliteRouteStateStore {
             None
         };
         validate_family_spellings(&store)?;
+        if !memory
+            && migrations
+                .last()
+                .is_some_and(|last| recorded < last.version)
+        {
+            // Backfill the migration writes before opening serving readers, so an
+            // immediate shutdown doesn't have to copy and sync the new schema.
+            if let Some(history) = &archive {
+                history.checkpoint_after_migrations()?;
+            }
+            store
+                .with_conn(history::checkpoint_after_migrations)
+                .map_err(|error| {
+                    err(format!(
+                        "checkpointing migrated routing state {path}: {error}"
+                    ))
+                })?;
+        }
         // Changing temp_store discards existing TEMP objects, so configure it
         // before installing the catalog write counter and its TEMP triggers.
         store

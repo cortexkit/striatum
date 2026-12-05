@@ -177,6 +177,12 @@ impl History {
             .map_err(err)
     }
 
+    pub(super) fn checkpoint_after_migrations(&self) -> RouteStateResult<()> {
+        self.writer
+            .with_conn(checkpoint_after_migrations)
+            .map_err(|error| err(format!("checkpointing migrated routing history: {error}")))
+    }
+
     pub(super) fn close_reader_and_checkpoint(&mut self, progress: Option<&StoreCloseProgress>) {
         if let Some(progress) = progress {
             progress.step("close attached history reader");
@@ -187,7 +193,7 @@ impl History {
             }
             if let Err(error) = self.writer.with_conn(|conn| {
                 conn.busy_timeout(WAL_TRUNCATE_WAIT_BOUND)?;
-                checkpoint_on_close(conn, progress)
+                truncate_wal(conn, progress)
             }) {
                 tracing::warn!(%error, "could not checkpoint routing history on shutdown");
             }
@@ -457,7 +463,26 @@ pub(super) fn hold_source(conn: &Connection) -> rusqlite::Result<String> {
     })
 }
 
-pub(super) fn checkpoint_on_close(
+pub(super) fn checkpoint_after_migrations(conn: &Connection) -> rusqlite::Result<()> {
+    let serving_timeout = conn.pragma_query_value(None, "busy_timeout", |row| {
+        crate::sql_integer::get_u64(row, 0)
+    })?;
+    conn.busy_timeout(WAL_TRUNCATE_WAIT_BOUND)?;
+    let result = truncate_wal(conn, None);
+    conn.busy_timeout(std::time::Duration::from_millis(serving_timeout))?;
+    match result {
+        Err(error) if error.sqlite_error_code() == Some(rusqlite::ErrorCode::DatabaseBusy) => {
+            tracing::warn!(
+                path = conn.path().unwrap_or("<unknown>"),
+                "skipped WAL checkpoint after migrations because another connection held the WAL"
+            );
+            Ok(())
+        }
+        result => result,
+    }
+}
+
+pub(super) fn truncate_wal(
     conn: &Connection,
     progress: Option<&StoreCloseProgress>,
 ) -> rusqlite::Result<()> {
