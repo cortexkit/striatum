@@ -15,6 +15,10 @@ struct PrunePlan {
     last_decision_rowid: i64,
 }
 
+const RECENT_PICKS_SQL: &str = "SELECT DISTINCT selected_route_key FROM model_route_decisions
+    INDEXED BY model_route_decisions_created_at_idx
+    WHERE created_at >= ?1 AND selected_route_key IS NOT NULL";
+
 #[cfg(test)]
 mod tests;
 
@@ -51,13 +55,9 @@ fn plan_unserved_prune(connection: &Connection) -> rusqlite::Result<PrunePlan> {
         .map(|(route, _)| route)
         .collect();
     if !candidates.is_empty() {
-        // Scan the time range once, not once per catalog row. Decision writes
-        // stay index-free by route; only the existing retention index is needed.
-        let mut statement = connection.prepare(
-            "SELECT DISTINCT selected_route_key FROM model_route_decisions
-             INDEXED BY model_route_decisions_created_at_idx
-             WHERE created_at >= ?1 AND selected_route_key IS NOT NULL",
-        )?;
+        // The retention index covers both fields, so the time-range scan
+        // doesn't read the much wider decision rows.
+        let mut statement = connection.prepare(RECENT_PICKS_SQL)?;
         let picked = statement
             .query_map([since - 30 * 24 * 60 * 60 * 1000], |row| {
                 row.get::<_, String>(0)

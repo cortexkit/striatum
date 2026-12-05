@@ -80,6 +80,27 @@ fn remaining(connection: &Connection, table: &str) -> Vec<String> {
 }
 
 #[test]
+fn prune_reads_recent_picks_from_the_covering_retention_index() {
+    let (_scratch, store) = rig("prune-covering-index");
+    store
+        .store
+        .with_read(|conn| {
+            let details = conn
+                .prepare(&format!("EXPLAIN QUERY PLAN {RECENT_PICKS_SQL}"))?
+                .query_map([0_i64], |row| row.get::<_, String>(3))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            assert!(
+                details.iter().any(|detail| detail.contains(
+                    "USING COVERING INDEX model_route_decisions_created_at_idx (created_at>?)"
+                )),
+                "prune must read route keys from the same time range index: {details:?}"
+            );
+            Ok(())
+        })
+        .unwrap();
+}
+
+#[test]
 fn reader_planned_prune_deletes_exactly_the_old_rows() {
     let (_scratch, store) = rig("prune-equivalent");
     let oracle = Connection::open_in_memory().unwrap();
