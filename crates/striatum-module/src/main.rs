@@ -992,14 +992,31 @@ fn printed_operation_kinds() -> Vec<PrintedManifestOperation> {
     operations
 }
 
+/// The person-facing module name, from the fleet's approved list of plain names.
+pub(crate) const DISPLAY_NAME: &str = "AI Model Routing";
+
+/// The operations Connected Devices opens to a paired phone that proved a
+/// release build, with nothing for the person to grant: the model picker,
+/// model selection, and the engine choice for dictation and voice messages.
+/// Connected Devices owns this entry's shape; the daemon only checks its size.
+fn phone_declarations() -> subc_protocol::provider_declarations::ProviderDeclarations {
+    let operations = [
+        ROUTE_HEAD_CHOICES_OP,
+        ROUTE_SELECT_OP,
+        cortexkit_role_routing::ops::ROUTE_SELECT_ENGINE,
+    ]
+    .map(|name| json!({ "surface": "management", "name": name, "audience": ["phone"] }));
+    let mut entry = serde_json::Map::new();
+    entry.insert("version".to_owned(), json!(1));
+    entry.insert("phone_operations".to_owned(), json!(operations));
+    std::collections::BTreeMap::from([("callosum".to_owned(), entry)])
+}
+
 /// The module's capability manifest: a ManagementSurface exposing routing operations.
 ///
 /// The catalog and route-state tables are machine-global, so `identity_scope` is
 /// empty and the identity binding requires nothing. The routing module owns this
 /// schema and is the sole writer for its provider and route cooldown state.
-/// The person-facing module name, from the fleet's approved list of plain names.
-pub(crate) const DISPLAY_NAME: &str = "AI Model Routing";
-
 pub(crate) fn manifest(module_id: &str) -> ModuleManifest {
     // `ModuleManifest` is `#[non_exhaustive]`, so this module constructs it
     // with the builder. It provides the routing/v1, scope-workdir and
@@ -1012,6 +1029,11 @@ pub(crate) fn manifest(module_id: &str) -> ModuleManifest {
         .module_name(Some("Striatum".into()))
         .expect("the module name is valid plain text")
         .trust_tier(Some(TrustTier::FirstParty))
+        // Routing runs no third-party code in its own process. Without this
+        // explicit `false`, Connected Devices would ignore the phone
+        // declarations below and fall back to the gate-approved list.
+        .hosts_third_party_code(false)
+        .provider_declarations(Some(phone_declarations()))
         .provenance(declared_provenance())
         .bindings(Some(Bindings {
             storage: StorageBinding {
