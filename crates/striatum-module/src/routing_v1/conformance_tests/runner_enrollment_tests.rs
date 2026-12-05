@@ -1,16 +1,16 @@
 use super::*;
 
-fn modules(mark: Option<bool>) -> Value {
+fn modules(nonce_verified: bool, first_party: Option<bool>) -> Value {
     let mut runner = json!({
-        "module_id":fixture::RUNNER_ONE, "nonce_verified":true,
+        "module_id":fixture::RUNNER_ONE, "nonce_verified":nonce_verified,
         "roles":[], "control_ops":[],
         "incarnation":"daemon-a", "spawn":7,
         "role_declarations":{"routing/v1":{"runner":{
             "harnesses":["fixture"]
         }}}
     });
-    if let Some(mark) = mark {
-        runner["first_party"] = json!(mark);
+    if let Some(first_party) = first_party {
+        runner["first_party"] = json!(first_party);
     }
     json!([runner])
 }
@@ -23,7 +23,7 @@ fn target() -> Value {
 async fn open_peer(target: Value, settings: bool, should_send: bool) {
     use std::time::Duration;
     use subc_transport::{authenticate_server, read_frame, write_frame};
-    let harness = setup("first-party-open");
+    let harness = setup("verified-runner-open");
     if settings {
         harness.edit_config(|config| config["runners"] = json!([{"module":fixture::RUNNER_ONE}]));
     }
@@ -69,7 +69,7 @@ async fn open_peer(target: Value, settings: bool, should_send: bool) {
             &mut stream,
             &request,
             json!({"op":"catalog.list","generation":1,
-            "modules":modules(Some(true)),"subc_ops":[]}),
+            "modules":modules(true, Some(false)),"subc_ops":[]}),
         )
         .await;
         let request = crate::test_daemon::read_application_frame(&mut stream)
@@ -164,10 +164,10 @@ async fn route_open_missing_target_is_never_sent_and_rereads_catalog() {
 }
 
 #[tokio::test]
-async fn route_open_unmarked_target_is_never_sent_and_rereads_catalog() {
+async fn route_open_matching_non_first_party_spawn_sends() {
     let mut target = target();
     target["first_party"] = json!(false);
-    open_peer(target, false, false).await;
+    open_peer(target, false, true).await;
 }
 
 #[tokio::test]
@@ -225,7 +225,7 @@ fn setup(label: &str) -> Arc<Harness> {
     install_catalog(&harness, &fixture::catalog());
     harness.edit_config(|config| {
         config["runners"] = json!([]);
-        config["consumers"] = json!({"first-party-test":{"owner":"test-owner"}});
+        config["consumers"] = json!({"runner-enrollment-test":{"owner":"test-owner"}});
     });
     harness
 }
@@ -237,30 +237,26 @@ async fn select(harness: &Arc<Harness>) -> (FrameType, Value) {
         .call(
             "route.select",
             &json!({
-                "consumer":"first-party-test", "requirements":{"iq":0}
+                "consumer":"runner-enrollment-test", "requirements":{"iq":0}
             }),
         )
         .await
 }
 
 #[tokio::test]
-async fn first_party_runner_without_settings_gets_selections_and_account_trust() {
-    let harness = setup("first-party-enroll");
-    catalog(&harness, &modules(Some(true)));
+async fn verified_runner_without_settings_gets_selections_and_account_trust() {
+    let harness = setup("verified-runner-enroll");
+    catalog(&harness, &modules(true, Some(false)));
     let reply = select(&harness).await;
     assert_eq!(reply.0, FrameType::Response, "{reply:?}");
     assert_eq!(reply.1["result"]["runner"]["module"], fixture::RUNNER_ONE);
-    let mut marked_without_nonce = modules(Some(true));
-    marked_without_nonce[0]["nonce_verified"] = json!(false);
-    catalog(&harness, &marked_without_nonce);
-    assert_eq!(select(&harness).await.0, FrameType::Response);
     let runner = harness.bind(reserved(fixture::RUNNER_ONE), None).await;
     let admission = runner
         .call(
             "route.account_for",
             &json!({
                 "provider":"example-provider", "model":"model-a",
-                "conversation_key":"first-party", "admission_id":"first-party"
+                "conversation_key":"verified-runner", "admission_id":"verified-runner"
             }),
         )
         .await;
@@ -268,25 +264,33 @@ async fn first_party_runner_without_settings_gets_selections_and_account_trust()
         admission.1["code"], "account_not_authorized",
         "{admission:?}"
     );
+    catalog(&harness, &modules(false, Some(true)));
+    assert_eq!(select(&harness).await.0, FrameType::Response);
     catalog(&harness, &json!([]));
     assert_eq!(select(&harness).await.0, FrameType::Error);
 }
 
 #[tokio::test]
-async fn unmarked_and_third_party_runners_require_settings_and_settings_win() {
-    let harness = setup("third-party-enroll");
+async fn unverified_runners_are_not_auto_enrolled_and_explicit_settings_win() {
+    let harness = setup("explicit-runner-enroll");
     for mark in [None, Some(false)] {
-        catalog(&harness, &modules(mark));
+        catalog(&harness, &modules(false, mark));
+        assert!(super::super::runners::enrollment::enrolled(
+            &[],
+            &harness.credentials().lock().unwrap(),
+        )
+        .is_empty());
         assert_eq!(select(&harness).await.0, FrameType::Error);
     }
     harness.edit_config(|config| {
         config["runners"] = json!([{"module":fixture::RUNNER_ONE}]);
     });
+    catalog(&harness, &modules(true, Some(false)));
     assert_eq!(select(&harness).await.0, FrameType::Response);
     harness.edit_config(|config| {
         config["runners"] = json!([{"module":fixture::RUNNER_ONE,"routes":[]}]);
     });
-    catalog(&harness, &modules(Some(true)));
+    catalog(&harness, &modules(true, Some(false)));
     assert_eq!(
         select(&harness).await.0,
         FrameType::Error,
@@ -308,8 +312,28 @@ async fn unmarked_and_third_party_runners_require_settings_and_settings_win() {
 }
 
 #[tokio::test]
-async fn mark_off_enrollment_bytes_and_every_consumer_what_if_picks_are_unchanged() {
-    let harness = setup("first-party-pick-parity");
+async fn consumer_runner_list_excludes_an_omitted_catalog_enrolled_runner() {
+    let harness = setup("consumer-runner-enrollment");
+    harness.edit_config(|config| {
+        config["runners"] = json!([{"module":fixture::RUNNER_TWO,"routes":[]}]);
+    });
+    catalog(&harness, &modules(true, Some(false)));
+    let reply = select(&harness).await;
+    assert_eq!(reply.0, FrameType::Response, "{reply:?}");
+    assert_eq!(reply.1["result"]["runner"]["module"], fixture::RUNNER_ONE);
+
+    harness.edit_config(|config| {
+        config["consumers"]["runner-enrollment-test"]["runners"] =
+            json!([{"module":fixture::RUNNER_TWO,"routes":[]}]);
+    });
+    let reply = select(&harness).await;
+    assert_eq!(reply.0, FrameType::Error, "{reply:?}");
+    assert_eq!(reply.1["code"], "no_route", "{reply:?}");
+}
+
+#[tokio::test]
+async fn verification_method_does_not_change_explicit_enrollment_or_consumer_what_if_picks() {
+    let harness = setup("explicit-runner-pick-parity");
     harness.edit_config(|config| {
         config["runners"] = json!([{"module":fixture::RUNNER_ONE}]);
         config["consumers"] = json!({
@@ -321,8 +345,8 @@ async fn mark_off_enrollment_bytes_and_every_consumer_what_if_picks_are_unchange
     let operator = harness.bind(json!({"kind":"direct"}), None).await;
     let names = harness.operator_config().v1_consumers();
     let mut baseline = None;
-    for mark in [None, Some(false), Some(true)] {
-        catalog(&harness, &modules(mark));
+    for (nonce_verified, first_party) in [(true, None), (true, Some(false)), (false, Some(true))] {
+        catalog(&harness, &modules(nonce_verified, first_party));
         let bytes = {
             let shared = harness.credentials();
             let credentials = shared.lock().unwrap();
@@ -352,7 +376,7 @@ async fn mark_off_enrollment_bytes_and_every_consumer_what_if_picks_are_unchange
         if let Some(baseline) = &baseline {
             assert_eq!(
                 &observed, baseline,
-                "mark {mark:?} changed an explicitly enrolled fixture"
+                "nonce_verified={nonce_verified}, first_party={first_party:?} changed an explicitly enrolled fixture"
             );
         } else {
             baseline = Some(observed);

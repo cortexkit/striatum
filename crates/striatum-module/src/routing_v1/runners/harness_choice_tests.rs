@@ -906,7 +906,7 @@ async fn broca_dream_settings_ladder_catalog_gap_retains_harness() {
         });
     });
     let fixture = broca_fixture();
-    let modules = json!([{"module_id":"broca", "nonce_verified":true, "first_party":true,
+    let modules = json!([{"module_id":"broca", "nonce_verified":true, "first_party":false,
         "role_declarations":{"routing/v1":fixture}}]);
     let policies = harness.operator_config().v1_runners();
     let now = crate::now_ms() as i64;
@@ -936,7 +936,7 @@ async fn broca_dream_settings_ladder_catalog_gap_retains_harness() {
         assert!(credentials.runner_service_tiers.contains_key("broca"));
         assert!(credentials.runner_routed_accounts.contains_key("broca"));
         assert_eq!(credentials.runner_describe_observed["broca"], now);
-        assert!(!credentials.first_party_runners.contains_key("broca"));
+        assert!(!credentials.catalog_enrolled_runners.contains_key("broca"));
     }
     let retained = selected(route.call("route.select", &params).await);
     assert_eq!(retained["runner"]["module"], "broca", "{retained}");
@@ -977,7 +977,7 @@ async fn broca_dream_settings_ladder_catalog_gap_retains_harness() {
 }
 
 #[tokio::test]
-async fn broca_dream_harnessless_runner_still_needs_settings_enrollment() {
+async fn broca_dream_verified_module_without_runner_declaration_needs_settings() {
     let (harness, route) = configured().await;
     setup(&harness, json!([]));
     harness.edit_config(|config| {
@@ -991,13 +991,13 @@ async fn broca_dream_harnessless_runner_still_needs_settings_enrollment() {
         let shared = harness.credentials();
         let mut credentials = shared.lock().unwrap();
         cache.catalog(
-            &json!([{"module_id":"broca", "first_party":true}]),
+            &json!([{"module_id":"broca", "nonce_verified":true, "first_party":false}]),
             &[],
             &mut credentials,
             crate::now_ms() as i64,
         );
         assert!(!credentials.runner_declarations.contains_key("broca"));
-        assert!(!credentials.first_party_runners.contains_key("broca"));
+        assert!(!credentials.catalog_enrolled_runners.contains_key("broca"));
     }
     refused(
         route

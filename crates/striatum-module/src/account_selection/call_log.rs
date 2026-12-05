@@ -15,8 +15,8 @@ pub(crate) struct AccountCall {
 impl AccountCall {
     /// A body declaration is trusted only when the daemon-stamped principal is
     /// `reserved:<module>` and that module is enrolled through settings or the
-    /// daemon's first-party runner catalog; never from caller.runner or another
-    /// module authorized to allocate accounts.
+    /// daemon's verified runner catalog. Neither `caller.runner` nor account
+    /// allocation authority establishes head-turn trust.
     pub(crate) fn head_turn_source(
         params: &Value,
         principal: &str,

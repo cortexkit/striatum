@@ -1,7 +1,7 @@
 use super::*;
 
 #[tokio::test]
-async fn absent_settings_keeps_runners_unenrolled_but_installs_safe_billing_and_quality_defaults() {
+async fn absent_settings_enrolls_verified_runners_with_safe_billing_and_quality_defaults() {
     let harness = Harness::new("zero-config");
 
     let mut facts = Vec::new();
@@ -45,12 +45,12 @@ async fn absent_settings_keeps_runners_unenrolled_but_installs_safe_billing_and_
             "role_declarations":{"routing/v1":{"consumers":[{"name":"colliculus.voice_message","selectors":["callosum"]}]}}},
         {"module_id":"magic-context", "nonce_verified":true,
             "role_declarations":{"routing/v1":{"consumers":[{"name":"magic-context.summary"}]}}},
-        {"module_id":"broca", "nonce_verified":true,
+        {"module_id":"broca", "nonce_verified":true, "incarnation":"daemon-a", "spawn":7,
             "role_declarations":{"routing/v1":{"runner":{
                 "follows_account_choice":true,
                 "harnesses":["broca"]
             }}}},
-        {"module_id":"thalamus", "nonce_verified":true,
+        {"module_id":"thalamus", "nonce_verified":true, "incarnation":"daemon-a", "spawn":8,
             "role_declarations":{"routing/v1":{"runner":{
                 "follows_account_choice":true,
                 "harnesses":["opencode", "pi", "claude-code"], "default_harness":"opencode"
@@ -60,8 +60,12 @@ async fn absent_settings_keeps_runners_unenrolled_but_installs_safe_billing_and_
     let shared = harness.credentials();
     {
         let mut credentials = shared.lock().unwrap();
-        credentials.runner_declarations =
-            crate::routing_v1::runners::declarations_from_catalog(&modules);
+        crate::routing_v1::runners::DescribeCache::default().catalog(
+            &modules,
+            &[],
+            &mut credentials,
+            crate::now_ms() as i64,
+        );
         assert_eq!(credentials.runner_declarations.len(), 2);
         let keys: Vec<_> = facts
             .iter()
@@ -84,16 +88,13 @@ async fn absent_settings_keeps_runners_unenrolled_but_installs_safe_billing_and_
         let catalog = crate::fusiform_catalog::PlaneCatalog::ordinary_test_catalog(&facts)
             .with_wire_apis(&credentials.wire_apis);
         credentials.publish_billing_catalog(catalog);
-        // Positive fixture control only: enrolling Broca in an in-memory
-        // registry reaches every row. The missing settings file is untouched.
+        let policies = crate::routing_v1::runners::enrollment::enrolled(&[], &credentials);
+        assert_eq!(policies.len(), 2);
+        assert!(policies
+            .iter()
+            .all(|policy| !policy.via_vault && policy.tool_capabilities.is_empty()));
         let enrolled = crate::routing_v1::runners::Registry::build(
-            vec![crate::config_policy::RunnerPolicy {
-                harness: None,
-                module: "broca".into(),
-                routes: None,
-                tool_capabilities: vec![],
-                via_vault: true,
-            }],
+            policies,
             &credentials,
             &facts,
             crate::now_ms(),
@@ -101,7 +102,7 @@ async fn absent_settings_keeps_runners_unenrolled_but_installs_safe_billing_and_
         assert_eq!(
             enrolled.policies()[0].routes.as_ref().unwrap().len(),
             3,
-            "the no-file refusal must not be explained by missing credentials or wire support"
+            "the runner can serve all three providers before the spending policy is applied"
         );
     }
 
@@ -114,8 +115,6 @@ async fn absent_settings_keeps_runners_unenrolled_but_installs_safe_billing_and_
     assert!(!path.exists());
     let config = harness.operator_config();
     assert!(config.v1_consumers().is_empty());
-    // A launch nonce attests installation, not first-party ownership. Until the
-    // daemon publishes that distinction, declarations alone cannot enroll runners.
     assert!(config.v1_runners().is_empty());
     let consumers = crate::routing_v1::consumers::effective(&config);
     for (owner, names) in [
@@ -141,9 +140,8 @@ async fn absent_settings_keeps_runners_unenrolled_but_installs_safe_billing_and_
                     }),
                 )
                 .await;
-            assert_eq!(ty, FrameType::Error, "{reply}");
-            assert_eq!(reply["code"], "no_route", "{reply}");
-            assert_eq!(reply["detail"]["reason"], "no_available_model", "SURPRISING: a declared consumer and declared Broca runner still cannot route without operator runner enrollment: {reply}");
+            assert_eq!(ty, FrameType::Response, "{reply}");
+            assert_eq!(reply["result"]["route"]["provider"], "anthropic", "{reply}");
         }
     }
 
@@ -155,7 +153,7 @@ async fn absent_settings_keeps_runners_unenrolled_but_installs_safe_billing_and_
         // account_for has no harness member: all harnesses under a runner share
         // the attested module's authorization, even when their pairs differ.
         for fact in &facts {
-            let (ty, reply) = caller
+            let (_, reply) = caller
                 .call(
                     "route.account_for",
                     &json!({
@@ -164,8 +162,7 @@ async fn absent_settings_keeps_runners_unenrolled_but_installs_safe_billing_and_
                     }),
                 )
                 .await;
-            assert_eq!(ty, FrameType::Error, "{reply}");
-            assert_eq!(reply["code"], "account_not_authorized", "SURPRISING: declaring {runner} with harnesses {harnesses:?} does not authorize account admission: {reply}");
+            assert_ne!(reply["code"], "account_not_authorized", "catalog enrollment should authorize {runner} with harnesses {harnesses:?} to request an account: {reply}");
         }
     }
 
@@ -320,8 +317,8 @@ async fn codemode_and_flow_default_to_subscriptions_and_metered_pins() {
         .execute("DELETE FROM model_facts", [])
         .unwrap();
     harness.install_facts(&facts);
-    // Enroll a runner explicitly: catalog first-party attestation is separate
-    // from these billing defaults. Remove the harness's metered opt-ins.
+    // Keep the harness's explicit runner and remove its metered opt-ins to
+    // exercise billing defaults independently of catalog enrollment.
     harness.edit_config(|config| {
         config["providers"] = json!({});
     });
