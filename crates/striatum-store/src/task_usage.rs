@@ -57,6 +57,9 @@ GROUP BY provider_id";
 // Windowing the sums themselves would lose old executions of recent tasks; the
 // final MAX must also see newer follow-ups that reopen a candidate task. Aggregate
 // before joining decisions so multiple executions cannot multiply token sums.
+// Carry only the earliest decision's rowid through the decision aggregate. That
+// lets SQLite consume the ranked decisions once and fetch the JSON only for tasks
+// that will be returned, rather than materializing it with all decision ranks.
 const CLOSED_TASK_USAGE_SQL: &str = "
 WITH candidate_tasks AS (
     SELECT task_workload, task_id
@@ -81,8 +84,9 @@ WITH candidate_tasks AS (
     GROUP BY task_workload, task_id
     HAVING MAX(observed_at) > ?1 AND MAX(observed_at) <= ?2
 ), decisions AS (
-    SELECT task_id, COALESCE(consumer, selected_workload, target_agent) AS workload,
-           selected_model_id, selected_variant, requirements_json,
+    SELECT rowid AS decision_rowid,
+           task_id, COALESCE(consumer, selected_workload, target_agent) AS workload,
+           selected_model_id, selected_variant,
            ROW_NUMBER() OVER (
                  PARTITION BY COALESCE(consumer, selected_workload, target_agent), task_id
                ORDER BY created_at, id
@@ -95,7 +99,8 @@ WITH candidate_tasks AS (
            MIN(CASE WHEN selected_model_id IS NOT NULL THEN selected_variant END) AS selected_variant,
            COUNT(DISTINCT CASE WHEN selected_model_id IS NOT NULL
                                THEN json_array(selected_model_id, selected_variant)
-                          END) > 1 AS multi_model
+                          END) > 1 AS multi_model,
+           MAX(CASE WHEN ordinal = 1 THEN decision_rowid END) AS first_decision_rowid
     FROM decisions GROUP BY workload, task_id
 )
 SELECT u.workload, u.task_id,
@@ -106,9 +111,8 @@ SELECT u.workload, u.task_id,
        u.output_excluding_reasoning, u.reasoning, u.closed_at,
        CASE WHEN NOT u.multi_provider THEN u.provider_id END, u.multi_provider
 FROM usage_totals u
-JOIN decisions d ON d.task_id = u.task_id AND d.workload = u.workload AND d.ordinal = 1
 JOIN model_counts m ON m.task_id = u.task_id AND m.workload = u.workload
-ORDER BY u.workload, u.task_id";
+CROSS JOIN model_route_decisions d ON d.rowid = m.first_decision_rowid";
 
 impl SqliteRouteStateStore {
     fn with_profile_usage_read<T>(
@@ -145,7 +149,7 @@ impl SqliteRouteStateStore {
     /// Later usage reopens it; later decisions can change its multi-model marker.
     /// This potentially large read belongs in the background refresh, not boot.
     pub fn closed_task_usage(&self, now_ms: i64) -> RouteStateResult<Vec<ClosedTaskUsage>> {
-        self.with_profile_usage_read(|c: &Connection| {
+        let mut rows = self.with_profile_usage_read(|c: &Connection| {
             let mut stmt = c.prepare(CLOSED_TASK_USAGE_SQL)?;
             let rows = stmt.query_map(
                 params![
@@ -178,8 +182,11 @@ impl SqliteRouteStateStore {
                     })
                 },
             )?;
-            rows.collect()
-        })
+            rows.collect::<rusqlite::Result<Vec<_>>>()
+        })?;
+        // Sort the decoded samples so SQLite need not sort their requirements JSON.
+        rows.sort_unstable_by(|a, b| (&a.workload, &a.task_ref).cmp(&(&b.workload, &b.task_ref)));
+        Ok(rows)
     }
 }
 
@@ -560,6 +567,33 @@ mod tests {
                 ) && detail.contains("task_id=?")
             }),
             "decisions must be probed by the closed cohort's task ids: {details:?}"
+        );
+    }
+
+    #[test]
+    fn closed_task_usage_query_plan_streams_ranked_decisions_to_the_aggregate() {
+        let store = store("task-query-streaming-plan");
+        let details = store
+            .store
+            .with_conn(|c: &Connection| {
+                let mut stmt = c.prepare(&format!("EXPLAIN QUERY PLAN {CLOSED_TASK_USAGE_SQL}"))?;
+                let rows = stmt.query_map(params![NOW - 30 * DAY_MS, NOW - DAY_MS], |row| {
+                    row.get::<_, String>(3)
+                })?;
+                rows.collect::<rusqlite::Result<Vec<_>>>()
+            })
+            .unwrap();
+        assert!(
+            !details
+                .iter()
+                .any(|detail| detail == "MATERIALIZE decisions"),
+            "one consumer should stream the ranks without a temporary table: {details:?}"
+        );
+        assert!(
+            details
+                .iter()
+                .any(|detail| detail.contains("SEARCH d USING INTEGER PRIMARY KEY (rowid=?)")),
+            "requirements should be fetched by rowid only after grouping: {details:?}"
         );
     }
 
