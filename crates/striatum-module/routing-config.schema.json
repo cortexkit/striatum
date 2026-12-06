@@ -123,7 +123,8 @@
           "x-ck-apply": "live",
           "x-ck-layers": [
             "user"
-          ]
+          ],
+          "x-ck-level": "expert"
         },
         "models": {
           "default": {},
@@ -594,7 +595,8 @@
           "x-ck-apply": "live",
           "x-ck-layers": [
             "user"
-          ]
+          ],
+          "x-ck-level": "expert"
         },
         "hold_when_reset_within": {
           "description": "Wait for an account only when its quota will reset within this time.",
@@ -606,6 +608,7 @@
           "x-ck-layers": [
             "user"
           ],
+          "x-ck-level": "expert",
           "x-ck-required": false
         },
         "max_hold": {
@@ -618,7 +621,8 @@
           "x-ck-kind": "duration",
           "x-ck-layers": [
             "user"
-          ]
+          ],
+          "x-ck-level": "expert"
         },
         "metered_fallback": {
           "default": false,
@@ -628,7 +632,8 @@
           "x-ck-apply": "live",
           "x-ck-layers": [
             "user"
-          ]
+          ],
+          "x-ck-level": "simple"
         },
         "order": {
           "default": [],
@@ -647,7 +652,8 @@
           "x-ck-apply": "live",
           "x-ck-layers": [
             "user"
-          ]
+          ],
+          "x-ck-level": "advanced"
         },
         "ordered": {
           "default": "main-first",
@@ -657,7 +663,8 @@
           "x-ck-apply": "live",
           "x-ck-layers": [
             "user"
-          ]
+          ],
+          "x-ck-level": "advanced"
         },
         "paid_credits": {
           "default": true,
@@ -667,7 +674,8 @@
           "x-ck-apply": "live",
           "x-ck-layers": [
             "user"
-          ]
+          ],
+          "x-ck-level": "simple"
         },
         "soft_quota_remaining_percent": {
           "description": "Prefer accounts with at least this percentage of quota remaining, from 0 to 100.",
@@ -677,6 +685,7 @@
           "x-ck-layers": [
             "user"
           ],
+          "x-ck-level": "expert",
           "x-ck-required": false
         },
         "spend_budget_reset_at_ms": {
@@ -687,6 +696,7 @@
           "x-ck-layers": [
             "user"
           ],
+          "x-ck-level": "expert",
           "x-ck-required": false
         },
         "spend_budget_usd": {
@@ -697,6 +707,7 @@
           "x-ck-layers": [
             "user"
           ],
+          "x-ck-level": "simple",
           "x-ck-required": false
         },
         "strategy": {
@@ -707,7 +718,8 @@
           "x-ck-apply": "live",
           "x-ck-layers": [
             "user"
-          ]
+          ],
+          "x-ck-level": "advanced"
         },
         "unknown_reset_retry": {
           "default": "900s",
@@ -719,7 +731,8 @@
           "x-ck-kind": "duration",
           "x-ck-layers": [
             "user"
-          ]
+          ],
+          "x-ck-level": "expert"
         }
       },
       "type": "object",
@@ -1085,6 +1098,7 @@
           "x-ck-layers": [
             "user"
           ],
+          "x-ck-level": "expert",
           "x-ck-required": true
         },
         "extra": {
@@ -1097,7 +1111,8 @@
           "x-ck-apply": "live",
           "x-ck-layers": [
             "user"
-          ]
+          ],
+          "x-ck-level": "expert"
         },
         "extra_by": {
           "description": "Choose how additional models are selected when the additional count is above zero.",
@@ -1113,6 +1128,7 @@
           "x-ck-layers": [
             "user"
           ],
+          "x-ck-level": "expert",
           "x-ck-required": false
         },
         "floor": {
@@ -1125,6 +1141,7 @@
           "x-ck-layers": [
             "user"
           ],
+          "x-ck-level": "expert",
           "x-ck-required": false
         },
         "top_k": {
@@ -1137,6 +1154,7 @@
           "x-ck-layers": [
             "user"
           ],
+          "x-ck-level": "expert",
           "x-ck-required": true
         }
       },
@@ -1569,7 +1587,8 @@
           "x-ck-apply": "live",
           "x-ck-layers": [
             "user"
-          ]
+          ],
+          "x-ck-level": "expert"
         },
         "model_route_decisions_full_detail_sample_one_in": {
           "default": 20,
@@ -1580,7 +1599,8 @@
           "x-ck-apply": "live",
           "x-ck-layers": [
             "user"
-          ]
+          ],
+          "x-ck-level": "expert"
         },
         "model_route_usage_days": {
           "default": 30,
@@ -1723,7 +1743,8 @@
       "x-ck-apply": "live",
       "x-ck-layers": [
         "user"
-      ]
+      ],
+      "x-ck-level": "simple"
     },
     "catalog": {
       "$ref": "#/$defs/CatalogSection",
@@ -1733,7 +1754,8 @@
       "x-ck-apply": "live",
       "x-ck-layers": [
         "user"
-      ]
+      ],
+      "x-ck-level": "expert"
     },
     "concurrency": {
       "$ref": "#/$defs/CapSettings",
@@ -1749,7 +1771,8 @@
       "x-ck-apply": "live",
       "x-ck-layers": [
         "user"
-      ]
+      ],
+      "x-ck-level": "advanced"
     },
     "consecutive_terminal_failure_threshold": {
       "default": 3,
@@ -1760,7 +1783,8 @@
       "x-ck-apply": "live",
       "x-ck-layers": [
         "user"
-      ]
+      ],
+      "x-ck-level": "expert"
     },
     "consumer_priorities": {
       "default": {},
@@ -1788,7 +1812,8 @@
       "x-ck-apply": "live",
       "x-ck-layers": [
         "user"
-      ]
+      ],
+      "x-ck-level": "expert"
     },
     "consumers": {
       "default": {},
@@ -1814,7 +1839,8 @@
         "user",
         "workspace",
         "project"
-      ]
+      ],
+      "x-ck-level": "advanced"
     },
     "demand_exponent": {
       "default": 0.35,
@@ -1825,7 +1851,8 @@
       "x-ck-apply": "live",
       "x-ck-layers": [
         "user"
-      ]
+      ],
+      "x-ck-level": "expert"
     },
     "head_agents": {
       "default": [],
@@ -1844,7 +1871,8 @@
       "x-ck-apply": "live",
       "x-ck-layers": [
         "user"
-      ]
+      ],
+      "x-ck-level": "expert"
     },
     "min_best_effort_adequacy": {
       "default": 0.6,
@@ -1854,7 +1882,8 @@
       "x-ck-apply": "live",
       "x-ck-layers": [
         "user"
-      ]
+      ],
+      "x-ck-level": "expert"
     },
     "models": {
       "default": {},
@@ -1876,7 +1905,8 @@
       "x-ck-apply": "live",
       "x-ck-layers": [
         "user"
-      ]
+      ],
+      "x-ck-level": "advanced"
     },
     "overqualification": {
       "$ref": "#/$defs/OverqualificationSection",
@@ -1888,7 +1918,8 @@
       "x-ck-apply": "live",
       "x-ck-layers": [
         "user"
-      ]
+      ],
+      "x-ck-level": "expert"
     },
     "panels": {
       "$ref": "#/$defs/PanelPolicies",
@@ -1898,7 +1929,8 @@
       "x-ck-apply": "live",
       "x-ck-layers": [
         "user"
-      ]
+      ],
+      "x-ck-level": "advanced"
     },
     "pin_origin_callers": {
       "default": [
@@ -1919,7 +1951,8 @@
       "x-ck-apply": "live",
       "x-ck-layers": [
         "user"
-      ]
+      ],
+      "x-ck-level": "expert"
     },
     "providers": {
       "default": {},
@@ -1941,7 +1974,8 @@
       "x-ck-apply": "live",
       "x-ck-layers": [
         "user"
-      ]
+      ],
+      "x-ck-level": "advanced"
     },
     "quota_model_pools": {
       "default": [],
@@ -1960,7 +1994,8 @@
       "x-ck-apply": "live",
       "x-ck-layers": [
         "user"
-      ]
+      ],
+      "x-ck-level": "expert"
     },
     "retention": {
       "$ref": "#/$defs/RetentionSection",
@@ -1970,7 +2005,8 @@
       "x-ck-apply": "live",
       "x-ck-layers": [
         "user"
-      ]
+      ],
+      "x-ck-level": "advanced"
     },
     "runners": {
       "default": [],
@@ -1989,7 +2025,8 @@
       "x-ck-apply": "live",
       "x-ck-layers": [
         "user"
-      ]
+      ],
+      "x-ck-level": "advanced"
     },
     "subscription_multipliers": {
       "default": {},
@@ -2011,7 +2048,8 @@
       "x-ck-apply": "live",
       "x-ck-layers": [
         "user"
-      ]
+      ],
+      "x-ck-level": "expert"
     }
   },
   "title": "Routing",
