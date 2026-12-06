@@ -280,9 +280,9 @@ dependencies = [
 
 [[package]]
 name = "cortexkit-claustrum-client"
-version = "0.19.0"
+version = "0.20.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c2c8d0333b594705b8e79a423842529bdb81ed2236286b9c8d88953a66b07d59"
+checksum = "80523711bdcca33d4fc052f9daf1fb8f846433c2990b9910762f31161a9b6e7c"
 dependencies = [
  "base64",
  "serde",
@@ -1769,9 +1769,9 @@ dependencies = [
 
 [[package]]
 name = "subc-config"
-version = "0.1.18"
+version = "0.1.21"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "da9b69b562141a0c2cc117bfa49c94b8003dfc4730780b236e37fa5f104f8c6d"
+checksum = "4584db61548d5b83570932e2f0b9197daccc93b865e26e6557541112b8255697"
 dependencies = [
  "regex",
  "ryu",

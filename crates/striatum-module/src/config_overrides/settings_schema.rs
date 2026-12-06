@@ -33,6 +33,7 @@ pub(super) fn render() -> String {
         reshape(node, &scalar_defs, name, "");
     }
     allow_project_consumers(&mut schema, defs);
+    apply_levels(&mut schema, defs);
     schema["$defs"] = json!(defs);
     strip_unenforced_keywords(&mut schema);
     serde_json::to_string_pretty(&schema).unwrap() + "\n"
@@ -142,6 +143,87 @@ fn allow_project_consumers(schema: &mut Value, defs: &mut Map<String, Value>) {
     }
     permit(&mut runner["properties"]["routes"]["items"]);
     defs.insert("ConsumerRunnerPolicy".into(), runner);
+}
+
+fn apply_levels(schema: &mut Value, defs: &mut Map<String, Value>) {
+    // The desktop Settings page reads `x-ck-level` to place each setting under
+    // its Simple, Advanced or Expert switch. A setting inherits the nearest
+    // tagged group above it, so each group carries the everyday level while
+    // its fields repeat that level or opt into a more technical one. A field
+    // may never declare a simpler level than its group.
+    for (name, level) in [
+        ("accounts", "simple"),
+        ("consumers", "advanced"),
+        ("models", "advanced"),
+        ("providers", "advanced"),
+        ("runners", "advanced"),
+        ("panels", "advanced"),
+        ("concurrency", "advanced"),
+        ("retention", "advanced"),
+        ("catalog", "expert"),
+        ("overqualification", "expert"),
+        ("demand_exponent", "expert"),
+        ("min_best_effort_adequacy", "expert"),
+        ("consecutive_terminal_failure_threshold", "expert"),
+        ("pin_origin_callers", "expert"),
+        ("quota_model_pools", "expert"),
+        ("subscription_multipliers", "expert"),
+        ("consumer_priorities", "expert"),
+        ("head_agents", "expert"),
+    ] {
+        tag_setting(schema, &["properties", name], level);
+    }
+    for (name, level) in [
+        ("spend_budget_usd", "simple"),
+        ("paid_credits", "simple"),
+        ("metered_fallback", "simple"),
+        ("order", "advanced"),
+        ("ordered", "advanced"),
+        ("strategy", "advanced"),
+        ("floors", "expert"),
+        ("soft_quota_remaining_percent", "expert"),
+        ("unknown_reset_retry", "expert"),
+        ("hold_when_reset_within", "expert"),
+        ("max_hold", "expert"),
+        ("spend_budget_reset_at_ms", "expert"),
+    ] {
+        tag_group_setting(defs, "DefaultAccountsPolicy", name, level);
+    }
+    tag_group_setting(defs, "CapSettings", "enforcement_enabled", "expert");
+    for name in [
+        "model_route_decisions_full_detail_days",
+        "model_route_decisions_full_detail_sample_one_in",
+    ] {
+        tag_group_setting(defs, "RetentionSection", name, "expert");
+    }
+    for name in ["by", "extra", "extra_by", "floor", "top_k"] {
+        tag_group_setting(defs, "PanelPolicy", name, "expert");
+    }
+}
+
+/// Tag one named setting below the schema root, failing loudly when the path
+/// is missing so a renamed setting cannot silently lose its display tier.
+fn tag_setting(schema: &mut Value, path: &[&str], level: &str) {
+    let mut node = schema;
+    for key in path {
+        node = node
+            .get_mut(*key)
+            .unwrap_or_else(|| panic!("settings schema has no {}", path.join(".")));
+    }
+    node["x-ck-level"] = json!(level);
+}
+
+/// Tag one field of a shared `$defs` group.
+fn tag_group_setting(defs: &mut Map<String, Value>, group: &str, name: &str, level: &str) {
+    let properties = defs
+        .get_mut(group)
+        .and_then(|def| def.get_mut("properties"))
+        .and_then(Value::as_object_mut)
+        .unwrap_or_else(|| panic!("settings schema has no {group} group"));
+    let node = properties
+        .get_mut(name)
+        .unwrap_or_else(|| panic!("settings schema group {group} has no setting {name}"));
+    node["x-ck-level"] = json!(level);
 }
 
 fn reshape(node: &mut Value, scalars: &Map<String, Value>, owner: &str, field: &str) {

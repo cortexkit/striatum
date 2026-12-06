@@ -423,3 +423,106 @@ fn subc_accepts_the_full_routing_settings_schema() {
         panic!("full routing settings declaration refused: {error}");
     }
 }
+
+#[test]
+fn settings_levels_pin_routing_display_tiers() {
+    use serde_json::Value;
+
+    let schema: Value = serde_json::from_str(&super::routing_config_schema()).unwrap();
+    // Building the schema runs subc-config's level rule over every tagged
+    // setting: it refuses an unknown level and a field simpler than its group.
+    subc_client_rs::config::Schema::new(schema.clone())
+        .expect("the tagged routing settings schema must satisfy the level rule");
+
+    // Read each setting the way the desktop Settings page does: the nearest
+    // declared level above it, resolving the shared group definitions the
+    // schema points at, defaulting to advanced when nothing is tagged.
+    fn effective_level(schema: &Value, path: &str) -> String {
+        fn resolve<'a>(schema: &'a Value, node: &'a Value) -> &'a Value {
+            if let Some(reference) = node.get("$ref").and_then(Value::as_str) {
+                let target = reference
+                    .strip_prefix('#')
+                    .expect("settings schema references stay local");
+                return resolve(
+                    schema,
+                    schema
+                        .pointer(target)
+                        .expect("settings schema references resolve"),
+                );
+            }
+            node
+        }
+        let mut node = schema;
+        let mut level = "advanced".to_owned();
+        for segment in path.split('.') {
+            node = resolve(schema, node);
+            node = node
+                .get("properties")
+                .and_then(|properties| properties.get(segment))
+                .unwrap_or_else(|| panic!("settings schema has no setting {path}"));
+            if let Some(declared) = node.get("x-ck-level").and_then(Value::as_str) {
+                level = declared.to_owned();
+            }
+        }
+        level
+    }
+
+    for (path, expected) in [
+        ("accounts", "simple"),
+        ("accounts.spend_budget_usd", "simple"),
+        ("accounts.paid_credits", "simple"),
+        ("accounts.metered_fallback", "simple"),
+        ("accounts.order", "advanced"),
+        ("accounts.ordered", "advanced"),
+        ("accounts.strategy", "advanced"),
+        ("accounts.floors", "expert"),
+        ("accounts.soft_quota_remaining_percent", "expert"),
+        ("accounts.unknown_reset_retry", "expert"),
+        ("accounts.hold_when_reset_within", "expert"),
+        ("accounts.max_hold", "expert"),
+        ("accounts.spend_budget_reset_at_ms", "expert"),
+        ("consumers", "advanced"),
+        ("models", "advanced"),
+        ("providers", "advanced"),
+        ("runners", "advanced"),
+        ("panels", "advanced"),
+        ("concurrency", "advanced"),
+        ("concurrency.enforcement_enabled", "expert"),
+        ("retention", "advanced"),
+        ("retention.model_route_decisions_days", "advanced"),
+        ("retention.model_route_decisions_full_detail_days", "expert"),
+        (
+            "retention.model_route_decisions_full_detail_sample_one_in",
+            "expert",
+        ),
+        ("catalog", "expert"),
+        ("catalog.poll_ms", "expert"),
+        ("demand_exponent", "expert"),
+        ("overqualification", "expert"),
+        ("min_best_effort_adequacy", "expert"),
+        ("consecutive_terminal_failure_threshold", "expert"),
+        ("pin_origin_callers", "expert"),
+        ("quota_model_pools", "expert"),
+        ("subscription_multipliers", "expert"),
+        ("consumer_priorities", "expert"),
+        ("head_agents", "expert"),
+    ] {
+        assert_eq!(effective_level(&schema, path), expected, "{path}");
+    }
+    for kind in [
+        "audit",
+        "design_review",
+        "diagnose",
+        "evaluate",
+        "explain",
+        "spec",
+        "lab",
+    ] {
+        let panel = format!("panels.{kind}");
+        assert_eq!(effective_level(&schema, &panel), "advanced", "{panel}");
+        for field in ["by", "extra", "extra_by", "floor", "top_k"] {
+            let path = format!("{panel}.{field}");
+            assert_eq!(effective_level(&schema, &path), "expert", "{path}");
+        }
+    }
+}
