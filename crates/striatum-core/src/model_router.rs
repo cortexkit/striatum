@@ -681,7 +681,10 @@ impl NoRouteError {
 
     fn append_recovery(&self, message: &mut String) {
         if let (Some(until), Some(route)) = (self.earliest_reset, &self.earliest_reset_route) {
-            message.push_str(&format!(". Earliest route wall expiry: {route} (until_ms={until:.0}); other fences may remain."));
+            if self.reason != RouteFailureReason::NoAdequateRoute || !message.ends_with('.') {
+                message.push('.');
+            }
+            message.push_str(&format!(" Earliest route wall expiry: {route} (until_ms={until:.0}); other fences may remain."));
         }
     }
 }
@@ -2182,19 +2185,20 @@ fn admit_and_price_shortlist(
             allow_unscored_decisions,
         );
 
+        let adequate_blockers = adequate_blockers(
+            input,
+            config,
+            top_routable,
+            &rejected,
+            allow_unscored_decisions,
+        );
         let message = if refuse_below_bar {
-            let unavailable = rejected
-                .iter()
-                .map(|route| match &route.detail {
-                    Some(detail) => format!("{}: {} ({detail})", route.route_key, route.reason),
-                    None => format!("{}: {}", route.route_key, route.reason),
-                })
-                .collect::<Vec<_>>();
-            format!(
-                "no route clears the adequacy floor ({ADEQUACY_FLOOR:.2}); best candidate {} has adequacy {max_adequacy:.2}; best effort disabled by consumer policy. Unavailable routes: {}",
+            let mut message = format!(
+                "no route clears the adequacy floor ({ADEQUACY_FLOOR:.2}); best candidate {} has adequacy {max_adequacy:.2}; best effort disabled by consumer policy.",
                 best_rejected.as_ref().map_or("unknown", |route| route.route_key.as_str()),
-                if unavailable.is_empty() { "none".into() } else { unavailable.join("; ") },
-            )
+            );
+            append_below_bar_blockers(&mut message, &rejected, &adequate_blockers);
+            message
         } else {
             format!(
                 "no route clears the adequacy floor ({:.2}); best effort adequacy {:.2} is below the sanity band ({:.2})",
@@ -2209,13 +2213,7 @@ fn admit_and_price_shortlist(
                 RouteFailureReason::AllRoutesInadequate
             },
             message,
-            adequate_blockers: adequate_blockers(
-                input,
-                config,
-                top_routable,
-                &rejected,
-                allow_unscored_decisions,
-            ),
+            adequate_blockers,
             rejected,
             requirements: Some(requirements),
             best_rejected,
@@ -2872,6 +2870,59 @@ pub fn evaluate_model_route_with_concurrency(
                 floor: ADEQUACY_FLOOR,
             }),
     })
+}
+
+fn append_below_bar_blockers(
+    message: &mut String,
+    rejected: &[RejectedRoute],
+    adequate_blockers: &BTreeMap<String, Option<f64>>,
+) {
+    let mut adequate = Vec::new();
+    let mut other_counts = HashMap::new();
+    for route in rejected {
+        if adequate_blockers.contains_key(&route.route_key) {
+            adequate.push(adequate_blocker_label(route));
+        } else {
+            *other_counts.entry(route.reason.as_str()).or_insert(0) += 1;
+        }
+    }
+    if !adequate.is_empty() {
+        message.push_str(" Adequate routes blocked: ");
+        message.push_str(&adequate.join("; "));
+        message.push('.');
+    }
+    let mut counts: Vec<_> = other_counts.into_iter().collect();
+    counts.sort_unstable_by_key(|&(reason, count)| (std::cmp::Reverse(count), reason));
+    message.push_str(" Other unavailable routes: ");
+    if counts.is_empty() {
+        message.push_str("none");
+    } else {
+        let labels: Vec<_> = counts
+            .into_iter()
+            .map(|(reason, count)| format!("{count} {reason}"))
+            .collect();
+        message.push_str(&labels.join(", "));
+    }
+    message.push('.');
+}
+
+fn adequate_blocker_label(route: &RejectedRoute) -> String {
+    let label = format!("{}: {}", route.route_key, route.reason);
+    let Some(detail) = &route.detail else {
+        return label;
+    };
+    if route.reason != "subscription_reserve" {
+        return format!("{label} ({detail})");
+    }
+
+    #[derive(serde::Deserialize)]
+    struct ReserveDetail {
+        rule: String,
+    }
+    match serde_json::from_str::<ReserveDetail>(detail) {
+        Ok(detail) => format!("{label} ({})", detail.rule),
+        Err(_) => label,
+    }
 }
 
 fn adequate_blockers(
