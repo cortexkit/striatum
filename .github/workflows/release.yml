@@ -15,8 +15,10 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  # Set to the oldest public core that accepts Striatum's registration.
-  STRIATUM_REQUIRES_CORE: ''
+  # The oldest public core that accepts Striatum's registration: 0.24.99 is the
+  # first core whose daemon (0.58) accepts settings hints, and every alpha
+  # module is tested against it.
+  STRIATUM_REQUIRES_CORE: '0.24.99'
 
 jobs:
   verify:
