@@ -228,3 +228,113 @@ fn quota_cooldown_refusal_lists_adequate_causes_first_and_keeps_alphabetical_tie
         "{message}"
     );
 }
+
+#[test]
+fn below_bar_refusal_names_adequate_blockers_before_unavailable_counts() {
+    let rated = |provider: &str, model: &str, elo| {
+        fact(FactBuilder {
+            provider_id: provider.into(),
+            model_id: model.into(),
+            scores: scores(elo, 1700.0, 80.0),
+            ..Default::default()
+        })
+    };
+    let mut facts: Vec<_> = (0..267)
+        .map(|i| retired_route(&format!("retired-{i}")))
+        .collect();
+    facts.extend((0..234).map(|i| rated("fenced", &format!("model-{i}"), 900.0)));
+    facts.extend([
+        rated("anthropic", "claude-opus-5-5", 1700.0),
+        rated("openai", "strong", 1705.0),
+        rated("openai", "weak", 900.0),
+        rated("opencode-go", "muse-spark-1.3-contributor", 1275.0),
+        rated("p", "offline", 900.0),
+    ]);
+    let snapshot = ModelRouteStateSnapshot {
+        by_capacity: HashMap::from([(
+            make_capacity_key("anthropic", "claude-opus-5-5"),
+            RouteRuntimeState {
+                subscription_pool: Some(std::sync::Arc::new(
+                    striatum_core::subscription::SubscriptionPool {
+                        provider: "anthropic".into(),
+                        keep_free_percent: 30.0,
+                        plans: vec![subscription_plan("max_20x", 200.0, &[75.0, 81.0])],
+                        ..Default::default()
+                    },
+                )),
+                ..Default::default()
+            },
+        )]),
+        ..Default::default()
+    };
+    let mut selection = input(
+        facts,
+        req(80.0, 0.0),
+        Extra {
+            runtime_snapshot: Some(snapshot),
+            is_subscription_route: Some(Box::new(|route| route.fact.provider_id == "anthropic")),
+            ..Default::default()
+        },
+    );
+    selection.available_models.remove("p/offline");
+    selection.exclude_route_keys = vec!["openai".into()];
+    selection.operator_exclude_keys = vec!["fenced".into()];
+    let error = select_model_route_with_config(
+        selection,
+        &RoutingConfig {
+            allow_best_effort: false,
+            ..DEFAULT_ROUTING_CONFIG
+        },
+    )
+    .unwrap_err();
+
+    assert_eq!(error.reason, RouteFailureReason::NoAdequateRoute);
+    let message = error.refusal_message();
+    let (opening, blockers) = message
+        .split_once(" Adequate routes blocked: ")
+        .unwrap_or_else(|| {
+            let prefix: String = message.chars().take(240).collect();
+            panic!("missing adequate blockers: {prefix}");
+        });
+    assert_eq!(
+        opening,
+        "no route clears the adequacy floor (0.95); best candidate opencode-go/muse-spark-1.3-contributor has adequacy 0.81; best effort disabled by consumer policy."
+    );
+    assert_eq!(
+        blockers,
+        concat!(
+            "openai/strong: excluded; anthropic/claude-opus-5-5: subscription_reserve ",
+            "(workers may spend only live quota above the per-account keep-free margin; subscription_reserve means no account has quota above that margin). ",
+            "Other unavailable routes: 267 decommissioned, 234 excluded_by_operator, 1 excluded, 1 not_available."
+        )
+    );
+}
+
+#[test]
+fn below_bar_refusal_summarizes_unavailable_routes_without_adequate_blockers() {
+    let facts = vec![
+        current_route("high-elo"),
+        ModelFact {
+            scores: scores(750.0, 280.0, 1.0),
+            ..current_route("high-eq")
+        },
+        retired_route("retired"),
+    ];
+    let error = select_model_route_with_config(
+        input(facts, req(100.0, 100.0), Extra::default()),
+        &RoutingConfig {
+            allow_best_effort: false,
+            ..DEFAULT_ROUTING_CONFIG
+        },
+    )
+    .unwrap_err();
+
+    assert_eq!(error.reason, RouteFailureReason::NoAdequateRoute);
+    assert!(!error.message.contains("Adequate routes blocked:"));
+    assert!(
+        error
+            .message
+            .ends_with("consumer policy. Other unavailable routes: 1 decommissioned."),
+        "{error}"
+    );
+}
