@@ -2658,9 +2658,9 @@ async fn selects_on_an_unchanged_settings_snapshot_share_one_consumer_registry()
 #[test]
 fn stopped_catalog_entries_are_skipped_without_the_unverified_warning() {
     // The daemon lists installed modules that aren't running, with what they
-    // last declared and no attestation. Such a module is absent, so routing
-    // must not warn that it ignored an unverified entry. A running entry
-    // without attestation still warns.
+    // last declared but not `nonce_verified`. Such a module is absent, so
+    // routing must not warn that it ignored an unverified entry. A running
+    // entry that isn't `nonce_verified` still warns.
     let declaration = |module: &str| json!({"routing/v1": {"consumers": [{"name": module}]}});
     crate::take_operator_warnings();
     consumers::replace_catalog(&json!([
@@ -2683,6 +2683,6 @@ fn stopped_catalog_entries_are_skipped_without_the_unverified_warning() {
             .iter()
             .any(|line| line.contains("ignored unverified catalog entry")
                 && line.contains("unverified-consumer-owner")),
-        "a running entry without attestation still warns: {warnings:?}"
+        "a running entry that isn't nonce_verified still warns: {warnings:?}"
     );
 }
