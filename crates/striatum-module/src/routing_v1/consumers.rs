@@ -231,6 +231,12 @@ impl Catalog {
     pub(crate) fn from_catalog(modules: &Value) -> Self {
         let mut catalog = Self::default();
         for entry in modules.as_array().into_iter().flatten() {
+            // A stopped or restarting module stays listed with what it last
+            // declared but no attestation. It is absent, not untrusted, so it
+            // is skipped without the unverified-entry warning below.
+            if !super::runners::catalog_entry_present(entry) {
+                continue;
+            }
             if entry.get("nonce_verified").and_then(Value::as_bool) != Some(true) {
                 if entry
                     .get("role_declarations")

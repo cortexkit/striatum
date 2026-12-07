@@ -2654,3 +2654,35 @@ async fn selects_on_an_unchanged_settings_snapshot_share_one_consumer_registry()
         "a new settings snapshot builds the registry once"
     );
 }
+
+#[test]
+fn stopped_catalog_entries_are_skipped_without_the_unverified_warning() {
+    // The daemon lists installed modules that aren't running, with what they
+    // last declared and no attestation. Such a module is absent, so routing
+    // must not warn that it ignored an unverified entry. A running entry
+    // without attestation still warns.
+    let declaration = |module: &str| json!({"routing/v1": {"consumers": [{"name": module}]}});
+    crate::take_operator_warnings();
+    consumers::replace_catalog(&json!([
+        {"module_id": "stopped-consumer-owner", "state": "stopped",
+         "role_declarations": declaration("stopped-consumer-owner")},
+        {"module_id": "restarting-consumer-owner", "state": "restarting",
+         "role_declarations": declaration("restarting-consumer-owner")},
+        {"module_id": "unverified-consumer-owner",
+         "role_declarations": declaration("unverified-consumer-owner")}
+    ]));
+    let warnings = crate::take_operator_warnings();
+    for module in ["stopped-consumer-owner", "restarting-consumer-owner"] {
+        assert!(
+            !warnings.iter().any(|line| line.contains(module)),
+            "{module} is not running, so it is absent, not unverified: {warnings:?}"
+        );
+    }
+    assert!(
+        warnings
+            .iter()
+            .any(|line| line.contains("ignored unverified catalog entry")
+                && line.contains("unverified-consumer-owner")),
+        "a running entry without attestation still warns: {warnings:?}"
+    );
+}
