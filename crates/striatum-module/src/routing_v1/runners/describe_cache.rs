@@ -45,6 +45,7 @@ impl DescribeCache {
             .as_array()
             .into_iter()
             .flatten()
+            .filter(|entry| super::catalog_entry_present(entry))
             .filter_map(|entry| entry["module_id"].as_str())
             .collect();
         credentials.runner_retained_declarations.clear();
@@ -639,6 +640,131 @@ mod tests {
         assert!(lines[0].contains("cause=retained_describe_miss"));
         assert!(lines[1].contains("cause=cleared_describe_withdrawal"));
         assert!(lines.iter().all(|line| line.contains("runner-a")));
+    }
+
+    fn running_modules() -> Value {
+        let mut modules = declared_modules();
+        modules[0]["state"] = json!("running");
+        modules[0]["incarnation"] = json!("daemon-a");
+        modules[0]["spawn"] = json!(7);
+        modules
+    }
+
+    fn non_running_modules(state: &str) -> Value {
+        // A module that is not running keeps what it last declared but loses
+        // every attestation of a live spawn: no verification, no incarnation,
+        // no spawn digest.
+        let mut modules = declared_modules();
+        modules[0].as_object_mut().unwrap().remove("nonce_verified");
+        modules[0].as_object_mut().unwrap().remove("incarnation");
+        modules[0].as_object_mut().unwrap().remove("spawn");
+        modules[0]["state"] = json!(state);
+        modules
+    }
+
+    #[test]
+    fn restarting_catalog_entry_retains_declaration_like_a_gap() {
+        let (mut cache, mut credentials, policies, _) = setup();
+        let running = running_modules();
+        cache.catalog(&running, &policies, &mut credentials, 0);
+        cache.reply("runner-a", Some(&describe()), &mut credentials, 0);
+        let declaration = credentials.runner_declarations["runner-a"].clone();
+        crate::take_operator_warnings();
+        cache.catalog(
+            &non_running_modules("restarting"),
+            &policies,
+            &mut credentials,
+            1,
+        );
+        assert_eq!(
+            credentials.runner_declarations.get("runner-a"),
+            Some(&declaration),
+            "a restarting entry must keep the last good declaration like a gap"
+        );
+        assert!(credentials
+            .runner_retained_declarations
+            .contains("runner-a"));
+        assert!(credentials.runner_service_tiers.contains_key("runner-a"));
+        assert_eq!(
+            credentials.runner_describe_observed.get("runner-a"),
+            Some(&0)
+        );
+        assert_eq!(
+            super::super::enrollment::policies_at(&policies, &credentials, 1).len(),
+            1
+        );
+        // The restarting entry behaves exactly like the module vanishing.
+        let (mut gap_cache, mut gap_credentials, _, _) = setup();
+        gap_cache.catalog(&running, &policies, &mut gap_credentials, 0);
+        gap_cache.reply("runner-a", Some(&describe()), &mut gap_credentials, 0);
+        gap_cache.catalog(&json!([]), &policies, &mut gap_credentials, 1);
+        assert_eq!(
+            credentials.runner_declarations, gap_credentials.runner_declarations,
+            "restarting must retain the same declaration as an absent entry"
+        );
+        assert_eq!(
+            credentials.runner_retained_declarations,
+            gap_credentials.runner_retained_declarations
+        );
+        let warnings = crate::take_operator_warnings();
+        assert!(
+            !warnings
+                .iter()
+                .any(|line| line.contains("auto-enrollment left") && line.contains("runner-a")),
+            "a retained restart must not warn that auto-enrollment left: {warnings:?}"
+        );
+    }
+
+    #[test]
+    fn stopped_catalog_entry_is_never_enrolled_connected_or_classified() {
+        let mut cache = DescribeCache::default();
+        let mut credentials = BrocaCredentials::default();
+        let policies: Vec<RunnerPolicy> = Vec::new();
+        let stopped = json!([{"module_id":"stopped-runner","state":"stopped",
+            "role_declarations":{"routing/v1":{"runner":{"harnesses":["stopped-runner"]}}},
+            "capabilities":{"provides":["classifier/v1"]}}]);
+        let connected = cache.catalog(&stopped, &policies, &mut credentials, 0);
+        assert!(!connected.contains("stopped-runner"));
+        assert!(!credentials
+            .runner_declarations
+            .contains_key("stopped-runner"));
+        assert!(!credentials
+            .runner_describe_connected
+            .contains("stopped-runner"));
+        assert!(!credentials
+            .catalog_enrolled_runners
+            .contains_key("stopped-runner"));
+        assert!(super::super::enrollment::policies_at(&policies, &credentials, 0).is_empty());
+        let mut classifiers = crate::routing_v1::classifier::DescribeCache::default();
+        let modules = classifiers.catalog(&stopped, &mut credentials, 0);
+        assert!(!modules.contains("stopped-runner"));
+    }
+
+    #[test]
+    fn unknown_catalog_state_behaves_like_not_running() {
+        let (mut cache, mut credentials, policies, _) = setup();
+        cache.catalog(&running_modules(), &policies, &mut credentials, 0);
+        cache.reply("runner-a", Some(&describe()), &mut credentials, 0);
+        let declaration = credentials.runner_declarations["runner-a"].clone();
+        cache.catalog(
+            &non_running_modules("hibernating"),
+            &policies,
+            &mut credentials,
+            1,
+        );
+        assert_eq!(
+            credentials.runner_declarations.get("runner-a"),
+            Some(&declaration),
+            "an unknown state must keep the last good declaration like a gap"
+        );
+        assert!(credentials
+            .runner_retained_declarations
+            .contains("runner-a"));
+        assert!(credentials.runner_service_tiers.contains_key("runner-a"));
+        assert_eq!(
+            super::super::enrollment::policies_at(&policies, &credentials, 1).len(),
+            1
+        );
     }
 
     #[test]

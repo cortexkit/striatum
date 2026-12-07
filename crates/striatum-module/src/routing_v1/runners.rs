@@ -931,6 +931,17 @@ fn catalog_entry_verified(entry: &serde_json::Value) -> bool {
     entry["nonce_verified"] == true || entry["first_party"] == true
 }
 
+fn catalog_entry_present(entry: &serde_json::Value) -> bool {
+    // The catalog lists every installed module, including ones that are not
+    // running. Only a running entry counts as present for retention: an
+    // absent state comes from an older daemon that lists running modules
+    // only, while any other state means the module is not running and must
+    // be treated exactly like an absent entry.
+    entry
+        .get("state")
+        .is_none_or(|state| state.as_str() == Some("running"))
+}
+
 /// Read the current trusted declarations. DescribeCache retains absent configured
 /// runners briefly; a present row that loses trust or withdraws facts is not retained.
 pub(crate) fn declarations_from_catalog(
