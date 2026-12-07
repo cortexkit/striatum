@@ -56,6 +56,7 @@ mod continuation_tests;
 mod first_release_pending_tests;
 #[path = "media_conformance.rs"]
 mod media_conformance;
+mod pinned_platform_key_tests;
 mod project_runner_tests;
 mod quota_binding_tests;
 mod runner_enrollment_tests;
@@ -96,12 +97,16 @@ impl Harness {
     }
 
     pub(super) fn new_at_version(label: &str, version: Option<u32>) -> Arc<Self> {
-        Self::new_with_template(label, version, None)
+        Self::new_with_template(label, version, None, true)
+    }
+
+    fn without_settings(label: &str) -> Arc<Self> {
+        Self::new_with_template(label, None, None, false)
     }
 
     /// Copy a migrated scratch database, but start with fresh in-process state.
     pub(super) fn from_template(label: &str, template: &std::path::Path) -> Arc<Self> {
-        Self::new_with_template(label, None, Some(template))
+        Self::new_with_template(label, None, Some(template), true)
     }
 
     fn new_kit(label: &str) -> Arc<Self> {
@@ -132,6 +137,7 @@ impl Harness {
         label: &str,
         version: Option<u32>,
         template: Option<&std::path::Path>,
+        write_settings: bool,
     ) -> Arc<Self> {
         super::consumers::replace_catalog(&json!([]));
         // Windows may reuse a PID while a previous test's scratch still exists.
@@ -196,11 +202,13 @@ impl Harness {
             dir,
             _scratch: scratch,
         });
-        harness.edit_config(|config| {
-            for policy in config["consumers"].as_object_mut().unwrap().values_mut() {
-                policy["owner"] = json!(fixture::CONSUMER.trim_start_matches("reserved:"));
-            }
-        });
+        if write_settings {
+            harness.edit_config(|config| {
+                for policy in config["consumers"].as_object_mut().unwrap().values_mut() {
+                    policy["owner"] = json!(fixture::CONSUMER.trim_start_matches("reserved:"));
+                }
+            });
+        }
         // The allocator reads the process-wide account state the module's
         // vault and quota loops keep; a fresh harness starts it empty.
         *crate::ACCOUNT_QUOTA

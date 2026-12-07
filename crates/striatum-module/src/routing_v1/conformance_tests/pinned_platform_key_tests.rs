@@ -1,0 +1,246 @@
+use cortexkit_claustrum_client::{ListedCredential, ScopedCredentialListing};
+
+use super::*;
+use crate::routing_v1::{consumers, runners::DescribeCache};
+
+const MODEL: &str = "gpt-6-luna";
+const PLATFORM: &str = "openai-platform";
+const KEY: &str = "apikey:openai";
+
+#[tokio::test]
+async fn absent_settings_selects_and_admits_pinned_openai_platform_key() {
+    let harness = bench_fixture("pinned-platform-key");
+    assert!(harness.store().get_facts().unwrap().is_empty());
+    publish_openai_plane(&harness);
+    load_catalog(&harness, &catalog());
+
+    let bench = harness.bind(reserved("ck-bench"), None).await;
+    let broca = harness.bind(reserved("broca"), None).await;
+    let (type_bare, bare) = broca
+        .call(
+            "route.account_for",
+            &json!({
+                "provider":PLATFORM, "model":MODEL,
+                "conversation_key":"bench-direct", "admission_id":"bench-direct",
+            }),
+        )
+        .await;
+    println!("model runner direct admission ({type_bare:?}): {bare}");
+
+    let (ty, reply) = bench.call("route.select", &select_pin()).await;
+    println!("benchmark platform pin ({ty:?}): {reply}");
+    assert_eq!(ty, FrameType::Response, "{reply}");
+    let selected = &reply["result"];
+    assert_eq!(
+        selected["route"],
+        json!({"provider":PLATFORM,"model":MODEL})
+    );
+    assert_eq!(selected["runner"]["module"], "broca");
+    assert_eq!(selected["runner"]["harness"], "broca");
+    assert!(selected["decision_id"].is_string(), "{reply}");
+    assert_eq!(type_bare, FrameType::Response, "{bare}");
+    assert_eq!(bare["result"]["account"]["credential_id"], KEY);
+
+    let (ty, admitted) = broca
+        .call(
+            "route.account_for",
+            &json!({
+                "provider":PLATFORM, "model":MODEL, "decision_id":selected["decision_id"],
+                "conversation_key":"bench", "admission_id":"bench-admission",
+            }),
+        )
+        .await;
+    println!("model runner selected admission ({ty:?}): {admitted}");
+    assert_eq!(ty, FrameType::Response, "{admitted}");
+    assert_eq!(admitted["result"]["account"]["credential_id"], KEY);
+
+    let (ty, unpinned) = bench
+        .call(
+            "route.select",
+            &json!({
+                "consumer":"ck-bench", "requirements":{"iq":0}, "detail":true,
+            }),
+        )
+        .await;
+    assert_eq!(
+        ty,
+        FrameType::Error,
+        "an unpinned request must not spend API credits: {unpinned}"
+    );
+    assert!(
+        !harness.config_path_for_test().exists(),
+        "routing must not create settings for a pin"
+    );
+}
+
+#[tokio::test]
+async fn absent_settings_pin_refusal_names_missing_catalog_row() {
+    let harness = bench_fixture("pinned-platform-key-no-model");
+    let mut empty = catalog();
+    empty["models"] = json!({});
+    empty["login_methods"] = json!([]);
+    load_catalog(&harness, &empty);
+    let bench = harness.bind(reserved("ck-bench"), None).await;
+    let (ty, reply) = bench.call("route.select", &select_pin()).await;
+    assert_eq!(ty, FrameType::Error, "{reply}");
+    assert_eq!(reply["code"], "no_route", "{reply}");
+    assert_eq!(reply["detail"]["reason"], "missing_capability", "{reply}");
+    assert_eq!(
+        reply["detail"]["catalog"],
+        json!({
+            "pin":format!("{PLATFORM}/{MODEL}"), "reason":"no_eligible_catalog_row",
+        })
+    );
+}
+
+#[test]
+fn platform_key_catalog_refresh_preserves_existing_provider_discovery() {
+    let harness = bench_fixture("existing-platform-key-catalog");
+    let mut snapshot = catalog();
+    let original = format!("openai/{MODEL}");
+    let initial =
+        crate::fusiform_catalog::decode_catalog_get(snapshot.to_string().as_bytes()).unwrap();
+    crate::fusiform_catalog::apply_mapped_catalog(harness.store(), &initial, None, Some("openai"))
+        .unwrap();
+
+    snapshot["catalog_version"] = json!(2);
+    snapshot["models"]["openai/next-model"] = snapshot["models"][&original].clone();
+    snapshot["models"]["unrelated/next-model"] = snapshot["models"][&original].clone();
+    load_catalog(&harness, &snapshot);
+    let stored: BTreeSet<_> = harness
+        .store()
+        .get_facts()
+        .unwrap()
+        .iter()
+        .map(|fact| striatum_core::fact_to_route(fact).route_key)
+        .collect();
+    assert_eq!(stored, [original, "openai/next-model".into()].into());
+}
+
+#[test]
+fn platform_key_uses_catalog_target_for_first_billing_plane() {
+    let harness = bench_fixture("first-platform-key-billing-plane");
+    assert!(harness.store().get_facts().unwrap().is_empty());
+    let snapshot =
+        crate::fusiform_catalog::decode_catalog_get(catalog().to_string().as_bytes()).unwrap();
+    let shared = harness.credentials();
+    let credentials = shared.lock().unwrap();
+    assert_eq!(
+        credentials.plane_keys_for_catalog(&snapshot),
+        [("openai".into(), "apikey".into())].into(),
+    );
+}
+
+fn select_pin() -> Value {
+    json!({
+        "consumer":"ck-bench", "requirements":{"iq":0},
+        "pin":format!("{PLATFORM}/{MODEL}"), "detail":true,
+    })
+}
+
+fn bench_fixture(label: &str) -> Arc<Harness> {
+    let harness = Harness::without_settings(label);
+    assert!(!harness.config_path_for_test().exists());
+    let config = harness.operator_config();
+    assert!(config.v1_runners().is_empty());
+    assert!(config.v1_consumers().is_empty());
+    let listing = ScopedCredentialListing {
+        view: "bench-vault".into(),
+        credentials: vec![ListedCredential {
+            id: KEY.into(),
+            credential_type: "apikey".into(),
+            auth_method: Some("apikey".into()),
+            categories: vec!["llm-provider".into(), "media-provider".into()],
+            provider_ids: vec![PLATFORM.into()],
+            serves: vec!["openai".into()],
+            state: "active".into(),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let now = crate::now_ms();
+    let quota = crate::ACCOUNT_QUOTA.get().unwrap();
+    crate::account_quota::apply_roster_listing(&mut quota.lock().unwrap(), &listing, now as i64);
+    let shared = harness.credentials();
+    let mut credentials = shared.lock().unwrap();
+    credentials.apply_listing(&listing, now);
+    install_broca(&mut credentials, now);
+    harness
+}
+
+fn catalog() -> Value {
+    let model_key = format!("openai/{MODEL}");
+    let input = json!({"state":"priced","currency":"USD","units":5,"exponent":0});
+    let output = json!({"state":"priced","currency":"USD","units":30,"exponent":0});
+    json!({
+        "catalog_version":1, "resolved_at_ms":crate::now_ms(),
+        "quality_scores":{"graded_by":"operator", "graded_at_ms":crate::now_ms()},
+        "login_methods":[{"model":model_key,"auth_methods":["apikey","chatgpt"]}],
+        "models":{(&model_key):{
+            "existence":"present", "model.type":"chat",
+            "quality.elo":1800, "quality.eq":1700,
+            "capability.tool_call":true, "capability.structured_output":true,
+            "capability.reasoning_options":[{"type":"effort","values":["low","high"]}],
+            "limit.context":1_050_000, "limit.output":128_000,
+            "wire.family":"openai.responses", "wire.api":"https://api.openai.com/v1/responses",
+            "rate.input":input, "rate.output":output,
+        }},
+    })
+}
+
+fn load_catalog(harness: &Harness, catalog: &Value) {
+    let snapshot =
+        crate::fusiform_catalog::decode_catalog_get(catalog.to_string().as_bytes()).unwrap();
+    let shared = harness.credentials();
+    crate::fusiform_catalog::apply_mapped_catalog(harness.store(), &snapshot, Some(&shared), None)
+        .unwrap();
+    crate::account_quota::refresh_serving_methods(
+        crate::ACCOUNT_QUOTA.get().unwrap(),
+        harness.store(),
+        &shared,
+        &harness.config_path_for_test(),
+    );
+}
+
+fn publish_openai_plane(harness: &Harness) {
+    let model_key = format!("openai/{MODEL}");
+    let catalog = catalog();
+    let plane = json!({
+        "plane":{"provider_id":"openai", "auth_method":"apikey", "kind":"upstream"},
+        "models":{(&model_key):catalog["models"][&model_key]},
+    });
+    let shared = harness.credentials();
+    let mut credentials = shared.lock().unwrap();
+    let billing = credentials
+        .billing_catalog
+        .clone()
+        .with_test_plane(plane.to_string().as_bytes());
+    credentials.publish_billing_catalog(billing);
+}
+
+fn install_broca(credentials: &mut BrocaCredentials, now: u64) {
+    let hello: Value = serde_json::from_slice(include_bytes!(
+        "../../../fixtures/broca-one-harness-1203/hello-routing-slot.json"
+    ))
+    .unwrap();
+    let modules = json!([
+        {"module_id":"broca", "nonce_verified":true, "incarnation":"daemon-a", "spawn":7,
+            "role_declarations":{"routing/v1":hello}},
+        {"module_id":"ck-bench", "nonce_verified":true,
+            "role_declarations":{"routing/v1":{"consumers":[{"name":"ck-bench"}]}}}
+    ]);
+    consumers::replace_catalog(&modules);
+    let mut cache = DescribeCache::default();
+    let connected = cache.catalog(&modules, &[], credentials, now as i64);
+    assert!(connected.contains("broca"), "{connected:?}");
+    let describe = serde_json::from_slice(include_bytes!(
+        "../../../fixtures/broca-one-harness-1203/role-describe.json"
+    ))
+    .unwrap();
+    let serves = serde_json::from_slice(include_bytes!(
+        "../../../fixtures/broca-one-harness-1203/role-describe-serves.json"
+    ))
+    .unwrap();
+    assert!(!cache.reply("broca", Some(&describe), credentials, now as i64));
+    assert!(cache.reply("broca", Some(&serves), credentials, now as i64));
+}

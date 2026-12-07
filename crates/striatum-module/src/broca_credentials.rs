@@ -1172,6 +1172,30 @@ impl CredentialData {
     }
 
     pub(crate) fn plane_keys(&self) -> BTreeSet<(String, String)> {
+        self.plane_keys_with_targets(&BTreeMap::new())
+    }
+
+    pub(crate) fn plane_keys_for_catalog(
+        &self,
+        snapshot: &crate::fusiform_catalog::CatalogSnapshot,
+    ) -> BTreeSet<(String, String)> {
+        let (_, providers) = snapshot.provider_index();
+        let targets = self.catalog_resolution_for_providers(&providers).targets;
+        self.plane_keys_with_targets(&targets)
+    }
+
+    fn plane_keys_with_targets(
+        &self,
+        catalog_targets: &BTreeMap<String, String>,
+    ) -> BTreeSet<(String, String)> {
+        // Billing loads before the incoming catalog's rows have reached the
+        // store and the serving cache, so a new alias may only be known there.
+        let target = |provider: &str| {
+            striatum_core::score_alias::alias_target(&self.priced_targets, provider)
+                .or_else(|| striatum_core::score_alias::alias_target(catalog_targets, provider))
+                .unwrap_or(provider)
+                .to_owned()
+        };
         let mut keys: BTreeSet<_> = self
             .serving
             .iter()
@@ -1179,10 +1203,7 @@ impl CredentialData {
                 // A resolved provider is priced on its catalog provider's plane,
                 // the only one Fusiform knows, under its own credential method.
                 let provider = key.split_once('/')?.0;
-                let provider =
-                    striatum_core::score_alias::alias_target(&self.priced_targets, provider)
-                        .unwrap_or(provider);
-                Some((provider.to_string(), method.auth_method.clone()?))
+                Some((target(provider), method.auth_method.clone()?))
             })
             .collect();
         // Selecting a subscription account can resolve a method that is
@@ -1207,11 +1228,8 @@ impl CredentialData {
                     {
                         continue;
                     }
-                    let provider =
-                        striatum_core::score_alias::alias_target(&self.priced_targets, provider)
-                            .unwrap_or(provider);
                     if let Some(method) = &row.auth_method {
-                        keys.insert((provider.to_string(), method.clone()));
+                        keys.insert((target(provider), method.clone()));
                     }
                 }
             }

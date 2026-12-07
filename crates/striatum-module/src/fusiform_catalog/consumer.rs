@@ -307,7 +307,11 @@ impl CatalogWire for FusiformCatalogConsumer {
             let guard = credentials
                 .lock()
                 .map_err(|_| error("credential cache lock poisoned"))?;
-            (guard.plane_keys(), guard.billing_catalog.clone())
+            let keys = match snapshot.or(guard.catalog_snapshot.as_deref()) {
+                Some(snapshot) => guard.plane_keys_for_catalog(snapshot),
+                None => guard.plane_keys(),
+            };
+            (keys, guard.billing_catalog.clone())
         };
         let mut version_changed = false;
         if let Some(snapshot) = snapshot {

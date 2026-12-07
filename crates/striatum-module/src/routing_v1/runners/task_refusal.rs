@@ -146,7 +146,14 @@ pub(crate) fn empty_reachable(
     }) {
         Refusal::pin_unavailable(pin, PinUnavailableReason::NotAvailable, reset)
     } else {
-        Refusal::no_route(NoRouteReason::MissingCapability, reset)
+        let mut refusal = Refusal::no_route(NoRouteReason::MissingCapability, reset);
+        if let Some(pin) = pin.filter(|_| parsed_pin.is_some() && relevant.is_empty()) {
+            refusal.detail.insert(
+                "catalog".into(),
+                json!({"pin":pin, "reason":"no_eligible_catalog_row"}),
+            );
+        }
+        refusal
     };
     if !rows.is_empty() {
         refusal.detail.insert("runners".into(), json!(rows));
