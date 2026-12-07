@@ -1267,7 +1267,20 @@ pub(crate) fn apply_mapped_catalog(
     explicit_provider: Option<&str>,
 ) -> Result<(), FusiformCatalogError> {
     let mut providers = credentials
-        .and_then(|cache| cache.lock().ok().map(|guard| guard.mapped_providers()))
+        .and_then(|cache| {
+            let guard = cache.lock().ok()?;
+            let mut providers = guard.mapped_providers();
+            // A fresh store has no rows for an alias to borrow. Resolve against
+            // the incoming catalog so the store can discover the target first.
+            let (_, catalog_providers) = snapshot.provider_index();
+            providers.extend(
+                guard
+                    .catalog_resolution_for_providers(&catalog_providers)
+                    .targets
+                    .into_values(),
+            );
+            Some(providers)
+        })
         .unwrap_or_default();
     if let Some(provider) = explicit_provider {
         providers.insert(provider.to_string());
