@@ -931,7 +931,7 @@ fn catalog_entry_verified(entry: &serde_json::Value) -> bool {
     entry["nonce_verified"] == true || entry["first_party"] == true
 }
 
-fn catalog_entry_present(entry: &serde_json::Value) -> bool {
+pub(super) fn catalog_entry_present(entry: &serde_json::Value) -> bool {
     // The catalog lists every installed module, including ones that are not
     // running. Only a running entry counts as present for retention: an
     // absent state comes from an older daemon that lists running modules
