@@ -20,7 +20,7 @@ use crate::routing_v1::{
     engines::MEDIA_KINDS,
 };
 
-const NOW: i64 = 1_750_000_000_000;
+pub(super) const NOW: i64 = 1_750_000_000_000;
 const VOICE: &str = "colliculus.voice_message";
 const DICTATION: &str = "colliculus.dictation_token";
 const VOICE_FRONT: &str = "colliculus.voice_front_token";
@@ -351,10 +351,10 @@ async fn colliculus_5b_voice_excluded_never_substitutes_dictation() {
 }
 
 #[derive(Default)]
-struct Samples(BTreeMap<String, Vec<u8>>);
+pub(super) struct Samples(BTreeMap<String, Vec<u8>>);
 
 impl Samples {
-    async fn capture(
+    pub(super) async fn capture(
         &mut self,
         name: &str,
         harness: &Harness,
@@ -389,7 +389,7 @@ impl Samples {
         value
     }
 
-    async fn capture_method(
+    pub(super) async fn capture_method(
         &mut self,
         name: &str,
         harness: &Harness,
@@ -430,7 +430,7 @@ impl Samples {
         self.verify_set("route-select-media-v1", "UPDATE_ROUTE_SELECT_MEDIA_VECTORS");
     }
 
-    fn verify_set(self, name: &str, update_variable: &str) {
+    pub(super) fn verify_set(self, name: &str, update_variable: &str) {
         let directory = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../test-vectors")
             .join(name);

@@ -31,6 +31,21 @@ pub(super) fn route_principal(channel: u16, epoch: u32) -> String {
         .unwrap_or_else(|| account_selection::principal_label(None))
 }
 
+/// App ids are bound to a route epoch and do not replace the attested principal.
+static ROUTE_OPERATOR_APPS: OnceLock<Mutex<HashMap<u16, (u32, String)>>> = OnceLock::new();
+
+fn route_operator_apps() -> &'static Mutex<HashMap<u16, (u32, String)>> {
+    ROUTE_OPERATOR_APPS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+pub(super) fn route_operator_app(channel: u16, epoch: u32) -> Option<String> {
+    route_operator_apps().lock().ok().and_then(|map| {
+        map.get(&channel)
+            .filter(|(bound, _)| *bound == epoch)
+            .map(|(_, app)| app.clone())
+    })
+}
+
 /// The scope stamp of each bind whose route this module records decisions for,
 /// by channel, reduced to the fields the decision ledger keeps: the Entorhinal
 /// project id and the session folder. `None` for a route opened without a
@@ -120,6 +135,11 @@ pub(super) fn clear_route_epoch(route_epochs: &mut RouteEpochs, channel: u16, ep
     if route_epochs.get(&channel) == Some(&epoch) {
         route_epochs.remove(&channel);
         clear_route_scope(channel, epoch);
+        if let Ok(mut apps) = route_operator_apps().lock() {
+            if apps.get(&channel).is_some_and(|(bound, _)| *bound == epoch) {
+                apps.remove(&channel);
+            }
+        }
         if let Ok(mut principals) = route_principals().lock() {
             if principals
                 .get(&channel)
@@ -428,6 +448,24 @@ pub(super) async fn handle_control_request_with_readiness(
             identity,
             ..
         } => {
+            // The daemon puts optional peer keys beside the bind fields. As
+            // in the SDK, malformed peer keys confer no peer attestation.
+            let operator_app = match serde_json::from_slice::<subc_protocol::peer::RouteBindPeer>(
+                &frame.body,
+            ) {
+                Ok(peer) => peer.operator_app.map(|stamp| stamp.app),
+                Err(error) => {
+                    tracing::warn!(route_channel, epoch, %error, "ignoring malformed route.bind peer keys");
+                    None
+                }
+            };
+            if let Ok(mut map) = route_operator_apps().lock() {
+                if let Some(app) = operator_app {
+                    map.insert(route_channel, (epoch, app));
+                } else {
+                    map.remove(&route_channel);
+                }
+            }
             head_choices::remember_bind(
                 route_channel,
                 epoch,

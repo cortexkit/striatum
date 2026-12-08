@@ -24,6 +24,10 @@ fn engine(model: &str, local: bool) -> Value {
 }
 
 fn setup(engines: Vec<Value>) -> Arc<Harness> {
+    setup_with_selectors(engines, &["callosum"])
+}
+
+fn setup_with_selectors(engines: Vec<Value>, selectors: &[&str]) -> Arc<Harness> {
     let harness = Harness::new("engines");
     harness.edit_config(|config| {
         config["consumers"] = json!({"colliculus":{"owner":"colliculus","pay_per_token":true,"context_tokens":999999}});
@@ -31,7 +35,7 @@ fn setup(engines: Vec<Value>) -> Arc<Harness> {
     super::consumers::replace_catalog(&json!([
         {"module_id":"colliculus","nonce_verified":true,"role_declarations":{
             "media-provider/v1":{"engines":engines},
-            "routing/v1":{"consumers":[{"name":"colliculus.voice_message","selectors":["callosum"]}]}
+            "routing/v1":{"consumers":[{"name":"colliculus.voice_message","selectors":selectors}]}
         }}
     ]));
     harness.set_credentials(media_credentials(vec![key("opaque-media")]));

@@ -611,8 +611,14 @@ impl Registry {
             if caller
                 .attested_module()
                 .is_some_and(|module| module == owner)
-                || caller.attested_module().is_some_and(|module| {
-                    selectors.is_some_and(|selectors| selectors.iter().any(|id| id == module))
+                || selectors.is_some_and(|selectors| {
+                    selectors.iter().any(|selector| {
+                        if let Some(app) = selector.strip_prefix("operator_app:") {
+                            caller.operator_app.as_deref() == Some(app)
+                        } else {
+                            caller.attested_module() == Some(selector.as_str())
+                        }
+                    })
                 })
                 || caller.scope_authority.as_ref().is_some_and(|scope| {
                     scope.owner_authorized

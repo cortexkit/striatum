@@ -1019,8 +1019,7 @@ fn phone_declarations() -> subc_protocol::provider_declarations::ProviderDeclara
 /// schema and is the sole writer for its provider and route cooldown state.
 pub(crate) fn manifest(module_id: &str) -> ModuleManifest {
     // `ModuleManifest` is `#[non_exhaustive]`, so this module constructs it
-    // with the builder. It provides the routing/v1, scope-workdir and
-    // flow-scopes capabilities and requires none.
+    // with the builder.
     // Build provenance comes from the module's build script.
     ModuleManifest::builder(module_id, env!("CARGO_PKG_VERSION"))
         // The name `ck`, the desktop app and the phone show for this module.
@@ -1061,11 +1060,14 @@ pub(crate) fn manifest(module_id: &str) -> ModuleManifest {
         // and Basal checks the declared flow operations at install. Routing
         // also refuses every op outside the same allowlist on a flow-scoped
         // route (see `diagnostics_findings::flow_route_refusal`).
+        // `operator-app/v1` lets consumer selectors use the app id stamped
+        // by the daemon without treating the app as a reserved module.
         .capabilities(Some(subc_protocol::manifest::CapabilityDeclarations {
             provides: vec![
                 routing_v1::PROVIDES.to_string(),
                 subc_protocol::scope::SCOPE_WORKDIR_CAPABILITY.to_string(),
                 subc_protocol::scope::FLOW_SCOPES_CAPABILITY.to_string(),
+                subc_protocol::peer::OPERATOR_APP_CAPABILITY.to_string(),
             ],
             requires: Vec::new(),
             must_never_reach: Vec::new(),
