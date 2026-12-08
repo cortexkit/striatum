@@ -447,7 +447,14 @@ pub fn handle(method: &str, body: &[u8], ctx: &PoolCtx<'_>) -> Result<Value, Poo
                     ))
                 }
             };
-            crate::account_writer::pool_wall(
+            let fingerprint = if kind == PoolWallKind::Billing {
+                ctx.credentials.lock().ok().and_then(|credentials| {
+                    credentials.pool_billing_fingerprint(&params.credential_id)
+                })
+            } else {
+                None
+            };
+            crate::account_writer::pool_wall_with_listing(
                 ctx.store,
                 &params.provider,
                 &params.credential_id,
@@ -455,6 +462,7 @@ pub fn handle(method: &str, body: &[u8], ctx: &PoolCtx<'_>) -> Result<Value, Poo
                 params.until_ms,
                 params.reason.as_deref().unwrap_or(&params.kind),
                 ctx.now_ms,
+                fingerprint.as_deref(),
             )
             .map_err(|error| refusal("store_error", format!("key pool: {error}")))?;
             Ok(json!({"ok": true}))

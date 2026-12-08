@@ -61,10 +61,32 @@ pub enum PoolAcquireOutcome {
 /// What a key wall records.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PoolWallKind {
-    /// Out of credit (`billing_exhausted`): held until a bounded re-probe time.
+    /// Out of credit (`billing_exhausted`): held until the listing changes or a bounded re-probe.
     Billing,
     /// A 429 ended a run: held until the provider's retry-after.
     RateLimited,
+}
+
+/// A billing wall and the vault listing on which it was observed.
+pub struct PoolBillingWall {
+    pub credential_id: String,
+    pub listing_fingerprint: Option<String>,
+    pub(crate) origin_key: String,
+    pub(crate) evidence: String,
+}
+
+impl PoolBillingWall {
+    pub(crate) fn from_block(row: &crate::block_storage::StoredBlock) -> Option<Self> {
+        if row.block.kind != "pool_billing" || !row.source_present || row.cleared_at.is_some() {
+            return None;
+        }
+        Some(Self {
+            credential_id: row.block.scope.credential_id.clone()?,
+            listing_fingerprint: row.listing_fingerprint.clone(),
+            origin_key: row.block.origin_key.clone(),
+            evidence: row.block.evidence.clone(),
+        })
+    }
 }
 
 fn lease_id(now_ms: i64) -> String {
@@ -363,11 +385,42 @@ impl SqliteRouteStateStore {
         reason: &str,
         now_ms: i64,
     ) -> RouteStateResult<()> {
+        self.pool_wall_with_listing(
+            provider,
+            credential_id,
+            kind,
+            until_ms,
+            reason,
+            now_ms,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn pool_wall_with_listing(
+        &self,
+        provider: &str,
+        credential_id: &str,
+        kind: PoolWallKind,
+        until_ms: i64,
+        reason: &str,
+        now_ms: i64,
+        fingerprint: Option<&str>,
+    ) -> RouteStateResult<()> {
         let provider = provider.to_owned();
         let credential_id = credential_id.to_owned();
         let reason = reason.to_owned();
+        let fingerprint = fingerprint.map(str::to_owned);
         self.account_command(crate::AccountCommandKind::Maintenance, move |tx| {
-            tx.pool_wall(&provider, &credential_id, kind, until_ms, &reason, now_ms)
+            tx.pool_wall_with_listing(
+                &provider,
+                &credential_id,
+                kind,
+                until_ms,
+                &reason,
+                now_ms,
+                fingerprint.as_deref(),
+            )
         })
     }
 
@@ -534,6 +587,28 @@ impl crate::AccountTx<'_> {
         reason: &str,
         now_ms: i64,
     ) -> RouteStateResult<()> {
+        self.pool_wall_with_listing(
+            provider,
+            credential_id,
+            kind,
+            until_ms,
+            reason,
+            now_ms,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn pool_wall_with_listing(
+        &self,
+        provider: &str,
+        credential_id: &str,
+        kind: PoolWallKind,
+        until_ms: i64,
+        reason: &str,
+        now_ms: i64,
+        fingerprint: Option<&str>,
+    ) -> RouteStateResult<()> {
         #[cfg(any(test, feature = "test-support"))]
         let _writer_entry = crate::writer_entry_trace::enter("account_tx::key_pool::pool_wall");
         let until_ms = until_ms
@@ -573,9 +648,56 @@ impl crate::AccountTx<'_> {
             row.deadline = Some(crate::block_storage::Deadline::Integer(until_ms));
             row.reason = Some(reason.into());
             row.observed_at = Some(now_ms);
+            if kind == PoolWallKind::Billing {
+                row.listing_fingerprint = fingerprint.map(str::to_owned);
+            }
             crate::block_storage::write_source(self.conn, &row).map_err(err)?;
         }
         crate::fence_rechecks::register_on(self, origin, &key).map_err(err)
+    }
+
+    pub fn pool_billing_walls(&self) -> RouteStateResult<Vec<PoolBillingWall>> {
+        Ok(self.current_blocks()?.pool_billing_walls())
+    }
+
+    /// Remember a legacy wall's first listing, or remove a wall whose listing
+    /// changed. A newer refusal may have arrived after the listing was read.
+    pub fn repair_pool_billing_listing(
+        &self,
+        wall: &PoolBillingWall,
+        adopt: Option<&str>,
+        now: i64,
+    ) -> RouteStateResult<()> {
+        self.command_sql(|conn: &Connection| {
+            if let Some(fingerprint) = adopt {
+                conn.execute(
+                    "UPDATE block SET listing_fingerprint=?4
+                     WHERE kind='pool_billing' AND origin_key=?1 AND evidence=?2
+                     AND listing_fingerprint IS ?3 AND source_present=1 AND cleared_at IS NULL",
+                    params![
+                        wall.origin_key,
+                        wall.evidence,
+                        wall.listing_fingerprint,
+                        fingerprint
+                    ],
+                )?;
+            } else {
+                conn.execute(
+                    "UPDATE block SET source_present=0,cleared_at=?4,cleared_by='removed',
+                     cleared_reason='vault_listing_changed',claim_owner=NULL
+                     WHERE kind='pool_billing' AND origin_key=?1 AND evidence=?2
+                     AND listing_fingerprint IS ?3 AND source_present=1 AND cleared_at IS NULL",
+                    params![
+                        wall.origin_key,
+                        wall.evidence,
+                        wall.listing_fingerprint,
+                        now
+                    ],
+                )?;
+            }
+            Ok(())
+        })
+        .map_err(err)
     }
 }
 

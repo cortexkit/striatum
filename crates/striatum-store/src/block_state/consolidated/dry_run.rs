@@ -250,6 +250,24 @@ impl BlockState {
         });
     }
 
+    pub fn dry_run_pool_billing_listing(
+        &mut self,
+        wall: &crate::PoolBillingWall,
+        adopt: Option<&str>,
+    ) {
+        if let Some(mut row) = self
+            .source_record("pool_billing", &wall.origin_key)
+            .cloned()
+        {
+            if let Some(fingerprint) = adopt {
+                row.listing_fingerprint = Some(fingerprint.to_owned());
+            } else {
+                row.source_present = false;
+            }
+            self.put_private(row);
+        }
+    }
+
     pub fn dry_run_listing(
         &mut self,
         listings: Option<&[(String, String)]>,

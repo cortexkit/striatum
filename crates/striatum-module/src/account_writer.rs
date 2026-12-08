@@ -21,6 +21,7 @@ pub(crate) fn tick(store: &SqliteRouteStateStore, now_ms: i64) -> RouteStateResu
     execute(store, AccountCommandKind::Tick, move |tx| tx.tick(now_ms))
 }
 
+#[cfg(test)]
 pub(crate) fn pool_wall(
     store: &SqliteRouteStateStore,
     provider: &str,
@@ -30,9 +31,33 @@ pub(crate) fn pool_wall(
     reason: &str,
     now_ms: i64,
 ) -> RouteStateResult<()> {
+    pool_wall_with_listing(
+        store, provider, credential, kind, until_ms, reason, now_ms, None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn pool_wall_with_listing(
+    store: &SqliteRouteStateStore,
+    provider: &str,
+    credential: &str,
+    kind: PoolWallKind,
+    until_ms: i64,
+    reason: &str,
+    now_ms: i64,
+    fingerprint: Option<&str>,
+) -> RouteStateResult<()> {
     #[cfg(test)]
     let _writer_entry = striatum_store::writer_entry_trace::enter("module_adapter::pool_wall");
-    store.pool_wall(provider, credential, kind, until_ms, reason, now_ms)
+    store.pool_wall_with_listing(
+        provider,
+        credential,
+        kind,
+        until_ms,
+        reason,
+        now_ms,
+        fingerprint,
+    )
 }
 
 pub(crate) fn pool_key_states(

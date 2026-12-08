@@ -469,7 +469,7 @@ fn apply_credential_refused(
     if let Some(row) = admission.filter(|row| row.credential_id == credential) {
         providers.insert(row.provider.clone());
     }
-    let fingerprint = match classes.credentials.listing_fingerprint(credential) {
+    let fingerprint = match classes.credentials.refusal_fingerprint(credential) {
         crate::broca_credentials::ListingLookup::Listed(fingerprint) => Some(fingerprint),
         _ => None,
     };
@@ -505,16 +505,18 @@ fn apply_credential_refused(
                             .count()
                             == 1
                 }));
-        // A pool wall is purely timed. Store linked Console billing evidence
-        // as a credential fence so it can wait for a balance increase instead.
+        // Store linked Console billing evidence as a credential fence so it
+        // can wait for a balance increase instead of admitting a timed retry.
         if pool && console_credit.is_none() {
-            tx.pool_wall(
+            let fingerprint = classes.credentials.pool_billing_fingerprint(credential);
+            tx.pool_wall_with_listing(
                 &provider,
                 credential,
                 striatum_store::PoolWallKind::Billing,
                 until,
                 code,
                 ctx.now_ms,
+                fingerprint.as_deref(),
             )?;
         } else {
             // Unlinked refusals keep their original generic code and timed

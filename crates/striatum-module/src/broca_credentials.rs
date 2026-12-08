@@ -451,9 +451,8 @@ pub(crate) enum ListingLookup {
     Listed(String),
 }
 
-/// `provider_ids=<sorted ids>;plan_tier=<tier>;state=<state>`. Token refreshes
-/// and record versions are left out: they do not change what the provider
-/// entitles the credential to.
+/// Entitlement metadata shared by all auth methods. Sign-in record versions
+/// are not entitlement evidence: refreshing a token bumps its version.
 pub(crate) fn listing_fingerprint_of(row: &ListedCredential) -> String {
     let mut provider_ids = row.provider_ids.clone();
     provider_ids.sort();
@@ -464,6 +463,23 @@ pub(crate) fn listing_fingerprint_of(row: &ListedCredential) -> String {
         row.plan_tier.as_deref().unwrap_or(""),
         row.state
     )
+}
+
+pub(crate) fn refusal_fingerprint_of(row: &ListedCredential) -> String {
+    api_key_refusal_fingerprint_of(row).unwrap_or_else(|| listing_fingerprint_of(row))
+}
+
+pub(crate) fn api_key_refusal_fingerprint_of(row: &ListedCredential) -> Option<String> {
+    (row.auth_method.as_deref() == Some("apikey")).then(|| {
+        // API keys don't refresh. Replacing a key can change its credit or
+        // entitlement without changing any of the advertised metadata.
+        serde_json::json!([
+            listing_fingerprint_of(row),
+            row.record_version,
+            row.incarnation
+        ])
+        .to_string()
+    })
 }
 
 /// Wait for the first complete plane publication, not merely a catalog connection.
@@ -636,6 +652,25 @@ impl CredentialData {
     /// change whether a provider entitles it: the provider ids it is mapped to,
     /// its plan tier and its state. `Unknown` until routing has read a listing.
     pub(crate) fn listing_fingerprint(&self, credential_id: &str) -> ListingLookup {
+        self.fingerprint_with(credential_id, listing_fingerprint_of)
+    }
+
+    pub(crate) fn refusal_fingerprint(&self, credential_id: &str) -> ListingLookup {
+        self.fingerprint_with(credential_id, refusal_fingerprint_of)
+    }
+
+    pub(crate) fn pool_billing_fingerprint(&self, credential_id: &str) -> Option<String> {
+        self.listed
+            .iter()
+            .find(|row| row.id == credential_id)
+            .and_then(api_key_refusal_fingerprint_of)
+    }
+
+    fn fingerprint_with(
+        &self,
+        credential_id: &str,
+        fingerprint: impl FnOnce(&ListedCredential) -> String,
+    ) -> ListingLookup {
         if self.view.is_none() {
             return ListingLookup::Unknown;
         }
@@ -643,25 +678,16 @@ impl CredentialData {
             .iter()
             .find(|row| row.id == credential_id)
             .map_or(ListingLookup::Absent, |row| {
-                ListingLookup::Listed(listing_fingerprint_of(row))
+                ListingLookup::Listed(fingerprint(row))
             })
     }
 
     /// A new sign-in can replace a token without changing plan or provider
     /// entitlement, so sign-in evidence also watches the vault record version.
     pub(crate) fn signed_out_fingerprint(&self, credential_id: &str) -> ListingLookup {
-        if self.view.is_none() {
-            return ListingLookup::Unknown;
-        }
-        self.listed
-            .iter()
-            .find(|row| row.id == credential_id)
-            .map_or(ListingLookup::Absent, |row| {
-                ListingLookup::Listed(
-                    serde_json::json!([listing_fingerprint_of(row), row.record_version])
-                        .to_string(),
-                )
-            })
+        self.fingerprint_with(credential_id, |row| {
+            serde_json::json!([listing_fingerprint_of(row), row.record_version]).to_string()
+        })
     }
 
     /// The credentials a launch on `fact` may run on, in listing order: the

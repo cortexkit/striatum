@@ -898,6 +898,12 @@ impl BlockState {
         rows
     }
 
+    pub fn pool_billing_walls(&self) -> Vec<crate::PoolBillingWall> {
+        self.block_rows()
+            .filter_map(crate::PoolBillingWall::from_block)
+            .collect()
+    }
+
     pub fn entitlement_fence(
         &self,
         provider: &str,

@@ -88,7 +88,7 @@ impl Sweep {
             let lookup = if signed_out {
                 credentials.signed_out_fingerprint(&fence.credential_id)
             } else {
-                credentials.listing_fingerprint(&fence.credential_id)
+                credentials.refusal_fingerprint(&fence.credential_id)
             };
             let current = match lookup {
                 ListingLookup::Unknown => {
@@ -105,7 +105,10 @@ impl Sweep {
                     .any(|row| row.id == fence.credential_id && row.state != "active");
             let keep = inactive
                 || match (&fence.listing_fingerprint, &current) {
-                    (Some(old), Some(new)) => old == new,
+                    (Some(old), Some(new)) => {
+                        old == new
+                            || crate::credential_fences::is_legacy_api_key_fingerprint(old, new)
+                    }
                     (None, Some(_)) => true,
                     _ => false,
                 };
@@ -150,6 +153,17 @@ impl Sweep {
                 })
                 .collect::<Vec<_>>()
         });
+        if listings.is_some() {
+            let repairs = crate::credential_fences::pool_billing_listing_repairs(
+                state.blocks.pool_billing_walls(),
+                |credential| credentials.pool_billing_fingerprint(credential),
+            );
+            for (wall, adopt) in repairs {
+                state
+                    .blocks
+                    .dry_run_pool_billing_listing(&wall, adopt.as_deref());
+            }
+        }
         state.blocks.dry_run_listing(listings.as_deref(), &changes);
         Ok(live)
     }

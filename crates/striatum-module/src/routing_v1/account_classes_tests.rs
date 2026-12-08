@@ -27,6 +27,7 @@ mod fixture_tests;
 use fixture_tests::configure_harness;
 
 mod fork_class_tests;
+mod key_replacement_tests;
 mod listing_repair_race_tests;
 mod paid_anthropic_shape_tests;
 mod pinned_keep_free_tests;

@@ -41,20 +41,9 @@ impl AccountTx<'_> {
         let _writer_entry = crate::writer_entry_trace::enter(
             "account_tx::account_selection::continuation::update_signed_out_fingerprint",
         );
-        self.conn
-            .execute(
-                "UPDATE block SET listing_fingerprint=?1
-              WHERE kind='credential' AND is_origin=1 AND source_present=1 AND provider=?2 AND credential_id=?3 AND code='signed_out'
-              AND observed_at=?4 AND listing_fingerprint IS ?5",
-                params![
-                    fingerprint,
-                    fence.provider_id,
-                    fence.credential_id,
-                    fence.observed_at_ms,
-                    fence.listing_fingerprint
-                ],
-            )
-            .map_err(err)?;
+        if fence.code == striatum_core::route_state_store::SIGNED_OUT_FENCE_CODE {
+            self.update_credential_fingerprint(fence, fingerprint)?;
+        }
         Ok(())
     }
 
