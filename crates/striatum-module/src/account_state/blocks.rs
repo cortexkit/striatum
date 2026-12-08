@@ -450,6 +450,16 @@ impl Published<'_> {
         )
     }
 
+    pub(crate) fn pool_billing_walls(
+        &self,
+    ) -> RouteStateResult<Vec<striatum_store::PoolBillingWall>> {
+        read!(
+            self.blocks(),
+            self.sql(|tx| tx.pool_billing_walls()),
+            |blocks| blocks.pool_billing_walls()
+        )
+    }
+
     pub(crate) fn credential_quota_classification(
         &self,
         provider: &str,

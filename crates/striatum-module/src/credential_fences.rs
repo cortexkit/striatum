@@ -12,7 +12,8 @@
 //! Explicit pins require an eligible credential too.
 //!
 //! A fence ends three ways. A change to the credential's vault listing (provider
-//! ids, plan tier or state) ends it at once, as today. A fence older than
+//! ids, plan tier or state) ends it at once. For API keys only, replacing the
+//! vault record also ends the fence. A fence older than
 //! [`FENCE_PROBE_RECHECK_MS`] admits a single probe request on that credential:
 //! an atomic claim advances a separate retry clock so no second probe follows within the
 //! interval, a successful outcome ends the fence, and a billing or entitlement
@@ -497,7 +498,7 @@ pub(crate) fn record(
     observed_at_ms: i64,
 ) -> Result<(), String> {
     let fingerprint = credentials.lock().ok().and_then(|guard| {
-        match guard.listing_fingerprint(&refusal.credential_id) {
+        match guard.refusal_fingerprint(&refusal.credential_id) {
             ListingLookup::Listed(fingerprint) => Some(fingerprint),
             ListingLookup::Unknown | ListingLookup::Absent => None,
         }
@@ -514,6 +515,36 @@ pub(crate) fn record(
         refusal.provider_id, refusal.credential_id, refusal.code
     );
     Ok(())
+}
+
+/// A pre-upgrade fence can adopt the API-key record identity only if its
+/// original listing metadata has not changed. The fence and its clock stay put.
+pub(crate) fn is_legacy_api_key_fingerprint(recorded: &str, current: &str) -> bool {
+    recorded.starts_with("provider_ids=")
+        && current.starts_with('[')
+        && serde_json::from_str::<(String, u64, Option<String>)>(current)
+            .is_ok_and(|(listing, _, _)| listing == recorded)
+}
+
+pub(crate) fn pool_billing_listing_repairs(
+    walls: Vec<striatum_store::PoolBillingWall>,
+    fingerprint: impl Fn(&str) -> Option<String>,
+) -> Vec<(striatum_store::PoolBillingWall, Option<String>)> {
+    walls
+        .into_iter()
+        .filter_map(|wall| {
+            let current = fingerprint(&wall.credential_id);
+            if wall.listing_fingerprint == current {
+                None
+            } else if wall.listing_fingerprint.is_none() {
+                // Old walls know nothing about the refusal's listing. Treat
+                // the first sight of the key as a baseline, not a replacement.
+                Some((wall, current))
+            } else {
+                Some((wall, None))
+            }
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -539,7 +570,8 @@ pub(crate) fn live_with_eligibility(
     let fences = blocks
         .report_credential_refusals()
         .map_err(|e| e.to_string())?;
-    let (lookups, listings) = match credentials.lock() {
+    let walls = blocks.pool_billing_walls().map_err(|e| e.to_string())?;
+    let (lookups, listings, wall_repairs) = match credentials.lock() {
         Ok(guard) => {
             // One pass over the listing: each id's first row, and the ids with
             // any inactive row. Looking each one up again by a linear scan
@@ -567,7 +599,7 @@ pub(crate) fn live_with_eligibility(
                             ListingLookup::Absent,
                             |row| {
                                 ListingLookup::Listed(
-                                    crate::broca_credentials::listing_fingerprint_of(row),
+                                    crate::broca_credentials::refusal_fingerprint_of(row),
                                 )
                             },
                         );
@@ -590,7 +622,16 @@ pub(crate) fn live_with_eligibility(
                         })
                         .collect::<Vec<_>>()
                 });
-            (lookups, listings)
+            let wall_repairs = if listed {
+                pool_billing_listing_repairs(walls, |credential| {
+                    first_rows.get(credential).and_then(|row| {
+                        crate::broca_credentials::api_key_refusal_fingerprint_of(row)
+                    })
+                })
+            } else {
+                Vec::new()
+            };
+            (lookups, listings, wall_repairs)
         }
         Err(_) => return Ok(fences),
     };
@@ -615,6 +656,7 @@ pub(crate) fn live_with_eligibility(
     enum ListingRepair {
         SignedOut(CredentialEntitlementFence, String),
         Adopt(String, String),
+        Upgrade(CredentialEntitlementFence, String),
         /// The refusal as this read saw it, and the login's current listing.
         Clear(CredentialEntitlementFence, Option<String>),
     }
@@ -642,6 +684,11 @@ pub(crate) fn live_with_eligibility(
         }
         match (fence.listing_fingerprint.as_deref(), current.as_deref()) {
             (Some(recorded), Some(current)) if recorded == current => live.push(fence),
+            (Some(recorded), Some(current)) if is_legacy_api_key_fingerprint(recorded, current) => {
+                repairs.push(ListingRepair::Upgrade(fence.clone(), current.to_owned()));
+                fence.listing_fingerprint = Some(current.to_owned());
+                live.push(fence);
+            }
             (None, Some(current)) => {
                 repairs.push(ListingRepair::Adopt(
                     fence.credential_id.clone(),
@@ -653,7 +700,7 @@ pub(crate) fn live_with_eligibility(
             _ => repairs.push(ListingRepair::Clear(fence, current)),
         }
     }
-    if !repairs.is_empty() || eligibility_changed {
+    if !repairs.is_empty() || !wall_repairs.is_empty() || eligibility_changed {
         #[cfg(test)]
         if let Some(hook) = BEFORE_LISTING_REPAIR.with(|slot| slot.borrow_mut().take()) {
             hook();
@@ -669,6 +716,9 @@ pub(crate) fn live_with_eligibility(
                     ListingRepair::Adopt(credential, fingerprint) => {
                         tx.adopt_credential_entitlement_fingerprint(&credential, &fingerprint)?
                     }
+                    ListingRepair::Upgrade(fence, fingerprint) => {
+                        tx.update_credential_fingerprint(fence, fingerprint)?
+                    }
                     ListingRepair::Clear(fence, listing) => {
                         // The decision to clear was made from a read taken
                         // before this command. A newer refusal for the same
@@ -683,8 +733,14 @@ pub(crate) fn live_with_eligibility(
                             // A newer refusal recorded against the listing
                             // this request sees still applies to it.
                             kept.extend(current.filter(|current| {
-                                current.listing_fingerprint.is_some()
-                                    && current.listing_fingerprint == *listing
+                                current
+                                    .listing_fingerprint
+                                    .as_deref()
+                                    .zip(listing.as_deref())
+                                    .is_some_and(|(recorded, listed)| {
+                                        recorded == listed
+                                            || is_legacy_api_key_fingerprint(recorded, listed)
+                                    })
                             }));
                             continue;
                         }
@@ -695,6 +751,9 @@ pub(crate) fn live_with_eligibility(
                         )?;
                     }
                 }
+            }
+            for (wall, adopt) in &wall_repairs {
+                tx.repair_pool_billing_listing(wall, adopt.as_deref(), now)?;
             }
             if let Some(listings) = &listings {
                 tx.reconcile_account_eligibility(listings)?;

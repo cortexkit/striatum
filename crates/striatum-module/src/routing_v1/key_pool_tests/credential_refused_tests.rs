@@ -116,6 +116,210 @@ async fn observe(route: &Route, params: Value) -> Value {
     result(route.call("route.account_observe", &params).await)
 }
 
+fn relist_key(
+    harness: &Harness,
+    credential: &str,
+    view: &str,
+    update: impl FnOnce(&mut ListedCredential),
+) {
+    let shared = harness.credentials();
+    let mut credentials = shared.lock().unwrap();
+    let mut rows = credentials.listed_credentials().to_vec();
+    update(rows.iter_mut().find(|row| row.id == credential).unwrap());
+    credentials.apply_listing(
+        &ScopedCredentialListing {
+            view: view.into(),
+            credentials: rows,
+            ..Default::default()
+        },
+        crate::now_ms(),
+    );
+}
+
+async fn observe_empty_balance(runner: &Route, provider: &str, model: &str, credential: &str) {
+    result(
+        runner
+            .call(
+                "route.account_for",
+                &admit("first", provider, model, credential),
+            )
+            .await,
+    );
+    observe(
+        runner,
+        json!({"event_id":"refused", "kind":"credential_refused",
+            "admission_id":"first", "provider_code":"billing_exhausted"}),
+    )
+    .await;
+    observe(
+        runner,
+        json!({"event_id":"finished", "kind":"run_finished", "admission_id":"first"}),
+    )
+    .await;
+}
+
+async fn assert_key_refused(runner: &Route, id: &str, provider: &str, model: &str, key: &str) {
+    let reply = runner
+        .call("route.account_for", &admit(id, provider, model, key))
+        .await;
+    assert_eq!(reply.0, FrameType::Error, "{reply:?}");
+    assert_eq!(reply.1["code"], "account_pool_exhausted", "{reply:?}");
+}
+
+#[tokio::test]
+async fn replaced_api_key_ends_credential_billing_refusal() {
+    let _clock = crate::InjectedClock::set(1_800_000_000_000);
+    let harness = harness_with_routed_accounts(Some(&["apikey"]));
+    relist_key(&harness, PLAIN_KEY, "v2", |row| row.record_version = 2);
+    let runner = harness.bind(reserved("zeta-runner"), None).await;
+    observe_empty_balance(&runner, BORROWED, "model-a", PLAIN_KEY).await;
+    relist_key(&harness, PLAIN_KEY, "unrelated-vault-write", |_| {});
+    assert_key_refused(&runner, "same-version", BORROWED, "model-a", PLAIN_KEY).await;
+
+    relist_key(&harness, PLAIN_KEY, "v3", |row| row.record_version = 3);
+    let admitted = runner
+        .call(
+            "route.account_for",
+            &admit("new-version", BORROWED, "model-a", PLAIN_KEY),
+        )
+        .await;
+    assert_eq!(result(admitted)["account"]["credential_id"], PLAIN_KEY);
+    assert!(harness
+        .store()
+        .credential_entitlement_fences()
+        .unwrap()
+        .is_empty());
+}
+
+#[tokio::test]
+async fn replaced_api_key_ends_pool_billing_wall() {
+    let _clock = crate::InjectedClock::set(1_800_000_000_000);
+    let harness = harness_with_routed_accounts(Some(&["apikey"]));
+    relist_key(&harness, POOL_KEY, "v2", |row| row.record_version = 2);
+    let runner = harness.bind(reserved("zeta-runner"), None).await;
+    observe_empty_balance(&runner, POOL, POOL_MODEL_SHORT, POOL_KEY).await;
+    relist_key(&harness, POOL_KEY, "unrelated-vault-write", |_| {});
+    assert_key_refused(&runner, "same-version", POOL, POOL_MODEL_SHORT, POOL_KEY).await;
+
+    relist_key(&harness, POOL_KEY, "v3", |row| row.record_version = 3);
+    let admitted = runner
+        .call(
+            "route.account_for",
+            &admit("new-version", POOL, POOL_MODEL_SHORT, POOL_KEY),
+        )
+        .await;
+    assert_eq!(result(admitted)["account"]["credential_id"], POOL_KEY);
+    assert!(harness
+        .store()
+        .pool_key_states(POOL, crate::now_ms() as i64)
+        .unwrap()[POOL_KEY]
+        .walled_until_ms
+        .is_none());
+}
+
+#[tokio::test]
+async fn replaced_api_key_ends_legacy_pool_wall_only_after_first_sight() {
+    let _clock = crate::InjectedClock::set(1_800_000_000_000);
+    let harness = harness_with_routed_accounts(Some(&["apikey"]));
+    let now = crate::now_ms() as i64;
+    harness
+        .store()
+        .pool_wall(
+            POOL,
+            POOL_KEY,
+            PoolWallKind::Billing,
+            now + ONE_HOUR,
+            "billing_exhausted",
+            now,
+        )
+        .unwrap();
+    relist_key(&harness, POOL_KEY, "v2", |row| row.record_version = 2);
+    let runner = harness.bind(reserved("zeta-runner"), None).await;
+    assert_key_refused(&runner, "first-sight", POOL, POOL_MODEL_SHORT, POOL_KEY).await;
+
+    relist_key(&harness, POOL_KEY, "v3", |row| row.record_version = 3);
+    let admitted = runner
+        .call(
+            "route.account_for",
+            &admit("new-version", POOL, POOL_MODEL_SHORT, POOL_KEY),
+        )
+        .await;
+    assert_eq!(result(admitted)["account"]["credential_id"], POOL_KEY);
+}
+
+#[tokio::test]
+async fn replaced_api_key_ends_legacy_entitlement_fence_only_after_first_sight() {
+    let _clock = crate::InjectedClock::set(1_800_000_000_000);
+    let harness = harness_with_routed_accounts(Some(&["apikey"]));
+    relist_key(&harness, PLAIN_KEY, "v2", |row| {
+        row.record_version = 2;
+        row.incarnation = Some("original-key".into());
+    });
+    let crate::broca_credentials::ListingLookup::Listed(legacy) = harness
+        .credentials()
+        .lock()
+        .unwrap()
+        .listing_fingerprint(PLAIN_KEY)
+    else {
+        panic!("the fixture must list the key");
+    };
+    harness
+        .store()
+        .record_credential_entitlement_fence(
+            &CredentialRefusal {
+                provider_id: BORROWED.into(),
+                credential_id: PLAIN_KEY.into(),
+                code: "ENTITLEMENT_ERROR".into(),
+            },
+            Some(&legacy),
+            crate::now_ms() as i64,
+        )
+        .unwrap();
+    let runner = harness.bind(reserved("zeta-runner"), None).await;
+    assert_key_refused(&runner, "first-sight", BORROWED, "model-a", PLAIN_KEY).await;
+
+    relist_key(&harness, PLAIN_KEY, "recreated-v2", |row| {
+        row.incarnation = Some("recreated-key".into());
+    });
+    let admitted = runner
+        .call(
+            "route.account_for",
+            &admit("recreated", BORROWED, "model-a", PLAIN_KEY),
+        )
+        .await;
+    assert_eq!(result(admitted)["account"]["credential_id"], PLAIN_KEY);
+}
+
+#[tokio::test]
+async fn replaced_api_key_ends_reported_pool_billing_wall_not_rate_limit() {
+    let _clock = crate::InjectedClock::set(1_800_000_000_000);
+    let harness = harness_with_routed_accounts(Some(&["apikey"]));
+    relist_key(&harness, POOL_KEY, "v2", |row| row.record_version = 2);
+    let operator = harness.bind(json!({"kind":"direct"}), None).await;
+    let now = crate::now_ms() as i64;
+    for kind in ["billing_exhausted", "rate_limited"] {
+        result(
+            operator
+                .call(
+                    "route.pool_wall",
+                    &json!({"provider":POOL,"credentialId":POOL_KEY,
+            "kind":kind,"untilMs":now+60_000}),
+                )
+                .await,
+        );
+    }
+    let states = harness.store().pool_key_states(POOL, now).unwrap();
+    assert_eq!(states[POOL_KEY].walled_until_ms, Some(now + 60_000));
+    assert_eq!(states[POOL_KEY].cooldown_until_ms, Some(now + 60_000));
+
+    relist_key(&harness, POOL_KEY, "v3", |row| row.record_version = 3);
+    let runner = harness.bind(reserved("zeta-runner"), None).await;
+    assert_key_refused(&runner, "rate-limited", POOL, POOL_MODEL_SHORT, POOL_KEY).await;
+    let states = harness.store().pool_key_states(POOL, now).unwrap();
+    assert_eq!(states[POOL_KEY].walled_until_ms, None);
+    assert_eq!(states[POOL_KEY].cooldown_until_ms, Some(now + 60_000));
+}
+
 #[tokio::test]
 async fn credential_refused_runner_blocks_pool_and_non_pool_credentials() {
     for (provider, model, credential) in [

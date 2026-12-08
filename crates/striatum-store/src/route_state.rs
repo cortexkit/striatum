@@ -954,6 +954,31 @@ impl crate::AccountTx<'_> {
         .map_err(err)
     }
 
+    /// Adopt a stronger listing fingerprint without changing a refusal's clock.
+    pub fn update_credential_fingerprint(
+        &self,
+        fence: &striatum_core::route_state_store::CredentialEntitlementFence,
+        fingerprint: &str,
+    ) -> RouteStateResult<()> {
+        let key = serde_json::json!([fence.provider_id, fence.credential_id]).to_string();
+        self.command_sql(|conn| {
+            conn.execute(
+                "UPDATE block SET listing_fingerprint=?1
+                 WHERE kind='credential' AND origin_key=?2 AND source_present=1
+                 AND code=?3 AND observed_at=?4 AND listing_fingerprint IS ?5",
+                params![
+                    fingerprint,
+                    key,
+                    fence.code,
+                    fence.observed_at_ms,
+                    fence.listing_fingerprint
+                ],
+            )?;
+            Ok(())
+        })
+        .map_err(err)
+    }
+
     pub fn record_provider_cooldown(
         &self,
         provider_key: &str,

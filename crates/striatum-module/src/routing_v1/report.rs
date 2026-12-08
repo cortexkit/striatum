@@ -382,10 +382,6 @@ fn prepare_account_facts(
     if !serves(credential) {
         return Ok(effects);
     }
-    let fingerprint = match credentials.listing_fingerprint(credential) {
-        crate::broca_credentials::ListingLookup::Listed(fingerprint) => Some(fingerprint),
-        _ => None,
-    };
     if let Some(eligibility) = params.get("eligibility").filter(|value| !value.is_null()) {
         effects.eligibility = Some(striatum_store::AccountEligibilityFact {
             provider: decision.provider.clone(),
@@ -395,7 +391,10 @@ fn prepare_account_facts(
             } else {
                 decision.model.clone()
             },
-            listing_fingerprint: fingerprint,
+            listing_fingerprint: match credentials.listing_fingerprint(credential) {
+                crate::broca_credentials::ListingLookup::Listed(fingerprint) => Some(fingerprint),
+                _ => None,
+            },
             code: eligibility["code"].as_str().unwrap_or("ineligible").into(),
             observed_at: now,
         });
@@ -420,7 +419,10 @@ fn prepare_account_facts(
                     code.into()
                 },
             },
-            fingerprint,
+            match credentials.refusal_fingerprint(credential) {
+                crate::broca_credentials::ListingLookup::Listed(fingerprint) => Some(fingerprint),
+                _ => None,
+            },
         ));
     }
     if let Some(tokens) = params.get("request_input_tokens").and_then(Value::as_u64) {
