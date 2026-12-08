@@ -204,6 +204,8 @@ pub(crate) struct Caller {
     pub binding: Option<(u16, u32)>,
     /// `reserved:<module>`, `direct`, `unverified` or `unattested`.
     pub principal: String,
+    /// The app id the daemon stamped at bind, separate from the principal.
+    pub operator_app: Option<String>,
     /// The scope the route is bound under; `None` for an unscoped route.
     pub scope: Option<crate::DecisionScope>,
     /// Authority from the daemon's scope stamp, independent of ledger metadata.
@@ -251,6 +253,7 @@ impl Caller {
         Self {
             binding: Some((channel, epoch)),
             principal: crate::route_principal(channel, epoch),
+            operator_app: crate::route_operator_app(channel, epoch),
             scope: crate::route_scope(channel, epoch),
             scope_authority: crate::route_scope_authority(channel, epoch),
             event_module: None,
@@ -261,6 +264,7 @@ impl Caller {
         Self {
             binding: None,
             principal: format!("reserved:{module}"),
+            operator_app: None,
             scope: None,
             scope_authority: None,
             event_module: Some(module.to_owned()),
@@ -287,6 +291,9 @@ impl Caller {
                     })
                 })
                 && crate::route_scope_authority(channel, epoch) == self.scope_authority
+                && self.operator_app.as_ref().is_none_or(|app| {
+                    crate::route_operator_app(channel, epoch).as_ref() == Some(app)
+                })
         })
     }
 

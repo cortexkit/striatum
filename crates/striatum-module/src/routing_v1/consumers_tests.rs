@@ -2407,6 +2407,7 @@ fn body_claims_and_unattested_principals_never_grant_configured_ownership() {
         let caller = Caller {
             binding: None,
             principal: principal.into(),
+            operator_app: None,
             scope: None,
             scope_authority: None,
             event_module: None,

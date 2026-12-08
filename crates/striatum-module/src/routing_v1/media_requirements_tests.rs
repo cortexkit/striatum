@@ -276,54 +276,59 @@ async fn media_requirements_request_pin_bypasses_only_model_pin_only() {
     .await;
 }
 
+pub(super) fn live_transcribe_fixture(selectors: &[&str]) -> Arc<Harness> {
+    // The live media declaration states these three transcribe engines
+    // with byte limits sized for 16 kHz mono 16-bit WAV. Grades are
+    // equal so every usable engine is adequate and the cheapest wins;
+    // Hydrogen is cheapest to match the live pick at small sizes.
+    let mut gpt = engine("gpt-transcribe", false);
+    gpt["provider"] = json!("openai-platform");
+    gpt["max_input_bytes"] = json!(26214400);
+    gpt["max_duration_ms"] = json!(1500000);
+    let mut hydrogen = engine("gemini-4-hydrogen", false);
+    hydrogen["provider"] = json!("google");
+    hydrogen["max_input_bytes"] = json!(14680064);
+    hydrogen["max_duration_ms"] = json!(3600000);
+    let mut large = engine("gemini-3.5-transcribe", false);
+    large["provider"] = json!("google");
+    large["max_input_bytes"] = json!(73400320);
+    large["max_duration_ms"] = json!(3600000);
+    let h = setup_with_selectors(vec![gpt, hydrogen, large], selectors);
+    let mut credential = key("opaque-media");
+    credential.provider_ids = vec!["openai-platform".into(), "google".into()];
+    h.set_credentials(media_credentials(vec![credential]));
+    ranking::catalog(
+        &h,
+        &[
+            (
+                "openai-platform/gpt-transcribe",
+                "transcription",
+                Some(80.0),
+                Some(2),
+            ),
+            (
+                "google/gemini-4-hydrogen",
+                "transcription",
+                Some(80.0),
+                Some(1),
+            ),
+            (
+                "google/gemini-3.5-transcribe",
+                "transcription",
+                Some(80.0),
+                Some(3),
+            ),
+        ],
+    );
+    h
+}
+
 #[tokio::test]
 async fn transcribe_input_bytes_enforces_live_colliculus_limits() {
     super::super::super::describe::with_candidate_capabilities(
         &["select_kind", "select_media"],
         async {
-            // The live media declaration states these three transcribe engines
-            // with byte limits sized for 16 kHz mono 16-bit WAV. Grades are
-            // equal so every usable engine is adequate and the cheapest wins;
-            // Hydrogen is cheapest to match the live pick at small sizes.
-            let mut gpt = engine("gpt-transcribe", false);
-            gpt["provider"] = json!("openai-platform");
-            gpt["max_input_bytes"] = json!(26214400);
-            gpt["max_duration_ms"] = json!(1500000);
-            let mut hydrogen = engine("gemini-4-hydrogen", false);
-            hydrogen["provider"] = json!("google");
-            hydrogen["max_input_bytes"] = json!(14680064);
-            hydrogen["max_duration_ms"] = json!(3600000);
-            let mut large = engine("gemini-3.5-transcribe", false);
-            large["provider"] = json!("google");
-            large["max_input_bytes"] = json!(73400320);
-            large["max_duration_ms"] = json!(3600000);
-            let h = setup(vec![gpt, hydrogen, large]);
-            let mut credential = key("opaque-media");
-            credential.provider_ids = vec!["openai-platform".into(), "google".into()];
-            h.set_credentials(media_credentials(vec![credential]));
-            ranking::catalog(
-                &h,
-                &[
-                    (
-                        "openai-platform/gpt-transcribe",
-                        "transcription",
-                        Some(80.0),
-                        Some(2),
-                    ),
-                    (
-                        "google/gemini-4-hydrogen",
-                        "transcription",
-                        Some(80.0),
-                        Some(1),
-                    ),
-                    (
-                        "google/gemini-3.5-transcribe",
-                        "transcription",
-                        Some(80.0),
-                        Some(3),
-                    ),
-                ],
-            );
+            let h = live_transcribe_fixture(&["callosum"]);
             let route = h.bind(reserved("callosum"), None).await;
             let mut params = json!({"consumer":"colliculus.voice_message","kind":"transcribe",
                 "privacy":"remote_allowed","requirements":{}});
