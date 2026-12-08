@@ -64,6 +64,7 @@ mod route_facts;
 mod route_operator;
 mod route_outcomes;
 mod route_transport;
+mod routing_cli;
 mod routing_clock;
 mod routing_v1;
 mod runtime_lag;

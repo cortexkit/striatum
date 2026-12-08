@@ -18,6 +18,9 @@ mod sweep;
 #[path = "what_if_effort_tests.rs"]
 mod effort;
 
+#[path = "operator_cli_tests.rs"]
+mod operator_cli;
+
 pub(super) fn seed_open_offer(
     harness: &Harness,
     provider: &str,
