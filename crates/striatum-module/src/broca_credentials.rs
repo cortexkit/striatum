@@ -465,10 +465,16 @@ pub(crate) fn listing_fingerprint_of(row: &ListedCredential) -> String {
     )
 }
 
+/// The listing snapshot a billing or entitlement refusal is recorded against.
+/// For API keys it also carries the vault record identity (see
+/// [`api_key_refusal_fingerprint_of`]); for sign-ins it is the plain listing.
 pub(crate) fn refusal_fingerprint_of(row: &ListedCredential) -> String {
     api_key_refusal_fingerprint_of(row).unwrap_or_else(|| listing_fingerprint_of(row))
 }
 
+/// For API keys only: the listing plus the vault record version and
+/// incarnation, so replacing the key in the vault ends refusals recorded
+/// against the old key. `None` for every other auth method.
 pub(crate) fn api_key_refusal_fingerprint_of(row: &ListedCredential) -> Option<String> {
     (row.auth_method.as_deref() == Some("apikey")).then(|| {
         // API keys don't refresh. Replacing a key can change its credit or
