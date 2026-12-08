@@ -6,55 +6,31 @@ use std::{ffi::OsString, path::PathBuf};
 use crate::{
     account_quota, config_convert, config_overrides, print_manifest, print_manifest_bare,
     quota_consumer::QuotaConsumer, registration_session,
-    route_transport::run_route_handler_off_async_workers, routing_clock::now_ms, run, shutdown,
-    startup_settings::ModuleConfig, ModuleError, SharedStore, DEFAULT_MODULE_ID,
+    route_transport::run_route_handler_off_async_workers, routing_cli, routing_clock::now_ms, run,
+    shutdown, startup_settings::ModuleConfig, ModuleError, SharedStore, DEFAULT_MODULE_ID,
 };
 
 pub(super) async fn async_main(
     shutdown: &shutdown::Shutdown,
     store: &mut Option<SharedStore>,
 ) -> Result<(), ModuleError> {
-    let args: Vec<_> = std::env::args_os().skip(1).collect();
-    if args.iter().any(|arg| arg == "--help" || arg == "-h") {
-        // `--help` wins over every mode flag, including `config-convert`
-        // below: it prints usage and exits 0 without reading config,
-        // writing anything or connecting.
-        print!("{}", help_text());
-        return Ok(());
-    }
-    if args.first().is_some_and(|arg| arg == "config-convert") {
-        if args.len() != 3 {
-            return Err(ModuleError::Message(format!(
-                "usage: {} <input> <output>",
-                config_convert::COMMAND
-            )));
-        }
-        let input = std::fs::read_to_string(&args[1])
-            .map_err(|error| ModuleError::Message(error.to_string()))?;
-        let output = config_convert::convert(&input).map_err(ModuleError::Message)?;
-        config_overrides::validate_document(&output).map_err(ModuleError::Message)?;
-        std::fs::write(&args[2], output)
-            .map_err(|error| ModuleError::Message(error.to_string()))?;
-        return Ok(());
-    }
-    let mode = parse_startup_mode(args);
-    let registration = if matches!(mode, Ok(StartupMode::Serve { .. })) {
-        registration_session::adopt()?
-    } else {
-        None
-    };
-    crate::logging::startup_phase("registration handoff checked");
-    // Read the launch nonce before anything else can spawn a process: until
-    // this first read, the pipe the daemon handed it over on is inheritable,
-    // so a child spawned earlier would receive it. The result is cached for
-    // the process; HELLO and the credential route read that cached answer.
-    if registration.is_none() {
-        let _ = subc_os::launch_nonce();
-    }
-    crate::logging::startup_phase("launch nonce checked");
-    let connection_file_path = match mode? {
+    let connection_file_path = match parse_startup_mode(std::env::args_os().skip(1))? {
         StartupMode::Help => {
             print!("{}", help_text());
+            return Ok(());
+        }
+        StartupMode::RoutingHelp(usage) => {
+            print!("{usage}");
+            return Ok(());
+        }
+        StartupMode::Routing(command) => return command.run().await,
+        StartupMode::ConfigConvert { input, output } => {
+            let input = std::fs::read_to_string(input)
+                .map_err(|error| ModuleError::Message(error.to_string()))?;
+            let converted = config_convert::convert(&input).map_err(ModuleError::Message)?;
+            config_overrides::validate_document(&converted).map_err(ModuleError::Message)?;
+            std::fs::write(output, converted)
+                .map_err(|error| ModuleError::Message(error.to_string()))?;
             return Ok(());
         }
         StartupMode::Version => {
@@ -87,16 +63,21 @@ pub(super) async fn async_main(
             connection_file_path,
         } => connection_file_path,
     };
+    let registration = registration_session::adopt()?;
+    crate::logging::startup_phase("registration handoff checked");
+    // Until the launch nonce is read, the daemon's pipe is inheritable. Read
+    // it before serving can spawn a child; HELLO uses the cached answer.
+    if registration.is_none() {
+        let _ = subc_os::launch_nonce();
+    }
+    crate::logging::startup_phase("launch nonce checked");
     let config = ModuleConfig::from_env(connection_file_path)?;
     let result = run(config, registration, shutdown, store).await;
     shutdown.begin();
     result
 }
 
-/// Every dash-prefixed option the binary accepts. The unknown-option check
-/// accepts exactly these (plus the `--subc=<file>` spelling), and `--help`
-/// describes all of them, so accepting a new flag means listing it here and
-/// describing it in [`help_text`]; the help tests fail otherwise.
+/// Top-level mode flags. Routing subcommands describe their own options.
 pub(super) const KNOWN_OPTIONS: &[&str] = &[
     "--subc",
     "--check-config",
@@ -143,8 +124,14 @@ pub(super) fn help_text() -> String {
         "  ck-striatum --print-config-schema",
         "  ck-striatum --account-quota-dry-run --subc <connection-file> [--capture <dir>]",
         "  ck-striatum config-convert <input> <output>",
+        "  ck-striatum fences <command>",
+        "  ck-striatum what-if <consumer> [options]",
         "  ck-striatum --version",
         "  ck-striatum --help",
+        "",
+        "Commands:",
+        "  fences: manage credential fences.",
+        "  what-if: preview routing across an IQ sweep without recording decisions.",
         "",
         "Flags:",
         "  --subc <connection-file> (or --subc=<connection-file>): serve routing over the daemon connection described by the file.",
@@ -165,6 +152,12 @@ pub(super) fn help_text() -> String {
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum StartupMode {
     Help,
+    RoutingHelp(&'static str),
+    Routing(routing_cli::Command),
+    ConfigConvert {
+        input: PathBuf,
+        output: PathBuf,
+    },
     Version,
     PrintManifest,
     /// The bare `ModuleManifest` HELLO registers, for `ck daemon lint`:
@@ -239,13 +232,40 @@ pub(super) fn parse_startup_mode(
     args: impl IntoIterator<Item = OsString>,
 ) -> Result<StartupMode, ModuleError> {
     let args = args.into_iter().collect::<Vec<_>>();
-    if args.iter().any(|arg| arg == "--help" || arg == "-h") {
-        return Ok(StartupMode::Help);
-    }
+    let help = args.iter().any(|arg| arg == "--help" || arg == "-h");
+    let config_convert = args.first().is_some_and(|arg| arg == "config-convert");
     // Like help, `--version` answers whatever else is on the line: it is a
     // question about the binary, not a mode that needs its arguments.
-    if args.iter().any(|arg| arg == "--version") {
+    if !help && !config_convert && args.iter().any(|arg| arg == "--version") {
         return Ok(StartupMode::Version);
+    }
+    if let Some(mode) = routing_cli::parse_command(&args, help) {
+        return mode;
+    }
+    if help {
+        return Ok(StartupMode::Help);
+    }
+    if config_convert {
+        return match args.as_slice() {
+            [_, input, output] => Ok(StartupMode::ConfigConvert {
+                input: PathBuf::from(input),
+                output: PathBuf::from(output),
+            }),
+            _ => Err(ModuleError::Message(format!(
+                "usage: {} <input> <output>",
+                config_convert::COMMAND
+            ))),
+        };
+    }
+    if let Some(command) = args
+        .first()
+        .filter(|arg| !arg.to_string_lossy().starts_with('-'))
+    {
+        return Err(ModuleError::Message(format!(
+            "unknown subcommand \"{}\"\n\n{}",
+            command.to_string_lossy(),
+            help_text()
+        )));
     }
     if args.iter().any(|arg| arg == "--managed-settings") {
         return Err(ModuleError::Message(
@@ -308,7 +328,7 @@ pub(super) fn parse_startup_mode(
 }
 
 /// Refuse any dash-prefixed argument the binary does not accept, naming it
-/// and pointing at `--help`. Values following `--subc` and `--capture` are
+/// and printing usage. Values following `--subc` and `--capture` are
 /// consumed as values, never mistaken for options; a missing value is still
 /// reported by its own flag's error, which names the flag that needs it.
 fn reject_unknown_options(args: &[OsString]) -> Result<(), ModuleError> {
@@ -327,8 +347,9 @@ fn reject_unknown_options(args: &[OsString]) -> Result<(), ModuleError> {
         }
         if arg.to_string_lossy().starts_with('-') {
             return Err(ModuleError::Message(format!(
-                "unknown option \"{}\"; run with --help for usage",
-                arg.to_string_lossy()
+                "unknown option \"{}\"\n\n{}",
+                arg.to_string_lossy(),
+                help_text()
             )));
         }
         index += 1;

@@ -64,6 +64,85 @@ fn check_config_help_prints_the_help() {
 }
 
 #[test]
+fn operator_subcommand_help_prints_scoped_usage() {
+    let top = help_stdout(&["--help"]);
+    assert!(top.contains("ck-striatum fences <command>"), "{top}");
+    assert!(top.contains("ck-striatum what-if <consumer>"), "{top}");
+    println!("{top}");
+
+    for (args, usage, options) in [
+        (
+            &["fences", "--help"][..],
+            "ck-striatum fences <command>",
+            &["clear:"][..],
+        ),
+        (
+            &["fences", "clear", "--help"][..],
+            "ck-striatum fences clear <credential-id>",
+            &["--json", "--module"][..],
+        ),
+        (
+            &["what-if", "--help"][..],
+            "ck-striatum what-if <consumer>",
+            &[
+                "--iq",
+                "--eq",
+                "--runner",
+                "--params",
+                "--json",
+                "--module",
+                "docs/route-what-if.md",
+            ][..],
+        ),
+    ] {
+        let text = help_stdout(args);
+        assert!(text.starts_with(&format!("Usage: {usage}")), "{text}");
+        for option in options {
+            assert!(text.contains(option), "{text}");
+        }
+        println!("{text}");
+    }
+}
+
+#[test]
+fn operator_subcommand_errors_name_the_problem_and_show_usage() {
+    for (args, expected, usage) in [
+        (
+            &["unknown-command"][..],
+            r#"unknown subcommand "unknown-command""#,
+            "Usage:",
+        ),
+        (
+            &["fences", "unknown-command"][..],
+            r#"unknown subcommand "unknown-command""#,
+            "Usage: ck-striatum fences <command>",
+        ),
+        (
+            &["fences", "clear", "--bogus"][..],
+            r#"unknown option "--bogus""#,
+            "Usage: ck-striatum fences clear",
+        ),
+        (
+            &["fences", "clear"][..],
+            "missing required <credential-id>",
+            "Usage: ck-striatum fences clear",
+        ),
+        (
+            &["what-if", "summary", "--bogus"][..],
+            r#"unknown option "--bogus""#,
+            "Usage: ck-striatum what-if",
+        ),
+    ] {
+        let output = run(args);
+        assert!(!output.status.success(), "{args:?}: {output:?}");
+        assert!(output.stdout.is_empty(), "{args:?}: {output:?}");
+        let message = String::from_utf8(output.stderr).unwrap();
+        assert!(message.starts_with(expected), "{args:?}: {message}");
+        assert!(message.contains(usage), "{args:?}: {message}");
+    }
+}
+
+#[test]
 fn manifest_prints_the_registered_manifest_object() {
     let output = run(&["--manifest"]);
     assert!(output.status.success(), "{output:?}");
