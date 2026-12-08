@@ -526,6 +526,10 @@ pub(crate) fn is_legacy_api_key_fingerprint(recorded: &str, current: &str) -> bo
             .is_ok_and(|(listing, _, _)| listing == recorded)
 }
 
+/// The pooled billing walls whose API key's vault record no longer matches the
+/// one recorded with the wall. Each comes back with the fingerprint to adopt
+/// (`Some`: an old wall seeing its key for the first time keeps holding) or
+/// `None` (the key was replaced, so the wall ends).
 pub(crate) fn pool_billing_listing_repairs(
     walls: Vec<striatum_store::PoolBillingWall>,
     fingerprint: impl Fn(&str) -> Option<String>,
