@@ -211,3 +211,17 @@ fn version_prints_name_and_version_offline() {
     );
     assert_eq!(text.lines().count(), 1, "{text}");
 }
+
+#[test]
+fn ck_domain_probe_prints_one_headline_offline() {
+    // `ck` finds `ck striatum ...` by running every `ck-<name>` once as
+    // `ck-<name> --ck-domain`: a one-line headline on stdout and exit 0 make
+    // it a command domain. Without the answer `ck striatum --help` is refused
+    // as a module name. The probe runs with no connection file or settings.
+    let output = run(&["--ck-domain"]);
+    assert!(output.status.success(), "{output:?}");
+    assert!(output.stderr.is_empty(), "{output:?}");
+    let text = String::from_utf8(output.stdout).unwrap();
+    assert_eq!(text.lines().count(), 1, "{text}");
+    assert!(text.contains("AI Model Routing"), "{text}");
+}
