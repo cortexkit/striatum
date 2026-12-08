@@ -412,7 +412,7 @@ impl SqliteRouteStateStore {
         let reason = reason.to_owned();
         let fingerprint = fingerprint.map(str::to_owned);
         self.account_command(crate::AccountCommandKind::Maintenance, move |tx| {
-            tx.pool_wall_with_listing(
+            tx.pool_wall(
                 &provider,
                 &credential_id,
                 kind,
@@ -422,6 +422,10 @@ impl SqliteRouteStateStore {
                 fingerprint.as_deref(),
             )
         })
+    }
+
+    pub fn pool_billing_walls(&self) -> RouteStateResult<Vec<PoolBillingWall>> {
+        self.account_read(|tx| Ok(tx.current_blocks()?.pool_billing_walls()))
     }
 
     /// Every key state routing holds for `provider`, with live leases counted.
@@ -578,28 +582,8 @@ impl crate::AccountTx<'_> {
     }
 
     /// Wall a key atomically with its ordering timestamp and retry clock.
-    pub fn pool_wall(
-        &self,
-        provider: &str,
-        credential_id: &str,
-        kind: PoolWallKind,
-        until_ms: i64,
-        reason: &str,
-        now_ms: i64,
-    ) -> RouteStateResult<()> {
-        self.pool_wall_with_listing(
-            provider,
-            credential_id,
-            kind,
-            until_ms,
-            reason,
-            now_ms,
-            None,
-        )
-    }
-
     #[allow(clippy::too_many_arguments)]
-    pub fn pool_wall_with_listing(
+    pub fn pool_wall(
         &self,
         provider: &str,
         credential_id: &str,
@@ -656,10 +640,6 @@ impl crate::AccountTx<'_> {
         crate::fence_rechecks::register_on(self, origin, &key).map_err(err)
     }
 
-    pub fn pool_billing_walls(&self) -> RouteStateResult<Vec<PoolBillingWall>> {
-        Ok(self.current_blocks()?.pool_billing_walls())
-    }
-
     /// Remember a legacy wall's first listing, or remove a wall whose listing
     /// changed. A newer refusal may have arrived after the listing was read.
     pub fn repair_pool_billing_listing(
@@ -668,6 +648,9 @@ impl crate::AccountTx<'_> {
         adopt: Option<&str>,
         now: i64,
     ) -> RouteStateResult<()> {
+        #[cfg(any(test, feature = "test-support"))]
+        let _writer_entry =
+            crate::writer_entry_trace::enter("account_tx::key_pool::repair_pool_billing_listing");
         self.command_sql(|conn: &Connection| {
             if let Some(fingerprint) = adopt {
                 conn.execute(

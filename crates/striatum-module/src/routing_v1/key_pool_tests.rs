@@ -870,6 +870,7 @@ pub(super) fn before_select_lease(
             now + 60_000,
             "concurrent rate limit",
             now,
+            None,
         )
         .unwrap();
     }

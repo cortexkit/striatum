@@ -22,6 +22,7 @@ impl World {
                 now + 5_000,
                 "capacity",
                 now,
+                None,
             )
         });
         self.advance(5_001);
@@ -30,6 +31,14 @@ impl World {
         let serving_account = account.clone();
         let owned_session = session.clone();
         let outcome = self.command("pool/native acquire with due probe", move |tx| {
+            let wall = tx
+                .working_blocks()?
+                .unwrap()
+                .pool_billing_walls()
+                .into_iter()
+                .find(|wall| wall.credential_id == credential)
+                .expect("the billing refusal must still hold its probe clock");
+            tx.repair_pool_billing_listing(&wall, Some("pool-fixture-listing"), now)?;
             let keys = [PoolKey::new(&credential, Some(&account), "active")];
             tx.pool_acquire(&PoolAcquire {
                 provider: POOL_PROVIDER,
@@ -101,6 +110,7 @@ impl World {
                 now + 5_000,
                 "capacity",
                 now,
+                None,
             )
         });
         self.advance(5_001);

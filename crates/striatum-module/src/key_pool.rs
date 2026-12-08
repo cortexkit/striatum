@@ -454,7 +454,7 @@ pub fn handle(method: &str, body: &[u8], ctx: &PoolCtx<'_>) -> Result<Value, Poo
             } else {
                 None
             };
-            crate::account_writer::pool_wall_with_listing(
+            crate::account_writer::pool_wall(
                 ctx.store,
                 &params.provider,
                 &params.credential_id,
