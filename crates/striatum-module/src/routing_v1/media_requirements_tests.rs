@@ -345,7 +345,7 @@ async fn transcribe_input_bytes_enforces_live_colliculus_limits() {
             params["requirements"] = json!({"input_bytes":80000000});
             let refusal = refuse(&route, &params, "no_route", None).await;
             assert_eq!(refusal["detail"], json!({"reason":"no_available_model"}));
-            // A caller-local phone transcriber stating a 50 MB limit takes the
+            // A caller-local desktop transcriber stating a 50 MB limit takes the
             // 19.2 MB request under a local-only privacy fence.
             let mut phone = json!({"kind":"transcribe","provider":"apple","model":"mac-transcriber",
                 "local":true,"formats":["audio/wav"],"languages":["en-US"],
