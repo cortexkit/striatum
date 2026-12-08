@@ -336,6 +336,7 @@ fn only_principal_blocks_have_the_empty_provider_in_both_scope_indexes() {
                 now + 1000,
                 "billing",
                 now,
+                None,
             )?;
             tx.insert_exclusion_with_recheck(
                 &crate::AccountExclusionRow {

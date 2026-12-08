@@ -960,6 +960,10 @@ impl crate::AccountTx<'_> {
         fence: &striatum_core::route_state_store::CredentialEntitlementFence,
         fingerprint: &str,
     ) -> RouteStateResult<()> {
+        #[cfg(any(test, feature = "test-support"))]
+        let _writer_entry = crate::writer_entry_trace::enter(
+            "account_tx::route_state::update_credential_fingerprint",
+        );
         let key = serde_json::json!([fence.provider_id, fence.credential_id]).to_string();
         self.command_sql(|conn| {
             conn.execute(

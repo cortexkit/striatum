@@ -21,23 +21,8 @@ pub(crate) fn tick(store: &SqliteRouteStateStore, now_ms: i64) -> RouteStateResu
     execute(store, AccountCommandKind::Tick, move |tx| tx.tick(now_ms))
 }
 
-#[cfg(test)]
-pub(crate) fn pool_wall(
-    store: &SqliteRouteStateStore,
-    provider: &str,
-    credential: &str,
-    kind: PoolWallKind,
-    until_ms: i64,
-    reason: &str,
-    now_ms: i64,
-) -> RouteStateResult<()> {
-    pool_wall_with_listing(
-        store, provider, credential, kind, until_ms, reason, now_ms, None,
-    )
-}
-
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn pool_wall_with_listing(
+pub(crate) fn pool_wall(
     store: &SqliteRouteStateStore,
     provider: &str,
     credential: &str,

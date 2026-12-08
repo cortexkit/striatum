@@ -509,7 +509,7 @@ fn apply_credential_refused(
         // can wait for a balance increase instead of admitting a timed retry.
         if pool && console_credit.is_none() {
             let fingerprint = classes.credentials.pool_billing_fingerprint(credential);
-            tx.pool_wall_with_listing(
+            tx.pool_wall(
                 &provider,
                 credential,
                 striatum_store::PoolWallKind::Billing,
