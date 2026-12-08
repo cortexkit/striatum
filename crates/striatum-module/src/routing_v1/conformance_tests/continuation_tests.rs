@@ -6,6 +6,7 @@ mod head_turn_tests;
 mod inflight_tests;
 mod legacy_tests;
 mod request_reads_tests;
+mod reset_tests;
 mod shadow_lines_tests;
 mod signed_out_tests;
 mod unservable_tests;

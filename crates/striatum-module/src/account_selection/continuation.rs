@@ -337,9 +337,8 @@ pub(crate) fn continue_account_with_call(
         }
         _ => None,
     };
-    // The failed login stays out of the offer roster. Keep its current vault
-    // binding and quota reading separately so the allocator can explain a move
-    // without treating the admission's stored login as proof it still exists.
+    // Keep the failed login's current vault binding and quota reading so the
+    // allocator can explain a move while the login is out of the offer roster.
     let continuation_pin_view = previous.as_ref().and_then(|previous| {
         let classes = ctx.classes.as_ref()?;
         let fact = classes.fact_for(&previous.provider, &previous.model)?;
@@ -442,19 +441,37 @@ pub(crate) fn continue_account_with_call(
             let provider = &previous.provider;
             let policy = ctx.provider_policy(provider);
             let scoped = CommandContext { policy: policy.clone(), ..ctx.clone() };
+            let family = policy.family_for_model(&previous.model);
+            let pool = admission::request_pool(request.exhausted.pool.as_deref(), provider, &previous.model);
+            let reported_at = request.exhausted.observed_at_ms as i64;
+            let reported_reset = request.exhausted.resets_at_ms.map(|at| at as i64).filter(|at| *at > reported_at);
+            let same_refusal_at = reported_at.min(ctx.now_ms);
+            // The runner may have sent the reset in its bound observation even
+            // if it does not repeat the timestamp in the continuation request.
+            let observed_reset = if reported_reset.is_none() && request.exhausted.limit_window != "signed_out" {
+                load_fences(tx, provider)?.iter().filter(|fence| {
+                    fence.account_id == current.account_id && fence.observed_at_ms == same_refusal_at
+                        && fence.applies_to(&previous.model, family, pool.as_deref())
+                }).filter_map(|fence| fence.reset.at_ms().filter(|at| *at > reported_at)).max()
+            } else { None };
+            let own_reset = reported_reset.or(observed_reset);
+            let still_exhausted = own_reset.is_none_or(|at| at > ctx.now_ms);
             let mut signed_out = tx.signed_out_credentials(principal, &request.admission_id, &request.run_id)?;
             // The stored admission authenticates this sign-in signal. It is not
             // quota exhaustion or a provider's refusal of a key for every use.
             if request.exhausted.limit_window == "signed_out" {
                 record_signed_out(tx, ctx, principal, runner, provider, request, &body_json)?;
                 signed_out.push(current.credential_id.clone());
-            } else {
-                // Quota continuations keep the ordinary exhaustion observation path.
+            } else if still_exhausted && observed_reset.is_none() {
+                // A fresh quota refusal uses the ordinary observation path. A
+                // held run reuses its original evidence, so a re-ask after the
+                // known reset must not record a new fence for the old refusal.
                 let raw = json!({"event_id":new_id("continue-event"), "caller":{"runner":runner},
                     "kind":"account_limit_exhausted", "admission_id":current_id, "run_id":request.run_id,
                     "served_account_id":request.exhausted.account, "credential_id":request.exhausted.credential_id,
                     "limit_window":request.exhausted.limit_window, "pool":request.exhausted.pool,
                     "resets_at_ms":request.exhausted.resets_at_ms, "retry_after_s":request.exhausted.retry_after_s,
+                    "resets_at_source":reported_reset.map(|_| "body"),
                     "observed_at_ms":request.exhausted.observed_at_ms});
                 let observation: ObserveParams = serde_json::from_value(raw.clone()).map_err(|e|RouteStateStoreError(e.to_string()))?;
                 record_observation(tx,&scoped,principal,principal,false,true,&observation,&raw,&roster_facts)?;
@@ -496,26 +513,46 @@ pub(crate) fn continue_account_with_call(
             // must start from the request as parsed.
             let mut params = parsed.clone().unwrap();
             let params = &mut params;
-            // The exhausted account must leave even if its quota reading still has headroom.
+            // Until the reset, the runner's refusal outranks a reading that
+            // still shows headroom on the account that served the run.
             if let Some(roster) = &mut roster.roster {
                 for account in &mut roster.accounts {
                     account.credentials.retain(|c|classes.method(&c.credential_id)==method && !signed_out.contains(&c.credential_id));
                 }
-                roster.accounts.retain(|a| a.account_id != current.account_id && !a.credentials.is_empty());
+                roster.accounts.retain(|a| (!still_exhausted || a.account_id != current.account_id) && !a.credentials.is_empty());
             }
             refresh_blocks(tx,provider,roster.roster.as_ref().map_or(&[],|r|r.accounts.as_slice()),ctx.now_ms,&policy)?;
             let fences = load_fences(tx,provider)?;
-            let family = policy.family_for_model(&previous.model);
-            let pool = params.request(principal,false).pool;
+            let mut account_holds = BTreeMap::<&str, Option<i64>>::new();
+            for fence in fences.iter().filter(|f| f.applies_to(&previous.model, family, pool.as_deref())) {
+                let reset = fence.reset.at_ms();
+                // Leave past-reset fences to the ordinary admission allocator.
+                // It checks for a binding reading and claims any due recovery
+                // trial atomically; passing the reset does not clear evidence.
+                // Older continuations stored this same report's reset as a
+                // retry hint, so recognize it only with the original evidence.
+                let old_continuation_fence = !still_exhausted && fence.account_id == current.account_id
+                    && fence.observed_at_ms == same_refusal_at && fence.retry_hint_ms == own_reset;
+                if reset.is_some_and(|at| at <= ctx.now_ms) || old_continuation_fence {
+                    continue;
+                }
+                account_holds.entry(&fence.account_id).and_modify(|at| *at = (*at).max(reset)).or_insert(reset);
+            }
             let candidates=params.request(principal,false).candidates;
             let compatible:Vec<_>=reset_roster.iter().filter_map(|r|r.roster.as_ref()).flat_map(|r|&r.accounts)
-                .filter(|a|a.account_id!=current.account_id).flat_map(|a|a.credentials.iter().map(move|c|(a,c)))
+                .flat_map(|a|a.credentials.iter().map(move|c|(a,c)))
                 .filter(|(a,c)|classes.method(&c.credential_id)==method && input.as_ref().is_none_or(|input|input.compatible(classes,&c.credential_id)) && !signed_out.contains(&c.credential_id) && candidates.as_ref().is_none_or(|candidates|candidates.contains(&a.account_id,&c.credential_id))).collect();
-            let mut until = route_fenced.iter().filter(|(a,_)|compatible.iter().any(|(candidate,_)|candidate.account_id==**a)).map(|(_,at)|*at).filter(|at|*at>ctx.now_ms).min();
+            let mut all_held = !compatible.is_empty();
+            let mut until: Option<i64> = None;
             for (account,credential) in compatible {
-                if let Some(at)=classes.quota_hold_reset(provider,&credential.credential_id) {
-                    until=Some(until.map_or(at,|old|old.min(at)));
-                }
+                let own_held = still_exhausted && account.account_id == current.account_id;
+                let account_hold = account_holds.get(account.account_id.as_str());
+                let mut wake_at = [
+                    own_held.then_some(own_reset).flatten(),
+                    route_fenced.get(&account.account_id).copied(),
+                    classes.quota_hold_reset(provider, &credential.credential_id),
+                    account_hold.copied().flatten(),
+                ].into_iter().flatten().filter(|at| *at > ctx.now_ms).max();
                 if classes.refusals.iter().any(|fence| fence.provider_id == *provider
                     && fence.credential_id == credential.credential_id
                     && fence.code == striatum_core::route_state_store::SIGNED_OUT_FENCE_CODE) {
@@ -523,18 +560,16 @@ pub(crate) fn continue_account_with_call(
                         && origin.provider == *provider && origin.credential_id.as_deref() == Some(&credential.credential_id))
                         .map(|origin| classes.recheck_hint(origin, &account.account_id, &previous.model))
                         .filter(|at| *at > ctx.now_ms) {
-                        until = Some(until.map_or(at, |old| old.min(at)));
+                        wake_at = Some(wake_at.map_or(at, |old| old.max(at)));
                     }
+                }
+                all_held &= own_held || account_hold.is_some() || wake_at.is_some();
+                if let Some(at) = wake_at {
+                    until = Some(until.map_or(at, |old| old.min(at)));
                 }
             }
             if let Some(roster) = &mut roster.roster {
-                roster.accounts.retain(|a| {
-                    let held: Vec<_> = fences.iter().filter(|f|f.account_id==a.account_id && f.applies_to(&previous.model,family,pool.as_deref())).collect();
-                    for at in held.iter().filter_map(|f|f.reset.at_ms()).filter(|at|*at>ctx.now_ms) {
-                        until=Some(until.map_or(at,|old|old.min(at)));
-                    }
-                    held.is_empty()
-                });
+                roster.accounts.retain(|a| !account_holds.contains_key(a.account_id.as_str()));
             }
             // Class/service-tier restrictions were prepared using the previous decision.
             // Bind the offered account only after creating its model decision, so the
@@ -575,9 +610,12 @@ pub(crate) fn continue_account_with_call(
                     if let Some(at) = detail.as_ref().and_then(|d|d["reset_at_ms"].as_i64()).filter(|at|*at>ctx.now_ms) {
                         until=Some(until.map_or(at,|old|old.min(at)));
                     }
-                    // Excluding this run's signed-out credentials is not missing
-                    // authorization: it is waiting for a different usable account.
-                    let code = if !signed_out.is_empty() && code == "auth_required" { "account_pool_exhausted".into() } else { code };
+                    // A roster emptied by fences or this run's refusals is a
+                    // wait for usable capacity, not a request for a new login.
+                    let code = if (code == "auth_required" && !signed_out.is_empty())
+                        || (all_held && matches!(code.as_str(), "auth_required" | "account_selection_unavailable")) {
+                        "account_pool_exhausted".into()
+                    } else { code };
                     // The run's conversation waits until the hold's `until_ms`,
                     // which may come before the refusal's own reset.
                     if code == "concurrency_full" {

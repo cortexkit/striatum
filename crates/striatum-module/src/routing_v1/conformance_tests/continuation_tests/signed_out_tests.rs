@@ -359,15 +359,26 @@ async fn signed_out_is_never_reoffered_to_reporting_run_after_global_recovery() 
     let mut next = request.clone();
     next["selection_id"] = json!("after-recovery");
     next["previous_decision_id"] = offer["decision_id"].clone();
-    next["exhausted"] = json!({"credential_id":offer["credential_id"],"account":offer["account"],"limit_window":"five_hour","observed_at_ms":account_selection::now_ms(),"resets_at_ms":account_selection::now_ms()+300_000});
+    let observed_at = crate::now_ms();
+    let own_reset = observed_at + 300_000;
+    next["exhausted"] = json!({"credential_id":offer["credential_id"],"account":offer["account"],"limit_window":"five_hour","observed_at_ms":observed_at,"resets_at_ms":own_reset});
     let held = result(runner.call("route.account_for", &next).await);
     assert_eq!(
         held["kind"], "hold",
         "the run must remember its signed-out credential: {held}"
     );
-    assert!(
-        held.get("until_ms").is_none(),
-        "an excluded credential is not a wake target: {held}"
+    assert_eq!(
+        held["until_ms"], own_reset,
+        "the signed-out login is still excluded for this run and cannot be a wake target: {held}"
+    );
+
+    let _after_reset = crate::InjectedClock::set(own_reset);
+    next["selection_id"] = json!("after-own-reset");
+    let resumed = result(runner.call("route.account_for", &next).await);
+    assert_eq!(resumed["kind"], "offer", "{resumed}");
+    assert_eq!(
+        resumed["credential_id"], offer["credential_id"],
+        "{resumed}"
     );
 }
 
