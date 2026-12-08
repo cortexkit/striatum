@@ -272,6 +272,14 @@ fn resolve_storage_descriptor(
     Ok(dev_descriptor(module_id, path))
 }
 fn main() {
+    // `ck` decides whether `ck striatum ...` is a command domain by running
+    // `ck-striatum --ck-domain` once: one headline line and exit 0. Answer
+    // before logging, settings or a daemon connection, which the probe has
+    // none of.
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--ck-domain")) {
+        println!("AI Model Routing: lift a key's block and preview model picks");
+        std::process::exit(0);
+    }
     // Print startup and option errors as plain text (Display), never as Rust
     // `Debug`: returning `Result` from `main` would render each error as
     // `Error: Message("...")` instead of the message itself. The exit
