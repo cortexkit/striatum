@@ -728,9 +728,10 @@ pub(super) fn catalog_fact(
 }
 
 /// The account allocator's state for `accounts`: a vault listing of each
-/// account's credential and a fresh quota reading with headroom.
+/// account's credential and, when requested, a fresh quota reading with headroom.
 fn account_state(
     accounts: &[cortexkit_role_routing_conformance::CatalogAccount],
+    with_quota_readings: bool,
 ) -> AccountQuotaState {
     let now = account_selection::now_ms();
     let mut state = AccountQuotaState::default();
@@ -766,6 +767,9 @@ fn account_state(
         ..Default::default()
     };
     account_quota::apply_roster_listing(&mut state, &listing, now);
+    if !with_quota_readings {
+        return state;
+    }
     let readings: Vec<Value> = accounts
         .iter()
         .map(|account| {
@@ -803,7 +807,7 @@ fn account_state(
 /// subscription providers in the routing configuration, accounts in the
 /// allocator.
 pub(super) fn install_catalog(harness: &Harness, catalog: &Catalog) {
-    install_catalog_with(harness, catalog, Harness::install_facts);
+    install_catalog_with(harness, catalog, Harness::install_facts, true);
 }
 
 pub(super) fn publish_runner_serves(
@@ -930,6 +934,7 @@ fn install_catalog_with(
     harness: &Harness,
     catalog: &Catalog,
     install_facts: impl FnOnce(&Harness, &[ModelFact]),
+    with_quota_readings: bool,
 ) {
     let facts: Vec<ModelFact> = catalog
         .models
@@ -1096,7 +1101,7 @@ fn install_catalog_with(
         .get()
         .expect("a harness initializes the account state")
         .lock()
-        .unwrap() = account_state(&catalog.accounts);
+        .unwrap() = account_state(&catalog.accounts, with_quota_readings);
 }
 
 pub(super) fn install_panel_families(harness: &Harness, catalog: &Catalog) {
@@ -2890,7 +2895,7 @@ async fn split_restart_replays_a_completed_admission_before_and_after_moving_his
     let request = json!({"provider":fixture::SUBSCRIPTION_PROVIDER,"model":"model-c",
         "conversation_key":"split-conversation","admission_id":"split-admission"});
     let expected = seed_062_admission(&harness, &request, true, now);
-    install_catalog_with(&harness, &fixture::catalog(), seed_097_facts);
+    install_catalog_with(&harness, &fixture::catalog(), seed_097_facts, true);
     seed_097_completion(&harness, now);
     let mut harness = Arc::try_unwrap(harness).ok().unwrap();
     let descriptor = dev_descriptor(DEFAULT_MODULE_ID, harness.store_path().to_string_lossy());
