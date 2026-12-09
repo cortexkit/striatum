@@ -338,6 +338,11 @@ pub(crate) fn credential_providers(
     resolve_provider_mapping(&row.provider_ids, &row.serves, catalog)
 }
 
+pub(crate) fn is_credential_keyed_api_key(row: &ListedCredential) -> bool {
+    row.account_id.is_none()
+        && row.auth_method.as_deref().unwrap_or(&row.credential_type) == "apikey"
+}
+
 pub(crate) fn resolve_provider_mapping(
     provider_ids: &[String],
     serves: &[String],
@@ -933,8 +938,9 @@ impl CredentialData {
         self.providers.clone()
     }
 
-    /// Resolve only missing vault account ids from unambiguous, live producer
-    /// linkages under the credential's providers. Never modify the vault view.
+    /// Keep a bare API key's vault id as its account id. For other credentials,
+    /// resolve missing account ids from unambiguous producer links without
+    /// modifying the vault view.
     pub(crate) fn quota_account_ids(
         &self,
         quota: &crate::account_quota::AccountQuotaState,
@@ -944,6 +950,9 @@ impl CredentialData {
             .map(|row| {
                 if let Some(account) = &row.account_id {
                     return (row.id.clone(), Some(account.clone()));
+                }
+                if is_credential_keyed_api_key(row) {
+                    return (row.id.clone(), Some(row.id.clone()));
                 }
                 if let Some(account) = quota.inferred_account(row) {
                     return (row.id.clone(), account.map(str::to_owned));
@@ -974,6 +983,20 @@ impl CredentialData {
                 (row.id.clone(), account)
             })
             .collect()
+    }
+
+    pub(crate) fn credential_keyed_api_key_providers(
+        &self,
+    ) -> impl Iterator<Item = (&str, Vec<String>)> {
+        self.listed
+            .iter()
+            .filter(|row| is_credential_keyed_api_key(row))
+            .map(|row| {
+                (
+                    row.id.as_str(),
+                    credential_providers(row, &self.catalog_providers),
+                )
+            })
     }
 
     pub(crate) fn credential_conditions(

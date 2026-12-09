@@ -176,6 +176,7 @@ struct BlockIndex {
     refusals: BTreeSet<(String, String)>,
 }
 
+#[derive(Clone)]
 struct ReadingRecord {
     reading: account_quota::StoredReading,
     decoded: Option<AccountEntry>,
@@ -185,6 +186,7 @@ struct ReadingRecord {
 #[derive(Default)]
 struct ReadingIndex {
     accounts: BTreeMap<String, Vec<ReadingRecord>>,
+    credential_keys: BTreeMap<String, Vec<ReadingRecord>>,
     tombstones: BTreeMap<String, Vec<account_quota::StoredReading>>,
     binding_conflicts: BTreeMap<String, Vec<account_quota::StoredReading>>,
     quota_signal: BTreeSet<String>,
@@ -245,6 +247,10 @@ impl ClassContext {
             #[cfg(test)]
             count_index_build(1);
             let mut index = ReadingIndex::default();
+            let key_providers: BTreeMap<_, _> = self
+                .credentials
+                .credential_keyed_api_key_providers()
+                .collect();
             for reading in self.quota.readings.readings.values() {
                 if self.quota.binding_conflict(reading) {
                     if let Some(credential) = reading.entry["credentialRef"].as_str() {
@@ -271,15 +277,35 @@ impl ClassContext {
                     .get("fetchedAt")
                     .and_then(Value::as_str)
                     .and_then(account_quota::parse_rfc3339_ms);
+                let record = ReadingRecord {
+                    reading: reading.clone(),
+                    decoded,
+                    fetched,
+                };
+                // A provider can report its own account for a key. Attach the
+                // reading to that exact vault credential without renaming it or
+                // replacing the producer-account lookup used by sign-ins.
+                if let Some((credential, provider)) = reading.entry["credentialRef"]
+                    .as_str()
+                    .zip(reading.routing_provider())
+                    .filter(|(credential, _)| *credential != reading.account_id)
+                {
+                    if key_providers
+                        .get(credential)
+                        .is_some_and(|providers| providers.iter().any(|id| id == provider))
+                    {
+                        index
+                            .credential_keys
+                            .entry(credential.to_owned())
+                            .or_default()
+                            .push(record.clone());
+                    }
+                }
                 index
                     .accounts
                     .entry(reading.account_id.clone())
                     .or_default()
-                    .push(ReadingRecord {
-                        reading: reading.clone(),
-                        decoded,
-                        fetched,
-                    });
+                    .push(record);
             }
             index.quota_signal.extend(
                 index
@@ -292,6 +318,34 @@ impl ClassContext {
             );
             index
         })
+    }
+
+    fn account_readings<'a>(
+        &'a self,
+        row: &'a cortexkit_claustrum_client::ListedCredential,
+        fact: &'a striatum_core::ModelFact,
+    ) -> impl Iterator<Item = &'a ReadingRecord> {
+        let index = self.reading_index();
+        let linked = crate::broca_credentials::is_credential_keyed_api_key(row)
+            .then(|| index.credential_keys.get(&row.id))
+            .flatten()
+            .into_iter()
+            .flatten()
+            .filter(|record| {
+                record.reading.routing_provider().is_some_and(|provider| {
+                    provider == fact.provider_id
+                        || self
+                            .targets
+                            .get(&fact.provider_id)
+                            .is_some_and(|target| target == provider)
+                })
+            });
+        index
+            .accounts
+            .get(self.account_id(row))
+            .into_iter()
+            .flatten()
+            .chain(linked)
     }
 
     pub(super) fn indexed_origins<'a>(
@@ -1784,11 +1838,8 @@ impl ClassContext {
                 warn_rejected_quota(&row.id, reading, reason, self.now_ms);
             }
         }
-        let reading = index
-            .accounts
-            .get(&account_id)
-            .into_iter()
-            .flatten()
+        let reading = self
+            .account_readings(row, fact)
             .filter(|reading| {
                 let reading = &reading.reading;
                 let vendor = reading.routing_provider();
@@ -1871,7 +1922,7 @@ impl ClassContext {
                                 && self.indexed_origin_due(origin, &account_id, &fact.model_id)
                         })
                 })
-                .filter(|_| self.reading_index().quota_signal.contains(&account_id))
+                .filter(|reading| index.quota_signal.contains(&reading.reading.account_id))
                 .and_then(|reading| {
                     quota_reading_from_entry(
                         reading.decoded.as_ref()?,
@@ -3387,11 +3438,7 @@ impl ClassContext {
             {
                 let account = self.account_id(row);
                 if let Some(reading) = self
-                    .reading_index()
-                    .accounts
-                    .get(account)
-                    .into_iter()
-                    .flatten()
+                    .account_readings(row, fact)
                     .max_by_key(|reading| reading.fetched)
                 {
                     add_spend_inputs(&mut context, account, &reading.reading.entry);
