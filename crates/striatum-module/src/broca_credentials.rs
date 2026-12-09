@@ -338,6 +338,9 @@ pub(crate) fn credential_providers(
     resolve_provider_mapping(&row.provider_ids, &row.serves, catalog)
 }
 
+/// An API key the vault lists without a provider account id. Its account is
+/// the credential itself, however a quota reading names the provider's own
+/// account for it, so runners and routing agree on the id.
 pub(crate) fn is_credential_keyed_api_key(row: &ListedCredential) -> bool {
     row.account_id.is_none()
         && row.auth_method.as_deref().unwrap_or(&row.credential_type) == "apikey"
