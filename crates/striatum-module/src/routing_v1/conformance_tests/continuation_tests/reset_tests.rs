@@ -1,5 +1,7 @@
 use super::*;
 
+mod resetless_probe_tests;
+
 const NOW: u64 = 1_796_747_556_459;
 const OWN_RESET: u64 = 1_796_788_800_000;
 const MAIN_RESET: u64 = 1_796_824_800_000;

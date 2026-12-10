@@ -522,10 +522,10 @@ pub(crate) fn continue_account_with_call(
                 roster.accounts.retain(|a| (!still_exhausted || a.account_id != current.account_id) && !a.credentials.is_empty());
             }
             refresh_blocks(tx,provider,roster.roster.as_ref().map_or(&[],|r|r.accounts.as_slice()),ctx.now_ms,&policy)?;
-            let fences = load_fences(tx,provider)?;
+            let blocks = load_blocks(tx,provider)?;
             let mut account_holds = BTreeMap::<&str, Option<i64>>::new();
             let mut fence_windows = BTreeMap::<&str, Vec<limit_window::Evidence>>::new();
-            for fence in fences.iter().filter(|f| f.applies_to(&previous.model, family, pool.as_deref())) {
+            for (id, fence) in blocks.iter().filter(|(_, fence)| fence.applies_to(&previous.model, family, pool.as_deref())) {
                 let reset = fence.reset.at_ms();
                 // Leave past-reset fences to the ordinary admission allocator.
                 // It checks for a binding reading and claims any due recovery
@@ -536,6 +536,18 @@ pub(crate) fn continue_account_with_call(
                     && fence.observed_at_ms == same_refusal_at && fence.retry_hint_ms == own_reset;
                 if reset.is_some_and(|at| at <= ctx.now_ms) || old_continuation_fence {
                     continue;
+                }
+                if reset.is_none() {
+                    // Without a known reset, the recheck clock is the only
+                    // recovery signal. Admission checks and claims the probe
+                    // against the current clocks before offering the account.
+                    let origin_key = json!([id]).to_string();
+                    if classes.rechecks.iter().any(|origin| {
+                        origin.kind == "account" && origin.quota && origin.origin_key == origin_key
+                            && classes.origin_due(origin, &fence.account_id, &previous.model)
+                    }) {
+                        continue;
+                    }
                 }
                 account_holds.entry(&fence.account_id).and_modify(|at| *at = (*at).max(reset)).or_insert(reset);
                 fence_windows.entry(&fence.account_id).or_default().push((reset, classes.stored_fence_window(provider, fence)));
