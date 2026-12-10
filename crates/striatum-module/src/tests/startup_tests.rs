@@ -349,10 +349,18 @@ fn manifest_publishes_the_display_name_and_project_name() {
 fn manifest_declares_the_phone_operations_connected_devices_supplied() {
     // Connected Devices' file for routing: these declarations replace hand
     // grants, so a release phone can use the picker and dictation unprompted.
-    let supplied: serde_json::Value = serde_json::from_str(include_str!(
+    let mut supplied: serde_json::Value = serde_json::from_str(include_str!(
         "../../fixtures/callosum-phone-declarations-1205/striatum.json"
     ))
     .unwrap();
+    let head_choices = supplied["provider_declarations"]["callosum"]["phone_operations"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|operation| operation["name"] == ROUTE_HEAD_CHOICES_OP)
+        .expect("route.head_choices in the supplied declaration");
+    assert_eq!(head_choices["audience"], serde_json::json!(["phone"]));
+    head_choices["audience"] = serde_json::json!(["app", "phone"]);
     let manifest = serde_json::to_value(manifest(DEFAULT_MODULE_ID)).unwrap();
     assert_eq!(
         manifest["provider_declarations"],
@@ -367,7 +375,7 @@ fn manifest_declares_the_phone_operations_connected_devices_supplied() {
         &serde_json::json!({ "manifest": manifest }),
     )
     .unwrap();
-    // A declared name routing doesn't serve would open nothing on the phone.
+    // A declared name routing doesn't serve would open nothing for a paired device.
     let served = served_operations()
         .into_iter()
         .map(|operation| operation.name)
@@ -445,6 +453,15 @@ fn print_manifest_carries_the_whole_manifest_and_the_operation_kinds() {
     assert_eq!(
         route_select,
         &serde_json::json!({ "name": ROUTE_SELECT_OP, "kind": "mutate" })
+    );
+    // Paired apps only send operations declared as queries.
+    let head_choices = kinds
+        .iter()
+        .find(|operation| operation["name"] == ROUTE_HEAD_CHOICES_OP)
+        .expect("route.head_choices printed");
+    assert_eq!(
+        head_choices,
+        &serde_json::json!({ "name": ROUTE_HEAD_CHOICES_OP, "kind": "query" })
     );
 }
 

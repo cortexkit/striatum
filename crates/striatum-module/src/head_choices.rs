@@ -56,6 +56,16 @@ pub(super) fn remember_bind(
     }
 }
 
+#[cfg(test)]
+pub(super) fn recorded_operator_for_test(channel: u16, epoch: u32) -> Option<bool> {
+    operator_binds()
+        .lock()
+        .unwrap()
+        .get(&channel)
+        .filter(|(bound, _)| *bound == epoch)
+        .map(|(_, operator)| *operator)
+}
+
 pub(super) fn forget_bind(channel: u16, epoch: u32) {
     if let Ok(mut binds) = operator_binds().lock() {
         if binds

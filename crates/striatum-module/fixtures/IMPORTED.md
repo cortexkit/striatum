@@ -366,3 +366,12 @@ file matched its entry in that folder's `SHA256SUMS` before import.
 | Imported path | SHA-256 |
 | --- | --- |
 | `callosum-phone-declarations-1205/striatum.json` | `bbd2007286bbe8ed62a2fe4b6c064b7c37e515487a203a0b4bf963edd6104f0a` |
+
+## Connected Devices provider route binds
+
+`callosum-provider-route-binds-v1.1/cases.json` copies four recorded provider
+route-bind cases byte for byte.
+
+| Imported path | Source repository | Source tag | Source commit | SHA-256 |
+| --- | --- | --- | --- | --- |
+| `callosum-provider-route-binds-v1.1/cases.json` | Connected Devices (`callosum`) | `provider-route-binds-vectors-v1.1` | `52521188463c9acec4618026958524c27c0c07b7` | `c797d2f48854bc60b3cac80a753d8325e2712b6df9a1c41f3f8e1f6d1b9679da` |
