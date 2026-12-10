@@ -176,10 +176,10 @@ impl Drop for SqliteRouteStateStore {
             drop(self.account_writer.take());
             history.close_reader_and_checkpoint(progress);
             if let Some(maintenance) = self.maintenance.as_mut() {
-                if let Some(progress) = progress {
-                    progress.step("checkpoint state through maintenance connection");
-                }
                 let conn = maintenance.get_mut().unwrap_or_else(|p| p.into_inner());
+                if let Some(progress) = progress {
+                    progress.state_checkpoint_step(conn);
+                }
                 if let Err(error) = crate::history::truncate_wal(conn, progress) {
                     tracing::warn!(%error, "could not checkpoint routing state on shutdown");
                 }
