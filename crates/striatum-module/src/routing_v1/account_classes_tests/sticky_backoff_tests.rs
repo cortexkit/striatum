@@ -1,6 +1,8 @@
 use super::*;
 use crate::routing_v1::conformance_tests::Route;
 
+mod quota_probe_tests;
+
 const MODEL: &str = "claude-opus-5-5";
 const ACCOUNT_A: &str = "subscription-a";
 const ACCOUNT_B: &str = "subscription-b";
@@ -53,15 +55,15 @@ fn set_logins(harness: &Harness, view: &str, logins: &[(&str, &str)]) {
 }
 
 async fn fixture() -> (Arc<Harness>, Route, Route) {
+    fixture_with_logins(&[(LOGIN_A, ACCOUNT_A), (LOGIN_B, ACCOUNT_B)]).await
+}
+
+async fn fixture_with_logins(logins: &[(&str, &str)]) -> (Arc<Harness>, Route, Route) {
     let harness = Harness::new("sticky-backoff");
     let fact = subscription_fact();
     harness.install_facts(&[fact.clone()]);
     catalog_fact(&harness, &fact);
-    set_logins(
-        &harness,
-        "subscription-logins",
-        &[(LOGIN_A, ACCOUNT_A), (LOGIN_B, ACCOUNT_B)],
-    );
+    set_logins(&harness, "subscription-logins", logins);
     harness.edit_config(|config| {
         config["runners"] = json!([
             {"module":"thalamus-harness","via_vault":true},

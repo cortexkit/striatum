@@ -1890,15 +1890,20 @@ pub(super) fn serve_with_pin_diagnostic(
     };
     let mut fences = load_fences(tx, provider)?;
     fences.retain(|fence| {
-        params.fork_of.is_some() || {
-            !origins.iter().any(|origin| {
-                origin.kind == "account"
-                    && origin.account_id.as_deref() == Some(&fence.account_id)
-                    && origin.evidence_at == fence.observed_at_ms
-                    && quota_due(&fence.account_id, "")
-                    && !binding_reading(origin, &fence.account_id)
-            })
+        if params.fork_of.is_some() {
+            return true;
         }
+        let due = origins.iter().find(|origin| {
+            origin.kind == "account"
+                && origin.account_id.as_deref() == Some(&fence.account_id)
+                && origin.evidence_at == fence.observed_at_ms
+                && quota_due(&fence.account_id, "")
+                && !binding_reading(origin, &fence.account_id)
+        });
+        if due.is_some_and(|origin| origin.quota) {
+            inputs.due_quota_probe_fences.push(fence.clone());
+        }
+        due.is_none()
     });
     let mut state = AllocatorState {
         roster: probe_roster,
