@@ -1,5 +1,7 @@
 use std::{
-    fmt,
+    ffi::OsString,
+    fmt, fs,
+    io::ErrorKind,
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
@@ -12,7 +14,7 @@ pub struct StoreCloseProgress(Arc<Mutex<Progress>>);
 
 #[derive(Default)]
 struct Progress {
-    current: Option<(&'static str, Instant, Option<Checkpoint>)>,
+    current: Option<(Instant, Step)>,
     finished: Vec<Step>,
 }
 
@@ -20,6 +22,7 @@ struct Progress {
 struct Step {
     name: &'static str,
     elapsed: Duration,
+    wal_bytes: Option<u64>,
     checkpoint: Option<Checkpoint>,
 }
 
@@ -33,6 +36,9 @@ pub(super) struct Checkpoint {
 impl fmt::Display for Step {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{} ({:?})", self.name, self.elapsed)?;
+        if let Some(bytes) = self.wal_bytes {
+            write!(f, " [WAL bytes before checkpoint={bytes}]")?;
+        }
         if let Some(result) = self.checkpoint {
             write!(
                 f,
@@ -49,17 +55,39 @@ impl StoreCloseProgress {
         self.advance(Some(name));
     }
 
+    pub(super) fn state_checkpoint_step(&self, conn: &rusqlite::Connection) {
+        self.step("checkpoint state through maintenance connection");
+        // A successful TRUNCATE resets the frame counters. Capture the file size
+        // before SQLite starts so it is also available if the checkpoint stalls.
+        let wal_bytes = conn.path().and_then(|path| {
+            let mut wal = OsString::from(path);
+            wal.push("-wal");
+            match fs::metadata(wal) {
+                Ok(metadata) => Some(metadata.len()),
+                Err(error) if error.kind() == ErrorKind::NotFound => Some(0),
+                Err(_) => None,
+            }
+        });
+        if let Some((_, step)) = self.0.lock().unwrap().current.as_mut() {
+            step.wal_bytes = wal_bytes;
+        }
+    }
+
     fn advance(&self, next: Option<&'static str>) {
         let now = Instant::now();
         let finished = {
             let mut progress = self.0.lock().unwrap();
-            let current = next.map(|name| (name, now, None));
-            std::mem::replace(&mut progress.current, current).map(|(name, started, checkpoint)| {
+            let current = next.map(|name| {
                 let step = Step {
                     name,
-                    elapsed: now - started,
-                    checkpoint,
+                    elapsed: Duration::ZERO,
+                    wal_bytes: None,
+                    checkpoint: None,
                 };
+                (now, step)
+            });
+            std::mem::replace(&mut progress.current, current).map(|(started, mut step)| {
+                step.elapsed = now - started;
                 progress.finished.push(step);
                 step
             })
@@ -70,8 +98,8 @@ impl StoreCloseProgress {
     }
 
     pub(super) fn checkpoint(&self, result: Checkpoint) {
-        if let Some((_, _, checkpoint)) = self.0.lock().unwrap().current.as_mut() {
-            *checkpoint = Some(result);
+        if let Some((_, step)) = self.0.lock().unwrap().current.as_mut() {
+            step.checkpoint = Some(result);
         }
     }
 
@@ -84,14 +112,10 @@ impl StoreCloseProgress {
             (progress.current, progress.finished.clone())
         };
         let mut line = match current {
-            Some((name, started, checkpoint)) => format!(
-                "running: {}",
-                Step {
-                    name,
-                    elapsed: started.elapsed(),
-                    checkpoint
-                },
-            ),
+            Some((started, mut step)) => {
+                step.elapsed = started.elapsed();
+                format!("running: {step}")
+            }
             None => "no step running".into(),
         };
         for step in finished {
