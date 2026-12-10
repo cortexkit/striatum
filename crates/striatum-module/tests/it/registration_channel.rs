@@ -33,14 +33,13 @@ use tokio::{
 };
 
 use super::routing_child_tests::RoutingChild;
+use super::store_template_tests::copy_migrated_store;
 
 const KEY: [u8; 32] = [7; 32];
 const DAEMON: [u8; 16] = [0; 16];
 const DAEMON_VERSION: &str = "0.50.17";
 const NONCE: &str = "legacy-test-nonce";
-// A hang detector for a spawned `ck-striatum`, not a speed bound. On hosted
-// Windows runners several of these processes start at once, each migrating a
-// fresh store, and startup there has taken more than 12 s.
+// A hang detector for a spawned `ck-striatum`, not a speed bound.
 const DEADLINE: Duration = Duration::from_secs(60);
 
 struct Rig {
@@ -67,6 +66,12 @@ impl Rig {
             .as_bytes(),
         );
         Self { scratch, tcp }
+    }
+
+    async fn with_store() -> Self {
+        let rig = Self::new().await;
+        copy_migrated_store(&rig.scratch);
+        rig
     }
 
     fn command(&self) -> std::process::Command {
@@ -216,7 +221,7 @@ async fn hello_uses_named_pipe_without_launch_nonce_or_tcp_dial() {
 }
 
 async fn assert_hello_uses_private_channel() {
-    let rig = Rig::new().await;
+    let rig = Rig::with_store().await;
     let (child, mut socket) = rig.launch().await;
     let hello = timeout(DEADLINE, async {
         tokio::select! {
@@ -259,7 +264,7 @@ async fn broken_channel_fails_instead_of_dialing_tcp() {
 
 #[tokio::test]
 async fn legacy_hello_still_dials_tcp_and_presents_launch_nonce() {
-    let rig = Rig::new().await;
+    let rig = Rig::with_store().await;
     let mut command = rig.command();
     command.env_remove(HANDOFF_ENV);
     let child = spawn(command);
@@ -418,7 +423,7 @@ async fn next_consumer_frame(peer: &mut TcpStream) -> Option<Frame> {
 
 #[tokio::test]
 async fn quota_and_sdk_present_minted_claims_before_route_traffic() {
-    let rig = Rig::new().await;
+    let rig = Rig::with_store().await;
     let (child, mut socket) = rig.launch().await;
     let (mut primary, hello): (Box<dyn Stream>, _) = timeout(DEADLINE, async {
         tokio::select! {
