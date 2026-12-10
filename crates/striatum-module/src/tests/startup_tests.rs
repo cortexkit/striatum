@@ -348,7 +348,8 @@ fn manifest_publishes_the_display_name_and_project_name() {
 #[test]
 fn manifest_declares_the_phone_operations_connected_devices_supplied() {
     // Connected Devices' file for routing: these declarations replace hand
-    // grants, so a release phone can use the picker and dictation unprompted.
+    // grants, so a paired phone running a release build can use the picker and
+    // dictation unprompted.
     let mut supplied: serde_json::Value = serde_json::from_str(include_str!(
         "../../fixtures/callosum-phone-declarations-1205/striatum.json"
     ))
