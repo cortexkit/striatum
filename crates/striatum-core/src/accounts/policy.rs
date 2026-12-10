@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
-use super::{AccountView, CreditExpiry, EpochMs, PoolKey};
+use super::{AccountView, CreditExpiry, EpochMs, Fence, PoolKey};
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -53,6 +53,9 @@ pub struct AllocationContext {
     /// explain why an affinity to that exact login was left.
     pub continuation_pin_view: Option<Arc<AccountView>>,
     pub credential_probe_notes: BTreeMap<String, String>,
+    /// Confirmed account or pool blocks bypassed for a due quota probe.
+    /// They still invalidate an existing pin when another account can serve it.
+    pub due_quota_probe_fences: Vec<Fence>,
     pub credit_backed_billing_probes: BTreeSet<String>,
     pub hold_ok: Option<bool>,
     pub parent_account_id: Option<String>,

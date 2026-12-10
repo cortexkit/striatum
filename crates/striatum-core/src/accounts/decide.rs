@@ -245,15 +245,20 @@ impl<'a> Allocator<'a> {
             return self.operator_override(override_);
         }
         let mut previous = None;
+        let mut skipped_probe_account = None;
         if let Some(affinity) = &self.state.affinity {
             if self.policy.strategy == AccountStrategy::Ordered
                 || self.policy.strategy == AccountStrategy::RoundRobin
             {
-                return self.cold(Some(previous_pin(affinity)));
+                return self.cold(Some(previous_pin(affinity)), None);
             }
-            match self.evaluate_affinity(affinity, true) {
+            let reason = match self.evaluate_affinity(affinity, true) {
                 AffinityVerdict::Retain { degraded } => {
-                    return self.sticky_hit(affinity, degraded);
+                    let Some(reason) = self.quota_probe_invalidation(affinity) else {
+                        return self.sticky_hit(affinity, degraded);
+                    };
+                    skipped_probe_account = Some(affinity.account_id.as_str());
+                    reason
                 }
                 AffinityVerdict::Hold(hold) => {
                     self.explanation.affinity = AffinityNote::Held {
@@ -267,21 +272,20 @@ impl<'a> Allocator<'a> {
                         explanation: self.explanation,
                     };
                 }
-                AffinityVerdict::Leave(reason) => {
-                    self.explanation.affinity = AffinityNote::Invalidated {
-                        account_id: affinity.account_id.clone(),
-                        reason,
-                    };
-                    previous = Some(previous_pin(affinity));
-                }
-            }
+                AffinityVerdict::Leave(reason) => reason,
+            };
+            self.explanation.affinity = AffinityNote::Invalidated {
+                account_id: affinity.account_id.clone(),
+                reason,
+            };
+            previous = Some(previous_pin(affinity));
         } else if let Some(preferred) = &self.request.preferred_existing_account {
             match self.import(preferred) {
                 Ok(decision) => return decision,
-                Err(this) => return this.cold(None),
+                Err(this) => return this.cold(None, None),
             }
         }
-        self.cold(previous)
+        self.cold(previous, skipped_probe_account)
     }
 
     fn fork(mut self, parent: &super::policy::ForkParent) -> Decision {
@@ -969,6 +973,31 @@ impl<'a> Allocator<'a> {
         AffinityVerdict::Retain { degraded }
     }
 
+    fn quota_probe_invalidation(
+        &self,
+        affinity: &ConversationAffinity,
+    ) -> Option<InvalidationReason> {
+        let account = &affinity.account_id;
+        let fence = self.context.due_quota_probe_fences.iter().find(|fence| {
+            &fence.account_id == account
+                && fence.applies_to(&self.model, self.family, self.request.pool.as_deref())
+        })?;
+        if self.using_credits(account) || !self.roster_usable() {
+            return None;
+        }
+        // A recheck opens a probe, not proof of recovery. Keep the pin only
+        // when cold placement among the other accounts would not admit.
+        self.views
+            .iter()
+            .copied()
+            .filter(|view| &view.account_id != account)
+            .map(|view| self.evaluate_cold(view))
+            .any(|eval| eval.eligible() || eval.eligible_below_broca_floor())
+            .then(|| InvalidationReason::ConfirmedExhaustion {
+                pool: fence.pool.clone(),
+            })
+    }
+
     fn sticky_hit(
         mut self,
         affinity: &ConversationAffinity,
@@ -1193,7 +1222,11 @@ impl<'a> Allocator<'a> {
             .unwrap_or(usize::MAX)
     }
 
-    fn cold(mut self, previous: Option<PreviousPin>) -> Decision {
+    fn cold(
+        mut self,
+        previous: Option<PreviousPin>,
+        skipped_probe_account: Option<&str>,
+    ) -> Decision {
         if !self.roster_usable() {
             return refuse(
                 self.explanation,
@@ -1205,6 +1238,7 @@ impl<'a> Allocator<'a> {
             .views
             .iter()
             .filter(|view| !self.context.route_fenced.contains(&view.account_id))
+            .filter(|view| skipped_probe_account != Some(view.account_id.as_str()))
             .map(|view| self.evaluate_cold(view))
             .collect();
         if evals.is_empty() {
