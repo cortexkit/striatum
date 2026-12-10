@@ -1030,7 +1030,8 @@ async fn recorded_callosum_phone_and_app_routes_can_read_head_choices() {
         bind.clone()
     };
     let app = recorded_bind("app");
-    // A direct caller can claim the same harness name without being attested.
+    // A direct caller can send the app's `fed-app:` harness without Connected
+    // Devices' attested principal or federated scope; it isn't an operator.
     let mut direct = app.clone();
     direct["principal"] = json!({"kind":"direct"});
     direct.as_object_mut().unwrap().remove("scope");

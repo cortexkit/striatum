@@ -1004,8 +1004,9 @@ fn printed_operation_kinds() -> Vec<PrintedManifestOperation> {
 /// The person-facing module name, from the fleet's approved list of plain names.
 pub(crate) const DISPLAY_NAME: &str = "AI Model Routing";
 
-/// Connected Devices opens the model picker to paired apps and release phones.
-/// Model selection and the dictation and voice engine choice remain phone-only.
+/// Connected Devices opens the model picker to paired apps and to paired phones
+/// running a release build (one that proved itself with App Attest). Model
+/// selection and the dictation and voice engine choice remain phone-only.
 /// Connected Devices owns this entry's shape; the daemon only checks its size.
 fn phone_declarations() -> subc_protocol::provider_declarations::ProviderDeclarations {
     let operations = [
