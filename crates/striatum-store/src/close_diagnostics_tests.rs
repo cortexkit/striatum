@@ -39,8 +39,8 @@ fn split_store_close_reports_checkpoints_and_handle_drop_order() {
 fn state_close_reports_incoming_wal_size_and_checkpoint_result() {
     let scratch = ScratchDir::new("state-close-wal-size");
     let path = scratch.path().join("store.db");
-    let store =
-        SqliteRouteStateStore::open(&crate::dev_descriptor("test", path.to_str().unwrap())).unwrap();
+    let store = SqliteRouteStateStore::open(&crate::dev_descriptor("test", path.to_str().unwrap()))
+        .unwrap();
     let page_bytes: u64 = store
         .store
         .with_conn(|conn| {
