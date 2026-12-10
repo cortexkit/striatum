@@ -18,10 +18,9 @@ use tokio::{
 };
 
 use super::routing_child_tests::{trace_child_startup, RoutingChild, StartupTrace};
+use super::store_template_tests::copy_migrated_store;
 
-// A hang detector for a spawned `ck-striatum`, not a speed bound. On hosted
-// Windows runners several of these processes start at once, each migrating a
-// fresh store, and startup there has taken more than 10 s.
+// A hang detector for a spawned `ck-striatum`, not a speed bound.
 pub(super) const DEADLINE: Duration = Duration::from_secs(60);
 const CHANNEL: u16 = 317;
 const EPOCH: u32 = 42;
@@ -46,6 +45,7 @@ impl Rig {
         let scratch = ScratchDir::new("routing-settings-wire");
         startup.mark("scratch ready");
         let root = scratch.path();
+        copy_migrated_store(root);
         prepare(root);
         let xdg = root.join("conf");
         let config = xdg.join("cortexkit").join("striatum.jsonc");

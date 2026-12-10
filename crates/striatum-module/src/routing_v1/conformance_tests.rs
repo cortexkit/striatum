@@ -17,6 +17,8 @@
 //! subscription accounts to the account allocator's vault roster and quota
 //! readings.
 
+#[path = "../../tests/support/store_pair_tests.rs"]
+mod store_pair_tests;
 #[path = "conformance_tests/whole_writer/tests.rs"]
 mod whole_writer;
 
@@ -144,12 +146,7 @@ impl Harness {
         let scratch = cortexkit_test_support::ScratchDir::new(&format!("striatum-v1-{label}"));
         let dir = scratch.path().to_owned();
         if let Some(template) = template {
-            std::fs::copy(template, dir.join("store.db")).unwrap();
-            std::fs::copy(
-                template.with_file_name("history.db"),
-                dir.join("history.db"),
-            )
-            .unwrap();
+            store_pair_tests::copy_store_pair(template, &dir).unwrap();
         }
         let descriptor = striatum_store::dev_descriptor(
             DEFAULT_MODULE_ID,

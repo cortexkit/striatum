@@ -12,6 +12,7 @@ use tokio::time::timeout;
 
 use super::managed_settings::{launch_with_ack, DEADLINE};
 use super::routing_child_tests::{RoutingChild, StartupTrace};
+use super::store_template_tests::copy_migrated_store;
 
 struct Home(cortexkit_test_support::ScratchDir);
 
@@ -56,6 +57,7 @@ impl Home {
     }
 
     async fn assert_file_settings_serve(&self, command: Command) {
+        copy_migrated_store(&self.0);
         let mut startup = StartupTrace::new();
         let (child, mut peer, hello) =
             launch_with_ack(&self.0, command, vec![], &mut startup).await;
