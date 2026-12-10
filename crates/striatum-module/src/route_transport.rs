@@ -46,8 +46,13 @@ pub(super) fn route_operator_app(channel: u16, epoch: u32) -> Option<String> {
     })
 }
 
-/// Decision metadata from each daemon-stamped bind, by route channel and epoch.
-/// A route opened without a scope has no scope metadata.
+/// The scope stamp of each bind whose route this module records decisions for,
+/// by channel, reduced to what the decision ledger keeps: the Entorhinal
+/// project id, the session folder and the agent the work is attributed to.
+/// `None` for a route opened without a scope. The daemon sends the project id
+/// and folder only to a target that provides `scope-workdir/v1`, and a worker's
+/// `on_behalf_of_agent` only to one that provides `scope-on-behalf-of/v1` or
+/// `worker-runs/v1`; a field the daemon didn't send records nothing.
 static ROUTE_SCOPES: OnceLock<Mutex<HashMap<u16, (u32, Option<DecisionScope>)>>> = OnceLock::new();
 
 /// Authorization is kept separately from decision-ledger metadata so a scope
