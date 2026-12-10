@@ -827,7 +827,7 @@ fn apply_bound_observation(
 /// more confirms that window is exhausted, without a usage poll. Everything
 /// else a header says is kept with the observation and changes nothing shared.
 fn header_fences(
-    tx: &AccountTx<'_>,
+    tx: &crate::account_state::AccountCommand<'_>,
     ctx: &CommandContext,
     principal: &str,
     parsed: &ObserveParams,
@@ -968,7 +968,7 @@ fn refused_model_pool(
 
 #[allow(clippy::too_many_arguments)]
 fn apply_confirmation(
-    tx: &AccountTx<'_>,
+    tx: &crate::account_state::AccountCommand<'_>,
     ctx: &CommandContext,
     principal: &str,
     admission: &AccountAdmissionRow,
@@ -989,6 +989,13 @@ fn apply_confirmation(
             // and the next probe. The original timestamp remains in the
             // append-only observation, separate from this operational fence.
             fence.observed_at_ms = fence.observed_at_ms.min(ctx.now_ms);
+            if fence.source == striatum_core::accounts::ConfirmationSource::RawHeader
+                && fence.reset == ResetTime::Missing
+            {
+                if let Some(reset) = same_admission_pool_reset(tx, admission, &fence)? {
+                    fence.reset = ResetTime::At(reset);
+                }
+            }
             let mut prior = fence.clone();
             prior.observed_at_ms = i64::MIN;
             if matches!(
