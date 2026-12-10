@@ -64,6 +64,37 @@ pub(super) fn load_fences(
         .collect())
 }
 
+pub(super) fn same_admission_pool_reset(
+    tx: &AccountCommand<'_>,
+    admission: &AccountAdmissionRow,
+    fence: &Fence,
+) -> RouteStateResult<Option<EpochMs>> {
+    let latest = tx
+        .active_pool_fences(&admission.provider)?
+        .into_iter()
+        .filter(|row| {
+            row.evidence.principal == admission.principal
+                && row.evidence.admission_id.as_deref() == Some(admission.admission_id.as_str())
+                && row.evidence.account_id == fence.account_id
+                && row.pool_key == fence.pool
+        })
+        .filter_map(|row| {
+            let evidence =
+                serde_json::from_str::<StoredBlockEvidence>(&row.evidence.fence_json).ok()?;
+            let observed = evidence.observed_at_ms.min(row.evidence.created_at);
+            if observed > fence.observed_at_ms {
+                return None;
+            }
+            Some(((observed, row.evidence.created_at), evidence.reset.at_ms()?))
+        })
+        .max_by_key(|(order, _)| *order);
+    // A header observed after the last known reset is new evidence of
+    // exhaustion, not a second confirmation of the old reset.
+    Ok(latest
+        .map(|(_, reset)| reset)
+        .filter(|reset| *reset > fence.observed_at_ms))
+}
+
 pub(super) fn quota_reading_binds_origin(
     origin: &striatum_store::FenceRecheck,
     account: &str,

@@ -11,14 +11,20 @@ async fn pause_with_spare_fences(spare_limit_at: u64, spare_reset: u64) -> (Arc<
     let catalog = haiku_catalog([PAUSED, SPARE].into_iter());
     install_catalog_with(&harness, &catalog, Harness::install_facts, false);
     let runner = harness.bind(reserved("broca"), None).await;
-    result(runner.call("route.account_for", &json!({
-        "provider":PROVIDER,"model":MODEL,"admission_id":"spare-history",
-        "conversation_key":"spare-history",
-        "candidates":{"view_digest":"spare-only","accounts":[candidate(SPARE.0, SPARE.1)]}
-    })).await);
-    result(runner.call("route.account_observe", &json!({
-        "kind":"admission_started","event_id":"spare-start","admission_id":"spare-history","run_id":"spare-run"
-    })).await);
+    // Both admissions served the spare before it was fenced. A header from
+    // a different admission cannot borrow the first one's reset.
+    for (id, run) in [
+        ("spare-history", "spare-run"),
+        ("spare-headers", "spare-header-run"),
+    ] {
+        result(runner.call("route.account_for", &json!({
+            "provider":PROVIDER,"model":MODEL,"admission_id":id,"conversation_key":id,
+            "candidates":{"view_digest":"spare-only","accounts":[candidate(SPARE.0, SPARE.1)]}
+        })).await);
+        result(runner.call("route.account_observe", &json!({
+            "kind":"admission_started","event_id":format!("{id}-started"),"admission_id":id,"run_id":run
+        })).await);
+    }
     result(runner.call("route.account_observe", &json!({
         "kind":"account_limit_exhausted","event_id":"spare-limit","admission_id":"spare-history",
         "run_id":"spare-run","served_account_id":SPARE.0,"credential_id":SPARE.1,
@@ -27,7 +33,7 @@ async fn pause_with_spare_fences(spare_limit_at: u64, spare_reset: u64) -> (Arc<
     })).await);
     let _at_spare_header = crate::InjectedClock::set(spare_header_at);
     result(runner.call("route.account_observe", &json!({
-        "kind":"attempt","event_id":"spare-resetless-header","admission_id":"spare-history",
+        "kind":"attempt","event_id":"spare-resetless-header","admission_id":"spare-headers",
         "served_account_id":SPARE.0,"credential_id":SPARE.1,"upstream_origin":"upstream",
         "headers":{"anthropic-ratelimit-unified-7d-utilization":"1.0"},"observed_at_ms":spare_header_at
     })).await);
