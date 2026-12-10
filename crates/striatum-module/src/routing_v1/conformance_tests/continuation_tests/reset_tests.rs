@@ -83,12 +83,7 @@ async fn observe_history(runner: &Route, icloud_reset: Option<u64>) {
     }
 }
 
-async fn weekly_pause(icloud_reset: Option<u64>, own_reset: u64) -> (KitSubject, Route, Value) {
-    let subject = KitSubject {
-        observe_blocks: Mutex::new(false),
-        media: Mutex::new(Default::default()),
-        harness: Mutex::new(Harness::new("continue-no-quota")),
-    };
+fn haiku_catalog<'a>(accounts: impl Iterator<Item = (&'a str, &'a str)>) -> Catalog {
     let mut catalog = fixture::continue_catalog();
     catalog
         .models
@@ -105,17 +100,30 @@ async fn weekly_pause(icloud_reset: Option<u64>, own_reset: u64) -> (KitSubject,
         .iter()
         .find(|a| a.account_id == "account-1")
         .unwrap();
-    catalog.accounts = ACCOUNTS
-        .iter()
-        .map(|(account, credential, _, _)| {
+    catalog.accounts = accounts
+        .map(|(account, credential)| {
             let mut row = template.clone();
             row.provider = PROVIDER.into();
             row.serves = vec![PROVIDER.into()];
-            row.account_id = (*account).into();
-            row.credential_id = (*credential).into();
+            row.account_id = account.into();
+            row.credential_id = credential.into();
             row
         })
         .collect();
+    catalog
+}
+
+async fn weekly_pause(icloud_reset: Option<u64>, own_reset: u64) -> (KitSubject, Route, Value) {
+    let subject = KitSubject {
+        observe_blocks: Mutex::new(false),
+        media: Mutex::new(Default::default()),
+        harness: Mutex::new(Harness::new("continue-no-quota")),
+    };
+    let catalog = haiku_catalog(
+        ACCOUNTS
+            .iter()
+            .map(|&(account, credential, _, _)| (account, credential)),
+    );
     let harness = subject.harness();
     install_catalog_with(&harness, &catalog, Harness::install_facts, false);
     let runner = harness.bind(reserved("broca"), None).await;
@@ -210,6 +218,64 @@ async fn weekly_continuation_can_offer_icloud_without_a_quota_reading_when_liste
     let answer = result(runner.call("route.account_for", &request).await);
     assert_eq!(answer["kind"], "offer", "{answer}");
     assert_eq!(answer["credential_id"], ICLOUD, "{answer}");
+}
+
+#[tokio::test]
+async fn weekly_continuation_offers_one_of_four_active_haiku_logins_without_readings() {
+    let accounts = [
+        ("a", "oauth:anthropic:a"),
+        ("b", "oauth:anthropic:b"),
+        ("c", "oauth:anthropic:c"),
+        ("d", "oauth:anthropic:d"),
+        ("e", "oauth:anthropic:e"),
+        ("f", "oauth:anthropic:f"),
+        ("g", "oauth:anthropic:g"),
+    ];
+    let (own, own_credential) = accounts[0];
+    let reset = NOW + 21 * 3_600_000;
+    for (continue_at, head_turn) in [(NOW, true), (NOW + 15 * 60_000 + 1, false)] {
+        let _clock = crate::InjectedClock::set(NOW);
+        let harness = Harness::new("continue-haiku-no-readings");
+        let catalog = haiku_catalog(accounts[..5].iter().copied());
+        install_catalog_with(&harness, &catalog, Harness::install_facts, false);
+        let runner = harness.bind(reserved("broca"), None).await;
+        let candidates: Vec<_> = accounts
+            .iter()
+            .map(|&(account, id)| candidate(account, id))
+            .collect();
+        let admitted = result(runner.call("route.account_for", &json!({
+            "provider":PROVIDER,"model":MODEL,"admission_id":"run",
+            "conversation_key":CONVERSATION,"head_turn":head_turn,"warm_credential":own_credential,
+            "candidates":{"view_digest":"runner-vault","accounts":candidates}
+        })).await);
+        assert_eq!(
+            admitted["account"]["credential_id"], own_credential,
+            "{admitted}"
+        );
+        result(runner.call("route.account_observe", &json!({
+            "kind":"admission_started","event_id":"started","admission_id":"run","run_id":"run",
+        })).await);
+        result(runner.call("route.account_observe", &json!({
+            "kind":"account_limit_exhausted","event_id":"weekly-limit","admission_id":"run",
+            "run_id":"run","served_account_id":own,"credential_id":own_credential,
+            "limit_window":"seven_day","observed_at_ms":NOW,"resets_at_ms":reset,"resets_at_source":"header"
+        })).await);
+
+        let _continuing = crate::InjectedClock::set(continue_at);
+        let answer = result(runner.call("route.account_for", &json!({
+            "mode":"continue","head_turn":head_turn,"run_id":"run","admission_id":"run",
+            "conversation_key":CONVERSATION,"previous_decision_id":admitted["reason"]["decision_id"],
+            "selection_id":"continue-weekly-limit","exhausted":{"account":own,"credential_id":own_credential,
+                "limit_window":"seven_day","observed_at_ms":NOW,"resets_at_ms":reset}
+        })).await);
+        assert_eq!(answer["kind"], "offer", "head_turn={head_turn}: {answer}");
+        assert!(
+            accounts[1..5].iter().any(|&(account, id)| {
+                answer["account"] == account && answer["credential_id"] == id
+            }),
+            "{answer}"
+        );
+    }
 }
 
 #[tokio::test]
