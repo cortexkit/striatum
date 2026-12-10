@@ -229,11 +229,15 @@ pub(crate) struct ScopeAuthority {
     /// The flow the scope belongs to, when the daemon stamped one: the route
     /// carries a flow step, never its owner agent.
     pub flow_id: Option<String>,
-    /// The agent run the scope belongs to, when the daemon stamped one.
+    /// The agent or worker run the scope belongs to, when the daemon stamped one.
     pub run_id: Option<String>,
 }
 
 impl Caller {
+    pub(crate) fn attributed_agent(&self) -> Option<&crate::route_transport::AttributedAgent> {
+        self.scope.as_ref()?.attributed_agent.as_ref()
+    }
+
     pub(crate) fn stamped_project(&self) -> Option<&str> {
         self.scope_authority
             .as_ref()

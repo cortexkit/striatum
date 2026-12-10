@@ -452,7 +452,15 @@ impl Harness {
 
     /// Hand one frame to the module's frame handler and wait for its reply.
     pub(super) async fn handle(&self, frame: Frame) -> Frame {
-        let (writer, mut replies) = mpsc::channel(4);
+        let mut replies = self.dispatch(frame).await;
+        let reply = replies.recv().await.expect("every request gets a reply");
+        assert_no_pending_refusal(&reply, || self.enforced());
+        reply
+    }
+
+    /// Also used for Goodbye and stale frames, which must not send a reply.
+    pub(super) async fn dispatch(&self, frame: Frame) -> mpsc::Receiver<Frame> {
+        let (writer, replies) = mpsc::channel(4);
         let config_path = self.config_path.lock().unwrap().clone();
         let broca_credentials = Arc::clone(&self.broca_credentials.lock().unwrap());
         let mut route_epochs = self.route_epochs.lock().await;
@@ -471,11 +479,7 @@ impl Harness {
         .await
         .unwrap();
         assert!(serving, "the frame loop must keep serving");
-        drop(route_epochs);
-        drop(writer);
-        let reply = replies.recv().await.expect("every request gets a reply");
-        assert_no_pending_refusal(&reply, || self.enforced());
-        reply
+        replies
     }
 
     fn enforced(&self) -> bool {

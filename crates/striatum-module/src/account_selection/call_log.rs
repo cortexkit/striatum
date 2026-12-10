@@ -8,6 +8,7 @@ pub(crate) struct AccountCall {
     surface: &'static str,
     consumer: Option<String>,
     runner_module: Option<String>,
+    pub(super) attributed_agent: Option<crate::route_transport::AttributedAgent>,
     pub(crate) head_call: bool,
     would_refuse: Arc<Mutex<Option<Value>>>,
 }
@@ -65,7 +66,7 @@ impl AccountCall {
         store: &SqliteRouteStateStore,
     ) -> Self {
         let scope = caller.scope_authority.as_ref();
-        Self::record(
+        let mut call = Self::record(
             "routing/v1",
             params,
             &caller.principal,
@@ -75,7 +76,9 @@ impl AccountCall {
             head_call_source,
             None,
             store,
-        )
+        );
+        call.attributed_agent = caller.attributed_agent().cloned();
+        call
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -127,6 +130,7 @@ impl AccountCall {
             surface,
             consumer,
             runner_module: runner.map(str::to_owned),
+            attributed_agent: None,
             head_call,
             would_refuse: Arc::default(),
         }

@@ -322,6 +322,7 @@ pub(super) struct RecordInput<'a> {
     pub(super) admission_id: Option<&'a str>,
     pub(super) request_mode: Option<&'a str>,
     pub(super) decision: &'a Decision,
+    pub(super) decision_json: Value,
     pub(super) context: Value,
     pub(super) now_ms: i64,
 }
@@ -344,7 +345,7 @@ pub(super) fn decision_record(input: RecordInput<'_>) -> AccountDecisionRecord {
         account_id,
         credential_id,
         policy_version: explanation.policy_version,
-        decision_json: wire(input.decision).to_string(),
+        decision_json: input.decision_json.to_string(),
         context_json: Some(input.context.to_string()),
         created_at: input.now_ms,
     }
@@ -524,6 +525,18 @@ pub(super) struct ForkParams {
 }
 
 impl AccountForParams {
+    pub(super) fn recorded_decision_json(&self, decision: &Decision) -> Value {
+        let mut value = wire(decision);
+        if let Some(agent) = self
+            .call
+            .as_ref()
+            .and_then(|call| call.attributed_agent.as_ref())
+        {
+            value["attributed_agent"] = json!(agent);
+        }
+        value
+    }
+
     pub(crate) fn scope_fork_parent(&mut self, key: impl FnOnce(&str) -> String) {
         if let Some(parent) = &mut self.fork_of {
             parent.admission_id = key(&parent.admission_id);
@@ -2336,6 +2349,7 @@ pub(super) fn serve_with_pin_diagnostic(
         admission_id: Some(&params.admission_id),
         request_mode: Some(params.mode.as_str()),
         decision: &decision,
+        decision_json: params.recorded_decision_json(&decision),
         context,
         now_ms: now,
     }))?;
