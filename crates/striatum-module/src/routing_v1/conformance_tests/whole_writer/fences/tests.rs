@@ -72,7 +72,7 @@ impl World {
         route.recorded_at += 1;
         let r = route.clone();
         self.command("fence/non-quota route", move |tx| {
-            tx.record_non_quota_route_fence(&r)
+            tx.record_non_quota_route_fence(&r, None)
         });
         let (p, c) = (provider.clone(), credential.clone());
         self.command("fence/clear route before reading", move |tx| {

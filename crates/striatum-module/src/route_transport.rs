@@ -747,16 +747,22 @@ pub(super) async fn send_account_reply(
         account_selection::OpReply::Error {
             code,
             message,
-            detail,
-        } => (
-            FrameType::Error,
-            serde_json::to_vec(&ErrorBody {
-                code,
-                message,
-                detail,
-            })
-            .map_err(ModuleError::Json)?,
-        ),
+            mut detail,
+        } => {
+            // The allocator's limit name is for the routing/v1 refusal adapter.
+            if let Some(detail) = detail.as_mut().and_then(serde_json::Value::as_object_mut) {
+                detail.remove("limit_window");
+            }
+            (
+                FrameType::Error,
+                serde_json::to_vec(&ErrorBody {
+                    code,
+                    message,
+                    detail,
+                })
+                .map_err(ModuleError::Json)?,
+            )
+        }
     };
     let frame = Frame::build_with_version(
         ver,

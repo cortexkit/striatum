@@ -605,17 +605,30 @@ impl AccountTx<'_> {
         crate::fence_rechecks::register_on(self, "non_quota_size", &row.block.origin_key)
             .map_err(err)
     }
-    pub fn record_non_quota_route_fence(&self, fence: &AccountRouteFence) -> RouteStateResult<()> {
+    pub fn record_non_quota_route_fence(
+        &self,
+        fence: &AccountRouteFence,
+        limit_window: Option<&str>,
+    ) -> RouteStateResult<()> {
         #[cfg(any(test, feature = "test-support"))]
         let _writer_entry = crate::writer_entry_trace::enter(
             "account_tx::report_delivery::record_non_quota_route_fence",
         );
-        self.record_account_route_backoff(fence, "billing")
+        self.record_account_route_backoff_with_window(fence, "billing", limit_window)
     }
     pub(crate) fn record_account_route_backoff(
         &self,
         fence: &AccountRouteFence,
         kind: &str,
+    ) -> RouteStateResult<()> {
+        self.record_account_route_backoff_with_window(fence, kind, None)
+    }
+
+    fn record_account_route_backoff_with_window(
+        &self,
+        fence: &AccountRouteFence,
+        kind: &str,
+        limit_window: Option<&str>,
     ) -> RouteStateResult<()> {
         let origin = if kind == "transient" {
             "transient_route"
@@ -640,13 +653,19 @@ impl AccountTx<'_> {
             }
             merged.recorded_at = prior.recorded_at;
         }
-        let row = crate::block_storage::account_route_source(
+        let mut row = crate::block_storage::account_route_source(
             &merged,
             origin,
             kind,
             Some(fence.recorded_at),
         )
         .map_err(err)?;
+        if let Some(window) = limit_window {
+            // The route decoder reads the typed columns, not this evidence
+            // array. Keep its two original entries for older readers.
+            row.block.evidence =
+                serde_json::json!([merged.until_ms, fence.recorded_at, window]).to_string();
+        }
         drop(blocks);
         crate::block_storage::write_source(self.conn, &row).map_err(err)?;
         self.conn
@@ -773,7 +792,8 @@ fn apply_account_effects(
     }
     let conn = tx.conn;
     if let Some(fence) = &effects.non_quota_route_fence {
-        tx.record_non_quota_route_fence(fence).map_err(sql_error)?;
+        tx.record_non_quota_route_fence(fence, None)
+            .map_err(sql_error)?;
     }
     if let Some(fence) = &effects.route_fence {
         tx.record_account_route_fence(fence).map_err(sql_error)?;

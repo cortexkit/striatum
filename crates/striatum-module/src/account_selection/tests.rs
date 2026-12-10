@@ -807,14 +807,17 @@ fn a_probe_claimed_after_roster_preparation_returns_its_fence_not_missing_candid
     fixture
         .store()
         .account_transaction(|tx| {
-            tx.record_non_quota_route_fence(&striatum_store::AccountRouteFence {
-                provider: "anthropic".into(),
-                credential_id: "oauth:anthropic".into(),
-                model: "claude-opus-5-5".into(),
-                until_ms: NOW,
-                recorded_at: NOW - 100,
-                decision_id: "refusal".into(),
-            })
+            tx.record_non_quota_route_fence(
+                &striatum_store::AccountRouteFence {
+                    provider: "anthropic".into(),
+                    credential_id: "oauth:anthropic".into(),
+                    model: "claude-opus-5-5".into(),
+                    until_ms: NOW,
+                    recorded_at: NOW - 100,
+                    decision_id: "refusal".into(),
+                },
+                None,
+            )
         })
         .unwrap();
     let due = fixture.store().fence_rechecks().unwrap();

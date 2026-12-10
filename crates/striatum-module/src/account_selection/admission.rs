@@ -990,7 +990,13 @@ pub(super) fn prepare_and_admit(
         class,
         selection.as_ref(),
     ));
-    if let Some(reply) = route_fence_refusal(&roster, &route_fenced, &parsed, ctx.now_ms) {
+    if let Some(reply) = route_fence_refusal(
+        &roster,
+        &route_fenced,
+        &parsed,
+        ctx.now_ms,
+        ctx.classes.as_ref(),
+    ) {
         let reply = because("route_fence", reply);
         if !may_hold_observation_backoff(&parsed, ctx, &roster, &route_fenced) {
             return Err(check_held_test(&parsed, reply));
@@ -1576,19 +1582,25 @@ pub(crate) fn lost_probe_retry_at(
     let quota_until = striatum_store::FenceRecheck::quota_group_at(origins, owner);
     origins
         .iter()
-        .map(|origin| {
-            let owned = owner.is_some() && origin.claim_owner.as_deref() == owner;
-            if origin.quota {
-                quota_until
-            } else if origin.claim_owner.is_some() && !owned {
-                origin.due_at().max(origin.next_recheck_at)
-            } else {
-                origin.due_at()
-            }
-        })
+        .map(|origin| probe_origin_retry(origin, owner, quota_until))
         .filter(|until| *until > now)
         .max()
         .unwrap_or(now.saturating_add(LOST_PROBE_RETRY_MS))
+}
+
+fn probe_origin_retry(
+    origin: &striatum_store::FenceRecheck,
+    owner: Option<&str>,
+    quota_until: i64,
+) -> i64 {
+    let owned = owner.is_some() && origin.claim_owner.as_deref() == owner;
+    if origin.quota {
+        quota_until
+    } else if origin.claim_owner.is_some() && !owned {
+        origin.due_at().max(origin.next_recheck_at)
+    } else {
+        origin.due_at()
+    }
 }
 
 pub(super) fn serve(
@@ -1902,6 +1914,7 @@ pub(super) fn serve_with_pin_diagnostic(
     let request = params.request(principal, affinity_row.is_none());
     let mut reserved_probe = false;
     let mut lost_probe_fences = BTreeMap::new();
+    let mut lost_probe_windows = BTreeMap::new();
     let mut gate = concurrency_gate::Gate::new(ctx, params);
     let decision = loop {
         let mut decision =
@@ -2081,6 +2094,7 @@ pub(super) fn serve_with_pin_diagnostic(
                     classes.note_probe_reserved(provider, &credential, until);
                 }
                 lost_probe_fences.insert(admission.account_id.clone(), until);
+                lost_probe_windows.remove(&admission.account_id);
                 inputs.credential_probe_notes.remove(&credential);
                 if let Some(roster) = &mut state.roster {
                     for account in &mut roster.accounts {
@@ -2108,12 +2122,20 @@ pub(super) fn serve_with_pin_diagnostic(
                 // this roster. Preserve the actual fence and its retry time
                 // (see `lost_probe_retry_at`); removing only the credential
                 // misreports missing candidates.
-                let until =
-                    lost_probe_retry_at(&applicable, params.model_decision_id.as_deref(), now);
+                let owner = params.model_decision_id.as_deref();
+                let until = lost_probe_retry_at(&applicable, owner, now);
                 if let Some(parent) = &inputs.fork_parent {
                     break fork::hold_after_lost_probe(decision, parent, until, now);
                 }
                 lost_probe_fences.insert(admission.account_id.clone(), until);
+                let quota_until = striatum_store::FenceRecheck::quota_group_at(&applicable, owner);
+                let window = limit_window::earliest_evidence(
+                    applicable
+                        .iter()
+                        .filter(|origin| probe_origin_retry(origin, owner, quota_until) == until)
+                        .map(|origin| (origin.reset_check_at, limit_window::origin_window(origin))),
+                );
+                lost_probe_windows.insert(admission.account_id.clone(), window);
                 inputs.credential_probe_notes.remove(&credential);
                 if let Some(roster) = &mut state.roster {
                     for account in &mut roster.accounts {
@@ -2191,8 +2213,33 @@ pub(super) fn serve_with_pin_diagnostic(
             roster: remaining,
             context: roster.context.clone(),
         };
-        if let Some(reply) = route_fence_refusal(&remaining, &lost_probe_fences, params, now) {
-            return Ok(because("route_fence", reply));
+        if let Some(reply) = route_fence_refusal(&remaining, &lost_probe_fences, params, now, None)
+        {
+            let window = match &reply {
+                OpReply::Error {
+                    detail: Some(detail),
+                    ..
+                } => limit_window::earliest(
+                    detail["exclusions"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter(|row| row["reset_at_ms"] == detail["reset_at_ms"])
+                        .map(|row| {
+                            row["account_id"]
+                                .as_str()
+                                .and_then(|account| lost_probe_windows.get(account))
+                                .copied()
+                                .flatten()
+                                .unwrap_or((None, None))
+                        }),
+                ),
+                _ => None,
+            };
+            return Ok(because(
+                "route_fence",
+                limit_window::pool_reply(reply, window),
+            ));
         }
     }
     if reserved_probe && !matches!(decision.outcome, Outcome::Admit(_)) {
@@ -2455,16 +2502,31 @@ pub(super) fn serve_with_pin_diagnostic(
                     json!(wire_exclusions(&decision)),
                 ));
             }
+            let mut detail = json!({
+                "code": code,
+                "retry_after_s": timed.then_some(refusal.retry_after_s).flatten(),
+                "decision_id": decision_id,
+                "exclusions": wire_exclusions(&decision),
+                "reset_at_ms": timed.then_some(reset).flatten(),
+            });
+            if code == "account_pool_exhausted" {
+                if let Some(window) = limit_window::decision_window(
+                    &decision,
+                    state.roster.as_ref(),
+                    &state.fences,
+                    ctx.classes.as_ref(),
+                    &ctx.policy,
+                    &params.model,
+                    now,
+                    reset,
+                ) {
+                    detail["limit_window"] = json!(window);
+                }
+            }
             Ok(OpReply::typed(
                 code,
                 format!("no account admitted: {code}"),
-                json!({
-                    "code": code,
-                    "retry_after_s": timed.then_some(refusal.retry_after_s).flatten(),
-                    "decision_id": decision_id,
-                    "exclusions": wire_exclusions(&decision),
-                    "reset_at_ms": timed.then_some(reset).flatten(),
-                }),
+                detail,
             ))
         }
     }

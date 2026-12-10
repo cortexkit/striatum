@@ -259,7 +259,7 @@ pub(crate) fn continue_account_with_call(
                 return Err(bound_service_tier_refusal(&params));
             }
         }
-        if route_fence_refusal(&roster, &fenced, params, ctx.now_ms).is_none()
+        if route_fence_refusal(&roster, &fenced, params, ctx.now_ms, None).is_none()
             && ctx.classes.as_ref().is_some_and(|classes| {
                 empty_roster_refusal(
                     classes,
@@ -524,6 +524,7 @@ pub(crate) fn continue_account_with_call(
             refresh_blocks(tx,provider,roster.roster.as_ref().map_or(&[],|r|r.accounts.as_slice()),ctx.now_ms,&policy)?;
             let fences = load_fences(tx,provider)?;
             let mut account_holds = BTreeMap::<&str, Option<i64>>::new();
+            let mut fence_windows = BTreeMap::<&str, Vec<limit_window::Evidence>>::new();
             for fence in fences.iter().filter(|f| f.applies_to(&previous.model, family, pool.as_deref())) {
                 let reset = fence.reset.at_ms();
                 // Leave past-reset fences to the ordinary admission allocator.
@@ -537,6 +538,7 @@ pub(crate) fn continue_account_with_call(
                     continue;
                 }
                 account_holds.entry(&fence.account_id).and_modify(|at| *at = (*at).max(reset)).or_insert(reset);
+                fence_windows.entry(&fence.account_id).or_default().push((reset, classes.stored_fence_window(provider, fence)));
             }
             let candidates=params.request(principal,false).candidates;
             let compatible:Vec<_>=reset_roster.iter().filter_map(|r|r.roster.as_ref()).flat_map(|r|&r.accounts)
@@ -544,6 +546,7 @@ pub(crate) fn continue_account_with_call(
                 .filter(|(a,c)|classes.method(&c.credential_id)==method && input.as_ref().is_none_or(|input|input.compatible(classes,&c.credential_id)) && !signed_out.contains(&c.credential_id) && candidates.as_ref().is_none_or(|candidates|candidates.contains(&a.account_id,&c.credential_id))).collect();
             let mut all_held = !compatible.is_empty();
             let mut until: Option<i64> = None;
+            let mut windows = Vec::new();
             for (account,credential) in compatible {
                 let own_held = still_exhausted && account.account_id == current.account_id;
                 let account_hold = account_holds.get(account.account_id.as_str());
@@ -564,6 +567,18 @@ pub(crate) fn continue_account_with_call(
                     }
                 }
                 all_held &= own_held || account_hold.is_some() || wake_at.is_some();
+                let window = if own_held && own_reset == wake_at {
+                    limit_window::runner_window(&request.exhausted.limit_window)
+                } else if let Some(at) = wake_at {
+                    (account_hold == Some(&Some(at))).then(|| {
+                        limit_window::earliest(fence_windows.get(account.account_id.as_str()).into_iter().flatten().copied().filter(|(reset, _)| *reset == Some(at)))
+                    }).flatten().or_else(|| classes.held_window(provider, &previous.model, &account.account_id, &credential.credential_id, at))
+                } else {
+                    limit_window::earliest(fence_windows.get(account.account_id.as_str()).into_iter().flatten().copied())
+                };
+                if own_held || account_hold.is_some() || wake_at.is_some() {
+                    windows.push((wake_at, window));
+                }
                 if let Some(at) = wake_at {
                     until = Some(until.map_or(at, |old| old.min(at)));
                 }
@@ -607,8 +622,14 @@ pub(crate) fn continue_account_with_call(
                         };
                         return Ok(ContinueAnswer::Refuse(ContinueRefusal::new(code, detail)));
                     }
-                    if let Some(at) = detail.as_ref().and_then(|d|d["reset_at_ms"].as_i64()).filter(|at|*at>ctx.now_ms) {
+                    let refusal_reset = detail.as_ref().and_then(|d|d["reset_at_ms"].as_i64()).filter(|at|*at>ctx.now_ms);
+                    if let Some(at) = refusal_reset {
                         until=Some(until.map_or(at,|old|old.min(at)));
+                    }
+                    if code == "account_pool_exhausted" {
+                        if let Some(window) = detail.as_ref().and_then(limit_window::detail_window) {
+                            windows.push((refusal_reset, Some(window)));
+                        }
                     }
                     // A roster emptied by fences or this run's refusals is a
                     // wait for usable capacity, not a request for a new login.
@@ -623,7 +644,13 @@ pub(crate) fn continue_account_with_call(
                             tx.retime_waiter(&(principal.to_owned(), admitted.conversation_hash.clone()), at, ctx.now_ms);
                         }
                     }
-                    let mut hold=ContinueHold::new(code,json!("no compatible account is available"));
+                    let mut hold_detail = json!("no compatible account is available");
+                    if code == "account_pool_exhausted" && signed_out.is_empty() {
+                        if let Some(window) = limit_window::earliest(windows.into_iter().filter(|(at, _)| *at == until)) {
+                            hold_detail = json!({"message":"no compatible account is available", "limit_window":window});
+                        }
+                    }
+                    let mut hold=ContinueHold::new(code,hold_detail);
                     hold.until_ms=until.map(|at|at as u64);
                     Ok(ContinueAnswer::Hold(hold))
                 }

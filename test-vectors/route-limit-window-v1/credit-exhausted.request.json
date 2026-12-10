@@ -1,0 +1,1 @@
+{"method":"route.account_for","params":{"admission_id":"key-held","candidates":{"accounts":[{"account_id":"apikey-account","credential_id":"apikey:test"}],"view_digest":"sample-listing"},"conversation_key":"key-held","decision_id":"dec_000000000000","model":"model","provider":"synthetic"}}

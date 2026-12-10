@@ -274,6 +274,7 @@ pub(super) fn route_fence_refusal(
     fenced: &BTreeMap<String, i64>,
     params: &AccountForParams,
     now: i64,
+    classes: Option<&ClassContext>,
 ) -> Option<OpReply> {
     let wanted = |account: &str| {
         params.candidates.as_ref().is_none_or(|candidates| {
@@ -322,6 +323,30 @@ pub(super) fn route_fence_refusal(
         "exclusions": exclusions,
         "reset_at_ms": until,
     });
+    if let Some(window) = classes.and_then(|classes| {
+        limit_window::earliest(
+            fenced
+                .iter()
+                .filter(|(account, at)| wanted(account) && **at == until)
+                .map(|(account, _)| {
+                    (
+                        Some(until),
+                        classes.fenced_window(
+                            &params.provider,
+                            &params.model,
+                            roster.context["priced_per_token"]
+                                .as_bool()
+                                .unwrap_or(false),
+                            account,
+                            until,
+                            Some(params),
+                        ),
+                    )
+                }),
+        )
+    }) {
+        detail["limit_window"] = json!(window);
+    }
     let unoffered: Vec<_> = roster
         .roster
         .iter()
@@ -424,7 +449,7 @@ pub(super) fn empty_roster_refusal(
             }),
         ))
     };
-    let exhausted = |until: Option<i64>, exclusions: &[Value]| {
+    let exhausted = |until: Option<i64>, exclusions: &[Value], window: Option<&str>| {
         let (retry_after_s, reset_at_ms) = match until.filter(|until| *until > now) {
             Some(until) => (
                 Some(
@@ -436,16 +461,20 @@ pub(super) fn empty_roster_refusal(
             ),
             None => (None, None),
         };
+        let mut detail = json!({
+            "code": "account_pool_exhausted",
+            "retry_after_s": retry_after_s,
+            "decision_id": null,
+            "exclusions": exclusions,
+            "reset_at_ms": reset_at_ms,
+        });
+        if let Some(window) = window {
+            detail["limit_window"] = json!(window);
+        }
         Some(OpReply::typed(
             "account_pool_exhausted",
             "Routing found no usable account among the offered credentials. Each one is listed in exclusions with its reason and, where it has one, when it can be tried again.",
-            json!({
-                "code": "account_pool_exhausted",
-                "retry_after_s": retry_after_s,
-                "decision_id": null,
-                "exclusions": exclusions,
-                "reset_at_ms": reset_at_ms,
-            }),
+            detail,
         ))
     };
     let fact = classes.fact_for(provider, model);
@@ -604,6 +633,7 @@ pub(super) fn empty_roster_refusal(
     let size_class = striatum_core::accounts::input_size_class(tokens);
     let mut fenced_cause = false;
     let mut row_resets: Vec<Option<i64>> = Vec::new();
+    let mut windows = Vec::new();
     for row in &rows {
         if let Some(until) = classes.reserved_probe_retry_at(provider, model, row) {
             fenced_cause = true;
@@ -637,6 +667,11 @@ pub(super) fn empty_roster_refusal(
             // Independent non-quota origins still combine by their deadlines.
             let row_reset = route_reset;
             row_resets.push(row_reset);
+            windows.push((
+                row_reset,
+                route_reset
+                    .and_then(|at| classes.held_window(provider, model, &account, &row.id, at)),
+            ));
             exclusions.push(json!({"account_id":account, "credential_id":row.id,
                 "reason":"route_fenced", "reset_at_ms":row_reset}));
             continue;
@@ -670,6 +705,16 @@ pub(super) fn empty_roster_refusal(
                 .min();
             let reset = probe_reset.or(quota_reset).filter(|reset| *reset > now);
             row_resets.push(reset);
+            if crate::credential_fences::is_billing_code(&refusal.code) {
+                let window = reset
+                    .and_then(|at| classes.held_window(provider, model, &account, &row.id, at));
+                windows.push((
+                    reset,
+                    window.or_else(|| (classes.method(&row.id) == "apikey").then_some("credit")),
+                ));
+            } else {
+                windows.push((reset, None));
+            }
             exclusions.push(json!({"account_id":account, "credential_id":row.id,
                 "reason":refusal.code, "reset_at_ms":reset,
                 "message":if reset.is_some() {
@@ -711,7 +756,8 @@ pub(super) fn empty_roster_refusal(
         // Retry when the first known hold ends; accounts with unknown
         // resets remain excluded while another account can recover.
         let earliest = row_resets.into_iter().flatten().min();
-        return exhausted(earliest, &exclusions);
+        let window = limit_window::earliest(windows.into_iter().filter(|(at, _)| *at == earliest));
+        return exhausted(earliest, &exclusions, window);
     }
     checking("account_policy_filter");
     untimed(

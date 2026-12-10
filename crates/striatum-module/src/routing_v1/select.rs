@@ -2295,6 +2295,25 @@ async fn select_at_tier_attempt(
                 }
                 true
             });
+            let window = if let Some(key) = &no_route.earliest_reset_route {
+                account_blocks.get(key).and_then(|block| {
+                    (block.reset_at_ms.map(|at| at as f64) == no_route.earliest_reset)
+                        .then_some(block.limit_window)
+                        .flatten()
+                })
+            } else if no_route.earliest_reset.is_none() {
+                account_selection::limit_window::earliest(no_route.rejected.iter().filter_map(
+                    |row| {
+                        let block = account_blocks.get(&row.route_key)?;
+                        block
+                            .reset_at_ms
+                            .is_none()
+                            .then_some((None, block.limit_window))
+                    },
+                ))
+            } else {
+                None
+            };
             if blocked {
                 let reset = no_route.earliest_reset.map(|reset| reset as u64);
                 let quota = no_route
@@ -2316,10 +2335,10 @@ async fn select_at_tier_attempt(
                     refusal.message =
                         format!("{}: {}", refusal.message, no_route.refusal_message());
                 }
-                return Err(refusal);
+                return Err(account_selection::limit_window::attach(refusal, window));
             }
             let refusal = no_route_refusal(&no_route, now);
-            return Err(refusal);
+            return Err(account_selection::limit_window::attach(refusal, window));
         }
     };
     if consumer_policy.operator_ladder() {
@@ -3471,6 +3490,11 @@ impl<'a> Selection<'a> {
                 code == "subscription_reserve" || cause.as_deref() == Some("subscription_reserve");
             let (mut reason, mut reset) =
                 pin_reason(code, &snapshot, &pin_key, &pin_capacity, self.now);
+            let mut window = self.account_blocks.get(&pin_key).and_then(|block| {
+                (block.reset_at_ms.and_then(|at| u64::try_from(at).ok()) == reset)
+                    .then_some(block.limit_window)
+                    .flatten()
+            });
             let unknown = reason == PinUnavailableReason::NotAvailable;
             if !self.keyless_routes.contains(&pin_key)
                 && ((unknown
@@ -3493,6 +3517,7 @@ impl<'a> Selection<'a> {
                 );
                 if let Some(block) = recovery {
                     reason = account_block_pin_reason(&block);
+                    window = block.limit_window;
                     reset = block
                         .reset_at_ms
                         .and_then(|reset| u64::try_from(reset).ok());
@@ -3509,7 +3534,7 @@ impl<'a> Selection<'a> {
                 // message, not its generic code. Keep it even without a retry time.
                 refusal.message = message;
             }
-            refusal
+            account_selection::limit_window::attach(refusal, window)
         };
         let catalog = self.reasoning_catalog();
         let mut selected = work_model_pin::select_with_availability(
@@ -3598,7 +3623,10 @@ impl<'a> Selection<'a> {
                 pin_refusal.message = "No account can serve the pinned route right now. \
                     The detail gives the reason and, when known, the time to retry."
                     .into();
-                return Err(pin_refusal);
+                return Err(account_selection::limit_window::attach(
+                    pin_refusal,
+                    refusal.limit_window(),
+                ));
             }
         }
         if keep_free_exempt {
@@ -3819,7 +3847,10 @@ impl<'a> Selection<'a> {
                 } else {
                     quota_account_limit_refusal(None, reset, self.now as u64)
                 };
-                refusal
+                account_selection::limit_window::attach(
+                    refusal,
+                    block.and_then(|block| block.limit_window),
+                )
             } else {
                 provider_refusal(&refusal.code, refusal.message)
             }
@@ -3938,13 +3969,17 @@ fn account_block_pin_reason(block: &AccountBlock) -> PinUnavailableReason {
 
 fn pool_select_refusal(refusal: key_pool::PoolRefusal, pin: Option<&str>, now: u64) -> Refusal {
     if refusal.code == striatum_core::key_pool::EXPLICIT_PROVIDER_POOL_EXHAUSTED {
-        quota_account_limit_refusal(
-            pin,
-            refusal
-                .detail
-                .as_ref()
-                .and_then(|detail| detail["earliestResetAtMs"].as_i64()),
-            now,
+        let reset = refusal
+            .detail
+            .as_ref()
+            .and_then(|detail| detail["earliestResetAtMs"].as_i64());
+        let window = refusal
+            .detail
+            .as_ref()
+            .and_then(|detail| account_selection::limit_window::key_pool_window(detail, reset));
+        account_selection::limit_window::attach(
+            quota_account_limit_refusal(pin, reset, now),
+            window,
         )
     } else {
         provider_refusal(&refusal.code, refusal.message)
@@ -4924,6 +4959,28 @@ mod tests {
                 assert_eq!(refusal.code, expected.code);
                 assert_eq!(refusal.detail, expected.detail);
             }
+        }
+    }
+
+    #[test]
+    fn pool_select_names_only_the_billing_key_that_sets_the_reset() {
+        for (billing, rate_limited, expected) in
+            [(2_000, 3_000, Some("credit")), (3_000, 2_000, None)]
+        {
+            let refusal = pool_select_refusal(
+                key_pool::PoolRefusal {
+                    code: striatum_core::key_pool::EXPLICIT_PROVIDER_POOL_EXHAUSTED.into(),
+                    message: String::new(),
+                    detail: Some(json!({"earliestResetAtMs":2_000, "keys":[
+                        {"reason":"billing_exhausted", "resetAtMs":billing},
+                        {"reason":"rate_limited", "resetAtMs":rate_limited},
+                    ]})),
+                },
+                Some("pool/model"),
+                1_000,
+            );
+            assert_eq!(refusal.limit_window(), expected);
+            assert_eq!(refusal.wait_until_ms(), Some(2_000));
         }
     }
 }

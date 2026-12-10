@@ -1,0 +1,1 @@
+{"method":"route.account_for","params":{"admission_id":"weekly-held","candidates":{"accounts":[{"account_id":"oauth-account","credential_id":"oauth:test"}],"view_digest":"sample-listing"},"conversation_key":"weekly-held","model":"model","provider":"synthetic"}}

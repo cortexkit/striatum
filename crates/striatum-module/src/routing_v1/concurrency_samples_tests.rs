@@ -366,10 +366,11 @@ async fn account_for_refusal_preserves_allocator_reset_without_is_wait() {
     );
 }
 
-fn verify(samples: BTreeMap<String, Vec<u8>>) {
-    let directory =
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../test-vectors/route-concurrency-full-v1");
-    let update = std::env::var_os("UPDATE_CONCURRENCY_FULL_SAMPLES").is_some();
+pub(super) fn verify_samples(samples: BTreeMap<String, Vec<u8>>, set: &str, update_env: &str) {
+    let directory = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../test-vectors")
+        .join(set);
+    let update = std::env::var_os(update_env).is_some();
     let mut expected: BTreeSet<_> = samples.keys().cloned().collect();
     expected.extend(["README.md".into(), "SHA256SUMS".into()]);
     for entry in std::fs::read_dir(&directory).unwrap() {
@@ -432,5 +433,9 @@ async fn handler_samples_regenerate_byte_for_byte() {
     replacement_shortfall(&replacement);
     samples.insert("replace-all-full.request.json".into(), replacement.request);
     samples.insert("replace-all-full.reply.json".into(), replacement.reply);
-    verify(samples);
+    verify_samples(
+        samples,
+        "route-concurrency-full-v1",
+        "UPDATE_CONCURRENCY_FULL_SAMPLES",
+    );
 }

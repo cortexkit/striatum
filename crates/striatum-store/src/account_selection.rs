@@ -3153,7 +3153,7 @@ impl crate::AccountTx<'_> {
         let _writer_entry = crate::writer_entry_trace::enter(
             "account_tx::account_selection::record_billing_account_route_fence",
         );
-        self.command_scope(|tx| tx.record_non_quota_route_fence(fence))
+        self.command_scope(|tx| tx.record_non_quota_route_fence(fence, None))
     }
 
     fn record_classified_account_route_fence(

@@ -774,14 +774,17 @@ fn apply_bound_observation(
                             .flatten()
                     });
                 let until = retry.unwrap_or(cap).min(cap);
-                tx.record_non_quota_route_fence(&striatum_store::AccountRouteFence {
-                    provider: admission.provider.clone(),
-                    credential_id: admission.credential_id.clone(),
-                    model: admission.model.clone(),
-                    until_ms: until,
-                    decision_id: admission.decision_id.clone(),
-                    recorded_at: now,
-                })?;
+                tx.record_non_quota_route_fence(
+                    &striatum_store::AccountRouteFence {
+                        provider: admission.provider.clone(),
+                        credential_id: admission.credential_id.clone(),
+                        model: admission.model.clone(),
+                        until_ms: until,
+                        decision_id: admission.decision_id.clone(),
+                        recorded_at: now,
+                    },
+                    Some("credit"),
+                )?;
                 effects.push(json!({"effect":"fence","fence_id":new_id("acf"),
                 "fence":wire(&Fence {
                     account_id: admission.account_id.clone(), pool: None, recovery_set: Vec::new(),
@@ -976,6 +979,12 @@ fn apply_confirmation(
 ) -> RouteStateResult<()> {
     match confirm_exhaustion(observation) {
         ConfirmationOutcome::Confirmed { mut fence } => {
+            let limit_window = match &observation.kind {
+                ObservationKind::BrocaLimitExhausted { limit_window, .. } => limit_window
+                    .as_deref()
+                    .and_then(limit_window::runner_window),
+                _ => None,
+            };
             // A runner clock ahead of routing cannot postpone both recovery
             // and the next probe. The original timestamp remains in the
             // append-only observation, separate from this operational fence.
@@ -993,27 +1002,30 @@ fn apply_confirmation(
             )
             .is_some()
             {
-                tx.record_non_quota_route_fence(&striatum_store::AccountRouteFence {
-                    provider: admission.provider.clone(),
-                    credential_id: admission.credential_id.clone(),
-                    model: admission.model.clone(),
-                    until_ms: [
-                        match fence.reset {
-                            ResetTime::At(at) if at > ctx.now_ms => Some(at),
-                            _ => None,
-                        },
-                        fence.retry_hint_ms.filter(|at| *at > ctx.now_ms),
-                    ]
-                    .into_iter()
-                    .flatten()
-                    .chain(std::iter::once(ctx.now_ms.saturating_add(
-                        striatum_core::fence_lifetimes::NON_QUOTA_FENCE_MAX_MS,
-                    )))
-                    .min()
-                    .unwrap(),
-                    decision_id: admission.decision_id.clone(),
-                    recorded_at: ctx.now_ms,
-                })?;
+                tx.record_non_quota_route_fence(
+                    &striatum_store::AccountRouteFence {
+                        provider: admission.provider.clone(),
+                        credential_id: admission.credential_id.clone(),
+                        model: admission.model.clone(),
+                        until_ms: [
+                            match fence.reset {
+                                ResetTime::At(at) if at > ctx.now_ms => Some(at),
+                                _ => None,
+                            },
+                            fence.retry_hint_ms.filter(|at| *at > ctx.now_ms),
+                        ]
+                        .into_iter()
+                        .flatten()
+                        .chain(std::iter::once(ctx.now_ms.saturating_add(
+                            striatum_core::fence_lifetimes::NON_QUOTA_FENCE_MAX_MS,
+                        )))
+                        .min()
+                        .unwrap(),
+                        decision_id: admission.decision_id.clone(),
+                        recorded_at: ctx.now_ms,
+                    },
+                    limit_window,
+                )?;
                 effects
                     .push(json!({"effect":"fence","fence_id":new_id("acf"),"fence":wire(&fence)}));
                 return Ok(());
@@ -1044,13 +1056,17 @@ fn apply_confirmation(
                 fence.recovery_set = recovery_set_from(latest_reading, ctx.now_ms, &ctx.policy);
             }
             let fence_id = new_id("acf");
+            let mut evidence = wire(&fence);
+            if let Some(window) = limit_window {
+                evidence["limit_window"] = json!(window);
+            }
             tx.insert_pool_fence(&AccountPoolFenceRow {
                 evidence: AccountFenceRow {
                     fence_id: fence_id.clone(),
                     provider: admission.provider.clone(),
                     account_id: fence.account_id.clone(),
                     scope_json: wire(&fence.pool).to_string(),
-                    fence_json: wire(&fence).to_string(),
+                    fence_json: evidence.to_string(),
                     source: wire_str(&fence.source),
                     observed_at: fence.observed_at_ms,
                     principal: principal.to_string(),
