@@ -46,11 +46,8 @@ pub(super) fn route_operator_app(channel: u16, epoch: u32) -> Option<String> {
     })
 }
 
-/// The scope stamp of each bind whose route this module records decisions for,
-/// by channel, reduced to the fields the decision ledger keeps: the Entorhinal
-/// project id and the session folder. `None` for a route opened without a
-/// scope. The daemon sends both only to a target that provides
-/// `scope-workdir/v1`, so a scope it stamped without them records nothing.
+/// Decision metadata from each daemon-stamped bind, by route channel and epoch.
+/// A route opened without a scope has no scope metadata.
 static ROUTE_SCOPES: OnceLock<Mutex<HashMap<u16, (u32, Option<DecisionScope>)>>> = OnceLock::new();
 
 /// Authorization is kept separately from decision-ledger metadata so a scope
@@ -78,11 +75,19 @@ fn route_scopes() -> &'static Mutex<HashMap<u16, (u32, Option<DecisionScope>)>> 
     ROUTE_SCOPES.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-/// The project and folder a route's scope was bound to.
+/// The ledger metadata a route's scope was bound to, not caller authority.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(super) struct DecisionScope {
     pub(super) project_id: Option<String>,
     pub(super) workdir: Option<String>,
+    pub(super) attributed_agent: Option<AttributedAgent>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum AttributedAgent {
+    AgentId(String),
+    OnBehalfOfAgent(String),
 }
 
 impl DecisionScope {
@@ -93,6 +98,18 @@ impl DecisionScope {
         scope.map(|stamp| Self {
             project_id: stamp.project_id.clone(),
             workdir: stamp.workdir.clone(),
+            attributed_agent: stamp
+                .attributes
+                .agent_id
+                .clone()
+                .map(AttributedAgent::AgentId)
+                .or_else(|| {
+                    stamp
+                        .attributes
+                        .on_behalf_of_agent
+                        .clone()
+                        .map(AttributedAgent::OnBehalfOfAgent)
+                }),
         })
     }
 }

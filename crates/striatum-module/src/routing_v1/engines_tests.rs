@@ -18,6 +18,9 @@ mod recovery;
 #[path = "select_media_tests.rs"]
 mod media;
 
+#[path = "attributed_agent_tests.rs"]
+mod attributed_agent;
+
 fn engine(model: &str, local: bool) -> Value {
     json!({"kind":"transcribe","provider":"media-vendor","model":model,"local":local,
         "formats":["audio/wav"],"languages":["en"],"latency_class":"interactive"})

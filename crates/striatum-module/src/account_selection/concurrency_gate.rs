@@ -247,6 +247,16 @@ impl Gate {
             .collect();
         accounts.sort_by(|a, b| a["account_id"].as_str().cmp(&b["account_id"].as_str()));
         let decision_id = new_id("acd");
+        // The allocator has no concurrency code of its own: the decision it
+        // made is kept for the explanation, and its outcome is the refusal.
+        let mut explained = params.recorded_decision_json(decision);
+        explained["outcome"] = json!({
+            "kind": "refuse", "code": "concurrency_full", "retryable": true,
+            "reset_at_ms": reset_at_ms,
+        });
+        if let Some(parent) = &params.fork_of {
+            explained["explanation"]["fork_of"] = json!({"kind":"refused", "admission_id":parent.admission_id, "reason":"concurrency_full"});
+        }
         let mut record = decision_record(RecordInput {
             decision_id: &decision_id,
             mode: DECISION_MODE_SERVE,
@@ -255,27 +265,17 @@ impl Gate {
             admission_id: Some(&params.admission_id),
             request_mode: Some(params.mode.as_str()),
             decision,
+            decision_json: explained,
             context: json!({
                 "roster": roster.context,
                 "concurrency_full": {"accounts": accounts, "reset_at_ms": reset_at_ms},
             }),
             now_ms: now,
         });
-        // The allocator has no concurrency code of its own: the decision it
-        // made is kept for the explanation, and its outcome is the refusal.
         record.outcome = "refuse".into();
         record.code = "concurrency_full".into();
         record.account_id = None;
         record.credential_id = None;
-        let mut explained = wire(decision);
-        explained["outcome"] = json!({
-            "kind": "refuse", "code": "concurrency_full", "retryable": true,
-            "reset_at_ms": reset_at_ms,
-        });
-        if let Some(parent) = &params.fork_of {
-            explained["explanation"]["fork_of"] = json!({"kind":"refused", "admission_id":parent.admission_id, "reason":"concurrency_full"});
-        }
-        record.decision_json = explained.to_string();
         tx.insert_decision(&record)?;
         if let Some(call) = &params.call {
             call.refused(ctx, &params.model, accounts);
