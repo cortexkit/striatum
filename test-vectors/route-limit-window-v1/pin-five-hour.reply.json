@@ -1,0 +1,1 @@
+{"code":"pin_unavailable","message":"No account can serve the pinned route right now. The detail gives the reason and, when known, the time to retry.","detail":{"limit_window":"five_hour","pin":"synthetic/model","reason":"quota_exhausted","reset_at_ms":1800000120000}}

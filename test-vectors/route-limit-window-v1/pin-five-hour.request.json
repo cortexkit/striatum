@@ -1,0 +1,1 @@
+{"method":"route.select","params":{"consumer":"mason","eligible_routes":[{"model":"model","provider":"synthetic"}],"hold_wait_max_s":0,"pin":"synthetic/model","requirements":{"iq":30}}}

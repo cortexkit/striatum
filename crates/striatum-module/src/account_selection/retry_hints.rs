@@ -21,14 +21,17 @@ impl ClassContext {
                 empty_roster_refusal(self, provider, model, priced, &fenced, self.now_ms, None)
             {
                 if code == "account_pool_exhausted" {
-                    let reset = detail.and_then(|detail| detail["reset_at_ms"].as_i64());
-                    let block = self.account_block_at(
+                    let reset = detail
+                        .as_ref()
+                        .and_then(|detail| detail["reset_at_ms"].as_i64());
+                    let mut block = self.account_block_at(
                         provider,
                         model,
                         priced,
                         reset,
                         striatum_core::blocks::LifetimeClass::NonQuota,
                     );
+                    block.limit_window = detail.as_ref().and_then(limit_window::detail_window);
                     return Some(block);
                 }
             }
@@ -62,13 +65,35 @@ impl ClassContext {
         let reset = reset.into_iter().chain(fenced.values().copied()).min();
         // The allocator recovery above comes only from typed quota exclusions.
         // A route or credential origin at that recovery may instead be non-quota.
-        let block = self.account_block_at(
+        let mut block = self.account_block_at(
             provider,
             model,
             priced,
             reset,
             striatum_core::blocks::LifetimeClass::Quota,
         );
+        if fenced.values().any(|at| Some(*at) == reset) {
+            block.limit_window =
+                limit_window::earliest(fenced.iter().filter(|(_, at)| Some(**at) == reset).map(
+                    |(account, at)| {
+                        (
+                            Some(*at),
+                            self.fenced_window(provider, model, priced, account, *at, None),
+                        )
+                    },
+                ));
+        } else {
+            block.limit_window = limit_window::decision_window(
+                &blocked,
+                roster.roster.as_ref(),
+                self.fences.get(provider).map_or(&[], Vec::as_slice),
+                Some(self),
+                policy,
+                model,
+                self.now_ms,
+                reset,
+            );
+        }
         Some(block)
     }
 
@@ -223,6 +248,7 @@ impl ClassContext {
         use striatum_core::blocks::LifetimeClass;
         let mut block = AccountBlock {
             reset_at_ms,
+            limit_window: None,
             lifetime: fallback,
             credential_code: None,
         };

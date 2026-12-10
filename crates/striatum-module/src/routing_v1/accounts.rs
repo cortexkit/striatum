@@ -1098,7 +1098,16 @@ fn account_refusal(code: &str, message: String, detail: Option<&Value>) -> Refus
         }
     }
     refusal.message = message;
-    refusal
+    account_selection::limit_window::attach(
+        refusal,
+        (code == "account_pool_exhausted")
+            .then(|| {
+                detail
+                    .and_then(|detail| detail.get("limit_window"))
+                    .and_then(Value::as_str)
+            })
+            .flatten(),
+    )
 }
 
 /// Credential and route fences share the pool refusal code with quota walls.

@@ -106,6 +106,8 @@ mod head_choices_tests;
 #[cfg(test)]
 mod key_pool_tests;
 #[cfg(test)]
+mod limit_window_tests;
+#[cfg(test)]
 mod metered_tests;
 #[cfg(test)]
 mod order_tests;

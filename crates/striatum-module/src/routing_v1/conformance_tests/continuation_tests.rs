@@ -124,6 +124,23 @@ async fn paused_with_start_run(
 }
 
 #[tokio::test]
+async fn quota_continuation_hold_names_its_reported_window() {
+    let (subject, _, runner, request) = paused().await;
+    subject
+        .configure_continue_credentials(&fixture::continue_credentials()[..1])
+        .await
+        .unwrap();
+    let held = result(runner.call("route.account_for", &request).await);
+    assert_eq!(held["kind"], "hold", "{held}");
+    assert_eq!(held["routing_code"], "account_pool_exhausted", "{held}");
+    assert_eq!(held["detail"]["limit_window"], "five_hour", "{held}");
+    assert_eq!(
+        held["until_ms"], request["exhausted"]["resets_at_ms"],
+        "{held}"
+    );
+}
+
+#[tokio::test]
 async fn anonymous_start_does_not_authorize_a_continuation_move() {
     let (subject, _, runner, request) = paused_with_start_run(false, None, None).await;
     let answer = result(runner.call("route.account_for", &request).await);

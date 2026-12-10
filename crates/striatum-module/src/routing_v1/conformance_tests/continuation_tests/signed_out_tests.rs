@@ -134,6 +134,18 @@ async fn signed_out_no_spare_holds_without_waiting_for_its_own_fence() {
 }
 
 #[tokio::test]
+async fn signed_out_pool_refusal_does_not_name_a_limit_window() {
+    let (_, _, runner, request) = paused().await;
+    let request = signed_out(request);
+    result(runner.call("route.account_for", &request).await);
+    let fresh = target_original(&request, "signed-out-window-control");
+    let reply = runner.call("route.account_for", &fresh).await;
+    assert_eq!(reply.0, FrameType::Error, "{reply:?}");
+    assert_eq!(reply.1["code"], "account_pool_exhausted", "{reply:?}");
+    assert!(reply.1["detail"].get("limit_window").is_none(), "{reply:?}");
+}
+
+#[tokio::test]
 async fn signed_out_fences_fresh_admissions_for_every_runner_without_credential_refused() {
     let (subject, _, runner, request) = paused().await;
     let request = signed_out(request);
