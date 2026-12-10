@@ -1004,17 +1004,15 @@ fn printed_operation_kinds() -> Vec<PrintedManifestOperation> {
 /// The person-facing module name, from the fleet's approved list of plain names.
 pub(crate) const DISPLAY_NAME: &str = "AI Model Routing";
 
-/// The operations Connected Devices opens to a paired phone that proved a
-/// release build, with nothing for the person to grant: the model picker,
-/// model selection, and the engine choice for dictation and voice messages.
+/// Connected Devices opens the model picker to paired apps and release phones.
+/// Model selection and the dictation and voice engine choice remain phone-only.
 /// Connected Devices owns this entry's shape; the daemon only checks its size.
 fn phone_declarations() -> subc_protocol::provider_declarations::ProviderDeclarations {
     let operations = [
-        ROUTE_HEAD_CHOICES_OP,
-        ROUTE_SELECT_OP,
-        cortexkit_role_routing::ops::ROUTE_SELECT_ENGINE,
-    ]
-    .map(|name| json!({ "surface": "management", "name": name, "audience": ["phone"] }));
+        json!({ "surface": "management", "name": ROUTE_HEAD_CHOICES_OP, "audience": ["app", "phone"] }),
+        json!({ "surface": "management", "name": ROUTE_SELECT_OP, "audience": ["phone"] }),
+        json!({ "surface": "management", "name": cortexkit_role_routing::ops::ROUTE_SELECT_ENGINE, "audience": ["phone"] }),
+    ];
     let mut entry = serde_json::Map::new();
     entry.insert("version".to_owned(), json!(1));
     entry.insert("phone_operations".to_owned(), json!(operations));

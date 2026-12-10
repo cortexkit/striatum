@@ -1012,6 +1012,54 @@ async fn bind_operator(
 }
 
 #[tokio::test]
+async fn recorded_callosum_phone_and_app_routes_can_read_head_choices() {
+    let vectors: Value = serde_json::from_str(include_str!(
+        "../fixtures/callosum-provider-route-binds-v1.1/cases.json"
+    ))
+    .unwrap();
+    let recorded_bind = |name: &str| {
+        let case = vectors["cases"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|case| case["case"] == name)
+            .unwrap_or_else(|| panic!("missing recorded case {name}"));
+        let [bind] = case["binds"].as_array().unwrap().as_slice() else {
+            panic!("expected one recorded bind for {name}");
+        };
+        bind.clone()
+    };
+    let app = recorded_bind("app");
+    // A direct caller can claim the same harness name without being attested.
+    let mut direct = app.clone();
+    direct["principal"] = json!({"kind":"direct"});
+    direct.as_object_mut().unwrap().remove("scope");
+
+    let (harness, _) = fixture();
+    let params = json!({"runner_module":RUNNER});
+    for (name, mut bind, operator) in [
+        ("phone_production", recorded_bind("phone_production"), true),
+        ("app", app, true),
+        ("unscoped direct", direct, false),
+    ] {
+        bind["target"] = json!({"kind":"management_surface","module_id":crate::DEFAULT_MODULE_ID});
+        let channel = bind["route_channel"].as_u64().unwrap().try_into().unwrap();
+        let epoch = bind["epoch"].as_u64().unwrap().try_into().unwrap();
+        let route = harness.bind_frame(bind, channel, epoch).await;
+        assert_eq!(
+            crate::head_choices::recorded_operator_for_test(channel, epoch),
+            Some(operator),
+            "{name} operator status"
+        );
+        let (ty, reply) = route.call("route.head_choices", &params).await;
+        assert_eq!(ty, FrameType::Response, "{name}: {reply}");
+        check_contract(RUNNER, &reply["result"]);
+        // The recordings reuse a channel and epoch across separate connections.
+        crate::route_transport::clear_route_scope(channel, epoch);
+    }
+}
+
+#[tokio::test]
 async fn every_caller_can_read_choices_regardless_of_operator_claims() {
     let (harness, _) = fixture();
     let params = json!({"runner_module":RUNNER});
