@@ -2,7 +2,7 @@
 
 use std::sync::{
     atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
-    Arc,
+    Arc, Mutex,
 };
 use std::time::Duration;
 
@@ -16,6 +16,7 @@ use tokio::sync::broadcast;
 use super::super::conformance_tests::{install_catalog, reserved, Harness};
 
 const SLOW_RUNNER: &str = "slow-describe-runner";
+const STOPPED_CATALOG_OWNER: &str = "fixture-stopped-owner";
 
 #[derive(Clone, Debug)]
 enum Command {
@@ -28,6 +29,7 @@ enum Command {
 #[derive(Default)]
 struct DaemonState {
     declared: AtomicBool,
+    modules_override: Mutex<Option<Value>>,
     generation: AtomicU64,
     watch_up: AtomicBool,
     block_describe: AtomicBool,
@@ -131,7 +133,8 @@ async fn serve(
                         json!({"op":"server.describe","protocol_ver":1,"subc_ops":[],
                             "capabilities":["route-close-reasons/v1",subc_protocol::scope::CAP_ROUTE_ROLE_VERSIONS_V1],"connected_clients":1})).await,
                     Some("catalog.list") => {
-                        let mut modules = modules(state.declared.load(Ordering::SeqCst));
+                        let mut modules = state.modules_override.lock().unwrap().clone()
+                            .unwrap_or_else(|| modules(state.declared.load(Ordering::SeqCst)));
                         if state.slow_runner.load(Ordering::SeqCst) {
                             let mut slow = modules[0].clone();
                             slow["module_id"] = json!(SLOW_RUNNER);
@@ -171,6 +174,7 @@ async fn serve(
                         let channel = match body["target"]["module_id"].as_str() {
                             Some(SLOW_RUNNER) => 8,
                             Some("classifier") => 9,
+                            Some(STOPPED_CATALOG_OWNER) => 10,
                             _ => 7,
                         };
                         reply(&mut stream, &request, FrameType::Response,
@@ -340,6 +344,45 @@ impl Rig {
         )
         .await;
     }
+}
+
+#[tokio::test]
+async fn catalog_sdk_preserves_stopped_state_for_catalog_readers() {
+    let rig = Rig::new("catalog-sdk-state").await;
+    let mut stateless = modules(true)[0].clone();
+    stateless["capabilities"] = json!({"provides":["agent-host/v1","budget/v1"]});
+    let active_consumer = format!("{}.text", fixture::RUNNER_ONE);
+    stateless["role_declarations"]["routing/v1"]["consumers"] = json!([{"name":active_consumer}]);
+    let mut stopped = stateless.clone();
+    stopped["module_id"] = json!(STOPPED_CATALOG_OWNER);
+    stopped["state"] = json!("stopped");
+    stopped["spawn"] = json!(10);
+    let stopped_consumer = format!("{STOPPED_CATALOG_OWNER}.text");
+    stopped["role_declarations"]["routing/v1"]["consumers"] = json!([{"name":stopped_consumer}]);
+    *rig.state.modules_override.lock().unwrap() = Some(json!([stopped, stateless]));
+    rig.push(vec![2]);
+    until(
+        || super::super::consumers::is_declared_or_builtin(&active_consumer),
+        Duration::from_secs(3),
+        "the stateless entry did not reach the consumer registry",
+    )
+    .await;
+    assert!(
+        !super::super::consumers::is_declared_or_builtin(&stopped_consumer),
+        "the SDK lost the stopped state before consumer publication"
+    );
+    rig.ready().await;
+    let shared = rig.harness.credentials();
+    let credentials = shared.lock().unwrap();
+    assert!(credentials
+        .catalog_enrolled_runners
+        .contains_key(fixture::RUNNER_ONE));
+    assert!(
+        !credentials
+            .catalog_enrolled_runners
+            .contains_key(STOPPED_CATALOG_OWNER),
+        "the stopped entry must not enroll a runner"
+    );
 }
 
 #[tokio::test]
