@@ -1,16 +1,13 @@
 //! Fusiform persistent-reasoning reader check: a `catalog.get` model row may
 //! now carry `capability.persistent_reasoning`, a sourced true-only capability
-//! for GPT-6.3 Astra. Routing keeps no such fact, so the row must pass through
-//! the live intake without changing anything routing derives.
+//! for GPT-6.3 Astra. Routing keeps no such fact, so a row carrying it must
+//! decode exactly as it would without it.
 //!
-//! The Astra sample is the fact-filtered reply from the producer's
-//! `served-payloads.json` capture: the row carries only the new fact and no
-//! `existence`, so no fact row decodes and the route waits in `retained`.
-//! That comparison only proves the reply parses and the route stays accounted
-//! for. The real risk is a full row carrying the new fact turning unreadable
-//! and dropping its facts, so a second test injects the key into an imported
-//! full present row and proves it still decodes to identical facts. See
-//! `fixtures/persistent-reasoning-v1/` and `fixtures/IMPORTED.md`.
+//! The Astra sample from the producer has no `existence`, so it only proves
+//! the reply parses. The real risk is a full row turning unreadable because of
+//! the unknown key and losing its facts, so a second test adds the key to an
+//! imported full row and compares. Fixture provenance is in
+//! `fixtures/IMPORTED.md`.
 
 use super::decode::CatalogPage;
 use super::CatalogSnapshot;
@@ -37,8 +34,8 @@ fn live_intake(label: &str, bytes: &[u8]) -> Arc<CatalogSnapshot> {
 }
 
 /// Remove the new fact from every model row, returning the stripped reply and
-/// how many rows carried it. The `fact_overrides` disclosure list stays as
-/// served: routing never consumes disclosures, only model-row facts.
+/// how many rows carried it. The `fact_overrides` disclosure stays as served,
+/// so the comparison covers the model-row fact only.
 fn strip_new_fact(payload: &Value) -> (Vec<u8>, usize) {
     let mut stripped = payload.clone();
     let mut removed = 0;
@@ -64,7 +61,8 @@ fn strip_new_fact(payload: &Value) -> (Vec<u8>, usize) {
 
 /// Every derivation the intake produces must match with and without the fact:
 /// loaded model facts, login methods, efforts, rates, input modalities,
-/// unreadable-entry warnings, retirements, grades, and wire facts.
+/// retained (unreadable) routes, retirements, grades, wire facts, and finally
+/// the whole snapshot.
 #[allow(clippy::too_many_lines)]
 fn assert_derivations_equal(
     label: &str,
@@ -203,7 +201,7 @@ fn persistent_reasoning_fact_leaves_astra_intake_unchanged() {
         Some(&Value::from(true)),
         "{ROUTE}: fixture must carry the new fact under test"
     );
-    // The reply documents the row's login methods for both auth methods.
+    // Fixture-shape check: the sample still matches what IMPORTED.md records.
     let login_methods = payload["login_methods"]
         .as_array()
         .expect("astra fixture names login methods");
