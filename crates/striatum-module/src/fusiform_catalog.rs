@@ -264,6 +264,7 @@ pub(crate) struct CatalogSnapshot {
     /// Rows serving an endpoint in `wire.api`, distinct from `wire_apis`' wire families.
     pub(crate) wire_api_models: BTreeSet<String>,
     pub(crate) model_kinds: BTreeMap<String, String>,
+    input_modalities: BTreeMap<String, Vec<String>>,
     audio_input_prices: BTreeMap<String, AudioInputPrice>,
     media_grades: BTreeMap<String, MediaGrade>,
     local_grades: media_grades::LocalGrades,
@@ -331,6 +332,11 @@ impl CatalogSnapshot {
     pub(crate) fn video_facts(&self, route: &str) -> Option<&VideoFacts> {
         self.video_facts.get(route)
     }
+
+    pub(crate) fn input_modalities(&self, route: &str) -> Option<&[String]> {
+        self.input_modalities.get(route).map(Vec::as_slice)
+    }
+
     /// A row can carry independent grades for several media tasks.
     pub(crate) fn media_grade(&self, kind: &str, route: &str) -> Option<f64> {
         self.media_grades
@@ -860,6 +866,7 @@ fn decode_catalog_get_legacy(bytes: &[u8]) -> Result<CatalogSnapshot, FusiformCa
     let mut wire_apis = BTreeMap::new();
     let mut wire_api_models = BTreeSet::new();
     let mut model_kinds = BTreeMap::new();
+    let mut input_modalities = BTreeMap::new();
     let mut audio_input_prices = BTreeMap::new();
     let mut media_grades = BTreeMap::new();
     let mut media_rates = BTreeMap::new();
@@ -919,8 +926,15 @@ fn decode_catalog_get_legacy(bytes: &[u8]) -> Result<CatalogSnapshot, FusiformCa
             &entry,
             entry_auth_methods,
         ) {
-            Ok((mut fact, model_rates)) => {
+            Ok(DecodedModelEntry {
+                mut fact,
+                rates: model_rates,
+                input_modalities: modalities,
+            }) => {
                 fact.login_methods_documented = documented.contains(&served_key);
+                if let Some(modalities) = modalities {
+                    input_modalities.insert(served_key.clone(), modalities);
+                }
                 if entry.get("model.type").and_then(Value::as_str) == Some("video") {
                     video_facts.insert(served_key.clone(), VideoFacts::decode(&served_key, &entry));
                 }
@@ -976,6 +990,7 @@ fn decode_catalog_get_legacy(bytes: &[u8]) -> Result<CatalogSnapshot, FusiformCa
         wire_apis,
         wire_api_models,
         model_kinds,
+        input_modalities,
         audio_input_prices,
         media_grades,
         local_grades: Default::default(),
@@ -987,7 +1002,14 @@ fn decode_catalog_get_legacy(bytes: &[u8]) -> Result<CatalogSnapshot, FusiformCa
     })
 }
 
-/// Decode one served model entry into its stored fact row and basket rates.
+#[derive(Debug)]
+struct DecodedModelEntry {
+    fact: FusiformFactUpdate,
+    rates: ModelRates,
+    input_modalities: Option<Vec<String>>,
+}
+
+/// Decode one served model entry into its stored fact row and in-memory facts.
 /// Any error is local to this entry; the caller keeps decoding the others.
 fn decode_model_entry(
     served_key: &str,
@@ -995,7 +1017,7 @@ fn decode_model_entry(
     model_id: &str,
     entry: &Value,
     auth_methods: Option<Vec<String>>,
-) -> Result<(FusiformFactUpdate, ModelRates), String> {
+) -> Result<DecodedModelEntry, String> {
     let model = CatalogModelFacts::deserialize(entry).map_err(|reason| reason.to_string())?;
     let present = match model.existence.as_str() {
         "present" => true,
@@ -1058,7 +1080,11 @@ fn decode_model_entry(
         model_kind: model.model_kind,
         mode_of: speed_twins::decode(provider_id, model_id, entry),
     };
-    Ok((fact, model_rates))
+    Ok(DecodedModelEntry {
+        fact,
+        rates: model_rates,
+        input_modalities: model.input_modalities,
+    })
 }
 
 /// Log unreadable catalog entries once per catalog version. The same version

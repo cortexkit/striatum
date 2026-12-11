@@ -127,7 +127,7 @@ impl<'de> Deserialize<'de> for ModelRows {
 
 #[derive(Debug)]
 struct ModelRow {
-    decoded: Result<(FusiformFactUpdate, ModelRates), String>,
+    decoded: Result<DecodedModelEntry, String>,
     decommissioned: Option<String>,
     grade: Option<striatum_store::OperatorQuality>,
     media_grade: MediaGrade,
@@ -303,6 +303,7 @@ impl CatalogPage {
             wire_apis: BTreeMap::new(),
             wire_api_models: BTreeSet::new(),
             model_kinds: BTreeMap::new(),
+            input_modalities: BTreeMap::new(),
             audio_input_prices: BTreeMap::new(),
             media_grades: BTreeMap::new(),
             local_grades: Default::default(),
@@ -330,7 +331,11 @@ impl CatalogPage {
                 snapshot.media_grades.insert(key.clone(), row.media_grade);
             }
             match row.decoded {
-                Ok((mut fact, rates)) => {
+                Ok(DecodedModelEntry {
+                    mut fact,
+                    rates,
+                    input_modalities,
+                }) => {
                     fact.auth_methods = auth_methods.remove(&key);
                     fact.login_methods_documented = documented.contains(&key);
                     snapshot
@@ -338,6 +343,9 @@ impl CatalogPage {
                         .insert(key.clone(), snapshot.facts.len());
                     snapshot.facts.push(fact);
                     snapshot.rates.insert(key.clone(), Arc::new(rates));
+                    if let Some(modalities) = input_modalities {
+                        snapshot.input_modalities.insert(key.clone(), modalities);
+                    }
                     snapshot.media_rates.insert(key.clone(), row.media_rates);
                     if let Some(audio) = row.audio {
                         snapshot.audio_input_prices.insert(key.clone(), audio);
