@@ -145,7 +145,7 @@ pub(super) fn replace_catalog(modules: &Value, credentials: &mut BrocaCredential
         .flatten()
         .filter_map(|entry| {
             let module = entry["module_id"].as_str()?;
-            (super::catalog_entry_verified(entry)
+            (super::verified_running_entry(entry)
                 && credentials.runner_declarations.contains_key(module))
             .then(|| {
                 (

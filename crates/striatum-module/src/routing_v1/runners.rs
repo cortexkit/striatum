@@ -927,8 +927,9 @@ fn report_harness_limits_once(
     }
 }
 
-fn catalog_entry_verified(entry: &serde_json::Value) -> bool {
-    entry["nonce_verified"] == true || entry["first_party"] == true
+fn verified_running_entry(entry: &serde_json::Value) -> bool {
+    catalog_entry_present(entry)
+        && (entry["nonce_verified"] == true || entry["first_party"] == true)
 }
 
 pub(super) fn catalog_entry_present(entry: &serde_json::Value) -> bool {
@@ -952,7 +953,7 @@ pub(crate) fn declarations_from_catalog(
         .into_iter()
         .flatten()
         .filter_map(|entry| {
-            if !catalog_entry_verified(entry) {
+            if !verified_running_entry(entry) {
                 return None;
             }
             let module = entry.get("module_id")?.as_str()?;
@@ -1021,7 +1022,7 @@ pub(crate) fn tier_discovery_modules(
         .into_iter()
         .flatten()
         .filter_map(|entry| {
-            if !catalog_entry_verified(entry) {
+            if !verified_running_entry(entry) {
                 return None;
             }
             let module = entry.get("module_id")?.as_str()?;
