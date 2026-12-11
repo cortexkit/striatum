@@ -435,6 +435,9 @@ pub struct Admission {
     pub account_id: String,
     pub credential_id: String,
     pub reason: AdmitReason,
+    /// Spending can use credits even when another event explains the admission.
+    #[serde(skip)]
+    pub uses_paid_credits: bool,
     pub affinity: AffinityOutcome,
     /// Demand this admission charges: `max(1, initial_input_bytes)`, or the
     /// policy estimate when the caller could not measure.
