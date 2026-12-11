@@ -454,6 +454,8 @@ pub(crate) struct AccountForParams {
     pub(super) head_turn: bool,
     #[serde(skip)]
     pub(crate) call: Option<call_log::AccountCall>,
+    #[serde(skip)]
+    pub(crate) budget: Option<crate::routing_v1::budget::Pass>,
     #[serde(default)]
     pub(super) service_tier: Option<cortexkit_role_routing::service_tier::ServiceTier>,
     #[serde(skip)]
@@ -558,6 +560,7 @@ impl AccountForParams {
             continuation_input: None,
             head_turn: request.head_turn,
             call: None,
+            budget: None,
             service_tier: request.service_tier,
             service_tier_chosen: None,
             bound_tier: None,
@@ -889,6 +892,11 @@ pub(super) fn admission_error(error: crate::routing_v1::accounts::AdmissionError
             refusal.message,
             json!(refusal.detail),
         ),
+        crate::routing_v1::accounts::AdmissionError::Budget => OpReply::typed(
+            "account_selection_unavailable",
+            "The paid login must be checked before it can be admitted.",
+            json!({}),
+        ),
     }
 }
 
@@ -1137,7 +1145,12 @@ pub(super) fn prepare_and_admit(
                 &mut pin_diagnostic,
             )?;
             Ok((
-                finish_reply(tx, reply, finish.as_ref(), command_ctx.now_ms)?,
+                finish_reply(
+                    tx,
+                    budget_checked(reply, &writer_params, &command_ctx, &request_fingerprint)?,
+                    finish.as_ref(),
+                    command_ctx.now_ms,
+                )?,
                 pin_diagnostic,
             ))
         },
@@ -1162,6 +1175,43 @@ pub(super) fn prepare_and_admit(
     // The account handler reads the log reason from its own thread-local
     // trace, so record the wait here after the writer returns.
     Ok(check_held_test(&parsed, reply))
+}
+
+pub(super) fn budget_checked(
+    reply: OpReply,
+    params: &AccountForParams,
+    ctx: &CommandContext,
+    fingerprint: &str,
+) -> Result<OpReply, crate::routing_v1::accounts::AdmissionError> {
+    let (Some(pass), OpReply::Result(result)) = (&params.budget, &reply) else {
+        return Ok(reply);
+    };
+    let fact = || {
+        let classes = ctx.classes.as_ref()?;
+        let mut fact = classes
+            .fact_for(&normalize(&params.provider), &normalize(&params.model))?
+            .clone();
+        if let Some(method) = result["account"]["method"].as_str() {
+            classes
+                .credentials
+                .price_for_method(&mut fact, method, classes.config.pricing());
+        }
+        Some(fact)
+    };
+    pass.check(
+        result,
+        fingerprint,
+        params.model_decision_id.as_deref(),
+        || {
+            (
+                fact(),
+                params
+                    .request_input_tokens
+                    .unwrap_or_else(|| params.initial_input_bytes.div_ceil(4)),
+            )
+        },
+    )?;
+    Ok(reply)
 }
 
 pub(super) fn finish_reply(
@@ -2310,8 +2360,14 @@ pub(super) fn serve_with_pin_diagnostic(
             tx, ctx, params, principal, &hash, &decision, &state, &inputs,
         );
     }
-    let decision_id = new_id("acd");
+    let decision_id = params
+        .budget
+        .as_ref()
+        .map_or_else(|| new_id("acd"), |pass| pass.decision_id().to_owned());
     let mut context = json!({ "roster": roster.context });
+    if let Some(estimate) = params.budget.as_ref().and_then(|pass| pass.estimate()) {
+        context["spend_estimate"] = json!({"rule":estimate.rule,"cost_nanos":estimate.nanos});
+    }
     if let (Some(input), Outcome::Admit(admitted)) = (&params.continuation_input, &decision.outcome)
     {
         let mut input = input.clone();
@@ -2763,6 +2819,9 @@ fn commit_admission(
     });
     if let Some(tier) = params.service_tier_chosen {
         reply["service_tier_chosen"] = json!(tier);
+    }
+    if let Some(hold) = params.budget.as_ref().and_then(|pass| pass.hold()) {
+        reply["budget_hold"] = json!(hold);
     }
     if let Some(note) = &decision.explanation.credential_fence_probe {
         reply["reason"]["fence_probe"] = json!(note);

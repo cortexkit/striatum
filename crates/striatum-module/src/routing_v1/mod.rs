@@ -28,6 +28,7 @@ use crate::{
 };
 
 pub(crate) mod accounts;
+pub(crate) mod budget;
 pub(crate) mod classifier;
 #[cfg(test)]
 mod classifier_tests;
@@ -578,7 +579,7 @@ pub(crate) async fn answer(
         ops::ROUTE_ENGINE_REPORT => engines::report(params, caller, deps),
         ops::ROUTE_ENGINE_EVAL => engines::evaluate(params, caller, deps),
         ops::ROUTE_REPORT => report::report(params, caller, deps).map(|(answer, _)| answer),
-        ops::ROUTE_ACCOUNT_FOR => accounts::account_for(params, caller, deps),
+        ops::ROUTE_ACCOUNT_FOR => accounts::account_for_with_budget(params, caller, deps).await,
         ops::ROUTE_ACCOUNT_OBSERVE => accounts::account_observe(params, caller, deps),
         ops::ROUTE_SELECT_PANEL => panels::select_panel(params, caller, deps).await,
         ops::ROUTE_EXPLAIN => reads::explain(params, caller, deps),

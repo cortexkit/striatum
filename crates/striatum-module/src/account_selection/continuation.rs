@@ -133,7 +133,7 @@ pub(crate) fn continue_account(
     project: Option<&str>,
     ctx: &Ctx<'_>,
 ) -> Result<Value, Refusal> {
-    continue_account_with_call(request, principal, runner, project, ctx, None)
+    continue_account_with_call(request, principal, runner, project, ctx, None, None)
 }
 
 pub(crate) fn continue_account_with_call(
@@ -143,6 +143,7 @@ pub(crate) fn continue_account_with_call(
     project: Option<&str>,
     ctx: &Ctx<'_>,
     call: Option<call_log::AccountCall>,
+    budget: Option<crate::routing_v1::budget::Pass>,
 ) -> Result<Value, Refusal> {
     // Expired offers are released by the command below before it decides
     // (`AccountCommand::release_expired`); this read sends no command.
@@ -201,11 +202,16 @@ pub(crate) fn continue_account_with_call(
             body["head_turn"] = json!(request.head_turn);
             body["mode"] = json!("admit");
             body["expected_pin"] = Value::Null;
-            body["admission_id"] = json!(new_id("continue"));
+            body["admission_id"] = json!(if budget.is_some() {
+                crate::routing_v1::budget::continuation_id(principal, &request.selection_id)
+            } else {
+                new_id("continue")
+            });
             body["pool"] = json!(request.exhausted.pool);
             serde_json::from_value::<AccountForParams>(body).map(|mut params| {
                 params.admission_id_generated = true;
                 params.call = call.clone();
+                params.budget = budget.clone();
                 params.continuation_input = input.clone();
                 params.service_tier_chosen = params.service_tier;
                 params
@@ -384,7 +390,7 @@ pub(crate) fn continue_account_with_call(
     let principal = principal.to_owned();
     let runner = runner.to_owned();
     let project = project.map(str::to_owned);
-    crate::account_writer::repair(store, move |tx| {
+    crate::account_writer::execute_with_error(store, striatum_store::AccountCommandKind::Repair, move |tx| {
         let ctx = &ctx;
         let request = &request;
         let principal = principal.as_str();
@@ -396,7 +402,7 @@ pub(crate) fn continue_account_with_call(
             return Ok(standing(first, request));
         }
         let mut reservation = None;
-        let answer = (|| -> RouteStateResult<ContinueAnswer> {
+        let answer = (|| -> Result<ContinueAnswer, crate::routing_v1::accounts::AdmissionError> {
             let Some(admitted) = tx.admission(principal, &request.admission_id)? else { return Ok(refuse("unknown_decision", "admission is unknown")); };
             if matches!(admitted.state.as_str(), "finished" | "released") {
                 return Ok(refuse("unknown_decision", &format!("admission is {}; it cannot continue", admitted.state)));
@@ -477,6 +483,9 @@ pub(crate) fn continue_account_with_call(
                 record_observation(tx,&scoped,principal,principal,false,true,&observation,&raw,&roster_facts)?;
             }
             if !ctx.flags.enabled { return Ok(refuse("account_selection_disabled", "account selection is disabled")); }
+            if let Some(hold) = budget.as_ref().and_then(|pass| pass.continuation_hold()) {
+                return Ok(ContinueAnswer::Hold(hold));
+            }
             if original.get("requested_account").is_some_and(|value| !value.is_null()) {
                 return Ok(ContinueAnswer::Refuse(ContinueRefusal::new("pin_unavailable", json!({"reason":"caller_pinned"}))));
             }
@@ -601,11 +610,13 @@ pub(crate) fn continue_account_with_call(
             // Class/service-tier restrictions were prepared using the previous decision.
             // Bind the offered account only after creating its model decision, so the
             // previous decision keeps the credential and account that actually served it.
-            params.model_decision_id = None;
+            let select_id = params.model_decision_id.take();
             let result = serve_with_pin_diagnostic(
                 tx, &scoped, principal, params, provider, &roster, None, None,
                 continuation_pin_view.clone(), &fingerprint(params), &mut None,
             )?;
+            params.model_decision_id = select_id;
+            let result = admission::budget_checked(result, params, &scoped, &fingerprint(params))?;
             match result {
                 OpReply::Result(result) => {
                     let id = result["reason"]["decision_id"].as_str().unwrap();
@@ -671,6 +682,10 @@ pub(crate) fn continue_account_with_call(
         let answer_json=serde_json::to_string(&answer).map_err(|e|RouteStateStoreError(e.to_string()))?;
         tx.record_continuation(principal,&request.selection_id,&V1Recorded {body_json:body_json.clone(),answer_json:answer_json.clone()},
             &request.run_id,&request.admission_id,&request.previous_decision_id,reservation.as_ref().map(|(id,res,until)|(id.as_str(),res.as_str(),*until)))?;
-        Ok(serde_json::from_str(&answer_json).map_err(unavailable))
-    }).map_err(unavailable)?
+        Ok::<_, crate::routing_v1::accounts::AdmissionError>(serde_json::from_str(&answer_json).map_err(unavailable))
+    }).map_err(|error| match error {
+        crate::routing_v1::accounts::AdmissionError::Store(error) => unavailable(error),
+        crate::routing_v1::accounts::AdmissionError::Refusal(refusal) => refusal,
+        crate::routing_v1::accounts::AdmissionError::Budget => unavailable("The paid login must be checked before it can be offered."),
+    })?
 }

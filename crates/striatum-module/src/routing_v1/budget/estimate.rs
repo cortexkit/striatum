@@ -1,0 +1,91 @@
+use cortexkit_role_routing::select::SelectAnswer;
+use striatum_core::package_ceiling::{
+    BROCA_UNKNOWN_OUTPUT_FALLBACK_TOKENS, PACKAGE_OUTPUT_RESERVE_TOKENS,
+};
+
+use super::{Budget, Deps, Estimate, Proposal};
+
+const MAX_NANOS: u64 = (1 << 53) - 1;
+
+fn nanos(dollars: f64) -> u64 {
+    (dollars * 1_000_000_000.0)
+        .ceil()
+        .clamp(1.0, MAX_NANOS as f64) as u64
+}
+
+impl Budget {
+    pub(super) fn estimate(&self, proposal: &Proposal, deps: &Deps<'_>) -> Estimate {
+        if let Some(price) = proposal
+            .select_id
+            .as_ref()
+            .and_then(|id| deps.store.v1_selection_json(id).ok().flatten())
+            .and_then(|bytes| serde_json::from_str::<SelectAnswer>(&bytes).ok())
+            .and_then(|answer| answer.price)
+            .and_then(|price| price.estimated_task_usd)
+            .and_then(|cost| cost.as_f64())
+        {
+            return Estimate {
+                rule: "linked_select_price",
+                nanos: nanos(price),
+            };
+        }
+
+        let fact = proposal.fact.as_ref();
+        let (output, rule) = match fact.and_then(|fact| {
+            crate::task_profile_refresh::cache()
+                .snapshot()
+                .typical_output(fact)
+        }) {
+            Some(output) => (output, "catalog_rate_with_task_profile"),
+            None => {
+                let maximum = fact.and_then(|fact| {
+                    fact.max_output_tokens.filter(|maximum| {
+                        *maximum != 0
+                            && !fact
+                                .context_window
+                                .is_some_and(|window| *maximum >= window as u64)
+                    })
+                });
+                let reserve = maximum
+                    .unwrap_or(BROCA_UNKNOWN_OUTPUT_FALLBACK_TOKENS)
+                    .min(PACKAGE_OUTPUT_RESERVE_TOKENS);
+                (reserve as f64, "catalog_rate_with_output_reserve")
+            }
+        };
+        let plane = fact.and_then(|fact| fact.billing_plane.as_ref());
+        let input_rate = plane.and_then(|plane| plane.rate("rate.input"));
+        let output_rate = plane.and_then(|plane| plane.rate("rate.output"));
+        let highest_rate = plane
+            .into_iter()
+            .flat_map(|plane| plane.rates.keys().filter_map(|key| plane.rate(key)))
+            .chain(fact.into_iter().flat_map(|fact| {
+                [fact.input_rate, fact.cost_per_m_tok_out]
+                    .into_iter()
+                    .flatten()
+            }))
+            .filter(|rate| rate.is_finite() && *rate > 0.0)
+            .reduce(f64::max);
+        if input_rate.is_none() || output_rate.is_none() {
+            let route = fact.map_or_else(
+                || ("unknown".into(), "unknown".into()),
+                |fact| (fact.provider_id.clone(), fact.model_id.clone()),
+            );
+            if self.0.lock().unwrap().unpriced.insert(route.clone()) {
+                crate::warn_operator(format!(
+                    "[striatum] WARN: budget estimate has unpriced rates for {}/{}",
+                    route.0, route.1
+                ));
+            }
+        }
+        let cost = input_rate.or(highest_rate).unwrap_or_default() * proposal.input_tokens as f64
+            + output_rate.or(highest_rate).unwrap_or_default() * output;
+        Estimate {
+            rule: match (input_rate, output_rate, highest_rate) {
+                (Some(_), Some(_), _) => rule,
+                (_, _, Some(_)) => "fallback_catalog_rate",
+                _ => "unpriced_minimum",
+            },
+            nanos: nanos(cost / 1_000_000.0),
+        }
+    }
+}
