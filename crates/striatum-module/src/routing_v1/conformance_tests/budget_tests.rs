@@ -7,6 +7,8 @@ use tokio::net::{TcpListener, TcpStream};
 
 mod budget_request_vectors_tests;
 mod caller_bearing_tests;
+mod owner_reply_fixtures_tests;
+mod transport_tests;
 
 const BUDGET_MODULE: &str = "fixture-spending-owner";
 const HOLD: &str = "fixture-budget-hold";
@@ -15,6 +17,9 @@ const EXPIRES: u64 = 1_900_000_000_000;
 struct Provider {
     calls: Arc<Mutex<Vec<Value>>>,
     received: Arc<tokio::sync::Notify>,
+    warm_ups: Arc<Mutex<Vec<Value>>>,
+    warm_received: Arc<tokio::sync::Notify>,
+    consumer: Arc<SubcConsumer>,
     task: tokio::task::JoinHandle<()>,
 }
 
@@ -25,13 +30,21 @@ impl Drop for Provider {
 }
 
 async fn respond(stream: &mut TcpStream, request: &Frame, body: Value) {
+    send_reply(stream, request, FrameType::Response, body).await;
+}
+
+async fn send_reply(stream: &mut TcpStream, request: &Frame, ty: FrameType, body: Value) {
+    send_reply_bytes(stream, request, ty, serde_json::to_vec(&body).unwrap()).await;
+}
+
+async fn send_reply_bytes(stream: &mut TcpStream, request: &Frame, ty: FrameType, body: Vec<u8>) {
     let frame = Frame::build(
-        FrameType::Response,
+        ty,
         Flags::new(false, Priority::Interactive, false),
         request.header.channel,
         request.header.epoch,
         request.header.corr,
-        serde_json::to_vec(&body).unwrap(),
+        body,
     )
     .unwrap();
     write_frame(stream, &frame).await.unwrap();
@@ -68,6 +81,10 @@ impl Provider {
         let captured = calls.clone();
         let received = Arc::new(tokio::sync::Notify::new());
         let notify = received.clone();
+        let warm_ups = Arc::new(Mutex::new(Vec::new()));
+        let warm_captured = warm_ups.clone();
+        let warm_received = Arc::new(tokio::sync::Notify::new());
+        let warm_notify = warm_received.clone();
         let answers = Arc::new(Mutex::new(VecDeque::from(answers)));
         let task = tokio::spawn(async move {
             let mut connections = tokio::task::JoinSet::new();
@@ -81,6 +98,8 @@ impl Provider {
                         let captured = captured.clone();
                         let answers = answers.clone();
                         let notify = notify.clone();
+                        let warm_captured = warm_captured.clone();
+                        let warm_notify = warm_notify.clone();
                         connections.spawn(async move {
                             authenticate_server(&mut stream, &key, &daemon, "0.40.0", Duration::from_secs(2))
                                 .await.unwrap();
@@ -95,6 +114,8 @@ impl Provider {
                                 match body["op"].as_str() {
                                     Some("route.open") => {
                                         assert_eq!(body["target"]["module_id"], BUDGET_MODULE, "{body}");
+                                        assert_eq!(body["identity"]["harness"], DEFAULT_MODULE_ID, "{body}");
+                                        assert_eq!(body["identity"]["session"], "spending-limit", "{body}");
                                         respond(&mut stream, &frame, json!({
                                             "op":"route.open","route_channel":7,"route_epoch":3
                                         })).await;
@@ -102,6 +123,12 @@ impl Provider {
                                     Some("route.close") => respond(&mut stream, &frame, json!({"op":"route.close"})).await,
                                     _ => {
                                         assert_eq!(frame.header.channel, 7);
+                                        if body["method"] == "spend.limits.status" {
+                                            warm_captured.lock().unwrap().push(body);
+                                            respond(&mut stream, &frame, json!({"result":{}})).await;
+                                            warm_notify.notify_one();
+                                            continue;
+                                        }
                                         captured.lock().unwrap().push(body);
                                         notify.notify_one();
                                         let answer = answers.lock().unwrap().pop_front().expect("unexpected budget call");
@@ -109,6 +136,20 @@ impl Provider {
                                             Reply::Now(value) => Some(value),
                                             Reply::Wait(reply) => reply.await.ok(),
                                             Reply::Never => None,
+                                            Reply::Wire(bytes) => {
+                                                send_reply_bytes(&mut stream, &frame, FrameType::Response, bytes.to_vec()).await;
+                                                None
+                                            }
+                                            Reply::WaitWire(ready, bytes) => {
+                                                ready.await.unwrap();
+                                                send_reply_bytes(&mut stream, &frame, FrameType::Response, bytes.to_vec()).await;
+                                                None
+                                            }
+                                            Reply::Refuse(code) => {
+                                                send_reply(&mut stream, &frame, FrameType::Error,
+                                                    json!({"code":code,"message":"Owner refused the request"})).await;
+                                                None
+                                            }
                                         };
                                         if let Some(answer) = answer {
                                             respond(&mut stream, &frame, json!({"result":answer})).await;
@@ -135,6 +176,9 @@ impl Provider {
         Self {
             calls,
             received,
+            warm_ups,
+            warm_received,
+            consumer,
             task,
         }
     }
@@ -144,6 +188,9 @@ enum Reply {
     Now(Value),
     Wait(tokio::sync::oneshot::Receiver<Value>),
     Never,
+    Wire(&'static [u8]),
+    WaitWire(tokio::sync::oneshot::Receiver<()>, &'static [u8]),
+    Refuse(&'static str),
 }
 
 fn running_owner() -> Value {
@@ -602,25 +649,7 @@ async fn changed_paid_login_releases_the_first_hold_and_does_not_admit() {
             .unwrap()
             .to_owned();
         no_admission(&subject, id);
-        let shared = subject.harness().credentials();
-        let mut credentials = shared.lock().unwrap();
-        let rows: Vec<_> = credentials
-            .listed_credentials()
-            .iter()
-            .filter(|row| row.id != chosen)
-            .cloned()
-            .collect();
-        assert!(rows
-            .iter()
-            .any(|row| row.auth_method.as_deref() == Some("apikey")));
-        credentials.apply_listing(
-            &ScopedCredentialListing {
-                view: "fixture-changed-credentials".into(),
-                credentials: rows,
-                ..Default::default()
-            },
-            crate::now_ms(),
-        );
+        withdraw_credential(&subject, &chosen);
         verdict.send(allow()).unwrap();
     });
     assert_eq!(ty, FrameType::Error, "{answer}");
@@ -638,5 +667,27 @@ async fn changed_paid_login_releases_the_first_hold_and_does_not_admit() {
     assert_eq!(
         calls[1],
         json!({"method":"budget.release","params":{"hold_id":HOLD}})
+    );
+}
+
+fn withdraw_credential(subject: &KitSubject, chosen: &str) {
+    let shared = subject.harness().credentials();
+    let mut credentials = shared.lock().unwrap();
+    let rows: Vec<_> = credentials
+        .listed_credentials()
+        .iter()
+        .filter(|row| row.id != chosen)
+        .cloned()
+        .collect();
+    assert!(rows
+        .iter()
+        .any(|row| row.auth_method.as_deref() == Some("apikey")));
+    credentials.apply_listing(
+        &ScopedCredentialListing {
+            view: "fixture-changed-credentials".into(),
+            credentials: rows,
+            ..Default::default()
+        },
+        crate::now_ms(),
     );
 }

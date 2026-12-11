@@ -171,11 +171,15 @@ async fn serve(
                         }
                     }
                     Some("route.open") => {
-                        let channel = match body["target"]["module_id"].as_str() {
-                            Some(SLOW_RUNNER) => 8,
-                            Some("classifier") => 9,
-                            Some(STOPPED_CATALOG_OWNER) => 10,
-                            _ => 7,
+                        let channel = if body["identity"]["session"] == "spending-limit" {
+                            11
+                        } else {
+                            match body["target"]["module_id"].as_str() {
+                                Some(SLOW_RUNNER) => 8,
+                                Some("classifier") => 9,
+                                Some(STOPPED_CATALOG_OWNER) => 10,
+                                _ => 7,
+                            }
                         };
                         reply(&mut stream, &request, FrameType::Response,
                             json!({"op":"route.open","route_channel":channel,"route_epoch":3,
@@ -184,6 +188,10 @@ async fn serve(
                     }
                     Some("route.close") => reply(&mut stream, &request, FrameType::Response,
                         json!({"op":"route.close"})).await,
+                    _ if body["method"] == "spend.limits.status" => {
+                        assert_eq!(request.header.channel, 11);
+                        reply(&mut stream, &request, FrameType::Response, json!({"result":{}})).await;
+                    }
                     _ if body["method"] == "role.describe" && request.header.channel == 9 => {
                         let count = state.classifier_describes.fetch_add(1, Ordering::SeqCst);
                         let value = if count == 0 {

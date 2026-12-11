@@ -119,6 +119,11 @@ impl RawOwner {
                                     Some("route.close") => raw_respond(&mut stream, &frame, json!({"op":"route.close"})).await,
                                     _ => {
                                         assert_eq!(frame.header.channel, 7);
+                                        // Warm-up isn't a verdict or release request in the captured samples.
+                                        if body["method"] == "spend.limits.status" {
+                                            raw_respond(&mut stream, &frame, json!({"result":{}})).await;
+                                            continue;
+                                        }
                                         captured.lock().unwrap().push(frame.body.clone());
                                         notify.notify_one();
                                         let answer = answers.lock().unwrap().pop_front().expect("unexpected budget call");
