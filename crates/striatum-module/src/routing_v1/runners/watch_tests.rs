@@ -280,6 +280,7 @@ impl Rig {
             path,
             harness.credentials(),
             harness.config_path_for_test(),
+            Default::default(),
         ));
         let rig = Self {
             harness,

@@ -141,7 +141,7 @@ fn empty_broca_credentials() -> SharedBrocaCredentials {
     Arc::new(Mutex::new(BrocaCredentials::api_test_credentials(&[])))
 }
 
-fn mapped_broca_credentials(provider: &str) -> SharedBrocaCredentials {
+pub(super) fn mapped_broca_credentials(provider: &str) -> SharedBrocaCredentials {
     opt_in_fixture_providers(&test_operator_config(), &[fact(provider, "fixture")]);
     let credentials = empty_broca_credentials();
     credentials.lock().unwrap().apply_listing(

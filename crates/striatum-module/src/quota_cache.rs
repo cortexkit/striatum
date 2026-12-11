@@ -10,7 +10,7 @@ use super::*;
 /// five-hour windows roll over, and an exhausted quota reading from an hour ago
 /// is no evidence of exhaustion now. Past this bound selection neither adjusts
 /// ranking pressure nor blocks routes based on quota; each decision says quota
-/// is unknown, and health reports degraded with the snapshot's age.
+/// is unknown, and health reports the snapshot's age unless there is no quota module.
 pub(super) const QUOTA_STALE_AFTER_MS: u64 = 15 * 60_000;
 
 /// Latest quota snapshot, shared between the background refresh task (writer) and
@@ -24,6 +24,8 @@ pub(super) struct QuotaCache {
     pub(super) available: bool,
     /// Last connect/fetch error (observability: surfaced via route.quota_status).
     pub(super) last_error: Option<String>,
+    pub(super) module_present_in_catalog: Option<bool>,
+    pub(super) module_absent_at_route_open: bool,
     /// First degraded time for each provider/account whose healthy window is retained.
     pub(super) retained_degraded_since_ms: HashMap<String, u64>,
     /// Set when `windows` came from the snapshot persisted before the last
@@ -33,6 +35,12 @@ pub(super) struct QuotaCache {
     pub(super) restored_from_ms: Option<u64>,
     pub(super) consumer: quota_events::ConsumerHealth,
     pub(super) snapshot_persistence: quota_events::SnapshotPersistence,
+}
+
+impl QuotaCache {
+    pub(super) fn quota_module_absent(&self) -> bool {
+        self.module_present_in_catalog == Some(false) || self.module_absent_at_route_open
+    }
 }
 
 pub(super) type SharedQuotaCache = Arc<Mutex<QuotaCache>>;
@@ -70,8 +78,8 @@ pub(super) fn stale_quota_note(age_ms: u64, last_error: Option<&str>) -> String 
     note
 }
 
-/// The routing module's health from its quota snapshot: degraded, naming the
-/// age and the last refresh error, once the snapshot is stale.
+/// A stale snapshot or a failed refresh of a known running module degrades health.
+/// Keep snapshot metrics even when the optional quota module is absent.
 pub(super) fn quota_health(cache: &QuotaCache, now_ms: u64) -> (Option<String>, serde_json::Value) {
     let age_ms = (cache.refreshed_at_ms > 0).then(|| now_ms.saturating_sub(cache.refreshed_at_ms));
     let stale_age = stale_quota_age_ms(cache.refreshed_at_ms, now_ms);
@@ -84,6 +92,9 @@ pub(super) fn quota_health(cache: &QuotaCache, now_ms: u64) -> (Option<String>, 
         "lastError": cache.last_error,
         "consumer": cache.consumer,
     });
+    if cache.quota_module_absent() {
+        return (None, metrics);
+    }
     let detail = stale_age.map(|age_ms| {
         let mut detail = format!(
             "quota snapshot stale: last successful refresh {} ago (bound {}); selection treats quota as unknown",
@@ -94,6 +105,10 @@ pub(super) fn quota_health(cache: &QuotaCache, now_ms: u64) -> (Option<String>, 
             detail.push_str(&format!("; last refresh error: {error}"));
         }
         detail
+    }).or_else(|| {
+        (cache.module_present_in_catalog == Some(true) && !cache.available)
+            .then(|| cache.last_error.as_ref().map(|error| format!("quota refresh failed: {error}")))
+            .flatten()
     });
     (detail, metrics)
 }
@@ -375,6 +390,7 @@ pub(super) fn apply_quota_refresh(
     cache.refreshed_at_ms = observed_at_ms;
     cache.available = true;
     cache.last_error = None;
+    cache.module_absent_at_route_open = false;
 }
 
 /// Test helper for writing a snapshot without a live delivery cursor.
@@ -430,12 +446,8 @@ pub(super) fn restore_quota_cache(store: &SqliteRouteStateStore) -> QuotaCache {
     QuotaCache {
         windows,
         refreshed_at_ms: observed_at_ms,
-        available: false,
-        last_error: None,
-        retained_degraded_since_ms: HashMap::new(),
         restored_from_ms: Some(observed_at_ms),
-        consumer: Default::default(),
-        snapshot_persistence: Default::default(),
+        ..QuotaCache::default()
     }
 }
 

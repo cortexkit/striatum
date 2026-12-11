@@ -218,6 +218,7 @@ pub(super) async fn start(
             config.connection_file_path.clone(),
             Arc::clone(&broca_credentials),
             config.config_path.clone(),
+            Arc::clone(quota_cache),
         ),
     );
     // Derive serving methods from the restored listing before the first catalog poll.
