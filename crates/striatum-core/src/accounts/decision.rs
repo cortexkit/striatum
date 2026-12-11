@@ -69,7 +69,6 @@ pub enum ExclusionTier {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", tag = "reason")]
 pub enum ExclusionReason {
-    SpendBudget,
     PolicyFloor,
     UnsupportedModel,
     NotInRunnerCandidates,
@@ -154,11 +153,9 @@ impl ExclusionReason {
             | InvalidPercent { .. }
             | WindowResetElapsed { .. }
             | ScopeUnmapped { .. } => ExclusionTier::QuotaUnknown,
-            ScopeExhausted { .. }
-            | BelowReserve { .. }
-            | BelowBrocaFloor { .. }
-            | SpendBudget
-            | PolicyFloor => ExclusionTier::Reserve,
+            ScopeExhausted { .. } | BelowReserve { .. } | BelowBrocaFloor { .. } | PolicyFloor => {
+                ExclusionTier::Reserve
+            }
         }
     }
 }
@@ -219,7 +216,6 @@ impl AccountNote {
 #[serde(rename_all = "snake_case", tag = "reason")]
 pub enum InvalidationReason {
     PolicyFloor,
-    SpendBudget,
     UserModelChange,
     IdleExpired,
     /// The account or credential is gone from the roster.

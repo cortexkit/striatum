@@ -472,10 +472,6 @@ pub struct AllocatorPolicy {
     pub soft_quota_remaining_percent: Option<f64>,
     #[serde(default)]
     pub pool_floors: Vec<super::policy::PoolFloor>,
-    #[serde(default)]
-    pub spend_budget: Option<f64>,
-    #[serde(default)]
-    pub spend_budget_reset_at_ms: Option<EpochMs>,
     #[serde(default = "default_paid_credits")]
     pub paid_credits: bool,
     #[serde(default = "default_max_hold_s")]
@@ -553,8 +549,6 @@ impl Default for AllocatorPolicy {
             fallback_first: false,
             soft_quota_remaining_percent: None,
             pool_floors: Vec::new(),
-            spend_budget: None,
-            spend_budget_reset_at_ms: None,
             paid_credits: default_paid_credits(),
             max_hold_s: default_max_hold_s(),
             policy_version: 2,

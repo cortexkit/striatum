@@ -113,26 +113,9 @@ fn publish_reading(reading: Value, at: i64) {
 }
 
 #[tokio::test]
-async fn apikey_admission_keeps_credential_id_and_applies_provider_spend() {
+async fn apikey_admission_keeps_credential_id() {
     let _clock = crate::InjectedClock::set(NOW);
     let harness = setup_without_vault_account_ids();
-    harness.edit_config(|config| {
-        config["providers"]["synthetic"]["accounts"]["spend_budget_usd"] = json!(40.0);
-    });
-    let publish_balance = |remaining, at| {
-        publish_reading(
-            json!({
-                "provider":"platform", "apiProvider":"synthetic", "source":"vault",
-                "account":"provider-user", "credentialRef":"apikey:test",
-                "fetchedAt":crate::account_selection::rfc3339(at),
-                "usage":{}, "spend":[{"id":"balance",
-                    "total":{"minor":4500,"exponent":2,"unit":"USD"},
-                    "remaining":{"minor":remaining,"exponent":2,"unit":"USD"}}]
-            }),
-            at,
-        );
-    };
-    publish_balance(1000, NOW as i64 - 1000);
     let caller = harness.bind(reserved(OWNER), None).await;
     let runner = harness.bind(reserved(RUNNER), None).await;
     let selected = caller
@@ -142,34 +125,14 @@ async fn apikey_admission_keeps_credential_id_and_applies_provider_spend() {
         )
         .await;
     assert_eq!(selected.0, FrameType::Response, "{}", selected.1);
-    let request = |id| {
-        let mut request = account_request("synthetic", id);
-        request["decision_id"] = selected.1["result"]["decision_id"].clone();
-        request["candidates"] = json!({"view_digest":"runner-list", "accounts":[
-            {"account_id":"apikey:test", "credential_id":"apikey:test"}
-        ]});
-        request
-    };
-    let admitted = runner.call("route.account_for", &request("funded")).await;
+    let mut request = account_request("synthetic", "funded");
+    request["decision_id"] = selected.1["result"]["decision_id"].clone();
+    request["candidates"] = json!({"view_digest":"runner-list", "accounts":[
+        {"account_id":"apikey:test", "credential_id":"apikey:test"}
+    ]});
+    let admitted = runner.call("route.account_for", &request).await;
     assert_credential(&admitted, "apikey:test");
     assert_eq!(admitted.1["result"]["account"]["account_id"], "apikey:test");
-
-    publish_balance(0, NOW as i64);
-    let refused = runner.call("route.account_for", &request("spent")).await;
-    assert_eq!(refused.0, FrameType::Error, "{}", refused.1);
-    let decision = harness
-        .store()
-        .account_decisions(striatum_store::DECISION_MODE_SERVE, 10)
-        .unwrap()
-        .into_iter()
-        .find(|row| row.admission_id.as_deref() == Some("spent"))
-        .unwrap();
-    let decision: Value = serde_json::from_str(&decision.decision_json).unwrap();
-    assert_eq!(
-        decision["explanation"]["accounts"][0]["exclusions"],
-        json!([{"reason":"spend_budget"}]),
-        "{decision}"
-    );
 }
 
 #[tokio::test]

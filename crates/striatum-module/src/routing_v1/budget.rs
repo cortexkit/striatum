@@ -305,7 +305,7 @@ impl Budget {
     pub(crate) fn for_connection(credentials: &crate::SharedBrocaCredentials) -> Option<Self> {
         let credentials = credentials.lock().ok()?;
         credentials.connection_file_path.as_ref()?;
-        Some(credentials.spend_budget.clone())
+        Some(credentials.spending_tracker.clone())
     }
 
     pub(crate) fn replace_catalog(

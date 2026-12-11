@@ -146,7 +146,7 @@ impl RawOwner {
         let mut credentials = shared.lock().unwrap();
         credentials.connection_file_path = Some(path);
         credentials
-            .spend_budget
+            .spending_tracker
             .replace_catalog(&modules, &consumer);
         Self {
             requests,

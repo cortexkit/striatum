@@ -242,6 +242,7 @@ pub(super) fn assert_or_record_with_fingerprint(
             step["reply"] = json!({"code":refusal.code.as_str(),"message":refusal.message,"detail":refusal.detail});
         }
         if file == "core" {
+            project_removed_spend_policy(&mut expected);
             // Difference 10 removes only routing's text operation. Keep its
             // historical request and state, and every other reply, unchanged.
             let mut removed = 0;
@@ -299,6 +300,30 @@ pub(super) fn assert_or_record_with_fingerprint(
             first_difference("$", &observed, &expected)
         );
     }
+}
+
+// The frozen describe reply recorded unused cap fields, not a budget exclusion.
+// Remove only those fields from the expected policies; the actual reply must omit them.
+fn project_removed_spend_policy(expected: &mut Value) {
+    let mut projected = 0;
+    for case in expected["cases"].as_array_mut().unwrap() {
+        for step in case["steps"].as_array_mut().unwrap() {
+            if step["method"] != "role.describe" {
+                continue;
+            }
+            for policy in step["reply"]["result"]["account_policies"]
+                .as_object_mut()
+                .unwrap()
+                .values_mut()
+            {
+                let policy = policy.as_object_mut().unwrap();
+                assert_eq!(policy.remove("spend_budget"), Some(Value::Null));
+                assert_eq!(policy.remove("spend_budget_reset_at_ms"), Some(Value::Null));
+                projected += 1;
+            }
+        }
+    }
+    assert_eq!(projected, 4);
 }
 
 /// Keep captured requests and replies frozen, while declaring the changed

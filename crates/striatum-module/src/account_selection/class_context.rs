@@ -3442,7 +3442,7 @@ impl ClassContext {
                     .account_readings(row, fact)
                     .max_by_key(|reading| reading.fetched)
                 {
-                    add_spend_inputs(&mut context, account, &reading.reading.entry);
+                    add_credit_inputs(&mut context, account, &reading.reading.entry);
                 }
             }
         }
@@ -3484,12 +3484,12 @@ impl ClassContext {
     }
 }
 
-fn add_spend_inputs(
+fn add_credit_inputs(
     context: &mut striatum_core::accounts::AllocationContext,
     account: &str,
     entry: &Value,
 ) {
-    use striatum_core::accounts::{CreditReading, SpendReading};
+    use striatum_core::accounts::CreditReading;
     let Some(at) = entry
         .get("fetchedAt")
         .and_then(Value::as_str)
@@ -3516,37 +3516,30 @@ fn add_spend_inputs(
         .into_iter()
         .flatten()
     {
-        let amount = |key: &str| {
-            pool.get(key)
-                .and_then(|value| {
-                    serde_json::from_value::<striatum_core::quota::SpendBalance>(value.clone()).ok()
-                })
-                .map(|balance| balance.minor as f64 * 10_f64.powi(-balance.exponent))
-        };
         let pool_id = pool.get("id").and_then(Value::as_str);
-        if matches!(pool_id, Some("extra_usage" | "credits")) {
-            let Some(remaining) = amount("remaining").filter(|amount| amount.is_finite()) else {
-                continue;
-            };
-            let spendable =
-                pool.get("spendable").and_then(Value::as_bool) != Some(false) && remaining > 0.0;
-            let prepaid = spendable && pool_id == Some("credits");
-            let merged = credit.get_or_insert(CreditReading {
-                observed_at_ms: at,
-                spendable: false,
-                prepaid: false,
-            });
-            merged.spendable |= spendable;
-            merged.prepaid |= prepaid;
-        } else if let (Some(total), Some(remaining)) = (amount("total"), amount("remaining")) {
-            context.spend.insert(
-                account.to_owned(),
-                SpendReading {
-                    used: (total - remaining).max(0.0),
-                    reset_at_ms: None,
-                },
-            );
+        if !matches!(pool_id, Some("extra_usage" | "credits")) {
+            continue;
         }
+        let Some(remaining) = pool
+            .get("remaining")
+            .and_then(|value| {
+                serde_json::from_value::<striatum_core::quota::SpendBalance>(value.clone()).ok()
+            })
+            .map(|balance| balance.minor as f64 * 10_f64.powi(-balance.exponent))
+            .filter(|amount| amount.is_finite())
+        else {
+            continue;
+        };
+        let spendable =
+            pool.get("spendable").and_then(Value::as_bool) != Some(false) && remaining > 0.0;
+        let prepaid = spendable && pool_id == Some("credits");
+        let merged = credit.get_or_insert(CreditReading {
+            observed_at_ms: at,
+            spendable: false,
+            prepaid: false,
+        });
+        merged.spendable |= spendable;
+        merged.prepaid |= prepaid;
     }
     if let Some(credit) = credit {
         context.credits.insert(account.to_owned(), credit);
@@ -3554,7 +3547,7 @@ fn add_spend_inputs(
 }
 
 #[cfg(test)]
-mod spend_input_tests {
+mod credit_input_tests {
     use super::*;
 
     #[test]
@@ -3578,17 +3571,17 @@ mod spend_input_tests {
             },
         ] {
             let mut context = striatum_core::accounts::AllocationContext::default();
-            add_spend_inputs(&mut context, "a", &unusable);
+            add_credit_inputs(&mut context, "a", &unusable);
             assert!(context.credits.is_empty(), "{unusable}");
         }
         let mut context = striatum_core::accounts::AllocationContext::default();
-        add_spend_inputs(&mut context, "a", &entry);
+        add_credit_inputs(&mut context, "a", &entry);
         assert!(context.credits["a"].spendable);
         assert!(context.credits["a"].prepaid, "the credits pool is prepaid");
         assert_eq!(context.credits["a"].observed_at_ms, at);
         let overage = json!({"fetchedAt":rfc3339(at),"spend":[{"id":"extra_usage","remaining":{"minor":100,"exponent":0,"unit":"usd"}}]});
         let mut context = striatum_core::accounts::AllocationContext::default();
-        add_spend_inputs(&mut context, "a", &overage);
+        add_credit_inputs(&mut context, "a", &overage);
         assert!(context.credits["a"].spendable);
         assert!(
             !context.credits["a"].prepaid,
@@ -3633,7 +3626,7 @@ mod spend_input_tests {
                 }
                 let entry = json!({"fetchedAt":rfc3339(at),"spend":pools});
                 let mut context = striatum_core::accounts::AllocationContext::default();
-                add_spend_inputs(&mut context, "a", &entry);
+                add_credit_inputs(&mut context, "a", &entry);
                 assert_eq!(
                     (context.credits["a"].spendable, context.credits["a"].prepaid),
                     (spendable, prepaid),

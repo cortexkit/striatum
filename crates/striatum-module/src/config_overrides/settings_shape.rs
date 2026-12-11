@@ -36,7 +36,6 @@ impl Site {
                 ("context_window", "context_window_tokens"),
                 ("speed", "output_tokens_per_second"),
             ],
-            Self::Accounts => &[("spend_budget", "spend_budget_usd")],
             _ => &[],
         }
     }

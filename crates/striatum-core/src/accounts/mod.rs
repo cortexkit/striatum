@@ -33,9 +33,7 @@ pub use decision::{
     ImportNote, InvalidationReason, Outcome, OverrideNote, PreviousPin, Refusal, RefusalCode,
     RequestedAccountIgnored, RequestedAccountNote, RosterNote, ScopedListState, WindowWeight,
 };
-pub use policy::{
-    input_size_class, AccountStrategy, AllocationContext, CreditReading, PoolFloor, SpendReading,
-};
+pub use policy::{input_size_class, AccountStrategy, AllocationContext, CreditReading, PoolFloor};
 pub use pools::{
     block_end, fresh_for_recovery, grown_recovery_set, recovery_set_from, validate_pool_name,
     AllowedAccountClass, BlockEnd, PoolKey, PoolScope, PoolWindowReading, POOL_NAME_MAX_LEN,

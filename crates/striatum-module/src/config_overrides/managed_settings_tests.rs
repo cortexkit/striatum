@@ -53,12 +53,6 @@ refuses!(
     "output_tokens_per_second"
 );
 refuses!(
-    refuses_old_spend_budget,
-    r#"{"providers":{"p":{"accounts":{"spend_budget":10}}}}"#,
-    "/providers/p/accounts/spend_budget",
-    "spend_budget_usd"
-);
-refuses!(
     refuses_bare_max_hold,
     r#"{"providers":{"p":{"accounts":{"max_hold":90}}}}"#,
     "/providers/p/accounts/max_hold",
@@ -78,6 +72,24 @@ refuses!(
 );
 
 #[test]
+fn managed_settings_refuse_removed_account_spending_limits() {
+    for (key, value) in [
+        ("spend_budget_usd", 20_i64),
+        ("spend_budget_reset_at_ms", 1_800_000_600_000),
+    ] {
+        let accounts = serde_json::json!({(key): value});
+        for document in [
+            serde_json::json!({"accounts": accounts}),
+            serde_json::json!({"providers": {"p": {"accounts": accounts}}}),
+        ] {
+            let error = validate_document(&document.to_string())
+                .expect_err("removed spending settings must not be accepted");
+            assert!(error.contains(&format!("unknown field `{key}`")), "{error}");
+        }
+    }
+}
+
+#[test]
 fn converter_translates_every_old_form_without_touching_ids() {
     use super::settings_shape::{convert, Edit};
     use serde_json::json;
@@ -85,8 +97,8 @@ fn converter_translates_every_old_form_without_touching_ids() {
     let before = json!({
         "panels": {"audit":{"topK":7,"by":"iq","extra":1,"extraBy":"eq","floor":null}},
         "models": {"p/m~1":{"speed":50,"context_window":32768}},
-        "providers": {"speed":{"accounts": {"spend_budget":12.5,"max_hold":90}}},
-        "accounts": {"spend_budget":20,"hold_when_reset_within":900,"unknown_reset_retry":21600},
+        "providers": {"speed":{"accounts": {"max_hold":90}}},
+        "accounts": {"hold_when_reset_within":900,"unknown_reset_retry":21600},
         "consumers": {"x":{"runner":"broca","runners":null,"pin":null}},
         "retention": {"account_selection_days":null},
         "head_agents": ["First",null,"Last",null],
@@ -97,8 +109,8 @@ fn converter_translates_every_old_form_without_touching_ids() {
         json!({
             "panels": {"audit":{"top_k":7,"by":"iq","extra":1,"extra_by":"eq"}},
             "models": {"p/m~1":{"output_tokens_per_second":50,"context_window_tokens":32768}},
-            "providers": {"speed":{"accounts": {"spend_budget_usd":12.5,"max_hold":"90s"}}},
-            "accounts": {"spend_budget_usd":20,"hold_when_reset_within":"900s","unknown_reset_retry":"21600s"},
+            "providers": {"speed":{"accounts": {"max_hold":"90s"}}},
+            "accounts": {"hold_when_reset_within":"900s","unknown_reset_retry":"21600s"},
             "consumers": {"x":{"runner":"broca"}},
             "retention": {},
             "head_agents": ["First","Last"],
@@ -113,7 +125,6 @@ fn converter_translates_every_old_form_without_touching_ids() {
     assert_eq!(
         edits,
         [
-            rename("/accounts/spend_budget", "/accounts/spend_budget_usd"),
             Edit::Duration("/accounts/hold_when_reset_within".into()),
             Edit::Duration("/accounts/unknown_reset_retry".into()),
             Edit::Remove("/consumers/x/pin".into()),
@@ -131,10 +142,6 @@ fn converter_translates_every_old_form_without_touching_ids() {
             rename("/panels/audit/extraBy", "/panels/audit/extra_by"),
             rename("/panels/audit/topK", "/panels/audit/top_k"),
             Edit::Remove("/panels/audit/floor".into()),
-            rename(
-                "/providers/speed/accounts/spend_budget",
-                "/providers/speed/accounts/spend_budget_usd"
-            ),
             Edit::Duration("/providers/speed/accounts/max_hold".into()),
             Edit::Remove("/retention/account_selection_days".into()),
         ]
@@ -184,7 +191,7 @@ fn new_settings_load_as_written() {
     let settings = json!({
         "concurrency":{"providers":{"p":{"limit":"none"}},"models":{"p/m":{"limit":1}}},
         "models":{"p/m":{"context_window_tokens":4096,"output_tokens_per_second":24}},
-        "providers":{"p":{"accounts":{"spend_budget_usd":25,"max_hold":"90s","hold_when_reset_within":"15m","unknown_reset_retry":"6h"}}},
+        "providers":{"p":{"accounts":{"max_hold":"90s","hold_when_reset_within":"15m","unknown_reset_retry":"6h"}}},
         "panels":{"audit":{"top_k":2,"extra":1,"by":"iq","extra_by":"eq"}}
     });
     std::fs::write(&path, settings.to_string()).unwrap();
@@ -358,12 +365,12 @@ fn schema_pins_field_metadata_and_omission() {
         ("CapSettings", "/accounts/* /models/* /plans/* /providers/*"),
         ("ConsumerPolicy", "/below_bar /context_tokens /eq /iq /ladder /ladder/* /max_output_tokens /mode /owner /pay_per_token /pin /projects/* /runner /runners /runners/* /service_tier /service_tiers /service_tiers/* /tool_capabilities /tool_capabilities/* /workload"),
         ("ConsumerRunnerPolicy", "/harness /routes /routes/* /tool_capabilities/*"),
-        ("DefaultAccountsPolicy", "/floors/* /hold_when_reset_within /order/* /soft_quota_remaining_percent /spend_budget_reset_at_ms /spend_budget_usd"),
+        ("DefaultAccountsPolicy", "/floors/* /hold_when_reset_within /order/* /soft_quota_remaining_percent"),
         ("ModelFactOverride", "/context_window_tokens /cost_per_mtok_out /elo /eq /not_for /not_for/* /only_for /only_for/* /output_tokens_per_second /pin_only /pin_only_for /pin_only_for/* /service_tier /speed_multiplier /subscription /subscription_multiplier /vision"),
         ("OverqualificationSection", "/base /doubling /threshold"),
         ("PanelPolicies", "/audit /design_review /diagnose /evaluate /explain /lab /spec"),
         ("PanelPolicy", "/extra_by /floor"),
-        ("ProviderAccountsPolicy", "/floors /floors/* /hold_when_reset_within /max_hold /order /order/* /ordered /paid_credits /soft_quota_remaining_percent /spend_budget_reset_at_ms /spend_budget_usd /strategy /unknown_reset_retry"),
+        ("ProviderAccountsPolicy", "/floors /floors/* /hold_when_reset_within /max_hold /order /order/* /ordered /paid_credits /soft_quota_remaining_percent /strategy /unknown_reset_retry"),
         ("ProviderPolicy", "/models /models/* /not_for /not_for/* /only_for /only_for/* /pin_only /pin_only_for /pin_only_for/* /service_tier /subscription /subscription_multiplier"),
         ("RunnerPolicy", "/harness /routes /routes/* /tool_capabilities/*"),
         ("SynthesizerPin", "/variant"),
@@ -469,7 +476,6 @@ fn settings_levels_pin_routing_display_tiers() {
 
     for (path, expected) in [
         ("accounts", "simple"),
-        ("accounts.spend_budget_usd", "simple"),
         ("accounts.paid_credits", "simple"),
         ("accounts.metered_fallback", "simple"),
         ("accounts.order", "advanced"),
@@ -480,7 +486,6 @@ fn settings_levels_pin_routing_display_tiers() {
         ("accounts.unknown_reset_retry", "expert"),
         ("accounts.hold_when_reset_within", "expert"),
         ("accounts.max_hold", "expert"),
-        ("accounts.spend_budget_reset_at_ms", "expert"),
         ("consumers", "advanced"),
         ("models", "advanced"),
         ("providers", "advanced"),

@@ -1063,7 +1063,7 @@ pub(crate) async fn refresh_loop(
         let credentials = credentials.lock().expect("credentials lock");
         (
             credentials.runner_catalog_wake.clone(),
-            credentials.spend_budget.clone(),
+            credentials.spending_tracker.clone(),
         )
     };
     let mut backoff = WATCH_RETRY_MIN;
@@ -1279,7 +1279,7 @@ impl Discovery<'_> {
             .map(|mut credentials| {
                 let now = crate::now_ms() as i64;
                 credentials
-                    .spend_budget
+                    .spending_tracker
                     .replace_catalog(&modules, self.consumer);
                 let tiers = self
                     .cache

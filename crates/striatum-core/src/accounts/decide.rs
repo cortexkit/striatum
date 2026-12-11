@@ -469,19 +469,11 @@ impl<'a> Allocator<'a> {
         fences
     }
 
-    fn fence_or_budget_reason(
-        &self,
-        account_id: &str,
-        fences: &[&Fence],
-    ) -> Option<InvalidationReason> {
+    fn fence_reason(fences: &[&Fence]) -> Option<InvalidationReason> {
         fences
             .first()
             .map(|fence| InvalidationReason::ConfirmedExhaustion {
                 pool: fence.pool.clone(),
-            })
-            .or_else(|| {
-                self.budget_blocked(account_id)
-                    .then_some(InvalidationReason::SpendBudget)
             })
     }
 
@@ -553,9 +545,6 @@ impl<'a> Allocator<'a> {
             }
         }
         let mut pools: Vec<&Option<PoolKey>> = Vec::new();
-        if self.budget_blocked(&view.account_id) {
-            reasons.push(ExclusionReason::SpendBudget);
-        }
         if self.context.route_fenced.contains(&view.account_id) {
             reasons.push(ExclusionReason::RouteFenced);
         }
@@ -667,19 +656,6 @@ impl<'a> Allocator<'a> {
         quota.unknown.is_empty() && !quota.reserve.is_empty()
     }
 
-    fn budget_blocked(&self, account: &str) -> bool {
-        self.policy.spend_budget.is_some_and(|limit| {
-            self.context.spend.get(account).is_some_and(|spend| {
-                spend.used.is_finite()
-                    && spend.used >= limit
-                    && spend
-                        .reset_at_ms
-                        .or(self.policy.spend_budget_reset_at_ms)
-                        .is_none_or(|reset| reset > self.now)
-            })
-        })
-    }
-
     /// Every hard filter passes except a confirmed block: the account would
     /// serve this request if it had free quota (or credits) left.
     fn usable_apart_from_quota(&self, view: &AccountView) -> bool {
@@ -777,8 +753,7 @@ impl<'a> Allocator<'a> {
                             })
                     {
                         let fences = self.fences_for_reading(&view.account_id, view.quota.as_ref());
-                        if let Some(reason) = self.fence_or_budget_reason(&view.account_id, &fences)
-                        {
+                        if let Some(reason) = Self::fence_reason(&fences) {
                             return Leave(reason);
                         }
                     }
@@ -840,7 +815,7 @@ impl<'a> Allocator<'a> {
         }
         let fences = self.fences_for(&affinity.account_id);
         if self.context.route_fenced.contains(&affinity.account_id) {
-            if let Some(reason) = self.fence_or_budget_reason(&affinity.account_id, &fences) {
+            if let Some(reason) = Self::fence_reason(&fences) {
                 return Leave(reason);
             }
             if let Some(until) = self
@@ -873,19 +848,6 @@ impl<'a> Allocator<'a> {
             .and_then(|view| view.quota.as_ref())
             .filter(|reading| self.fresh_full(reading));
         let mut blockers: Vec<Blocker> = Vec::new();
-        if self.budget_blocked(&affinity.account_id) {
-            blockers.push(Blocker {
-                reset: self
-                    .context
-                    .spend
-                    .get(&affinity.account_id)
-                    .and_then(|spend| spend.reset_at_ms)
-                    .or(self.policy.spend_budget_reset_at_ms)
-                    .map_or(ResetTime::Missing, ResetTime::At),
-                basis: HoldBasis::ProactiveReading,
-                leave: InvalidationReason::SpendBudget,
-            });
-        }
         if let Some(reading) = reading.filter(|_| !self.using_credits(&affinity.account_id)) {
             if let super::types::ScopedList::Listed(windows) = &reading.scoped {
                 for window in windows.iter().filter(|window| {

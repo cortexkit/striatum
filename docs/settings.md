@@ -38,14 +38,6 @@ Allow calls to draw on the account's paid credits.
 
 Prefer accounts with at least this percentage of quota remaining, from 0 to 100.
 
-## accounts.spend_budget_reset_at_ms
-
-Scheduled spending-limit reset as milliseconds since the Unix epoch. Omit for no scheduled reset.
-
-## accounts.spend_budget_usd
-
-Maximum account spending in US dollars. Use a positive amount or omit for no spending limit.
-
 ## accounts.strategy
 
 How to choose among available accounts: `sticky`, `round_robin`, `hybrid`, or `ordered`.

@@ -174,7 +174,6 @@ fn apply_levels(schema: &mut Value, defs: &mut Map<String, Value>) {
         tag_setting(schema, &["properties", name], level);
     }
     for (name, level) in [
-        ("spend_budget_usd", "simple"),
         ("paid_credits", "simple"),
         ("metered_fallback", "simple"),
         ("order", "advanced"),
@@ -185,7 +184,6 @@ fn apply_levels(schema: &mut Value, defs: &mut Map<String, Value>) {
         ("unknown_reset_retry", "expert"),
         ("hold_when_reset_within", "expert"),
         ("max_hold", "expert"),
-        ("spend_budget_reset_at_ms", "expert"),
     ] {
         tag_group_setting(defs, "DefaultAccountsPolicy", name, level);
     }

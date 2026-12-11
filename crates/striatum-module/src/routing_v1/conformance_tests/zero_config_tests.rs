@@ -190,7 +190,6 @@ async fn absent_settings_enrolls_verified_runners_with_safe_billing_and_quality_
         allocator.strategy,
         striatum_core::accounts::AccountStrategy::Sticky
     );
-    assert_eq!(allocator.spend_budget, None);
     assert!(
         allocator.paid_credits,
         "SURPRISING: paid credits are enabled without a configured spending budget"
