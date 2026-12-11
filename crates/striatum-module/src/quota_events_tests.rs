@@ -11,6 +11,8 @@ use striatum_store::{dev_descriptor, SqliteRouteStateStore};
 
 #[path = "quota_events_tests/admission_roster_tests.rs"]
 pub(crate) mod admission_roster_tests;
+#[path = "quota_events_tests/quota_health_tests.rs"]
+mod quota_health_tests;
 #[path = "quota_events_tests/startup_outage_tests.rs"]
 mod startup_outage_tests;
 
@@ -607,10 +609,10 @@ impl SampleSource for Source {
             .cloned()
             .ok_or_else(|| "event_not_found".into())
     }
-    async fn snapshot(&mut self) -> Result<Vec<u8>, String> {
+    async fn snapshot(&mut self) -> Result<Vec<u8>, QuotaConsumerError> {
         self.snapshots += 1;
         if let Some(error) = self.snapshot_error.take() {
-            return Err(error);
+            return Err(QuotaConsumerError::Message(error));
         }
         Ok(self.snapshot.clone())
     }

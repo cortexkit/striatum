@@ -943,6 +943,19 @@ pub(super) fn catalog_entry_present(entry: &serde_json::Value) -> bool {
         .is_none_or(|state| state.as_str() == Some("running"))
 }
 
+pub(crate) fn observe_quota_module(modules: &serde_json::Value, cache: &crate::SharedQuotaCache) {
+    let Some(entries) = modules.as_array() else {
+        return;
+    };
+    let present = entries.iter().any(|entry| {
+        entry["module_id"].as_str() == Some(crate::quota_consumer::QUOTA_MODULE_ID)
+            && catalog_entry_present(entry)
+    });
+    if let Ok(mut cache) = cache.lock() {
+        cache.module_present_in_catalog = Some(present);
+    }
+}
+
 /// Read the current trusted declarations. DescribeCache retains absent configured
 /// runners briefly; a present row that loses trust or withdraws facts is not retained.
 pub(crate) fn declarations_from_catalog(
@@ -1041,6 +1054,7 @@ pub(crate) async fn refresh_loop(
     connection_file: std::path::PathBuf,
     credentials: crate::SharedBrocaCredentials,
     config_path: std::path::PathBuf,
+    quota_cache: crate::SharedQuotaCache,
 ) {
     use subc_client_rs::{ConsumerOptions, SubcConsumer};
     let mut cache = DescribeCache::default();
@@ -1069,6 +1083,7 @@ pub(crate) async fn refresh_loop(
                     connection_file: &connection_file,
                     credentials: &credentials,
                     config_path: &config_path,
+                    quota_cache: &quota_cache,
                     cache: &mut cache,
                     classifiers: &mut classifiers,
                     retries: BTreeMap::new(),
@@ -1223,6 +1238,7 @@ struct Discovery<'a> {
     connection_file: &'a std::path::Path,
     credentials: &'a crate::SharedBrocaCredentials,
     config_path: &'a std::path::Path,
+    quota_cache: &'a crate::SharedQuotaCache,
     cache: &'a mut DescribeCache,
     classifiers: &'a mut super::classifier::DescribeCache,
     retries: BTreeMap<DescribeTarget, DescribeRetry>,
@@ -1254,6 +1270,7 @@ impl Discovery<'_> {
             }
             return false;
         };
+        observe_quota_module(&modules, self.quota_cache);
         super::consumers::replace_catalog(&modules);
         let policies = crate::config_overrides::live_config(self.config_path).v1_runners();
         let targets: BTreeSet<_> = self

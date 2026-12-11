@@ -562,24 +562,35 @@ pub(super) async fn handle_control_request_with_readiness(
                 })
                 .unwrap_or_else(|_| (BrocaCredentials::default().health_report(now_ms()), false));
             let broca_metrics = report.metrics.take();
-            let (quota_detail, quota_metrics) = match quota_cache.lock() {
-                Ok(cache) => quota_health(&cache, now_ms()),
+            let (quota_degraded, quota_detail, quota_metrics) = match quota_cache.lock() {
+                Ok(cache) => {
+                    let (detail, metrics) = quota_health(&cache, now_ms());
+                    if cache.quota_module_absent() {
+                        (false, Some("no quota module".to_owned()), metrics)
+                    } else {
+                        (detail.is_some(), detail, metrics)
+                    }
+                }
                 Err(_) => (
+                    true,
                     Some("quota cache lock poisoned".to_string()),
                     json!({ "lastError": "cache poisoned" }),
                 ),
             };
-            for detail in [
-                (!pricing_ready).then(|| {
-                    "routing pricing not ready: awaiting first billing-plane load".to_string()
-                }),
-                quota_detail,
-                not_ready.map(str::to_owned),
-            ]
-            .into_iter()
-            .flatten()
-            {
-                report.status = HealthStatus::Degraded;
+            for (degrades, detail) in [
+                (
+                    true,
+                    (!pricing_ready).then(|| {
+                        "routing pricing not ready: awaiting first billing-plane load".to_string()
+                    }),
+                ),
+                (quota_degraded, quota_detail),
+                (true, not_ready.map(str::to_owned)),
+            ] {
+                let Some(detail) = detail else { continue };
+                if degrades {
+                    report.status = HealthStatus::Degraded;
+                }
                 report.detail = Some(match report.detail.take() {
                     Some(existing) => format!("{existing}; {detail}"),
                     None => detail,

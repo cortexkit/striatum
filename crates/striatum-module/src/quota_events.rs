@@ -11,7 +11,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, value::RawValue, Value};
 
 use crate::{
-    account_quota, quota_bus, quota_consumer::QuotaConsumer, SharedQuotaCache, SharedStore,
+    account_quota, quota_bus,
+    quota_consumer::{QuotaConsumer, QuotaConsumerError},
+    SharedQuotaCache, SharedStore,
 };
 
 const FALLBACK_INTERVAL: Duration = Duration::from_secs(60);
@@ -237,8 +239,9 @@ impl LiveQuota {
             .snapshot_baseline
             .lock()
             .map_err(|_| "quota baseline poisoned")?;
-        // Delivery health can change while the blocking store job is running.
+        // Delivery health and the daemon catalog can change during the store job.
         let consumer = cache.consumer.clone();
+        let module_present_in_catalog = cache.module_present_in_catalog;
         let mut persistence = cache.snapshot_persistence.clone();
         persistence.publication_generation = persistence
             .publication_generation
@@ -246,6 +249,7 @@ impl LiveQuota {
             .ok_or("quota publication generation exhausted")?;
         *cache = committed.cache;
         cache.consumer = consumer;
+        cache.module_present_in_catalog = module_present_in_catalog;
         cache.snapshot_persistence = persistence;
         // Roster refresh has its own writer; do not overwrite its concurrent result.
         guard.readings = committed.readings;
@@ -386,7 +390,7 @@ impl LiveQuota {
 
 trait SampleSource {
     async fn fetch(&mut self, key: &str) -> Result<Vec<u8>, String>;
-    async fn snapshot(&mut self) -> Result<Vec<u8>, String>;
+    async fn snapshot(&mut self) -> Result<Vec<u8>, QuotaConsumerError>;
 }
 
 #[cfg(test)]
@@ -517,11 +521,11 @@ impl SampleSource for Insula {
         result.map_err(|e| e.to_string())
     }
 
-    async fn snapshot(&mut self) -> Result<Vec<u8>, String> {
-        self.ensure_route().await.map_err(|e| e.to_string())?;
+    async fn snapshot(&mut self) -> Result<Vec<u8>, QuotaConsumerError> {
+        self.ensure_route().await?;
         let result = self.route.as_mut().unwrap().snapshot().await;
         self.invalidate_on_error(&result);
-        result.map_err(|e| e.to_string())
+        result
     }
 }
 
@@ -772,7 +776,8 @@ async fn consume_one<C: StreamCursor, S: SampleSource>(
                     cursor.in_progress().await.map_err(|e| e.to_string())?;
                     // A snapshot read after this event includes at least its observation;
                     // applying the earlier body afterwards could roll that snapshot back.
-                    live.store_body(source.snapshot().await?, false).await?;
+                    let body = source.snapshot().await.map_err(|e| e.to_string())?;
+                    live.store_body(body, false).await?;
                     state.owe_snapshot = false;
                 }
                 if !live.covered_by_snapshot(&body, recovery)? {
@@ -809,15 +814,20 @@ async fn consume_one<C: StreamCursor, S: SampleSource>(
 async fn snapshot<S: SampleSource>(source: &mut S, live: &LiveQuota) -> bool {
     striatum_store::job_timing::run("quota_snapshot_poll", async {
         let result = match source.snapshot().await {
-            Ok(body) => live.store_body(body, false).await,
+            Ok(body) => live
+                .store_body(body, false)
+                .await
+                .map_err(QuotaConsumerError::Message),
             Err(error) => Err(error),
         };
         if let Err(error) = result {
             if let Ok(mut guard) = live.cache.lock() {
                 crate::record_quota_refresh_failure(&mut guard, "usage.get", &error);
+                guard.module_absent_at_route_open =
+                    matches!(&error, QuotaConsumerError::ModuleAbsent(_));
             }
             if let Ok(mut guard) = live.accounts.lock() {
-                guard.last_insula_error = Some(error);
+                guard.last_insula_error = Some(error.to_string());
             }
             false
         } else {
@@ -1194,7 +1204,7 @@ pub(crate) mod bench {
                 .cloned()
                 .ok_or_else(|| "event_not_found".into())
         }
-        async fn snapshot(&mut self) -> Result<Vec<u8>, String> {
+        async fn snapshot(&mut self) -> Result<Vec<u8>, QuotaConsumerError> {
             self.snapshots += 1;
             // With no matching reading in the snapshot, ingestion applies
             // both the full reply and the epoch-start event's body.

@@ -20,7 +20,7 @@ use tokio::{io::AsyncWriteExt, net::TcpStream};
 
 use crate::registration_session::{mint_for_connection, present_for_connection};
 
-const QUOTA_MODULE_ID: &str = "insula";
+pub(crate) const QUOTA_MODULE_ID: &str = "insula";
 const USAGE_GET_OP: &str = "usage.get";
 const READ_TIMEOUT: Duration = Duration::from_secs(10);
 const SETUP_TIMEOUT: Duration = Duration::from_secs(5);
@@ -30,6 +30,7 @@ pub enum QuotaConsumerError {
     Message(String),
     Transport(String),
     Route(String),
+    ModuleAbsent(String),
     Json(serde_json::Error),
 }
 
@@ -38,7 +39,7 @@ impl std::fmt::Display for QuotaConsumerError {
         match self {
             Self::Message(m) => write!(f, "{m}"),
             Self::Transport(m) => write!(f, "{m}"),
-            Self::Route(m) => write!(f, "{m}"),
+            Self::Route(m) | Self::ModuleAbsent(m) => write!(f, "{m}"),
             Self::Json(e) => write!(f, "json: {e}"),
         }
     }
@@ -215,10 +216,22 @@ impl QuotaConsumer {
             .map_err(|e| transport(e.to_string()))?;
         let reply = self.read_reply(0, 0, corr).await?;
         if reply.header.ty == FrameType::Error {
-            return Err(route_error(format!(
-                "route.open(insula) failed: {}",
+            let detail = format!(
+                "route.open({module}) failed: {}",
                 String::from_utf8_lossy(&reply.body)
-            )));
+            );
+            let absent =
+                serde_json::from_slice::<serde_json::Value>(&reply.body).is_ok_and(|error| {
+                    matches!(
+                        error["code"].as_str(),
+                        Some("module_removed" | "unknown_module")
+                    )
+                });
+            return Err(if absent {
+                QuotaConsumerError::ModuleAbsent(detail)
+            } else {
+                route_error(detail)
+            });
         }
         let value: serde_json::Value =
             serde_json::from_slice(&reply.body).map_err(QuotaConsumerError::Json)?;
