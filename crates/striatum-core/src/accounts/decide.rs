@@ -1675,9 +1675,10 @@ impl<'a> Allocator<'a> {
             .credential_probe_notes
             .get(credential_id)
             .cloned();
+        let uses_paid_credits = self.using_credits(account_id);
         let reason = if self.explanation.credential_fence_probe.is_some() {
             AdmitReason::CredentialFenceProbe
-        } else if self.using_credits(account_id) {
+        } else if uses_paid_credits {
             AdmitReason::PaidCredits
         } else {
             reason
@@ -1691,6 +1692,7 @@ impl<'a> Allocator<'a> {
                 account_id: account_id.to_string(),
                 credential_id: credential_id.to_string(),
                 reason,
+                uses_paid_credits,
                 affinity,
                 request_bytes: self.request_bytes,
                 request_bytes_estimated: self.explanation.request_bytes_estimated,

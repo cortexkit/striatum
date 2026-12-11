@@ -243,6 +243,35 @@ fn credits_require_all_exhausted_and_a_reading_under_fifteen_minutes() {
 }
 
 #[test]
+fn credential_probe_preserves_the_paid_credits_classification() {
+    let mut state = state(&["a"]);
+    state.policy.paid_credits = true;
+    state.fences.push(fence("a", ResetTime::At(NOW + 600_000)));
+    let mut inputs = AllocationContext::default();
+    inputs.credits.insert(
+        "a".into(),
+        CreditReading {
+            observed_at_ms: NOW,
+            spendable: true,
+            prepaid: false,
+        },
+    );
+    inputs
+        .credential_probe_notes
+        .insert("credential-a".into(), "fixture probe".into());
+    let Outcome::Admit(admission) = decide_with_context(&request(), &state, NOW, &inputs).outcome
+    else {
+        panic!("the credit balance can serve the exhausted subscription");
+    };
+    assert_eq!(admission.reason, AdmitReason::CredentialFenceProbe);
+    assert!(admission.uses_paid_credits);
+    assert!(serde_json::to_value(admission)
+        .unwrap()
+        .get("uses_paid_credits")
+        .is_none());
+}
+
+#[test]
 fn spend_budget_has_its_own_reset() {
     let mut state = state(&["a"]);
     state.policy.spend_budget = Some(10.0);
