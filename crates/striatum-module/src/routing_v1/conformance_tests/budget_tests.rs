@@ -279,6 +279,7 @@ async fn paid_admission_refusal_does_not_leave_a_reservation() {
         running_owner(),
         vec![
             Some(json!({"decision":"refuse","limit":limit()})),
+            Some(json!({"decision":"refuse","limit":limit()})),
             Some(allow()),
         ],
     )
@@ -298,7 +299,35 @@ async fn paid_admission_refusal_does_not_leave_a_reservation() {
         FrameType::Response,
         "the refused admission did not keep the only slot: {after}"
     );
-    assert_eq!(owner.calls.lock().unwrap().len(), 2);
+    assert_eq!(owner.calls.lock().unwrap().len(), 3);
+}
+
+// budget/v1's repeat rule checks a refused request again, so a run paused at
+// admission resumes once the person raises the limit, without a new admission id.
+#[tokio::test]
+async fn refused_admission_asks_the_owner_again_under_the_same_request_id() {
+    let (subject, runner) = setup(true, true).await;
+    let owner = Provider::register(
+        &subject.harness(),
+        running_owner(),
+        vec![
+            Some(json!({"decision":"refuse","limit":limit()})),
+            Some(allow()),
+        ],
+    )
+    .await;
+    let request = request("fixture-raised-limit");
+    let (ty, refused) = runner.call("route.account_for", &request).await;
+    assert_eq!(ty, FrameType::Error, "{refused}");
+    assert_eq!(refused["code"], "spend_limit_reached");
+    let (ty, admitted) = runner.call("route.account_for", &request).await;
+    assert_eq!(ty, FrameType::Response, "{admitted}");
+    assert_eq!(admitted["result"]["budget_hold"]["hold_id"], HOLD);
+    let calls = owner.calls.lock().unwrap();
+    assert_eq!(calls.len(), 2, "{calls:?}");
+    assert_eq!(calls[1]["method"], "budget.verdict");
+    assert_eq!(calls[0]["params"]["request_id"], request["admission_id"]);
+    assert_eq!(calls[1]["params"]["request_id"], request["admission_id"]);
 }
 
 #[tokio::test]

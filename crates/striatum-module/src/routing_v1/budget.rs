@@ -357,9 +357,11 @@ impl Budget {
         let (previous, existing_hold) = {
             let mut state = self.0.lock().unwrap();
             state.holds.retain(|_, run| run.hold.expires_at_ms > now);
-            state.standing.retain(|_, standing| {
-                standing.limit.limit.resets_at_ms > now || standing.limit.card_id.is_some()
-            });
+            // Only an open card stands for an admission: budget/v1 checks a
+            // repeated refusal again, so a raised limit admits the same run.
+            state
+                .standing
+                .retain(|_, standing| standing.limit.card_id.is_some());
             (
                 if continuation {
                     state.continuation_pending.get(&original)
@@ -398,9 +400,6 @@ impl Budget {
         let (request, estimate) = if let Some(prior) = previous {
             if !continuation && prior.proposal.fingerprint != proposal.fingerprint {
                 return R::refused(admission_conflict());
-            }
-            if prior.limit.card_id.is_none() {
-                return R::refused(refusal(&prior.limit));
             }
             // Ask the card's original question, even if a different login has
             // become the best placement since the card was opened.
@@ -484,15 +483,20 @@ impl Budget {
                 });
             }
             let answer = refusal(&limit);
-            self.0.lock().unwrap().standing.insert(
-                key,
-                Standing {
-                    proposal,
-                    request,
-                    estimate,
-                    limit,
-                },
-            );
+            let mut state = self.0.lock().unwrap();
+            if limit.card_id.is_some() {
+                state.standing.insert(
+                    key,
+                    Standing {
+                        proposal,
+                        request,
+                        estimate,
+                        limit,
+                    },
+                );
+            } else {
+                state.standing.remove(&key);
+            }
             return R::refused(answer);
         }
         let hold = match verdict {
