@@ -372,6 +372,25 @@ the full-row case `catalog.get — cache lifetimes openai/gpt-6.1-sol` from
 (one model, `existence: present` beside `limit.document_bytes_per_request`),
 with bytes unchanged.
 
+## Fusiform persistent-reasoning reader check
+
+`persistent-reasoning-v1/openai-gpt-6.3-astra.json` is the exact `response`
+value of the fact-filtered case
+`catalog.get — persistent reasoning openai/gpt-6.3-astra` from Fusiform commit
+`b9cddfb3`, `crates/fusiform-module/fixtures/served-payloads.json` (source
+SHA-256 `0227fdb5ab7214c8f03c3a14bdd3a07e6859cfb546070fec4ff6b11ffe93aa11`).
+The model row carries only `capability.persistent_reasoning: true` with no
+`existence`. The reply also carries the `fact_overrides` disclosure and one
+login row naming the `apikey` and `chatgpt` auth methods. The five
+`catalog.status` replies in the same capture list the new key in
+`served_facts`; the status reader only reads `catalog_version`, so the added
+list entry does not affect decoding (all five replies were decoded
+successfully during this check).
+
+| Imported path | SHA-256 |
+| --- | --- |
+| `persistent-reasoning-v1/openai-gpt-6.3-astra.json` | `4473e8642a7ce8ca5bba70725a7463e0d86948a76b72da5240c1f17a2a2b6d3f` |
+
 ## Connected Devices phone declarations
 
 `callosum-phone-declarations-1205/striatum.json` copies Connected Devices'
