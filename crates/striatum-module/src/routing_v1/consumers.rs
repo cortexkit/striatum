@@ -621,7 +621,8 @@ impl Registry {
                     })
                 })
                 || caller.scope_authority.as_ref().is_some_and(|scope| {
-                    scope.owner_authorized
+                    scope.run_id.is_none()
+                        && scope.owner_authorized
                         && scope.owner.strip_prefix("reserved:") == Some(owner.as_str())
                 })
             {
