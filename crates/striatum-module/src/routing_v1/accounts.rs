@@ -164,8 +164,10 @@ fn account_caller<'a>(caller: &'a Caller, deps: &Deps<'_>) -> Result<AccountCall
                 session: None,
             });
         }
+        // A run can be bound under a head, but cannot act for the head session.
         if let Some(scope) = caller.scope_authority.as_ref().filter(|scope| {
             scope.kind == subc_protocol::scope::ScopeKind::Head
+                && scope.run_id.is_none()
                 && scope
                     .owner
                     .strip_prefix("reserved:")
@@ -292,10 +294,10 @@ fn account_for_pass(
         .filter(|authority| authority.session.is_none());
     // Runner authorization takes precedence, but does not erase the route's
     // session scope: calls in head scope commonly arrive through runner modules.
-    let scope_head = caller
-        .scope_authority
-        .as_ref()
-        .is_some_and(|scope| scope.kind == subc_protocol::scope::ScopeKind::Head);
+    // A run inside a head session is not a head turn.
+    let scope_head = caller.scope_authority.as_ref().is_some_and(|scope| {
+        scope.kind == subc_protocol::scope::ScopeKind::Head && scope.run_id.is_none()
+    });
     let head_call_source = if scope_head {
         Some("scope")
     } else if caller.binding_is_current() {

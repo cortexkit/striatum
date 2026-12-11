@@ -33,6 +33,12 @@ fn head_stamp() -> ScopeStamp {
         .with_attributes(attributes)
 }
 
+fn head_run_stamp() -> ScopeStamp {
+    let mut stamp = head_stamp();
+    stamp.attributes.run_id = Some(RUN.into());
+    stamp
+}
+
 fn worker_stamp() -> ScopeStamp {
     let mut attributes = ScopeAttributes::default();
     attributes.run_id = Some(RUN.into());
@@ -69,6 +75,17 @@ fn bind_body(
         call_mode,
     })
     .unwrap()
+}
+
+async fn bind_codemode(harness: &Arc<Harness>, module: &str, scope: Option<ScopeStamp>) -> Route {
+    let channel = harness.reserve_channel();
+    harness
+        .bind_frame(
+            bind_body(channel, 1, module, scope, Some(CallMode::Codemode)),
+            channel,
+            1,
+        )
+        .await
 }
 
 fn harness() -> Arc<Harness> {
@@ -224,6 +241,117 @@ async fn caller_bearing_admission_records_the_agent_from_its_head_stamp() {
         serde_json::from_str::<Value>(&decision.decision_json).unwrap()["attributed_agent"],
         json!({"agent_id":AGENT})
     );
+}
+
+fn unbound_account_params(id: &str) -> Value {
+    json!({"provider":"fixture-vendor", "model":"fixture-model", "admission_id":id,
+        "conversation_key":id, "hold_wait_max_s":0})
+}
+
+#[tokio::test]
+async fn run_scope_does_not_grant_session_owner_admission() {
+    let harness = Harness::new("run-scope-session-authority");
+    harness.install_facts(&[crate::tests::fact("fixture-vendor", "fixture-model")]);
+    crate::routing_v1::consumers::replace_catalog(&json!([{
+        "module_id":"prefrontal", "nonce_verified":true, "provides":["agent-host/v1"]
+    }]));
+
+    let head = bind_codemode(&harness, "stranger", Some(head_stamp())).await;
+    let (frame, reply) = head
+        .call("route.account_for", &unbound_account_params("head"))
+        .await;
+    assert_eq!(frame, FrameType::Response, "{reply}");
+    assert_eq!(reply["result"]["admission"]["state"], "reserved", "{reply}");
+    assert!(harness
+        .store()
+        .v1_admission(r#"session:["reserved:prefrontal","scope-head"]"#, "head")
+        .unwrap()
+        .is_some());
+
+    let params = unbound_account_params("not-a-head");
+    let unscoped = bind_codemode(&harness, "stranger", None).await;
+    let (frame, refusal) = unscoped.call("route.account_for", &params).await;
+    assert_eq!(frame, FrameType::Error, "{refusal}");
+    assert_eq!(refusal["code"], "account_not_authorized", "{refusal}");
+
+    let run = bind_codemode(&harness, "stranger", Some(head_run_stamp())).await;
+    let (frame, reply) = run.call("route.account_for", &params).await;
+    assert_eq!(
+        frame,
+        FrameType::Error,
+        "run scope must not grant session owner admission"
+    );
+    assert_eq!(reply["code"], refusal["code"], "{reply}");
+    assert_eq!(reply["detail"], refusal["detail"], "{reply}");
+}
+
+#[tokio::test]
+async fn run_scope_attributes_runner_admission_without_marking_it_a_head_call() {
+    let harness = Harness::new("run-scope-runner-admission");
+    harness.install_facts(&[crate::tests::fact("fixture-vendor", "fixture-model")]);
+
+    for (id, stamp, head_call_source) in [
+        ("head", head_stamp(), json!("scope")),
+        ("run", head_run_stamp(), Value::Null),
+    ] {
+        let runner = bind_codemode(&harness, "broca", Some(stamp)).await;
+        crate::take_operator_infos();
+        let (frame, reply) = runner
+            .call("route.account_for", &unbound_account_params(id))
+            .await;
+        assert_eq!(frame, FrameType::Response, "{reply}");
+        assert_eq!(reply["result"]["admission"]["state"], "reserved", "{reply}");
+        let decision = harness
+            .store()
+            .account_decision(reply["result"]["reason"]["decision_id"].as_str().unwrap())
+            .unwrap()
+            .unwrap();
+        assert_eq!(decision.principal, "reserved:broca");
+        assert_eq!(
+            serde_json::from_str::<Value>(&decision.decision_json).unwrap()["attributed_agent"],
+            json!({"agent_id":AGENT})
+        );
+
+        let calls: Vec<Value> = crate::take_operator_infos()
+            .iter()
+            .filter_map(|line| line.strip_prefix("routing account call "))
+            .map(|body| serde_json::from_str(body).unwrap())
+            .collect();
+        assert_eq!(calls.len(), 1, "{calls:?}");
+        assert_eq!(
+            calls[0].get("head_call_source"),
+            Some(&head_call_source),
+            "{id} scope"
+        );
+        assert_eq!(calls[0]["head_call"], id == "head", "{id} scope");
+    }
+}
+
+#[tokio::test]
+async fn run_scope_does_not_grant_consumer_ownership() {
+    let harness = Harness::new("run-scope-consumer-ownership");
+    harness.edit_config(|config| {
+        config["consumers"]["codemode"] = json!({"owner":"prefrontal", "pay_per_token":true});
+    });
+    crate::routing_v1::conformance_tests::install_catalog(
+        &harness,
+        &cortexkit_role_routing_conformance::fixture::catalog(),
+    );
+    let params = json!({"consumer":"codemode", "requirements":{"iq":30}});
+
+    let head = bind_codemode(&harness, "broca", Some(head_stamp())).await;
+    let (frame, reply) = head.call("route.select", &params).await;
+    assert_eq!(frame, FrameType::Response, "{reply}");
+
+    let run = bind_codemode(&harness, "broca", Some(head_run_stamp())).await;
+    let (frame, reply) = run.call("route.select", &params).await;
+    assert_eq!(
+        frame,
+        FrameType::Error,
+        "run scope must not grant consumer ownership"
+    );
+    assert_eq!(reply["code"], "consumer_not_owned", "{reply}");
+    assert_eq!(reply["detail"]["consumer"], "codemode", "{reply}");
 }
 
 #[tokio::test]
