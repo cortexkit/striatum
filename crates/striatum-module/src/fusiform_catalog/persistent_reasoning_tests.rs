@@ -3,11 +3,13 @@
 //! for GPT-6.3 Astra. Routing keeps no such fact, so the row must pass through
 //! the live intake without changing anything routing derives.
 //!
-//! The sample is the fact-filtered Astra reply from the producer's
+//! The Astra sample is the fact-filtered reply from the producer's
 //! `served-payloads.json` capture: the row carries only the new fact and no
-//! `existence`, so no fact row decodes and the route waits in `retained`. The
-//! comparison below proves the reply parses, the route stays accounted for,
-//! and removing the new fact changes nothing. See
+//! `existence`, so no fact row decodes and the route waits in `retained`.
+//! That comparison only proves the reply parses and the route stays accounted
+//! for. The real risk is a full row carrying the new fact turning unreadable
+//! and dropping its facts, so a second test injects the key into an imported
+//! full present row and proves it still decodes to identical facts. See
 //! `fixtures/persistent-reasoning-v1/` and `fixtures/IMPORTED.md`.
 
 use super::decode::CatalogPage;
@@ -19,6 +21,11 @@ use std::sync::Arc;
 const NEW_FACT: &str = "capability.persistent_reasoning";
 
 const ROUTE: &str = "openai/gpt-6.3-astra";
+
+/// A full present row with rates and limits, already imported under
+/// `fixtures/document-budget-v1`. The fixture bytes stay unchanged; the test
+/// injects the new fact into this row in memory.
+const FULL_ROW_ROUTE: &str = "openai/gpt-6.1-sol";
 
 /// The same per-page read the live catalog refresh runs on every `catalog.get`
 /// reply (`FusiformCatalogConsumer::catalog_get`), finished into a snapshot.
@@ -115,8 +122,8 @@ fn assert_derivations_equal(
         "{label}: published efforts are identical"
     );
     assert_eq!(
-        with_fact.input_modalities(ROUTE),
-        without_fact.input_modalities(ROUTE),
+        with_fact.input_modalities(label),
+        without_fact.input_modalities(label),
         "{label}: input modalities are identical"
     );
     assert_eq!(
@@ -244,4 +251,66 @@ fn persistent_reasoning_fact_leaves_astra_intake_unchanged() {
         .unwrap_or_else(|error| panic!("{ROUTE}: direct decode reads the stripped reply: {error}"));
     assert_derivations_equal(ROUTE, &direct_with, &direct_without);
     assert_derivations_equal(ROUTE, &with_fact, &direct_with);
+}
+
+#[test]
+fn persistent_reasoning_fact_leaves_full_row_facts_unchanged() {
+    let bytes = include_bytes!("../../fixtures/document-budget-v1/openai-gpt-6.1-sol.json");
+    let payload: Value = serde_json::from_slice(bytes).expect("full-row fixture is JSON");
+    let row = payload["models"][FULL_ROW_ROUTE]
+        .as_object()
+        .unwrap_or_else(|| panic!("{FULL_ROW_ROUTE}: fixture names its model row"));
+    // The fixture must decode a full fact row, or the injection below would
+    // prove nothing about a present model.
+    assert_eq!(
+        row.get("existence"),
+        Some(&Value::from("present")),
+        "{FULL_ROW_ROUTE}: fixture row must be present"
+    );
+    assert!(
+        !row.contains_key(NEW_FACT),
+        "{FULL_ROW_ROUTE}: fixture must not already carry the new fact"
+    );
+
+    // Inject the new fact the way a full producer row would carry it. The
+    // fixture file itself stays unchanged.
+    let mut with_fact_payload = payload.clone();
+    with_fact_payload["models"][FULL_ROW_ROUTE][NEW_FACT] = Value::from(true);
+    let with_bytes = serde_json::to_vec(&with_fact_payload).expect("injected reply serializes");
+
+    let with_fact = live_intake(FULL_ROW_ROUTE, &with_bytes);
+    // The row carrying the new fact must still decode to a fact row. If the
+    // model-row decoder rejected unknown keys, this row would turn unreadable,
+    // land in `retained`, and lose its facts.
+    assert!(
+        with_fact.model(FULL_ROW_ROUTE).is_some(),
+        "{FULL_ROW_ROUTE}: row carrying the new fact still decodes to facts"
+    );
+    assert!(
+        !with_fact
+            .retained
+            .contains(&("openai".to_owned(), "gpt-6.1-sol".to_owned())),
+        "{FULL_ROW_ROUTE}: row carrying the new fact is not retained"
+    );
+
+    let without_fact = live_intake(FULL_ROW_ROUTE, bytes);
+    assert!(
+        without_fact.model(FULL_ROW_ROUTE).is_some(),
+        "{FULL_ROW_ROUTE}: baseline row decodes to facts"
+    );
+    assert_derivations_equal(FULL_ROW_ROUTE, &with_fact, &without_fact);
+
+    // The non-paged decode path must agree as well.
+    let direct_with = super::decode_catalog_get(&with_bytes).unwrap_or_else(|error| {
+        panic!("{FULL_ROW_ROUTE}: direct decode reads the injected reply: {error}")
+    });
+    assert!(
+        direct_with.model(FULL_ROW_ROUTE).is_some(),
+        "{FULL_ROW_ROUTE}: injected row decodes to facts on the direct path"
+    );
+    let direct_without = super::decode_catalog_get(bytes).unwrap_or_else(|error| {
+        panic!("{FULL_ROW_ROUTE}: direct decode reads the fixture reply: {error}")
+    });
+    assert_derivations_equal(FULL_ROW_ROUTE, &direct_with, &direct_without);
+    assert_derivations_equal(FULL_ROW_ROUTE, &with_fact, &direct_with);
 }
