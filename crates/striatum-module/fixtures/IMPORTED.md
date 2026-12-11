@@ -383,9 +383,8 @@ The model row carries only `capability.persistent_reasoning: true` with no
 `existence`. The reply also carries the `fact_overrides` disclosure and one
 login row naming the `apikey` and `chatgpt` auth methods. The five
 `catalog.status` replies in the same capture list the new key in
-`served_facts`; the status reader only reads `catalog_version`, so the added
-list entry does not affect decoding (all five replies were decoded
-successfully during this check).
+`served_facts`; routing's status reader reads only `catalog_version`, so the
+added list entry doesn't reach it.
 
 | Imported path | SHA-256 |
 | --- | --- |
