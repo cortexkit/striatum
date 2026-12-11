@@ -5,6 +5,7 @@ use subc_client_rs::SubcConsumer;
 use subc_transport::{authenticate_server, write_frame};
 use tokio::net::{TcpListener, TcpStream};
 
+mod budget_request_vectors_tests;
 mod caller_bearing_tests;
 
 const BUDGET_MODULE: &str = "fixture-spending-owner";

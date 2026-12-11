@@ -1,0 +1,584 @@
+//! Captured `budget/v1` owner traffic for the Spending Tracker.
+//!
+//! The Spending Tracker replays the exact `budget.verdict` and
+//! `budget.release` bodies routing sends, so this test rebuilds those bodies
+//! through the real admission and continuation handlers and compares them byte
+//! for byte with `test-vectors/route-budget-requests-v1/`. The fake owner
+//! answers with synthetic holds and cards; the request bytes are the ones the
+//! transport serialised, not a re-encoded copy.
+
+use super::*;
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
+
+use sha2::{Digest, Sha256};
+use std::collections::VecDeque;
+use std::time::Duration;
+use subc_client_rs::SubcConsumer;
+use subc_protocol::{Flags, Frame, FrameType, Priority};
+use subc_transport::{authenticate_server, write_frame};
+use tokio::net::{TcpListener, TcpStream};
+
+enum RawReply {
+    Now(Value),
+    Wait(tokio::sync::oneshot::Receiver<Value>),
+}
+
+struct RawOwner {
+    requests: Arc<Mutex<Vec<Vec<u8>>>>,
+    received: Arc<tokio::sync::Notify>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for RawOwner {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+async fn raw_respond(stream: &mut TcpStream, request: &Frame, body: Value) {
+    let frame = Frame::build(
+        FrameType::Response,
+        Flags::new(false, Priority::Interactive, false),
+        request.header.channel,
+        request.header.epoch,
+        request.header.corr,
+        serde_json::to_vec(&body).unwrap(),
+    )
+    .unwrap();
+    write_frame(stream, &frame).await.unwrap();
+}
+
+impl RawOwner {
+    async fn register(harness: &Harness, modules: Value, answers: Vec<Option<Value>>) -> Self {
+        Self::script(
+            harness,
+            modules,
+            answers
+                .into_iter()
+                .map(|reply| {
+                    reply.map_or(
+                        RawReply::Wait(tokio::sync::oneshot::channel().1),
+                        RawReply::Now,
+                    )
+                })
+                .collect(),
+        )
+        .await
+    }
+
+    async fn script(harness: &Harness, modules: Value, answers: Vec<RawReply>) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let path = harness.dir.join("budget-connection.json");
+        let key = [7_u8; 32];
+        let daemon = [0_u8; 16];
+        std::fs::write(&path, serde_json::to_vec(&json!({
+            "schema":1,"endpoints":[{"host":"127.0.0.1","port":listener.local_addr().unwrap().port()}],
+            "key":key.to_vec(),"daemon_id":daemon.to_vec(),"pid":std::process::id(),"daemon_ver":"0.40.0"
+        })).unwrap()).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let captured = requests.clone();
+        let received = Arc::new(tokio::sync::Notify::new());
+        let notify = received.clone();
+        let answers = Arc::new(Mutex::new(VecDeque::from(answers)));
+        let task = tokio::spawn(async move {
+            let mut connections = tokio::task::JoinSet::new();
+            loop {
+                tokio::select! {
+                    result = connections.join_next(), if !connections.is_empty() => {
+                        result.unwrap().unwrap();
+                    }
+                    incoming = listener.accept() => {
+                        let (mut stream, _) = incoming.unwrap();
+                        let captured = captured.clone();
+                        let answers = answers.clone();
+                        let notify = notify.clone();
+                        connections.spawn(async move {
+                            authenticate_server(&mut stream, &key, &daemon, "0.40.0", Duration::from_secs(2))
+                                .await.unwrap();
+                            while let Ok(Some(frame)) = crate::test_daemon::read_application_frame(&mut stream).await {
+                                if frame.header.ty == FrameType::Goodbye {
+                                    break;
+                                }
+                                if frame.header.ty != FrameType::Request {
+                                    continue;
+                                }
+                                let body: Value = serde_json::from_slice(&frame.body).unwrap();
+                                match body["op"].as_str() {
+                                    Some("route.open") => {
+                                        assert_eq!(body["target"]["module_id"], BUDGET_MODULE, "{body}");
+                                        raw_respond(&mut stream, &frame, json!({
+                                            "op":"route.open","route_channel":7,"route_epoch":3
+                                        })).await;
+                                    }
+                                    Some("route.close") => raw_respond(&mut stream, &frame, json!({"op":"route.close"})).await,
+                                    _ => {
+                                        assert_eq!(frame.header.channel, 7);
+                                        captured.lock().unwrap().push(frame.body.clone());
+                                        notify.notify_one();
+                                        let answer = answers.lock().unwrap().pop_front().expect("unexpected budget call");
+                                        let answer = match answer {
+                                            RawReply::Now(value) => Some(value),
+                                            RawReply::Wait(reply) => reply.await.ok(),
+                                        };
+                                        if let Some(answer) = answer {
+                                            raw_respond(&mut stream, &frame, json!({"result":answer})).await;
+                                        }
+                                    }
+                                }
+                            }
+                        });
+                    }
+                }
+            }
+        });
+        let consumer = Arc::new(
+            SubcConsumer::connect(&path, Default::default())
+                .await
+                .unwrap(),
+        );
+        let shared = harness.credentials();
+        let mut credentials = shared.lock().unwrap();
+        credentials.connection_file_path = Some(path);
+        credentials
+            .spend_budget
+            .replace_catalog(&modules, &consumer);
+        Self {
+            requests,
+            received,
+            task,
+        }
+    }
+}
+
+const NOW: u64 = 1_800_000_000_000;
+const SAMPLE_HOLD_ALLOW: &str = "sample-hold-allow";
+const SAMPLE_HOLD_PENDING: &str = "sample-hold-pending";
+const SAMPLE_HOLD_EXTEND: &str = "sample-hold-extend";
+const SAMPLE_HOLD_MOVED: &str = "sample-hold-moved";
+const SAMPLE_CARD_PENDING: &str = "sample-card-pending";
+const SAMPLE_CARD_FRESH: &str = "sample-card-fresh";
+
+fn sample_allow(hold: &str) -> Value {
+    json!({"decision":"allow","hold_id":hold,"hold_expires_at_ms":EXPIRES})
+}
+
+fn sample_pending(card: &str) -> Value {
+    json!({"decision":"pending","limit":limit(),"card_id":card})
+}
+
+fn sample_refuse() -> Value {
+    json!({"decision":"refuse","limit":limit()})
+}
+
+async fn bind_sample_head(harness: &Arc<Harness>) -> Route {
+    use subc_protocol::scope::{ScopeAttributes, ScopeKind, ScopeStamp};
+    use subc_protocol::session::ModuleControlRequest;
+    use subc_protocol::{BindIdentity, Principal, RouteTarget};
+    let principal = |module_id: &str| Principal::Reserved {
+        module_id: module_id.into(),
+    };
+    let mut attributes = ScopeAttributes::default();
+    attributes.agent_id = Some("fixture-head-agent".into());
+    let scope = ScopeStamp::new(principal("prefrontal"), "fixture-head", 1, ScopeKind::Head)
+        .with_owner_authorized(true)
+        .with_attributes(attributes);
+    let channel = harness.reserve_channel();
+    let bind = ModuleControlRequest::RouteBind {
+        route_channel: channel,
+        epoch: 1,
+        target: RouteTarget::ManagementSurface {
+            module_id: DEFAULT_MODULE_ID.into(),
+        },
+        identity: BindIdentity::new("fixture-project", "fixture-session"),
+        principal: Some(principal(fixture::RUNNER_ONE)),
+        consumer_capabilities: None,
+        role_versions: None,
+        admission_facts: None,
+        scope: Some(scope),
+        call_mode: None,
+    };
+    let mut bind = serde_json::to_value(bind).unwrap();
+    bind["scope"]["project_id"] = json!("fixture-project");
+    harness.bind_frame(bind, channel, 1).await
+}
+
+struct ClearProfileSnapshot;
+
+impl Drop for ClearProfileSnapshot {
+    fn drop(&mut self) {
+        crate::task_profile_refresh::publish_snapshot_for_test(Default::default());
+    }
+}
+
+fn install_deterministic_clocks() -> (
+    crate::InjectedClock,
+    striatum_store::replay::Guard,
+    ClearProfileSnapshot,
+) {
+    let clock = crate::InjectedClock::set(NOW);
+    let ids = striatum_store::replay::Inputs::new(NOW as i64).install();
+    crate::task_profile_refresh::publish_snapshot_for_test(Default::default());
+    (clock, ids, ClearProfileSnapshot)
+}
+
+fn reply_bytes(answer: &Value) -> Vec<u8> {
+    serde_json::to_vec(answer).unwrap()
+}
+
+fn parsed(requests: &[Vec<u8>]) -> Vec<Value> {
+    requests
+        .iter()
+        .map(|bytes| serde_json::from_slice(bytes).unwrap())
+        .collect()
+}
+
+fn assert_stamped(ask: &Value, request_id: &str) {
+    assert_eq!(ask["request_id"], request_id);
+    assert_eq!(ask["kind"], "model");
+    assert_eq!(ask["agent_id"], "fixture-head-agent");
+    assert_eq!(ask["project_id"], "fixture-project");
+    assert!(ask["credential_id"]
+        .as_str()
+        .is_some_and(|id| !id.is_empty()));
+    assert!(ask["decision_id"].as_str().is_some_and(|id| !id.is_empty()));
+    assert!(ask["est_cost_nanos"].as_u64().unwrap() > 0);
+}
+
+async fn capture_admission_allow(samples: &mut BTreeMap<String, Vec<u8>>) {
+    let _guards = install_deterministic_clocks();
+    let (subject, _) = setup(true, true).await;
+    let runner = bind_sample_head(&subject.harness()).await;
+    let answer = sample_allow(SAMPLE_HOLD_ALLOW);
+    let owner = RawOwner::register(
+        &subject.harness(),
+        running_owner(),
+        vec![Some(answer.clone())],
+    )
+    .await;
+    let id = "sample-admission-allow";
+    let (ty, admitted) = runner.call("route.account_for", &request(id)).await;
+    assert_eq!(ty, FrameType::Response, "{admitted}");
+    assert_eq!(
+        admitted["result"]["budget_hold"],
+        json!({"hold_id":SAMPLE_HOLD_ALLOW,"expires_at_ms":EXPIRES})
+    );
+    let requests = owner.requests.lock().unwrap().clone();
+    let calls = parsed(&requests);
+    assert_eq!(calls.len(), 1, "{calls:?}");
+    assert_eq!(calls[0]["method"], "budget.verdict");
+    let ask = &calls[0]["params"];
+    assert_stamped(ask, id);
+    assert_eq!(
+        ask["credential_id"],
+        admitted["result"]["account"]["credential_id"]
+    );
+    assert_eq!(
+        ask["decision_id"],
+        admitted["result"]["reason"]["decision_id"]
+    );
+    assert!(ask.get("hold_id").is_none());
+    samples.insert(
+        "01-admission-allow.request.json".into(),
+        requests[0].clone(),
+    );
+    samples.insert("01-admission-allow.reply.json".into(), reply_bytes(&answer));
+}
+
+async fn capture_admission_refuse(samples: &mut BTreeMap<String, Vec<u8>>) {
+    let _guards = install_deterministic_clocks();
+    let (subject, _) = setup(true, true).await;
+    let runner = bind_sample_head(&subject.harness()).await;
+    let answer = sample_refuse();
+    let owner = RawOwner::register(
+        &subject.harness(),
+        running_owner(),
+        vec![Some(answer.clone())],
+    )
+    .await;
+    let id = "sample-admission-refuse";
+    let (ty, refused) = runner.call("route.account_for", &request(id)).await;
+    assert_eq!(ty, FrameType::Error, "{refused}");
+    assert_eq!(refused["code"], "spend_limit_reached");
+    let requests = owner.requests.lock().unwrap().clone();
+    let calls = parsed(&requests);
+    assert_eq!(calls.len(), 1, "{calls:?}");
+    assert_eq!(calls[0]["method"], "budget.verdict");
+    assert_stamped(&calls[0]["params"], id);
+    samples.insert(
+        "02-admission-refuse.request.json".into(),
+        requests[0].clone(),
+    );
+    samples.insert(
+        "02-admission-refuse.reply.json".into(),
+        reply_bytes(&answer),
+    );
+}
+
+async fn capture_pending_recheck(samples: &mut BTreeMap<String, Vec<u8>>) {
+    let _guards = install_deterministic_clocks();
+    let (subject, _) = setup(true, true).await;
+    let runner = bind_sample_head(&subject.harness()).await;
+    let pending = sample_pending(SAMPLE_CARD_PENDING);
+    let admitted = sample_allow(SAMPLE_HOLD_PENDING);
+    let owner = RawOwner::register(
+        &subject.harness(),
+        running_owner(),
+        vec![Some(pending.clone()), Some(admitted.clone())],
+    )
+    .await;
+    let id = "sample-admission-pending";
+    let params = request(id);
+    let (ty, first) = runner.call("route.account_for", &params).await;
+    assert_eq!(ty, FrameType::Error, "{first}");
+    assert_eq!(first["detail"]["card_id"], SAMPLE_CARD_PENDING);
+    let (ty, second) = runner.call("route.account_for", &params).await;
+    assert_eq!(ty, FrameType::Response, "{second}");
+    assert_eq!(
+        second["result"]["budget_hold"]["hold_id"],
+        SAMPLE_HOLD_PENDING
+    );
+    let requests = owner.requests.lock().unwrap().clone();
+    let calls = parsed(&requests);
+    assert_eq!(calls.len(), 2, "{calls:?}");
+    assert_eq!(calls[0], calls[1], "the re-ask repeats the card question");
+    assert_stamped(&calls[0]["params"], id);
+    samples.insert(
+        "03-admission-pending.request.json".into(),
+        requests[0].clone(),
+    );
+    samples.insert(
+        "03-admission-pending.reply.json".into(),
+        reply_bytes(&pending),
+    );
+    samples.insert(
+        "04-admission-pending-recheck.request.json".into(),
+        requests[1].clone(),
+    );
+    samples.insert(
+        "04-admission-pending-recheck.reply.json".into(),
+        reply_bytes(&admitted),
+    );
+}
+
+async fn start_sample_continuation(runner: &Route, id: &str, selection: &str) -> (Value, Value) {
+    let (ty, offered) = runner.call("route.account_for", &request(id)).await;
+    assert_eq!(ty, FrameType::Response, "{offered}");
+    let original = offered["result"].clone();
+    let (ty, started) = runner
+        .call(
+            "route.account_observe",
+            &json!({"kind":"admission_started","event_id":"sample-started",
+                "admission_id":id,"run_id":id}),
+        )
+        .await;
+    assert_eq!(ty, FrameType::Response, "{started}");
+    let continued = json!({"mode":"continue","admission_id":id,"run_id":id,
+        "conversation_key":id,
+        "previous_decision_id":original["reason"]["decision_id"],
+        "selection_id":selection,
+        "exhausted":{"credential_id":original["account"]["credential_id"],
+            "account":original["account"]["account_id"],
+            "limit_window":"signed_out","observed_at_ms":crate::now_ms()}});
+    (original, continued)
+}
+
+async fn capture_continuation_extend(samples: &mut BTreeMap<String, Vec<u8>>) {
+    let _guards = install_deterministic_clocks();
+    let (subject, _) = setup(true, false).await;
+    let runner = bind_sample_head(&subject.harness()).await;
+    let first = sample_allow(SAMPLE_HOLD_EXTEND);
+    let refused = sample_refuse();
+    let owner = RawOwner::register(
+        &subject.harness(),
+        running_owner(),
+        vec![Some(first), Some(refused.clone())],
+    )
+    .await;
+    let id = "sample-run-extend";
+    let (original, continued) = start_sample_continuation(&runner, id, "sample-move-extend").await;
+    assert_eq!(original["budget_hold"]["hold_id"], SAMPLE_HOLD_EXTEND);
+    let (ty, held) = runner.call("route.account_for", &continued).await;
+    assert_eq!(ty, FrameType::Response, "{held}");
+    assert_eq!(held["result"]["routing_code"], "spend_limit_reached");
+    let requests = owner.requests.lock().unwrap().clone();
+    let calls = parsed(&requests);
+    assert_eq!(calls.len(), 2, "{calls:?}");
+    let proposed = &calls[1]["params"];
+    assert_eq!(proposed["method"], Value::Null);
+    assert_eq!(calls[1]["method"], "budget.verdict");
+    assert_eq!(proposed["hold_id"], SAMPLE_HOLD_EXTEND);
+    assert_eq!(proposed["request_id"], format!("{id}:continue-1"));
+    assert_stamped(proposed, &format!("{id}:continue-1"));
+    samples.insert(
+        "05-continuation-extend.request.json".into(),
+        requests[1].clone(),
+    );
+    samples.insert(
+        "05-continuation-extend.reply.json".into(),
+        reply_bytes(&refused),
+    );
+}
+
+async fn capture_continuation_fresh(samples: &mut BTreeMap<String, Vec<u8>>) {
+    let _guards = install_deterministic_clocks();
+    let (subject, _) = setup(true, false).await;
+    let runner = bind_sample_head(&subject.harness()).await;
+    let open = json!({"decision":"allow"});
+    let card = sample_pending(SAMPLE_CARD_FRESH);
+    let owner = RawOwner::register(
+        &subject.harness(),
+        running_owner(),
+        vec![Some(open), Some(card.clone())],
+    )
+    .await;
+    let id = "sample-run-fresh";
+    let (original, continued) = start_sample_continuation(&runner, id, "sample-move-fresh").await;
+    assert!(original.get("budget_hold").is_none());
+    let (ty, held) = runner.call("route.account_for", &continued).await;
+    assert_eq!(ty, FrameType::Response, "{held}");
+    assert_eq!(held["result"]["detail"]["card_id"], SAMPLE_CARD_FRESH);
+    let requests = owner.requests.lock().unwrap().clone();
+    let calls = parsed(&requests);
+    assert_eq!(calls.len(), 2, "{calls:?}");
+    let proposed = &calls[1]["params"];
+    assert_eq!(calls[1]["method"], "budget.verdict");
+    assert_eq!(proposed["request_id"], id);
+    assert!(proposed.get("hold_id").is_none());
+    assert_stamped(proposed, id);
+    samples.insert(
+        "06-continuation-fresh.request.json".into(),
+        requests[1].clone(),
+    );
+    samples.insert(
+        "06-continuation-fresh.reply.json".into(),
+        reply_bytes(&card),
+    );
+}
+
+async fn capture_release_moved_login(samples: &mut BTreeMap<String, Vec<u8>>) {
+    let _guards = install_deterministic_clocks();
+    let (subject, _) = setup(true, false).await;
+    let runner = bind_sample_head(&subject.harness()).await;
+    let (verdict, waiting) = tokio::sync::oneshot::channel();
+    let owner = RawOwner::script(
+        &subject.harness(),
+        running_owner(),
+        vec![
+            RawReply::Wait(waiting),
+            RawReply::Now(json!({"released": true})),
+        ],
+    )
+    .await;
+    let id = "sample-admission-moved";
+    let params = request(id);
+    let ((ty, answer), ()) = tokio::join!(runner.call("route.account_for", &params), async {
+        owner.received.notified().await;
+        let chosen = parsed(&owner.requests.lock().unwrap())[0]["params"]["credential_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        no_admission(&subject, id);
+        let shared = subject.harness().credentials();
+        let mut credentials = shared.lock().unwrap();
+        let rows: Vec<_> = credentials
+            .listed_credentials()
+            .iter()
+            .filter(|row| row.id != chosen)
+            .cloned()
+            .collect();
+        assert!(rows
+            .iter()
+            .any(|row| row.auth_method.as_deref() == Some("apikey")));
+        credentials.apply_listing(
+            &ScopedCredentialListing {
+                view: "sample-changed-credentials".into(),
+                credentials: rows,
+                ..Default::default()
+            },
+            crate::now_ms(),
+        );
+        verdict.send(sample_allow(SAMPLE_HOLD_MOVED)).unwrap();
+    });
+    assert_eq!(ty, FrameType::Error, "{answer}");
+    assert_eq!(answer["code"], "account_selection_unavailable", "{answer}");
+    let requests = owner.requests.lock().unwrap().clone();
+    let calls = parsed(&requests);
+    assert_eq!(calls.len(), 2, "{calls:?}");
+    assert_eq!(calls[0]["method"], "budget.verdict");
+    assert_stamped(&calls[0]["params"], id);
+    assert_eq!(
+        calls[1],
+        json!({"method":"budget.release","params":{"hold_id":SAMPLE_HOLD_MOVED}})
+    );
+    let released = json!({"released": true});
+    samples.insert(
+        "07-release-moved-login.request.json".into(),
+        requests[1].clone(),
+    );
+    samples.insert(
+        "07-release-moved-login.reply.json".into(),
+        reply_bytes(&released),
+    );
+}
+
+async fn capture_all() -> BTreeMap<String, Vec<u8>> {
+    let mut samples = BTreeMap::new();
+    capture_admission_allow(&mut samples).await;
+    capture_admission_refuse(&mut samples).await;
+    capture_pending_recheck(&mut samples).await;
+    capture_continuation_extend(&mut samples).await;
+    capture_continuation_fresh(&mut samples).await;
+    capture_release_moved_login(&mut samples).await;
+    samples
+}
+
+fn verify(samples: BTreeMap<String, Vec<u8>>) {
+    let directory =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../test-vectors/route-budget-requests-v1");
+    let update = std::env::var_os("UPDATE_ROUTE_BUDGET_REQUESTS_VECTORS").is_some();
+    let mut expected: BTreeSet<_> = samples.keys().cloned().collect();
+    expected.extend(["README.md".into(), "SHA256SUMS".into()]);
+    for entry in std::fs::read_dir(&directory).unwrap() {
+        let name = entry.unwrap().file_name().into_string().unwrap();
+        assert!(expected.contains(&name), "unlisted sample file: {name}");
+    }
+    for (name, bytes) in &samples {
+        let path = directory.join(name);
+        if update {
+            std::fs::write(&path, bytes).unwrap();
+        }
+        let actual = std::fs::read(&path).unwrap_or_else(|error| panic!("{name}: {error}"));
+        assert_eq!(&actual, bytes, "sample byte difference: {name}");
+    }
+    let mut files = samples;
+    files.insert(
+        "README.md".into(),
+        std::fs::read(directory.join("README.md")).unwrap(),
+    );
+    let sums: String = files
+        .iter()
+        .map(|(name, bytes)| format!("{:x}  {name}\n", Sha256::digest(bytes)))
+        .collect();
+    let path = directory.join("SHA256SUMS");
+    if update {
+        std::fs::write(&path, &sums).unwrap();
+    }
+    assert_eq!(
+        std::fs::read_to_string(&path).expect("SHA256SUMS must exist"),
+        sums,
+        "SHA256SUMS: byte or digest difference"
+    );
+}
+
+#[tokio::test]
+async fn serving_bytes_match_tagged_vectors() {
+    let samples = capture_all().await;
+    assert_eq!(samples.len(), 14);
+    verify(samples);
+}
