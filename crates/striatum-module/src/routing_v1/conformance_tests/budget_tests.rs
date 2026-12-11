@@ -303,6 +303,28 @@ async fn paid_admission_refusal_does_not_leave_a_reservation() {
     assert_eq!(owner.calls.lock().unwrap().len(), 3);
 }
 
+// budget/v1 0.1.1 keeps an unknown scope or period: a later owner's limit must
+// still refuse, with the limit passed through unchanged.
+#[tokio::test]
+async fn refusal_with_an_unknown_scope_and_period_still_refuses_verbatim() {
+    let (subject, runner) = setup(true, true).await;
+    let later = json!({"scope":"team","id":"fixture-team","period":"fortnight",
+        "limit_nanos":1_000_000,"spent_nanos":1_000_000,"resets_at_ms":EXPIRES});
+    let _owner = Provider::register(
+        &subject.harness(),
+        running_owner(),
+        vec![Some(json!({"decision":"refuse","limit":later}))],
+    )
+    .await;
+    let (ty, refused) = runner
+        .call("route.account_for", &request("fixture-later-scope"))
+        .await;
+    assert_eq!(ty, FrameType::Error, "{refused}");
+    assert_eq!(refused["code"], "spend_limit_reached");
+    assert_eq!(refused["detail"], json!({"limit":later}));
+    no_admission(&subject, "fixture-later-scope");
+}
+
 // budget/v1's repeat rule checks a refused request again, so a run paused at
 // admission resumes once the person raises the limit, without a new admission id.
 #[tokio::test]
