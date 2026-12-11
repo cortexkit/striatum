@@ -1,0 +1,38 @@
+{
+  "catalog_version": 0,
+  "fact_overrides": [
+    {
+      "established_at_ms": 1796947200000,
+      "established_by": "fusiform",
+      "fact_key": "capability.persistent_reasoning",
+      "model": "openai/gpt-6.3-astra",
+      "model_id": "gpt-6.3-astra",
+      "notes": "OpenAI documents a 24-hour deadline and requires the hosted clock tool. This covers the first-party API row, not aliases or resellers. The ChatGPT sign-in backend refuses the request with 'Unsupported tool type: clock', so its billing plane omits the fact.",
+      "provider_id": "openai",
+      "quote": "\"Persistent mode gives GPT-6.3 Astra more time to work on a single task than it would typically spend, even at `max` reasoning effort.\" \"Persistent reasoning is in beta in the Responses API. The API may change.\"",
+      "reason": "OpenAI documents beta persistent reasoning for GPT-6.3 Astra in the Responses API. The request sets a deadline instead of a fixed reasoning effort.",
+      "replaces": null,
+      "review_by_ms": 1802131200000,
+      "source_ref": "https://developers.openai.com/api/docs/guides/persistent-reasoning (accessed 2026-12-11)",
+      "value": true
+    }
+  ],
+  "login_methods": [
+    {
+      "auth_methods": [
+        "apikey",
+        "chatgpt"
+      ],
+      "model": "openai/gpt-6.3-astra",
+      "review_by_ms": 1802131200000,
+      "source_ref": "https://openai.com/index/introducing-gpt-6-3-astra/#pricing-and-availability; https://developers.openai.com/codex/models?surface=cli"
+    }
+  ],
+  "models": {
+    "openai/gpt-6.3-astra": {
+      "capability.persistent_reasoning": true
+    }
+  },
+  "resolved_at_ms": -1,
+  "source": "models.dev"
+}

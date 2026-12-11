@@ -41,6 +41,8 @@ mod decode;
 mod document_budget_tests;
 pub(crate) mod efforts;
 mod media_grades;
+#[cfg(test)]
+mod persistent_reasoning_tests;
 mod plan_concurrency;
 mod rates;
 mod refresh;
