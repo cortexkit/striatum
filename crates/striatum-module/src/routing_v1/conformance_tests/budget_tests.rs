@@ -1,6 +1,7 @@
 use super::*;
 use std::collections::VecDeque;
 use std::time::Duration;
+use subc_client_rs::SubcConsumer;
 use subc_transport::{authenticate_server, write_frame};
 use tokio::net::{TcpListener, TcpStream};
 
@@ -62,7 +63,6 @@ impl Provider {
             use std::os::unix::fs::PermissionsExt;
             std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
         }
-        harness.credentials().lock().unwrap().connection_file_path = Some(path);
         let calls = Arc::new(Mutex::new(Vec::new()));
         let captured = calls.clone();
         let received = Arc::new(tokio::sync::Notify::new());
@@ -77,7 +77,6 @@ impl Provider {
                     }
                     incoming = listener.accept() => {
                         let (mut stream, _) = incoming.unwrap();
-                        let modules = modules.clone();
                         let captured = captured.clone();
                         let answers = answers.clone();
                         let notify = notify.clone();
@@ -93,9 +92,6 @@ impl Provider {
                                 }
                                 let body: Value = serde_json::from_slice(&frame.body).unwrap();
                                 match body["op"].as_str() {
-                                    Some("catalog.list") => respond(&mut stream, &frame, json!({
-                                        "op":"catalog.list","generation":1,"modules":modules,"subc_ops":[]
-                                    })).await,
                                     Some("route.open") => {
                                         assert_eq!(body["target"]["module_id"], BUDGET_MODULE, "{body}");
                                         respond(&mut stream, &frame, json!({
@@ -124,6 +120,17 @@ impl Provider {
                 }
             }
         });
+        let consumer = Arc::new(
+            SubcConsumer::connect(&path, Default::default())
+                .await
+                .unwrap(),
+        );
+        let shared = harness.credentials();
+        let mut credentials = shared.lock().unwrap();
+        credentials.connection_file_path = Some(path);
+        credentials
+            .spend_budget
+            .replace_catalog(&modules, &consumer);
         Self {
             calls,
             received,
@@ -448,6 +455,28 @@ async fn absent_budget_owner_proceeds_and_warns_once() {
             .all(|line| !line.starts_with("routing refused an account call:")),
         "a rolled-back proposal is not a refusal: {warnings:?}"
     );
+    assert_eq!(
+        warnings
+            .iter()
+            .filter(|line| line.contains("WARN: budget/v1 owner unavailable"))
+            .count(),
+        1,
+        "{warnings:?}"
+    );
+}
+
+#[tokio::test]
+async fn paid_admission_proceeds_before_the_catalog_consumer_is_available() {
+    let (subject, runner) = setup(true, true).await;
+    let harness = subject.harness();
+    harness.credentials().lock().unwrap().connection_file_path =
+        Some(harness.dir.join("not-yet-connected.json"));
+    let (ty, answer) = runner
+        .call("route.account_for", &request("fixture-before-catalog"))
+        .await;
+    assert_eq!(ty, FrameType::Response, "{answer}");
+    assert!(answer["result"].get("budget_hold").is_none());
+    let warnings = crate::logging::take_operator_warnings();
     assert_eq!(
         warnings
             .iter()

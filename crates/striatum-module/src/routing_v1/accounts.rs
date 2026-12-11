@@ -253,7 +253,7 @@ pub(super) async fn account_for_with_budget(
     let budget = super::budget::Budget::for_connection(deps.broca_credentials);
     let continuation = params["mode"] == "continue";
     let authority = account_caller(caller, deps).ok();
-    if let (Some((budget, path)), Some(authority), Some(id)) =
+    if let (Some(budget), Some(authority), Some(id)) =
         (budget, authority, params["admission_id"].as_str())
     {
         let selection = params["selection_id"].as_str().filter(|_| continuation);
@@ -272,7 +272,7 @@ pub(super) async fn account_for_with_budget(
                 super::budget::Surface::RoutingV1
             };
             return budget
-                .admit(&path, key, surface, original, caller, deps.store, |pass| {
+                .admit(key, surface, original, caller, deps.store, |pass| {
                     account_for_pass(params, caller, deps, Some(pass))
                 })
                 .await;

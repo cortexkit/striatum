@@ -302,19 +302,31 @@ impl Pass {
 }
 
 impl Budget {
-    pub(crate) fn for_connection(
-        credentials: &crate::SharedBrocaCredentials,
-    ) -> Option<(Self, std::path::PathBuf)> {
+    pub(crate) fn for_connection(credentials: &crate::SharedBrocaCredentials) -> Option<Self> {
         let credentials = credentials.lock().ok()?;
-        Some((
-            credentials.spend_budget.clone(),
-            credentials.connection_file_path.clone()?,
-        ))
+        credentials.connection_file_path.as_ref()?;
+        Some(credentials.spend_budget.clone())
+    }
+
+    pub(crate) fn replace_catalog(
+        &self,
+        modules: &Value,
+        consumer: &Arc<subc_client_rs::SubcConsumer>,
+    ) {
+        self.1.replace_catalog(modules, consumer);
+    }
+
+    pub(super) fn clear_consumer(&self) {
+        self.1.clear_consumer();
+    }
+
+    #[cfg(test)]
+    pub(super) fn owner_for_test(&self) -> Option<String> {
+        self.1.owner_for_test()
     }
 
     pub(crate) async fn admit<R: AllocationReply>(
         &self,
-        path: &std::path::Path,
         key: Key,
         surface: Surface,
         original: Key,
@@ -441,7 +453,7 @@ impl Budget {
             (request, estimate)
         };
 
-        let (endpoint, verdict) = self.1.verdict(path, &request).await;
+        let (endpoint, verdict) = self.1.verdict(&request).await;
         let limit = match &verdict {
             Some(Verdict::Refuse { limit }) => Some(SpendLimitReached::new(limit.clone())),
             Some(Verdict::Pending { limit, card_id }) => {

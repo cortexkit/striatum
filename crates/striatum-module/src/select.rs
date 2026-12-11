@@ -745,11 +745,10 @@ pub(super) async fn handle_legacy_request(
                 Budget::for_connection(broca_credentials),
                 params["admission_id"].as_str(),
             ) {
-                (Some((budget, path)), Some(id)) => {
+                (Some(budget), Some(id)) => {
                     let key = (principal.to_owned(), id.to_owned());
                     budget
                         .admit(
-                            &path,
                             key.clone(),
                             Surface::CallerBearing,
                             key,
