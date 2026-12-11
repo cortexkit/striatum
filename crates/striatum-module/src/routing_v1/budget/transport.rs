@@ -1,13 +1,11 @@
-use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use cortexkit_role_budget::{ReleaseRequest, Verdict, VerdictRequest};
 use serde_json::{json, Value};
-use subc_client_rs::{CallOptions, ConsumerOptions, SubcConsumer};
-use subc_protocol::{BindIdentity, Flags, Frame, FrameType, Priority, RouteTarget};
-use subc_transport::{authenticate_client, connection_file, read_frame, write_frame};
-use tokio::time::{timeout, Instant};
+use subc_client_rs::{CallOptions, SubcConsumer};
+use subc_protocol::{BindIdentity, RouteTarget};
+use tokio::time::timeout;
 
 const DEADLINE: Duration = Duration::from_millis(300);
 
@@ -23,7 +21,8 @@ impl std::fmt::Debug for Transport {
 #[derive(Default)]
 struct State {
     outage: bool,
-    cached: Option<(Instant, Option<Endpoint>)>,
+    owner: Option<String>,
+    consumer: Option<Arc<SubcConsumer>>,
 }
 
 #[derive(Clone)]
@@ -61,7 +60,7 @@ impl Endpoint {
 
 fn running_owner(modules: &Value) -> Option<String> {
     modules.as_array()?.iter().find_map(|module| {
-        (module.get("state").is_none_or(|state| state == "running")
+        (super::super::runners::catalog_entry_present(module)
             && module["capabilities"]["provides"]
                 .as_array()
                 .is_some_and(|roles| roles.iter().any(|role| role == "budget/v1")))
@@ -70,74 +69,37 @@ fn running_owner(modules: &Value) -> Option<String> {
     })
 }
 
-async fn catalog(path: &Path) -> Option<Value> {
-    // The SDK's typed catalog drops the daemon's `state` member. Keep the
-    // original reply so a stopped owner is never treated as an older entry
-    // that did not publish state.
-    let connection = connection_file::read(path).ok()?;
-    let endpoint = connection.endpoints.first()?;
-    let mut stream = tokio::net::TcpStream::connect((endpoint.host.as_str(), endpoint.port))
-        .await
-        .ok()?;
-    authenticate_client(&mut stream, &connection, DEADLINE)
-        .await
-        .ok()?;
-    let request = Frame::build(
-        FrameType::Request,
-        Flags::new(false, Priority::Interactive, false),
-        0,
-        0,
-        1,
-        br#"{"op":"catalog.list"}"#.to_vec(),
-    )
-    .ok()?;
-    write_frame(&mut stream, &request).await.ok()?;
-    let response = read_frame(&mut stream).await.ok()??;
-    if response.header.ty != FrameType::Response
-        || response.header.channel != 0
-        || response.header.corr != 1
-    {
-        return None;
-    }
-    serde_json::from_slice(&response.body).ok()
-}
-
 impl Transport {
-    async fn discover(&self, path: &Path) -> Option<Endpoint> {
-        let cached = self.0.lock().unwrap().cached.clone();
-        if let Some((at, endpoint)) = &cached {
-            // A healthy owner is likely to be the same on the next request;
-            // absent owners are checked more often so they can recover promptly.
-            let ttl = Duration::from_secs(if endpoint.is_some() { 5 } else { 1 });
-            if at.elapsed() < ttl {
-                return endpoint.clone();
-            }
-        }
-        let modules = catalog(path).await?;
-        let endpoint = if let Some(module) = running_owner(&modules["modules"]) {
-            let consumer = match cached.and_then(|(_, endpoint)| endpoint) {
-                Some(endpoint) => endpoint.consumer,
-                None => Arc::new(
-                    SubcConsumer::connect(path, ConsumerOptions::default())
-                        .await
-                        .ok()?,
-                ),
-            };
-            Some(Endpoint { consumer, module })
-        } else {
-            None
-        };
-        self.0.lock().unwrap().cached = Some((Instant::now(), endpoint.clone()));
-        endpoint
+    pub(super) fn replace_catalog(&self, modules: &Value, consumer: &Arc<SubcConsumer>) {
+        let owner = running_owner(modules);
+        let mut state = self.0.lock().unwrap();
+        state.owner = owner;
+        state.consumer = Some(Arc::clone(consumer));
+    }
+
+    pub(super) fn clear_consumer(&self) {
+        self.0.lock().unwrap().consumer = None;
+    }
+
+    fn endpoint(&self) -> Option<Endpoint> {
+        let state = self.0.lock().unwrap();
+        Some(Endpoint {
+            consumer: state.consumer.clone()?,
+            module: state.owner.clone()?,
+        })
+    }
+
+    #[cfg(test)]
+    pub(super) fn owner_for_test(&self) -> Option<String> {
+        self.0.lock().unwrap().owner.clone()
     }
 
     pub(super) async fn verdict(
         &self,
-        path: &Path,
         request: &VerdictRequest,
     ) -> (Option<Endpoint>, Option<Verdict>) {
         let answered = timeout(DEADLINE, async {
-            let endpoint = self.discover(path).await?;
+            let endpoint = self.endpoint()?;
             let reply = endpoint.call("budget.verdict", request).await?;
             let verdict = serde_json::from_value(reply).ok()?;
             Some((endpoint, verdict))
@@ -156,13 +118,6 @@ impl Transport {
                 (Some(endpoint), Some(verdict))
             }
             None => {
-                if state
-                    .cached
-                    .as_ref()
-                    .is_some_and(|(_, endpoint)| endpoint.is_some())
-                {
-                    state.cached = None;
-                }
                 if !std::mem::replace(&mut state.outage, true) {
                     crate::warn_operator("[striatum] WARN: budget/v1 owner unavailable; proceeding without a spending verdict".into());
                 }

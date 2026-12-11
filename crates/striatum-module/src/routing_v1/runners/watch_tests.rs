@@ -373,16 +373,32 @@ async fn catalog_sdk_preserves_stopped_state_for_catalog_readers() {
     );
     rig.ready().await;
     let shared = rig.harness.credentials();
-    let credentials = shared.lock().unwrap();
-    assert!(credentials
-        .catalog_enrolled_runners
-        .contains_key(fixture::RUNNER_ONE));
-    assert!(
-        !credentials
+    let budget = {
+        let credentials = shared.lock().unwrap();
+        assert!(credentials
             .catalog_enrolled_runners
-            .contains_key(STOPPED_CATALOG_OWNER),
-        "the stopped entry must not enroll a runner"
+            .contains_key(fixture::RUNNER_ONE));
+        assert!(
+            !credentials
+                .catalog_enrolled_runners
+                .contains_key(STOPPED_CATALOG_OWNER),
+            "the stopped entry must not enroll a runner"
+        );
+        credentials.spend_budget.clone()
+    };
+    assert_eq!(
+        budget.owner_for_test().as_deref(),
+        Some(fixture::RUNNER_ONE),
+        "the stopped entry must not own budget/v1"
     );
+    *rig.state.modules_override.lock().unwrap() = Some(json!([stopped]));
+    rig.push(vec![3]);
+    until(
+        || budget.owner_for_test().is_none(),
+        Duration::from_secs(3),
+        "catalog withdrawal did not clear the budget owner",
+    )
+    .await;
 }
 
 #[tokio::test]

@@ -1045,11 +1045,13 @@ pub(crate) async fn refresh_loop(
     use subc_client_rs::{ConsumerOptions, SubcConsumer};
     let mut cache = DescribeCache::default();
     let mut classifiers = super::classifier::DescribeCache::default();
-    let wake = credentials
-        .lock()
-        .expect("credentials lock")
-        .runner_catalog_wake
-        .clone();
+    let (wake, budget) = {
+        let credentials = credentials.lock().expect("credentials lock");
+        (
+            credentials.runner_catalog_wake.clone(),
+            credentials.spend_budget.clone(),
+        )
+    };
     let mut backoff = WATCH_RETRY_MIN;
     loop {
         let connected = tokio::time::timeout(
@@ -1058,6 +1060,7 @@ pub(crate) async fn refresh_loop(
         )
         .await;
         if let Ok(Ok(consumer)) = connected {
+            let consumer = Arc::new(consumer);
             let (updates, mut changes) = tokio::sync::watch::channel(CatalogWatchState::default());
             let watch = watch_catalog(&consumer, &updates);
             let refresh = async {
@@ -1104,6 +1107,8 @@ pub(crate) async fn refresh_loop(
                 // Finish publication before replacing a closed watch's consumer.
                 _ = &mut watch => refresh.await,
             }
+            // Budget calls share this consumer only until discovery replaces it.
+            budget.clear_consumer();
             if updates.borrow().revision != 0 {
                 backoff = WATCH_RETRY_MIN;
             }
@@ -1214,7 +1219,7 @@ struct DescribeRetry {
 }
 
 struct Discovery<'a> {
-    consumer: &'a subc_client_rs::SubcConsumer,
+    consumer: &'a Arc<subc_client_rs::SubcConsumer>,
     connection_file: &'a std::path::Path,
     credentials: &'a crate::SharedBrocaCredentials,
     config_path: &'a std::path::Path,
@@ -1256,6 +1261,9 @@ impl Discovery<'_> {
             .lock()
             .map(|mut credentials| {
                 let now = crate::now_ms() as i64;
+                credentials
+                    .spend_budget
+                    .replace_catalog(&modules, self.consumer);
                 let tiers = self
                     .cache
                     .catalog(&modules, &policies, &mut credentials, now);
