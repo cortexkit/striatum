@@ -103,12 +103,18 @@ impl Provider {
                         connections.spawn(async move {
                             authenticate_server(&mut stream, &key, &daemon, "0.40.0", Duration::from_secs(2))
                                 .await.unwrap();
+                            let mut route_epoch = 2;
                             while let Ok(Some(frame)) = crate::test_daemon::read_application_frame(&mut stream).await {
-                                if frame.header.ty == FrameType::Goodbye {
-                                    break;
-                                }
-                                if frame.header.ty != FrameType::Request {
-                                    continue;
+                                match frame.header.ty {
+                                    FrameType::Goodbye if frame.header.channel == 0 => break,
+                                    // A timed-out call may retire its route without closing the daemon connection.
+                                    FrameType::Goodbye => continue,
+                                    FrameType::Ping if frame.header.channel == 0 => {
+                                        send_reply_bytes(&mut stream, &frame, FrameType::Pong, frame.body.clone()).await;
+                                        continue;
+                                    }
+                                    FrameType::Request => {}
+                                    _ => continue,
                                 }
                                 let body: Value = serde_json::from_slice(&frame.body).unwrap();
                                 match body["op"].as_str() {
@@ -116,13 +122,15 @@ impl Provider {
                                         assert_eq!(body["target"]["module_id"], BUDGET_MODULE, "{body}");
                                         assert_eq!(body["identity"]["harness"], DEFAULT_MODULE_ID, "{body}");
                                         assert_eq!(body["identity"]["session"], "spending-limit", "{body}");
+                                        route_epoch += 1;
                                         respond(&mut stream, &frame, json!({
-                                            "op":"route.open","route_channel":7,"route_epoch":3
+                                            "op":"route.open","route_channel":7,"route_epoch":route_epoch
                                         })).await;
                                     }
                                     Some("route.close") => respond(&mut stream, &frame, json!({"op":"route.close"})).await,
                                     _ => {
                                         assert_eq!(frame.header.channel, 7);
+                                        assert_eq!(frame.header.epoch, route_epoch);
                                         if body["method"] == "spend.limits.status" {
                                             warm_captured.lock().unwrap().push(body);
                                             respond(&mut stream, &frame, json!({"result":{}})).await;
@@ -181,6 +189,21 @@ impl Provider {
             consumer,
             task,
         }
+    }
+
+    async fn expire_verdict(&self) {
+        self.received.notified().await;
+        // A pending blocking task prevents Tokio from advancing past the verdict deadline
+        // while the fake daemon and client are waiting on real socket I/O.
+        let (resume, paused) = tokio::sync::oneshot::channel::<()>();
+        let keep_clock_paused = tokio::task::spawn_blocking(move || {
+            let _ = paused.blocking_recv();
+        });
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_millis(300)).await;
+        tokio::time::resume();
+        drop(resume);
+        keep_clock_paused.await.unwrap();
     }
 }
 
@@ -597,12 +620,10 @@ async fn non_answering_budget_owner_proceeds_at_the_deadline_and_logs_recovery()
     )
     .await;
     let params = request("fixture-timeout");
-    let ((ty, answer), ()) = tokio::join!(runner.call("route.account_for", &params), async {
-        owner.received.notified().await;
-        tokio::time::pause();
-        tokio::time::advance(Duration::from_millis(300)).await;
-        tokio::time::resume();
-    });
+    let ((ty, answer), ()) = tokio::join!(
+        runner.call("route.account_for", &params),
+        owner.expire_verdict(),
+    );
     assert_eq!(ty, FrameType::Response, "{answer}");
     assert!(answer["result"].get("budget_hold").is_none());
     let warnings = crate::logging::take_operator_warnings();

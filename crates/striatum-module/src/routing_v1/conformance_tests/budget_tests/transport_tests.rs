@@ -60,12 +60,10 @@ async fn timed_out_verdict_warns_with_reason_and_warms_again() {
     .await;
     wait_for_warm_ups(&owner, 1).await;
     let params = request("fixture-warm-after-timeout");
-    let ((ty, answer), ()) = tokio::join!(runner.call("route.account_for", &params), async {
-        owner.received.notified().await;
-        tokio::time::pause();
-        tokio::time::advance(Duration::from_millis(300)).await;
-        tokio::time::resume();
-    });
+    let ((ty, answer), ()) = tokio::join!(
+        runner.call("route.account_for", &params),
+        owner.expire_verdict(),
+    );
     assert_eq!(ty, FrameType::Response, "{answer}");
     assert!(answer["result"].get("budget_hold").is_none());
     assert_owner_warning("timed_out");
