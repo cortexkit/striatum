@@ -162,6 +162,7 @@ impl Handler {
                     &handler.config_path,
                     &crate::config_overrides::live_config(&handler.config_path),
                     None,
+                    None,
                 ) {
                     crate::account_selection::OpReply::Result(value) => Ok(value),
                     crate::account_selection::OpReply::Error { code, .. } => Err(code),

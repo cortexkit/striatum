@@ -369,6 +369,17 @@ pub(crate) fn handle_with_call(
     ctx: &Ctx<'_>,
     call: Option<call_log::AccountCall>,
 ) -> OpReply {
+    handle_with_budget(method, body, principal, ctx, call, None)
+}
+
+pub(crate) fn handle_with_budget(
+    method: &str,
+    body: &[u8],
+    principal: &str,
+    ctx: &Ctx<'_>,
+    call: Option<call_log::AccountCall>,
+    budget: Option<crate::routing_v1::budget::Pass>,
+) -> OpReply {
     checking("account_selection_enabled");
     // This query bypasses the serving transactions and answers even while
     // serving is off. A warming check never reserves or charges quota.
@@ -391,7 +402,7 @@ pub(crate) fn handle_with_call(
         Err(reply) => return reply,
     };
     match method {
-        ACCOUNT_FOR_OP => account_for(&params, principal, ctx, call),
+        ACCOUNT_FOR_OP => account_for(&params, principal, ctx, call, budget),
         ACCOUNT_OBSERVE_OP => observe(&params, principal, ctx),
         ACCOUNT_RELEASE_OP => release(&params, principal, ctx),
         other => OpReply::error("unknown_method", format!("unknown method '{other}'")),

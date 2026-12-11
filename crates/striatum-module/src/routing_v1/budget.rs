@@ -6,6 +6,7 @@ mod key_tests;
 mod transport;
 
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use cortexkit_role_budget::{Kind, SpendLimitReached, Verdict, VerdictRequest};
@@ -17,11 +18,58 @@ use sha2::{Digest, Sha256};
 use striatum_core::ModelFact;
 
 use super::accounts::AdmissionError;
-use super::{Caller, Deps};
+use super::Caller;
+use crate::account_selection::OpReply;
 use crate::route_transport::AttributedAgent;
 
 type Key = (String, String);
 type Flight = tokio::sync::Mutex<()>;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Surface {
+    RoutingV1,
+    CallerBearing,
+    Continuation,
+}
+
+pub(crate) trait AllocationReply {
+    fn refused(refusal: Refusal) -> Self;
+    fn is_error(&self) -> bool;
+    fn placed(&self, continuation: bool) -> bool;
+}
+
+impl AllocationReply for Result<Value, Refusal> {
+    fn refused(refusal: Refusal) -> Self {
+        Err(refusal)
+    }
+
+    fn is_error(&self) -> bool {
+        self.is_err()
+    }
+
+    fn placed(&self, continuation: bool) -> bool {
+        self.as_ref()
+            .is_ok_and(|value| !continuation || value["kind"] == "offer")
+    }
+}
+
+impl AllocationReply for OpReply {
+    fn refused(refusal: Refusal) -> Self {
+        Self::typed(
+            refusal.code.as_str(),
+            refusal.message,
+            json!(refusal.detail),
+        )
+    }
+
+    fn is_error(&self) -> bool {
+        matches!(self, Self::Error { .. })
+    }
+
+    fn placed(&self, _: bool) -> bool {
+        matches!(self, Self::Result(_))
+    }
+}
 
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Budget(Arc<Mutex<State>>, transport::Transport);
@@ -58,15 +106,16 @@ pub(crate) struct Pass {
 #[derive(Clone, Debug)]
 enum Phase {
     Propose {
-        output: Arc<OnceLock<Proposal>>,
+        output: Arc<Mutex<Option<Proposal>>>,
         admission_body: Arc<OnceLock<String>>,
         standing: Option<Proposal>,
+        paid_credits: Arc<AtomicBool>,
     },
     Commit {
         proposal: Proposal,
         hold: Option<BudgetHold>,
         estimate: Estimate,
-        changed: Arc<OnceLock<()>>,
+        changed: Arc<AtomicBool>,
     },
     Hold(SpendLimitReached),
 }
@@ -128,10 +177,16 @@ fn continuation_budget_key(run: &str, paid_moves: u64) -> String {
 }
 
 impl Pass {
+    pub(crate) fn note_paid_credits(&self, uses_paid_credits: bool) {
+        if let Phase::Propose { paid_credits, .. } = &self.phase {
+            paid_credits.store(uses_paid_credits, Ordering::Relaxed);
+        }
+    }
+
     pub(crate) fn rolled_back(&self) -> bool {
         match &self.phase {
-            Phase::Propose { output, .. } => output.get().is_some(),
-            Phase::Commit { changed, .. } => changed.get().is_some(),
+            Phase::Propose { output, .. } => output.lock().unwrap().is_some(),
+            Phase::Commit { changed, .. } => changed.load(Ordering::Relaxed),
             Phase::Hold(_) => false,
         }
     }
@@ -141,6 +196,7 @@ impl Pass {
             output,
             admission_body,
             standing,
+            ..
         } = &self.phase
         else {
             return None;
@@ -152,7 +208,7 @@ impl Pass {
             // A paused admission asks the card's original question even when
             // the roster no longer has a suitable login. An allow still has
             // to pass the allocator again before any spend can start.
-            let _ = output.set(prior.clone());
+            *output.lock().unwrap() = Some(prior.clone());
             return Some(moved());
         }
         let _ = admission_body.set(body.to_owned());
@@ -205,16 +261,17 @@ impl Pass {
             Phase::Propose {
                 output,
                 admission_body,
+                paid_credits,
                 ..
             } => {
                 let metered = account["method"]
                     .as_str()
                     .is_some_and(striatum_core::billing::is_api_metered_auth_method);
-                if !metered && result["reason"]["code"] != "paid_credits" {
+                if !metered && !paid_credits.load(Ordering::Relaxed) {
                     return Ok(());
                 }
                 let (fact, input_tokens) = price_inputs();
-                let _ = output.set(Proposal {
+                *output.lock().unwrap() = Some(Proposal {
                     decision_id: self.decision_id.clone(),
                     credential_id: credential_id.into(),
                     account_id: account_id.into(),
@@ -229,13 +286,13 @@ impl Pass {
             Phase::Commit {
                 proposal, changed, ..
             } => {
-                if credential_id == proposal.credential_id
+                let matches_proposal = credential_id == proposal.credential_id
                     && account_id == proposal.account_id
-                    && fingerprint == proposal.fingerprint
-                {
+                    && fingerprint == proposal.fingerprint;
+                changed.store(!matches_proposal, Ordering::Relaxed);
+                if matches_proposal {
                     Ok(())
                 } else {
-                    let _ = changed.set(());
                     Err(AdmissionError::Budget)
                 }
             }
@@ -245,16 +302,27 @@ impl Pass {
 }
 
 impl Budget {
-    pub(crate) async fn admit(
+    pub(crate) fn for_connection(
+        credentials: &crate::SharedBrocaCredentials,
+    ) -> Option<(Self, std::path::PathBuf)> {
+        let credentials = credentials.lock().ok()?;
+        Some((
+            credentials.spend_budget.clone(),
+            credentials.connection_file_path.clone()?,
+        ))
+    }
+
+    pub(crate) async fn admit<R: AllocationReply>(
         &self,
         path: &std::path::Path,
         key: Key,
-        continuation: bool,
+        surface: Surface,
         original: Key,
         caller: &Caller,
-        deps: &Deps<'_>,
-        allocate: impl Fn(Pass) -> Result<Value, Refusal>,
-    ) -> Result<Value, Refusal> {
+        store: &striatum_store::SqliteRouteStateStore,
+        allocate: impl Fn(Pass) -> R,
+    ) -> R {
+        let continuation = surface == Surface::Continuation;
         let flight = {
             let mut state = self.0.lock().unwrap();
             state.flights.retain(|_, flight| flight.strong_count() != 0);
@@ -290,7 +358,7 @@ impl Budget {
                 state.holds.get(&original).cloned(),
             )
         };
-        let candidate = Arc::new(OnceLock::new());
+        let candidate = Arc::new(Mutex::new(None));
         let pass = Pass {
             decision_id: previous.as_ref().map_or_else(
                 || crate::account_selection::new_id("acd"),
@@ -303,18 +371,24 @@ impl Budget {
                     .as_ref()
                     .filter(|_| !continuation)
                     .map(|prior| prior.proposal.clone()),
+                paid_credits: Arc::default(),
             },
         };
         let reply = allocate(pass);
-        let Some(mut proposal) = candidate.get().cloned().filter(|_| reply.is_err()) else {
+        let Some(mut proposal) = candidate
+            .lock()
+            .unwrap()
+            .take()
+            .filter(|_| reply.is_error())
+        else {
             return reply;
         };
         let (request, estimate) = if let Some(prior) = previous {
             if !continuation && prior.proposal.fingerprint != proposal.fingerprint {
-                return Err(admission_conflict());
+                return R::refused(admission_conflict());
             }
             if prior.limit.card_id.is_none() {
-                return Err(refusal(&prior.limit));
+                return R::refused(refusal(&prior.limit));
             }
             // Ask the card's original question, even if a different login has
             // become the best placement since the card was opened.
@@ -326,7 +400,7 @@ impl Budget {
             }
             (prior.request, prior.estimate)
         } else {
-            let estimate = self.estimate(&proposal, deps);
+            let estimate = self.estimate(&proposal, store);
             // Budget matches priced spend to the original run id. Under
             // budget/v1's repeat rule, a no-hold allow is checked again, but
             // an allow that placed a hold (even if we timed out) replays it.
@@ -335,12 +409,21 @@ impl Budget {
             } else {
                 original.1.clone()
             };
+            if request_id.is_empty()
+                || request_id.len() > 128
+                || !request_id.bytes().all(|byte| (0x21..=0x7e).contains(&byte))
+            {
+                return R::refused(Refusal::invalid_request(
+                    "admission_id",
+                    "a spending admission id must be 1–128 printable ASCII bytes",
+                ));
+            }
             let mut request = VerdictRequest::new(request_id, Kind::Model, estimate.nanos);
             request.decision_id = Some(
-                if continuation {
-                    &proposal.decision_id
-                } else {
+                if surface == Surface::RoutingV1 {
                     proposal.select_id.as_ref().unwrap_or(&proposal.decision_id)
+                } else {
+                    &proposal.decision_id
                 }
                 .clone(),
             );
@@ -398,7 +481,7 @@ impl Budget {
                     limit,
                 },
             );
-            return Err(answer);
+            return R::refused(answer);
         }
         let hold = match verdict {
             Some(Verdict::Allow {
@@ -407,7 +490,7 @@ impl Budget {
             }) => Some(BudgetHold::new(id, expires)),
             _ => None,
         };
-        let changed = Arc::new(OnceLock::new());
+        let changed = Arc::new(AtomicBool::new(false));
         let answer = allocate(Pass {
             decision_id: proposal.decision_id.clone(),
             phase: Phase::Commit {
@@ -417,11 +500,7 @@ impl Budget {
                 changed: changed.clone(),
             },
         });
-        if changed.get().is_some()
-            || !answer
-                .as_ref()
-                .is_ok_and(|value| !continuation || value["kind"] == "offer")
-        {
+        if !answer.placed(continuation) {
             if let (Some(endpoint), Some(hold)) = (endpoint, &hold) {
                 // Releasing an extension of the still-running original hold
                 // would close that hold, not just undo this continuation.
@@ -431,8 +510,8 @@ impl Budget {
             }
             // A new credential cannot reuse this verdict's request id safely:
             // the owner may replay the first credential's verdict after release.
-            return if changed.get().is_some() {
-                Err(moved())
+            return if changed.load(Ordering::Relaxed) {
+                R::refused(moved())
             } else {
                 answer
             };
@@ -445,7 +524,9 @@ impl Budget {
         if let Some(hold) = hold {
             let paid_moves = existing_hold
                 .filter(|_| continuation)
-                .map_or(0, |run| run.paid_moves.saturating_add(1));
+                .map_or(u64::from(continuation), |run| {
+                    run.paid_moves.saturating_add(1)
+                });
             state.holds.insert(original, RunHold { hold, paid_moves });
         } else if continuation {
             if let Some(run) = state.holds.get_mut(&original) {

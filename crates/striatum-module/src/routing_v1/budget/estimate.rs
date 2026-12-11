@@ -3,7 +3,7 @@ use striatum_core::package_ceiling::{
     BROCA_UNKNOWN_OUTPUT_FALLBACK_TOKENS, PACKAGE_OUTPUT_RESERVE_TOKENS,
 };
 
-use super::{Budget, Deps, Estimate, Proposal};
+use super::{Budget, Estimate, Proposal};
 
 const MAX_NANOS: u64 = (1 << 53) - 1;
 
@@ -14,11 +14,15 @@ fn nanos(dollars: f64) -> u64 {
 }
 
 impl Budget {
-    pub(super) fn estimate(&self, proposal: &Proposal, deps: &Deps<'_>) -> Estimate {
+    pub(super) fn estimate(
+        &self,
+        proposal: &Proposal,
+        store: &striatum_store::SqliteRouteStateStore,
+    ) -> Estimate {
         if let Some(price) = proposal
             .select_id
             .as_ref()
-            .and_then(|id| deps.store.v1_selection_json(id).ok().flatten())
+            .and_then(|id| store.v1_selection_json(id).ok().flatten())
             .and_then(|bytes| serde_json::from_str::<SelectAnswer>(&bytes).ok())
             .and_then(|answer| answer.price)
             .and_then(|price| price.estimated_task_usd)
@@ -65,7 +69,7 @@ impl Budget {
             }))
             .filter(|rate| rate.is_finite() && *rate > 0.0)
             .reduce(f64::max);
-        if input_rate.is_none() || output_rate.is_none() {
+        if input_rate.is_none() && output_rate.is_none() {
             let route = fact.map_or_else(
                 || ("unknown".into(), "unknown".into()),
                 |fact| (fact.provider_id.clone(), fact.model_id.clone()),

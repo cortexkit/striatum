@@ -722,17 +722,48 @@ pub(super) async fn handle_legacy_request(
             )
             .with_attributed_agent(caller)
         });
-        let reply = answer_legacy_account(
-            &envelope.method,
-            &frame.body,
-            &request["params"],
-            principal,
-            store,
-            broca_credentials,
-            operator_config_path,
-            &live_config,
-            call.clone(),
-        );
+        let params = &request["params"];
+        let answer = |pass| {
+            answer_legacy_account(
+                &envelope.method,
+                &frame.body,
+                params,
+                principal,
+                store,
+                broca_credentials,
+                operator_config_path,
+                &live_config,
+                call.clone(),
+                pass,
+            )
+        };
+        let reply = if envelope.method == account_selection::ACCOUNT_FOR_OP
+            && params["mode"].as_str().is_none_or(|mode| mode == "admit")
+        {
+            use routing_v1::budget::{Budget, Surface};
+            match (
+                Budget::for_connection(broca_credentials),
+                params["admission_id"].as_str(),
+            ) {
+                (Some((budget, path)), Some(id)) => {
+                    let key = (principal.to_owned(), id.to_owned());
+                    budget
+                        .admit(
+                            &path,
+                            key.clone(),
+                            Surface::CallerBearing,
+                            key,
+                            caller,
+                            store,
+                            |pass| answer(Some(pass)),
+                        )
+                        .await
+                }
+                _ => answer(None),
+            }
+        } else {
+            answer(None)
+        };
         if let Some(call) = call {
             call.finish();
         }
@@ -1889,6 +1920,7 @@ pub(crate) fn answer_legacy_account(
     operator_config_path: &std::path::Path,
     live_config: &config_overrides::LiveConfig,
     call: Option<account_selection::call_log::AccountCall>,
+    budget: Option<routing_v1::budget::Pass>,
 ) -> account_selection::OpReply {
     if method == account_selection::ACCOUNT_OBSERVE_OP
         && params["caller"]["runner"].as_str().is_some_and(|runner| {
@@ -1901,50 +1933,61 @@ pub(crate) fn answer_legacy_account(
             detail: None,
         };
     }
-    crate::account_refusal_log::record(method, principal, params, || {
-        if method == account_selection::ACCOUNT_FOR_OP
-            && live_config.account_flags().enabled
-            && !crate::broca_credentials::wait_for_first_listing(broca_credentials)
-        {
-            return crate::broca_credentials::listing_not_ready(params);
-        }
-        let policy = striatum_core::accounts::AllocatorPolicy {
-            model_pools: live_config.quota_model_pools_ref().to_vec(),
-            ..Default::default()
-        };
-        // The contract has no `store_error` or `internal_error` for
-        // `route.account_for`; a context that cannot load is transient
-        // unavailability, not a transport failure.
-        let classes = match account_selection::ClassContext::load(
-            store,
-            broca_credentials,
-            config_overrides::live_config(operator_config_path),
-            ACCOUNT_QUOTA.get(),
-            account_selection::now_ms(),
-        ) {
-            Ok(classes) => classes,
-            Err(error) => {
-                let reply = account_selection::OpReply::Error {
-                    code: "account_selection_unavailable".to_string(),
-                    message: format!("routing could not load account context: {error}"),
-                    detail: Some(json!({
-                        "code": "account_selection_unavailable",
-                        "retry_after_s": null,
-                        "decision_id": null,
-                        "exclusions": [],
-                    })),
-                };
-                return reply;
+    let budget_trace = budget.clone();
+    crate::account_refusal_log::record_if(
+        method,
+        principal,
+        params,
+        || {
+            if method == account_selection::ACCOUNT_FOR_OP
+                && live_config.account_flags().enabled
+                && !crate::broca_credentials::wait_for_first_listing(broca_credentials)
+            {
+                return crate::broca_credentials::listing_not_ready(params);
             }
-        };
-        let ctx = account_selection::Ctx {
-            store: store.as_ref(),
-            accounts: ACCOUNT_QUOTA.get(),
-            flags: live_config.account_flags(),
-            policy: &policy,
-            now_ms: account_selection::now_ms(),
-            classes: Some(classes),
-        };
-        account_selection::handle_with_call(method, body, principal, &ctx, call)
-    })
+            let policy = striatum_core::accounts::AllocatorPolicy {
+                model_pools: live_config.quota_model_pools_ref().to_vec(),
+                ..Default::default()
+            };
+            // The contract has no `store_error` or `internal_error` for
+            // `route.account_for`; a context that cannot load is transient
+            // unavailability, not a transport failure.
+            let classes = match account_selection::ClassContext::load(
+                store,
+                broca_credentials,
+                config_overrides::live_config(operator_config_path),
+                ACCOUNT_QUOTA.get(),
+                account_selection::now_ms(),
+            ) {
+                Ok(classes) => classes,
+                Err(error) => {
+                    let reply = account_selection::OpReply::Error {
+                        code: "account_selection_unavailable".to_string(),
+                        message: format!("routing could not load account context: {error}"),
+                        detail: Some(json!({
+                            "code": "account_selection_unavailable",
+                            "retry_after_s": null,
+                            "decision_id": null,
+                            "exclusions": [],
+                        })),
+                    };
+                    return reply;
+                }
+            };
+            let ctx = account_selection::Ctx {
+                store: store.as_ref(),
+                accounts: ACCOUNT_QUOTA.get(),
+                flags: live_config.account_flags(),
+                policy: &policy,
+                now_ms: account_selection::now_ms(),
+                classes: Some(classes),
+            };
+            if budget.is_some() {
+                account_selection::handle_with_budget(method, body, principal, &ctx, call, budget)
+            } else {
+                account_selection::handle_with_call(method, body, principal, &ctx, call)
+            }
+        },
+        || !budget_trace.as_ref().is_some_and(|pass| pass.rolled_back()),
+    )
 }
