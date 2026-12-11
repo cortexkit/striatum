@@ -720,6 +720,7 @@ pub(super) async fn handle_legacy_request(
                 credentials.as_deref(),
                 store,
             )
+            .with_attributed_agent(caller)
         });
         let reply = answer_legacy_account(
             &envelope.method,
