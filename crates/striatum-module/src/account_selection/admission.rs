@@ -773,6 +773,7 @@ pub(super) fn account_for(
     principal: &str,
     ctx: &Ctx<'_>,
     call: Option<call_log::AccountCall>,
+    budget: Option<crate::routing_v1::budget::Pass>,
 ) -> OpReply {
     checking("account_for_parse");
     let mut parsed = match parse_account_for(params) {
@@ -780,6 +781,13 @@ pub(super) fn account_for(
         Err(reply) => return reply,
     };
     parsed.call = call;
+    if let Some(refusal) = budget
+        .as_ref()
+        .and_then(|pass| pass.admission_body(&fingerprint(&parsed)))
+    {
+        return <OpReply as crate::routing_v1::budget::AllocationReply>::refused(refusal);
+    }
+    parsed.budget = budget;
     // Legacy callers keep their context; admission sets this request's probe
     // owner on its own copy.
     let ctx = Ctx {
@@ -2418,6 +2426,9 @@ pub(super) fn serve_with_pin_diagnostic(
     }
     match &decision.outcome {
         Outcome::Admit(admission) => {
+            if let Some(budget) = &params.budget {
+                budget.note_paid_credits(admission.uses_paid_credits);
+            }
             // Check before inserting the reservation, which would make the
             // conversation look like it already held a slot.
             let taken = gate.slot_taken(

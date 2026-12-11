@@ -250,12 +250,7 @@ pub(super) async fn account_for_with_budget(
     caller: &Caller,
     deps: &Deps<'_>,
 ) -> Result<Value, Refusal> {
-    let budget = deps.broca_credentials.lock().ok().and_then(|credentials| {
-        Some((
-            credentials.spend_budget.clone(),
-            credentials.connection_file_path.clone()?,
-        ))
-    });
+    let budget = super::budget::Budget::for_connection(deps.broca_credentials);
     let continuation = params["mode"] == "continue";
     let authority = account_caller(caller, deps).ok();
     if let (Some((budget, path)), Some(authority), Some(id)) =
@@ -271,8 +266,13 @@ pub(super) async fn account_for_with_budget(
                 authority.admission_key(selection.unwrap_or(id)),
             );
             let original = (principal, id.to_owned());
+            let surface = if continuation {
+                super::budget::Surface::Continuation
+            } else {
+                super::budget::Surface::RoutingV1
+            };
             return budget
-                .admit(&path, key, continuation, original, caller, deps, |pass| {
+                .admit(&path, key, surface, original, caller, deps.store, |pass| {
                     account_for_pass(params, caller, deps, Some(pass))
                 })
                 .await;
@@ -317,10 +317,14 @@ fn account_for_pass(
         head_call_source,
         deps.store,
     );
-    let reply =
-        crate::account_refusal_log::record("route.account_for", &caller.principal, params, || {
-            account_for_inner(params, caller, deps, &call, budget)
-        });
+    let budget_trace = budget.clone();
+    let reply = crate::account_refusal_log::record_if(
+        "route.account_for",
+        &caller.principal,
+        params,
+        || account_for_inner(params, caller, deps, &call, budget),
+        || !budget_trace.as_ref().is_some_and(|pass| pass.rolled_back()),
+    );
     call.finish();
     reply
 }

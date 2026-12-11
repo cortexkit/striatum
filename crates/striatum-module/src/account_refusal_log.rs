@@ -184,6 +184,16 @@ pub(crate) fn record<R: RefusalReply>(
     params: &Value,
     call: impl FnOnce() -> R,
 ) -> R {
+    record_if(op, principal, params, call, || true)
+}
+
+pub(crate) fn record_if<R: RefusalReply>(
+    op: &str,
+    principal: &str,
+    params: &Value,
+    call: impl FnOnce() -> R,
+    should_log: impl FnOnce() -> bool,
+) -> R {
     let previous = TRACE.with(|trace| {
         trace.replace(Some(Trace {
             reason: "account_context",
@@ -192,7 +202,7 @@ pub(crate) fn record<R: RefusalReply>(
     });
     let _guard = TraceGuard(previous);
     let reply = call();
-    if matches!(op, "route.account_for" | "route.account_observe") {
+    if matches!(op, "route.account_for" | "route.account_observe") && should_log() {
         if let Some((code, detail)) = reply.refusal() {
             allocator_refusal(&detail);
             TRACE.with(|trace| {

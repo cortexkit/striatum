@@ -4,6 +4,8 @@ use std::time::Duration;
 use subc_transport::{authenticate_server, write_frame};
 use tokio::net::{TcpListener, TcpStream};
 
+mod caller_bearing_tests;
+
 const BUDGET_MODULE: &str = "fixture-spending-owner";
 const HOLD: &str = "fixture-budget-hold";
 const EXPIRES: u64 = 1_900_000_000_000;
@@ -440,6 +442,12 @@ async fn absent_budget_owner_proceeds_and_warns_once() {
     }
     assert!(owner.calls.lock().unwrap().is_empty());
     let warnings = crate::logging::take_operator_warnings();
+    assert!(
+        warnings
+            .iter()
+            .all(|line| !line.starts_with("routing refused an account call:")),
+        "a rolled-back proposal is not a refusal: {warnings:?}"
+    );
     assert_eq!(
         warnings
             .iter()
