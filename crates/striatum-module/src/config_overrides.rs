@@ -1630,17 +1630,8 @@ fn allocator_policy_from(
                 .and_then(|seconds| seconds.checked_mul(1000))
                 .ok_or("unknown_reset_retry too large")?;
         }
-        if let Some(limit) = source.spend_budget_usd {
-            if !limit.is_finite() || limit <= 0.0 {
-                return Err("spend_budget_usd must be positive".into());
-            }
-            policy.spend_budget = Some(limit);
-        }
         if let Some(enabled) = source.paid_credits {
             policy.paid_credits = enabled;
-        }
-        if let Some(reset) = source.spend_budget_reset_at_ms {
-            policy.spend_budget_reset_at_ms = Some(reset);
         }
     }
     Ok(policy)
@@ -1723,7 +1714,7 @@ mod account_policy_config_tests {
             "accounts":{"max_hold":"90s"},
             "providers":{"synthetic":{"accounts":{"strategy":"hybrid","max_hold":"30s",
                 "soft_quota_remaining_percent":10,"floors":[{"pool":"pool-a","window_minutes":300,"remaining_percent":5}],
-                "spend_budget_usd":20,"spend_budget_reset_at_ms":1800000600000,"paid_credits":true,"unknown_reset_retry":"2h"}}}
+                "paid_credits":true,"unknown_reset_retry":"2h"}}}
         }"#).unwrap();
         let policy = allocator_policy_from(
             &config.accounts,
@@ -1737,7 +1728,6 @@ mod account_policy_config_tests {
         assert_eq!(policy.max_hold_s, 30);
         assert_eq!(policy.unknown_reset_retry_ms, 7_200_000);
         assert_eq!(policy.pool_floors[0].key.name.as_deref(), Some("pool-a"));
-        assert_eq!(policy.spend_budget, Some(20.0));
         assert!(policy.paid_credits);
         for invalid in [
             r#"{"providers":{"p":{"accounts":{"strategy":"random"}}}}"#,

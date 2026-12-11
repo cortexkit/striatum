@@ -34,12 +34,6 @@ pub struct CreditReading {
     pub prepaid: bool,
 }
 
-#[derive(Debug, Clone, PartialEq)]
-pub struct SpendReading {
-    pub used: f64,
-    pub reset_at_ms: Option<EpochMs>,
-}
-
 /// Facts that vary by admission, rather than operator policy. Unknown facts
 /// are left absent; in particular no report fabricates a credit balance.
 #[derive(Debug, Clone, Default)]
@@ -60,7 +54,6 @@ pub struct AllocationContext {
     pub hold_ok: Option<bool>,
     pub parent_account_id: Option<String>,
     pub credits: BTreeMap<String, CreditReading>,
-    pub spend: BTreeMap<String, SpendReading>,
     /// Credit expiry priority keyed by credential, separate from quota and eligibility.
     pub credit_expiry_by_credential: BTreeMap<String, CreditExpiry>,
 }

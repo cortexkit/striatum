@@ -132,7 +132,7 @@ The features are the same on macOS, Linux and Windows. Only file locations diffe
 
 - Subscription quota is used automatically.
 - Credit balances on a subscription account are used automatically only when every usable subscription account for that provider has used up its quota, or is held back by routing's reserve. Turn this off with `/accounts/paid_credits`.
-- Pay-per-use billing (an API key or a gateway billed per token) is used only when a caller names the model, or when you allow it: `pin_only: false` or `subscription: true` on the provider or model, or `metered_fallback: true` on a provider's accounts. Speech engines and classification requests are exceptions; see the known limits below. `/accounts/spend_budget_usd` caps what an account may spend.
+- Pay-per-use billing (an API key or a gateway billed per token) is used only when a caller names the model, or when you allow it: `pin_only: false` or `subscription: true` on the provider or model, or `metered_fallback: true` on a provider's accounts. Speech engines and classification requests are exceptions; see the known limits below. Set per-sign-in spending limits on the Spending page.
 
 **What it stores.** Routing keeps two SQLite files in its data folder (see [Features](#features) for the folder on each platform):
 
@@ -211,14 +211,6 @@ Allow runs to draw on credits held on a subscription account once every usable s
 ### `/accounts/soft_quota_remaining_percent`
 
 Prefer accounts with at least this percentage of quota remaining, from 0 to 100. Default: none.
-
-### `/accounts/spend_budget_reset_at_ms`
-
-When the account spending limit resets, as milliseconds since the Unix epoch. Default: none, so the limit never resets on a schedule.
-
-### `/accounts/spend_budget_usd`
-
-Maximum account spending in US dollars, as a positive amount. Default: none, so there is no spending limit.
 
 ### `/accounts/strategy`
 
@@ -730,14 +722,6 @@ Allow this provider's runs to draw on subscription account credits, as for `/acc
 ### `/providers/accounts/soft_quota_remaining_percent`
 
 Prefer this provider's accounts with at least this percentage of quota remaining, from 0 to 100. Omit it to use the `/accounts` value.
-
-### `/providers/accounts/spend_budget_reset_at_ms`
-
-When this provider's account spending limit resets, as milliseconds since the Unix epoch. Omit it to use the `/accounts` value.
-
-### `/providers/accounts/spend_budget_usd`
-
-Maximum spending in US dollars for this provider's accounts, as a positive amount. Omit it to use the `/accounts` value.
 
 ### `/providers/accounts/strategy`
 

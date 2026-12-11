@@ -688,28 +688,6 @@
           "x-ck-level": "expert",
           "x-ck-required": false
         },
-        "spend_budget_reset_at_ms": {
-          "description": "Schedule when the account spending limit resets.",
-          "title": "Spending limit reset (Unix milliseconds)",
-          "type": "integer",
-          "x-ck-apply": "live",
-          "x-ck-layers": [
-            "user"
-          ],
-          "x-ck-level": "expert",
-          "x-ck-required": false
-        },
-        "spend_budget_usd": {
-          "description": "Set a positive spending limit in US dollars for the account.",
-          "title": "Spending limit (USD)",
-          "type": "number",
-          "x-ck-apply": "live",
-          "x-ck-layers": [
-            "user"
-          ],
-          "x-ck-level": "simple",
-          "x-ck-required": false
-        },
         "strategy": {
           "default": "sticky",
           "description": "How to choose among available accounts: `sticky`, `round_robin`, `hybrid`, or `ordered`.",
@@ -1284,26 +1262,6 @@
         "soft_quota_remaining_percent": {
           "description": "Prefer accounts with at least this percentage of quota remaining, from 0 to 100.",
           "title": "Preferred remaining quota (%)",
-          "type": "number",
-          "x-ck-apply": "live",
-          "x-ck-layers": [
-            "user"
-          ],
-          "x-ck-required": false
-        },
-        "spend_budget_reset_at_ms": {
-          "description": "Schedule when the account spending limit resets.",
-          "title": "Spending limit reset (Unix milliseconds)",
-          "type": "integer",
-          "x-ck-apply": "live",
-          "x-ck-layers": [
-            "user"
-          ],
-          "x-ck-required": false
-        },
-        "spend_budget_usd": {
-          "description": "Set a positive spending limit in US dollars for the account.",
-          "title": "Spending limit (USD)",
           "type": "number",
           "x-ck-apply": "live",
           "x-ck-layers": [

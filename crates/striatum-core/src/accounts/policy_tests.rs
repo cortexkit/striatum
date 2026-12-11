@@ -271,33 +271,6 @@ fn credential_probe_preserves_the_paid_credits_classification() {
         .is_none());
 }
 
-#[test]
-fn spend_budget_has_its_own_reset() {
-    let mut state = state(&["a"]);
-    state.policy.spend_budget = Some(10.0);
-    let mut inputs = AllocationContext::default();
-    inputs.spend.insert(
-        "a".into(),
-        SpendReading {
-            used: 10.0,
-            reset_at_ms: Some(NOW + 60_000),
-        },
-    );
-    assert!(matches!(
-        decide_with_context(&request(), &state, NOW, &inputs).outcome,
-        Outcome::Hold(_)
-    ));
-    assert_eq!(
-        chosen(decide_with_context(
-            &request(),
-            &state,
-            NOW + 60_001,
-            &inputs
-        )),
-        "a"
-    );
-}
-
 /// A seven-day reading at `used` percent, resetting long after `NOW`.
 fn weekly(used: f64) -> QuotaReading {
     let window = QuotaWindow {
@@ -493,8 +466,8 @@ fn soft_quota_exempts_one_account_and_floors_match_the_pool_key() {
 
 /// Paid credits switch on once every account that could serve this request is
 /// out of free quota. An account the request can't use at all (the runner did
-/// not offer it, its credential is excluded for this principal, it is over its
-/// spend budget, or the concurrency cap already took its credentials away) has
+/// not offer it, its credential is excluded for this principal, or the
+/// concurrency cap already took its credentials away) has
 /// no free quota to offer, so it must not keep credits switched off for a
 /// usable account.
 #[test]
@@ -544,21 +517,6 @@ fn an_unusable_sibling_does_not_switch_off_paid_credits() {
     on_credits(
         decide_with_context(&request(), &excluded, NOW, &inputs),
         "sibling excluded for this principal",
-    );
-
-    let mut budget = base();
-    budget.policy.spend_budget = Some(10.0);
-    let mut over_budget = inputs.clone();
-    over_budget.spend.insert(
-        "b".into(),
-        SpendReading {
-            used: 10.0,
-            reset_at_ms: Some(NOW + 60_000),
-        },
-    );
-    on_credits(
-        decide_with_context(&request(), &budget, NOW, &over_budget),
-        "sibling over its spend budget",
     );
 
     let mut capped = base();

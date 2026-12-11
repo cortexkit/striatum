@@ -454,12 +454,6 @@ pub struct ProviderAccountsPolicy {
     /// Wait this long before retrying an account with an unknown quota reset time.
     #[schemars(title = "Retry delay when reset time is unknown")]
     pub unknown_reset_retry: Option<AccountDuration>,
-    /// Set a positive spending limit in US dollars for the account.
-    #[schemars(title = "Spending limit (USD)")]
-    pub spend_budget_usd: Option<f64>,
-    /// Schedule when the account spending limit resets.
-    #[schemars(title = "Spending limit reset (Unix milliseconds)")]
-    pub spend_budget_reset_at_ms: Option<i64>,
     /// Allow calls to draw on the account's paid credits.
     #[schemars(title = "Allow paid credits")]
     pub paid_credits: Option<bool>,

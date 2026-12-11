@@ -171,7 +171,7 @@ fn old_allocation(
                         .and_then(account_quota::parse_rfc3339_ms)
                 })
             {
-                add_spend_inputs(&mut result, account, &reading.entry);
+                add_credit_inputs(&mut result, account, &reading.entry);
             }
         }
     }

@@ -385,7 +385,7 @@ async fn catalog_sdk_preserves_stopped_state_for_catalog_readers() {
                 .contains_key(STOPPED_CATALOG_OWNER),
             "the stopped entry must not enroll a runner"
         );
-        credentials.spend_budget.clone()
+        credentials.spending_tracker.clone()
     };
     assert_eq!(
         budget.owner_for_test().as_deref(),
