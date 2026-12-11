@@ -285,7 +285,17 @@ impl QuotaRefreshWarnings {
                 withheld.iter().cloned().collect::<Vec<_>>().join(", ")
             ));
         }
-        self.providers_walled_with_funds = currently_walled;
+        // A refresh can name only some providers (bus deliveries carry one at a
+        // time), and an entry without spend pools says nothing about walls.
+        // Only providers with reported pools change state; the rest keep theirs.
+        let refreshed: BTreeSet<&str> = fresh
+            .iter()
+            .filter(|entry| !entry.spend.is_empty())
+            .map(|entry| entry.provider.as_str())
+            .collect();
+        self.providers_walled_with_funds
+            .retain(|provider| !refreshed.contains(provider.as_str()));
+        self.providers_walled_with_funds.extend(currently_walled);
         warnings
     }
 }

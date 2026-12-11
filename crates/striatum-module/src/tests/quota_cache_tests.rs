@@ -133,6 +133,41 @@ fn walled_with_funds_warning_logs_once_until_the_shape_clears() {
     assert!(emitted[3].contains("provider openai walled"));
 }
 
+// Bus deliveries carry one provider at a time. A refresh that doesn't mention a
+// walled provider says nothing about it, so its next identical wall stays quiet.
+#[test]
+fn walled_with_funds_warning_survives_refreshes_that_omit_the_provider() {
+    let reading = |provider: &str, grant_minor| {
+        usage(json!({
+            "provider": provider,
+            "spend": [
+                {"id": "grant", "label": "Granted balance", "funding": "granted",
+                 "remaining": {"minor": grant_minor, "exponent": 2, "unit": "USD"}, "basis": "reported"},
+                {"id": "purchased", "label": "Purchased credits", "funding": "purchased",
+                 "remaining": {"minor": 250, "exponent": 2, "unit": "USD"}, "basis": "reported"}
+            ]
+        }))
+    };
+    let deepseek_wall = [reading("deepseek", 0)];
+    let openai_only = [reading("openai", 100)];
+    let deepseek_without_pools = [usage(json!({"provider": "deepseek"}))];
+    let mut warnings = QuotaRefreshWarnings::default();
+    let mut emitted = Vec::new();
+    for refresh in [
+        &deepseek_wall[..],
+        &openai_only,
+        &deepseek_wall,
+        &deepseek_without_pools,
+        &deepseek_wall,
+    ] {
+        log_quota_refresh_warnings_with(refresh, &mut warnings, |warning| {
+            emitted.push(warning.to_string())
+        });
+    }
+    assert_eq!(emitted.len(), 1, "{emitted:?}");
+    assert!(emitted[0].contains("provider deepseek walled"));
+}
+
 /// The quota poll loop writes healthy usage entries to the reading log.
 /// Exercise its writer directly: a healthy entry creates provider/window
 /// rows, while an entry containing an error creates none.
