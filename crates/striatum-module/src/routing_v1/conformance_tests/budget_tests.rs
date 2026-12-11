@@ -303,8 +303,9 @@ async fn paid_admission_refusal_does_not_leave_a_reservation() {
     assert_eq!(owner.calls.lock().unwrap().len(), 3);
 }
 
-// budget/v1 0.1.1 keeps an unknown scope or period: a later owner's limit must
-// still refuse, with the limit passed through unchanged.
+// cortexkit-role-budget 0.1.1 decodes a scope or period this build doesn't know
+// instead of failing the whole verdict, so a refusal from a later Spending
+// Tracker still refuses, with its limit passed through unchanged.
 #[tokio::test]
 async fn refusal_with_an_unknown_scope_and_period_still_refuses_verbatim() {
     let (subject, runner) = setup(true, true).await;
