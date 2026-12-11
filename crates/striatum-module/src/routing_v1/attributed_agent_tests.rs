@@ -198,6 +198,35 @@ async fn scoped_image_calls_attribute_account_decisions() {
 }
 
 #[tokio::test]
+async fn caller_bearing_admission_records_the_agent_from_its_head_stamp() {
+    let harness = Harness::new("attributed-caller-bearing");
+    harness.install_facts(&[crate::tests::fact("fixture-vendor", "fixture-model")]);
+    let channel = harness.reserve_channel();
+    let runner = harness
+        .bind_frame(
+            bind_body(channel, 1, "broca", Some(head_stamp()), None),
+            channel,
+            1,
+        )
+        .await;
+    let (frame, reply) = runner.call("route.account_for", &json!({
+        "provider":"fixture-vendor", "model":"fixture-model", "admission_id":"fixture-head-admit",
+        "conversation_key":"fixture-thread", "caller":{"runner":"broca"}
+    })).await;
+    assert_eq!(frame, FrameType::Response, "{reply}");
+    let decision = harness
+        .store()
+        .account_decision(reply["result"]["reason"]["decision_id"].as_str().unwrap())
+        .unwrap()
+        .unwrap();
+    assert_eq!(decision.principal, "reserved:broca");
+    assert_eq!(
+        serde_json::from_str::<Value>(&decision.decision_json).unwrap()["attributed_agent"],
+        json!({"agent_id":AGENT})
+    );
+}
+
+#[tokio::test]
 async fn attribution_grants_nothing_and_a_request_cannot_supply_it() {
     let harness = harness();
     let channel = harness.reserve_channel();

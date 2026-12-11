@@ -14,6 +14,11 @@ pub(crate) struct AccountCall {
 }
 
 impl AccountCall {
+    pub(crate) fn with_attributed_agent(mut self, caller: &crate::routing_v1::Caller) -> Self {
+        self.attributed_agent = caller.attributed_agent().cloned();
+        self
+    }
+
     /// A body declaration is trusted only when the daemon-stamped principal is
     /// `reserved:<module>` and that module is enrolled through settings or the
     /// daemon's verified runner catalog. Neither `caller.runner` nor account
@@ -66,7 +71,7 @@ impl AccountCall {
         store: &SqliteRouteStateStore,
     ) -> Self {
         let scope = caller.scope_authority.as_ref();
-        let mut call = Self::record(
+        Self::record(
             "routing/v1",
             params,
             &caller.principal,
@@ -76,9 +81,8 @@ impl AccountCall {
             head_call_source,
             None,
             store,
-        );
-        call.attributed_agent = caller.attributed_agent().cloned();
-        call
+        )
+        .with_attributed_agent(caller)
     }
 
     #[allow(clippy::too_many_arguments)]
