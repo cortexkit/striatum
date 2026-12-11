@@ -4,8 +4,8 @@
 use super::*;
 
 /// Age past which the cached quota snapshot no longer steers selection. The
-/// backstop runs every ten minutes, so a snapshot this old has missed a backstop
-/// refresh. Quota windows move within that time:
+/// periodic quota refresh runs every ten minutes, so a snapshot this old has
+/// missed at least one refresh. Quota windows move within that time:
 /// saved resets (credits that reset effective utilization) can be spent,
 /// five-hour windows roll over, and an exhausted quota reading from an hour ago
 /// is no evidence of exhaustion now. Past this bound selection neither adjusts

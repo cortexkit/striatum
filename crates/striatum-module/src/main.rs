@@ -1070,8 +1070,8 @@ pub(crate) fn manifest(module_id: &str) -> ModuleManifest {
         // route (see `diagnostics_findings::flow_route_refusal`).
         // `operator-app/v1` lets consumer selectors use the app id stamped
         // by the daemon without treating the app as a reserved module.
-        // Agent identities on delegated scopes and worker runs are recorded
-        // with decisions, not used to authorize the caller.
+        // Agent identities on delegated scopes, agent runs and worker runs
+        // are recorded with decisions, not used to authorize the caller.
         .capabilities(Some(subc_protocol::manifest::CapabilityDeclarations {
             provides: vec![
                 routing_v1::PROVIDES.to_string(),
@@ -1080,6 +1080,7 @@ pub(crate) fn manifest(module_id: &str) -> ModuleManifest {
                 subc_protocol::peer::OPERATOR_APP_CAPABILITY.to_string(),
                 subc_protocol::scope::SCOPE_ON_BEHALF_OF_CAPABILITY.to_string(),
                 subc_protocol::scope::WORKER_RUNS_CAPABILITY.to_string(),
+                subc_protocol::scope::AGENT_RUN_SCOPES_CAPABILITY.to_string(),
             ],
             requires: Vec::new(),
             must_never_reach: Vec::new(),

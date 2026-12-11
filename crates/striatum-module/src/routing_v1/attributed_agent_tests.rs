@@ -280,7 +280,11 @@ fn manifest_accepts_delegated_attribution_and_worker_runs() {
     let capabilities = crate::manifest(crate::DEFAULT_MODULE_ID)
         .capabilities
         .unwrap();
-    for id in ["scope-on-behalf-of/v1", "worker-runs/v1"] {
+    for id in [
+        "scope-on-behalf-of/v1",
+        "worker-runs/v1",
+        "agent-run-scopes/v1",
+    ] {
         assert!(
             capabilities.provides.iter().any(|provided| provided == id),
             "{id}"
