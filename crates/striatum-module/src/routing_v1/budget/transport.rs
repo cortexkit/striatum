@@ -1,13 +1,15 @@
+use std::borrow::Cow;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use cortexkit_role_budget::{ReleaseRequest, Verdict, VerdictRequest};
 use serde_json::{json, Value};
-use subc_client_rs::{CallOptions, SubcConsumer};
+use subc_client_rs::{CallError, CallOptions, NotSentCause, OutcomeUnknownCause, SubcConsumer};
 use subc_protocol::{BindIdentity, RouteTarget};
 use tokio::time::timeout;
 
 const DEADLINE: Duration = Duration::from_millis(300);
+const WARM_DEADLINE: Duration = Duration::from_secs(2);
 
 #[derive(Clone, Default)]
 pub(super) struct Transport(Arc<Mutex<State>>);
@@ -23,6 +25,25 @@ struct State {
     outage: bool,
     owner: Option<String>,
     consumer: Option<Arc<SubcConsumer>>,
+    warming: bool,
+    warm_pending: bool,
+}
+
+impl State {
+    fn endpoint(&self) -> Result<Endpoint, &'static str> {
+        Ok(Endpoint {
+            consumer: self.consumer.clone().ok_or("no_daemon_connection_yet")?,
+            module: self.owner.clone().ok_or("no_owner_running_in_catalog")?,
+        })
+    }
+
+    fn still_routes_to(&self, endpoint: &Endpoint) -> bool {
+        self.owner.as_ref() == Some(&endpoint.module)
+            && self
+                .consumer
+                .as_ref()
+                .is_some_and(|consumer| Arc::ptr_eq(consumer, &endpoint.consumer))
+    }
 }
 
 #[derive(Clone)]
@@ -32,10 +53,16 @@ pub(super) struct Endpoint {
 }
 
 impl Endpoint {
-    async fn call(&self, method: &str, params: impl serde::Serialize) -> Option<Value> {
-        let body = serde_json::to_vec(&json!({"method":method,"params":params})).ok()?;
-        let reply = self
-            .consumer
+    async fn call(
+        &self,
+        method: &str,
+        params: impl serde::Serialize,
+        deadline: Duration,
+    ) -> Result<Vec<u8>, CallError> {
+        let body = json!({"method":method,"params":params})
+            .to_string()
+            .into_bytes();
+        self.consumer
             .call(
                 RouteTarget::ManagementSurface {
                     module_id: self.module.clone(),
@@ -43,19 +70,46 @@ impl Endpoint {
                 BindIdentity::new(crate::DEFAULT_MODULE_ID, "spending-limit"),
                 body,
                 CallOptions {
-                    timeout: DEADLINE,
+                    timeout: deadline,
                     ..Default::default()
                 },
             )
             .await
-            .ok()?;
-        let mut reply: Value = serde_json::from_slice(&reply).ok()?;
-        if let Some(result) = reply.get_mut("result") {
-            Some(result.take())
-        } else {
-            Some(reply)
-        }
     }
+
+    async fn verdict(&self, request: &VerdictRequest) -> Result<Verdict, Cow<'static, str>> {
+        let reply = self
+            .call("budget.verdict", request, DEADLINE)
+            .await
+            .map_err(|error| call_failure_reason(&error))?;
+        let unreadable = || Cow::Borrowed("unreadable_answer");
+        let mut reply: Value = serde_json::from_slice(&reply).map_err(|_| unreadable())?;
+        if let Some(result) = reply.get_mut("result") {
+            reply = result.take();
+        }
+        serde_json::from_value(reply).map_err(|_| unreadable())
+    }
+}
+
+fn call_failure_reason(error: &CallError) -> Cow<'static, str> {
+    if error.outcome_cause() == Some(OutcomeUnknownCause::Deadline)
+        || error.not_sent_cause() == Some(NotSentCause::WriterCapacity)
+    {
+        return "timed_out".into();
+    }
+    if error.not_sent_cause() == Some(NotSentCause::InvalidResponse) {
+        return "unreadable_answer".into();
+    }
+    error
+        .code()
+        .or_else(|| {
+            error
+                .route_open_refusal()
+                .map(|refusal| refusal.code.as_str())
+        })
+        .map_or(Cow::Borrowed("call_failed"), |code| {
+            Cow::Owned(code.to_owned())
+        })
 }
 
 fn running_owner(modules: &Value) -> Option<String> {
@@ -73,20 +127,57 @@ impl Transport {
     pub(super) fn replace_catalog(&self, modules: &Value, consumer: &Arc<SubcConsumer>) {
         let owner = running_owner(modules);
         let mut state = self.0.lock().unwrap();
+        let changed = state.owner != owner
+            || state
+                .consumer
+                .as_ref()
+                .is_none_or(|old| !Arc::ptr_eq(old, consumer));
         state.owner = owner;
         state.consumer = Some(Arc::clone(consumer));
+        if state.owner.is_none() {
+            state.warm_pending = false;
+        } else if changed {
+            self.queue_warm_up(&mut state);
+        }
     }
 
     pub(super) fn clear_consumer(&self) {
-        self.0.lock().unwrap().consumer = None;
+        let mut state = self.0.lock().unwrap();
+        state.consumer = None;
+        state.warm_pending = false;
     }
 
-    fn endpoint(&self) -> Option<Endpoint> {
-        let state = self.0.lock().unwrap();
-        Some(Endpoint {
-            consumer: state.consumer.clone()?,
-            module: state.owner.clone()?,
-        })
+    fn queue_warm_up(&self, state: &mut State) {
+        // Keep only one follow-up when refreshes or failed verdicts overlap.
+        // Use the current endpoint when it starts; no admission waits for it.
+        state.warm_pending = true;
+        if std::mem::replace(&mut state.warming, true) {
+            return;
+        }
+        let transport = self.clone();
+        tokio::spawn(async move {
+            loop {
+                let endpoint = {
+                    let mut state = transport.0.lock().unwrap();
+                    let endpoint = if std::mem::take(&mut state.warm_pending) {
+                        state.endpoint().ok()
+                    } else {
+                        None
+                    };
+                    if endpoint.is_none() {
+                        state.warming = false;
+                    }
+                    endpoint
+                };
+                let Some(endpoint) = endpoint else { break };
+                // Open the same cached route as the verdict without asking for a hold.
+                let _ = timeout(
+                    WARM_DEADLINE,
+                    endpoint.call("spend.limits.status", json!({}), WARM_DEADLINE),
+                )
+                .await;
+            }
+        });
     }
 
     #[cfg(test)]
@@ -98,28 +189,32 @@ impl Transport {
         &self,
         request: &VerdictRequest,
     ) -> (Option<Endpoint>, Option<Verdict>) {
-        let answered = timeout(DEADLINE, async {
-            let endpoint = self.endpoint()?;
-            let reply = endpoint.call("budget.verdict", request).await?;
-            let verdict = serde_json::from_value(reply).ok()?;
-            Some((endpoint, verdict))
-        })
-        .await
-        .ok()
-        .flatten();
+        let endpoint = self.0.lock().unwrap().endpoint();
+        let answered = match &endpoint {
+            Ok(endpoint) => timeout(DEADLINE, endpoint.verdict(request))
+                .await
+                .unwrap_or_else(|_| Err("timed_out".into())),
+            Err(reason) => Err((*reason).into()),
+        };
         let mut state = self.0.lock().unwrap();
         match answered {
-            Some((endpoint, verdict)) => {
+            Ok(verdict) => {
                 if std::mem::take(&mut state.outage) {
                     crate::info_operator(
                         "[striatum] INFO: budget/v1 owner is answering again".into(),
                     );
                 }
-                (Some(endpoint), Some(verdict))
+                (endpoint.ok(), Some(verdict))
             }
-            None => {
+            Err(reason) => {
                 if !std::mem::replace(&mut state.outage, true) {
-                    crate::warn_operator("[striatum] WARN: budget/v1 owner unavailable; proceeding without a spending verdict".into());
+                    crate::warn_operator(format!("[striatum] WARN: budget/v1 owner unavailable; proceeding without a spending verdict (reason={reason:?})"));
+                }
+                if endpoint
+                    .as_ref()
+                    .is_ok_and(|endpoint| state.still_routes_to(endpoint))
+                {
+                    self.queue_warm_up(&mut state);
                 }
                 (None, None)
             }
@@ -129,7 +224,7 @@ impl Transport {
     pub(super) async fn release(&self, endpoint: Endpoint, hold_id: &str) {
         let _ = timeout(
             DEADLINE,
-            endpoint.call("budget.release", ReleaseRequest::new(hold_id)),
+            endpoint.call("budget.release", ReleaseRequest::new(hold_id), DEADLINE),
         )
         .await;
     }

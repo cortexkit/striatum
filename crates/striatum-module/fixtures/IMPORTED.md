@@ -26,6 +26,23 @@ folders are routing-produced samples; these are frozen consumer inputs.
 | `crates/prefrontal-core-module/fixtures/routing-wire/panels.json` | `460ffaf99610412ea664e2a599c152cad5d63e024b7e500484f3b098b36b8540` |
 | `test-vectors/broca-request-invalid-v1/run_status.request_invalid_openai.json` | `cb03a7ce9d9fa35ff201b6efc4ce3824ab1bdd18da3594bd5c130c8878a86f25` |
 
+## Spending Tracker owner replies
+
+`budget-owner-v1.2/` copies the supplied Astrocyte publication at tag
+`budget-owner-v1.2`. Astrocyte's `budget_owner_v1_samples_round_trip_through_dispatch`
+test checks the samples against its management dispatch. The replies retain
+the owner's `result` envelope and fixed example hold and card IDs. The source
+`SHA256SUMS` was verified before the selected replies were copied byte for byte.
+
+| Imported path | SHA-256 |
+| --- | --- |
+| `budget-owner-v1.2/repeat-allow.reply.json` | `eba01da98f5c4bf629aea7c3bf03a06d34fac6041344d59d048973c7c4173332` |
+| `budget-owner-v1.2/allow-no-hold.reply.json` | `e7a27fc7b6b569f965e3435892998968389be549acbea85952a374231ff70d18` |
+| `budget-owner-v1.2/refuse.reply.json` | `fe393ded175b5c3c87750762ba1ed6481f1da1ec7fc36973c583e6e3c0cfed2b` |
+| `budget-owner-v1.2/pending.reply.json` | `82d00dd9146ec03c8c7d4e731e2056a23c36e79c2800425ec443e565ec12e5c9` |
+| `budget-owner-v1.2/zero-estimate.reply.json` | `70f3761848ed8994179ca54f2edf8da4f3a384de42319f34de73f81ed22d1fa7` |
+| `budget-owner-v1.2/release.reply.json` | `71fd7dfdcf172dba981a5902fa06a8674c1eea6ce6fec8f07d09d89110edf3af` |
+
 ## Synthetic replacements
 
 - `synthetic-routing-config.jsonc`: synthetic legacy `model_routing`/`account_selection` JSONC settings for converter and account-class tests.
