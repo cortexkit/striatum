@@ -626,6 +626,7 @@ pub(super) struct RequestInputs {
     pub(super) operator_config: std::sync::Arc<config_overrides::LiveConfig>,
     pub(super) project_views: crate::managed_settings::RequestViews,
     pub(super) catalog_snapshot: std::sync::Arc<striatum_store::CatalogFactsSnapshot>,
+    fusiform_catalog: Option<std::sync::Arc<crate::fusiform_catalog::CatalogSnapshot>>,
     pub(super) efforts: effort_preview::Efforts,
     facts: Vec<ModelFact>,
     pub(super) catalog_targets: std::collections::BTreeMap<String, String>,
@@ -660,12 +661,15 @@ impl RequestInputs {
             .store
             .get_facts_with_observed_speed_and_generation(now_ms() as f64, live_config.pricing())
             .map_err(store_refusal)?;
-        let catalog_targets = deps
+        let (catalog_targets, fusiform_catalog) = deps
             .broca_credentials
             .lock()
             .map(|credentials| {
                 credentials.catalog_retirements.overlay(&mut facts);
-                credentials.catalog_targets(&facts)
+                (
+                    credentials.catalog_targets(&facts),
+                    credentials.catalog_snapshot.clone(),
+                )
             })
             .unwrap_or_default();
         #[cfg(test)]
@@ -679,9 +683,21 @@ impl RequestInputs {
                 workloads: Default::default(),
             },
             catalog_snapshot,
+            fusiform_catalog,
             facts,
             catalog_targets,
             policy_memo: Default::default(),
+        })
+    }
+
+    pub(super) fn supports_catalog_input(&self, fact: &ModelFact, modality: &str) -> bool {
+        self.fusiform_catalog.as_ref().is_some_and(|catalog| {
+            let provider =
+                striatum_core::score_alias::alias_target(&self.catalog_targets, &fact.provider_id)
+                    .unwrap_or(&fact.provider_id);
+            catalog
+                .input_modalities(&format!("{provider}/{}", fact.model_id))
+                .is_some_and(|modalities| modalities.iter().any(|value| value == modality))
         })
     }
 
@@ -1445,10 +1461,6 @@ async fn select_at_tier_attempt(
                 })
     };
 
-    // The routes some eligible runner runs, then the requirements the scorer
-    // has no input for. Routing records no fact for PDF or audio input or for
-    // structured output, so it cannot confirm a route serves them and answers
-    // none.
     let eligible_catalog_empty = request.eligible_routes.is_some()
         && !facts
             .iter()
@@ -1500,17 +1512,21 @@ async fn select_at_tier_attempt(
         })
         .collect();
     let requirements = &request.requirements;
-    let modalities = requirements.modalities.clone().unwrap_or_default();
+    let modalities = requirements.modalities.as_deref().unwrap_or_default();
     let vision = modalities.contains(&Modality::Image);
-    let unconfirmable = modalities
-        .iter()
-        .any(|modality| matches!(modality, Modality::Pdf | Modality::Audio))
-        || requirements.structured_output == Some(true);
+    let audio = modalities.contains(&Modality::Audio);
+    let pdf = modalities.contains(&Modality::Pdf);
+    // There is no routing fact that can confirm structured-output support.
+    let unconfirmable = requirements.structured_output == Some(true);
     let mut capable: Vec<&ModelFact> = reachable
         .iter()
         .copied()
         .filter(|_| !unconfirmable)
         .filter(|_| classifier || requirements.questions.is_none())
+        .filter(|fact| {
+            (!audio || shared.supports_catalog_input(fact, "audio"))
+                && (!pdf || shared.supports_catalog_input(fact, "pdf"))
+        })
         .filter(|fact| {
             !classifier
                 || deps.broca_credentials.lock().is_ok_and(|credentials| {
@@ -1564,7 +1580,7 @@ async fn select_at_tier_attempt(
         return Err(Refusal::no_route(NoRouteReason::MissingCapability, None));
     }
     if capable.is_empty() && runner_rejections.is_empty() && !eligible_catalog_empty {
-        if !classifier && !unconfirmable && requirements.questions.is_none() {
+        if !classifier && !unconfirmable && !audio && !pdf && requirements.questions.is_none() {
             let credentials = deps
                 .broca_credentials
                 .lock()

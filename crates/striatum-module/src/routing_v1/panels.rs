@@ -948,6 +948,9 @@ async fn candidates(
                     modalities.iter().all(|m| match m.as_str() {
                         "text" => true,
                         "image" => fact.supports_vision == Some(true),
+                        modality @ ("audio" | "pdf") => {
+                            shared.supports_catalog_input(fact, modality)
+                        }
                         _ => false,
                     })
                 });

@@ -653,6 +653,78 @@ async fn requirements_follow_tools_context_modality_and_the_pay_per_token_flag()
     assert_eq!(route_of(&image), DEAR);
 }
 
+fn input_modalities_harness(cheap_modality: Option<&str>, dear_modality: &str) -> Arc<Harness> {
+    let harness = harness(&[
+        (CHEAP, false, false, 200_000),
+        (DEAR, false, false, 200_000),
+    ]);
+    let mut payload = json!({"catalog_version": 2, "resolved_at_ms": 2, "models": {
+        CHEAP: {"existence": "present", "limit.context": 200000, "limit.output": 32000,
+                "rate.output": {"state": "priced", "currency": "USD", "units": 1, "exponent": 0}},
+        DEAR: {"existence": "present", "limit.context": 200000, "limit.output": 32000,
+               "rate.output": {"state": "priced", "currency": "USD", "units": 2, "exponent": 0},
+               "capability.input_modalities": ["text", dear_modality]}
+    }});
+    if let Some(modality) = cheap_modality {
+        payload["models"][CHEAP]["capability.input_modalities"] = json!(["text", modality]);
+    }
+    let catalog =
+        crate::fusiform_catalog::decode_catalog_get(&serde_json::to_vec(&payload).unwrap())
+            .unwrap();
+    let (updates, cursor) = catalog.parts();
+    assert_eq!(updates.len(), 2);
+    harness
+        .store()
+        .apply_fusiform_catalog(updates, cursor)
+        .unwrap();
+    harness.credentials().lock().unwrap().catalog_snapshot = Some(catalog);
+    harness
+}
+
+#[tokio::test]
+async fn select_audio_input_modality_requires_catalog_support() {
+    let harness = input_modalities_harness(Some("pdf"), "audio");
+    let route = harness.bind(reserved("example-consumer"), None).await;
+    let mut request = select("prefrontal.mason");
+    request["requirements"]["modalities"] = json!(["audio"]);
+    assert_eq!(route_of(&route.call("route.select", &request).await), DEAR);
+}
+
+#[tokio::test]
+async fn select_pdf_input_modality_requires_catalog_support() {
+    let harness = input_modalities_harness(Some("audio"), "pdf");
+    let route = harness.bind(reserved("example-consumer"), None).await;
+    let mut request = select("prefrontal.mason");
+    request["requirements"]["modalities"] = json!(["pdf"]);
+    assert_eq!(route_of(&route.call("route.select", &request).await), DEAR);
+}
+
+#[tokio::test]
+async fn select_audio_input_modality_refuses_missing_catalog_fact() {
+    let harness = input_modalities_harness(None, "pdf");
+    let route = harness.bind(reserved("example-consumer"), None).await;
+    let mut request = select("prefrontal.mason");
+    request["requirements"]["modalities"] = json!(["audio"]);
+    let reply = route.call("route.select", &request).await;
+    assert_eq!(reply.0, FrameType::Error, "{}", reply.1);
+    assert_eq!(reply.1["code"], "no_route", "{}", reply.1);
+    assert_eq!(
+        reply.1["detail"]["reason"], "missing_capability",
+        "{}",
+        reply.1
+    );
+}
+
+#[tokio::test]
+async fn select_without_input_modality_demand_keeps_cheaper_model() {
+    let harness = input_modalities_harness(Some("pdf"), "audio");
+    let route = harness.bind(reserved("example-consumer"), None).await;
+    let reply = route
+        .call("route.select", &select("prefrontal.mason"))
+        .await;
+    assert_eq!(route_of(&reply), CHEAP);
+}
+
 /// The priced-per-token rule follows the consumer's flag. A name that used to
 /// imply the rule does not, once the flag says otherwise.
 #[tokio::test]
