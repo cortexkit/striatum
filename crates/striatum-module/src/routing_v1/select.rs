@@ -42,6 +42,7 @@ use crate::{
     DecisionProvenance, SelectionPolicySources,
 };
 
+mod catalog_input;
 #[cfg(test)]
 mod consumer_pin_tests;
 #[cfg(test)]
@@ -687,17 +688,6 @@ impl RequestInputs {
             facts,
             catalog_targets,
             policy_memo: Default::default(),
-        })
-    }
-
-    pub(super) fn supports_catalog_input(&self, fact: &ModelFact, modality: &str) -> bool {
-        self.fusiform_catalog.as_ref().is_some_and(|catalog| {
-            let provider =
-                striatum_core::score_alias::alias_target(&self.catalog_targets, &fact.provider_id)
-                    .unwrap_or(&fact.provider_id);
-            catalog
-                .input_modalities(&format!("{provider}/{}", fact.model_id))
-                .is_some_and(|modalities| modalities.iter().any(|value| value == modality))
         })
     }
 
