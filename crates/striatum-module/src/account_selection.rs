@@ -301,7 +301,7 @@ fn unique_digest(parts: &[&str]) -> String {
     hex(&hasher.finalize())
 }
 
-fn new_id(prefix: &str) -> String {
+pub(crate) fn new_id(prefix: &str) -> String {
     format!("{prefix}_{}", &unique_digest(&[prefix])[..24])
 }
 

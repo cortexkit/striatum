@@ -143,7 +143,17 @@ pub(super) fn prepare_and_admit(
                 &roster,
                 &request_fingerprint,
             )?;
-            finish_reply(tx, reply, finish.as_ref(), command_ctx.now_ms)
+            finish_reply(
+                tx,
+                super::admission::budget_checked(
+                    reply,
+                    &parsed,
+                    &command_ctx,
+                    &request_fingerprint,
+                )?,
+                finish.as_ref(),
+                command_ctx.now_ms,
+            )
         },
     )
     .unwrap_or_else(admission_error))

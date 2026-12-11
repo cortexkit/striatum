@@ -50,6 +50,24 @@ pub(crate) fn publish_snapshot_for_test(snapshot: ProfileSnapshot) {
 }
 
 impl ProfileSnapshot {
+    /// Admissions without a workload use the median output across populated
+    /// workload and requested capability levels on the exact route, not a
+    /// sibling model's profile.
+    pub(crate) fn typical_output(&self, fact: &ModelFact) -> Option<f64> {
+        let route = make_route_key(&fact.provider_id, &fact.model_id, fact.variant.as_deref());
+        let mut output: Vec<_> = self
+            .cells
+            .values()
+            .filter_map(|cell| {
+                let tokens = &cell.get(&route)?.tokens;
+                let output = tokens.output_excluding_reasoning + tokens.reasoning;
+                (output.is_finite() && output > 0.0).then_some(output)
+            })
+            .collect();
+        output.sort_unstable_by(f64::total_cmp);
+        output.get(output.len() / 2).copied()
+    }
+
     /// A partial map must not mix profile pricing and cold-start pricing in one select.
     pub(crate) fn lookup(
         &self,

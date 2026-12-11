@@ -236,10 +236,56 @@ pub(super) fn slow_call_provider(
     "unavailable".into()
 }
 
+#[cfg(test)]
 pub(super) fn account_for(
     params: &Value,
     caller: &Caller,
     deps: &Deps<'_>,
+) -> Result<Value, Refusal> {
+    account_for_pass(params, caller, deps, None)
+}
+
+pub(super) async fn account_for_with_budget(
+    params: &Value,
+    caller: &Caller,
+    deps: &Deps<'_>,
+) -> Result<Value, Refusal> {
+    let budget = deps.broca_credentials.lock().ok().and_then(|credentials| {
+        Some((
+            credentials.spend_budget.clone(),
+            credentials.connection_file_path.clone()?,
+        ))
+    });
+    let continuation = params["mode"] == "continue";
+    let authority = account_caller(caller, deps).ok();
+    if let (Some((budget, path)), Some(authority), Some(id)) =
+        (budget, authority, params["admission_id"].as_str())
+    {
+        let selection = params["selection_id"].as_str().filter(|_| continuation);
+        if (continuation && selection.is_some())
+            || (!continuation && params["mode"].as_str().is_none_or(|mode| mode == "admit"))
+        {
+            let principal = authority.recorded_principal();
+            let key = (
+                principal.clone(),
+                authority.admission_key(selection.unwrap_or(id)),
+            );
+            let original = (principal, id.to_owned());
+            return budget
+                .admit(&path, key, continuation, original, caller, deps, |pass| {
+                    account_for_pass(params, caller, deps, Some(pass))
+                })
+                .await;
+        }
+    }
+    account_for_pass(params, caller, deps, None)
+}
+
+fn account_for_pass(
+    params: &Value,
+    caller: &Caller,
+    deps: &Deps<'_>,
+    budget: Option<super::budget::Pass>,
 ) -> Result<Value, Refusal> {
     let runner = account_caller(caller, deps)
         .ok()
@@ -273,7 +319,7 @@ pub(super) fn account_for(
     );
     let reply =
         crate::account_refusal_log::record("route.account_for", &caller.principal, params, || {
-            account_for_inner(params, caller, deps, &call)
+            account_for_inner(params, caller, deps, &call, budget)
         });
     call.finish();
     reply
@@ -284,6 +330,7 @@ fn account_for_inner(
     caller: &Caller,
     deps: &Deps<'_>,
     call: &account_selection::call_log::AccountCall,
+    budget: Option<super::budget::Pass>,
 ) -> Result<Value, Refusal> {
     let authority = account_caller(caller, deps)?;
     if params.get("fork_of").is_some_and(|fork| !fork.is_null())
@@ -316,7 +363,7 @@ fn account_for_inner(
                 "Media engine jobs don't continue an earlier admission. Admit each job with its own engine decision (mode admit).",
             ));
         }
-        return continue_account(params, caller, &authority, deps, call);
+        return continue_account(params, caller, &authority, deps, call, budget);
     }
     checking("account_for_shape");
     super::refuse_unknown_members(params, FOR_MEMBERS)?;
@@ -367,6 +414,12 @@ fn account_for_inner(
         .map_err(store_unavailable)?
     {
         return replay_admission(first, &body_json, &request, &authority, deps);
+    }
+    if let Some(refusal) = budget
+        .as_ref()
+        .and_then(|pass| pass.admission_body(&body_json))
+    {
+        return Err(refusal);
     }
     #[cfg(test)]
     account_selection::admission::run_after_roster_hook(&format!(
@@ -469,6 +522,7 @@ fn account_for_inner(
         .map_err(op_refusal)?;
         parsed.scope_fork_parent(|id| authority.admission_key(id));
         parsed.call = Some(call.clone());
+        parsed.budget = budget.clone().filter(|_| !media_caller);
         let flags = config_overrides::live_config(deps.routing_config_path).account_flags();
         let policy = config_overrides::live_config(deps.routing_config_path)
             .allocator_policy(&request.provider);
@@ -540,6 +594,9 @@ fn account_for_inner(
         Ok(answer) => return Ok(answer),
         Err(refusal) => refusal,
     };
+    if budget.as_ref().is_some_and(|budget| budget.rolled_back()) {
+        return Err(refusal);
+    }
     match deps
         .store
         .v1_admission(&principal, &request.admission_id)
@@ -599,6 +656,7 @@ pub(crate) fn inject_finish_answer(admission_id: &str, mutation: fn(&mut Value))
 pub(crate) enum AdmissionError {
     Store(striatum_core::RouteStateStoreError),
     Refusal(Refusal),
+    Budget,
 }
 
 impl From<striatum_core::RouteStateStoreError> for AdmissionError {
@@ -611,7 +669,7 @@ impl striatum_store::AccountCommandError for AdmissionError {
     fn store_error(&self) -> Option<&striatum_core::RouteStateStoreError> {
         match self {
             Self::Store(error) => Some(error),
-            Self::Refusal(_) => None,
+            Self::Refusal(_) | Self::Budget => None,
         }
     }
 }
@@ -691,6 +749,7 @@ fn continue_account(
     authority: &AccountCaller<'_>,
     deps: &Deps<'_>,
     call: &account_selection::call_log::AccountCall,
+    budget: Option<super::budget::Pass>,
 ) -> Result<Value, Refusal> {
     checking("continuation_parse");
     super::refuse_unknown_members(
@@ -748,6 +807,7 @@ fn continue_account(
             .and_then(|scope| scope.project_id.as_deref()),
         &ctx,
         Some(call.clone()),
+        budget,
     )
 }
 
@@ -900,6 +960,10 @@ fn admission_answer(result: &Value, request: &AccountForRequest) -> Result<Value
         .and_then(ServiceTier::parse)
     {
         answer = answer.with_service_tier_chosen(tier);
+    }
+    if let Some(hold) = result.get("budget_hold") {
+        answer = answer
+            .with_budget_hold(serde_json::from_value(hold.clone()).map_err(internal_unavailable)?);
     }
     serde_json::to_value(answer).map_err(internal_unavailable)
 }

@@ -1,0 +1,552 @@
+use super::*;
+use std::collections::VecDeque;
+use std::time::Duration;
+use subc_transport::{authenticate_server, write_frame};
+use tokio::net::{TcpListener, TcpStream};
+
+const BUDGET_MODULE: &str = "fixture-spending-owner";
+const HOLD: &str = "fixture-budget-hold";
+const EXPIRES: u64 = 1_900_000_000_000;
+
+struct Provider {
+    calls: Arc<Mutex<Vec<Value>>>,
+    received: Arc<tokio::sync::Notify>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for Provider {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+async fn respond(stream: &mut TcpStream, request: &Frame, body: Value) {
+    let frame = Frame::build(
+        FrameType::Response,
+        Flags::new(false, Priority::Interactive, false),
+        request.header.channel,
+        request.header.epoch,
+        request.header.corr,
+        serde_json::to_vec(&body).unwrap(),
+    )
+    .unwrap();
+    write_frame(stream, &frame).await.unwrap();
+}
+
+impl Provider {
+    async fn register(harness: &Harness, modules: Value, answers: Vec<Option<Value>>) -> Self {
+        Self::script(
+            harness,
+            modules,
+            answers
+                .into_iter()
+                .map(|reply| reply.map_or(Reply::Never, Reply::Now))
+                .collect(),
+        )
+        .await
+    }
+
+    async fn script(harness: &Harness, modules: Value, answers: Vec<Reply>) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let path = harness.dir.join("budget-connection.json");
+        let key = [7_u8; 32];
+        let daemon = [0_u8; 16];
+        std::fs::write(&path, serde_json::to_vec(&json!({
+            "schema":1,"endpoints":[{"host":"127.0.0.1","port":listener.local_addr().unwrap().port()}],
+            "key":key.to_vec(),"daemon_id":daemon.to_vec(),"pid":std::process::id(),"daemon_ver":"0.40.0"
+        })).unwrap()).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        harness.credentials().lock().unwrap().connection_file_path = Some(path);
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let captured = calls.clone();
+        let received = Arc::new(tokio::sync::Notify::new());
+        let notify = received.clone();
+        let answers = Arc::new(Mutex::new(VecDeque::from(answers)));
+        let task = tokio::spawn(async move {
+            let mut connections = tokio::task::JoinSet::new();
+            loop {
+                tokio::select! {
+                    result = connections.join_next(), if !connections.is_empty() => {
+                        result.unwrap().unwrap();
+                    }
+                    incoming = listener.accept() => {
+                        let (mut stream, _) = incoming.unwrap();
+                        let modules = modules.clone();
+                        let captured = captured.clone();
+                        let answers = answers.clone();
+                        let notify = notify.clone();
+                        connections.spawn(async move {
+                            authenticate_server(&mut stream, &key, &daemon, "0.40.0", Duration::from_secs(2))
+                                .await.unwrap();
+                            while let Ok(Some(frame)) = crate::test_daemon::read_application_frame(&mut stream).await {
+                                if frame.header.ty == FrameType::Goodbye {
+                                    break;
+                                }
+                                if frame.header.ty != FrameType::Request {
+                                    continue;
+                                }
+                                let body: Value = serde_json::from_slice(&frame.body).unwrap();
+                                match body["op"].as_str() {
+                                    Some("catalog.list") => respond(&mut stream, &frame, json!({
+                                        "op":"catalog.list","generation":1,"modules":modules,"subc_ops":[]
+                                    })).await,
+                                    Some("route.open") => {
+                                        assert_eq!(body["target"]["module_id"], BUDGET_MODULE, "{body}");
+                                        respond(&mut stream, &frame, json!({
+                                            "op":"route.open","route_channel":7,"route_epoch":3
+                                        })).await;
+                                    }
+                                    Some("route.close") => respond(&mut stream, &frame, json!({"op":"route.close"})).await,
+                                    _ => {
+                                        assert_eq!(frame.header.channel, 7);
+                                        captured.lock().unwrap().push(body);
+                                        notify.notify_one();
+                                        let answer = answers.lock().unwrap().pop_front().expect("unexpected budget call");
+                                        let answer = match answer {
+                                            Reply::Now(value) => Some(value),
+                                            Reply::Wait(reply) => reply.await.ok(),
+                                            Reply::Never => None,
+                                        };
+                                        if let Some(answer) = answer {
+                                            respond(&mut stream, &frame, json!({"result":answer})).await;
+                                        }
+                                    }
+                                }
+                            }
+                        });
+                    }
+                }
+            }
+        });
+        Self {
+            calls,
+            received,
+            task,
+        }
+    }
+}
+
+enum Reply {
+    Now(Value),
+    Wait(tokio::sync::oneshot::Receiver<Value>),
+    Never,
+}
+
+fn running_owner() -> Value {
+    json!([{"module_id":BUDGET_MODULE,"state":"running","capabilities":{"provides":["budget/v1"]},"roles":[],"control_ops":[]}])
+}
+
+async fn setup(paid: bool, one: bool) -> (KitSubject, Route) {
+    let subject = KitSubject {
+        observe_blocks: Mutex::new(false),
+        media: Mutex::new(Default::default()),
+        harness: Mutex::new(Harness::new("spend-limit")),
+    };
+    subject
+        .configure_consumers(&fixture::consumers())
+        .await
+        .unwrap();
+    let mut catalog = fixture::continue_catalog();
+    if one {
+        catalog
+            .accounts
+            .retain(|account| account.account_id == "account-1");
+    }
+    if paid {
+        for account in &mut catalog.accounts {
+            account.method = "apikey".into();
+        }
+    }
+    subject.configure_catalog(&catalog).await.unwrap();
+    let runner = subject
+        .harness()
+        .bind(reserved(fixture::RUNNER_ONE), None)
+        .await;
+    (subject, runner)
+}
+
+fn request(id: &str) -> Value {
+    json!({"provider":fixture::SUBSCRIPTION_PROVIDER,"model":"model-c",
+        "conversation_key":id,"admission_id":id,"initial_input_bytes":4096})
+}
+
+#[tokio::test]
+async fn paid_admission_returns_budget_hold_and_replays() {
+    let (subject, runner) = setup(true, true).await;
+    let owner = Provider::register(
+        &subject.harness(),
+        running_owner(),
+        vec![Some(json!({
+            "decision":"allow","hold_id":HOLD,"hold_expires_at_ms":EXPIRES
+        }))],
+    )
+    .await;
+    let request = request("fixture-paid-admission");
+    let (ty, answer) = runner.call("route.account_for", &request).await;
+    assert_eq!(ty, FrameType::Response, "{answer}");
+    assert_eq!(answer["result"]["account"]["method"], "apikey", "{answer}");
+    assert_eq!(
+        answer["result"]["budget_hold"],
+        json!({"hold_id":HOLD,"expires_at_ms":EXPIRES})
+    );
+    let (_, replay) = runner.call("route.account_for", &request).await;
+    assert_eq!(replay, answer);
+    let calls = owner.calls.lock().unwrap();
+    assert_eq!(calls.len(), 1, "{calls:?}");
+    assert_eq!(calls[0]["method"], "budget.verdict");
+    let ask = &calls[0]["params"];
+    assert_eq!(ask["request_id"], request["admission_id"]);
+    assert_eq!(
+        ask["decision_id"],
+        answer["result"]["reason"]["decision_id"]
+    );
+    assert_eq!(
+        ask["credential_id"],
+        answer["result"]["account"]["credential_id"]
+    );
+    assert_eq!(ask["kind"], "model");
+    assert!(ask["est_cost_nanos"].as_u64().unwrap() > 0);
+}
+
+fn limit() -> Value {
+    json!({"scope":"overall","period":"day","limit_nanos":1_000_000,"spent_nanos":1_000_000,"resets_at_ms":EXPIRES})
+}
+
+fn allow() -> Value {
+    json!({"decision":"allow","hold_id":HOLD,"hold_expires_at_ms":EXPIRES})
+}
+
+fn no_admission(subject: &KitSubject, id: &str) {
+    let harness = subject.harness();
+    let principal = format!("reserved:{}", fixture::RUNNER_ONE);
+    assert!(harness
+        .store()
+        .v1_admission(&principal, id)
+        .unwrap()
+        .is_none());
+    assert!(harness
+        .store()
+        .account_read(|tx| tx.admission(&principal, id))
+        .unwrap()
+        .is_none());
+    assert!(harness
+        .store()
+        .account_decisions("serve", 20)
+        .unwrap()
+        .into_iter()
+        .all(|row| row.admission_id.as_deref() != Some(id)));
+}
+
+#[tokio::test]
+async fn paid_admission_omits_hold_when_budget_allows_without_one() {
+    let (subject, runner) = setup(true, true).await;
+    let owner = Provider::register(
+        &subject.harness(),
+        running_owner(),
+        vec![Some(json!({"decision":"allow"}))],
+    )
+    .await;
+    let (ty, answer) = runner
+        .call("route.account_for", &request("fixture-unreserved"))
+        .await;
+    assert_eq!(ty, FrameType::Response, "{answer}");
+    assert!(answer["result"].get("budget_hold").is_none());
+    assert_eq!(owner.calls.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn paid_admission_refusal_does_not_leave_a_reservation() {
+    let (subject, runner) = setup(true, true).await;
+    subject
+        .configure_account_concurrency("account-1", 1)
+        .await
+        .unwrap();
+    let owner = Provider::register(
+        &subject.harness(),
+        running_owner(),
+        vec![
+            Some(json!({"decision":"refuse","limit":limit()})),
+            Some(allow()),
+        ],
+    )
+    .await;
+    let refused = request("fixture-refused");
+    let (ty, answer) = runner.call("route.account_for", &refused).await;
+    assert_eq!(ty, FrameType::Error, "{answer}");
+    assert_eq!(answer["code"], "spend_limit_reached");
+    assert_eq!(answer["detail"], json!({"limit":limit()}));
+    no_admission(&subject, "fixture-refused");
+    assert_eq!(runner.call("route.account_for", &refused).await.1, answer);
+    let (ty, after) = runner
+        .call("route.account_for", &request("fixture-after-refusal"))
+        .await;
+    assert_eq!(
+        ty,
+        FrameType::Response,
+        "the refused admission did not keep the only slot: {after}"
+    );
+    assert_eq!(owner.calls.lock().unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn pending_card_rechecks_the_exact_same_budget_request() {
+    let (subject, runner) = setup(true, true).await;
+    let owner = Provider::register(
+        &subject.harness(),
+        running_owner(),
+        vec![
+            Some(json!({
+                "decision":"pending","limit":limit(),"card_id":"fixture-card"
+            })),
+            Some(allow()),
+        ],
+    )
+    .await;
+    let request = request("fixture-pending");
+    let (ty, pending) = runner.call("route.account_for", &request).await;
+    assert_eq!(ty, FrameType::Error, "{pending}");
+    assert_eq!(pending["code"], "spend_limit_reached");
+    assert_eq!(
+        pending["detail"],
+        json!({"limit":limit(),"card_id":"fixture-card"})
+    );
+    no_admission(&subject, "fixture-pending");
+    let (ty, admitted) = runner.call("route.account_for", &request).await;
+    assert_eq!(ty, FrameType::Response, "{admitted}");
+    assert_eq!(admitted["result"]["budget_hold"]["hold_id"], HOLD);
+    let calls = owner.calls.lock().unwrap();
+    assert_eq!(calls.len(), 2);
+    assert_eq!(calls[0], calls[1]);
+}
+
+async fn start_continuation(runner: &Route, id: &str) -> (Value, Value) {
+    let (ty, offered) = runner.call("route.account_for", &request(id)).await;
+    assert_eq!(ty, FrameType::Response, "{offered}");
+    let original = &offered["result"];
+    let (ty, started) = runner.call("route.account_observe", &json!({"kind":"admission_started","event_id":"fixture-started","admission_id":id,"run_id":id})).await;
+    assert_eq!(ty, FrameType::Response, "{started}");
+    let request = json!({"mode":"continue", "admission_id":id,"run_id":id,"conversation_key":id,
+        "previous_decision_id":original["reason"]["decision_id"],"selection_id":"fixture-move",
+        "exhausted":{"credential_id":original["account"]["credential_id"],"account":original["account"]["account_id"],
+            "limit_window":"signed_out","observed_at_ms":crate::now_ms()}});
+    (original.clone(), request)
+}
+
+#[tokio::test]
+async fn paid_continuation_extends_original_hold_and_caches_a_refused_move() {
+    let (subject, runner) = setup(true, false).await;
+    let owner = Provider::register(
+        &subject.harness(),
+        running_owner(),
+        vec![
+            Some(allow()),
+            Some(json!({"decision":"refuse","limit":limit()})),
+        ],
+    )
+    .await;
+    let id = "fixture-continued";
+    let (original, request) = start_continuation(&runner, id).await;
+    assert_eq!(original["budget_hold"]["hold_id"], HOLD);
+    let (ty, held) = runner.call("route.account_for", &request).await;
+    assert_eq!(ty, FrameType::Response, "{held}");
+    assert_eq!(
+        held["result"],
+        json!({"kind":"hold","routing_code":"spend_limit_reached",
+        "detail":{"limit":limit()},"until_ms":EXPIRES})
+    );
+    assert_eq!(runner.call("route.account_for", &request).await.1, held);
+    let calls = owner.calls.lock().unwrap();
+    assert_eq!(calls.len(), 2);
+    let proposed = &calls[1]["params"];
+    assert_eq!(proposed["hold_id"], HOLD);
+    assert_ne!(
+        proposed["credential_id"],
+        original["account"]["credential_id"]
+    );
+    assert_ne!(proposed["decision_id"], original["reason"]["decision_id"]);
+    assert_eq!(proposed["request_id"], format!("{id}:continue-1"));
+    let principal = format!("reserved:{}", fixture::RUNNER_ONE);
+    no_admission(
+        &subject,
+        &super::super::budget::continuation_id(&principal, "fixture-move"),
+    );
+}
+
+#[tokio::test]
+async fn fresh_continuation_selection_rechecks_the_existing_card_under_the_run_id() {
+    let (subject, runner) = setup(true, false).await;
+    let card = json!({"decision":"pending","limit":limit(),"card_id":"fixture-card"});
+    let owner = Provider::register(
+        &subject.harness(),
+        running_owner(),
+        vec![Some(json!({"decision":"allow"})), Some(card), Some(allow())],
+    )
+    .await;
+    let id = "fixture-awaiting-move";
+    let (original, first) = start_continuation(&runner, id).await;
+    assert!(original.get("budget_hold").is_none());
+    let (ty, held) = runner.call("route.account_for", &first).await;
+    assert_eq!(ty, FrameType::Response, "{held}");
+    assert_eq!(held["result"]["detail"]["card_id"], "fixture-card");
+    assert_eq!(held["result"]["routing_code"], "spend_limit_reached");
+    let mut second = first.clone();
+    second["selection_id"] = json!("fixture-recheck-move");
+    let (ty, offered) = runner.call("route.account_for", &second).await;
+    assert_eq!(ty, FrameType::Response, "{offered}");
+    assert_eq!(offered["result"]["kind"], "offer", "{offered}");
+    assert_eq!(runner.call("route.account_for", &first).await.1, held);
+    assert_eq!(runner.call("route.account_for", &second).await.1, offered);
+    let calls = owner.calls.lock().unwrap();
+    assert_eq!(calls.len(), 3, "{calls:?}");
+    assert_eq!(
+        calls[1], calls[2],
+        "recheck asks the existing card's exact question"
+    );
+    assert_eq!(calls[2]["params"]["request_id"], id);
+    assert_eq!(
+        calls[2]["params"]["decision_id"],
+        offered["result"]["decision_id"]
+    );
+    assert!(calls[2]["params"].get("hold_id").is_none());
+}
+
+#[tokio::test]
+async fn subscription_admission_does_not_call_the_budget_provider() {
+    let (subject, runner) = setup(false, true).await;
+    let owner = Provider::register(&subject.harness(), running_owner(), vec![]).await;
+    let (ty, answer) = runner
+        .call("route.account_for", &request("fixture-subscription"))
+        .await;
+    assert_eq!(ty, FrameType::Response, "{answer}");
+    assert_eq!(answer["result"]["account"]["method"], "oauth");
+    assert!(answer["result"].get("budget_hold").is_none());
+    assert!(owner.calls.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn absent_budget_owner_proceeds_and_warns_once() {
+    let (subject, runner) = setup(true, true).await;
+    let mut modules = running_owner();
+    modules[0]["state"] = json!("stopped");
+    let owner = Provider::register(&subject.harness(), modules, vec![]).await;
+    for id in ["fixture-outage-first", "fixture-outage-second"] {
+        let (ty, answer) = runner.call("route.account_for", &request(id)).await;
+        assert_eq!(ty, FrameType::Response, "{answer}");
+        assert!(answer["result"].get("budget_hold").is_none());
+    }
+    assert!(owner.calls.lock().unwrap().is_empty());
+    let warnings = crate::logging::take_operator_warnings();
+    assert_eq!(
+        warnings
+            .iter()
+            .filter(|line| line.contains("WARN: budget/v1 owner unavailable"))
+            .count(),
+        1,
+        "{warnings:?}"
+    );
+}
+
+#[tokio::test]
+async fn non_answering_budget_owner_proceeds_at_the_deadline_and_logs_recovery() {
+    let (subject, runner) = setup(true, true).await;
+    let owner = Provider::register(
+        &subject.harness(),
+        running_owner(),
+        vec![None, Some(json!({"decision":"allow"}))],
+    )
+    .await;
+    let params = request("fixture-timeout");
+    let ((ty, answer), ()) = tokio::join!(runner.call("route.account_for", &params), async {
+        owner.received.notified().await;
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_millis(300)).await;
+        tokio::time::resume();
+    });
+    assert_eq!(ty, FrameType::Response, "{answer}");
+    assert!(answer["result"].get("budget_hold").is_none());
+    let warnings = crate::logging::take_operator_warnings();
+    assert_eq!(
+        warnings
+            .iter()
+            .filter(|line| line.contains("WARN: budget/v1 owner unavailable"))
+            .count(),
+        1,
+        "{warnings:?}"
+    );
+    let (ty, answer) = runner
+        .call("route.account_for", &request("fixture-recovered"))
+        .await;
+    assert_eq!(ty, FrameType::Response, "{answer}");
+    assert_eq!(owner.calls.lock().unwrap().len(), 2);
+    let infos = crate::logging::take_operator_infos();
+    assert_eq!(
+        infos
+            .iter()
+            .filter(|line| line.contains("INFO: budget/v1 owner is answering again"))
+            .count(),
+        1,
+        "{infos:?}"
+    );
+}
+
+#[tokio::test]
+async fn changed_paid_login_releases_the_first_hold_and_does_not_admit() {
+    let (subject, runner) = setup(true, false).await;
+    let (verdict, waiting) = tokio::sync::oneshot::channel();
+    let owner = Provider::script(
+        &subject.harness(),
+        running_owner(),
+        vec![Reply::Wait(waiting), Reply::Now(json!({"released":true}))],
+    )
+    .await;
+    let id = "fixture-changed-placement";
+    let params = request(id);
+    let ((ty, answer), ()) = tokio::join!(runner.call("route.account_for", &params), async {
+        owner.received.notified().await;
+        let chosen = owner.calls.lock().unwrap()[0]["params"]["credential_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        no_admission(&subject, id);
+        let shared = subject.harness().credentials();
+        let mut credentials = shared.lock().unwrap();
+        let rows: Vec<_> = credentials
+            .listed_credentials()
+            .iter()
+            .filter(|row| row.id != chosen)
+            .cloned()
+            .collect();
+        assert!(rows
+            .iter()
+            .any(|row| row.auth_method.as_deref() == Some("apikey")));
+        credentials.apply_listing(
+            &ScopedCredentialListing {
+                view: "fixture-changed-credentials".into(),
+                credentials: rows,
+                ..Default::default()
+            },
+            crate::now_ms(),
+        );
+        verdict.send(allow()).unwrap();
+    });
+    assert_eq!(ty, FrameType::Error, "{answer}");
+    assert_eq!(answer["code"], "account_selection_unavailable", "{answer}");
+    assert!(
+        answer["message"]
+            .as_str()
+            .unwrap()
+            .contains("login changed"),
+        "{answer}"
+    );
+    no_admission(&subject, id);
+    let calls = owner.calls.lock().unwrap();
+    assert_eq!(calls.len(), 2, "{calls:?}");
+    assert_eq!(
+        calls[1],
+        json!({"method":"budget.release","params":{"hold_id":HOLD}})
+    );
+}
