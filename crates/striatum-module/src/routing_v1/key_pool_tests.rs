@@ -1396,6 +1396,9 @@ async fn s8c_pool_wall_and_open_offer_match_the_sql_reference() {
     );
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("fixtures/s8c-pool-wall-open-offer-sql-base.json");
+    // The recording predates the billing and setting fields; compare without them.
+    let mut answer = answer;
+    super::what_if_tests::project_route_settings_v1(&mut answer);
     if std::env::var_os("STRIATUM_RECORD_SWEEP").is_some() {
         std::fs::write(path, serde_json::to_string_pretty(&answer).unwrap() + "\n").unwrap();
     } else {
