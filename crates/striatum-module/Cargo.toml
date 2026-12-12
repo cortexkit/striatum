@@ -56,7 +56,7 @@ cortexkit-role-routing-conformance = { workspace = true }
 striatum-store = { path = "../striatum-store", features = ["test-support"] }
 cortexkit-test-support = "=0.1.17"
 rusqlite = { workspace = true, features = ["bundled"] }
-subc-config = "=0.1.24"
+subc-config = "=0.2.2"
 # The real-daemon e2e tests spawn the daemon and module binaries; nothing else in
 # this package's graph turns on tokio's process feature any more.
 tokio = { workspace = true, features = ["process", "test-util"] }

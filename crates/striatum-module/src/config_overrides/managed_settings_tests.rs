@@ -533,6 +533,32 @@ fn schema_publishes_titled_account_choices_and_inheriting_overrides() {
 }
 
 #[test]
+fn provider_account_fields_declare_their_global_fallbacks() {
+    let schema: serde_json::Value = serde_json::from_str(&super::routing_config_schema()).unwrap();
+    let global = schema["$defs"]["DefaultAccountsPolicy"]["properties"]
+        .as_object()
+        .unwrap();
+    let provider = schema["$defs"]["ProviderAccountsPolicy"]["properties"]
+        .as_object()
+        .unwrap();
+    for (field, target) in global {
+        let node = &provider[field];
+        assert_eq!(
+            node["x-ck-inherits"],
+            format!("/accounts/{field}"),
+            "{field}"
+        );
+        assert_eq!(node["x-ck-required"], false, "{field}");
+        assert!(node.get("default").is_none(), "{field}");
+        for key in ["type", "enum", "x-ck-ordering", "oneOf"] {
+            assert_eq!(node.get(key), target.get(key), "{field}: {key}");
+        }
+    }
+    assert!(provider["metered_fallback"].get("x-ck-inherits").is_none());
+    assert_eq!(provider["metered_fallback"]["default"], false);
+}
+
+#[test]
 fn settings_levels_pin_routing_display_tiers() {
     use serde_json::Value;
 

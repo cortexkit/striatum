@@ -1204,6 +1204,7 @@
           "title": "Minimum quotas by pool",
           "type": "array",
           "x-ck-apply": "live",
+          "x-ck-inherits": "/accounts/floors",
           "x-ck-layers": [
             "user"
           ],
@@ -1215,6 +1216,7 @@
           "title": "Longest time to wait for a quota reset",
           "type": "string",
           "x-ck-apply": "live",
+          "x-ck-inherits": "/accounts/hold_when_reset_within",
           "x-ck-kind": "duration",
           "x-ck-layers": [
             "user"
@@ -1227,6 +1229,7 @@
           "title": "Maximum wait for an account",
           "type": "string",
           "x-ck-apply": "live",
+          "x-ck-inherits": "/accounts/max_hold",
           "x-ck-kind": "duration",
           "x-ck-layers": [
             "user"
@@ -1257,6 +1260,7 @@
           "title": "Preferred account order",
           "type": "array",
           "x-ck-apply": "live",
+          "x-ck-inherits": "/accounts/order",
           "x-ck-layers": [
             "user"
           ],
@@ -1279,6 +1283,7 @@
           "title": "Main or fallback accounts first",
           "type": "string",
           "x-ck-apply": "live",
+          "x-ck-inherits": "/accounts/ordered",
           "x-ck-layers": [
             "user"
           ],
@@ -1289,6 +1294,7 @@
           "title": "Allow paid credits",
           "type": "boolean",
           "x-ck-apply": "live",
+          "x-ck-inherits": "/accounts/paid_credits",
           "x-ck-layers": [
             "user"
           ],
@@ -1299,6 +1305,7 @@
           "title": "Preferred remaining quota (%)",
           "type": "number",
           "x-ck-apply": "live",
+          "x-ck-inherits": "/accounts/soft_quota_remaining_percent",
           "x-ck-layers": [
             "user"
           ],
@@ -1331,6 +1338,7 @@
           "title": "Account selection strategy",
           "type": "string",
           "x-ck-apply": "live",
+          "x-ck-inherits": "/accounts/strategy",
           "x-ck-layers": [
             "user"
           ],
@@ -1342,6 +1350,7 @@
           "title": "Retry delay when reset time is unknown",
           "type": "string",
           "x-ck-apply": "live",
+          "x-ck-inherits": "/accounts/unknown_reset_retry",
           "x-ck-kind": "duration",
           "x-ck-layers": [
             "user"
