@@ -306,6 +306,7 @@ fn account_field(node: &mut Map<String, Value>, owner: &str, field: &str) {
     if owner == "ProviderAccountsPolicy" && !matches!(field, "" | "*" | "metered_fallback") {
         // A missing override inherits the operator's current global setting.
         node.remove("default");
+        node.insert("x-ck-inherits".into(), json!(format!("/accounts/{field}")));
         let description = node["description"].as_str().unwrap();
         node.insert(
             "description".into(),
