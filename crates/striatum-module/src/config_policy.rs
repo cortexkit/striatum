@@ -430,6 +430,14 @@ pub struct ProviderAccountsPolicy {
     /// Allow this provider to use a pay-per-token account when its subscription accounts are unavailable.
     #[schemars(title = "Allow pay-per-token fallback")]
     pub metered_fallback: bool,
+    #[serde(flatten)]
+    pub selection: DefaultAccountsPolicy,
+}
+
+/// Account controls that providers can inherit or override.
+#[derive(Debug, Clone, Default, Deserialize, Serialize, JsonSchema)]
+#[serde(default, deny_unknown_fields)]
+pub struct DefaultAccountsPolicy {
     /// How to choose among available accounts: `sticky`, `round_robin`, `hybrid`, or `ordered`.
     #[schemars(title = "Account selection strategy")]
     pub strategy: Option<String>,

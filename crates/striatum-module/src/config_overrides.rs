@@ -9,7 +9,8 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
 
 use crate::config_policy::{
-    ConsumerPolicy, ExcludeGroups, PanelPolicies, Pins, ProviderPolicy, RunnerPolicy,
+    ConsumerPolicy, DefaultAccountsPolicy, ExcludeGroups, PanelPolicies, Pins,
+    ProviderAccountsPolicy, ProviderPolicy, RunnerPolicy,
 };
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -850,11 +851,6 @@ fn validate_live_config(
     report_panel_paths: impl FnMut(Vec<String>),
 ) -> Result<(), String> {
     config.concurrency.validate()?;
-    if config.accounts.metered_fallback {
-        return Err(
-            "metered_fallback must be explicitly enabled under providers.<id>.accounts".into(),
-        );
-    }
     allocator_policy_from(&config.accounts, None)?;
     for (provider, entry) in &config.providers {
         allocator_policy_from(&config.accounts, Some(&entry.accounts))
@@ -1525,7 +1521,7 @@ struct RoutingConfigFile {
     /// Default account selection and spending rules, unless a provider overrides them.
     #[serde(default)]
     #[schemars(title = "Default account settings")]
-    accounts: crate::config_policy::ProviderAccountsPolicy,
+    accounts: DefaultAccountsPolicy,
 }
 
 fn default_pin_origin_callers() -> Vec<String> {
@@ -1557,14 +1553,14 @@ pub fn routing_config_schema() -> String {
 }
 
 fn allocator_policy_from(
-    defaults: &crate::config_policy::ProviderAccountsPolicy,
-    provider: Option<&crate::config_policy::ProviderAccountsPolicy>,
+    defaults: &DefaultAccountsPolicy,
+    provider: Option<&ProviderAccountsPolicy>,
 ) -> Result<striatum_core::accounts::AllocatorPolicy, String> {
     use striatum_core::accounts::{
         AccountStrategy, AllocatorPolicy, PoolFloor, PoolKey, PoolScope,
     };
     let mut policy = AllocatorPolicy::default();
-    for source in std::iter::once(defaults).chain(provider) {
+    for source in std::iter::once(defaults).chain(provider.map(|policy| &policy.selection)) {
         if let Some(strategy) = &source.strategy {
             policy.strategy = match strategy.as_str() {
                 "sticky" => AccountStrategy::Sticky,
@@ -1644,7 +1640,7 @@ impl LiveConfig {
         self.config
             .providers
             .get(provider)
-            .and_then(|provider| provider.accounts.hold_when_reset_within.as_ref())
+            .and_then(|provider| provider.accounts.selection.hold_when_reset_within.as_ref())
             .or(self.config.accounts.hold_when_reset_within.as_ref())
             .map(|duration| {
                 duration
