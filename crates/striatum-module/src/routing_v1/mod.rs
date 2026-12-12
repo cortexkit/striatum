@@ -58,6 +58,8 @@ mod search_tests;
 mod select;
 #[cfg(test)]
 mod service_tier_tests;
+#[cfg(test)]
+mod settings_samples_tests;
 mod shapes;
 #[cfg(test)]
 mod subscription_incident_tests;
