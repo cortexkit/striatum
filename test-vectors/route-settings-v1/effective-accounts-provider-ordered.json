@@ -1,0 +1,104 @@
+{
+  "reply": {
+    "result": {
+      "account_policies": {
+        "anthropic": {
+          "account_order": [
+            "test-main",
+            "test-fallback"
+          ],
+          "account_request_principals": [],
+          "broca_floor_points": 5.0,
+          "discounted_floor_factor": 0.25,
+          "estimated_request_bytes": 32768,
+          "excluded_band_ms": 1200000,
+          "fable_preservation_factor": 2.0,
+          "fallback_first": false,
+          "full_band_ms": 300000,
+          "future_skew_ms": 60000,
+          "max_hold_s": 3600,
+          "paid_credits": true,
+          "policy_version": 2,
+          "pool_floors": [],
+          "pool_retry_fallback_s": 300,
+          "pool_retry_margin_s": 60,
+          "principal_exclusion_max_ms": 3600000,
+          "quota_unknown_retry_s": 60,
+          "reflection_lag_ms": 60000,
+          "requested_account_factor": 2.0,
+          "reserve_five_hour": 1.0,
+          "reserve_scoped": 0.0,
+          "reserve_seven_day": 1.0,
+          "roster_max_age_ms": 86400000,
+          "scope_ids": [
+            {
+              "family": "fable",
+              "scope_id": "Fable",
+              "window_minutes": 10080
+            }
+          ],
+          "soft_quota_remaining_percent": null,
+          "strategy": "ordered",
+          "unknown_reset_retry_ms": 900000
+        },
+        "fixture-metered": {
+          "account_order": [],
+          "account_request_principals": [],
+          "broca_floor_points": 5.0,
+          "discounted_floor_factor": 0.25,
+          "estimated_request_bytes": 32768,
+          "excluded_band_ms": 1200000,
+          "fable_preservation_factor": 2.0,
+          "fallback_first": false,
+          "full_band_ms": 300000,
+          "future_skew_ms": 60000,
+          "max_hold_s": 3600,
+          "paid_credits": true,
+          "policy_version": 2,
+          "pool_floors": [],
+          "pool_retry_fallback_s": 300,
+          "pool_retry_margin_s": 60,
+          "principal_exclusion_max_ms": 3600000,
+          "quota_unknown_retry_s": 60,
+          "reflection_lag_ms": 60000,
+          "requested_account_factor": 2.0,
+          "reserve_five_hour": 1.0,
+          "reserve_scoped": 0.0,
+          "reserve_seven_day": 1.0,
+          "roster_max_age_ms": 86400000,
+          "scope_ids": [
+            {
+              "family": "fable",
+              "scope_id": "Fable",
+              "window_minutes": 10080
+            }
+          ],
+          "soft_quota_remaining_percent": null,
+          "strategy": "hybrid",
+          "unknown_reset_retry_ms": 900000
+        }
+      }
+    }
+  },
+  "request": {
+    "method": "role.describe",
+    "params": {}
+  },
+  "settings": {
+    "accounts": {
+      "strategy": "hybrid"
+    },
+    "providers": {
+      "anthropic": {
+        "accounts": {
+          "order": [
+            "test-main",
+            "test-fallback"
+          ],
+          "strategy": "ordered"
+        }
+      },
+      "fixture-metered": {}
+    }
+  }
+}

@@ -99,6 +99,16 @@ fn managed_settings_keep_provider_accounts_strict() {
 }
 
 #[test]
+fn managed_settings_refuse_unknown_account_strategies() {
+    let rule = "strategy must be sticky, round_robin, hybrid or ordered";
+    let global = validate_document(r#"{"accounts":{"strategy":"bogus"}}"#).unwrap_err();
+    assert_eq!(global, rule);
+    let provider =
+        validate_document(r#"{"providers":{"p":{"accounts":{"strategy":"bogus"}}}}"#).unwrap_err();
+    assert_eq!(provider, format!("providers.p.accounts: {rule}"));
+}
+
+#[test]
 fn managed_settings_refuse_removed_account_spending_limits() {
     for (key, value) in [
         ("spend_budget_usd", 20_i64),
@@ -456,6 +466,70 @@ fn subc_accepts_the_full_routing_settings_schema() {
     if let Err(error) = subc_client_rs::config::Schema::new(schema) {
         panic!("full routing settings declaration refused: {error}");
     }
+}
+
+#[test]
+fn schema_publishes_titled_account_choices_and_inheriting_overrides() {
+    use serde_json::Value;
+
+    let schema: Value = serde_json::from_str(&super::routing_config_schema()).unwrap();
+    let global = &schema["$defs"]["DefaultAccountsPolicy"]["properties"];
+    let provider = &schema["$defs"]["ProviderAccountsPolicy"]["properties"];
+    for fields in [global, provider] {
+        for (field, expected) in [
+            (
+                "strategy",
+                &[
+                    ("sticky", "Keep conversations on their account"),
+                    ("hybrid", "Keep conversations, spread new ones"),
+                    ("round_robin", "Spread every run"),
+                    ("ordered", "Fixed order"),
+                ][..],
+            ),
+            (
+                "ordered",
+                &[
+                    ("main-first", "Main accounts first"),
+                    ("fallback-first", "Fallback accounts first"),
+                ][..],
+            ),
+        ] {
+            let node = &fields[field];
+            assert_eq!(node["type"], "string", "{field}");
+            let choices = node["oneOf"]
+                .as_array()
+                .unwrap_or_else(|| panic!("{field} must have a oneOf choice list"));
+            assert_eq!(choices.len(), expected.len(), "{field}");
+            for (choice, &(value, title)) in choices.iter().zip(expected) {
+                assert_eq!(choice["const"], value, "{field}");
+                assert_eq!(choice["title"], title, "{field}");
+                assert!(choice["description"]
+                    .as_str()
+                    .is_some_and(|s| !s.is_empty()));
+            }
+        }
+    }
+    for field in global.as_object().unwrap().keys() {
+        let node = &provider[field];
+        assert!(node.get("default").is_none(), "{field}");
+        assert_eq!(node["x-ck-required"], false, "{field}");
+        assert!(
+            node["description"]
+                .as_str()
+                .unwrap()
+                .ends_with("Leave unset to use the default account setting."),
+            "{field}"
+        );
+        assert_eq!(
+            global[field].get("default").is_some(),
+            !matches!(
+                field.as_str(),
+                "hold_when_reset_within" | "soft_quota_remaining_percent"
+            ),
+            "{field}"
+        );
+    }
+    assert_eq!(provider["metered_fallback"]["default"], false);
 }
 
 #[test]

@@ -141,6 +141,38 @@ fn full_schema_reviews_live_settings_as_the_user_layer() {
 }
 
 #[test]
+fn review_validates_account_choices_without_filling_in_provider_overrides() {
+    let schema = review_schema();
+    let context = ValidationContext::new("striatum", None);
+    let user = json!({
+        "accounts": {"strategy":"hybrid", "ordered":"fallback-first", "paid_credits":false},
+        "providers": {"p": {"accounts": {"order":["test-account"]}}},
+    });
+    let tuple = schema
+        .review_tuple(&[LayerValue::new(Layer::User, user)], &context)
+        .unwrap();
+    assert_eq!(
+        tuple.effective["providers"]["p"]["accounts"],
+        json!({"order":["test-account"], "metered_fallback":false})
+    );
+    for (invalid, path) in [
+        (
+            json!({"accounts":{"strategy":"bogus"}}),
+            "/accounts/strategy",
+        ),
+        (
+            json!({"providers":{"p":{"accounts":{"strategy":"bogus"}}}}),
+            "/providers/p/accounts/strategy",
+        ),
+    ] {
+        let error = schema
+            .review_tuple(&[LayerValue::new(Layer::User, invalid)], &context)
+            .unwrap_err();
+        assert_eq!(error.path, path, "{error}");
+    }
+}
+
+#[test]
 fn review_keeps_optional_records_absent_and_preserves_supplied_shapes() {
     let schema = review_schema();
     let context = ValidationContext::new("striatum", None);

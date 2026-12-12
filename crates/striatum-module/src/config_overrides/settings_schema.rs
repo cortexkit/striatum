@@ -258,6 +258,9 @@ fn reshape(node: &mut Value, scalars: &Map<String, Value>, owner: &str, field: &
     if let Some(default) = effective_default(owner, field) {
         node.insert("default".into(), default);
     }
+    if matches!(owner, "DefaultAccountsPolicy" | "ProviderAccountsPolicy") {
+        account_field(node, owner, field);
+    }
     if matches!(
         field,
         "max_hold" | "hold_when_reset_within" | "unknown_reset_retry"
@@ -297,6 +300,63 @@ fn reshape(node: &mut Value, scalars: &Map<String, Value>, owner: &str, field: &
             );
         }
     }
+}
+
+fn account_field(node: &mut Map<String, Value>, owner: &str, field: &str) {
+    if owner == "ProviderAccountsPolicy" && !matches!(field, "" | "*" | "metered_fallback") {
+        // A missing override inherits the operator's current global setting.
+        node.remove("default");
+        let description = node["description"].as_str().unwrap();
+        node.insert(
+            "description".into(),
+            json!(format!(
+                "{description} Leave unset to use the default account setting."
+            )),
+        );
+    }
+
+    let choices: &[(&str, &str, &str)] = match field {
+        "strategy" => &[
+            (
+                "sticky",
+                "Keep conversations on their account",
+                "Keep each conversation on its account and start new conversations on the account with the most headroom.",
+            ),
+            (
+                "hybrid",
+                "Keep conversations, spread new ones",
+                "Keep each conversation on its account and start new ones on the account with the fewest runs in progress.",
+            ),
+            (
+                "round_robin",
+                "Spread every run",
+                "Put each run on the account with the fewest runs in progress, without keeping conversations together.",
+            ),
+            (
+                "ordered",
+                "Fixed order",
+                "Always try accounts in the preferred order and never wait for a blocked account.",
+            ),
+        ],
+        "ordered" => &[
+            ("main-first", "Main accounts first", "Try accounts in the preferred order."),
+            ("fallback-first", "Fallback accounts first", "Try accounts in reverse preferred order."),
+        ],
+        _ => return,
+    };
+    node.insert(
+        "oneOf".into(),
+        Value::Array(
+            choices
+                .iter()
+                .map(|(value, title, description)| {
+                    json!({
+                        "const": value, "title": title, "description": description,
+                    })
+                })
+                .collect(),
+        ),
+    );
 }
 
 fn remove_unset(object: &mut Map<String, Value>) {

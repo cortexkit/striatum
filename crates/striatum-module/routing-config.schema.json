@@ -647,6 +647,18 @@
         "ordered": {
           "default": "main-first",
           "description": "For ordered selection, try main accounts first (`main-first`) or fallback accounts first (`fallback-first`).",
+          "oneOf": [
+            {
+              "const": "main-first",
+              "description": "Try accounts in the preferred order.",
+              "title": "Main accounts first"
+            },
+            {
+              "const": "fallback-first",
+              "description": "Try accounts in reverse preferred order.",
+              "title": "Fallback accounts first"
+            }
+          ],
           "title": "Main or fallback accounts first",
           "type": "string",
           "x-ck-apply": "live",
@@ -680,6 +692,28 @@
         "strategy": {
           "default": "sticky",
           "description": "How to choose among available accounts: `sticky`, `round_robin`, `hybrid`, or `ordered`.",
+          "oneOf": [
+            {
+              "const": "sticky",
+              "description": "Keep each conversation on its account and start new conversations on the account with the most headroom.",
+              "title": "Keep conversations on their account"
+            },
+            {
+              "const": "hybrid",
+              "description": "Keep each conversation on its account and start new ones on the account with the fewest runs in progress.",
+              "title": "Keep conversations, spread new ones"
+            },
+            {
+              "const": "round_robin",
+              "description": "Put each run on the account with the fewest runs in progress, without keeping conversations together.",
+              "title": "Spread every run"
+            },
+            {
+              "const": "ordered",
+              "description": "Always try accounts in the preferred order and never wait for a blocked account.",
+              "title": "Fixed order"
+            }
+          ],
           "title": "Account selection strategy",
           "type": "string",
           "x-ck-apply": "live",
@@ -1157,7 +1191,7 @@
       "description": "Per-provider account controls. Metered fallback requires explicit opt-in.",
       "properties": {
         "floors": {
-          "description": "Minimum remaining quota for individual quota pools.",
+          "description": "Minimum remaining quota for individual quota pools. Leave unset to use the default account setting.",
           "items": {
             "$ref": "#/$defs/AccountPoolFloor",
             "description": "Minimum remaining quota for one pool or window.",
@@ -1176,7 +1210,7 @@
           "x-ck-required": false
         },
         "hold_when_reset_within": {
-          "description": "Wait for an account only when its quota will reset within this time.",
+          "description": "Wait for an account only when its quota will reset within this time. Leave unset to use the default account setting.",
           "pattern": "^\\+?[0-9]+[smh]$",
           "title": "Longest time to wait for a quota reset",
           "type": "string",
@@ -1188,7 +1222,7 @@
           "x-ck-required": false
         },
         "max_hold": {
-          "description": "Set the longest time a request may wait for an account.",
+          "description": "Set the longest time a request may wait for an account. Leave unset to use the default account setting.",
           "pattern": "^\\+?[0-9]+[smh]$",
           "title": "Maximum wait for an account",
           "type": "string",
@@ -1210,7 +1244,7 @@
           ]
         },
         "order": {
-          "description": "Preferred account order, listed by account ID.",
+          "description": "Preferred account order, listed by account ID. Leave unset to use the default account setting.",
           "items": {
             "description": "One account ID in preference order.",
             "type": "string",
@@ -1229,7 +1263,19 @@
           "x-ck-required": false
         },
         "ordered": {
-          "description": "For ordered selection, try main accounts first (`main-first`) or fallback accounts first (`fallback-first`).",
+          "description": "For ordered selection, try main accounts first (`main-first`) or fallback accounts first (`fallback-first`). Leave unset to use the default account setting.",
+          "oneOf": [
+            {
+              "const": "main-first",
+              "description": "Try accounts in the preferred order.",
+              "title": "Main accounts first"
+            },
+            {
+              "const": "fallback-first",
+              "description": "Try accounts in reverse preferred order.",
+              "title": "Fallback accounts first"
+            }
+          ],
           "title": "Main or fallback accounts first",
           "type": "string",
           "x-ck-apply": "live",
@@ -1239,7 +1285,7 @@
           "x-ck-required": false
         },
         "paid_credits": {
-          "description": "Allow calls to draw on the account's paid credits.",
+          "description": "Allow calls to draw on the account's paid credits. Leave unset to use the default account setting.",
           "title": "Allow paid credits",
           "type": "boolean",
           "x-ck-apply": "live",
@@ -1249,7 +1295,7 @@
           "x-ck-required": false
         },
         "soft_quota_remaining_percent": {
-          "description": "Prefer accounts with at least this percentage of quota remaining, from 0 to 100.",
+          "description": "Prefer accounts with at least this percentage of quota remaining, from 0 to 100. Leave unset to use the default account setting.",
           "title": "Preferred remaining quota (%)",
           "type": "number",
           "x-ck-apply": "live",
@@ -1259,7 +1305,29 @@
           "x-ck-required": false
         },
         "strategy": {
-          "description": "How to choose among available accounts: `sticky`, `round_robin`, `hybrid`, or `ordered`.",
+          "description": "How to choose among available accounts: `sticky`, `round_robin`, `hybrid`, or `ordered`. Leave unset to use the default account setting.",
+          "oneOf": [
+            {
+              "const": "sticky",
+              "description": "Keep each conversation on its account and start new conversations on the account with the most headroom.",
+              "title": "Keep conversations on their account"
+            },
+            {
+              "const": "hybrid",
+              "description": "Keep each conversation on its account and start new ones on the account with the fewest runs in progress.",
+              "title": "Keep conversations, spread new ones"
+            },
+            {
+              "const": "round_robin",
+              "description": "Put each run on the account with the fewest runs in progress, without keeping conversations together.",
+              "title": "Spread every run"
+            },
+            {
+              "const": "ordered",
+              "description": "Always try accounts in the preferred order and never wait for a blocked account.",
+              "title": "Fixed order"
+            }
+          ],
           "title": "Account selection strategy",
           "type": "string",
           "x-ck-apply": "live",
@@ -1269,7 +1337,7 @@
           "x-ck-required": false
         },
         "unknown_reset_retry": {
-          "description": "Wait this long before retrying an account with an unknown quota reset time.",
+          "description": "Wait this long before retrying an account with an unknown quota reset time. Leave unset to use the default account setting.",
           "pattern": "^\\+?[0-9]+[smh]$",
           "title": "Retry delay when reset time is unknown",
           "type": "string",
