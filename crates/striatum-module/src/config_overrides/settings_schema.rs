@@ -13,13 +13,6 @@ pub(super) fn render() -> String {
     let mut defs = schema.as_object_mut().unwrap().remove("$defs").unwrap();
     let defs = defs.as_object_mut().unwrap();
 
-    // Account overrides inherit root settings rather than restating their defaults.
-    defs.insert(
-        "DefaultAccountsPolicy".into(),
-        defs["ProviderAccountsPolicy"].clone(),
-    );
-    schema["properties"]["accounts"]["$ref"] = json!("#/$defs/DefaultAccountsPolicy");
-
     // Inline scalar definitions so the field's description and absence policy
     // apply where it appears. Keep shared record shapes in one definition.
     let scalar_defs: Map<_, _> = defs
@@ -175,7 +168,6 @@ fn apply_levels(schema: &mut Value, defs: &mut Map<String, Value>) {
     }
     for (name, level) in [
         ("paid_credits", "simple"),
-        ("metered_fallback", "simple"),
         ("order", "advanced"),
         ("ordered", "advanced"),
         ("strategy", "advanced"),

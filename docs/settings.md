@@ -18,10 +18,6 @@ Wait for an account only if its quota resets within this time. Use seconds (`s`)
 
 Longest time a request may wait for an account. Use seconds (`s`), minutes (`m`), or hours (`h`).
 
-## accounts.metered_fallback
-
-Allow this provider to use a pay-per-token account when its subscription accounts are unavailable.
-
 ## accounts.order
 
 Preferred account order, listed by account ID.
@@ -323,6 +319,10 @@ Full caller identities allowed to mark a model choice as made by the user. An em
 ## providers
 
 Routing and account settings by provider ID.
+
+## providers.*.accounts.metered_fallback
+
+Allow this provider to use a pay-per-token account when its subscription accounts are unavailable. Set this only per provider; there is no global setting. Default: `false`.
 
 ## quota_model_pools
 

@@ -72,6 +72,20 @@ refuses!(
 );
 
 #[test]
+fn managed_settings_refuse_global_metered_fallback() {
+    for document in [
+        r#"{"accounts":{"metered_fallback":false}}"#,
+        r#"{"accounts":{"metered_fallback":true}}"#,
+    ] {
+        let error = validate_document(document).expect_err("global fallback must not be accepted");
+        assert!(
+            error.contains("unknown field `metered_fallback`"),
+            "{error}"
+        );
+    }
+}
+
+#[test]
 fn managed_settings_refuse_removed_account_spending_limits() {
     for (key, value) in [
         ("spend_budget_usd", 20_i64),
@@ -440,6 +454,9 @@ fn settings_levels_pin_routing_display_tiers() {
     // setting: it refuses an unknown level and a field simpler than its group.
     subc_client_rs::config::Schema::new(schema.clone())
         .expect("the tagged routing settings schema must satisfy the level rule");
+    assert!(schema["$defs"]["DefaultAccountsPolicy"]["properties"]
+        .get("metered_fallback")
+        .is_none());
 
     // Read each setting the way the desktop Settings page does: the nearest
     // declared level above it, resolving the shared group definitions the
@@ -477,7 +494,6 @@ fn settings_levels_pin_routing_display_tiers() {
     for (path, expected) in [
         ("accounts", "simple"),
         ("accounts.paid_credits", "simple"),
-        ("accounts.metered_fallback", "simple"),
         ("accounts.order", "advanced"),
         ("accounts.ordered", "advanced"),
         ("accounts.strategy", "advanced"),

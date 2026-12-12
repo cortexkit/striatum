@@ -132,7 +132,7 @@ The features are the same on macOS, Linux and Windows. Only file locations diffe
 
 - Subscription quota is used automatically.
 - Credit balances on a subscription account are used automatically only when every usable subscription account for that provider has used up its quota, or is held back by routing's reserve. Turn this off with `/accounts/paid_credits`.
-- Pay-per-use billing (an API key or a gateway billed per token) is used only when a caller names the model, or when you allow it: `pin_only: false` or `subscription: true` on the provider or model, or `metered_fallback: true` on a provider's accounts. Speech engines and classification requests are exceptions; see the known limits below. Set per-sign-in spending limits on the Spending page.
+- Pay-per-use billing (an API key or a gateway billed per token) is used only when a caller names the model, or when you allow it: `pin_only: false` or `subscription: true` on the provider or model, or `providers.<id>.accounts.metered_fallback` set to `true` for that provider. Speech engines and classification requests are exceptions; see the known limits below. Set per-sign-in spending limits on the Spending page.
 
 **What it stores.** Routing keeps two SQLite files in its data folder (see [Features](#features) for the folder on each platform):
 
@@ -191,10 +191,6 @@ Wait for a blocked account only if its quota resets within this time. Write a wh
 ### `/accounts/max_hold`
 
 Longest time a request may wait for an account, written like `3600s`, `60m` or `1h`. Waiting is useful because it keeps a conversation on the account whose prompt cache it already has. Default: `3600s`.
-
-### `/accounts/metered_fallback`
-
-Allow a provider to use a pay-per-token account when its subscription accounts are unavailable. `true` or `false`. Default: `false`.
 
 ### `/accounts/order`
 
@@ -705,7 +701,7 @@ Longest time a request may wait for one of this provider's accounts, written lik
 
 ### `/providers/accounts/metered_fallback`
 
-Allow this provider to use a pay-per-token account when its subscription accounts are unavailable. `true` or `false`. Default: `false`.
+Allow this provider to use a pay-per-token account when its subscription accounts are unavailable. Set this only per provider; there is no global setting. `true` or `false`. Default: `false`.
 
 ### `/providers/accounts/order`
 
