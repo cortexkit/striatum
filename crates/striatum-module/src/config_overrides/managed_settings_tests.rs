@@ -85,6 +85,19 @@ fn managed_settings_refuse_global_metered_fallback() {
     }
 }
 
+// The provider group keeps its fallback switch and the shared selection fields,
+// and still refuses keys it doesn't know.
+#[test]
+fn managed_settings_keep_provider_accounts_strict() {
+    validate_document(
+        r#"{"providers":{"p":{"accounts":{"metered_fallback":true,"strategy":"hybrid","paid_credits":false}}}}"#,
+    )
+    .expect("provider fallback with selection fields validates");
+    let error = validate_document(r#"{"providers":{"p":{"accounts":{"stratgy":"hybrid"}}}}"#)
+        .expect_err("an unknown provider account key must be refused");
+    assert!(error.contains("stratgy"), "{error}");
+}
+
 #[test]
 fn managed_settings_refuse_removed_account_spending_limits() {
     for (key, value) in [
