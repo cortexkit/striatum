@@ -129,6 +129,7 @@ async fn s8a3_what_if_matches_recorded_base_response_without_live_commands() {
         harness.store().account_writer_batch_sizes_for_test(),
         batches
     );
+    project_route_settings_v1(&mut answer);
     if std::env::var_os("STRIATUM_RECORD_WHAT_IF").is_some() {
         println!("WHAT_IF_BASE={}", serde_json::to_string(&answer).unwrap());
     } else {
@@ -136,6 +137,38 @@ async fn s8a3_what_if_matches_recorded_base_response_without_live_commands() {
             serde_json::from_str(include_str!("../../fixtures/s8a3-what-if-base.json")).unwrap();
         assert_eq!(answer, recorded);
     }
+}
+
+// Compare the pre-billing preview shape without relaxing any of its fields.
+pub(super) fn project_route_settings_v1(result: &mut Value) {
+    for row in result["results"].as_array_mut().unwrap() {
+        if let Some(pick) = row["pick"].as_object_mut() {
+            pick.remove("billing");
+        }
+        for route in row["adequate"].as_array_mut().unwrap() {
+            route.as_object_mut().unwrap().remove("billing");
+        }
+        for route in row["excluded"].as_array_mut().unwrap() {
+            route.as_object_mut().unwrap().remove("setting");
+        }
+    }
+}
+
+#[tokio::test]
+async fn what_if_omitted_eq_uses_the_consumer_default() {
+    let (harness, _) = configured().await;
+    let operator = operator(&harness).await;
+    let control = evaluate(&operator, json!({"iqs":[0]})).await;
+    assert_eq!(control["results"][0]["bar"]["eq"], 0.0, "{control}");
+
+    harness.edit_config(|config| config["consumers"][fixture::SUMMARY]["eq"] = json!(40));
+    let reply = evaluate(&operator, json!({"iqs":[0]})).await;
+    let row = &reply["results"][0];
+    assert!(row["bar"]["eq"].as_f64().unwrap() > 0.0, "{row}");
+    assert_eq!(
+        row["adequate"][0]["fit"]["eq"]["requirement"], 40.0,
+        "{row}"
+    );
 }
 
 pub(super) fn rows(harness: &Harness) -> BTreeMap<String, Vec<Vec<SqlValue>>> {

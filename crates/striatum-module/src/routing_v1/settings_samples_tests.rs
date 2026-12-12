@@ -18,6 +18,125 @@ const SIDEKICK: &str = "prefrontal.sidekick";
 const MASON: &str = "prefrontal.mason";
 
 #[tokio::test]
+async fn what_if_reports_operator_setting_pointers() {
+    let harness = Harness::new("what-if-setting-pointers");
+    prepare_preview(&harness);
+    let operator = harness.bind(json!({"kind":"direct"}), None).await;
+    let params = json!({"consumer":MASON, "iqs":[50]});
+
+    for (provider_rules, expected) in [
+        (
+            json!({"pin_only":true}),
+            "/providers/fixture-metered/pin_only",
+        ),
+        (json!({}), "built_in"),
+        (
+            json!({"pin_only":false,"models":["other"]}),
+            "/providers/fixture-metered/models",
+        ),
+    ] {
+        harness.edit_config(|config| config["providers"][METERED] = provider_rules);
+        let reply = call(&operator, "route.what_if", &params).await;
+        assert_setting(&reply, "fixture-metered/strong", expected);
+    }
+
+    let reply = call(
+        &operator,
+        "route.what_if",
+        &json!({
+            "consumer":MASON, "iqs":[50],
+            "policy_patch":{"models":{"fixture-subscription/standard":{"not_for":[MASON]}}},
+        }),
+    )
+    .await;
+    assert_setting(
+        &reply,
+        "fixture-subscription/standard",
+        "/models/fixture-subscription~1standard/not_for",
+    );
+}
+
+fn assert_setting(reply: &Value, route: &str, expected: &str) {
+    let entry = reply["result"]["results"][0]["excluded"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["route"] == route)
+        .unwrap_or_else(|| panic!("missing exclusion for {route}: {reply}"));
+    assert_eq!(entry["setting"], expected, "{entry}");
+}
+
+#[tokio::test]
+async fn what_if_reports_setting_inherited_from_an_excluded_ancestor() {
+    let harness = Harness::new("what-if-inherited-exclusion");
+    let [subscription, metered] = prepare_preview(&harness);
+    let mut variant = metered.clone();
+    variant.variant = Some("high".into());
+    harness.install_facts(&[subscription, metered, variant]);
+    harness.edit_config(|config| {
+        config["providers"][METERED]["pin_only"] = json!(true);
+        config["models"]["fixture-metered/strong/high"]["pin_only"] = json!(false);
+    });
+    assert!(harness
+        .operator_config()
+        .route_allowed(MASON, "fixture-metered/strong/high", false));
+    let operator = harness.bind(json!({"kind":"direct"}), None).await;
+    let reply = call(
+        &operator,
+        "route.what_if",
+        &json!({"consumer":MASON,"iqs":[50]}),
+    )
+    .await;
+    assert_setting(
+        &reply,
+        "fixture-metered/strong/high",
+        "/providers/fixture-metered/pin_only",
+    );
+}
+
+#[tokio::test]
+async fn what_if_reports_billing_on_candidates_and_picks() {
+    let harness = Harness::new("what-if-billing");
+    let [subscription, metered] = prepare_preview(&harness);
+    let operator = harness.bind(json!({"kind":"direct"}), None).await;
+    let params = json!({"consumer":SIDEKICK,"iqs":[30,70]});
+    let reply = call(&operator, "route.what_if", &params).await;
+    let rows = &reply["result"]["results"];
+    assert_billing(&rows[0], "fixture-subscription/standard", "subscription");
+    assert_billing(&rows[1], "fixture-metered/strong", "pay_per_token");
+    assert!(rows[1]["excluded"][0].get("setting").is_none(), "{reply}");
+
+    let mut free = metered.clone();
+    free.model_id = "zero-cost".into();
+    free.input_rate = Some(0.0);
+    free.cost_per_m_tok_out = Some(0.0);
+    harness.install_facts(&[subscription, metered, free]);
+    let reply = call(
+        &operator,
+        "route.what_if",
+        &json!({"consumer":SIDEKICK,"iqs":[70]}),
+    )
+    .await;
+    assert_billing(
+        &reply["result"]["results"][0],
+        "fixture-metered/zero-cost",
+        "free",
+    );
+}
+
+fn assert_billing(row: &Value, expected_route: &str, expected_billing: &str) {
+    assert_eq!(row["pick"]["route"], expected_route, "{row}");
+    assert_eq!(row["pick"]["billing"], expected_billing, "{row}");
+    let adequate = row["adequate"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["route"] == expected_route)
+        .unwrap_or_else(|| panic!("missing adequate route {expected_route}: {row}"));
+    assert_eq!(adequate["billing"], expected_billing, "{adequate}");
+}
+
+#[tokio::test]
 async fn live_handlers_match_route_settings_samples() {
     let _clock = crate::InjectedClock::set(NOW);
     let harness = Harness::new("route-settings-samples");
@@ -87,11 +206,7 @@ async fn live_handlers_match_route_settings_samples() {
         ),
     ] {
         let params = json!({"consumer":consumer, "iqs":[iq]});
-        let mut reply = call(&operator, "route.what_if", &params).await;
-        let result = reply["result"].as_object_mut().unwrap();
-        // These are elapsed evaluation times, not facts about the pick.
-        result.remove("elapsed_ms");
-        result.remove("snapshot_ms");
+        let reply = preview(&operator, &params).await;
         let row = &reply["result"]["results"][0];
         assert_eq!(row["pick"]["route"], expected_route, "{reply}");
         assert_eq!(row["pick"].get("cost_usd"), Some(&expected_cost), "{reply}");
@@ -104,12 +219,73 @@ async fn live_handlers_match_route_settings_samples() {
             json!({"request":{"method":"route.what_if", "params":params}, "reply":reply}),
         );
     }
-    verify(samples);
+
+    let mut frozen = samples.clone();
+    for (name, sample) in &mut frozen {
+        if name.starts_with("what-if-") {
+            super::what_if_tests::project_route_settings_v1(&mut sample["reply"]["result"]);
+        }
+    }
+    verify("route-settings-v1", &frozen, false);
+
+    let params = json!({"consumer":MASON,"iqs":[100],"policy_patch":{"models":{
+        "fixture-subscription/standard":{"not_for":[MASON]},
+        "fixture-metered/strong":{"not_for":[MASON]},
+    }}});
+    let reply = preview(&operator, &params).await;
+    let row = &reply["result"]["results"][0];
+    assert_eq!(row.get("pick"), Some(&Value::Null), "{row}");
+    assert_eq!(row["adequate"], json!([]), "{row}");
+    assert_eq!(row["refusal"]["code"], "no_route", "{row}");
+    samples.insert(
+        "what-if-no-pick.json".into(),
+        json!({
+            "request":{"method":"route.what_if", "params":params}, "reply":reply,
+        }),
+    );
+
+    let mut settings = Value::Null;
+    harness.edit_config(|config| {
+        config["providers"][METERED]["pin_only"] = json!(true);
+        settings = config.clone();
+    });
+    let params = json!({"consumer":SIDEKICK,"iqs":[30],"eq":40});
+    let reply = preview(&operator, &params).await;
+    assert_setting(
+        &reply,
+        "fixture-metered/strong",
+        "/providers/fixture-metered/pin_only",
+    );
+    let row = &reply["result"]["results"][0];
+    assert_billing(row, "fixture-subscription/standard", "subscription");
+    assert_eq!(
+        row["adequate"][0]["fit"]["eq"]["requirement"], 40.0,
+        "{row}"
+    );
+    samples.insert(
+        "what-if-operator-exclusion.json".into(),
+        json!({
+            "settings":settings,
+            "request":{"method":"route.what_if", "params":params}, "reply":reply,
+        }),
+    );
+
+    let update = std::env::var_os("UPDATE_ROUTE_SETTINGS_V11_VECTORS").is_some();
+    verify("route-settings-v1.1", &samples, update);
 }
 
 async fn call(operator: &Route, method: &str, params: &Value) -> Value {
     let (frame, reply) = operator.call(method, params).await;
     assert_eq!(frame, FrameType::Response, "{method}: {reply}");
+    reply
+}
+
+async fn preview(operator: &Route, params: &Value) -> Value {
+    let mut reply = call(operator, "route.what_if", params).await;
+    let result = reply["result"].as_object_mut().unwrap();
+    // These are elapsed evaluation times, not facts about the pick.
+    result.remove("elapsed_ms");
+    result.remove("snapshot_ms");
     reply
 }
 
@@ -193,12 +369,12 @@ fn seed_metered_profiles(facts: &[ModelFact]) -> ClearProfileSnapshot {
     ClearProfileSnapshot
 }
 
-fn verify(samples: BTreeMap<String, Value>) {
-    let directory =
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../test-vectors/route-settings-v1");
-    let update = std::env::var_os("UPDATE_ROUTE_SETTINGS_VECTORS").is_some();
+fn verify(version: &str, samples: &BTreeMap<String, Value>, update: bool) {
+    let directory = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../test-vectors")
+        .join(version);
     let mut sums = String::new();
-    for (name, sample) in &samples {
+    for (name, sample) in samples {
         let expected = serde_json::to_string_pretty(sample).unwrap() + "\n";
         record_or_check(&directory.join(name), &expected, update);
         sums.push_str(&format!(

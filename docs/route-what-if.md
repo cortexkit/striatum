@@ -156,13 +156,18 @@ each head model adds the diagnostic fields `effort_source`, `variant` and
   "top_routable": {"elo": 1900, "eq": 1700},
   "adequate": [{
     "route": "provider/model",
+    "billing": "pay_per_token",
     "fit": {"elo": {"requirement": 50, "fact": 1800, "target": 1500, "fit": 1}},
     "adequacy": 1,
     "cost_usd": 0.012,
     "normalized_cost": 0.08
   }],
-  "pick": {"route": "provider/model", "variant": null, "cost_usd": 0.012},
-  "excluded": [{"route": "provider/other-model", "reason": "below_floor"}]
+  "pick": {"route": "provider/model", "variant": null, "billing": "pay_per_token", "cost_usd": 0.012},
+  "excluded": [
+    {"route": "provider/other-model", "reason": "below_floor"},
+    {"route": "provider/pinned-model", "reason": "models[\"provider/pinned-model\"].pin_only admits the route only when pinned",
+     "setting": "/models/provider~1pinned-model/pin_only"}
+  ]
 }
 ```
 
@@ -178,8 +183,23 @@ account-eligible route clearing the scorer's adequacy floor, not only the four
 alternatives retained in normal decision records; its order is not a ranking.
 `excluded` includes hard-admission reasons, below-floor routes, and the full
 settings rule explaining a `pin_only`, `pin_only_for`, `not_for` or `only_for`
-rejection. Below-floor routes may still be chosen by routing's normal best-effort
+rejection. Clients identify an operator exclusion by the presence of `setting`,
+not by matching the `reason` string, which can be prose. `setting` is a JSON
+Pointer to the effective rule in the routing settings (including request-local
+policy overrides), `"built_in"` for the default metered pin-only rule, or
+`"unknown"` when routing identifies an operator exclusion but cannot resolve its
+source. For example, `/models/provider~1pinned-model/pin_only` names the
+`pin_only` field of `provider/pinned-model` (`~1` escapes a slash in a key).
+Below-floor routes may still be chosen by routing's normal best-effort
 fallback when no route clears the floor.
+
+Each `adequate` entry and each non-null `pick` has `billing`: `subscription`
+for quota-priced plans, `pay_per_token` for metered service, or `free` for
+a keyless or zero-price route. If a route has both subscription and metered
+accounts, the marker describes the billing plane used to price the route in
+this evaluation, not every account that could run it. Missing task pricing
+does not imply free service, and a subscription stays `subscription` when its
+quota has no marginal cost before reset.
 
 `cost_usd` is the scorer's estimated economic **dollars per task**, including
 subscription value (the configured dollar value of consumed subscription quota)

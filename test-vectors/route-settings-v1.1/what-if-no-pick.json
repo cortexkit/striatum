@@ -1,0 +1,132 @@
+{
+  "reply": {
+    "result": {
+      "anchor_version": 5,
+      "concurrency": {
+        "accounts": [
+          {
+            "account_id": "catalog-account-fixture-metered-apikey",
+            "cap_counts": [
+              {
+                "effective_cap": null,
+                "holds_in_flight": 0,
+                "model": null,
+                "scope": "account"
+              }
+            ],
+            "provider": "fixture-metered"
+          },
+          {
+            "account_id": "catalog-account-fixture-subscription-apikey",
+            "cap_counts": [
+              {
+                "effective_cap": null,
+                "holds_in_flight": 0,
+                "model": null,
+                "scope": "account"
+              }
+            ],
+            "provider": "fixture-subscription"
+          }
+        ],
+        "enforcement_enabled": false
+      },
+      "consumer": "prefrontal.mason",
+      "results": [
+        {
+          "adequate": [],
+          "bar": {
+            "elo": 0.0,
+            "eq": 0.0
+          },
+          "excluded": [
+            {
+              "reason": "models[\"fixture-subscription/standard\"].not_for lists \"prefrontal.mason\"",
+              "route": "fixture-subscription/standard",
+              "setting": "/models/fixture-subscription~1standard/not_for"
+            },
+            {
+              "reason": "models[\"fixture-metered/strong\"].not_for lists \"prefrontal.mason\"",
+              "route": "fixture-metered/strong",
+              "setting": "/models/fixture-metered~1strong/not_for"
+            }
+          ],
+          "iq": 100.0,
+          "minimum_unverified_count": 0,
+          "pick": null,
+          "refusal": {
+            "code": "no_route",
+            "detail": {
+              "blockingCauses": [
+                {
+                  "adequateRoutes": [
+                    {
+                      "routeKey": "fixture-subscription/standard"
+                    },
+                    {
+                      "routeKey": "fixture-metered/strong"
+                    }
+                  ],
+                  "count": 2,
+                  "reason": "excluded_by_operator",
+                  "routes": [
+                    {
+                      "detail": "models[\"fixture-subscription/standard\"].not_for lists \"prefrontal.mason\"",
+                      "reason": "excluded_by_operator",
+                      "routeKey": "fixture-subscription/standard"
+                    },
+                    {
+                      "detail": "models[\"fixture-metered/strong\"].not_for lists \"prefrontal.mason\"",
+                      "reason": "excluded_by_operator",
+                      "routeKey": "fixture-metered/strong"
+                    }
+                  ]
+                }
+              ],
+              "reason": "no_available_model",
+              "rejected": [
+                {
+                  "detail": "models[\"fixture-subscription/standard\"].not_for lists \"prefrontal.mason\"",
+                  "reason": "excluded_by_operator",
+                  "routeKey": "fixture-subscription/standard"
+                },
+                {
+                  "detail": "models[\"fixture-metered/strong\"].not_for lists \"prefrontal.mason\"",
+                  "reason": "excluded_by_operator",
+                  "routeKey": "fixture-metered/strong"
+                }
+              ]
+            }
+          },
+          "top_routable": {
+            "elo": 0.0,
+            "eq": 0.0
+          }
+        }
+      ]
+    }
+  },
+  "request": {
+    "method": "route.what_if",
+    "params": {
+      "consumer": "prefrontal.mason",
+      "iqs": [
+        100
+      ],
+      "policy_patch": {
+        "models": {
+          "fixture-metered/strong": {
+            "not_for": [
+              "prefrontal.mason"
+            ]
+          },
+          "fixture-subscription/standard": {
+            "not_for": [
+              "prefrontal.mason"
+            ]
+          }
+        }
+      }
+    }
+  }
+}

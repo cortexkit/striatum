@@ -26,6 +26,29 @@ pub struct BillingPlane {
     pub rates: BTreeMap<String, BillingRate>,
 }
 
+/// Billing class of the route as priced, independent of the estimated task cost.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RouteBilling {
+    Subscription,
+    PayPerToken,
+    Free,
+}
+
+impl RouteBilling {
+    pub fn from_priced_fact(fact: &crate::ModelFact, subscription_covered: bool) -> Self {
+        // The scorer has already picked the billing class for a mixed route.
+        // Expiring quota can cost zero without changing the route's class.
+        if subscription_covered {
+            Self::Subscription
+        } else if fact.states_free_rates() {
+            Self::Free
+        } else {
+            Self::PayPerToken
+        }
+    }
+}
+
 /// Gateway credentials use the upstream API's metered rates, not subscription quota.
 pub fn is_api_metered_auth_method(method: &str) -> bool {
     matches!(method, "apikey" | "gateway")
