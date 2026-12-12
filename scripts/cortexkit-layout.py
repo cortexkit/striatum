@@ -1,5 +1,9 @@
 #!/usr/bin/env python3
-"""Reject tracked CortexKit files outside the shared project layout."""
+"""Reject tracked CortexKit files outside the shared project layout.
+
+Skills live in `.agents/skills/` (the Agent Skills location), never under
+`.cortexkit/`.
+"""
 
 import re
 import subprocess
@@ -7,7 +11,7 @@ import sys
 
 
 ALLOWED = re.compile(
-    rb"^\.cortexkit/(?:release-notes/|skills/|rules/|WORKER\.md$|[a-z0-9-]+\.jsonc$)"
+    rb"^\.cortexkit/(?:release-notes/|rules/|WORKER\.md$|[a-z0-9-]+\.jsonc$)"
 )
 
 

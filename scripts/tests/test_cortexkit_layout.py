@@ -37,12 +37,28 @@ class CortexkitLayoutTests(unittest.TestCase):
                               env=self.env, capture_output=True, text=True)
 
     def test_allowed_tree_passes(self):
-        for path in (".cortexkit/WORKER.md", ".cortexkit/skills/x/SKILL.md",
-                     ".cortexkit/rules/r.md", ".cortexkit/release-notes/n.md",
-                     ".cortexkit/striatum.jsonc", ".cortexkit/skills/x/a space.md"):
+        for path in (".cortexkit/WORKER.md", ".cortexkit/rules/r.md",
+                     ".cortexkit/release-notes/n.md", ".cortexkit/striatum.jsonc",
+                     ".cortexkit/rules/a space.md", ".agents/skills/x/SKILL.md"):
             self.add(path)
         result = self.check()
         self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_skill_at_the_old_place_is_rejected(self):
+        self.add(".cortexkit/skills/x/SKILL.md")
+        result = self.check()
+        self.assertEqual(result.returncode, 1)
+        self.assertIn(".cortexkit/skills/x/SKILL.md", result.stderr)
+
+    def test_repository_ignores_old_skills_and_not_agents_skills(self):
+        ignored = subprocess.run(
+            ["git", "check-ignore", "-q", "--no-index", ".cortexkit/skills/x/SKILL.md"],
+            cwd=ROOT, capture_output=True)
+        self.assertEqual(ignored.returncode, 0, ".cortexkit/skills/ must be ignored")
+        kept = subprocess.run(
+            ["git", "check-ignore", "-q", "--no-index", ".agents/skills/x/SKILL.md"],
+            cwd=ROOT, capture_output=True)
+        self.assertEqual(kept.returncode, 1, ".agents/skills/ must not be ignored")
 
     def test_unignored_tracked_file_is_rejected_even_though_ci_misses_it(self):
         self.add(".gitignore", ".cortexkit/*\n!.cortexkit/notes.md\n")
