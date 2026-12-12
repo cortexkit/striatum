@@ -248,7 +248,7 @@ pub(super) struct Evaluation<'a> {
     pub inputs: &'a RequestInputs,
     pub iq: f64,
     pub eq: Option<f64>,
-    pub evidence: std::sync::Mutex<striatum_core::model_router::RouteEvaluation>,
+    pub evidence: std::sync::Mutex<super::what_if::SweepEvidence>,
     pub effort_diagnostics: std::sync::Mutex<effort_preview::Diagnostics>,
 }
 
@@ -1898,8 +1898,9 @@ async fn select_at_tier_attempt(
     // Ordinary route.what_if model previews still return all three diagnostics.
     if let Some(view) = evaluation.filter(|_| !panel_seat) {
         let mut evidence = view.evidence.lock().unwrap();
-        let _ =
-            selection.score_candidates_evaluated(&usable, false, None, None, Some(&mut evidence));
+        let scoring = Some(&mut evidence.scoring);
+        let _ = selection.score_candidates_evaluated(&usable, false, None, None, scoring);
+        evidence.annotate(&operator_config, &consumer, &facts, &keyless_routes);
     }
 
     let project_pin = &inputs.project_pin;
@@ -2350,7 +2351,7 @@ async fn select_at_tier_attempt(
     if consumer_policy.operator_ladder() {
         selection.check_ladder_variant(&selected, explicit_variant.as_deref())?;
     }
-    let catalog_choice = {
+    let (catalog_choice, selected_fact) = {
         let fact = facts
             .iter()
             .filter(|fact| {
@@ -2366,7 +2367,7 @@ async fn select_at_tier_attempt(
             ) || (!classifier
                 && matches!(basis, Basis::Automatic)
                 && consumer_policy.operator_ladder()));
-        selection
+        let choice = selection
             .effort(
                 fact,
                 pinned,
@@ -2376,7 +2377,8 @@ async fn select_at_tier_attempt(
                     explicit_variant.as_deref()
                 },
             )
-            .expect("the catalog scorer removed workload-ineligible models")
+            .expect("the catalog scorer removed workload-ineligible models");
+        (choice, fact)
     };
     catalog_choice.apply_selection(&mut selected);
     price_answer::record_rejections(&mut selected.rejected, unpriceable);
@@ -2435,6 +2437,9 @@ async fn select_at_tier_attempt(
             "cost_usd": selected.score.objective.task_pricing.as_ref().filter(|price| price.price_unit == "task").and_then(|price| price.final_cost_usd),
         });
         catalog_choice.append_to(&mut preview);
+        if !panel_seat {
+            preview["billing"] = super::what_if::pick_billing(selected_fact, &selected, keyless);
+        }
         if selected
             .explanation
             .iter()

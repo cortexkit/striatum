@@ -9,6 +9,53 @@ enum PinOnlyScope {
     Model,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RuleSource<'a> {
+    Provider(&'a str, &'static str),
+    Model(&'a str, &'static str),
+    BuiltIn,
+}
+
+impl RuleSource<'_> {
+    fn setting(self) -> String {
+        use super::settings_shape::pointer;
+        match self {
+            Self::Provider(key, field) => pointer(&pointer("/providers", key), field),
+            Self::Model(key, field) => pointer(&pointer("/models", key), field),
+            Self::BuiltIn => "built_in".into(),
+        }
+    }
+}
+
+impl std::fmt::Display for RuleSource<'_> {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Provider(key, field) => write!(out, "providers.{key}.{field}"),
+            Self::Model(key, field) => write!(out, "models[{key:?}].{field}"),
+            Self::BuiltIn => out.write_str("built-in metered pin_only"),
+        }
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct EntityRefusal<'a> {
+    detail: String,
+    // Whether the refusal references a dot-qualified consumer pattern rather
+    // than a top-level consumer name.
+    dotted: bool,
+    source: RuleSource<'a>,
+}
+
+impl<'a> EntityRefusal<'a> {
+    fn new(source: RuleSource<'a>, detail: String, dotted: bool) -> Self {
+        Self {
+            detail,
+            dotted,
+            source,
+        }
+    }
+}
+
 /// Exact slash-delimited model prefixes, owned by one validated settings snapshot.
 #[derive(Debug)]
 pub(super) struct EntityPolicyIndex(BTreeMap<String, EntityPolicy>);
@@ -25,18 +72,17 @@ impl EntityPolicyIndex {
         )
     }
 
-    fn matching<'a>(&'a self, route: &'a str) -> impl Iterator<Item = (&'a str, &'a EntityPolicy)> {
+    fn matching<'a, 'r>(
+        &'a self,
+        route: &'r str,
+    ) -> impl Iterator<Item = (&'r str, &'a EntityPolicy)> {
         // Every matching key is either the whole route or ends at a slash.
         // Visit shortest first so each explicitly set field replaces its parent.
         route
             .match_indices('/')
             .map(|(end, _)| &route[..end])
             .chain(std::iter::once(route))
-            .filter_map(|key| {
-                self.0
-                    .get_key_value(key)
-                    .map(|(key, rules)| (key.as_str(), rules))
-            })
+            .filter_map(|key| self.0.get(key).map(|rules| (key, rules)))
     }
 }
 
@@ -491,7 +537,23 @@ impl LiveConfig {
             false,
             PinOnlyScope::ProviderAndModel,
         )
-        .map(|(detail, _)| detail)
+        .map(|refusal| refusal.detail)
+    }
+
+    pub(crate) fn exclusion_setting(
+        &self,
+        consumer: &str,
+        route: &str,
+        plane: Option<&striatum_core::billing::BillingPlane>,
+    ) -> Option<String> {
+        self.entity_refusal(
+            consumer,
+            route,
+            false,
+            default_pin_only(plane),
+            PinOnlyScope::ProviderAndModel,
+        )
+        .map(|refusal| refusal.source.setting())
     }
 
     /// Resolve entity restrictions from this snapshot for the full request name.
@@ -511,7 +573,7 @@ impl LiveConfig {
             false,
             PinOnlyScope::ProviderAndModel,
         )
-        .and_then(|(detail, dotted)| dotted.then_some(detail))
+        .and_then(|refusal| refusal.dotted.then_some(refusal.detail))
     }
 
     /// Contract slot names look up an operator-configured pin, not a caller's
@@ -603,14 +665,14 @@ impl LiveConfig {
         .is_none()
     }
 
-    fn entity_refusal(
+    fn entity_refusal<'a>(
         &self,
         consumer: &str,
-        route: &str,
+        route: &'a str,
         pinned: bool,
         default_pin_only: bool,
         scope: PinOnlyScope,
-    ) -> Option<(String, bool)> {
+    ) -> Option<EntityRefusal<'a>> {
         self.config.refusal_with_models(
             consumer,
             route,
@@ -707,65 +769,27 @@ impl RoutingConfigFile {
         route: &str,
         pinned: bool,
     ) -> Option<String> {
-        self.route_refusal_detail(consumer, route, pinned)
-            .map(|(detail, _)| detail)
-    }
-
-    /// The flag marks a refusal caused by a dotted consumer pattern. Root-only
-    /// rules retain the existing rejection shape without an added detail.
-    fn route_refusal_detail(
-        &self,
-        consumer: &str,
-        route: &str,
-        pinned: bool,
-    ) -> Option<(String, bool)> {
-        self.route_refusal_detail_with_default(consumer, route, pinned, false)
-    }
-
-    fn route_refusal_detail_with_default(
-        &self,
-        consumer: &str,
-        route: &str,
-        pinned: bool,
-        default_pin_only: bool,
-    ) -> Option<(String, bool)> {
-        self.route_refusal_detail_with_pin_scope(
-            consumer,
-            route,
-            pinned,
-            default_pin_only,
-            PinOnlyScope::ProviderAndModel,
-        )
-    }
-
-    fn route_refusal_detail_with_pin_scope(
-        &self,
-        consumer: &str,
-        route: &str,
-        pinned: bool,
-        default_pin_only: bool,
-        pin_only_scope: PinOnlyScope,
-    ) -> Option<(String, bool)> {
         let index = EntityPolicyIndex::compile(self);
         self.refusal_with_models(
             consumer,
             route,
             pinned,
-            default_pin_only,
-            pin_only_scope,
+            false,
+            PinOnlyScope::ProviderAndModel,
             index.matching(route),
         )
+        .map(|refusal| refusal.detail)
     }
 
     #[cfg(test)]
-    fn uncached_refusal(
-        &self,
+    fn uncached_refusal<'a>(
+        &'a self,
         consumer: &str,
-        route: &str,
+        route: &'a str,
         pinned: bool,
         default_pin_only: bool,
         pin_only_scope: PinOnlyScope,
-    ) -> Option<(String, bool)> {
+    ) -> Option<EntityRefusal<'a>> {
         // Preserve the original full-map scan as an independent matching oracle.
         let mut models: Vec<_> = self
             .model_routing
@@ -786,20 +810,20 @@ impl RoutingConfigFile {
         )
     }
 
-    fn refusal_with_models<'a>(
-        &'a self,
+    fn refusal_with_models<'a, 'rules>(
+        &self,
         consumer: &str,
-        route: &str,
+        route: &'a str,
         pinned: bool,
         default_pin_only: bool,
         pin_only_scope: PinOnlyScope,
-        models: impl Iterator<Item = (&'a str, &'a EntityPolicy)>,
-    ) -> Option<(String, bool)> {
+        models: impl Iterator<Item = (&'a str, &'rules EntityPolicy)>,
+    ) -> Option<EntityRefusal<'a>> {
         let provider = route.split('/').next().unwrap_or(route);
         let provider_rules = self.providers.get(provider).map(|policy| &policy.rules);
         let provider_pin_rules =
             provider_rules.filter(|_| matches!(pin_only_scope, PinOnlyScope::ProviderAndModel));
-        let provider_source = |field: &str| format!("providers.{provider}.{field}");
+        let provider_source = |field| RuleSource::Provider(provider, field);
         let mut only_for = provider_rules
             .and_then(|rules| rules.only_for.as_ref())
             .map(|names| (provider_source("only_for"), names));
@@ -814,7 +838,7 @@ impl RoutingConfigFile {
             .and_then(|rules| rules.pin_only_for.as_ref())
             .map(|names| (provider_source("pin_only_for"), names));
         for (key, rules) in models {
-            let model_source = |field: &str| format!("models[{key:?}].{field}");
+            let model_source = |field| RuleSource::Model(key, field);
             if let Some(names) = &rules.only_for {
                 only_for = Some((model_source("only_for"), names));
             }
@@ -835,11 +859,12 @@ impl RoutingConfigFile {
         // subscription mark overrides the billing-derived default, but never
         // an operator's separate pin-only rule.
         if pin_only.is_none() && default_pin_only && subscription != Some(true) {
-            pin_only = Some(("built-in metered pin_only".into(), true));
+            pin_only = Some((RuleSource::BuiltIn, true));
         }
         if let Some((source, names)) = only_for {
             if !names.iter().any(|name| consumer_matches(name, consumer)) {
-                return Some((
+                return Some(EntityRefusal::new(
+                    source,
                     format!("{source} {names:?} does not name {consumer:?}"),
                     names.iter().any(|name| name.contains('.')),
                 ));
@@ -847,18 +872,27 @@ impl RoutingConfigFile {
         }
         if let Some((source, names)) = not_for {
             if let Some(name) = names.iter().find(|name| consumer_matches(name, consumer)) {
-                return Some((format!("{source} lists {name:?}"), name.contains('.')));
+                return Some(EntityRefusal::new(
+                    source,
+                    format!("{source} lists {name:?}"),
+                    name.contains('.'),
+                ));
             }
         }
         if let Some((source, true)) = pin_only {
             if !pinned {
-                return Some((format!("{source} admits the route only when pinned"), false));
+                return Some(EntityRefusal::new(
+                    source,
+                    format!("{source} admits the route only when pinned"),
+                    false,
+                ));
             }
         }
         if let Some((source, names)) = pin_only_for {
             if !pinned {
                 if let Some(name) = names.iter().find(|name| consumer_matches(name, consumer)) {
-                    return Some((
+                    return Some(EntityRefusal::new(
+                        source,
                         format!("{source} lists {name:?}, so it admits the route only when pinned"),
                         name.contains('.'),
                     ));
@@ -872,8 +906,10 @@ impl RoutingConfigFile {
                 .is_some_and(|tail| tail == model || tail.starts_with(&format!("{model}/")))
         });
         (!served).then(|| {
-            (
-                format!("providers.{provider}.models {listed:?} does not list the model"),
+            let source = provider_source("models");
+            EntityRefusal::new(
+                source,
+                format!("{source} {listed:?} does not list the model"),
                 false,
             )
         })

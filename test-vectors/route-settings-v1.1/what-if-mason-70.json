@@ -1,0 +1,136 @@
+{
+  "reply": {
+    "result": {
+      "anchor_version": 5,
+      "concurrency": {
+        "accounts": [
+          {
+            "account_id": "catalog-account-fixture-metered-apikey",
+            "cap_counts": [
+              {
+                "effective_cap": null,
+                "holds_in_flight": 0,
+                "model": null,
+                "scope": "account"
+              }
+            ],
+            "provider": "fixture-metered"
+          },
+          {
+            "account_id": "catalog-account-fixture-subscription-apikey",
+            "cap_counts": [
+              {
+                "effective_cap": null,
+                "holds_in_flight": 0,
+                "model": null,
+                "scope": "account"
+              }
+            ],
+            "provider": "fixture-subscription"
+          }
+        ],
+        "enforcement_enabled": false
+      },
+      "consumer": "prefrontal.mason",
+      "results": [
+        {
+          "adequate": [
+            {
+              "adequacy": 1.0,
+              "billing": "pay_per_token",
+              "cost_usd": 0.002,
+              "fit": {
+                "elo": {
+                  "fact": 2000.0,
+                  "fit": 1.0,
+                  "requirement": 70.0,
+                  "target": 1765.2828812068042
+                }
+              },
+              "normalized_cost": 0.04,
+              "rates_per_mtok": {
+                "cache_write": null,
+                "cached_read": null,
+                "fresh_input": null,
+                "output": 2.0,
+                "reasoning": 2.0
+              },
+              "route": "fixture-metered/strong",
+              "task_pricing": {
+                "finalCostUsd": 0.002,
+                "listCostUsd": 0.002,
+                "normalizedCost": 0.04,
+                "omittedDimensions": [],
+                "pressure": 1.0,
+                "priceUnit": "task",
+                "profile": {
+                  "keepsTokenizer": true,
+                  "level": "own_cell",
+                  "ownTaskCount": 20,
+                  "ownWeight": 1.0,
+                  "taskCount": 20,
+                  "tokens": {
+                    "cacheWrite": 0.0,
+                    "cachedRead": 0.0,
+                    "freshInput": 0.0,
+                    "outputExcludingReasoning": 1000.0,
+                    "reasoning": 0.0
+                  }
+                },
+                "tokens": {
+                  "cacheWrite": 0.0,
+                  "cachedRead": 0.0,
+                  "freshInput": 0.0,
+                  "outputExcludingReasoning": 1000.0,
+                  "reasoning": 0.0
+                },
+                "unpricedDimensions": [],
+                "valueMultiplier": 1.0,
+                "valueSource": "pay-per-token"
+              }
+            }
+          ],
+          "bar": {
+            "elo": 1765.2828812068042,
+            "eq": 0.0
+          },
+          "excluded": [
+            {
+              "reason": "below_floor",
+              "route": "fixture-subscription/standard"
+            }
+          ],
+          "iq": 70.0,
+          "minimum_unverified_count": 0,
+          "pick": {
+            "billing": "pay_per_token",
+            "cost_usd": 0.002,
+            "effort_source": "none",
+            "grade": {
+              "elo": 2000.0,
+              "elo_effort": "unrecorded",
+              "eq": 2000.0,
+              "eq_effort": "unrecorded"
+            },
+            "route": "fixture-metered/strong",
+            "variant": null,
+            "workload_source": "settings"
+          },
+          "top_routable": {
+            "elo": 2000.0,
+            "eq": 2000.0
+          }
+        }
+      ]
+    }
+  },
+  "request": {
+    "method": "route.what_if",
+    "params": {
+      "consumer": "prefrontal.mason",
+      "iqs": [
+        70
+      ]
+    }
+  }
+}

@@ -150,12 +150,14 @@ fn golden(name: &str, answer: &Value) {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("fixtures")
         .join(name);
+    let mut answer = answer.clone();
+    project_route_settings_v1(&mut answer);
     if std::env::var_os("STRIATUM_RECORD_SWEEP").is_some() {
-        std::fs::write(path, serde_json::to_string_pretty(answer).unwrap() + "\n").unwrap();
+        std::fs::write(path, serde_json::to_string_pretty(&answer).unwrap() + "\n").unwrap();
     } else {
         let expected: Value =
             serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
-        assert_eq!(*answer, expected);
+        assert_eq!(answer, expected);
     }
 }
 

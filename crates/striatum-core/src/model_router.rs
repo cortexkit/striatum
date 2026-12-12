@@ -1984,6 +1984,7 @@ pub struct EvaluatedRoute {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub free_before_reset: Option<Box<ResetProjection>>,
     pub route: String,
+    pub billing: crate::billing::RouteBilling,
     pub fit: BTreeMap<ModelMetric, MetricFit>,
     pub adequacy: f64,
     pub cost_usd: Option<f64>,
@@ -2358,6 +2359,10 @@ fn admit_and_price_shortlist(
                         })
                         .cloned(),
                     route: a.route.route_key.clone(),
+                    billing: crate::billing::RouteBilling::from_priced_fact(
+                        &a.route.fact,
+                        s.objective.subscription_covered,
+                    ),
                     fit: a.adequacy.metrics.clone(),
                     adequacy: a.adequacy.adequacy,
                     cost_usd: s

@@ -1,6 +1,6 @@
 //! Operator-only, call-local evaluation of the live v1 selection pipeline.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
 use cortexkit_role_routing::errors::Refusal;
@@ -9,14 +9,97 @@ use cortexkit_role_routing::panel::{
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
+use striatum_core::billing::RouteBilling;
+use striatum_core::model_router::{
+    RouteEvaluation, SelectedModelRoute, REASON_EXCLUDED_BY_OPERATOR,
+};
 use striatum_core::panel::{ClassPanelPolicy, PanelExtraOrder};
+use striatum_core::{make_route_key, ModelFact};
 
 use super::{operator_config, provider_refusal, select, store_refusal, Caller, Deps};
+use crate::config_overrides::LiveConfig;
 
 #[path = "concurrency_snapshot.rs"]
 mod concurrency;
 #[path = "media_preview.rs"]
 mod media;
+
+#[derive(Default)]
+pub(super) struct SweepEvidence {
+    pub scoring: RouteEvaluation,
+    settings: HashMap<String, String>,
+}
+
+impl SweepEvidence {
+    pub fn annotate(
+        &mut self,
+        operator: &LiveConfig,
+        consumer: &str,
+        facts: &[ModelFact],
+        keyless: &HashSet<String>,
+    ) {
+        for route in &mut self.scoring.adequate {
+            if keyless.contains(&route.route) {
+                route.billing = RouteBilling::Free;
+            }
+        }
+        if !self
+            .scoring
+            .excluded
+            .iter()
+            .any(|entry| entry.reason == REASON_EXCLUDED_BY_OPERATOR)
+        {
+            return;
+        }
+        // The priced facts carry the billing plane used during admission.
+        // The live catalog alone cannot tell whether the metered rule applied.
+        let by_route: HashMap<_, _> = facts
+            .iter()
+            .enumerate()
+            .map(|(index, fact)| {
+                let key =
+                    make_route_key(&fact.provider_id, &fact.model_id, fact.variant.as_deref());
+                (key, (index, fact.billing_plane.as_ref()))
+            })
+            .collect();
+        let source = |key| {
+            let (index, plane) = *by_route.get(key)?;
+            operator
+                .exclusion_setting(consumer, key, plane)
+                .map(|setting| (index, setting))
+        };
+        for rejected in &self.scoring.excluded {
+            if rejected.reason != REASON_EXCLUDED_BY_OPERATOR {
+                continue;
+            }
+            let route = rejected.route_key.as_str();
+            let resolved = source(route).or_else(|| {
+                // The scorer also applies per-fact exclusions to descendants.
+                // When only an ancestor was denied, use the last matching denial,
+                // as the scorer does for its ordered list of model prefixes.
+                route
+                    .match_indices('/')
+                    .filter_map(|(end, _)| source(&route[..end]))
+                    .max_by_key(|(index, _)| *index)
+            });
+            let setting = resolved.map_or_else(|| "unknown".into(), |(_, setting)| setting);
+            self.settings.insert(route.to_owned(), setting);
+        }
+    }
+}
+
+pub(super) fn pick_billing(
+    fact: &ModelFact,
+    selected: &SelectedModelRoute,
+    keyless: bool,
+) -> Value {
+    let billing = if keyless {
+        RouteBilling::Free
+    } else {
+        RouteBilling::from_priced_fact(fact, selected.score.objective.subscription_covered)
+    };
+    json!(billing)
+}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -233,6 +316,7 @@ pub(super) async fn what_if_with_profile_lookup(
             // The count describes candidates that reached the quality check,
             // including candidates whose grade missed the current floor.
             let blocked = evidence
+                .scoring
                 .excluded
                 .iter()
                 .filter(|rejected| rejected.reason != "below_floor")
@@ -241,6 +325,7 @@ pub(super) async fn what_if_with_profile_lookup(
             effort_diagnostics.unverified_models(&blocked)
         };
         let mut excluded: Vec<_> = evidence
+            .scoring
             .excluded
             .into_iter()
             .map(|rejected| {
@@ -251,12 +336,18 @@ pub(super) async fn what_if_with_profile_lookup(
                         pinned_ladder,
                     )
                     .unwrap_or(rejected.reason);
-                json!({"route": rejected.route_key, "reason": reason})
+                // Preserve the wire reason, including its legacy prose, and
+                // expose the operator rule independently for clients.
+                let mut entry = json!({"route": rejected.route_key, "reason": reason});
+                if let Some(setting) = evidence.settings.get(&rejected.route_key) {
+                    entry["setting"] = json!(setting);
+                }
+                entry
             })
             .collect();
         excluded.extend(effort_diagnostics.exclusions());
-        let mut row = json!({"iq": iq, "bar": evidence.bar, "top_routable": evidence.top_routable,
-            "adequate": evidence.adequate, "pick": null, "excluded": excluded});
+        let mut row = json!({"iq": iq, "bar": evidence.scoring.bar, "top_routable": evidence.scoring.top_routable,
+            "adequate": evidence.scoring.adequate, "pick": null, "excluded": excluded});
         row["minimum_unverified_count"] = json!(minimum_unverified_count);
         match result {
             Ok(pick) => row["pick"] = pick,
