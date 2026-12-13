@@ -14,6 +14,8 @@ use super::{
 use crate::broca_credentials::BrocaCredentials;
 mod finish_rollback_tests;
 mod follow_up_tests;
+#[path = "media_batch2_tier_tests.rs"]
+mod media_batch2;
 mod model_rates_tests;
 mod unservable_tests;
 

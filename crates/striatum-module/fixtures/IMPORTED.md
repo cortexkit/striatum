@@ -292,6 +292,23 @@ than a single catalog snapshot.
 | `fusiform-media-wave1/replicate-wan-2.2-t2v-fast.json` | `d82e18732b31fced18fc15d178566e86fa2b832b4a8a26ddf751519a52611b8b` |
 | `fusiform-media-wave1/served-payloads-d274be5a.json` | `76b0174e146d5d07272bfadd1d1921787f24ee39431071885a537bd42fde12dc` |
 
+## Fusiform media batch 2
+
+`fusiform-media-batch2/` copies the 14 supplied `catalog.get` replies, manifest,
+and served-payload golden from Fusiform build `c2d5806f` byte for byte. The
+individual replies were verified against `SHA256SUMS`.
+
+| Imported path | SHA-256 |
+| --- | --- |
+| `fusiform-media-batch2/SHA256SUMS` | `63496bd97eb6ea41598c7d84fa9bf402f960945a10a1664735cb4591fb5a9c05` |
+| `fusiform-media-batch2/served-payloads-c2d5806f.json` | `43d35cc481fd1109c9b8bf8cd0f784fdf1cccf8b7e7bfd8d341e0f6cef3ff405` |
+
+The paired tests compare media selection, service tiers, and the head picker
+using the wave-1 and batch-2 served goldens. In both captures, the GPT-6 Luna
+Decisions row is fact-filtered and carries neither `existence` nor `wire.api`.
+The classifier and head/tier probes complete that row with synthetic facts
+and vary only `wire.api` on it. The recorded files are not changed.
+
 ## Worker-runner unpinned llm_classify routing request
 
 The select envelope was copied byte for byte from the worker runner's capture and verified
