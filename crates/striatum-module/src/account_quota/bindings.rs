@@ -170,7 +170,12 @@ pub(crate) fn stage_new_bindings(
             .map(str::to_owned)
     });
     let roster = build_roster(&effective, Some(previous), previous.fetched_at_ms);
-    let row = roster_with_listing(&roster, &listing, &state.credential_orgs)?;
+    let row = roster_with_listing(
+        &roster,
+        &listing,
+        &state.credential_orgs,
+        &state.identity_aliases,
+    )?;
     state.credential_identities = credential_identities(&effective);
     state.provider_mappings = provider_mappings(&effective);
     state.roster = Some(roster);

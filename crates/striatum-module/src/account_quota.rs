@@ -1484,6 +1484,8 @@ pub fn build_report(
 pub const ACCOUNT_REFRESH_INTERVAL: Duration = Duration::from_secs(60);
 
 pub(crate) mod recent_pace;
+mod reconcile;
+pub(crate) use reconcile::apply_listing as apply_and_persist_listing;
 mod watch;
 
 /// Everything the account views are built from, shared between the refresh
@@ -1493,6 +1495,7 @@ mod watch;
 pub struct AccountQuotaState {
     pub readings: AccountReadings,
     pub(crate) recent_pace: recent_pace::RecentPace,
+    pub(crate) identity_aliases: BTreeMap<String, reconcile::IdentityAlias>,
     pub roster: Option<VaultRoster>,
     pub(crate) provider_mappings: BTreeMap<String, Vec<ProviderMapping>>,
     pub(crate) catalog_providers: BTreeSet<String>,
@@ -1519,6 +1522,7 @@ impl Default for AccountQuotaState {
         Self {
             readings: AccountReadings::default(),
             recent_pace: Default::default(),
+            identity_aliases: Default::default(),
             roster: None,
             provider_mappings: BTreeMap::new(),
             catalog_providers: BTreeSet::new(),
@@ -1751,6 +1755,7 @@ pub fn restore_account_state(store: &SqliteRouteStateStore) -> AccountQuotaState
     }
     match store.account_vault_roster() {
         Ok(Some(row)) => {
+            state.identity_aliases = reconcile::restore_aliases(&row);
             match serde_json::from_str::<VaultRoster>(&row.roster_json) {
                 Ok(roster) => state.roster = Some(roster),
                 Err(error) => tracing::warn!(error = %error, "persisted vault roster undecodable"),
@@ -1803,7 +1808,12 @@ pub fn apply_roster_listing(
     state.credential_orgs = credential_orgs(listing);
     state.provider_mappings = provider_mappings(&effective);
     state.binding_listing = Some(Arc::new(listing.clone()));
-    let row = roster_with_listing(&roster, listing, &state.credential_orgs);
+    let row = roster_with_listing(
+        &roster,
+        listing,
+        &state.credential_orgs,
+        &state.identity_aliases,
+    );
     state.roster = Some(roster);
     state.roster_poll = RosterPoll::Listed { at_ms };
     bindings::log_inferred_accounts(state);
@@ -1814,6 +1824,7 @@ fn roster_with_listing(
     roster: &VaultRoster,
     listing: &ScopedCredentialListing,
     credential_orgs: &BTreeMap<String, String>,
+    aliases: &BTreeMap<String, reconcile::IdentityAlias>,
 ) -> Option<PersistedVaultRoster> {
     serde_json::to_value(roster).ok().map(|mut value| {
         // Keep the vault's original rows alongside any inferred identity so
@@ -1822,6 +1833,9 @@ fn roster_with_listing(
         value["listing_includes_conditions"] = Value::Bool(true);
         value["listing_includes_org_ids"] = Value::Bool(true);
         value["listing_includes_incarnation"] = Value::Bool(true);
+        if !aliases.is_empty() {
+            value["account_identity_aliases"] = serde_json::json!(aliases);
+        }
         PersistedVaultRoster {
             view: roster.view.clone(),
             roster_json: value.to_string(),
@@ -1941,8 +1955,10 @@ pub(super) fn apply_decoded_usage_reply(
     let mut rows = Vec::new();
     let mut completeness = Vec::new();
     for provider in providers {
-        let outcome =
+        let aliases = reconcile::quota_alias_inputs(state, &provider, &envelope);
+        let mut outcome =
             merge_provider_poll(&mut state.readings, &provider, &envelope, received_at_ms);
+        reconcile::keep_alias_readings(&mut state.readings, aliases, &mut outcome);
         state
             .recent_pace
             .update(&state.readings, &outcome, received_at_ms);
@@ -2230,44 +2246,36 @@ async fn apply_live_listing(
     // Derive which catalog providers Broca has credentials for from each
     // credential's operator-set provider IDs, reusing this fetched listing.
     // The cache lock is taken after the fetch, never across the network call.
-    if let Ok(mut credentials) = broca_credentials.lock() {
-        match &listing {
-            Ok(listing) => {
-                credentials.apply_listing(listing, at_ms.max(0) as u64);
-            }
-            Err(error) => credentials.note_failure(error),
-        }
-    }
     match &listing {
         Ok(listing) => {
             let mut persisted = persisted_view.lock().await;
             let mut last_view = persisted.clone();
             let (state, store, listing) = (state.clone(), store.clone(), listing.clone());
+            let credentials = Arc::clone(broca_credentials);
             let saved = crate::stage_timing::spawn_job_blocking(move || {
-                let gate = state
-                    .lock()
-                    .map_err(|_| "account cache poisoned")?
-                    .roster_write_gate
-                    .clone();
-                let _write = gate.lock().map_err(|_| "vault roster writer poisoned")?;
-                let row = apply_roster_listing(
-                    &mut *state.lock().map_err(|_| "account cache poisoned")?,
-                    &listing,
-                    at_ms,
-                );
-                if let Some(row) = row {
-                    persist_roster(&store, row, &mut last_view)?;
+                apply_and_persist_listing(&store, &state, &listing, at_ms, &mut last_view)?;
+                if let Ok(mut credentials) = credentials.lock() {
+                    credentials.apply_listing(&listing, at_ms.max(0) as u64);
                 }
-                Ok::<_, String>(last_view)
+                Ok::<_, striatum_core::route_state_store::RouteStateStoreError>(last_view)
             })
             .await;
             match saved {
                 Ok(Ok(last_view)) => *persisted = last_view,
-                Ok(Err(error)) => tracing::warn!(error = %error, "vault roster not persisted"),
-                Err(error) => tracing::warn!(error = %error, "vault roster refresh worker failed"),
+                Ok(Err(error)) => {
+                    tracing::warn!(error = %error, "vault roster not persisted");
+                    return None;
+                }
+                Err(error) => {
+                    tracing::warn!(error = %error, "vault roster refresh worker failed");
+                    return None;
+                }
             }
         }
         Err(error) => {
+            if let Ok(mut credentials) = broca_credentials.lock() {
+                credentials.note_failure(error);
+            }
             if let Ok(mut guard) = state.lock() {
                 guard.roster_poll = roster_poll_failure(error, at_ms);
             }
