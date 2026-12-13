@@ -59,6 +59,8 @@ mod select;
 #[cfg(test)]
 mod service_tier_tests;
 #[cfg(test)]
+mod settings_consumer_samples_tests;
+#[cfg(test)]
 mod settings_samples_tests;
 mod shapes;
 #[cfg(test)]
