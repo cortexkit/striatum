@@ -138,7 +138,6 @@ fn unchanged_tombstone_is_classified_once_across_selection_calls() {
             fixture.ingest.commit_inventory(at, &[claude(B, at)]);
             fixture.check_quota(at, false);
         }
-        // A refresh of the same listing is not new evidence about this row.
         fixture.publish_listing(omitted + 17);
         fixture.check_quota(omitted + 17, false);
     });

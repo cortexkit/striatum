@@ -123,8 +123,9 @@ impl AccountQuotaState {
             if let Some(credential) = conflicting {
                 warn_rejected_quota(credential, reading, "conflicting_account", now_ms);
             }
-            // Report a conflict against the credential the producer named.
-            // For the reading's own account, a tombstone takes precedence.
+            // A conflict is reported once against the credential the producer
+            // named. The reading account's own credentials get the tombstone
+            // reason when there is one, so no credential is warned twice.
             if let Some(reason) = if verdict.tombstoned {
                 Some("tombstoned")
             } else {
