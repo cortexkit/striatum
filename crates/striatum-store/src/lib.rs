@@ -37,6 +37,7 @@ use striatum_core::{
     OBSERVED_SPEED_WINDOW_MS, USAGE_MIN_DURATION_MS, USAGE_MIN_OUTPUT_TOKENS,
 };
 
+mod account_reconcile;
 mod account_selection;
 mod call_counts;
 pub use call_counts::{RoutingCallCount, RoutingCallCounts};
@@ -132,6 +133,7 @@ pub use retention::{
 pub use routing_v1::{V1Decision, V1Recorded, V1SelectionAdmission};
 pub use task_usage::{ClosedTaskUsage, ProviderTokenReporting, TaskTokenTotals};
 
+pub use account_reconcile::{AccountRekey, AccountRekeyRows};
 #[cfg(any(test, feature = "test-support"))]
 pub use account_selection::AccountServingCounts;
 pub use account_selection::ContinuationSourceRow;

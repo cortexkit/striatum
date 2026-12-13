@@ -38,7 +38,10 @@ impl Fixture {
     }
 
     fn empty() -> Self {
-        let harness = Harness::new("quota-binding");
+        Self::with_harness(Harness::new("quota-binding"))
+    }
+
+    fn with_harness(harness: Arc<Harness>) -> Self {
         let mut fact = super::super::account_classes_tests::account_fact("anthropic");
         fact.model_id = MODEL.into();
         fact.auth_methods = Some(vec!["oauth".into()]);
@@ -90,10 +93,14 @@ impl Fixture {
 
     fn apply_listing(&mut self, at: i64, listing: &ScopedCredentialListing) {
         let accounts = crate::ACCOUNT_QUOTA.get().unwrap();
-        let roster =
-            account_quota::apply_roster_listing(&mut accounts.lock().unwrap(), listing, at)
-                .unwrap();
-        crate::account_writer::put_account_vault_roster(self.harness.store(), &roster).unwrap();
+        account_quota::apply_and_persist_listing(
+            self.harness.store(),
+            accounts,
+            listing,
+            at,
+            &mut None,
+        )
+        .unwrap();
         self.credentials.apply_listing(listing, at as u64);
         self.credentials.refresh_serving_methods(
             &accounts.lock().unwrap(),

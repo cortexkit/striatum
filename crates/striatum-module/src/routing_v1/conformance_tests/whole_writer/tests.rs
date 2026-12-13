@@ -653,11 +653,15 @@ fn public_headers(source: &str) -> std::collections::BTreeMap<String, String> {
 }
 
 fn declared_mutable_commands() -> BTreeSet<String> {
-    public_headers(include_str!("../../../account_state.rs"))
-        .into_iter()
-        .filter(|(_, header)| header.contains("mut self"))
-        .map(|(name, _)| format!("account_command::{name}"))
-        .collect()
+    [
+        include_str!("../../../account_state.rs"),
+        include_str!("../../../account_state/reconcile.rs"),
+    ]
+    .into_iter()
+    .flat_map(public_headers)
+    .filter(|(_, header)| header.contains("mut self"))
+    .map(|(name, _)| format!("account_command::{name}"))
+    .collect()
 }
 
 // These methods update only the process-local concurrency queue, not durable

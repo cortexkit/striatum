@@ -435,7 +435,7 @@ fn account_for_inner(
     // Every refusal from here on was decided without the admission record: an
     // identical request may have committed this admission id since the check
     // above. Look again before refusing, and answer as that admission did.
-    let attempt = (|| -> Result<Value, Refusal> {
+    let attempt = || -> Result<Option<Value>, Refusal> {
         let request = request.clone();
         let principal = principal.clone();
         let body_json = body_json.clone();
@@ -592,12 +592,20 @@ fn account_for_inner(
             ctx,
             Some(record),
         ) {
-            OpReply::Result(result) => Ok(result),
+            OpReply::Result(result) => Ok(Some(result)),
+            error if account_selection::admission::needs_rekey_retry(&error) => Ok(None),
             error => Err(op_refusal(error)),
         }
-    })();
-    let refusal = match attempt {
-        Ok(answer) => return Ok(answer),
+    };
+    let response = match attempt() {
+        Ok(None) => attempt(),
+        response => response,
+    };
+    let refusal = match response {
+        Ok(Some(answer)) => return Ok(answer),
+        Ok(None) => Refusal::with(RefusalCode::AccountSelectionUnavailable,
+            "The vault account identity changed again while routing prepared this admission; retry shortly.",
+            &json!({"retry_after_s": 1})),
         Err(refusal) => refusal,
     };
     if budget.as_ref().is_some_and(|budget| budget.rolled_back()) {

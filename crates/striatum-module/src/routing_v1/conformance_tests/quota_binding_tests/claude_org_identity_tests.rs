@@ -61,6 +61,26 @@ async fn bare_fixture() -> Fixture {
     fixture
 }
 
+fn restart_from(fixture: &Fixture) -> Fixture {
+    let copy = cortexkit_test_support::ScratchDir::new("org-refresh-restart");
+    let state = fixture.harness.store_path();
+    for (source, name) in [
+        (state.clone(), "store.db"),
+        (state.with_file_name("history.db"), "history.db"),
+    ] {
+        rusqlite::Connection::open(source)
+            .unwrap()
+            .execute("VACUUM INTO ?1", [copy.join(name).to_str().unwrap()])
+            .unwrap();
+    }
+    let restarted = Fixture::with_harness(Harness::from_template(
+        "org-refresh",
+        &copy.join("store.db"),
+    ));
+    restarted.restore_quota();
+    restarted
+}
+
 async fn request(
     fixture: &Fixture,
     at: i64,
@@ -115,7 +135,7 @@ fn vault_listing_and_get_decode_recorded_claude_org_identity() {
 }
 
 #[tokio::test]
-async fn account_selection_bare_to_org_replaces_the_pin_even_on_the_same_login() {
+async fn account_selection_bare_to_org_keeps_the_pin_on_the_same_login() {
     let _clock = crate::InjectedClock::set(NOW as u64);
     let mut fixture = bare_fixture().await;
     let initial = admitted(
@@ -141,16 +161,23 @@ async fn account_selection_bare_to_org_replaces_the_pin_even_on_the_same_login()
         COMBINED,
         LOGIN,
     );
-    assert_eq!(after["reason"]["code"], "cold_scored", "{after}");
-    assert_ne!(after["pin"]["id"], initial["pin"]["id"]);
-    assert_eq!(
-        after["pin"]["generation"],
-        initial["pin"]["generation"].as_u64().unwrap() + 1
-    );
+    assert_eq!(after["reason"]["code"], "sticky_hit", "{after}");
+    assert_eq!(after["pin"]["id"], initial["pin"]["id"]);
+    assert_eq!(after["pin"]["generation"], initial["pin"]["generation"]);
+    crate::account_state::assert_load_equivalent(fixture.harness.store(), REFRESHED);
 }
 
 #[tokio::test]
-async fn account_selection_weekly_block_on_bare_id_does_not_hold_combined_login() {
+async fn account_selection_weekly_block_on_bare_id_holds_combined_login() {
+    assert_weekly_block_carries(false).await;
+}
+
+#[tokio::test]
+async fn vault_listing_reconciles_weekly_block_on_the_first_list_after_restart() {
+    assert_weekly_block_carries(true).await;
+}
+
+async fn assert_weekly_block_carries(restart: bool) {
     let _clock = crate::InjectedClock::set(NOW as u64);
     let mut fixture = bare_fixture().await;
     admitted(
@@ -181,26 +208,34 @@ async fn account_selection_weekly_block_on_bare_id_does_not_hold_combined_login(
     let blocked = request(&fixture, NOW, "while-blocked", "cold", &[(BARE, LOGIN)]).await;
     assert_eq!(blocked.0, FrameType::Error, "{blocked:?}");
 
+    if restart {
+        fixture = restart_from(&fixture);
+        let restored = active_fences(&fixture);
+        assert_eq!(restored[0].evidence.account_id, BARE);
+    }
     fixture.apply_listing(REFRESHED, &recorded_listing());
+    if restart {
+        fixture.bind().await;
+    }
+    // A newer reading with free quota can heal the wall; repeat the old
+    // observation under the new key so only the identity changes here.
     fixture
         .ingest
-        .snapshot(REFRESHED, &[usage(COMBINED, LOGIN, REFRESHED, 20.0)], false)
+        .snapshot(REFRESHED, &[usage(COMBINED, LOGIN, NOW, 20.0)], false)
         .await;
-    admitted(
-        request(
-            &fixture,
-            REFRESHED,
-            "after-wall",
-            "cold",
-            &[(COMBINED, LOGIN)],
-        )
-        .await,
-        COMBINED,
-        LOGIN,
-    );
+    let blocked = request(
+        &fixture,
+        REFRESHED,
+        "after-wall",
+        "cold",
+        &[(COMBINED, LOGIN)],
+    )
+    .await;
+    assert_eq!(blocked.0, FrameType::Error, "{blocked:?}");
     let fences = active_fences(&fixture);
     assert_eq!(fences.len(), 1, "{fences:?}");
-    assert_eq!(fences[0].evidence.account_id, BARE);
+    assert_eq!(fences[0].evidence.account_id, COMBINED);
+    crate::account_state::assert_load_equivalent(fixture.harness.store(), REFRESHED);
 }
 
 fn assert_scored_quota(fixture: &Fixture, id: &str, account: &str, percent: f64) {
@@ -222,7 +257,7 @@ fn assert_scored_quota(fixture: &Fixture, id: &str, account: &str, percent: f64)
 }
 
 #[tokio::test]
-async fn quota_stays_exact_across_org_refresh_in_both_arrival_orders() {
+async fn quota_carries_bare_usage_until_the_combined_reading_arrives() {
     let _clock = crate::InjectedClock::set(NOW as u64);
     let mut fixture = bare_fixture().await;
     admitted(
@@ -249,22 +284,26 @@ async fn quota_stays_exact_across_org_refresh_in_both_arrival_orders() {
     );
 
     fixture.apply_listing(REFRESHED, &recorded_listing());
-    request(
-        &fixture,
-        REFRESHED,
-        "only-bare-usage",
-        "cold",
-        &[(COMBINED, LOGIN)],
-    )
-    .await;
+    admitted(
+        request(
+            &fixture,
+            REFRESHED,
+            "only-bare-usage",
+            "cold",
+            &[(COMBINED, LOGIN)],
+        )
+        .await,
+        COMBINED,
+        LOGIN,
+    );
+    assert_scored_quota(&fixture, "only-bare-usage", COMBINED, 20.0);
     let decision = fixture.decision("only-bare-usage");
     assert_eq!(
         decision["explanation"]["roster"]["account_ids"],
         json!([COMBINED])
     );
     assert_eq!(
-        decision["explanation"]["accounts"][0]["exclusions"],
-        json!([{"reason": "quota_missing"}]),
+        decision["explanation"]["accounts"][0]["pending_bytes"], 2000,
         "{decision}"
     );
 
@@ -289,7 +328,7 @@ async fn quota_stays_exact_across_org_refresh_in_both_arrival_orders() {
     let later = REFRESHED + 1_000;
     fixture
         .ingest
-        .snapshot(later, &[usage(BARE, LOGIN, later, 63.0)], false)
+        .snapshot(later, &[usage(BARE, LOGIN, later, 63.0)], true)
         .await;
     admitted(
         request(
@@ -316,11 +355,11 @@ async fn quota_stays_exact_across_org_refresh_in_both_arrival_orders() {
     let [identity] = quota.roster.as_ref().unwrap().identities.as_slice() else {
         panic!("expected one vault identity: {:?}", quota.roster);
     };
-    assert_eq!(identity.first_seen_ms, REFRESHED);
+    assert_eq!(identity.first_seen_ms, NOW);
 }
 
 #[tokio::test]
-async fn quota_recent_pace_stays_with_bare_account() {
+async fn quota_recent_pace_follows_the_combined_account() {
     let _clock = crate::InjectedClock::set(NOW as u64);
     let mut fixture = Fixture::empty();
     let hour_ms = 3_600_000;
@@ -357,17 +396,12 @@ async fn quota_recent_pace_stays_with_bare_account() {
     );
 
     fixture.apply_listing(REFRESHED, &recorded_listing());
-    fixture
-        .ingest
-        .snapshot(REFRESHED, &[reading(COMBINED, REFRESHED, 31.0)], false)
-        .await;
     admitted(
         request(&fixture, REFRESHED, "after", "after", &[(COMBINED, LOGIN)]).await,
         COMBINED,
         LOGIN,
     );
-    assert_eq!(pace(BARE), Some(10.0));
-    assert_eq!(pace(COMBINED), None);
+    assert_eq!(pace(COMBINED), Some(10.0));
 }
 
 #[tokio::test]
@@ -419,15 +453,12 @@ async fn quota_binding_carries_inference_until_combined_account_is_explicit() {
     let at = REFRESHED + 1_000;
     fixture.apply_listing(at, &combined);
     assert_eq!(known(&combined).as_deref(), Some(COMBINED));
-    fixture
-        .ingest
-        .snapshot(at, &[usage(COMBINED, LOGIN, at, 37.0)], false)
-        .await;
-    admitted(
-        request(&fixture, at, "explicit", "explicit", &[(COMBINED, LOGIN)]).await,
+    let after = admitted(
+        request(&fixture, at, "explicit", "inferred", &[(COMBINED, LOGIN)]).await,
         COMBINED,
         LOGIN,
     );
+    assert_eq!(after["reason"]["code"], "sticky_hit", "{after}");
     assert_eq!(
         fixture.decision("explicit")["explanation"]["roster"]["account_ids"],
         json!([COMBINED])
@@ -455,7 +486,7 @@ fn in_flight(fixture: &Fixture, at: i64, account: &str) -> usize {
 }
 
 #[tokio::test]
-async fn account_selection_bare_to_org_opens_a_new_slot_before_old_run_finishes() {
+async fn account_selection_bare_to_org_keeps_the_slot_until_old_run_finishes() {
     let _clock = crate::InjectedClock::set(NOW as u64);
     let mut fixture = bare_fixture().await;
     one_slot_per_account(&fixture);
@@ -499,14 +530,33 @@ async fn account_selection_bare_to_org_opens_a_new_slot_before_old_run_finishes(
         .ingest
         .snapshot(REFRESHED, &[usage(COMBINED, LOGIN, REFRESHED, 37.0)], false)
         .await;
-    assert_eq!(in_flight(&fixture, REFRESHED, BARE), 1);
+    assert_eq!(waiting_on(&fixture, REFRESHED), [COMBINED]);
+    let full = request(
+        &fixture,
+        REFRESHED,
+        "blocked-after",
+        "blocked-before",
+        &[(COMBINED, LOGIN)],
+    )
+    .await;
+    assert_eq!(full.0, FrameType::Error, "{full:?}");
+    assert_eq!(full.1["detail"]["reason"], "concurrency_full", "{full:?}");
+    assert_eq!(in_flight(&fixture, REFRESHED, BARE), 0);
+    assert_eq!(in_flight(&fixture, REFRESHED, COMBINED), 1);
+    assert_eq!(waiting_on(&fixture, REFRESHED), [COMBINED]);
+
+    let finished = fixture.route.as_ref().unwrap().call("route.account_observe", &json!({
+        "event_id": "finish-old", "kind": "run_finished", "admission_id": "old-admission", "run_id": "old-run",
+        "served_account_id": BARE, "credential_id": LOGIN,
+    })).await;
+    assert_eq!(finished.0, FrameType::Response, "{finished:?}");
+    assert_eq!(in_flight(&fixture, REFRESHED, BARE), 0);
     assert_eq!(in_flight(&fixture, REFRESHED, COMBINED), 0);
-    assert_eq!(waiting_on(&fixture, REFRESHED), [BARE]);
     admitted(
         request(
             &fixture,
             REFRESHED,
-            "new-admission",
+            "after-finish",
             "blocked-before",
             &[(COMBINED, LOGIN)],
         )
@@ -514,25 +564,66 @@ async fn account_selection_bare_to_org_opens_a_new_slot_before_old_run_finishes(
         COMBINED,
         LOGIN,
     );
-    assert_eq!(in_flight(&fixture, REFRESHED, BARE), 1);
-    assert_eq!(in_flight(&fixture, REFRESHED, COMBINED), 1);
-    assert_eq!(waiting_on(&fixture, REFRESHED), [BARE]);
-    assert_eq!(
-        fixture.decision("new-admission")["explanation"]["accounts"][0]["pending_bytes"],
-        0
+    crate::account_state::assert_published_equals_fresh_load(
+        fixture.harness.store(),
+        "cap re-key and release",
     );
-
-    let finished = fixture.route.as_ref().unwrap().call("route.account_observe", &json!({
-        "event_id": "finish-old", "kind": "run_finished", "admission_id": "old-admission", "run_id": "old-run",
-    })).await;
-    assert_eq!(finished.0, FrameType::Response, "{finished:?}");
-    assert_eq!(in_flight(&fixture, REFRESHED, BARE), 0);
-    assert_eq!(in_flight(&fixture, REFRESHED, COMBINED), 1);
 }
 
 #[tokio::test]
-async fn account_selection_same_person_different_orgs_keep_separate_quota_and_slots() {
+async fn account_selection_retries_a_prepared_bare_admission_after_the_carry() {
     let _clock = crate::InjectedClock::set(NOW as u64);
+    let fixture = bare_fixture().await;
+    one_slot_per_account(&fixture);
+    let first = admitted(
+        request(&fixture, NOW, "before-race", "race", &[(BARE, LOGIN)]).await,
+        BARE,
+        LOGIN,
+    );
+    let accounts = crate::ACCOUNT_QUOTA.get().unwrap().clone();
+    let store = fixture.harness.store().clone();
+    let credentials = fixture.harness.credentials();
+    let fact = fixture.fact.clone();
+    crate::account_selection::admission::after_roster_prepared("race-admission", move || {
+        let listing = recorded_listing();
+        account_quota::apply_and_persist_listing(&store, &accounts, &listing, REFRESHED, &mut None)
+            .unwrap();
+        let quota = accounts.lock().unwrap().clone();
+        let mut credentials = credentials.lock().unwrap();
+        credentials.apply_listing(&listing, REFRESHED as u64);
+        credentials.refresh_serving_methods(&quota, &[fact], REFRESHED, &[]);
+    });
+    let request_on_old_view = || {
+        request(
+            &fixture,
+            REFRESHED,
+            "race-admission",
+            "race",
+            &[(BARE, LOGIN)],
+        )
+    };
+    let retried = admitted(request_on_old_view().await, COMBINED, LOGIN);
+    assert_eq!(retried["reason"]["code"], "sticky_hit", "{retried}");
+    assert_eq!(retried["pin"]["id"], first["pin"]["id"]);
+    assert_eq!(in_flight(&fixture, REFRESHED, BARE), 0);
+    assert_eq!(in_flight(&fixture, REFRESHED, COMBINED), 1);
+    assert_eq!(
+        admitted(request_on_old_view().await, COMBINED, LOGIN),
+        retried
+    );
+    let full = request(
+        &fixture,
+        REFRESHED,
+        "new-conversation",
+        "other",
+        &[(COMBINED, LOGIN)],
+    )
+    .await;
+    assert_eq!(full.0, FrameType::Error, "{full:?}");
+    assert_eq!(full.1["detail"]["reason"], "concurrency_full", "{full:?}");
+}
+
+fn two_org_listing() -> ScopedCredentialListing {
     let mut wire: Value = serde_json::from_slice(LIST_REPLY).unwrap();
     let mut other = wire["result"]["credentials"][0].clone();
     other["id"] = json!(OTHER_LOGIN);
@@ -552,9 +643,14 @@ async fn account_selection_same_person_different_orgs_keep_separate_quota_and_sl
         }));
     wire["result"]["grants"] = json!(2);
     wire["result"]["view"] = json!("two-organization-logins");
+    decode_list(wire)
+}
 
+#[tokio::test]
+async fn account_selection_same_person_different_orgs_keep_separate_quota_and_slots() {
+    let _clock = crate::InjectedClock::set(NOW as u64);
     let mut fixture = Fixture::empty();
-    fixture.apply_listing(NOW, &decode_list(wire));
+    fixture.apply_listing(NOW, &two_org_listing());
     fixture.bind().await;
     one_slot_per_account(&fixture);
     fixture
@@ -587,4 +683,206 @@ async fn account_selection_same_person_different_orgs_keep_separate_quota_and_sl
     );
     assert_eq!(in_flight(&fixture, NOW, COMBINED), 1);
     assert_eq!(in_flight(&fixture, NOW, OTHER_COMBINED), 1);
+}
+
+#[tokio::test]
+async fn account_selection_shared_weekly_wall_survives_each_side_of_an_org_split() {
+    let _clock = crate::InjectedClock::set(NOW as u64);
+    for keep_bare in [false, true] {
+        let mut fixture = Fixture::empty();
+        let mut split = two_org_listing();
+        let mut before = split.clone();
+        before.view = "shared-bare-account".into();
+        for row in &mut before.credentials {
+            row.account_id = Some(BARE.into());
+            row.record_version = 1;
+        }
+        fixture.apply_listing(NOW, &before);
+        fixture.bind().await;
+        fixture
+            .ingest
+            .snapshot(NOW, &[usage(BARE, LOGIN, NOW, 20.0)], true)
+            .await;
+        admitted(
+            request(&fixture, NOW, "before-split", "before", &[(BARE, LOGIN)]).await,
+            BARE,
+            LOGIN,
+        );
+        let observed = fixture.route.as_ref().unwrap().call("route.account_observe", &json!({
+            "event_id": "shared-wall", "kind": "account_limit_exhausted", "admission_id": "before-split",
+            "served_account_id": BARE, "credential_id": LOGIN, "limit_window": "seven_day",
+            "observed_at_ms": NOW, "resets_at_ms": NOW + 7_200_000, "resets_at_source": "body",
+        })).await;
+        assert_eq!(
+            observed.1["result"]["observation"]["bound"], true,
+            "{observed:?}"
+        );
+        let second = if keep_bare {
+            split.credentials[1] = before.credentials[1].clone();
+            BARE
+        } else {
+            OTHER_COMBINED
+        };
+        fixture.apply_listing(REFRESHED, &split);
+        fixture
+            .ingest
+            .snapshot(
+                REFRESHED,
+                &[
+                    usage(COMBINED, LOGIN, NOW, 20.0),
+                    usage(second, OTHER_LOGIN, NOW, 20.0),
+                ],
+                true,
+            )
+            .await;
+        for (admission, account, login) in [
+            ("first-wall", COMBINED, LOGIN),
+            ("other-wall", second, OTHER_LOGIN),
+        ] {
+            let blocked = request(
+                &fixture,
+                REFRESHED,
+                admission,
+                admission,
+                &[(account, login)],
+            )
+            .await;
+            assert_eq!(blocked.0, FrameType::Error, "{keep_bare}: {blocked:?}");
+        }
+        let fences = fixture
+            .harness
+            .store()
+            .account_read(|tx| tx.active_pool_fences("anthropic"))
+            .unwrap();
+        assert_eq!(fences.len(), 2, "{fences:?}");
+        assert_eq!(
+            fences
+                .iter()
+                .map(|row| row.evidence.account_id.as_str())
+                .collect::<std::collections::BTreeSet<_>>(),
+            [COMBINED, second].into_iter().collect()
+        );
+        assert_ne!(fences[0].evidence.fence_id, fences[1].evidence.fence_id);
+        assert_eq!(fences[0].pool_key, fences[1].pool_key);
+        assert_eq!(
+            fences[0].evidence.observed_at,
+            fences[1].evidence.observed_at
+        );
+        crate::account_state::assert_load_equivalent(fixture.harness.store(), REFRESHED);
+        let fresh = REFRESHED + 1_000;
+        fixture
+            .ingest
+            .snapshot(fresh, &[usage(COMBINED, LOGIN, fresh, 20.0)], false)
+            .await;
+        admitted(
+            request(&fixture, fresh, "healed", "healed", &[(COMBINED, LOGIN)]).await,
+            COMBINED,
+            LOGIN,
+        );
+        let other = request(
+            &fixture,
+            fresh,
+            "other-still-walled",
+            "other-still-walled",
+            &[(second, OTHER_LOGIN)],
+        )
+        .await;
+        assert_eq!(other.0, FrameType::Error, "{keep_bare}: {other:?}");
+    }
+}
+
+#[tokio::test]
+async fn vault_listing_reconciles_affinity_on_the_first_list_after_restart() {
+    let _clock = crate::InjectedClock::set(NOW as u64);
+    let fixture = bare_fixture().await;
+    let first = admitted(
+        request(&fixture, NOW, "before-restart", "sticky", &[(BARE, LOGIN)]).await,
+        BARE,
+        LOGIN,
+    );
+    let mut restarted = restart_from(&fixture);
+    let persisted = restarted
+        .harness
+        .store()
+        .account_vault_roster()
+        .unwrap()
+        .unwrap();
+    assert_eq!(persisted.view, before_refresh(Some(BARE), 1).view);
+    restarted.apply_listing(REFRESHED, &recorded_listing());
+    restarted.bind().await;
+    let after = admitted(
+        request(
+            &restarted,
+            REFRESHED,
+            "after-restart",
+            "sticky",
+            &[(COMBINED, LOGIN)],
+        )
+        .await,
+        COMBINED,
+        LOGIN,
+    );
+    assert_eq!(after["reason"]["code"], "sticky_hit", "{after}");
+    assert_eq!(after["pin"]["id"], first["pin"]["id"]);
+    assert_eq!(after["pin"]["generation"], first["pin"]["generation"]);
+    let mut after_commit = restart_from(&restarted);
+    after_commit.apply_listing(REFRESHED, &recorded_listing());
+    after_commit.bind().await;
+    let after_commit = admitted(
+        request(
+            &after_commit,
+            REFRESHED,
+            "after-second-restart",
+            "sticky",
+            &[(COMBINED, LOGIN)],
+        )
+        .await,
+        COMBINED,
+        LOGIN,
+    );
+    assert_eq!(
+        after_commit["reason"]["code"], "sticky_hit",
+        "{after_commit}"
+    );
+    assert_eq!(after_commit["pin"]["id"], first["pin"]["id"]);
+}
+
+#[tokio::test]
+async fn vault_listing_carries_combined_back_to_bare_on_rollback() {
+    let _clock = crate::InjectedClock::set(NOW as u64);
+    let mut fixture = Fixture::empty();
+    fixture.apply_listing(NOW, &recorded_listing());
+    fixture.bind().await;
+    fixture
+        .ingest
+        .snapshot(NOW, &[usage(COMBINED, LOGIN, NOW, 20.0)], true)
+        .await;
+    let first = admitted(
+        request(
+            &fixture,
+            NOW,
+            "before-rollback",
+            "sticky",
+            &[(COMBINED, LOGIN)],
+        )
+        .await,
+        COMBINED,
+        LOGIN,
+    );
+    fixture.apply_listing(REFRESHED, &before_refresh(Some(BARE), 3));
+    let after = admitted(
+        request(
+            &fixture,
+            REFRESHED,
+            "after-rollback",
+            "sticky",
+            &[(BARE, LOGIN)],
+        )
+        .await,
+        BARE,
+        LOGIN,
+    );
+    assert_eq!(after["reason"]["code"], "sticky_hit", "{after}");
+    assert_eq!(after["pin"]["id"], first["pin"]["id"]);
+    assert_eq!(after["pin"]["generation"], first["pin"]["generation"]);
 }

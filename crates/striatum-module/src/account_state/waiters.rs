@@ -9,7 +9,7 @@
 //! commands, so a rolled-back command leaves none and a batch's waiters are
 //! published only when its transaction commits.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use cortexkit_role_routing::declarations::ConsumerPriority;
@@ -72,6 +72,38 @@ pub(crate) fn rank(class: ConsumerPriority) -> u8 {
 }
 
 impl Waiters {
+    pub(super) fn rekey(
+        &mut self,
+        changes: &BTreeMap<(String, String), BTreeSet<String>>,
+        retained: &BTreeSet<String>,
+    ) {
+        if changes.is_empty() || self.by_conversation.is_empty() {
+            return;
+        }
+        for waiter in Arc::make_mut(&mut self.by_conversation).values_mut() {
+            let mut counts = Vec::new();
+            for count in &waiter.counts {
+                let key = (count.provider.clone(), count.account.clone());
+                if let Some(targets) = changes.get(&key) {
+                    // A refusal only stores the counts it could take, not the
+                    // offered credentials. After a split any of those counts
+                    // can still serve the conversation.
+                    counts.extend(targets.iter().map(|account| CapCount {
+                        account: account.clone(),
+                        ..count.clone()
+                    }));
+                    if !retained.contains(&count.account) {
+                        continue;
+                    }
+                }
+                counts.push(count.clone());
+            }
+            counts.sort();
+            counts.dedup();
+            waiter.counts = counts;
+        }
+    }
+
     /// The conversation's waiter, while it lasts.
     pub(crate) fn get(&self, conversation: &Conversation, now: i64) -> Option<&Waiter> {
         self.by_conversation

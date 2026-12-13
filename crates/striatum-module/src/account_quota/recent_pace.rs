@@ -58,6 +58,14 @@ impl Series {
 }
 
 impl RecentPace {
+    pub(super) fn carry(&mut self, source: &(String, String), target: &(String, String)) {
+        if let Some(pace) = self.0.get(source).cloned() {
+            Arc::make_mut(&mut self.0)
+                .entry(target.clone())
+                .or_insert(pace);
+        }
+    }
+
     pub(super) fn update(&mut self, readings: &AccountReadings, outcome: &MergeOutcome, now: i64) {
         if outcome.updated.is_empty() && outcome.tombstoned.is_empty() {
             return;

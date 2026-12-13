@@ -17,6 +17,7 @@ mod compact_rows;
 mod conversation_hash;
 mod inflight;
 mod pin_members;
+mod reconcile;
 mod shared_text;
 mod waiters;
 
@@ -40,6 +41,9 @@ pub(crate) struct AccountState {
     /// Conversations refused for concurrency that a free slot is held for.
     /// Memory only: a load starts with none.
     pub(crate) waiters: Waiters,
+    /// Old account spellings that an in-process admission may have selected
+    /// from a vault roster captured before the writer committed the re-key.
+    recent_rekeys: Arc<std::collections::BTreeMap<String, striatum_store::AccountRekey>>,
 }
 
 impl AccountState {
@@ -79,12 +83,13 @@ impl AccountState {
         Arc::new(state)
     }
 
-    // The writer calls this once inside a read transaction, with no attached
-    // working state. Quota readings and the vault roster are deliberately absent.
+    #[cfg(test)]
     fn load(tx: &AccountTx<'_>) -> RouteStateResult<Self> {
         Self::load_at(tx, crate::account_selection::now_ms())
     }
 
+    // The writer loads inside a read transaction, with no attached working
+    // state. Quota readings and the vault roster are deliberately absent.
     fn load_at(tx: &AccountTx<'_>, now: i64) -> RouteStateResult<Self> {
         let mut rows = tx.load_admission_group()?;
         let sources = std::mem::take(&mut rows.continuation_sources);
@@ -97,6 +102,7 @@ impl AccountState {
             inflight,
             blocks: tx.load_block_state()?,
             waiters: Waiters::default(),
+            recent_rekeys: Default::default(),
         })
     }
 }
@@ -240,10 +246,16 @@ impl AccountStateBridge for StateOwner {
             }
         }
         #[cfg(test)]
-        if let Some(now) = self.load_now_ms {
-            return AccountState::load_at(tx, now).map(|state| Box::new(state) as _);
+        let now = self
+            .load_now_ms
+            .unwrap_or_else(crate::account_selection::now_ms);
+        #[cfg(not(test))]
+        let now = crate::account_selection::now_ms();
+        let mut state = AccountState::load_at(tx, now)?;
+        if let Some(published) = self.published.read().unwrap().as_ref() {
+            state.recent_rekeys = Arc::clone(&published.recent_rekeys);
         }
-        AccountState::load(tx).map(|state| Box::new(state) as _)
+        Ok(Box::new(state))
     }
 
     fn publish(&self, state: &dyn AccountWorkingState, generation: u64) {
@@ -338,6 +350,8 @@ pub(crate) fn assert_load_equivalent(store: &SqliteRouteStateStore, now: i64) {
         .unwrap();
     // Publication generations count commits and are not stored in SQL.
     loaded.generation = published.generation;
+    // An admission prepared before a carry cannot survive process restart.
+    loaded.recent_rekeys = published.recent_rekeys.clone();
     assert_eq!(
         *published, loaded,
         "published account state differs from a fresh SQL load"
@@ -372,7 +386,8 @@ pub(crate) fn snapshot(store: &SqliteRouteStateStore) -> RouteStateResult<Arc<Ac
         .map_err(|_| RouteStateStoreError("account state publisher has the wrong type".into()))
 }
 
-/// Compare published `AccountState` with a fresh SQL load, ignoring `generation`.
+/// Compare published `AccountState` with a fresh SQL load. Publication
+/// generation and the guard for already prepared admissions are process-local.
 /// Neither includes recheck clocks for non-observation blocks whose source is
 /// absent or no longer an origin; `assert_canonical_block_clocks_for_test`
 /// checks that those rows have no leftover claim state.
@@ -381,6 +396,7 @@ pub(crate) fn assert_fresh_load_for_test(store: &SqliteRouteStateStore, now: i64
     // Capture memory first: loading SQL must not repair the value being checked.
     let mut memory = (*snapshot(store).unwrap()).clone();
     memory.generation = 0;
+    memory.recent_rekeys = Default::default();
     let loaded = store
         .account_transaction(|tx| AccountState::load_at(tx, now))
         .unwrap();
