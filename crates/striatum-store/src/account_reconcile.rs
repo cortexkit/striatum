@@ -252,7 +252,8 @@ fn copy_account_block(
     probe_owners: &[&str],
 ) -> rusqlite::Result<()> {
     // A block on a credential recognizes its associated quota fences by ID
-    // prefix. Preserve that prefix but give each account its own fence to heal.
+    // prefix. Preserve that prefix, but give each account its own fence ID, so
+    // a later reading or success clears only that account's copy.
     let fence = format!("{fence_id}:account-carry:{at}:{new}");
     let new_key = serde_json::json!([fence]).to_string();
     conn.execute(&copy_account_block_sql(), params![key, new, new_key])?;
