@@ -182,7 +182,7 @@ pub(crate) fn apply_listing(
         )?;
         for (change, result) in changes.iter().zip(carried) {
             tracing::info!(credential_id=%change.credential, old_account_id=%change.old, new_account_id=%change.new,
-                affinities=result.affinities.len(), pins=result.pins, admissions=result.admissions.len(), blocks=result.blocks,
+                affinities=result.affinities, pins=result.pins, admissions=result.admissions, blocks=result.blocks,
                 "carried vault login account state");
         }
         *persisted_view = Some(view);

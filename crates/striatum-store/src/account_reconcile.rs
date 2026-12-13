@@ -15,29 +15,46 @@ pub struct AccountRekey {
 }
 
 #[derive(Debug, Default)]
-pub struct AccountRekeyRows {
+pub struct AccountRekeyKeys {
     /// (principal, conversation hash, provider)
     pub affinities: Vec<(String, String, String)>,
     /// (principal, admission id)
     pub admissions: Vec<(String, String)>,
+    pub pins: BTreeSet<String>,
+    pub providers: BTreeSet<String>,
+}
+
+#[derive(Debug, Default)]
+pub struct AccountRekeyRows {
+    pub affinities: usize,
+    pub admissions: usize,
     pub pins: usize,
     pub blocks: usize,
 }
 
-fn keys<const N: usize>(
-    conn: &Connection,
-    sql: &str,
-    rekey: &AccountRekey,
-) -> rusqlite::Result<Vec<[String; N]>> {
-    let mut statement = conn.prepare(sql)?;
-    let rows = statement.query_map(params![rekey.credential, rekey.old, rekey.new], |row| {
-        (0..N)
-            .map(|i| row.get::<_, String>(i))
-            .collect::<rusqlite::Result<Vec<_>>>()
-    })?;
-    rows.map(|row| row.map(|row| row.try_into().expect("one value per RETURNING column")))
-        .collect()
-}
+const REKEY_PIN: &str = "UPDATE account_pin SET account_id=?1
+    WHERE pin_id=?2 AND credential_id=?3 AND account_id=?4";
+const REKEY_AFFINITY: &str = "UPDATE account_affinity SET account_id=?1
+    WHERE principal=?2 AND conversation_hash=?3 AND provider=?4 AND credential_id=?5 AND account_id=?6";
+const REKEY_ADMISSION: &str = "UPDATE account_admission SET account_id=?1
+    WHERE principal=?2 AND admission_id=?3 AND credential_id=?4 AND account_id=?5
+    AND state IN ('reserved','started','expired')";
+const REKEY_CREDENTIAL_BLOCKS: &str =
+    "UPDATE block INDEXED BY block_held_credential SET account_id=?1
+    WHERE credential_id=?2 AND account_id=?3 AND (cleared_by IS NULL OR cleared_by='kept')
+    AND (source_present=1 OR kind='observation') AND source_present=1";
+const FIND_ACCOUNT_WALLS: &str = "SELECT origin_key,json_extract(origin_key,'$[0]')
+    FROM block INDEXED BY block_scope WHERE provider=?1 AND credential_id IS NULL AND account_id=?2
+    AND kind='account' AND source_present=1 AND (cleared_by IS NULL OR cleared_by='kept')";
+const COPY_PROBE_AUTHORIZATION: &str = "INSERT INTO probe_authorization
+    (owner,kind,origin_key,evidence,evidence_at,claimed_at,claim_generation)
+    SELECT owner,kind,?3,evidence,evidence_at,claimed_at,claim_generation
+    FROM probe_authorization WHERE owner=?1 AND kind='account' AND origin_key=?2 ON CONFLICT DO NOTHING";
+const COPY_SUCCESS_PROOF: &str = "INSERT INTO success_proof(fence_id,pool_key_json,evidence_at,healed_at)
+    SELECT ?2,pool_key_json,evidence_at,healed_at FROM success_proof WHERE fence_id=?1 ON CONFLICT DO NOTHING";
+const INSERT_CARRIED_READING: &str = "INSERT INTO account_quota_reading
+    (provider,account_id,entry_json,fetched_at,received_at,tombstoned_at)
+    VALUES (?1,?2,?3,?4,?5,?6) ON CONFLICT(provider,account_id) DO NOTHING";
 
 impl AccountTx<'_> {
     /// Commit the checkpoint with the rows it re-keys. Reloading that checkpoint
@@ -45,7 +62,7 @@ impl AccountTx<'_> {
     pub fn reconcile_vault_accounts(
         &self,
         roster: &PersistedVaultRoster,
-        rekeys: &[AccountRekey],
+        rekeys: &[(&AccountRekey, AccountRekeyKeys)],
         retained: &BTreeSet<String>,
         readings: &[PersistedAccountReading],
     ) -> RouteStateResult<Vec<AccountRekeyRows>> {
@@ -53,64 +70,30 @@ impl AccountTx<'_> {
         let _entry = crate::writer_entry_trace::enter(
             "account_tx::account_reconcile::reconcile_vault_accounts",
         );
+        // The authorization primary key starts with owner. Take the live
+        // owner keys from the working block state rather than scanning SQL.
+        let mut probe_owners = BTreeMap::<&str, Vec<&str>>::new();
+        let blocks = self.working_blocks()?;
+        if let Some(blocks) = &blocks {
+            for row in blocks.authorizations().filter(|row| row.kind == "account") {
+                probe_owners
+                    .entry(&row.origin_key)
+                    .or_default()
+                    .push(&row.owner);
+            }
+        }
         let mut result = Vec::with_capacity(rekeys.len());
         let mut account_blocks = BTreeMap::<(String, &str), BTreeMap<&str, usize>>::new();
-        for (index, rekey) in rekeys.iter().enumerate() {
-            let args = params![rekey.credential, rekey.old, rekey.new];
-            let pins = self.conn.execute(
-                "UPDATE account_pin SET account_id=?3 WHERE credential_id=?1 AND account_id=?2 AND (
-                    EXISTS(SELECT 1 FROM account_affinity a WHERE a.pin_id=account_pin.pin_id)
-                    OR EXISTS(SELECT 1 FROM account_admission a WHERE a.pin_id=account_pin.pin_id
-                        AND a.state IN ('reserved','started','expired')))", args,
-            ).map_err(err)?;
-            let affinities: Vec<_> = keys::<3>(
-                self.conn,
-                "UPDATE account_affinity SET account_id=?3 WHERE credential_id=?1 AND account_id=?2
-                 RETURNING principal,conversation_hash,provider",
-                rekey,
-            )
-            .map_err(err)?
-            .into_iter()
-            .map(|[a, b, c]| (a, b, c))
-            .collect();
-            let admissions = keys::<2>(self.conn,
-                "UPDATE account_admission SET account_id=?3 WHERE credential_id=?1 AND account_id=?2
-                 AND state IN ('reserved','started','expired') RETURNING principal,admission_id", rekey,
-            ).map_err(err)?.into_iter().map(|[a,b]| (a,b)).collect();
-            let blocks = self
-                .conn
-                .execute(
-                    "UPDATE block SET account_id=?3 WHERE credential_id=?1 AND account_id=?2
-                  AND source_present=1 AND (cleared_by IS NULL OR cleared_by='kept')",
-                    args,
-                )
-                .map_err(err)?;
-            let mut providers = rekey.providers.clone();
-            providers.extend(affinities.iter().map(|(_, _, provider)| provider.clone()));
-            let mut observed = self.conn.prepare(
-                "SELECT DISTINCT provider FROM account_admission WHERE credential_id=?1 AND account_id IN (?2,?3)",
-            ).map_err(err)?;
-            for provider in observed
-                .query_map(params![rekey.credential, rekey.old, rekey.new], |row| {
-                    row.get::<_, String>(0)
-                })
-                .map_err(err)?
-            {
-                providers.insert(provider.map_err(err)?);
-            }
-            for provider in providers {
+        for (index, (rekey, keys)) in rekeys.iter().enumerate() {
+            let rows = rekey_live_rows(self.conn, rekey, keys).map_err(err)?;
+            for provider in &keys.providers {
                 account_blocks
-                    .entry((provider, &rekey.old))
+                    .entry((provider.clone(), &rekey.old))
                     .or_default()
                     .entry(&rekey.new)
                     .or_insert(index);
             }
-            result.push(AccountRekeyRows {
-                affinities,
-                admissions,
-                pins,
-                blocks,
-            });
+            result.push(rows);
         }
         // Read each source before changing any of them: two credentials can
         // switch in opposite directions in the same listing.
@@ -128,8 +111,18 @@ impl AccountTx<'_> {
                     if move_to == Some(target) {
                         move_account_block(self.conn, key, target).map_err(err)?;
                     } else {
-                        copy_account_block(self.conn, key, fence_id, target, roster.fetched_at)
-                            .map_err(err)?;
+                        copy_account_block(
+                            self.conn,
+                            key,
+                            fence_id,
+                            target,
+                            roster.fetched_at,
+                            probe_owners
+                                .get(key.as_str())
+                                .map(Vec::as_slice)
+                                .unwrap_or_default(),
+                        )
+                        .map_err(err)?;
                     }
                     result[index].blocks += 1;
                 }
@@ -138,29 +131,78 @@ impl AccountTx<'_> {
         for reading in readings {
             // An exact reading at the destination (including a tombstone) wins
             // over carried evidence, even if an old-format reading is newer.
-            self.conn.execute(
-                "INSERT INTO account_quota_reading (provider,account_id,entry_json,fetched_at,received_at,tombstoned_at)
-                 VALUES (?1,?2,?3,?4,?5,?6) ON CONFLICT(provider,account_id) DO NOTHING",
-                params![reading.provider, reading.account_id, reading.entry_json, reading.fetched_at,
-                    reading.received_at, reading.tombstoned_at],
-            ).map_err(err)?;
+            self.conn
+                .execute(
+                    INSERT_CARRIED_READING,
+                    params![
+                        reading.provider,
+                        reading.account_id,
+                        reading.entry_json,
+                        reading.fetched_at,
+                        reading.received_at,
+                        reading.tombstoned_at
+                    ],
+                )
+                .map_err(err)?;
         }
         self.put_account_vault_roster(roster)?;
         Ok(result)
     }
 }
 
-const ACCOUNT_WALL: &str = "kind='account' AND credential_id IS NULL AND source_present=1
-    AND (cleared_by IS NULL OR cleared_by='kept')";
+fn rekey_live_rows(
+    conn: &Connection,
+    rekey: &AccountRekey,
+    keys: &AccountRekeyKeys,
+) -> rusqlite::Result<AccountRekeyRows> {
+    let mut pins = 0;
+    let mut pin = conn.prepare_cached(REKEY_PIN)?;
+    for key in &keys.pins {
+        // An admission can use a different credential than the pin it names.
+        // In that case the pin is part of another login and must not move.
+        pins += pin.execute(params![rekey.new, key, rekey.credential, rekey.old])?;
+    }
+    let mut affinity = conn.prepare_cached(REKEY_AFFINITY)?;
+    for (principal, hash, provider) in &keys.affinities {
+        let changed = affinity.execute(params![
+            rekey.new,
+            principal,
+            hash,
+            provider,
+            rekey.credential,
+            rekey.old
+        ])?;
+        crate::block_state::expect_changes(changed, 1, "re-keying live affinity")?;
+    }
+    let mut admission = conn.prepare_cached(REKEY_ADMISSION)?;
+    for (principal, id) in &keys.admissions {
+        let changed = admission.execute(params![
+            rekey.new,
+            principal,
+            id,
+            rekey.credential,
+            rekey.old
+        ])?;
+        crate::block_state::expect_changes(changed, 1, "re-keying open admission")?;
+    }
+    let blocks = conn.execute(
+        REKEY_CREDENTIAL_BLOCKS,
+        params![rekey.new, rekey.credential, rekey.old],
+    )?;
+    Ok(AccountRekeyRows {
+        affinities: keys.affinities.len(),
+        admissions: keys.admissions.len(),
+        pins,
+        blocks,
+    })
+}
 
 fn account_block_keys(
     conn: &Connection,
     provider: &str,
     account: &str,
 ) -> rusqlite::Result<Vec<(String, String)>> {
-    let mut query = conn.prepare(&format!(
-        "SELECT origin_key,json_extract(origin_key,'$[0]') FROM block WHERE provider=?1 AND account_id=?2 AND {ACCOUNT_WALL}"
-    ))?;
+    let mut query = conn.prepare_cached(FIND_ACCOUNT_WALLS)?;
     let rows = query.query_map([provider, account], |row| Ok((row.get(0)?, row.get(1)?)))?;
     rows.collect()
 }
@@ -171,27 +213,18 @@ const REKEY_FENCE_META: &str = "json_set(source_metadata_json,'$.fence_json',
 fn move_account_block(conn: &Connection, key: &str, new: &str) -> rusqlite::Result<usize> {
     // The raw refusal remains the evidence token used by claims. The fence
     // projection is what names the current account to the allocator.
-    conn.execute(
-        &format!(
-            "UPDATE block SET account_id=?2, source_metadata_json={REKEY_FENCE_META}
-         WHERE kind='account' AND origin_key=?1"
-        ),
-        params![key, new],
+    conn.execute(&move_account_block_sql(), params![key, new])
+}
+
+fn move_account_block_sql() -> String {
+    format!(
+        "UPDATE block SET account_id=?2, source_metadata_json={REKEY_FENCE_META}
+        WHERE kind='account' AND origin_key=?1"
     )
 }
 
-fn copy_account_block(
-    conn: &Connection,
-    key: &str,
-    fence_id: &str,
-    new: &str,
-    at: i64,
-) -> rusqlite::Result<()> {
-    // Keep the source id's prefix: credential quota walls link their holds by
-    // that prefix. Distinct suffixes let each account heal independently.
-    let fence = format!("{fence_id}:account-carry:{at}:{new}");
-    let new_key = serde_json::json!([fence]).to_string();
-    conn.execute(&format!(
+fn copy_account_block_sql() -> String {
+    format!(
         "INSERT INTO block(kind,origin_key,provider,account_id,credential_id,model,size_class,
           principal,admission_id,observation_id,pool_key_json,listing_fingerprint,recovery_set_json,
           evidence,evidence_at,quota,classified,deadline,reset_at,next_recheck_at,reset_check_at,
@@ -207,18 +240,30 @@ fn copy_account_block(
           cooldown_until,quota_exhausted_until,reason,code,wall_class,wall_unscoped,scope_error,
           {REKEY_FENCE_META}
          FROM block WHERE kind='account' AND origin_key=?1 ON CONFLICT(kind,origin_key) DO NOTHING"
-    ), params![key,new,new_key])?;
-    conn.execute(
-        "INSERT INTO probe_authorization(owner,kind,origin_key,evidence,evidence_at,claimed_at,claim_generation)
-         SELECT owner,kind,?2,evidence,evidence_at,claimed_at,claim_generation
-         FROM probe_authorization WHERE kind='account' AND origin_key=?1 ON CONFLICT DO NOTHING",
-        params![key,new_key],
-    )?;
-    conn.execute(
-        "INSERT INTO success_proof(fence_id,pool_key_json,evidence_at,healed_at)
-         SELECT ?2,pool_key_json,evidence_at,healed_at FROM success_proof
-         WHERE fence_id=?1 ON CONFLICT DO NOTHING",
-        params![fence_id, fence],
-    )?;
+     )
+}
+
+fn copy_account_block(
+    conn: &Connection,
+    key: &str,
+    fence_id: &str,
+    new: &str,
+    at: i64,
+    probe_owners: &[&str],
+) -> rusqlite::Result<()> {
+    // A block on a credential recognizes its associated quota fences by ID
+    // prefix. Preserve that prefix but give each account its own fence to heal.
+    let fence = format!("{fence_id}:account-carry:{at}:{new}");
+    let new_key = serde_json::json!([fence]).to_string();
+    conn.execute(&copy_account_block_sql(), params![key, new, new_key])?;
+    let mut copy = conn.prepare_cached(COPY_PROBE_AUTHORIZATION)?;
+    for owner in probe_owners {
+        copy.execute(params![owner, key, new_key])?;
+    }
+    conn.execute(COPY_SUCCESS_PROOF, params![fence_id, fence])?;
     Ok(())
 }
+
+#[cfg(test)]
+#[path = "account_reconcile/query_plan_tests.rs"]
+mod query_plan_tests;

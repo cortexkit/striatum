@@ -133,7 +133,7 @@ pub use retention::{
 pub use routing_v1::{V1Decision, V1Recorded, V1SelectionAdmission};
 pub use task_usage::{ClosedTaskUsage, ProviderTokenReporting, TaskTokenTotals};
 
-pub use account_reconcile::{AccountRekey, AccountRekeyRows};
+pub use account_reconcile::{AccountRekey, AccountRekeyKeys, AccountRekeyRows};
 #[cfg(any(test, feature = "test-support"))]
 pub use account_selection::AccountServingCounts;
 pub use account_selection::ContinuationSourceRow;
