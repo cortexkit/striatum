@@ -1,6 +1,7 @@
 use super::*;
 use crate::fusiform_catalog::{
     apply_mapped_catalog,
+    media_batch2_tests::{Capture, AFTER, BEFORE},
     media_wave_tests::{recorded_media_snapshot, FLUX, KLING, MINIMAX, WAN},
 };
 
@@ -93,6 +94,59 @@ async fn media_wave_catalog_does_not_declare_engines_or_set_pin_policy() {
             params["pin"] = json!(manual);
             assert_eq!(pick(&route, &params).await, manual);
         }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn media_batch2_golden_swap_keeps_automatic_and_pinned_picks() {
+    advertised_media(async {
+        let mut observations = Vec::new();
+        for (golden, endpoint) in [(BEFORE, false), (AFTER, true)] {
+            let _clock = crate::InjectedClock::set(1_800_000_000_000);
+            let h = Harness::new("media-batch2-select");
+            let keys = ["fal", "replicate"]
+                .into_iter()
+                .map(|provider| {
+                    let mut row = key(&format!("fixture-{provider}"));
+                    row.provider_ids = vec![provider.into()];
+                    row
+                })
+                .collect();
+            h.set_credentials(media_credentials(keys));
+            let snapshot = Capture::read(golden).media_snapshot();
+            apply_mapped_catalog(h.store(), &snapshot, Some(&h.credentials()), None).unwrap();
+            declare(&MEDIA);
+            let route = h.bind(reserved("colliculus"), None).await;
+            let mut answers = Vec::new();
+            for (kind, model, _) in MEDIA {
+                assert_eq!(
+                    h.credentials()
+                        .lock()
+                        .unwrap()
+                        .wire_api_models
+                        .contains(model),
+                    endpoint
+                );
+                let mut params = json!({"consumer":format!("colliculus.{kind}"),"kind":kind,
+                    "privacy":"remote_allowed","requirements":{}});
+                for pin in [None, Some(model)] {
+                    if let Some(pin) = pin {
+                        params["pin"] = json!(pin);
+                    }
+                    let mut answer = select(&route, &params).await;
+                    if let Some(pin) = pin {
+                        let (provider, model) = pin.split_once('/').unwrap();
+                        assert_eq!(answer["engine"]["provider"], provider);
+                        assert_eq!(answer["engine"]["model"], model);
+                    }
+                    answer.as_object_mut().unwrap().remove("decision_id");
+                    answers.push(answer);
+                }
+            }
+            observations.push(answers);
+        }
+        assert_eq!(observations[0], observations[1]);
     })
     .await;
 }

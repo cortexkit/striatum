@@ -58,7 +58,9 @@ pub(crate) fn recorded_media_snapshot() -> Arc<CatalogSnapshot> {
     join_replies(ROWS.iter().map(|row| row.reply))
 }
 
-fn join_replies<'a>(replies: impl IntoIterator<Item = &'a [u8]>) -> Arc<CatalogSnapshot> {
+pub(super) fn join_replies<'a>(
+    replies: impl IntoIterator<Item = &'a [u8]>,
+) -> Arc<CatalogSnapshot> {
     let mut pages = replies
         .into_iter()
         .map(|reply| CatalogPage::read(reply, true).unwrap());

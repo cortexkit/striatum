@@ -11,6 +11,9 @@ use subc_protocol::FrameType;
 use super::conformance_tests::{reserved, Harness, Route};
 use crate::broca_credentials::BrocaCredentials;
 
+#[path = "media_batch2_classifier_tests.rs"]
+mod media_batch2;
+
 pub(super) const JEV: &str = "typesafe/jev-1.13.0";
 const CLEF: &str = "cloudflare-workers-ai/@cf/cloudflare/clef";
 const FLASH: &str = "cloudflare-workers-ai/@cf/cloudflare/clef-flash";
