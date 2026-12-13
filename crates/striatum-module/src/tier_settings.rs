@@ -194,6 +194,7 @@ impl<'a> TierResolver<'a> {
 pub(crate) struct Layers {
     consumers: Option<Arc<BTreeMap<String, Consumer>>>,
     enrolled: Option<Vec<RunnerPolicy>>,
+    pub(crate) model_limits: Option<Arc<crate::config_overrides::ModelLimits>>,
 }
 
 impl Layers {
@@ -204,6 +205,7 @@ impl Layers {
         Self {
             consumers: Some(consumers),
             enrolled,
+            model_limits: None,
         }
     }
 

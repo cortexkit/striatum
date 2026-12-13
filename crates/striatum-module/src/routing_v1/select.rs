@@ -307,6 +307,8 @@ pub(super) async fn evaluate_with_inputs(
         )
         .await;
     }
+    let mut preview_layers = crate::tier_settings::Layers::default();
+    preview_layers.model_limits = layers.model_limits;
     select_at_tier(
         params,
         caller,
@@ -315,7 +317,7 @@ pub(super) async fn evaluate_with_inputs(
         None,
         None,
         &mut TierTrace::default(),
-        &crate::tier_settings::Layers::default(),
+        &preview_layers,
         panel_seat,
         Some(view),
         shared,
@@ -1464,32 +1466,12 @@ async fn select_at_tier_attempt(
         &runs,
     );
     keyless::clear_account_state(&keyless_routes, &mut facts, &mut snapshot);
-    context_fit::use_priced_windows(&mut facts, priced.classes.as_ref(), live_config);
-    let available_facts = || {
-        facts
-            .iter()
-            .filter(|fact| {
-                eligible_routes::includes_model(request.eligible_routes.as_deref(), fact)
-            })
-            .filter(|fact| {
-                request.available_routes.as_ref().is_none_or(|routes| {
-                    routes.contains(&format!("{}/{}", fact.provider_id, fact.model_id))
-                })
+    let available_fact = |fact: &ModelFact| {
+        eligible_routes::includes_model(request.eligible_routes.as_deref(), fact)
+            && request.available_routes.as_ref().is_none_or(|routes| {
+                routes.contains(&format!("{}/{}", fact.provider_id, fact.model_id))
             })
     };
-    let reachable: Vec<&ModelFact> = available_facts()
-        .filter(|fact| {
-            let route = fact_to_route(fact);
-            runners.iter().any(|runner| {
-                registry.can_run(runner, &route.route_key, &route.capacity_key)
-                    || registry.serves_on_other_harness(
-                        runner,
-                        &route.route_key,
-                        &route.capacity_key,
-                    )
-            })
-        })
-        .collect();
     let runner_rejections: HashMap<String, String> = facts
         .iter()
         .filter_map(|fact| {
@@ -1503,6 +1485,14 @@ async fn select_at_tier_attempt(
             .then_some((route.route_key, "no_runner_account".into()))
         })
         .collect();
+    let reachable = context_fit::ContextFit::new(
+        live_config.model_limits(),
+        tier_settings.model_limits.as_deref(),
+        priced.classes.as_ref(),
+        &consumer,
+        caller,
+    )
+    .reachable(&mut facts, available_fact, runners, registry);
     let requirements = &request.requirements;
     let modalities = requirements.modalities.as_deref().unwrap_or_default();
     let vision = modalities.contains(&Modality::Image);
@@ -1513,6 +1503,12 @@ async fn select_at_tier_attempt(
     let mut capable: Vec<&ModelFact> = reachable
         .iter()
         .copied()
+        .filter(|(_, output)| {
+            requirements
+                .max_output_tokens
+                .is_none_or(|floor| *output >= floor)
+        })
+        .map(|(fact, _)| fact)
         .filter(|_| !unconfirmable)
         .filter(|_| classifier || requirements.questions.is_none())
         .filter(|fact| {
@@ -1536,11 +1532,6 @@ async fn select_at_tier_attempt(
         .filter(|fact| {
             requirements.tools != Some(ToolsRequirement::Required)
                 || fact.supports_tool_use == Some(true)
-        })
-        .filter(|fact| {
-            requirements
-                .max_output_tokens
-                .is_none_or(|floor| fact.max_output_tokens.is_some_and(|limit| limit >= floor))
         })
         .collect();
     if let Some(cap) = &requirements.max_cost_usd {
@@ -1583,7 +1574,10 @@ async fn select_at_tier_attempt(
                 request.pin.as_deref().or(inputs.slot_pin.as_deref()),
                 registry,
                 runners,
-                &available_facts().collect::<Vec<_>>(),
+                &facts
+                    .iter()
+                    .filter(|fact| available_fact(fact))
+                    .collect::<Vec<_>>(),
                 &credentials,
                 now as u64,
             ));

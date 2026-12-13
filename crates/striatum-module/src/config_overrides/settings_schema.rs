@@ -26,6 +26,7 @@ pub(super) fn render() -> String {
         reshape(node, &scalar_defs, name, "");
     }
     allow_project_consumers(&mut schema, defs);
+    allow_project_model_limits(&mut schema, defs);
     apply_levels(&mut schema, defs);
     schema["$defs"] = json!(defs);
     strip_unenforced_keywords(&mut schema);
@@ -106,11 +107,11 @@ fn strip_unenforced_keywords(schema: &mut Value) {
     }
 }
 
-fn allow_project_consumers(schema: &mut Value, defs: &mut Map<String, Value>) {
-    fn permit(node: &mut Value) {
-        node["x-ck-layers"] = json!(["user", "workspace", "project"]);
-    }
+fn permit(node: &mut Value) {
+    node["x-ck-layers"] = json!(["user", "workspace", "project"]);
+}
 
+fn allow_project_consumers(schema: &mut Value, defs: &mut Map<String, Value>) {
     // The gate checks the layer at each step of a path. Open the containers
     // needed to reach these fields but keep policy fields inside them user-only.
     let consumers = &mut schema["properties"]["consumers"];
@@ -138,6 +139,57 @@ fn allow_project_consumers(schema: &mut Value, defs: &mut Map<String, Value>) {
     defs.insert("ConsumerRunnerPolicy".into(), runner);
 }
 
+fn allow_project_model_limits(schema: &mut Value, defs: &mut Map<String, Value>) {
+    fn permit_entries(node: &mut Value) {
+        permit(node);
+        for child in node["patternProperties"]
+            .as_object_mut()
+            .unwrap()
+            .values_mut()
+        {
+            permit(child);
+        }
+    }
+
+    permit(&mut schema["properties"]["model_limits"]);
+    // The daemon checks layer permissions at every step, so the Alfonso
+    // branch needs user-only definitions all the way down to the token fields.
+    let mut alfonso_rule = defs["ModelLimitRule"].clone();
+    let alfonso_workload = defs["TokenLimits"].clone();
+    let workloads = alfonso_rule["properties"]["workloads"]["patternProperties"]
+        .as_object_mut()
+        .unwrap();
+    for entry in workloads.values_mut() {
+        entry["$ref"] = json!("#/$defs/AlfonsoTokenLimits");
+    }
+    defs.insert("AlfonsoModelLimitRule".into(), alfonso_rule);
+    defs.insert("AlfonsoTokenLimits".into(), alfonso_workload);
+    let limits = &mut defs["ModelLimits"];
+    for alfonso in limits["properties"]["alfonsos"]["patternProperties"]
+        .as_object_mut()
+        .unwrap()
+        .values_mut()
+    {
+        for entry in alfonso["patternProperties"]
+            .as_object_mut()
+            .unwrap()
+            .values_mut()
+        {
+            entry["$ref"] = json!("#/$defs/AlfonsoModelLimitRule");
+        }
+    }
+    permit_entries(limits);
+    let rule = &mut defs["ModelLimitRule"];
+    permit(rule);
+    permit(&mut rule["properties"]["context_tokens"]);
+    permit(&mut rule["properties"]["output_tokens"]);
+    permit_entries(&mut rule["properties"]["workloads"]);
+    let workload = &mut defs["TokenLimits"];
+    permit(workload);
+    permit(&mut workload["properties"]["context_tokens"]);
+    permit(&mut workload["properties"]["output_tokens"]);
+}
+
 fn apply_levels(schema: &mut Value, defs: &mut Map<String, Value>) {
     // The desktop Settings page reads `x-ck-level` to place each setting under
     // its Simple, Advanced or Expert switch. A setting inherits the nearest
@@ -147,6 +199,7 @@ fn apply_levels(schema: &mut Value, defs: &mut Map<String, Value>) {
     for (name, level) in [
         ("accounts", "simple"),
         ("consumers", "advanced"),
+        ("model_limits", "advanced"),
         ("models", "advanced"),
         ("providers", "advanced"),
         ("runners", "advanced"),
@@ -281,6 +334,14 @@ fn reshape(node: &mut Value, scalars: &Map<String, Value>, owner: &str, field: &
         let mut child = node.remove("additionalProperties").unwrap();
         reshape(&mut child, scalars, owner, "*");
         annotate(&mut child, Some(description), false);
+        if let Some(title) = match (owner, field) {
+            ("ModelLimits", "" | "*") => Some("Provider or model limit"),
+            ("ModelLimits", "alfonsos") => Some("Alfonso limits"),
+            ("ModelLimitRule", "workloads") => Some("Workload limit"),
+            _ => None,
+        } {
+            child["title"] = json!(title);
+        }
         node.insert("patternProperties".into(), json!({ pattern: child }));
     }
     if let Some(item) = node.get_mut("items") {
@@ -436,6 +497,15 @@ fn map_entry(owner: &str, field: &str) -> (&'static str, &'static str) {
     const NAME: &str = r"^\S+$";
     const PROVIDER: &str = r"^[^/\s]+$";
     const PROVIDER_AND_ID: &str = r"^[^/]+/.+$";
+    // Match a provider or provider/model, except bare `alfonsos`. The named
+    // property must not also match the rule pattern, even in validators that
+    // apply both shapes to a matching key. Both regex dialects lack a shared
+    // lookahead operator, so spell out the lengths and first differing letter.
+    const LIMIT_KEY: &str = concat!(
+        r"^(?:[^/\s]+/\S+|[^/\s]{1,7}|[^/\s]{9,}|",
+        r"[^a/\s][^/\s]{7}|a[^l/\s][^/\s]{6}|al[^f/\s][^/\s]{5}|alf[^o/\s][^/\s]{4}|",
+        r"alfo[^n/\s][^/\s]{3}|alfon[^s/\s][^/\s]{2}|alfons[^o/\s][^/\s]|alfonso[^s/\s])$"
+    );
     match (owner, field) {
         ("", "consumer_priorities") => (NAME, "Scheduling priority for this consumer."),
         ("", "consumers") => (NAME, "Routing preferences for this consumer."),
@@ -450,6 +520,12 @@ fn map_entry(owner: &str, field: &str) -> (&'static str, &'static str) {
         ),
         ("ConsumerPolicy", "projects") => (r"^.+$", "Model preference in this project."),
         ("ConsumerPolicy", "service_tiers") => (NAME, "Service speed for this provider or model."),
+        ("ModelLimits", "" | "*") => (LIMIT_KEY, "Token limits for this provider or model."),
+        ("ModelLimits", "alfonsos") => (NAME, "Limits for calls attributed to this Alfonso."),
+        ("ModelLimitRule", "workloads") => (
+            r"^[^.\s]+(?:\.[^.\s]+)*$",
+            "Token limits for this consumer and its dotted descendants.",
+        ),
         ("CapSettings", "providers") => (PROVIDER, "Request limit for this provider."),
         ("CapSettings", "plans") => (PROVIDER_AND_ID, "Request limit for this plan."),
         ("CapSettings", "models") => (PROVIDER_AND_ID, "Request limit for this model."),

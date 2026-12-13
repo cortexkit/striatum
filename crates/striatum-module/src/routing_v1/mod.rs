@@ -362,7 +362,10 @@ async fn scoped_settings(
     } else {
         None
     };
-    let layers = crate::tier_settings::Layers::new(view.consumers.clone(), enrolled);
+    let mut layers = crate::tier_settings::Layers::new(view.consumers.clone(), enrolled);
+    if stamped_project.is_some() {
+        layers.model_limits = Some(view.model_limits.clone());
+    }
     let status = if view.applied {
         ProjectSettings::Applied
     } else {

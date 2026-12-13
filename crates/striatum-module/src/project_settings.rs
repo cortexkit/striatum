@@ -6,11 +6,12 @@ use std::sync::Arc;
 use serde_json::{Map, Value};
 use subc_protocol::config::{ConfigView, Layer};
 
-use crate::tier_settings::Consumer;
+use crate::{config_overrides::ModelLimits, tier_settings::Consumer};
 
 #[derive(Default)]
 pub(crate) struct Overrides {
     pub(crate) consumers: Arc<BTreeMap<String, Consumer>>,
+    pub(crate) model_limits: Arc<ModelLimits>,
     pub(crate) names: BTreeSet<String>,
     pub(crate) applied: bool,
     pub(crate) ignored_policy: bool,
@@ -40,12 +41,41 @@ impl Overrides {
         result.applied = Self::has_scoped_layer(view);
         // Compare user-only settings without copying the document or treating a
         // removed runner item as a change to the user's enrollment policy.
-        result.ignored_policy = effective
-            .iter()
-            .any(|(key, value)| key != "consumers" && global.get(key) != Some(value))
-            || global
-                .keys()
-                .any(|key| key != "consumers" && !effective.contains_key(key));
+        result.ignored_policy = effective.iter().any(|(key, value)| {
+            !matches!(key.as_str(), "consumers" | "model_limits") && global.get(key) != Some(value)
+        }) || global.keys().any(|key| {
+            !matches!(key.as_str(), "consumers" | "model_limits") && !effective.contains_key(key)
+        });
+        if scoped_source(&view.sources, "/model_limits/alfonsos", true) {
+            return Err(vec![
+                "model_limits.alfonsos is only allowed in user settings".into(),
+            ]);
+        }
+        result.ignored_policy |= effective
+            .get("model_limits")
+            .and_then(|value| value.get("alfonsos"))
+            != global
+                .get("model_limits")
+                .and_then(|value| value.get("alfonsos"));
+        if let Some(limits) = effective.get("model_limits") {
+            let limits: ModelLimits = serde_json::from_value(limits.clone())
+                .map_err(|error| vec![format!("model_limits: {error}")])?;
+            limits.validate().map_err(|error| vec![error])?;
+            // Scoped values can outlive the global snapshot they arrived with.
+            // Keep only leaves this workspace or project actually supplied.
+            result.model_limits = Arc::new(limits.scoped(|pointer| {
+                let mut path = pointer;
+                loop {
+                    if let Some(source) = view.sources.get(path) {
+                        break matches!(source, Layer::Workspace | Layer::Project);
+                    }
+                    let Some((parent, _)) = path.rsplit_once('/') else {
+                        break false;
+                    };
+                    path = parent;
+                }
+            }));
+        }
         let mut projected = BTreeMap::new();
         for (name, entry) in consumers.into_iter().flatten() {
             let entry = entry.as_object().ok_or_else(fail)?;
