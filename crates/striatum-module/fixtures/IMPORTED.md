@@ -43,6 +43,23 @@ the owner's `result` envelope and fixed example hold and card IDs. The source
 | `budget-owner-v1.2/zero-estimate.reply.json` | `70f3761848ed8994179ca54f2edf8da4f3a384de42319f34de73f81ed22d1fa7` |
 | `budget-owner-v1.2/release.reply.json` | `71fd7dfdcf172dba981a5902fa06a8674c1eea6ce6fec8f07d09d89110edf3af` |
 
+## Daemon catalog state during an accepting drain
+
+`catalog-state-v1/` contains four byte-for-byte daemon replies from Subconscious
+commit `cbb95ed5`, tag `catalog-state-v1`, source `vectors/catalog-state-v1/`.
+The upstream `SHA256SUMS` was verified before import (manifest SHA-256
+`24127e12c2f2a1d82d6415bc4b345ec8c08cba0c6027b814667919e8a30d8b3d`). The
+recorded module has no routing declaration or `nonce_verified` mark. Select tests
+add a routing manifest declaration to the decoded rows and set `nonce_verified`
+only on the decoded live rows; the imported replies are unchanged.
+
+| Imported path | SHA-256 |
+| --- | --- |
+| `catalog-state-v1/catalog-list.running.reply.json` | `5d671e615e3b9a41074e4ac65db06b728f317f0318f62ea6cfbdba45a8597f01` |
+| `catalog-state-v1/catalog-list.accepting.reply.json` | `e26660e4aaf4a76e9d8fd79bd49b11f6a5c285d27e1d03038c2f8278ecedef92` |
+| `catalog-state-v1/catalog-list.warming.reply.json` | `eae3f6cf353846b02d6f024d8ece16222ad0f2d4f4f0e050406548a388f8fec1` |
+| `catalog-state-v1/catalog-list.replaced.reply.json` | `0bec9d58690695a324c9e3000d66d0904ebd4181ca5850687abfef17ca7b740b` |
+
 ## Synthetic replacements
 
 - `synthetic-routing-config.jsonc`: synthetic legacy `model_routing`/`account_selection` JSONC settings for converter and account-class tests.

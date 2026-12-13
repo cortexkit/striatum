@@ -1,7 +1,9 @@
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
-use super::super::{parse_declaration, DescribeCache, Registry};
+use super::super::{
+    catalog_attestations::CatalogAttestations, parse_declaration, DescribeCache, Registry,
+};
 use super::LAST_GOOD_MS;
 use crate::broca_credentials::BrocaCredentials;
 use crate::config_policy::RunnerPolicy;
@@ -810,23 +812,108 @@ async fn harness_unavailable_names_the_missing_excluded_and_expired_lists() {
 
 #[tokio::test]
 async fn restarting_runner_keeps_select_placements_past_catalog_grace() {
-    check_select_across_catalog_grace("restarting", true).await;
+    let start = CATALOG_STATE_NOW;
+    let _clock = crate::InjectedClock::set(start);
+    let (harness, request, describe_reply) = catalog_state_select_fixture();
+    let caller = harness.bind(reserved(fixture::CONSUMER), None).await;
+    let mut cache = CatalogSelectCache::default();
+    cache.refresh(
+        &harness,
+        running_catalog_modules(),
+        Some(&describe_reply),
+        start,
+    );
+    assert_catalog_runner_selected(caller.call("route.select", &request).await);
+
+    let accepting = catalog_modules(ACCEPTING_CATALOG);
+    let _accepting_clock = crate::InjectedClock::set(start + 1);
+    cache.refresh(
+        &harness,
+        accepting.clone(),
+        Some(&describe_reply),
+        start + 1,
+    );
+    let drain_started = caller.call("route.select", &request).await;
+    let halfway = start + LAST_GOOD_MS as u64 / 2;
+    let _halfway_clock = crate::InjectedClock::set(halfway);
+    cache.refresh(&harness, accepting.clone(), Some(&describe_reply), halfway);
+
+    let past_grace = start + LAST_GOOD_MS as u64 + 2;
+    let _past_grace_clock = crate::InjectedClock::set(past_grace);
+    cache.refresh(&harness, accepting, Some(&describe_reply), past_grace);
+    let past_grace_pick = caller.call("route.select", &request).await;
+    assert_eq!(
+        past_grace_pick.0,
+        FrameType::Response,
+        "accepting after grace: {}; accepting at drain start: {}",
+        past_grace_pick.1,
+        drain_started.1
+    );
+    assert_catalog_runner_selected(past_grace_pick);
+    assert_catalog_runner_selected(drain_started);
+
+    // The daemon answers module_warming at the cutoff. The most recent valid
+    // serves list remains usable, but there is no new describe reply to renew it.
+    let warming = past_grace + 1;
+    let _warming_clock = crate::InjectedClock::set(warming);
+    cache.refresh(&harness, catalog_modules(WARMING_CATALOG), None, warming);
+    assert_catalog_runner_selected(caller.call("route.select", &request).await);
+
+    let replaced = warming + 1;
+    let _replaced_clock = crate::InjectedClock::set(replaced);
+    let mut replacement = catalog_modules(REPLACED_CATALOG);
+    // The recording has no nonce_verified mark. Give the replacement its own
+    // live verification mark, just as on the initial running row.
+    replacement[0]["nonce_verified"] = json!(true);
+    cache.refresh(&harness, replacement, Some(&describe_reply), replaced);
+    assert_catalog_runner_selected(caller.call("route.select", &request).await);
 }
 
 #[tokio::test]
 async fn gone_runner_catalog_states_drop_select_placements_after_grace() {
     for state in ["stopped", "disabled", "failed", "hibernating"] {
-        check_select_across_catalog_grace(state, false).await;
+        let start = CATALOG_STATE_NOW;
+        let _clock = crate::InjectedClock::set(start);
+        let (harness, request, describe_reply) = catalog_state_select_fixture();
+        let caller = harness.bind(reserved(fixture::CONSUMER), None).await;
+        let mut cache = CatalogSelectCache::default();
+        cache.refresh(
+            &harness,
+            running_catalog_modules(),
+            Some(&describe_reply),
+            start,
+        );
+        assert_catalog_runner_selected(caller.call("route.select", &request).await);
+
+        let mut gone = catalog_modules(ACCEPTING_CATALOG);
+        gone[0]["state"] = json!(state);
+        let _gap_clock = crate::InjectedClock::set(start + 1);
+        cache.refresh(&harness, gone.clone(), None, start + 1);
+        assert_catalog_runner_selected(caller.call("route.select", &request).await);
+
+        let past_grace = start + LAST_GOOD_MS as u64 + 1;
+        let _expiry_clock = crate::InjectedClock::set(past_grace);
+        cache.refresh(&harness, gone, None, past_grace);
+        assert_catalog_runner_not_registered(caller.call("route.select", &request).await, state);
     }
 }
 
 const CATALOG_STATE_NOW: u64 = 1_800_000_000_000;
+const CATALOG_RUNNER: &str = "sample-reader";
+const RUNNING_CATALOG: &[u8] =
+    include_bytes!("../../../../fixtures/catalog-state-v1/catalog-list.running.reply.json");
+const ACCEPTING_CATALOG: &[u8] =
+    include_bytes!("../../../../fixtures/catalog-state-v1/catalog-list.accepting.reply.json");
+const WARMING_CATALOG: &[u8] =
+    include_bytes!("../../../../fixtures/catalog-state-v1/catalog-list.warming.reply.json");
+const REPLACED_CATALOG: &[u8] =
+    include_bytes!("../../../../fixtures/catalog-state-v1/catalog-list.replaced.reply.json");
 
 fn catalog_state_select_fixture() -> (std::sync::Arc<Harness>, Value, Value) {
     let harness = Harness::new("select-runner-catalog-state");
     let mut catalog = fixture::catalog();
     catalog.runners.truncate(1);
-    catalog.runners[0].module = MODULE.into();
+    catalog.runners[0].module = CATALOG_RUNNER.into();
     catalog.runners[0].harnesses = Some(vec!["alpha".into()]);
     catalog.runners[0].default_harness = Some("alpha".into());
     install_catalog(&harness, &catalog);
@@ -847,110 +934,108 @@ fn catalog_state_select_fixture() -> (std::sync::Arc<Harness>, Value, Value) {
     (harness, request, answer)
 }
 
-fn catalog_state_entry(state: &str) -> Value {
-    // This synthetic catalog.list row models the daemon's accepting drain:
-    // state is restarting and ready is false while the old spawn is still verified.
-    json!([{"module_id":MODULE, "state":state, "ready":state == "running",
-        "nonce_verified":true, "role_declarations":{"routing/v1":{"runner":{
-            "harnesses":["alpha"], "default_harness":"alpha"
-        }}}
-    }])
+fn catalog_modules(recording: &[u8]) -> Value {
+    let response: subc_client_rs::CatalogList = serde_json::from_slice(recording).unwrap();
+    let mut modules = serde_json::to_value(response.modules).unwrap();
+    assert_eq!(modules[0]["module_id"], CATALOG_RUNNER);
+    // The recorder's module is not a runner. Give it a routing manifest for
+    // select without changing the catalog's state, readiness, or live marks.
+    modules[0]["role_declarations"] = json!({"routing/v1":{"runner":{
+        "harnesses":["alpha"], "default_harness":"alpha"
+    }}});
+    modules
 }
 
-async fn check_select_across_catalog_grace(state: &str, keeps_placement: bool) {
-    let start = CATALOG_STATE_NOW;
-    let _clock = crate::InjectedClock::set(start);
-    let (harness, request, describe_reply) = catalog_state_select_fixture();
-    let caller = harness.bind(reserved(fixture::CONSUMER), None).await;
-    let policies = harness.operator_config().v1_runners();
-    let shared = harness.credentials();
-    let mut cache = DescribeCache::default();
-    let refresh = |cache: &mut DescribeCache, state, now: u64| {
+fn running_catalog_modules() -> Value {
+    let mut modules = catalog_modules(RUNNING_CATALOG);
+    // This runner represents a managed module with live nonce verification.
+    modules[0]["nonce_verified"] = json!(true);
+    modules
+}
+
+#[derive(Default)]
+struct CatalogSelectCache {
+    attestations: CatalogAttestations,
+    describe: DescribeCache,
+}
+
+impl CatalogSelectCache {
+    fn refresh(&mut self, harness: &Harness, mut modules: Value, answer: Option<&Value>, now: u64) {
+        self.attestations.apply(&mut modules);
+        let policies = harness.operator_config().v1_runners();
+        let shared = harness.credentials();
         let mut credentials = shared.lock().unwrap();
         let now = now as i64;
-        let connected = cache.catalog(
-            &catalog_state_entry(state),
-            &policies,
-            &mut credentials,
-            now,
-        );
-        // The refresh loop only asks runners still in the discovery set for a
-        // new describe reply. A runner in an accepting drain can answer it.
-        if connected.contains(MODULE) {
-            assert!(cache.reply(MODULE, Some(&describe_reply), &mut credentials, now));
+        let targets = self
+            .describe
+            .catalog(&modules, &policies, &mut credentials, now);
+        // The refresh loop only asks runners in the discovery set for an answer.
+        if targets.contains(CATALOG_RUNNER) {
+            let accepted = self
+                .describe
+                .reply(CATALOG_RUNNER, answer, &mut credentials, now);
+            assert_eq!(accepted, answer.is_some());
         }
-    };
-    for (state, now) in [
-        ("running", start),
-        (state, start + 1),
-        (state, start + LAST_GOOD_MS as u64 / 2),
-    ] {
-        let _clock = crate::InjectedClock::set(now);
-        refresh(&mut cache, state, now);
-        let (ty, reply) = caller.call("route.select", &request).await;
-        assert_eq!(ty, FrameType::Response, "{state}: {reply}");
-        assert_eq!(
-            reply["result"]["runner"]["module"], MODULE,
-            "{state}: {reply}"
-        );
     }
+}
 
-    let past_grace = start + LAST_GOOD_MS as u64 + 2;
-    let _clock = crate::InjectedClock::set(past_grace);
-    cache.catalog(
-        &catalog_state_entry(state),
-        &policies,
-        &mut shared.lock().unwrap(),
-        past_grace as i64,
+fn assert_catalog_runner_selected((ty, reply): (FrameType, Value)) {
+    assert_eq!(ty, FrameType::Response, "{reply}");
+    assert_eq!(
+        reply["result"]["runner"]["module"], CATALOG_RUNNER,
+        "{reply}"
     );
-    let (ty, reply) = caller.call("route.select", &request).await;
-    if keeps_placement {
-        assert_eq!(ty, FrameType::Response, "{state}: {reply}");
-        assert_eq!(
-            reply["result"]["runner"]["module"], MODULE,
-            "{state}: {reply}"
-        );
-        assert_eq!(
-            reply["result"]["runner"]["harness"], "alpha",
-            "{state}: {reply}"
-        );
-    } else {
-        assert_eq!(ty, FrameType::Error, "{state}: {reply}");
-        assert_eq!(reply["code"], "no_route", "{state}: {reply}");
-        assert_eq!(
-            reply["detail"]["reason"], "harness_unavailable",
-            "{state}: {reply}"
-        );
-        assert_eq!(
-            reply["detail"]["runners"],
-            json!([
-                {"module":MODULE, "harness":"alpha", "reason":"not_registered"}
-            ]),
-            "{state}: {reply}"
-        );
-    }
+    assert_eq!(reply["result"]["runner"]["harness"], "alpha", "{reply}");
+}
+
+fn assert_catalog_runner_not_registered((ty, reply): (FrameType, Value), state: &str) {
+    assert_eq!(ty, FrameType::Error, "{state}: {reply}");
+    assert_eq!(reply["code"], "no_route", "{state}: {reply}");
+    assert_eq!(
+        reply["detail"]["reason"], "harness_unavailable",
+        "{state}: {reply}"
+    );
+    assert_eq!(
+        reply["detail"]["runners"],
+        json!([
+            {"module":CATALOG_RUNNER, "harness":"alpha", "reason":"not_registered"}
+        ]),
+        "{state}: {reply}"
+    );
+}
+
+#[tokio::test]
+async fn runner_first_seen_restarting_is_not_registered() {
+    let _clock = crate::InjectedClock::set(CATALOG_STATE_NOW);
+    let (harness, request, describe_reply) = catalog_state_select_fixture();
+    CatalogSelectCache::default().refresh(
+        &harness,
+        catalog_modules(ACCEPTING_CATALOG),
+        Some(&describe_reply),
+        CATALOG_STATE_NOW,
+    );
+    let caller = harness.bind(reserved(fixture::CONSUMER), None).await;
+    assert_catalog_runner_not_registered(caller.call("route.select", &request).await, "restarting");
 }
 
 #[tokio::test]
 async fn starting_runner_without_describe_serve_list_has_no_placements() {
     let _clock = crate::InjectedClock::set(CATALOG_STATE_NOW);
     let (harness, request, _) = catalog_state_select_fixture();
-    let policies = harness.operator_config().v1_runners();
+    let mut cache = CatalogSelectCache::default();
     // A verified declaration still cannot place a route before the runner
     // publishes its first serves list in role.describe.
-    DescribeCache::default().catalog(
-        &catalog_state_entry("starting"),
-        &policies,
-        &mut harness.credentials().lock().unwrap(),
-        CATALOG_STATE_NOW as i64,
-    );
+    cache.refresh(&harness, running_catalog_modules(), None, CATALOG_STATE_NOW);
+    let mut starting = catalog_modules(ACCEPTING_CATALOG);
+    starting[0]["state"] = json!("starting");
+    cache.refresh(&harness, starting, None, CATALOG_STATE_NOW);
     let caller = harness.bind(reserved(fixture::CONSUMER), None).await;
     let (ty, reply) = caller.call("route.select", &request).await;
     assert_eq!(ty, FrameType::Error, "{reply}");
     assert_eq!(reply["code"], "no_route", "{reply}");
     assert_eq!(reply["detail"]["reason"], "missing_capability", "{reply}");
     let row = &reply["detail"]["runners"][0];
-    assert_eq!(row["module"], MODULE, "{reply}");
+    assert_eq!(row["module"], CATALOG_RUNNER, "{reply}");
     assert_eq!(
         row["unavailable_harnesses"][0]["reason"], "serves_list_missing",
         "{reply}"
