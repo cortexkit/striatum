@@ -2667,13 +2667,13 @@ fn stopped_catalog_entries_are_skipped_without_the_unverified_warning() {
     consumers::replace_catalog(&json!([
         {"module_id": "stopped-consumer-owner", "state": "stopped",
          "role_declarations": declaration("stopped-consumer-owner")},
-        {"module_id": "restarting-consumer-owner", "state": "restarting",
-         "role_declarations": declaration("restarting-consumer-owner")},
+        {"module_id": "disabled-consumer-owner", "state": "disabled",
+         "role_declarations": declaration("disabled-consumer-owner")},
         {"module_id": "unverified-consumer-owner",
          "role_declarations": declaration("unverified-consumer-owner")}
     ]));
     let warnings = crate::take_operator_warnings();
-    for module in ["stopped-consumer-owner", "restarting-consumer-owner"] {
+    for module in ["stopped-consumer-owner", "disabled-consumer-owner"] {
         assert!(
             !warnings.iter().any(|line| line.contains(module)),
             "{module} is not running, so it is absent, not unverified: {warnings:?}"
