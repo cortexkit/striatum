@@ -1486,6 +1486,7 @@ pub const ACCOUNT_REFRESH_INTERVAL: Duration = Duration::from_secs(60);
 pub(crate) mod recent_pace;
 mod reconcile;
 pub(crate) mod stable_readings;
+#[cfg(test)]
 pub(crate) use reconcile::apply_listing as apply_and_persist_listing;
 mod watch;
 
@@ -2194,6 +2195,8 @@ pub async fn account_quota_loop(
                         &credentials,
                         &persisted_view,
                         &latest_listing,
+                        #[cfg(test)]
+                        || {},
                     )
                     .await;
                     refresh_derived_views(&state, &store, &credentials, &config).await;
@@ -2245,6 +2248,7 @@ async fn apply_live_listing(
     broca_credentials: &crate::broca_credentials::SharedBrocaCredentials,
     persisted_view: &tokio::sync::Mutex<Option<String>>,
     latest_listing: &Mutex<Option<ScopedCredentialListing>>,
+    #[cfg(test)] after_roster: impl FnOnce() + Send + 'static,
 ) -> Option<String> {
     if let Ok(listing) = &listing {
         log_listing_decode_failures(listing, |message| tracing::warn!("{message}"));
@@ -2260,17 +2264,33 @@ async fn apply_live_listing(
             let (state, store, listing) = (state.clone(), store.clone(), listing.clone());
             let credentials = Arc::clone(broca_credentials);
             let saved = crate::stage_timing::spawn_job_blocking(move || {
-                apply_and_persist_listing(&store, &state, &listing, at_ms, &mut last_view)?;
-                if let Ok(mut credentials) = credentials.lock() {
-                    credentials.apply_listing(&listing, at_ms.max(0) as u64);
-                }
-                Ok::<_, striatum_core::route_state_store::RouteStateStoreError>(last_view)
+                use striatum_core::route_state_store::RouteStateStoreError;
+
+                reconcile::apply_listing_before_publish(
+                    &store,
+                    &state,
+                    &listing,
+                    at_ms,
+                    &mut last_view,
+                    || {
+                        // Remove disabled logins from the serving cache before
+                        // publishing the new in-memory quota roster.
+                        credentials
+                            .lock()
+                            .map_err(|_| RouteStateStoreError("credential cache poisoned".into()))?
+                            .apply_listing(&listing, at_ms.max(0) as u64);
+                        Ok(())
+                    },
+                    #[cfg(test)]
+                    after_roster,
+                )?;
+                Ok::<_, RouteStateStoreError>(last_view)
             })
             .await;
             match saved {
                 Ok(Ok(last_view)) => *persisted = last_view,
                 Ok(Err(error)) => {
-                    tracing::warn!(error = %error, "vault roster not persisted");
+                    tracing::warn!(error = %error, "vault roster refresh failed");
                     return None;
                 }
                 Err(error) => {

@@ -223,6 +223,9 @@ async fn needs_reauth_notice_reloads_and_removes_login_without_polling() {
     });
     let persisted = Arc::new(tokio::sync::Mutex::new(None));
     let latest = Arc::new(Mutex::new(None));
+    let (roster_published, roster_ready) = oneshot::channel();
+    let (resume, wait_for_reader) = oneshot::channel();
+    let pause = Arc::new(Mutex::new(Some((roster_published, wait_for_reader))));
     let task = tokio::spawn(run(route, Arc::clone(&state), Arc::clone(&credentials), {
         let (state, credentials) = (Arc::clone(&state), Arc::clone(&credentials));
         move |reply| {
@@ -233,8 +236,25 @@ async fn needs_reauth_notice_reloads_and_removes_login_without_polling() {
                 Arc::clone(&persisted),
                 Arc::clone(&latest),
             );
+            let pause = Arc::clone(&pause);
+            let reauth = reply.as_ref().is_ok_and(|listing| listing.view == "view-b");
             async move {
-                apply_live_listing(reply, &state, &store, &credentials, &persisted, &latest).await
+                apply_live_listing(
+                    reply,
+                    &state,
+                    &store,
+                    &credentials,
+                    &persisted,
+                    &latest,
+                    move || {
+                        if reauth {
+                            let (published, wait) = pause.lock().unwrap().take().unwrap();
+                            published.send(()).unwrap();
+                            let _ = wait.blocking_recv();
+                        }
+                    },
+                )
+                .await
             }
         }
     }));
@@ -261,15 +281,8 @@ async fn needs_reauth_notice_reloads_and_removes_login_without_polling() {
         .unwrap()
         .send(listing("view-b", "needs_reauth"))
         .unwrap();
-    while state
-        .lock()
-        .unwrap()
-        .roster
-        .as_ref()
-        .is_none_or(|roster| roster.view != "view-b")
-    {
-        tokio::task::yield_now().await;
-    }
+    // Sample credentials as soon as the publisher releases the quota roster lock.
+    roster_ready.await.unwrap();
     assert!(
         credentials
             .lock()
@@ -279,6 +292,7 @@ async fn needs_reauth_notice_reloads_and_removes_login_without_polling() {
         "the login must stop being a routing candidate when the watched listing marks needs_reauth"
     );
     assert_eq!(state.lock().unwrap().vault_watch.last_seq, Some(2));
+    resume.send(()).unwrap();
     task.abort();
     assert!(task.await.unwrap_err().is_cancelled());
 }

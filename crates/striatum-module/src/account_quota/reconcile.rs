@@ -100,12 +100,25 @@ fn unique_credentials(
     credentials
 }
 
+#[cfg(test)]
 pub(crate) fn apply_listing(
     store: &SqliteRouteStateStore,
     state: &SharedAccountQuota,
     listing: &ScopedCredentialListing,
     at: i64,
     persisted_view: &mut Option<String>,
+) -> RouteStateResult<()> {
+    apply_listing_before_publish(store, state, listing, at, persisted_view, || Ok(()), || {})
+}
+
+pub(super) fn apply_listing_before_publish(
+    store: &SqliteRouteStateStore,
+    state: &SharedAccountQuota,
+    listing: &ScopedCredentialListing,
+    at: i64,
+    persisted_view: &mut Option<String>,
+    before_publish: impl FnOnce() -> RouteStateResult<()>,
+    #[cfg(test)] after_publish: impl FnOnce(),
 ) -> RouteStateResult<()> {
     let gate = state
         .lock()
@@ -187,6 +200,9 @@ pub(crate) fn apply_listing(
         }
         *persisted_view = Some(view);
     }
+    // Let the serving cache advance only after the store accepts the roster,
+    // but do not hold the live quota lock while publishing credentials.
+    before_publish()?;
     let mut live = state
         .lock()
         .map_err(|_| RouteStateStoreError("account cache poisoned".into()))?;
@@ -205,6 +221,11 @@ pub(crate) fn apply_listing(
     live.identity_aliases = staged.identity_aliases;
     live.roster_poll = staged.roster_poll;
     live.publish_stable_readings(previous.as_ref(), None, true, at);
+    #[cfg(test)]
+    {
+        drop(live);
+        after_publish();
+    }
     Ok(())
 }
 
