@@ -1,0 +1,45 @@
+{
+  "catalog_version": 0,
+  "curated": [
+    {
+      "auth_methods": [
+        "apikey"
+      ],
+      "model": "fal/fal-ai/minimax/speech-02-hd",
+      "review_by_ms": 1802304000000,
+      "source_ref": "Read 2026-12-13. https://fal.ai/models/fal-ai/minimax/speech-02-hd/llms.txt: \"Your request will cost **$0.1** per 1000 characters.\" `text`: \"Text to convert to speech (max 5000 characters, minimum 1 non-whitespace character)\". The input minimum is not a stated billing minimum."
+    }
+  ],
+  "models": {
+    "fal/fal-ai/minimax/speech-02-hd": {
+      "capability.input_modalities": [
+        "text"
+      ],
+      "capability.output_modalities": [
+        "audio"
+      ],
+      "existence": "present",
+      "limit.input_characters": 5000,
+      "model.name": "MiniMax Speech-02 HD",
+      "model.type": "speech",
+      "rate.input.per_character": {
+        "currency": "USD",
+        "exponent": 1,
+        "increment": {
+          "kind": "unknown"
+        },
+        "minimum_quantity": {
+          "kind": "unknown"
+        },
+        "per": 1000,
+        "state": "priced",
+        "unit_provenance": {
+          "kind": "stated"
+        },
+        "units": 1
+      }
+    }
+  },
+  "resolved_at_ms": -1,
+  "source": "models.dev"
+}
