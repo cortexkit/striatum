@@ -530,6 +530,20 @@ impl LiveConfig {
         route: &str,
         pinned: bool,
     ) -> Option<String> {
+        self.route_policy_refusal_with_pin_and_setting(consumer, route, pinned)
+            .map(|(detail, _)| detail)
+    }
+
+    /// The refusal prose for `route.what_if`, with the JSON pointer of the
+    /// rule that refused the route. The pointer comes from the same refusal
+    /// as the prose, so callers must use both together: a refusal computed
+    /// with different pinning or billing inputs can name a different rule.
+    pub(crate) fn route_policy_refusal_with_pin_and_setting(
+        &self,
+        consumer: &str,
+        route: &str,
+        pinned: bool,
+    ) -> Option<(String, String)> {
         self.entity_refusal(
             consumer,
             route,
@@ -537,7 +551,10 @@ impl LiveConfig {
             false,
             PinOnlyScope::ProviderAndModel,
         )
-        .map(|refusal| refusal.detail)
+        .map(|refusal| {
+            let setting = refusal.source.setting();
+            (refusal.detail, setting)
+        })
     }
 
     pub(crate) fn exclusion_setting(
