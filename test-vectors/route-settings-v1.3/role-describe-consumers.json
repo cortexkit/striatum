@@ -1,0 +1,89 @@
+{
+  "catalog": [
+    {
+      "module_id": "fixture-alpha",
+      "nonce_verified": true,
+      "role_declarations": {
+        "routing/v1": {
+          "consumers": [
+            {
+              "name": "fixture-alpha.task"
+            },
+            {
+              "name": "fixture-alpha.task.subtask"
+            },
+            {
+              "name": "other-namespace.task"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "module_id": "fixture-beta",
+      "nonce_verified": true,
+      "role_declarations": {
+        "routing/v1": {
+          "consumers": [
+            {
+              "name": "fixture-beta.job"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "module_id": "fixture-gamma",
+      "nonce_verified": false,
+      "role_declarations": {
+        "routing/v1": {
+          "consumers": [
+            {
+              "name": "fixture-gamma.task"
+            }
+          ]
+        }
+      }
+    }
+  ],
+  "reply": {
+    "result": {
+      "consumers": [
+        {
+          "id": "fixture-alpha.task",
+          "priced_only": false
+        },
+        {
+          "id": "fixture-alpha.task.subtask",
+          "priced_only": false
+        },
+        {
+          "id": "fixture-beta.job",
+          "priced_only": true
+        },
+        {
+          "id": "fixture-standalone",
+          "priced_only": false
+        }
+      ]
+    }
+  },
+  "request": {
+    "method": "role.describe",
+    "params": {}
+  },
+  "settings": {
+    "consumers": {
+      "fixture-beta.job": {
+        "pay_per_token": true
+      },
+      "fixture-standalone": {}
+    },
+    "providers": {},
+    "runners": [
+      {
+        "module": "fixture-runner"
+      }
+    ]
+  }
+}
