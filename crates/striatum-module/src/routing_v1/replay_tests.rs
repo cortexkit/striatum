@@ -282,6 +282,7 @@ pub(super) fn assert_or_record_with_fingerprint(
             project_additive_pricing_members(&mut observed);
             project_additive_pricing_members(&mut expected);
         }
+        project_resolved_limits(&mut observed, &expected);
         if file == "availability" {
             apply_availability_difference(&mut expected, true);
             for state in ["after_select", "state"] {
@@ -300,6 +301,73 @@ pub(super) fn assert_or_record_with_fingerprint(
             first_difference("$", &observed, &expected)
         );
     }
+}
+
+// Recordings without limits encode unknown output as zero or a window-sized
+// value. Compare the remaining answer without rewriting the recording.
+pub(super) fn project_resolved_limits(observed: &mut Value, expected: &Value) {
+    match (observed, expected) {
+        (Value::Array(observed), Value::Array(expected)) => {
+            for (observed, expected) in observed.iter_mut().zip(expected) {
+                project_resolved_limits(observed, expected);
+            }
+        }
+        (Value::Object(observed), Value::Object(expected)) => {
+            let select = observed.contains_key("route") && observed.contains_key("context_window");
+            let admission = observed.contains_key("admission") && observed.contains_key("pin");
+            let offer = observed.get("kind") == Some(&json!("offer"))
+                && observed.contains_key("credential_id");
+            if (select || admission || offer) && !expected.contains_key("limits") {
+                if let Some(limits) = observed.remove("limits") {
+                    let limits: cortexkit_role_routing::limits::ResolvedLimits =
+                        serde_json::from_value(limits).unwrap();
+                    assert!(limits.well_formed());
+                    if select {
+                        assert_eq!(
+                            observed["context_window"],
+                            json!(limits.context_tokens.unwrap_or(0))
+                        );
+                        assert_eq!(
+                            observed["max_output_tokens"],
+                            json!(limits.output_tokens.unwrap_or(0))
+                        );
+                        if limits.source.output_tokens.is_some_and(|source| {
+                            source.from == cortexkit_role_routing::limits::LimitFrom::Fallback
+                        }) {
+                            if let Some(old) =
+                                expected.get("max_output_tokens").and_then(Value::as_u64)
+                            {
+                                let window = expected.get("context_window").and_then(Value::as_u64);
+                                if old == 0
+                                    || window.is_some_and(|window| window > 0 && old >= window)
+                                {
+                                    observed.insert("max_output_tokens".into(), json!(old));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            for (key, observed) in observed {
+                if let Some(expected) = expected.get(key) {
+                    project_resolved_limits(observed, expected);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+pub(super) fn project_recorded_limits(bytes: &[u8], recording: &[u8]) -> Vec<u8> {
+    let mut observed: Value = serde_json::from_slice(bytes).unwrap();
+    let expected: Value = serde_json::from_slice(recording).unwrap();
+    let before = observed.clone();
+    project_resolved_limits(&mut observed, &expected);
+    if observed == before {
+        return bytes.to_vec();
+    }
+    assert_eq!(serde_json::to_vec(&before).unwrap(), bytes);
+    serde_json::to_vec(&observed).unwrap()
 }
 
 // The frozen describe reply recorded unused cap fields, not a budget exclusion.
@@ -618,6 +686,7 @@ fn project_additive_shape_members(value: &mut Value) {
                                 "account_continue_resume",
                                 "account_continue_signed_out",
                                 "select_price",
+                                "resolved_limits",
                                 "runner_harness_facts",
                                 "report_attempt_outcomes",
                                 "account_observe_success",

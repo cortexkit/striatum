@@ -608,7 +608,18 @@ async fn panel_package_ceiling_matches_budget_quote_for_placeholder_output() {
         assert_eq!(answer.seats.len(), 1, "output {output}: {answer:?}");
         let seat = &answer.seats[0].answer;
         assert_eq!(seat.context_window, 65_536);
-        assert_eq!(seat.max_output_tokens, output);
+        let expected_output = if output == 65_536 { 32_000 } else { 16_000 };
+        assert_eq!(seat.max_output_tokens, expected_output);
+        let limits = seat.limits.as_ref().unwrap();
+        let expected_source = if output == 65_536 {
+            "fallback"
+        } else {
+            "catalog"
+        };
+        assert_eq!(
+            limits.source.output_tokens.as_ref().unwrap().from.as_str(),
+            expected_source
+        );
         let quote = budget::quote(&[budget::BudgetSeat::from_select_answer(seat)], None).unwrap();
         assert_eq!(quote.package.tokens, expected_ceiling);
 

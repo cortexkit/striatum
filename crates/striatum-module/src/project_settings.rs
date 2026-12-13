@@ -67,10 +67,10 @@ impl Overrides {
                 let mut path = pointer;
                 loop {
                     if let Some(source) = view.sources.get(path) {
-                        break matches!(source, Layer::Workspace | Layer::Project);
+                        break Some(source.clone());
                     }
                     let Some((parent, _)) = path.rsplit_once('/') else {
-                        break false;
+                        break None;
                     };
                     path = parent;
                 }

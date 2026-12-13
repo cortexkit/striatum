@@ -21,7 +21,7 @@ fn synthetic_sol_plane(method: &str, kind: &str, context: Option<u64>) -> Vec<u8
     .unwrap()
 }
 
-fn with_planes(model: &str, planes: PlaneCatalog) -> Arc<Harness> {
+pub(in super::super) fn with_planes(model: &str, planes: PlaneCatalog) -> Arc<Harness> {
     let (harness, mut credentials) = setup("openai", false);
     let mut fact = crate::tests::fact("openai", model);
     fact.context_window = Some(1_050_000.0);
@@ -194,6 +194,24 @@ async fn select_model_limits_fit_the_workload_and_report_its_window() {
             );
             assert_eq!(reply.1["result"]["route"]["model"], SOL);
             assert_eq!(reply.1["result"]["context_window"], window);
+            let result = &reply.1["result"];
+            assert_eq!(result["limits"]["context_tokens"], window);
+            let output = if consumer == "prefrontal.mason" {
+                12_000
+            } else {
+                32_000
+            };
+            assert_eq!(result["limits"]["output_tokens"], output);
+            assert_eq!(result["max_output_tokens"], output);
+            if consumer == "prefrontal.mason" {
+                assert_eq!(
+                    result["limits"]["source"]["output_tokens"],
+                    json!({
+                        "from":"rule", "level":"computer", "key":"openai/gpt-6.2-sol",
+                        "workload":"prefrontal.mason"
+                    })
+                );
+            }
         } else {
             assert_eq!(
                 reply.0,

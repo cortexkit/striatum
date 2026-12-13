@@ -69,6 +69,23 @@ async fn paused() -> (KitSubject, Route, Route, Value) {
     paused_with_pin(false).await
 }
 
+pub(in super::super) async fn limits_sample() -> (Arc<Harness>, Route, Value, Value) {
+    let (subject, _, runner, request) = paused().await;
+    let admitted = result(
+        runner
+            .call(
+                "route.account_for",
+                &json!({
+                    "provider":fixture::SUBSCRIPTION_PROVIDER, "model":"model-c",
+                    "decision_id":request["previous_decision_id"], "admission_id":"admission",
+                    "conversation_key":"conversation", "initial_input_bytes":65536
+                }),
+            )
+            .await,
+    );
+    (subject.harness(), runner, request, admitted)
+}
+
 async fn paused_with_pin(pinned: bool) -> (KitSubject, Route, Route, Value) {
     paused_in_scope(pinned, None).await
 }

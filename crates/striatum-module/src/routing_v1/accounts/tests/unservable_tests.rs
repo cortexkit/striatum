@@ -15,7 +15,7 @@ fn stable_refusal_malformed_allocator_answer_is_unservable() {
             "lease_valid_until":"1970-01-01T00:00:03Z"},
         "reason":{"code":"headroom","decision_id":"decision-1","policy_version":1}
     });
-    assert!(admission_answer(&valid, &request).is_ok());
+    assert!(admission_answer(&valid, &request, None).is_ok());
     for pointer in [
         "/admission/state",
         "/account/provider",
@@ -30,7 +30,7 @@ fn stable_refusal_malformed_allocator_answer_is_unservable() {
     ] {
         let mut malformed = valid.clone();
         *malformed.pointer_mut(pointer).unwrap() = Value::Null;
-        let refusal = admission_answer(&malformed, &request).unwrap_err();
+        let refusal = admission_answer(&malformed, &request, None).unwrap_err();
         assert_eq!(
             refusal.code,
             RefusalCode::AccountUnservable,

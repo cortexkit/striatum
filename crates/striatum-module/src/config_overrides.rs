@@ -42,7 +42,7 @@ mod contract_tests;
 mod dormant_models;
 #[cfg(test)]
 mod managed_settings_tests;
-mod model_limits;
+pub(crate) mod model_limits;
 mod new_shape;
 mod settings_schema;
 pub(crate) mod settings_shape;

@@ -1039,6 +1039,30 @@ impl ClassContext {
             })
     }
 
+    pub(crate) fn catalog_limits_for_account(
+        &self,
+        provider: &str,
+        model: &str,
+        method: &str,
+    ) -> (Option<u64>, Option<u64>) {
+        let fact = self.fact_for(provider, model);
+        let provider = self.targets.get(provider).map_or(provider, String::as_str);
+        let plane = self.credentials.billing_catalog.token_limits(
+            &(provider.into(), method.into()),
+            &format!("{provider}/{model}"),
+        );
+        let context = plane.and_then(|limits| limits.context).or_else(|| {
+            fact.and_then(|fact| fact.context_window)
+                .filter(|window| window.is_finite() && *window >= 0.0)
+                .map(|window| window as u64)
+        });
+        let output = plane.map_or_else(
+            || fact.and_then(|fact| fact.max_output_tokens),
+            |limits| limits.output,
+        );
+        (context, output)
+    }
+
     pub(crate) fn load(
         store: &SqliteRouteStateStore,
         credentials: &crate::broca_credentials::SharedBrocaCredentials,

@@ -14,6 +14,10 @@ pub(crate) struct AccountCall {
 }
 
 impl AccountCall {
+    pub(crate) fn consumer(&self) -> Option<&str> {
+        self.consumer.as_deref()
+    }
+
     pub(crate) fn with_attributed_agent(mut self, caller: &crate::routing_v1::Caller) -> Self {
         self.attributed_agent = caller.attributed_agent().cloned();
         self
@@ -48,9 +52,20 @@ impl AccountCall {
         credentials: Option<&crate::broca_credentials::BrocaCredentials>,
         store: &SqliteRouteStateStore,
     ) -> Self {
+        let decision_id = params["model_decision_id"]
+            .as_str()
+            .or_else(|| params["decision_id"].as_str());
+        let consumer = decision_id
+            .and_then(|id| store.v1_decision(id).ok().flatten())
+            .map(|decision| decision.consumer)
+            .or_else(|| {
+                // Legacy decisions store the consumer in target_agent.
+                decision_id
+                    .and_then(|id| store.get_decision_by_id(id).ok().flatten())
+                    .map(|decision| decision.target_agent)
+            });
         Self::record(
             "route.account_for",
-            params,
             principal,
             params["caller"]["runner"].as_str(),
             None,
@@ -59,28 +74,28 @@ impl AccountCall {
                 Self::head_turn_source(params, principal, config, credentials)
             }),
             params["caller"]["harness"].as_str(),
-            store,
+            consumer,
         )
     }
 
     pub(crate) fn routing(
-        params: &Value,
         caller: &crate::routing_v1::Caller,
         runner: Option<&str>,
         head_call_source: Option<&'static str>,
-        store: &SqliteRouteStateStore,
+        selection: Option<&striatum_store::V1Decision>,
     ) -> Self {
         let scope = caller.scope_authority.as_ref();
         Self::record(
             "routing/v1",
-            params,
             &caller.principal,
             runner,
             scope.map(|scope| wire(&scope.kind)),
             scope.map(|scope| scope.owner.as_str()),
             head_call_source,
             None,
-            store,
+            selection
+                .filter(|decision| runner == Some(&decision.runner_module))
+                .map(|decision| decision.consumer.clone()),
         )
         .with_attributed_agent(caller)
     }
@@ -88,41 +103,14 @@ impl AccountCall {
     #[allow(clippy::too_many_arguments)]
     fn record(
         surface: &'static str,
-        params: &Value,
         principal: &str,
         runner: Option<&str>,
         scope_kind: Option<Value>,
         scope_owner: Option<&str>,
         head_call_source: Option<&'static str>,
         harness: Option<&str>,
-        store: &SqliteRouteStateStore,
+        consumer: Option<String>,
     ) -> Self {
-        let decision_id = if surface == "routing/v1" && params["mode"] == "continue" {
-            params["previous_decision_id"].as_str()
-        } else if surface == "route.account_for" {
-            params["model_decision_id"]
-                .as_str()
-                .or_else(|| params["decision_id"].as_str())
-        } else {
-            params["decision_id"].as_str()
-        };
-        let decision = decision_id.and_then(|id| store.v1_decision(id).ok().flatten());
-        let consumer = decision
-            .filter(|decision| {
-                surface == "route.account_for" || runner == Some(&decision.runner_module)
-            })
-            .map(|decision| decision.consumer)
-            .or_else(|| {
-                // Older selections store the consumer as target_agent and have
-                // no routing/v1 binding row. They still bind legacy admissions.
-                (surface == "route.account_for")
-                    .then(|| {
-                        decision_id
-                            .and_then(|id| store.get_decision_by_id(id).ok().flatten())
-                            .map(|decision| decision.target_agent)
-                    })
-                    .flatten()
-            });
         let head_call = head_call_source.is_some();
         crate::info_operator(format!(
             "routing account call {}",

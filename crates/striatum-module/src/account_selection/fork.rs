@@ -153,6 +153,7 @@ pub(super) fn prepare_and_admit(
                 )?,
                 finish.as_ref(),
                 command_ctx.now_ms,
+                command_ctx.classes.as_ref(),
             )
         },
     )

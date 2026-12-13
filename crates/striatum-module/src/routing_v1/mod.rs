@@ -52,6 +52,9 @@ mod reads;
 pub(crate) mod report;
 #[cfg(all(test, any(target_os = "linux", target_os = "macos", windows)))]
 pub(crate) mod request_cpu_bench;
+pub(crate) mod resolved_limits;
+#[cfg(test)]
+mod resolved_limits_samples_tests;
 pub(crate) mod runners;
 #[cfg(test)]
 mod search_tests;
@@ -241,6 +244,13 @@ pub(crate) struct ScopeAuthority {
 impl Caller {
     pub(crate) fn attributed_agent(&self) -> Option<&crate::route_transport::AttributedAgent> {
         self.scope.as_ref()?.attributed_agent.as_ref()
+    }
+
+    fn attributed_alfonso(&self) -> Option<&str> {
+        use crate::route_transport::AttributedAgent;
+        self.attributed_agent().map(|agent| match agent {
+            AttributedAgent::AgentId(id) | AttributedAgent::OnBehalfOfAgent(id) => id.as_str(),
+        })
     }
 
     pub(crate) fn stamped_project(&self) -> Option<&str> {
