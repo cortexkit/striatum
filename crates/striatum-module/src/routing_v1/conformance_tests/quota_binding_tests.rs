@@ -4,6 +4,8 @@ use crate::quota_events::admission_test_ingest::{
 };
 use cortexkit_claustrum_client::{decode_list_scoped_reply, ScopedCredentialListing};
 
+mod claude_org_identity_tests;
+
 const OTHER_ACCOUNT: &str = "00000000-0000-4000-8000-00000000002a";
 const MODEL: &str = "claude-opus-5-5";
 const RUNNER: &str = "thalamus-harness";
