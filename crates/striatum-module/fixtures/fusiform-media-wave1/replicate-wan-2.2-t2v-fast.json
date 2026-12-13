@@ -1,0 +1,70 @@
+{
+  "catalog_version": 0,
+  "curated": [
+    {
+      "auth_methods": [
+        "apikey"
+      ],
+      "model": "replicate/wan-video/wan-2.2-t2v-fast",
+      "review_by_ms": 1802304000000,
+      "source_ref": "Read 2026-12-13. https://replicate.com/wan-video/wan-2.2-t2v-fast#pricing: target resolution \"480p\", \"$0.05\" \"per output video\"; target resolution \"720p\", \"$0.10\" \"per output video\". The model page's current input schema gives `num_frames` as `\"default\": 81, \"maximum\": 121, \"minimum\": 81` and `frames_per_second` as `\"default\": 16, \"maximum\": 30, \"minimum\": 5`. https://replicate.com/wan-video/wan-2.2-t2v-fast/llms.txt: \"Frames per second. Note that the pricing of this model is based on the video duration at 16 fps\". The served limits convert 81–121 frames at 16 fps, rounding inward to whole milliseconds; they do not describe other frame rates. `aspect_ratio`: \"Aspect ratio of video. 16:9 corresponds to 832x480px, and 9:16 is 480x832px\". The model page declares `type=\"video/mp4\"` for its `output.mp4` examples. https://replicate.com/blog/compare-ai-video-models#features lists \"❌ native audio\" in the Without column for the linked Wan 2.2 t2v model."
+    }
+  ],
+  "models": {
+    "replicate/wan-video/wan-2.2-t2v-fast": {
+      "capability.aspect_ratios": [
+        "16:9",
+        "9:16"
+      ],
+      "capability.input_modalities": [
+        "text"
+      ],
+      "capability.output_audio": false,
+      "capability.output_formats": [
+        "mp4"
+      ],
+      "capability.output_modalities": [
+        "video"
+      ],
+      "existence": "present",
+      "limit.output_duration_min_ms": 5063,
+      "limit.output_duration_ms": 7562,
+      "model.name": "Wan 2.2 t2v",
+      "model.type": "video",
+      "rate.output_video.per_video.resolution.480p": {
+        "currency": "USD",
+        "exponent": 2,
+        "increment": {
+          "kind": "unknown"
+        },
+        "minimum_quantity": {
+          "kind": "unknown"
+        },
+        "per": 1,
+        "state": "priced",
+        "unit_provenance": {
+          "kind": "stated"
+        },
+        "units": 5
+      },
+      "rate.output_video.per_video.resolution.720p": {
+        "currency": "USD",
+        "exponent": 2,
+        "increment": {
+          "kind": "unknown"
+        },
+        "minimum_quantity": {
+          "kind": "unknown"
+        },
+        "per": 1,
+        "state": "priced",
+        "unit_provenance": {
+          "kind": "stated"
+        },
+        "units": 10
+      }
+    }
+  },
+  "resolved_at_ms": -1,
+  "source": "models.dev"
+}

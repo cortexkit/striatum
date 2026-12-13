@@ -1,0 +1,87 @@
+{
+  "catalog_version": 0,
+  "curated": [
+    {
+      "auth_methods": [
+        "apikey"
+      ],
+      "model": "fal/fal-ai/kling-video/v3/pro/text-to-video",
+      "review_by_ms": 1802304000000,
+      "source_ref": "Read 2026-12-13. https://fal.ai/models/fal-ai/kling-video/v3/pro/text-to-video/llms.txt: \"For every second of video you generated, you will be charged **$0.112** (audio off) or **$0.168** (audio on), if voice control is used while generating audio you will be charged **$0.196**. For example, a 5s video with audio on and voice control will cost **$0.98**\". https://fal.ai/pricing.md lists \"| Kling Video v3 Text to Video [Pro] | `fal-ai/kling-video/v3/pro/text-to-video` | $0.14 per seconds |\". The catalog uses the endpoint's prices, not the flat listing; `audio.on` means audio without voice control. Endpoint `duration`: \"Options: `\"3\"`, `\"4\"`, `\"5\"`, `\"6\"`, `\"7\"`, `\"8\"`, `\"9\"`, `\"10\"`, `\"11\"`, `\"12\"`, `\"13\"`, `\"14\"`, `\"15\"`\" (seconds). `aspect_ratio`: \"Options: `\"16:9\"`, `\"9:16\"`, `\"1:1\"`\". `generate_audio`: \"Whether to generate native audio for the video.\" The example output lists `\"content_type\":\"video/mp4\"`."
+    }
+  ],
+  "models": {
+    "fal/fal-ai/kling-video/v3/pro/text-to-video": {
+      "capability.aspect_ratios": [
+        "16:9",
+        "9:16",
+        "1:1"
+      ],
+      "capability.input_modalities": [
+        "text"
+      ],
+      "capability.output_audio": true,
+      "capability.output_formats": [
+        "mp4"
+      ],
+      "capability.output_modalities": [
+        "video"
+      ],
+      "existence": "present",
+      "limit.output_duration_min_ms": 3000,
+      "limit.output_duration_ms": 15000,
+      "model.name": "Kling Video v3 Text to Video [Pro]",
+      "model.type": "video",
+      "rate.output_video.per_second.audio.off": {
+        "currency": "USD",
+        "exponent": 3,
+        "increment": {
+          "kind": "unknown"
+        },
+        "minimum_quantity": {
+          "kind": "unknown"
+        },
+        "per": 1,
+        "state": "priced",
+        "unit_provenance": {
+          "kind": "stated"
+        },
+        "units": 112
+      },
+      "rate.output_video.per_second.audio.on": {
+        "currency": "USD",
+        "exponent": 3,
+        "increment": {
+          "kind": "unknown"
+        },
+        "minimum_quantity": {
+          "kind": "unknown"
+        },
+        "per": 1,
+        "state": "priced",
+        "unit_provenance": {
+          "kind": "stated"
+        },
+        "units": 168
+      },
+      "rate.output_video.per_second.audio.voice_control": {
+        "currency": "USD",
+        "exponent": 3,
+        "increment": {
+          "kind": "unknown"
+        },
+        "minimum_quantity": {
+          "kind": "unknown"
+        },
+        "per": 1,
+        "state": "priced",
+        "unit_provenance": {
+          "kind": "stated"
+        },
+        "units": 196
+      }
+    }
+  },
+  "resolved_at_ms": -1,
+  "source": "models.dev"
+}
