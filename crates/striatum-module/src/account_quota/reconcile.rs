@@ -338,8 +338,9 @@ pub(super) fn keep_alias_readings(
     } in aliases
     {
         if let Some(exact) = exact {
-            // A complete old-format inventory still lists this login. Keep
-            // the exact reading and its age rather than tombstoning it.
+            // A complete quota inventory whose readings still name the old
+            // account id would mark the new id absent. Keep the exact reading
+            // under the new id, with its age, rather than tombstoning it.
             if outcome.tombstoned.contains(&target) {
                 readings.readings.insert(target.clone(), exact);
                 outcome.tombstoned.retain(|key| key != &target);
