@@ -270,6 +270,11 @@ impl SqliteRouteStateStore {
     }
 }
 
+pub(crate) const PUT_ACCOUNT_VAULT_ROSTER: &str = "INSERT INTO account_vault_roster
+    (singleton,view,roster_json,fetched_at) VALUES (1,?1,?2,?3)
+    ON CONFLICT(singleton) DO UPDATE SET view=excluded.view,roster_json=excluded.roster_json,
+    fetched_at=excluded.fetched_at";
+
 impl crate::AccountTx<'_> {
     pub fn put_account_vault_roster(&self, roster: &PersistedVaultRoster) -> RouteStateResult<()> {
         #[cfg(any(test, feature = "test-support"))]
@@ -278,12 +283,7 @@ impl crate::AccountTx<'_> {
         );
         self.command_sql(|c: &Connection| {
             c.execute(
-                "INSERT INTO account_vault_roster (singleton, view, roster_json, fetched_at)
-                     VALUES (1, ?1, ?2, ?3)
-                     ON CONFLICT(singleton) DO UPDATE SET
-                       view = excluded.view,
-                       roster_json = excluded.roster_json,
-                       fetched_at = excluded.fetched_at",
+                PUT_ACCOUNT_VAULT_ROSTER,
                 params![roster.view, roster.roster_json, roster.fetched_at],
             )
             .map(|_| ())

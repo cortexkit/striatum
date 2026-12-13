@@ -211,6 +211,15 @@ Vault's `credential.list_scoped` reply byte for byte from the
 login has a combined account UUID and organization UUID. SHA-256:
 `cc512b43c3dbc7bff585e24ed8c681fe171733df5b52debf325077e3aa59262e`.
 
+`claustrum-get-scoped-claude-org-identity-v1.json` and
+`claustrum-list-scoped-claude-org-identity-v1.json` copy the synthetic
+`credential.get_scoped` and `credential.list_scoped` replies byte for byte
+from Claustrum commit `a3e31788` (`claude-org-identity-v1`). Both include the
+person and organization ids alongside the combined account id. SHA-256:
+
+- Get: `2e45527258c1dc9af997dc9e9fbc5d03015f50ffcd8a1a801d2ae660f3471429`
+- List: `df03ace8d4637a8c9a445338276f6a09ad39e079df86213060ec7d0e0834777c`
+
 ## Worker-runner split output-cap harness
 
 `broca-output-cap-harness-1124/routing-slot.json` preserves the exact proposed

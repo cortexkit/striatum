@@ -1126,6 +1126,130 @@ impl AdmissionState {
         true
     }
 
+    pub(super) fn rekey_affinity(
+        &mut self,
+        principal: &str,
+        hash: &str,
+        provider: &str,
+        change: &striatum_store::AccountRekey,
+    ) -> striatum_core::route_state_store::RouteStateResult<()> {
+        let key = conversation(principal, hash, provider);
+        let row = self
+            .affinity
+            .get_mut(&key)
+            .filter(|row| {
+                row.account_id.as_str() == change.old
+                    && row.credential_id.as_str() == change.credential
+            })
+            .ok_or_else(|| {
+                super::diverged(format!(
+                    "re-keying affinity for pinless conversation {key:?}"
+                ))
+            })?;
+        Arc::make_mut(row).account_id = change.new.as_str().into();
+        Ok(())
+    }
+
+    pub(super) fn rekey_admission(
+        &mut self,
+        principal: &str,
+        admission: &str,
+        change: &striatum_store::AccountRekey,
+    ) -> striatum_core::route_state_store::RouteStateResult<Arc<OpenAdmission>> {
+        let key = key(principal, admission);
+        let open = self
+            .open
+            .get_mut(&key)
+            .filter(|open| {
+                open.row.account_id.as_str() == change.old
+                    && open.row.credential_id.as_str() == change.credential
+            })
+            .ok_or_else(|| {
+                super::diverged(format!("re-keying admission {key:?} not in the live index"))
+            })?;
+        Arc::make_mut(open).row.account_id = change.new.as_str().into();
+        let open = Arc::clone(open);
+        let row = &open.row;
+        if row.charged {
+            self.set_demand(
+                &row.provider,
+                &change.old,
+                (
+                    row.committed_at,
+                    row.principal.clone(),
+                    admission.to_owned(),
+                ),
+                None,
+            );
+        }
+        self.restate(row);
+        let key = conversation(&row.principal, &row.conversation_hash, &row.provider);
+        if let Some(latest) = self
+            .latest
+            .get_mut(&key)
+            .filter(|latest| latest.admission_id == admission)
+        {
+            Arc::make_mut(latest).account_id = row.account_id.clone();
+        }
+        Ok(open)
+    }
+
+    pub(super) fn rekey_reservations(&mut self, moved: &super::reconcile::RekeyedAdmissions) {
+        if moved.is_empty() {
+            return;
+        }
+        let account_for = |principal: &SharedText, reservation: &str| {
+            moved
+                .get(&(principal.to_string(), reservation.to_owned()))
+                .map(|(_, open)| open.row.account_id.as_str())
+        };
+        let offers: Vec<_> = self
+            .offers
+            .iter()
+            .filter_map(|(key, offer)| {
+                offer.reservation.as_ref()?;
+                Some((
+                    key.clone(),
+                    account_for(&key.0, &offer.reservation_id)?.to_owned(),
+                ))
+            })
+            .collect();
+        for (key, account) in offers {
+            let offer = Arc::make_mut(self.offers.get_mut(&key).expect("collected live offer"));
+            offer
+                .reservation
+                .as_mut()
+                .expect("collected reservation")
+                .account_id = account;
+        }
+        let chains: Vec<_> = self
+            .chains
+            .iter()
+            .filter_map(|(key, chain)| {
+                chain
+                    .runs
+                    .values()
+                    .flat_map(|run| run.values())
+                    .any(|offer| {
+                        offer.reservation.is_some()
+                            && account_for(&key.0, &offer.reservation_id).is_some()
+                    })
+                    .then(|| key.clone())
+            })
+            .collect();
+        for key in chains {
+            let chain = Arc::make_mut(self.chains.get_mut(&key).expect("collected live chain"));
+            for offer in chain.runs.values_mut().flat_map(|run| run.values_mut()) {
+                if let (Some(row), Some(account)) = (
+                    &mut offer.reservation,
+                    account_for(&key.0, &offer.reservation_id),
+                ) {
+                    row.account_id = account.to_owned();
+                }
+            }
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn touch_affinity(
         &mut self,

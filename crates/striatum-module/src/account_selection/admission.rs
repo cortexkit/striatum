@@ -805,7 +805,7 @@ pub(super) fn account_for(
 /// so setting the probe owner in place avoids copying the whole class context
 /// (and losing the lazily built indexes a copy starts without).
 pub(crate) fn account_for_parsed(
-    parsed: AccountForParams,
+    mut parsed: AccountForParams,
     principal: &str,
     mut ctx: Ctx<'_>,
     finish: Option<crate::routing_v1::accounts::AdmissionRecord>,
@@ -825,6 +825,18 @@ pub(crate) fn account_for_parsed(
     }
     let ctx = &ctx;
     let request_fingerprint = fingerprint(&parsed);
+    // A caller can retry with the old spelling after its credential has
+    // refreshed. Keep its original fingerprint for exact replays.
+    if let (Some(classes), Some(candidates)) = (&ctx.classes, &mut parsed.candidates) {
+        for candidate in &mut candidates.accounts {
+            if let Some(account) = classes
+                .quota
+                .carried_account(&candidate.credential_id, &candidate.account_id)
+            {
+                candidate.account_id = account.to_owned();
+            }
+        }
+    }
     checking("admission_replay");
     let admission_id = parsed.admission_id.clone();
     // An admission the published state holds open replays at once. Any other
@@ -894,6 +906,10 @@ fn replay_command(
 
 pub(super) fn admission_error(error: crate::routing_v1::accounts::AdmissionError) -> OpReply {
     match error {
+        crate::routing_v1::accounts::AdmissionError::Store(error) if error.0 == STALE_VAULT_ACCOUNT => {
+            OpReply::typed("account_selection_unavailable", "The vault account identity changed while routing prepared this admission; retry shortly.",
+                json!({"reason": STALE_VAULT_ACCOUNT, "retry_after_s": 1}))
+        }
         crate::routing_v1::accounts::AdmissionError::Store(error) => store_error(error),
         crate::routing_v1::accounts::AdmissionError::Refusal(refusal) => OpReply::typed(
             refusal.code.as_str(),
@@ -906,6 +922,13 @@ pub(super) fn admission_error(error: crate::routing_v1::accounts::AdmissionError
             json!({}),
         ),
     }
+}
+
+const STALE_VAULT_ACCOUNT: &str = "vault_account_rekeyed";
+
+pub(crate) fn needs_rekey_retry(reply: &OpReply) -> bool {
+    matches!(reply, OpReply::Error { code, detail: Some(detail), .. }
+        if code == "account_selection_unavailable" && detail["reason"] == STALE_VAULT_ACCOUNT)
 }
 
 /// Prepare the roster and run the admission command. `Err` is a refusal made
@@ -2361,6 +2384,23 @@ pub(super) fn serve_with_pin_diagnostic(
                     None => reply,
                 });
             }
+        }
+    }
+    if let (Outcome::Admit(admission), Some(classes)) = (&decision.outcome, &ctx.classes) {
+        if tx.uses_rekeyed_account(
+            &admission.credential_id,
+            &admission.account_id,
+            |incarnation, version| {
+                classes.credentials.listed_credentials().iter().any(|row| {
+                    row.id == admission.credential_id
+                        && row.incarnation.as_deref() == Some(incarnation)
+                        && row.record_version <= version
+                })
+            },
+        ) {
+            // Roll back the prepared decision and any probe claims. The v1
+            // handler will rebuild the request's roster once before replying.
+            return Err(RouteStateStoreError(STALE_VAULT_ACCOUNT.into()));
         }
     }
     if let Some(call) = params.call.as_ref().filter(|_| !gate.enforced()) {
