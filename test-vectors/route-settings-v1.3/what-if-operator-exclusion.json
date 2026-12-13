@@ -1,0 +1,153 @@
+{
+  "reply": {
+    "result": {
+      "anchor_version": 5,
+      "concurrency": {
+        "accounts": [
+          {
+            "account_id": "catalog-account-fixture-metered-apikey",
+            "cap_counts": [
+              {
+                "effective_cap": null,
+                "holds_in_flight": 0,
+                "model": null,
+                "scope": "account"
+              }
+            ],
+            "provider": "fixture-metered"
+          },
+          {
+            "account_id": "catalog-account-fixture-subscription-apikey",
+            "cap_counts": [
+              {
+                "effective_cap": null,
+                "holds_in_flight": 0,
+                "model": null,
+                "scope": "account"
+              }
+            ],
+            "provider": "fixture-subscription"
+          }
+        ],
+        "enforcement_enabled": false
+      },
+      "consumer": "prefrontal.sidekick",
+      "results": [
+        {
+          "adequate": [
+            {
+              "adequacy": 1.0,
+              "billing": "subscription",
+              "cost_usd": null,
+              "fit": {
+                "elo": {
+                  "fact": 1450.0,
+                  "fit": 1.0,
+                  "requirement": 30.0,
+                  "target": 951.3940727035705
+                },
+                "eq": {
+                  "fact": 1450.0,
+                  "fit": 1.0,
+                  "requirement": 40.0,
+                  "target": 1052.1774725991304
+                }
+              },
+              "normalized_cost": 0.03333333333333333,
+              "rates_per_mtok": {
+                "cache_write": null,
+                "cached_read": null,
+                "fresh_input": null,
+                "output": 1.0,
+                "reasoning": 1.0
+              },
+              "route": "fixture-subscription/standard",
+              "task_pricing": {
+                "finalCostUsd": 1.0,
+                "listCostUsd": 1.0,
+                "normalizedCost": 0.03333333333333333,
+                "omittedDimensions": [],
+                "pressure": 1.0,
+                "priceUnit": "million output tokens",
+                "profile": null,
+                "tokens": null,
+                "unpricedDimensions": [],
+                "valueMultiplier": 1.0,
+                "valueSource": "unmeasured",
+                "weeklyPressure": 1.0
+              }
+            }
+          ],
+          "bar": {
+            "elo": 951.3940727035705,
+            "eq": 1052.1774725991304
+          },
+          "excluded": [
+            {
+              "reason": "providers.fixture-metered.pin_only admits the route only when pinned",
+              "route": "fixture-metered/strong",
+              "setting": "/providers/fixture-metered/pin_only"
+            }
+          ],
+          "iq": 30.0,
+          "minimum_unverified_count": 0,
+          "pick": {
+            "billing": "subscription",
+            "cost_usd": null,
+            "effort_source": "none",
+            "grade": {
+              "elo": 1450.0,
+              "elo_effort": "unrecorded",
+              "eq": 1450.0,
+              "eq_effort": "unrecorded"
+            },
+            "route": "fixture-subscription/standard",
+            "variant": null,
+            "workload_source": "settings"
+          },
+          "top_routable": {
+            "elo": 1450.0,
+            "eq": 1450.0
+          }
+        }
+      ]
+    }
+  },
+  "request": {
+    "method": "route.what_if",
+    "params": {
+      "consumer": "prefrontal.sidekick",
+      "eq": 40,
+      "iqs": [
+        30
+      ]
+    }
+  },
+  "settings": {
+    "consumers": {
+      "prefrontal.mason": {
+        "mode": "demand",
+        "workload": "code"
+      },
+      "prefrontal.sidekick": {
+        "mode": "demand",
+        "workload": "lookup"
+      }
+    },
+    "providers": {
+      "fixture-metered": {
+        "pin_only": true,
+        "subscription": false
+      },
+      "fixture-subscription": {
+        "pin_only": false,
+        "subscription": true
+      }
+    },
+    "runners": [
+      {
+        "module": "fixture-runner"
+      }
+    ]
+  }
+}
