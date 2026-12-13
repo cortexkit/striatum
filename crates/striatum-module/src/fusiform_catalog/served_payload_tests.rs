@@ -1,5 +1,6 @@
 use super::super::{
     decode, decode_catalog_get, decode_catalog_status, decode_plane_get, PlaneCatalog, PlaneReply,
+    CONTEXT_OVERRIDE_GOLDEN,
 };
 use serde::Deserialize;
 use serde_json::{value::RawValue, Value};
@@ -174,5 +175,46 @@ fn store_only_golden_reader_matrix() {
             ("quality.grades".to_owned(), 2)
         ]
         .into()
+    );
+}
+
+#[test]
+fn context_override_golden_catalog_get_reader_matrix() {
+    assert_eq!(
+        format!("{:x}", Sha256::digest(CONTEXT_OVERRIDE_GOLDEN)),
+        "8d445d1f77034a7c91507c0724ad00cadea3e7fdba2f6855879e8b0b22079df7"
+    );
+    assert_eq!(
+        check_golden(CONTEXT_OVERRIDE_GOLDEN, &["catalog.get"]),
+        [("catalog.get".to_owned(), 140)].into()
+    );
+}
+
+#[test]
+fn captured_context_overrides_stay_in_their_auth_planes() {
+    let cases: BTreeMap<String, Case<'_>> =
+        serde_json::from_slice(CONTEXT_OVERRIDE_GOLDEN).unwrap();
+    let lunar_plane = |name: &str| cases[name].response.unwrap().get().as_bytes();
+    let chatgpt = lunar_plane("chatgpt luna — bulk, unfiltered");
+    let apikey = lunar_plane("apikey luna — published cache-write");
+    let mut planes = PlaneCatalog::default();
+    for (reply, method) in [(chatgpt, "chatgpt"), (apikey, "apikey")] {
+        let value: Value = serde_json::from_slice(reply).unwrap();
+        let PlaneReply::Served(page) = decode_plane_get(reply).unwrap() else {
+            panic!("expected a served plane for {method}");
+        };
+        let models = value["models"].as_object().unwrap();
+        assert_eq!(page.rates.len(), models.len(), "{method}");
+        assert!(models.keys().all(|model| page.rates.contains_key(model)));
+        planes = planes.with_test_plane(reply);
+    }
+
+    assert_eq!(
+        planes.context_window("openai/gpt-5.6-luna", "chatgpt"),
+        Some(872_000)
+    );
+    assert_eq!(
+        planes.context_window("openai/gpt-5.6-luna", "apikey"),
+        Some(1_050_000)
     );
 }

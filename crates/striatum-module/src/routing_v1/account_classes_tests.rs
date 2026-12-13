@@ -26,6 +26,7 @@ const OWNER: &str = "class-owner";
 mod fixture_tests;
 use fixture_tests::configure_harness;
 
+mod context_plane_select_tests;
 mod fork_class_tests;
 mod key_replacement_tests;
 mod listing_repair_race_tests;

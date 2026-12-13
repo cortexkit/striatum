@@ -66,6 +66,10 @@ pub(crate) use rates::{MediaRate, RateQuantityKind};
 
 pub const RETRY_INTERVAL: Duration = Duration::from_secs(3);
 
+#[cfg(test)]
+pub(crate) const CONTEXT_OVERRIDE_GOLDEN: &[u8] =
+    include_bytes!("../fixtures/served-payloads-6f4418dc.json");
+
 #[derive(Debug)]
 pub enum FusiformCatalogError {
     Message(String),
@@ -453,6 +457,7 @@ struct BillingRule {
 struct PlanePage {
     plane: PlaneDescriptor,
     rates: BTreeMap<String, Arc<ModelRates>>,
+    context_windows: BTreeMap<String, u64>,
     wire_apis: BTreeMap<String, String>,
     wire_api_models: BTreeSet<String>,
     billing_rules: Vec<BillingRule>,
@@ -500,12 +505,21 @@ fn decode_plane_get(bytes: &[u8]) -> Result<PlaneReply, FusiformCatalogError> {
                 .to_string(),
         });
     }
+    let models = &value["models"];
     Ok(PlaneReply::Served(PlanePage {
         plane: serde_json::from_value(value["plane"].clone())
             .map_err(FusiformCatalogError::Json)?,
-        rates: model_rates(&value["models"])?,
-        wire_apis: wire_families(&value["models"]),
-        wire_api_models: value["models"]
+        rates: model_rates(models)?,
+        // The row already contains the resolved fact; fact_overrides only
+        // explains where that value came from.
+        context_windows: models
+            .as_object()
+            .into_iter()
+            .flatten()
+            .filter_map(|(model, row)| Some((model.clone(), row.get("limit.context")?.as_u64()?)))
+            .collect(),
+        wire_apis: wire_families(models),
+        wire_api_models: models
             .as_object()
             .into_iter()
             .flatten()
@@ -549,6 +563,14 @@ pub(crate) struct PlaneCatalog {
 }
 
 impl PlaneCatalog {
+    pub(crate) fn context_window(&self, model: &str, auth_method: &str) -> Option<u64> {
+        let provider = model.split_once('/')?.0;
+        match self.pages.get(&(provider.into(), auth_method.into()))? {
+            PlaneReply::Served(page) => page.context_windows.get(model).copied(),
+            PlaneReply::Refused { .. } => None,
+        }
+    }
+
     pub(crate) fn offers_tier(&self, model: &str, auth_method: Option<&str>, tier: &str) -> bool {
         !self.mode_rates(model, auth_method, tier).is_empty()
     }
@@ -704,6 +726,7 @@ impl PlaneCatalog {
                             }),
                         )]),
                         billing_rules: vec![],
+                        context_windows: BTreeMap::new(),
                         wire_apis: BTreeMap::new(),
                         wire_api_models: BTreeSet::new(),
                     }),

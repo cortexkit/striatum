@@ -1202,6 +1202,33 @@ impl LiveConfig {
             .collect()
     }
 
+    /// Apply priced-plane windows without replacing explicit operator context limits.
+    pub(crate) fn apply_plane_context_windows(
+        &self,
+        facts: &mut [ModelFact],
+        plane_window: impl Fn(&ModelFact) -> Option<f64>,
+    ) {
+        let models = &self.config.model_routing.models;
+        let explicit: HashSet<_> = if models
+            .values()
+            .any(|model| model.context_window_tokens.is_some())
+        {
+            let catalog = CatalogModelIds::from_facts(facts);
+            models
+                .iter()
+                .filter(|(_, model)| model.context_window_tokens.is_some())
+                .filter_map(|(key, _)| canonical_model_key(key, &catalog))
+                .collect()
+        } else {
+            HashSet::new()
+        };
+        for fact in facts {
+            if !explicit.contains(&fact_model_key(fact)) {
+                fact.context_window = plane_window(fact).or(fact.context_window);
+            }
+        }
+    }
+
     pub fn apply(&self, facts: &mut Vec<ModelFact>) -> SelectionOverrideOutcome {
         let section = &self.config.model_routing;
         let mut unknown_keys = section.models.keys().cloned().collect::<HashSet<_>>();

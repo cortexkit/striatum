@@ -54,6 +54,29 @@ fn get_reply(name: &str) -> Vec<u8> {
     serde_json::to_vec(&fixture()[name]["response"]).unwrap()
 }
 
+#[test]
+fn captured_neon_alias_context_reaches_the_model_store() {
+    let cases: BTreeMap<String, BTreeMap<String, &serde_json::value::RawValue>> =
+        serde_json::from_slice(CONTEXT_OVERRIDE_GOLDEN).unwrap();
+    let response = cases["catalog.get — Gemini Neon alias login methods"]["response"].get();
+    let snapshot = decode_catalog_get(response.as_bytes()).unwrap();
+    let rig = Rig::new("catalog-neon-context");
+    let store = rig.store();
+    store
+        .apply_fusiform_catalog_for_providers(
+            &snapshot.facts,
+            snapshot.cursor,
+            &["google".into()].into(),
+        )
+        .unwrap();
+    let facts = store.get_facts().unwrap();
+    let alias = facts
+        .iter()
+        .find(|fact| fact.provider_id == "google" && fact.model_id == "antigravity-gemini-4-neon")
+        .unwrap();
+    assert_eq!(alias.context_window, Some(524_288.0));
+}
+
 fn media_snapshot(models: Value, graded_by: Option<&str>) -> Arc<CatalogSnapshot> {
     let mut reply = json!({"catalog_version": 1, "resolved_at_ms": 1, "models": models});
     if let Some(graded_by) = graded_by {

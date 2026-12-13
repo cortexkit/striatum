@@ -247,6 +247,16 @@ also exercises a copy of the exhaustion body without the two reset members.
 | --- | --- | --- |
 | `served-payloads-c478bb11.json` | Fusiform `c478bb11`, branch `train/store-only`, supplied served-payload golden | `5a3891ad5d2f881c70739be8ad6c93eb2dd6306f045337e3c5ae990964f0acee` |
 
+## Fusiform context-window overrides
+
+| Imported path | Source | SHA-256 |
+| --- | --- | --- |
+| `served-payloads-6f4418dc.json` | Fusiform `6f4418dc`, supplied `served-payloads.json` golden | `8d445d1f77034a7c91507c0724ad00cadea3e7fdba2f6855879e8b0b22079df7` |
+
+The capture includes the GPT-5.6 Luna ChatGPT context override (872,000) and
+the Antigravity Gemini 4 Neon alias override (524,288), but no 500,000 context
+reply.
+
 ## Worker-runner unpinned llm_classify routing request
 
 The select envelope was copied byte for byte from the worker runner's capture and verified
