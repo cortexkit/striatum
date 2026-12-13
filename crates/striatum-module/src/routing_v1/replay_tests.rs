@@ -17,6 +17,8 @@ use super::dispatch_tests::configured;
 mod builtin_grades_delta;
 #[path = "replay_tests/effort_delta_tests.rs"]
 mod effort_delta;
+#[path = "replay_tests/fusiform_media_wave_tests.rs"]
+mod fusiform_media_wave;
 pub(super) use effort_delta::cleared_catalog_fingerprint;
 
 const NOW: i64 = 1_800_000_000_000;

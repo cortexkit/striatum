@@ -191,6 +191,42 @@ fn context_override_golden_catalog_get_reader_matrix() {
 }
 
 #[test]
+fn media_wave_golden_reader_matrix() {
+    let golden = super::super::media_wave_tests::GOLDEN;
+    assert_eq!(
+        format!("{:x}", Sha256::digest(golden)),
+        "76b0174e146d5d07272bfadd1d1921787f24ee39431071885a537bd42fde12dc"
+    );
+    assert_eq!(
+        check_golden(golden, &["catalog.get", "catalog.status", "quality.grades"]),
+        [
+            ("catalog.get".to_owned(), 144),
+            ("catalog.status".to_owned(), 5),
+            ("quality.grades".to_owned(), 2)
+        ]
+        .into()
+    );
+}
+
+#[test]
+fn media_batch2_golden_reader_matrix() {
+    let golden = super::super::media_batch2_tests::AFTER;
+    assert_eq!(
+        format!("{:x}", Sha256::digest(golden)),
+        "43d35cc481fd1109c9b8bf8cd0f784fdf1cccf8b7e7bfd8d341e0f6cef3ff405"
+    );
+    assert_eq!(
+        check_golden(golden, &["catalog.get", "catalog.status", "quality.grades"]),
+        [
+            ("catalog.get".to_owned(), 158),
+            ("catalog.status".to_owned(), 5),
+            ("quality.grades".to_owned(), 2)
+        ]
+        .into()
+    );
+}
+
+#[test]
 fn captured_context_overrides_stay_in_their_auth_planes() {
     let cases: BTreeMap<String, Case<'_>> =
         serde_json::from_slice(CONTEXT_OVERRIDE_GOLDEN).unwrap();

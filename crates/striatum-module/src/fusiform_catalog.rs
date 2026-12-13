@@ -40,7 +40,11 @@ mod decode;
 #[cfg(test)]
 mod document_budget_tests;
 pub(crate) mod efforts;
+#[cfg(test)]
+pub(crate) mod media_batch2_tests;
 mod media_grades;
+#[cfg(test)]
+pub(crate) mod media_wave_tests;
 #[cfg(test)]
 mod persistent_reasoning_tests;
 mod plan_concurrency;
