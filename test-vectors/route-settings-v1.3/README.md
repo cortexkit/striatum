@@ -9,7 +9,7 @@ consumer ids starting with `fixture-` are synthetic.
 This directory extends `route-settings-v1.2`: the nine `effective-accounts-*`,
 `what-if-*` and `role-describe-*.json` files are byte-identical copies of the
 v1.2 files. The new `what-if-setting-overrides-decommissioned.json` recording
-covers a settings wall that replaces a scorer reason: the metered route is
+covers a settings rule that replaces a scorer reason: the metered route is
 decommissioned, so the scorer rejects it as `decommissioned`, but the provider
 `pin_only` rule also refuses it. The wire `reason` is that rule's prose, and
 the entry carries the rule's `setting` pointer.
