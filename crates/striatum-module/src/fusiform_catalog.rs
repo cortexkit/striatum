@@ -457,10 +457,16 @@ struct BillingRule {
 struct PlanePage {
     plane: PlaneDescriptor,
     rates: BTreeMap<String, Arc<ModelRates>>,
-    context_windows: BTreeMap<String, u64>,
+    token_limits: BTreeMap<String, PlaneTokenLimits>,
     wire_apis: BTreeMap<String, String>,
     wire_api_models: BTreeSet<String>,
     billing_rules: Vec<BillingRule>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct PlaneTokenLimits {
+    pub context: Option<u64>,
+    pub output: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -512,11 +518,19 @@ fn decode_plane_get(bytes: &[u8]) -> Result<PlaneReply, FusiformCatalogError> {
         rates: model_rates(models)?,
         // The row already contains the resolved fact; fact_overrides only
         // explains where that value came from.
-        context_windows: models
+        token_limits: models
             .as_object()
             .into_iter()
             .flatten()
-            .filter_map(|(model, row)| Some((model.clone(), row.get("limit.context")?.as_u64()?)))
+            .map(|(model, row)| {
+                (
+                    model.clone(),
+                    PlaneTokenLimits {
+                        context: row["limit.context"].as_u64(),
+                        output: row["limit.output"].as_u64(),
+                    },
+                )
+            })
             .collect(),
         wire_apis: wire_families(models),
         wire_api_models: models
@@ -563,10 +577,13 @@ pub(crate) struct PlaneCatalog {
 }
 
 impl PlaneCatalog {
-    pub(crate) fn context_window(&self, model: &str, auth_method: &str) -> Option<u64> {
-        let provider = model.split_once('/')?.0;
-        match self.pages.get(&(provider.into(), auth_method.into()))? {
-            PlaneReply::Served(page) => page.context_windows.get(model).copied(),
+    pub(crate) fn token_limits(
+        &self,
+        plane: &(String, String),
+        model: &str,
+    ) -> Option<PlaneTokenLimits> {
+        match self.pages.get(plane)? {
+            PlaneReply::Served(page) => page.token_limits.get(model).copied(),
             PlaneReply::Refused { .. } => None,
         }
     }
@@ -726,7 +743,7 @@ impl PlaneCatalog {
                             }),
                         )]),
                         billing_rules: vec![],
-                        context_windows: BTreeMap::new(),
+                        token_limits: BTreeMap::new(),
                         wire_apis: BTreeMap::new(),
                         wire_api_models: BTreeSet::new(),
                     }),

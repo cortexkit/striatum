@@ -111,7 +111,8 @@ fn live_settings_source() -> String {
         "catalog": {"poll_ms": 3210},
         "retention": {"model_route_decisions_days": 27},
         "consumers": {"mason": {"ladder": ["p/m"]}},
-        "models": {"p/m": {"context_window_tokens": 4096, "output_tokens_per_second": 42}},
+        "model_limits": {"p/m": {"context_tokens": 4096}},
+        "models": {"p/m": {"output_tokens_per_second": 42}},
         "panels": {"audit": {"top_k": 2, "by": "iq"}}
     }"#;
     if let Some(path) = std::env::var_os("STRIATUM_TEST_LIVE_SETTINGS") {
@@ -1046,6 +1047,60 @@ fn scoped_review(project_layer: &str) -> ConfigReviewReply {
         "striatum",
         ConfigReviewRequest::new(0, vec![user, project], None),
     )
+}
+
+#[test]
+fn model_limits_review_permits_project_rules_but_not_project_alfonsos() {
+    let accepted = scoped_review(
+        r#"{"model_limits":{"p":{"output_tokens":8000},"p/m":{
+        "workloads":{"prefrontal.mason":{"context_tokens":250000}}
+    }}}"#,
+    );
+    assert!(accepted.refusals.is_empty(), "{:?}", accepted.refusals);
+    assert!(accepted.fields.iter().any(|field| {
+        field.path == "/model_limits/p~1m/workloads/prefrontal.mason/context_tokens"
+            && field.new_source == Layer::Project
+    }));
+
+    let rejected = scoped_review(
+        r#"{"model_limits":{"alfonsos":{"head-a":{"p/m":{"context_tokens":250000}}}}}"#,
+    );
+    assert_eq!(rejected.refusals.len(), 1, "{:?}", rejected.refusals);
+    assert_eq!(rejected.refusals[0].paths, ["/model_limits/alfonsos"]);
+    let refusal = review_refusal(r#"{"models":{"p/m":{"context_window_tokens":250000}}}"#);
+    assert_eq!(refusal.paths, ["/models/p~1m/context_window_tokens"]);
+}
+
+#[test]
+fn cached_project_model_limits_keep_only_scoped_leaves_and_follow_live_user_changes() {
+    use crate::{config_overrides::ModelLimits, project_settings::Overrides};
+
+    let user = json!({"model_limits":{"p/m":{"workloads":{
+        "prefrontal.mason":{"context_tokens":300_000,"output_tokens":16_000}
+    }}}});
+    let project = json!({"model_limits":{"p/m":{"workloads":{
+        "prefrontal.mason":{"context_tokens":250_000}
+    }}}});
+    let delivered = super::test_daemon::project_view(&user, "pj-review", &project);
+    let cached = Overrides::read(&user, &delivered).unwrap();
+    assert!(!cached.ignored_policy);
+
+    let mut latest = user["model_limits"].clone();
+    latest["p/m"]["workloads"]["prefrontal.mason"] = json!({
+        "context_tokens":280_000, "output_tokens":12_000
+    });
+    let user: ModelLimits = serde_json::from_value(latest).unwrap();
+    let limits = user.resolve(
+        "p",
+        "m",
+        Some(500_000),
+        Some(32_000),
+        "prefrontal.mason.review",
+        None,
+        Some(&cached.model_limits),
+    );
+    assert_eq!(limits.context_tokens, Some(250_000));
+    assert_eq!(limits.output_tokens, 12_000);
 }
 
 #[test]

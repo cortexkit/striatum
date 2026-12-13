@@ -407,13 +407,37 @@ Names of the agents you talk to directly that may use reserved subscription quot
 
 Minimum fit, from 0 to 1, for choosing a fallback model when no model meets the quality target. Default: `0.6`.
 
+### `/model_limits`
+
+Lower token limits by `provider` or `provider/model`. Routing excludes models that cannot meet a request's declared context or output needs. It looks for each limit separately: first in the attributed Alfonso's rules, then in workspace and project rules, then in global rules. Within any of those groups, a model entry wins over a provider entry.
+
+### `/model_limits/context_tokens`
+
+Maximum total context tokens, as a positive integer. The limit cannot raise the catalog window for the route's login method: a subscription sign-in and an API key can have different windows.
+
+### `/model_limits/output_tokens`
+
+Maximum generated output tokens, as a positive integer. If the catalog reports no output limit or one at least as large as the window, routing uses 32,000 tokens unless a rule sets a limit; neither may exceed the catalog window.
+
+### `/model_limits/workloads`
+
+Limits by consumer name. The longest matching dotted name wins: `prefrontal.mason` applies to `prefrontal.mason.review` but not `prefrontal.masonary`.
+
+### `/model_limits/workloads/context_tokens`
+
+Context limit for this workload, in tokens; omit it to use the next applicable rule or the catalog window.
+
+### `/model_limits/workloads/output_tokens`
+
+Output limit for this workload, in tokens; omit it to use the next applicable rule or the catalog limit or fallback.
+
+### `/model_limits/alfonsos`
+
+User-level limits keyed by the ID of the Alfonso agent on whose behalf the request runs. Each agent entry uses the same provider, model, and workload keys as the general map. A matching agent's rules take precedence over general rules; each missing limit falls through independently.
+
 ### `/models`
 
 Overrides by model, keyed `provider/model` or `provider/model/variant`. A field set here replaces the value from the Model Catalog; remove it and the catalog's value applies again. Every field is optional. Default: empty.
-
-### `/models/context_window_tokens`
-
-The model's context window in tokens. A number greater than 0. Omit it to use the catalog's size.
 
 ### `/models/cost_per_mtok_out`
 
