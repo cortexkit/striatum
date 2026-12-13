@@ -96,3 +96,76 @@ async fn refused_verdict_warns_once_with_the_owners_code() {
     }
     assert_owner_warning("owner_refused_test");
 }
+
+async fn assert_paid_admission_without_budget_reply(id: &str, body: &'static [u8], reason: &str) {
+    let (subject, runner) = setup(true, true).await;
+    let owner =
+        Provider::script(&subject.harness(), running_owner(), vec![Reply::Wire(body)]).await;
+    let (ty, answer) = runner.call("route.account_for", &request(id)).await;
+    assert_eq!(ty, FrameType::Response, "{answer}");
+    assert_eq!(answer["result"]["account"]["method"], "apikey");
+    assert!(answer["result"].get("budget_hold").is_none(), "{answer}");
+    assert_owner_warning(reason);
+    assert_eq!(owner.calls.lock().unwrap()[0]["method"], "budget.verdict");
+}
+
+#[tokio::test]
+async fn body_refusal_warns_with_owner_code_and_admits_without_hold() {
+    assert_paid_admission_without_budget_reply(
+        "fixture-body-refusal",
+        br#"{"code":"not_permitted","message":"Owner refused the request"}"#,
+        "not_permitted",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn bare_verdict_is_unreadable_and_admits_without_hold() {
+    assert_paid_admission_without_budget_reply(
+        "fixture-bare-verdict",
+        br#"{"decision":"allow","hold_id":"not-an-envelope","hold_expires_at_ms":1900000000000}"#,
+        "unreadable_answer",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn verdict_with_extra_envelope_member_is_unreadable_and_admits_without_hold() {
+    assert_paid_admission_without_budget_reply(
+        "fixture-extra-envelope-member",
+        br#"{"result":{"decision":"allow","hold_id":"not-a-sole-result","hold_expires_at_ms":1900000000000},"extra":true}"#,
+        "unreadable_answer",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn non_string_limit_reason_is_unreadable_and_admits_without_hold() {
+    assert_paid_admission_without_budget_reply(
+        "fixture-malformed-reason",
+        br#"{"result":{"decision":"refuse","limit":{"scope":"overall","period":"day","limit_nanos":10000,"spent_nanos":10000,"resets_at_ms":1900000000000,"reason":17}}}"#,
+        "unreadable_answer",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn valid_limit_reason_is_forwarded_in_spending_refusal_detail() {
+    let (subject, runner) = setup(true, true).await;
+    let limit = json!({
+        "scope":"overall", "period":"day", "limit_nanos":10000, "spent_nanos":10000,
+        "resets_at_ms":EXPIRES, "reason":"totals_unsynced"
+    });
+    let _owner = Provider::register(
+        &subject.harness(),
+        running_owner(),
+        vec![Some(json!({"decision":"refuse", "limit":limit}))],
+    )
+    .await;
+    let id = "fixture-valid-limit-reason";
+    let (ty, answer) = runner.call("route.account_for", &request(id)).await;
+    assert_eq!(ty, FrameType::Error, "{answer}");
+    assert_eq!(answer["code"], "spend_limit_reached", "{answer}");
+    assert_eq!(answer["detail"], json!({"limit":limit}));
+    no_admission(&subject, id);
+}

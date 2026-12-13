@@ -2,7 +2,9 @@ use std::borrow::Cow;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use cortexkit_role_budget::{ReleaseRequest, Verdict, VerdictRequest};
+use cortexkit_role_budget::{
+    decode_verdict_reply, ReleaseRequest, ReplyDecodeError, Verdict, VerdictRequest,
+};
 use serde_json::{json, Value};
 use subc_client_rs::{CallError, CallOptions, NotSentCause, OutcomeUnknownCause, SubcConsumer};
 use subc_protocol::{BindIdentity, RouteTarget};
@@ -82,12 +84,10 @@ impl Endpoint {
             .call("budget.verdict", request, DEADLINE)
             .await
             .map_err(|error| call_failure_reason(&error))?;
-        let unreadable = || Cow::Borrowed("unreadable_answer");
-        let mut reply: Value = serde_json::from_slice(&reply).map_err(|_| unreadable())?;
-        if let Some(result) = reply.get_mut("result") {
-            reply = result.take();
-        }
-        serde_json::from_value(reply).map_err(|_| unreadable())
+        decode_verdict_reply(&reply).map_err(|error| match error {
+            ReplyDecodeError::Refused { code, .. } => Cow::Owned(code),
+            _ => Cow::Borrowed("unreadable_answer"),
+        })
     }
 }
 
