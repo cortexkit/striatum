@@ -340,10 +340,24 @@ pub(super) fn record_observation(
             if parsed.kind == "attempt" {
                 tx.observe_admission(row, now)?;
             }
+            let matches_account = |admission: &AccountAdmissionRow, served: &str| {
+                served == admission.account_id
+                    || ctx.classes.as_ref().is_some_and(|classes| {
+                        parsed
+                            .credential_id
+                            .as_deref()
+                            .is_none_or(|id| id == admission.credential_id)
+                            && classes.quota.matches_account_report(
+                                &admission.credential_id,
+                                &admission.account_id,
+                                served,
+                            )
+                    })
+            };
             let account_mismatch = parsed
                 .served_account_id
                 .as_deref()
-                .is_some_and(|served| served != row.account_id);
+                .is_some_and(|served| !matches_account(row, served));
             // Account evidence can follow a used offer, but a run finish still
             // closes the original admission and the whole chain of reservations.
             let latest = match (&parsed.served_account_id, &parsed.credential_id) {
@@ -357,7 +371,10 @@ pub(super) fn record_observation(
             };
             let has_used_offer = latest.is_some();
             continued_admission = latest.filter(|current| {
-                parsed.served_account_id.as_deref() == Some(current.account_id.as_str())
+                parsed
+                    .served_account_id
+                    .as_deref()
+                    .is_some_and(|served| matches_account(current, served))
                     && parsed.credential_id.as_deref() == Some(current.credential_id.as_str())
             });
             if let Some(current) = &continued_admission {

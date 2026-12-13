@@ -89,8 +89,39 @@ impl World {
             roster_json: "{}".into(),
             fetched_at: now,
         };
-        self.adapter("listing/persisted roster", |store| {
-            writer::put_account_vault_roster(store, &roster)
+        self.adapter("listing/reconcile refreshed login", |store| {
+            writer::put_account_vault_roster(store, &roster)?;
+            let state = std::sync::Arc::new(std::sync::Mutex::new(
+                crate::account_quota::AccountQuotaState::default(),
+            ));
+            let wire = include_str!(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/fixtures/claustrum-list-scoped-claude-org-identity-v1.json"
+            ));
+            let current = cortexkit_claustrum_client::decode_list_scoped_reply(
+                serde_json::from_str(wire).unwrap(),
+            )
+            .unwrap();
+            let mut prior = current.clone();
+            prior.view = format!("before-org-refresh-{nonce}");
+            prior.credentials[0].record_version = 1;
+            let account = prior.credentials[0].account_id.as_mut().unwrap();
+            account.truncate(account.find(':').unwrap());
+            let mut persisted = None;
+            crate::account_quota::apply_and_persist_listing(
+                store,
+                &state,
+                &prior,
+                now,
+                &mut persisted,
+            )?;
+            crate::account_quota::apply_and_persist_listing(
+                store,
+                &state,
+                &current,
+                now,
+                &mut persisted,
+            )
         });
     }
 }

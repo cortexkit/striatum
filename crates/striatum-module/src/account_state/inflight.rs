@@ -299,6 +299,49 @@ impl InflightLedger {
             .insert(Arc::new(admission), entry);
     }
 
+    pub(super) fn rekey(&mut self, moved: &super::reconcile::RekeyedAdmissions, now: i64) {
+        if moved.is_empty() {
+            return;
+        }
+        let new_account = |source: &ContinuationSourceRow| {
+            moved
+                .get(&(source.principal.clone(), source.left_admission_id.clone()))
+                .map(|(_, open)| open.row.account_id.to_string())
+        };
+        let sources: Vec<_> = self
+            .sources
+            .iter()
+            .filter_map(|(key, source)| Some((key.clone(), new_account(source)?)))
+            .collect();
+        for (key, account) in sources {
+            Arc::make_mut(self.sources.get_mut(&key).expect("collected live source")).account_id =
+                account;
+        }
+        let successors: Vec<_> = self
+            .successions
+            .iter()
+            .flat_map(|(run, offers)| {
+                offers.iter().filter_map(move |(selection, source)| {
+                    Some((run.clone(), selection.clone(), new_account(source)?))
+                })
+            })
+            .collect();
+        for (run, selection, account) in successors {
+            Arc::make_mut(
+                self.successions
+                    .get_mut(&run)
+                    .expect("collected live succession"),
+            )
+            .get_mut(&selection)
+            .expect("collected live offer")
+            .account_id = account;
+        }
+        for (key, (old, open)) in moved {
+            self.remove(&open.row.provider, old, key, now);
+            self.update(&open.row, now);
+        }
+    }
+
     /// Lifecycle effects include closed rows after their bodies leave memory;
     /// observation effects refer to bodies still in the admission index. Using
     /// the same effects as persistence keeps the admission state and in-flight

@@ -91,8 +91,6 @@ struct LiveQuota {
 
 struct CommittedQuota {
     cache: crate::QuotaCache,
-    readings: account_quota::AccountReadings,
-    recent_pace: account_quota::recent_pace::RecentPace,
     baseline: Option<InventoryCoverage>,
     updated: Option<ReadingKey>,
 }
@@ -169,6 +167,7 @@ impl LiveQuota {
             account_quota::AccountQuotaState {
                 readings: accounts.readings.clone(),
                 recent_pace: accounts.recent_pace.clone(),
+                identity_aliases: accounts.identity_aliases.clone(),
                 credential_identities: accounts.credential_identities.clone(),
                 roster: accounts.roster.clone(),
                 binding_listing: accounts.binding_listing.clone(),
@@ -214,19 +213,24 @@ impl LiveQuota {
         self.store
             .apply_quota_delta(&log_rows, &rows, &completeness)
             .map_err(|e| e.to_string())?;
-        if let Some(binding) = binding {
-            crate::account_writer::put_account_vault_roster(&self.store, &binding)
+        if let Some(binding) = &binding {
+            crate::account_writer::put_account_vault_roster(&self.store, binding)
                 .map_err(|e| e.to_string())?;
-            let mut live = self.accounts.lock().map_err(|_| "account cache poisoned")?;
+        }
+        let mut live = self.accounts.lock().map_err(|_| "account cache poisoned")?;
+        if binding.is_some() {
             live.roster = accounts.roster;
             live.credential_identities = accounts.credential_identities;
             live.provider_mappings = accounts.provider_mappings;
             account_quota::bindings::log_inferred_accounts(&mut live);
         }
+        // A listing can carry the just-committed readings as soon as it
+        // takes the roster gate, so publish them before releasing that gate.
+        live.readings = accounts.readings;
+        live.recent_pace = accounts.recent_pace;
+        live.last_insula_error = None;
         Ok(CommittedQuota {
             cache,
-            readings: accounts.readings,
-            recent_pace: accounts.recent_pace,
             baseline,
             updated,
         })
@@ -234,7 +238,6 @@ impl LiveQuota {
 
     fn publish(&self, committed: CommittedQuota) -> Result<(), String> {
         let mut cache = self.cache.lock().map_err(|_| "quota cache poisoned")?;
-        let mut guard = self.accounts.lock().map_err(|_| "account cache poisoned")?;
         let mut baseline = self
             .snapshot_baseline
             .lock()
@@ -251,10 +254,6 @@ impl LiveQuota {
         cache.consumer = consumer;
         cache.module_present_in_catalog = module_present_in_catalog;
         cache.snapshot_persistence = persistence;
-        // Roster refresh has its own writer; do not overwrite its concurrent result.
-        guard.readings = committed.readings;
-        guard.recent_pace = committed.recent_pace;
-        guard.last_insula_error = None;
         if let Some(coverage) = committed.baseline {
             *baseline = coverage;
         } else if let Some(key) = committed.updated {
