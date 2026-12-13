@@ -329,17 +329,23 @@ pub(super) async fn what_if_with_profile_lookup(
             .excluded
             .into_iter()
             .map(|rejected| {
-                let reason = operator
-                    .route_policy_refusal_with_pin(
-                        &params.consumer,
-                        &rejected.route_key,
-                        pinned_ladder,
-                    )
+                let refusal = operator.route_policy_refusal_with_pin_and_setting(
+                    &params.consumer,
+                    &rejected.route_key,
+                    pinned_ladder,
+                );
+                let reason = refusal
+                    .as_ref()
+                    .map(|(detail, _)| detail.clone())
                     .unwrap_or(rejected.reason);
                 // Preserve the wire reason, including its legacy prose, and
-                // expose the operator rule independently for clients.
+                // expose the operator rule independently for clients. When the
+                // prose comes from a settings rule, the setting names that
+                // same rule; other reasons keep the scorer's own setting, if any.
                 let mut entry = json!({"route": rejected.route_key, "reason": reason});
-                if let Some(setting) = evidence.settings.get(&rejected.route_key) {
+                if let Some((_, setting)) = refusal {
+                    entry["setting"] = json!(setting);
+                } else if let Some(setting) = evidence.settings.get(&rejected.route_key) {
                     entry["setting"] = json!(setting);
                 }
                 entry

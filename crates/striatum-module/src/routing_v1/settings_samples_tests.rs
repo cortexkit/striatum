@@ -67,6 +67,44 @@ fn assert_setting(reply: &Value, route: &str, expected: &str) {
 }
 
 #[tokio::test]
+async fn what_if_attaches_setting_when_rule_prose_replaces_scorer_reason() {
+    // A decommissioned route is rejected by the scorer for that reason, but a
+    // provider `pin_only` rule also refuses it. The wire reason is the rule's
+    // prose, so the entry must carry that rule's setting pointer.
+    let harness = Harness::new("what-if-setting-overrides-scorer-reason");
+    let [subscription, metered] = prepare_preview(&harness);
+    let mut decommissioned = metered.clone();
+    decommissioned.decommissioned = true;
+    harness.install_facts(&[subscription, decommissioned]);
+    harness.edit_config(|config| {
+        config["providers"][METERED]["pin_only"] = json!(true);
+    });
+    let operator = harness.bind(json!({"kind":"direct"}), None).await;
+    let reply = call(
+        &operator,
+        "route.what_if",
+        &json!({"consumer": MASON, "iqs": [50]}),
+    )
+    .await;
+    let entry = reply["result"]["results"][0]["excluded"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["route"] == "fixture-metered/strong")
+        .unwrap_or_else(|| panic!("missing exclusion: {reply}"))
+        .clone();
+    assert_eq!(
+        entry["reason"], "providers.fixture-metered.pin_only admits the route only when pinned",
+        "{entry}"
+    );
+    assert_setting(
+        &reply,
+        "fixture-metered/strong",
+        "/providers/fixture-metered/pin_only",
+    );
+}
+
+#[tokio::test]
 async fn what_if_reports_setting_inherited_from_an_excluded_ancestor() {
     let harness = Harness::new("what-if-inherited-exclusion");
     let [subscription, metered] = prepare_preview(&harness);
@@ -272,6 +310,76 @@ async fn live_handlers_match_route_settings_samples() {
 
     let update = std::env::var_os("UPDATE_ROUTE_SETTINGS_V11_VECTORS").is_some();
     verify("route-settings-v1.1", &samples, update);
+}
+
+const V12_FILES: &[&str] = &[
+    "effective-accounts-defaults.json",
+    "effective-accounts-global-hybrid.json",
+    "effective-accounts-provider-ordered.json",
+    "role-describe-consumers.json",
+    "what-if-mason-50.json",
+    "what-if-mason-70.json",
+    "what-if-no-pick.json",
+    "what-if-operator-exclusion.json",
+    "what-if-sidekick-30.json",
+];
+
+#[tokio::test]
+async fn live_handlers_match_route_settings_v13_samples() {
+    // `route-settings-v1.3` keeps every `route-settings-v1.2` file byte for
+    // byte and adds one preview where a settings rule's prose replaces a
+    // scorer reason. The new file proves the entry carries that rule's
+    // setting pointer.
+    let _clock = crate::InjectedClock::set(NOW);
+    let harness = Harness::new("route-settings-v13-samples");
+    let operator = harness.bind(json!({"kind":"direct"}), None).await;
+    let v12 = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../test-vectors/route-settings-v1.2");
+    let mut samples = BTreeMap::new();
+    for name in V12_FILES {
+        let bytes = fs::read(v12.join(name)).unwrap_or_else(|error| panic!("{name}: {error}"));
+        let sample: Value =
+            serde_json::from_slice(&bytes).unwrap_or_else(|error| panic!("{name}: {error}"));
+        assert!(samples.insert((*name).into(), sample).is_none());
+    }
+
+    let facts = prepare_preview(&harness);
+    let mut decommissioned = facts[1].clone();
+    decommissioned.decommissioned = true;
+    harness.install_facts(&[facts[0].clone(), decommissioned]);
+    let mut settings = Value::Null;
+    harness.edit_config(|config| {
+        config["providers"][METERED]["pin_only"] = json!(true);
+        settings = config.clone();
+    });
+    let params = json!({"consumer": SIDEKICK, "iqs": [30], "eq": 40});
+    let reply = preview(&operator, &params).await;
+    let entry = reply["result"]["results"][0]["excluded"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["route"] == "fixture-metered/strong")
+        .unwrap_or_else(|| panic!("missing exclusion: {reply}"))
+        .clone();
+    assert_eq!(
+        entry["reason"], "providers.fixture-metered.pin_only admits the route only when pinned",
+        "{entry}"
+    );
+    assert_setting(
+        &reply,
+        "fixture-metered/strong",
+        "/providers/fixture-metered/pin_only",
+    );
+    samples.insert(
+        "what-if-setting-overrides-decommissioned.json".into(),
+        json!({
+            "settings": settings,
+            "request": {"method": "route.what_if", "params": params},
+            "reply": reply,
+        }),
+    );
+
+    let update = std::env::var_os("UPDATE_ROUTE_SETTINGS_V13_VECTORS").is_some();
+    verify("route-settings-v1.3", &samples, update);
 }
 
 async fn call(operator: &Route, method: &str, params: &Value) -> Value {
