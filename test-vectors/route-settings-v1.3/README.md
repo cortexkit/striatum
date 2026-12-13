@@ -32,7 +32,7 @@ dollar estimate; `billing` identifies the billing class independently of cost.
 | `what-if-no-pick.json` | The preview's `not_for` overrides exclude both models for Mason at IQ 100; no route is adequate, `pick` is `null`, and the row returns a refusal. |
 | `what-if-operator-exclusion.json` | Sidekick requests IQ 30 and EQ 40. The metered provider is pin-only; its exclusion names the provider setting and the subscription model is picked. |
 | `role-describe-consumers.json` | `role.describe` lists the merged consumers with `priced_only` from user settings. |
-| `what-if-setting-overrides-decommissioned.json` | Sidekick requests IQ 30 and EQ 40 with the metered route decommissioned. The scorer rejects it as `decommissioned`, but the provider `pin_only` rule also refuses it, so the wire `reason` is the rule's prose with `setting: /providers/fixture-metered/pin_only`. |
+| `what-if-setting-overrides-decommissioned.json` | Mason requests IQ 50 with the metered route decommissioned. The scorer rejects it as `decommissioned`, but the provider `pin_only` rule also refuses it, so the wire `reason` is the rule's prose with `setting: /providers/fixture-metered/pin_only`. |
 
 `SHA256SUMS` covers the JSON files in filename order. Verify with:
 
