@@ -351,7 +351,7 @@ async fn live_handlers_match_route_settings_v13_samples() {
         config["providers"][METERED]["pin_only"] = json!(true);
         settings = config.clone();
     });
-    let params = json!({"consumer": SIDEKICK, "iqs": [30], "eq": 40});
+    let params = json!({"consumer": MASON, "iqs": [50]});
     let reply = preview(&operator, &params).await;
     let entry = reply["result"]["results"][0]["excluded"]
         .as_array()
