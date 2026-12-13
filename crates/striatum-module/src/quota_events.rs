@@ -226,7 +226,13 @@ impl LiveQuota {
         }
         // A listing can carry the just-committed readings as soon as it
         // takes the roster gate, so publish them before releasing that gate.
-        live.readings = accounts.readings;
+        let previous = std::mem::replace(&mut live.readings, accounts.readings);
+        live.publish_stable_readings(
+            Some(&previous),
+            Some(&rows),
+            binding.is_some(),
+            at_ms as i64,
+        );
         live.recent_pace = accounts.recent_pace;
         live.last_insula_error = None;
         Ok(CommittedQuota {

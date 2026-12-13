@@ -77,6 +77,14 @@ impl AdmissionIngest {
     pub(crate) async fn sample(&self, at: i64, entry: Value) {
         ingest_sample(&self.0, at, entry).await;
     }
+
+    pub(crate) fn commit_inventory(&self, at: i64, entries: &[Value]) {
+        let _clock = crate::InjectedClock::set(at as u64);
+        let body = json!({"result": entries, "completeProviders": ["claude"]});
+        self.0
+            .store(&serde_json::to_vec(&body).unwrap(), false)
+            .unwrap();
+    }
 }
 
 async fn ingest_snapshot(live: &LiveQuota, at: i64, entries: &[Value], complete: bool) {

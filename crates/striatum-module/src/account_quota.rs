@@ -1485,6 +1485,7 @@ pub const ACCOUNT_REFRESH_INTERVAL: Duration = Duration::from_secs(60);
 
 pub(crate) mod recent_pace;
 mod reconcile;
+pub(crate) mod stable_readings;
 pub(crate) use reconcile::apply_listing as apply_and_persist_listing;
 mod watch;
 
@@ -1494,6 +1495,7 @@ mod watch;
 #[derive(Debug, Clone)]
 pub struct AccountQuotaState {
     pub readings: AccountReadings,
+    pub(crate) stable_readings: stable_readings::StableReadings,
     pub(crate) recent_pace: recent_pace::RecentPace,
     pub(crate) identity_aliases: BTreeMap<String, reconcile::IdentityAlias>,
     pub roster: Option<VaultRoster>,
@@ -1521,6 +1523,7 @@ impl Default for AccountQuotaState {
     fn default() -> Self {
         Self {
             readings: AccountReadings::default(),
+            stable_readings: Default::default(),
             recent_pace: Default::default(),
             identity_aliases: Default::default(),
             roster: None,
@@ -1768,6 +1771,7 @@ pub fn restore_account_state(store: &SqliteRouteStateStore) -> AccountQuotaState
         Ok(None) => {}
         Err(error) => tracing::warn!(error = %error, "persisted vault roster unreadable"),
     }
+    state.publish_stable_readings(None, None, true, now_ms());
     state
 }
 
@@ -1815,6 +1819,7 @@ pub fn apply_roster_listing(
         &state.identity_aliases,
     );
     state.roster = Some(roster);
+    state.stable_readings = Default::default();
     state.roster_poll = RosterPoll::Listed { at_ms };
     bindings::log_inferred_accounts(state);
     row
@@ -1905,6 +1910,7 @@ pub fn apply_provider_reply(
         );
     }
     let outcome = merge_provider_poll(&mut state.readings, provider, &envelope, received_at_ms);
+    state.stable_readings = Default::default();
     state
         .recent_pace
         .update(&state.readings, &outcome, received_at_ms);
@@ -1930,6 +1936,7 @@ pub fn apply_usage_reply(
 > {
     let envelope = decode_usage_envelope(body)?;
     bindings::stage_new_bindings(state, &envelope);
+    state.stable_readings = Default::default();
     Ok(apply_decoded_usage_reply(state, envelope, received_at_ms))
 }
 

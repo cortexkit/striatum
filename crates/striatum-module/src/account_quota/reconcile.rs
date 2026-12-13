@@ -190,10 +190,12 @@ pub(crate) fn apply_listing(
     let mut live = state
         .lock()
         .map_err(|_| RouteStateStoreError("account cache poisoned".into()))?;
-    if !changes.is_empty() {
-        live.readings = staged.readings;
+    let previous = if changes.is_empty() {
+        None
+    } else {
         live.recent_pace = staged.recent_pace;
-    }
+        Some(std::mem::replace(&mut live.readings, staged.readings))
+    };
     live.roster = staged.roster;
     live.binding_listing = staged.binding_listing;
     live.credential_identities = staged.credential_identities;
@@ -202,6 +204,7 @@ pub(crate) fn apply_listing(
     live.logged_inferred = staged.logged_inferred;
     live.identity_aliases = staged.identity_aliases;
     live.roster_poll = staged.roster_poll;
+    live.publish_stable_readings(previous.as_ref(), None, true, at);
     Ok(())
 }
 

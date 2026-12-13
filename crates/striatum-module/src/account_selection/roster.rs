@@ -2,6 +2,7 @@
 //! The vault-to-quota join is also used for billing, independently of admitting an account.
 
 use super::*;
+pub(super) use crate::account_quota::stable_readings::warn_rejected_quota;
 
 // ---------------------------------------------------------------------------
 // Roster: vault identities joined with Insula readings
@@ -204,36 +205,6 @@ pub fn allocator_roster(state: &AccountQuotaState, provider: &str, now_ms: i64) 
     allocator_roster_for_model(state, provider, None, now_ms, &[])
 }
 
-pub(super) fn warn_rejected_quota(
-    credential_id: &str,
-    reading: &account_quota::StoredReading,
-    reason: &'static str,
-    now_ms: i64,
-) {
-    use std::sync::{Mutex, OnceLock};
-
-    static WARNINGS: OnceLock<Mutex<crate::account_refusal_log::LogLimiter>> = OnceLock::new();
-    if !tracing::enabled!(tracing::Level::WARN) {
-        return;
-    }
-    let suppressed = WARNINGS
-        .get_or_init(Default::default)
-        .lock()
-        .ok()
-        .and_then(|mut limiter| limiter.admit(credential_id, "rejected_quota", now_ms));
-    if let Some(suppressed) = suppressed {
-        tracing::warn!(
-            credential_id,
-            provider = %reading.provider,
-            account_id = %reading.account_id,
-            api_provider = reading.routing_provider().unwrap_or("none"),
-            reason,
-            suppressed,
-            "account quota row rejected for a vault login"
-        );
-    }
-}
-
 pub(super) fn allocator_roster_for_model(
     state: &AccountQuotaState,
     provider: &str,
@@ -324,8 +295,8 @@ pub(super) fn allocator_roster_for_model(
                     state
                         .readings
                         .readings
-                        .values()
-                        .filter(|reading| reading.account_id == identity.account_id)
+                        .iter()
+                        .filter(|(_, reading)| reading.account_id == identity.account_id)
                 };
                 // Only legacy credentials need Insula to infer their vendor.
                 // An explicit vault mapping establishes membership independently of quota.
@@ -334,7 +305,7 @@ pub(super) fn allocator_roster_for_model(
                     if rows.peek().is_none() {
                         return adapters.contains(identity.refresh_adapter.as_str());
                     }
-                    rows.all(|reading| {
+                    rows.all(|(_, reading)| {
                         reading.routing_provider() == Some(provider)
                             && account_quota::identity_for_reading(vault, reading) == Some(identity)
                     })
@@ -356,27 +327,15 @@ pub(super) fn allocator_roster_for_model(
                 if credentials.is_empty() {
                     return None;
                 }
-                for reading in state.readings.readings.values().filter(|reading| {
-                    reading.account_id != identity.account_id && state.binding_conflict(reading)
-                }) {
-                    if let Some(reference) = reading.entry["credentialRef"].as_str() {
-                        if credentials
-                            .iter()
-                            .any(|credential| credential.credential_id == reference)
-                        {
-                            warn_rejected_quota(reference, reading, "conflicting_account", now_ms);
-                        }
-                    }
-                }
                 let reading = matching()
-                    .filter(|reading| {
+                    .filter_map(|(key, reading)| {
+                        let verdict = state.stable_verdict(key, reading);
+                        if verdict.tombstoned || verdict.binding_conflict {
+                            return None;
+                        }
                         // A vendorless, ambiguous or conflicting row cannot lend its
                         // quota to this login, even when the vault says it serves the vendor.
-                        let reason = if reading.tombstoned_at_ms.is_some() {
-                            "tombstoned"
-                        } else if state.binding_conflict(reading) {
-                            "conflicting_account"
-                        } else if reading.routing_provider().is_none() {
+                        let reason = if reading.routing_provider().is_none() {
                             "vendorless"
                         } else if reading.routing_provider() != Some(provider) {
                             "foreign"
@@ -385,12 +344,12 @@ pub(super) fn allocator_roster_for_model(
                         {
                             "ambiguous"
                         } else {
-                            return true;
+                            return Some(reading);
                         };
                         for credential in &credentials {
                             warn_rejected_quota(&credential.credential_id, reading, reason, now_ms);
                         }
-                        false
+                        None
                     })
                     .max_by_key(|reading| {
                         (
