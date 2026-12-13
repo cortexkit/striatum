@@ -141,77 +141,54 @@ impl ModelLimits {
         scoped: Option<&'a ModelLimits>,
     ) -> ResolvedLimits<'a> {
         let attributed = alfonso.and_then(|id| self.alfonsos.get_key_value(id));
-        let scoped = scoped
-            .map(|settings| &settings.rules)
-            .filter(|rules| !rules.is_empty());
+        // A provider rule at a higher level wins over a model rule at a lower
+        // level. Each token limit can still fall through on its own.
+        let levels = attributed
+            .map(|(id, rules)| (Some(id.as_str()), rules))
+            .into_iter()
+            .chain(scoped.map(|settings| (None, &settings.rules)))
+            .chain([(None, &self.rules)])
+            .filter(|(_, rules)| !rules.is_empty());
         let mut context = None;
         let mut output = None;
-        if !self.rules.is_empty()
-            || scoped.is_some()
-            || attributed.is_some_and(|(_, rules)| !rules.is_empty())
-        {
-            let model_key = format!("{provider}/{model}");
-            let general = (None, &self.rules);
-            for (alfonso, rules) in attributed
-                .map(|(id, rules)| (Some(id.as_str()), rules))
+        let mut model_key = None;
+        for (alfonso, rules) in levels {
+            let model_key = model_key.get_or_insert_with(|| format!("{provider}/{model}"));
+            for (key, rule) in [model_key.as_str(), provider]
                 .into_iter()
-                .chain([general])
+                .filter_map(|key| rules.get_key_value(key))
             {
-                for key in [model_key.as_str(), provider] {
-                    let base = rules.get_key_value(key);
-                    let overlay = scoped
-                        .filter(|_| alfonso.is_none())
-                        .and_then(|rules| rules.get_key_value(key));
-                    let Some((key, _)) = overlay.or(base) else {
-                        continue;
+                let mut fill = |values: (Option<NonZeroU64>, Option<NonZeroU64>), workload| {
+                    let source = LimitSource::Rule {
+                        key,
+                        workload,
+                        alfonso,
                     };
-                    let base = base.map(|(_, rule)| rule);
-                    let overlay = overlay.map(|(_, rule)| rule);
-                    let mut fill = |values: (Option<NonZeroU64>, Option<NonZeroU64>), workload| {
-                        let source = LimitSource::Rule {
-                            key,
-                            workload,
-                            alfonso,
-                        };
-                        context = context.or(values.0.map(|value| (value.get(), source)));
-                        output = output.or(values.1.map(|value| (value.get(), source)));
-                    };
-                    if [overlay, base]
-                        .into_iter()
-                        .flatten()
-                        .any(|rule| !rule.workloads.is_empty())
-                    {
-                        let mut prefix = consumer;
-                        loop {
-                            let workload = |rule: Option<&'a ModelLimitRule>| {
-                                rule.and_then(|rule| rule.workloads.get_key_value(prefix))
-                            };
-                            let base = workload(base);
-                            let overlay = workload(overlay);
-                            if let Some((name, _)) = overlay.or(base) {
-                                for (_, values) in [overlay, base].into_iter().flatten() {
-                                    fill(
-                                        (values.context_tokens, values.output_tokens),
-                                        Some(name.as_str()),
-                                    );
-                                }
-                            }
-                            let Some((parent, _)) = prefix.rsplit_once('.') else {
-                                break;
-                            };
-                            prefix = parent;
+                    context = context.or(values.0.map(|value| (value.get(), source)));
+                    output = output.or(values.1.map(|value| (value.get(), source)));
+                };
+                if !rule.workloads.is_empty() {
+                    let mut prefix = consumer;
+                    loop {
+                        if let Some((name, values)) = rule.workloads.get_key_value(prefix) {
+                            fill(
+                                (values.context_tokens, values.output_tokens),
+                                Some(name.as_str()),
+                            );
                         }
-                    }
-                    for rule in [overlay, base].into_iter().flatten() {
-                        fill((rule.context_tokens, rule.output_tokens), None);
-                    }
-                    if context.is_some() && output.is_some() {
-                        break;
+                        let Some((parent, _)) = prefix.rsplit_once('.') else {
+                            break;
+                        };
+                        prefix = parent;
                     }
                 }
+                fill((rule.context_tokens, rule.output_tokens), None);
                 if context.is_some() && output.is_some() {
                     break;
                 }
+            }
+            if context.is_some() && output.is_some() {
+                break;
             }
         }
         resolve_catalog_limits(catalog_context, catalog_output, context, output)
