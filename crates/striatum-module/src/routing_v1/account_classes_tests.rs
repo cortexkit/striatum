@@ -19,14 +19,14 @@ use subc_protocol::FrameType;
 use super::conformance_tests::{publish_fixture_providers, reserved, Harness};
 use crate::broca_credentials::BrocaCredentials;
 
-const NOW: u64 = 1_800_000_000_000;
-const RUNNER: &str = "class-runner";
-const OWNER: &str = "class-owner";
+pub(super) const NOW: u64 = 1_800_000_000_000;
+pub(super) const RUNNER: &str = "class-runner";
+pub(super) const OWNER: &str = "class-owner";
 
 mod fixture_tests;
 use fixture_tests::configure_harness;
 
-mod context_plane_select_tests;
+pub(super) mod context_plane_select_tests;
 mod fork_class_tests;
 mod key_replacement_tests;
 mod listing_repair_race_tests;

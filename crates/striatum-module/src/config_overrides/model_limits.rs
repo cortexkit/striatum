@@ -1,8 +1,11 @@
+use cortexkit_role_routing::limits::{
+    catalog_output_known, LimitFrom, LimitLevel, LimitSource as WireSource,
+    ResolvedLimits as WireLimits, PLACEHOLDER_OUTPUT_TOKENS,
+};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, num::NonZeroU64};
-
-const UNKNOWN_OUTPUT_TOKENS: u64 = 32_000;
+use subc_protocol::config::Layer;
 
 #[derive(Debug, Default, Clone, Deserialize, Serialize, JsonSchema)]
 pub(crate) struct ModelLimits {
@@ -27,6 +30,8 @@ struct ModelLimitRule {
     #[serde(default)]
     #[schemars(title = "Workload overrides")]
     workloads: BTreeMap<String, TokenLimits>,
+    #[serde(skip)]
+    layers: LeafLayers,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
@@ -38,15 +43,30 @@ struct TokenLimits {
     /// Cap generated output in tokens for this workload.
     #[schemars(title = "Output tokens")]
     output_tokens: Option<NonZeroU64>,
+    #[serde(skip)]
+    layers: LeafLayers,
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+struct LeafLayers {
+    context: Option<ScopedLayer>,
+    output: Option<ScopedLayer>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum LimitSource<'a> {
+enum ScopedLayer {
+    Workspace,
+    Project,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LimitSource<'a> {
     Catalog,
     Rule {
         key: &'a str,
         workload: Option<&'a str>,
         alfonso: Option<&'a str>,
+        scoped_layer: Option<ScopedLayer>,
     },
     Fallback,
 }
@@ -54,9 +74,49 @@ pub(crate) enum LimitSource<'a> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct ResolvedLimits<'a> {
     pub context_tokens: Option<u64>,
-    pub context_source: LimitSource<'a>,
+    context_source: LimitSource<'a>,
     pub output_tokens: u64,
-    pub output_source: LimitSource<'a>,
+    output_source: LimitSource<'a>,
+}
+
+impl From<ResolvedLimits<'_>> for WireLimits {
+    fn from(limits: ResolvedLimits<'_>) -> Self {
+        let mut wire =
+            Self::new().with_output_tokens(limits.output_tokens, limits.output_source.wire());
+        if let Some(context) = limits.context_tokens {
+            wire = wire.with_context_tokens(context, limits.context_source.wire());
+        }
+        wire
+    }
+}
+
+impl LimitSource<'_> {
+    fn wire(self) -> WireSource {
+        match self {
+            Self::Catalog => WireSource::new(LimitFrom::Catalog),
+            Self::Fallback => WireSource::new(LimitFrom::Fallback),
+            Self::Rule {
+                key,
+                workload,
+                alfonso,
+                scoped_layer,
+            } => {
+                let level = match (alfonso, scoped_layer) {
+                    (Some(_), _) => LimitLevel::Alfonso,
+                    (_, Some(ScopedLayer::Workspace)) => LimitLevel::Workspace,
+                    (_, Some(ScopedLayer::Project)) => LimitLevel::Project,
+                    (_, None) => LimitLevel::Computer,
+                };
+                let mut source = WireSource::new(LimitFrom::Rule)
+                    .with_level(level)
+                    .with_key(key);
+                if let Some(workload) = workload {
+                    source = source.with_workload(workload);
+                }
+                source
+            }
+        }
+    }
 }
 
 type RuleValue<'a> = (u64, LimitSource<'a>);
@@ -103,24 +163,34 @@ impl ModelLimits {
         Ok(())
     }
 
-    pub(crate) fn scoped(mut self, is_scoped: impl Fn(&str) -> bool) -> Self {
+    pub(crate) fn scoped(mut self, source: impl Fn(&str) -> Option<Layer>) -> Self {
+        let layer = |path: &str| match source(path) {
+            Some(Layer::Workspace) => Some(ScopedLayer::Workspace),
+            Some(Layer::Project) => Some(ScopedLayer::Project),
+            _ => None,
+        };
+        let retain =
+            |path: &str, context: &mut Option<NonZeroU64>, output: &mut Option<NonZeroU64>| {
+                let layers = LeafLayers {
+                    context: layer(&format!("{path}/context_tokens")),
+                    output: layer(&format!("{path}/output_tokens")),
+                };
+                if layers.context.is_none() {
+                    *context = None;
+                }
+                if layers.output.is_none() {
+                    *output = None;
+                }
+                layers
+            };
         self.alfonsos.clear();
         self.rules.retain(|key, rule| {
             let path = super::settings_shape::pointer("/model_limits", key);
-            if !is_scoped(&format!("{path}/context_tokens")) {
-                rule.context_tokens = None;
-            }
-            if !is_scoped(&format!("{path}/output_tokens")) {
-                rule.output_tokens = None;
-            }
+            rule.layers = retain(&path, &mut rule.context_tokens, &mut rule.output_tokens);
             rule.workloads.retain(|consumer, limits| {
                 let path = super::settings_shape::pointer(&format!("{path}/workloads"), consumer);
-                if !is_scoped(&format!("{path}/context_tokens")) {
-                    limits.context_tokens = None;
-                }
-                if !is_scoped(&format!("{path}/output_tokens")) {
-                    limits.output_tokens = None;
-                }
+                limits.layers =
+                    retain(&path, &mut limits.context_tokens, &mut limits.output_tokens);
                 limits.context_tokens.is_some() || limits.output_tokens.is_some()
             });
             rule.context_tokens.is_some()
@@ -144,28 +214,38 @@ impl ModelLimits {
         // A provider rule at a higher level wins over a model rule at a lower
         // level. Each token limit can still fall through on its own.
         let levels = attributed
-            .map(|(id, rules)| (Some(id.as_str()), rules))
+            .map(|(id, rules)| (Some(id.as_str()), None, rules))
             .into_iter()
-            .chain(scoped.map(|settings| (None, &settings.rules)))
-            .chain([(None, &self.rules)])
-            .filter(|(_, rules)| !rules.is_empty());
+            .chain(scoped.into_iter().flat_map(|settings| {
+                [ScopedLayer::Project, ScopedLayer::Workspace]
+                    .map(|layer| (None, Some(layer), &settings.rules))
+            }))
+            .chain([(None, None, &self.rules)])
+            .filter(|(_, _, rules)| !rules.is_empty());
         let mut context = None;
         let mut output = None;
         let mut model_key = None;
-        for (alfonso, rules) in levels {
+        for (alfonso, layer, rules) in levels {
             let model_key = model_key.get_or_insert_with(|| format!("{provider}/{model}"));
             for (key, rule) in [model_key.as_str(), provider]
                 .into_iter()
                 .filter_map(|key| rules.get_key_value(key))
             {
-                let mut fill = |values: (Option<NonZeroU64>, Option<NonZeroU64>), workload| {
-                    let source = LimitSource::Rule {
+                let mut fill = |values: (Option<NonZeroU64>, Option<NonZeroU64>),
+                                workload,
+                                layers: LeafLayers| {
+                    let source = |scoped_layer| LimitSource::Rule {
                         key,
                         workload,
                         alfonso,
+                        scoped_layer,
                     };
-                    context = context.or(values.0.map(|value| (value.get(), source)));
-                    output = output.or(values.1.map(|value| (value.get(), source)));
+                    if layers.context == layer {
+                        context = context.or(values.0.map(|value| (value.get(), source(layer))));
+                    }
+                    if layers.output == layer {
+                        output = output.or(values.1.map(|value| (value.get(), source(layer))));
+                    }
                 };
                 if !rule.workloads.is_empty() {
                     let mut prefix = consumer;
@@ -174,6 +254,7 @@ impl ModelLimits {
                             fill(
                                 (values.context_tokens, values.output_tokens),
                                 Some(name.as_str()),
+                                values.layers,
                             );
                         }
                         let Some((parent, _)) = prefix.rsplit_once('.') else {
@@ -182,7 +263,7 @@ impl ModelLimits {
                         prefix = parent;
                     }
                 }
-                fill((rule.context_tokens, rule.output_tokens), None);
+                fill((rule.context_tokens, rule.output_tokens), None, rule.layers);
                 if context.is_some() && output.is_some() {
                     break;
                 }
@@ -201,9 +282,8 @@ fn resolve_catalog_limits<'a>(
     context: Option<RuleValue<'a>>,
     output: Option<RuleValue<'a>>,
 ) -> ResolvedLimits<'a> {
-    // A window-sized output is a catalog placeholder, not a generation limit.
     let catalog_output =
-        catalog_output.filter(|limit| catalog_context.is_none_or(|window| *limit < window));
+        catalog_output.filter(|_| catalog_output_known(catalog_output, catalog_context));
     let (context_tokens, context_source) = match context {
         Some((value, source)) if catalog_context.is_none_or(|window| value < window) => {
             (Some(value), source)
@@ -218,10 +298,7 @@ fn resolve_catalog_limits<'a>(
         },
         None => match catalog_output {
             Some(limit) => (limit, LimitSource::Catalog),
-            None => (
-                UNKNOWN_OUTPUT_TOKENS.min(catalog_context.unwrap_or(u64::MAX)),
-                LimitSource::Fallback,
-            ),
+            None => (PLACEHOLDER_OUTPUT_TOKENS, LimitSource::Fallback),
         },
     };
     ResolvedLimits {

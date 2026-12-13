@@ -42,6 +42,7 @@ pub(super) const CAPABILITIES: &[&str] = &[
     "select_prefer_prompt_cache",
     "select_settings",
     cortexkit_role_routing::capabilities::SELECT_PRICE,
+    cortexkit_role_routing::capabilities::RESOLVED_LIMITS,
     "observe_backoff",
     "observe_credential_refused",
     cortexkit_role_routing::capabilities::ACCOUNT_OBSERVE_SUCCESS,

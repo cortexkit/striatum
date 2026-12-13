@@ -595,6 +595,38 @@ impl CredentialData {
             .is_subscription_plane(provider, auth_method)
     }
 
+    /// Resolve the plane for an admission reply without retained limits, using
+    /// the published catalog without rebuilding the account allocator's view.
+    pub(crate) fn published_account_limits(
+        &self,
+        provider: &str,
+        model: &str,
+        method: &str,
+    ) -> (Option<u64>, Option<u64>) {
+        let provider = self
+            .priced_targets
+            .get(provider)
+            .map_or(provider, String::as_str);
+        let key = format!("{provider}/{model}");
+        let fact = self
+            .catalog_snapshot
+            .as_ref()
+            .and_then(|snapshot| snapshot.model(&key));
+        let plane = self
+            .billing_catalog
+            .token_limits(&(provider.into(), method.into()), &key);
+        let context = plane.and_then(|limits| limits.context).or_else(|| {
+            fact.and_then(|fact| fact.context_window)
+                .filter(|window| window.is_finite() && *window >= 0.0)
+                .map(|window| window as u64)
+        });
+        let output = plane.map_or_else(
+            || fact.and_then(|fact| fact.max_output_tokens),
+            |limits| limits.output,
+        );
+        (context, output)
+    }
+
     #[cfg(test)]
     pub(crate) fn row_serves_wire_api(&self, fact: &ModelFact, auth_method: &str) -> bool {
         let provider = self

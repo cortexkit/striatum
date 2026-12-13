@@ -14,14 +14,15 @@ use cortexkit_role_routing::account::{
 use cortexkit_role_routing::errors::{
     AccountUnservableDetail, AccountUnservableReason, NoRouteReason, Refusal, RefusalCode,
 };
+use cortexkit_role_routing::limits::ResolvedLimits;
 use cortexkit_role_routing::observe::{
     parse_account_observe_request_serving, AccountObserveAnswer, Observation,
 };
 use cortexkit_role_routing::service_tier::{check_chosen, ServiceTier};
 use serde_json::{json, Value};
-use striatum_store::V1Recorded;
+use striatum_store::{V1Decision, V1Recorded};
 
-use super::{account_ctx, now_ms, provider_refusal, Caller, Deps};
+use super::{account_ctx, now_ms, provider_refusal, resolved_limits::AccountLimits, Caller, Deps};
 use crate::account_refusal_log::{because, checking};
 use crate::account_selection::{self, OpReply};
 use crate::{account_quota, config_overrides};
@@ -244,7 +245,16 @@ pub(super) fn account_for(
     caller: &Caller,
     deps: &Deps<'_>,
 ) -> Result<Value, Refusal> {
-    account_for_pass(params, caller, deps, None)
+    let authority = account_caller(caller, deps).ok();
+    let selection = authority
+        .as_ref()
+        .and_then(|authority| limits_selection(params, caller, authority, deps));
+    let limits = AccountLimits::new(
+        config_overrides::live_config(deps.routing_config_path),
+        None,
+        caller,
+    );
+    account_for_pass(params, caller, deps, None, &limits, selection.as_ref())
 }
 
 pub(super) async fn account_for_with_budget(
@@ -255,17 +265,42 @@ pub(super) async fn account_for_with_budget(
     let budget = super::budget::Budget::for_connection(deps.broca_credentials);
     let continuation = params["mode"] == "continue";
     let authority = account_caller(caller, deps).ok();
+    let selection = authority
+        .as_ref()
+        .and_then(|authority| limits_selection(params, caller, authority, deps));
+    // The selection ledger records the daemon's bind stamp, not the request's
+    // settings hint. An unscoped runner can inherit that project's rules.
+    let project = authority
+        .as_ref()
+        .and(caller.stamped_project())
+        .or_else(|| {
+            selection
+                .as_ref()
+                .and_then(|selection| selection.project_id.as_deref())
+        });
+    let scoped = if let Some(project) = project {
+        crate::managed_settings::project_view(deps.routing_config_path, project)
+            .await
+            .map(|view| view.model_limits.clone())
+    } else {
+        None
+    };
+    let limits = AccountLimits::new(
+        config_overrides::live_config(deps.routing_config_path),
+        scoped,
+        caller,
+    );
     if let (Some(budget), Some(authority), Some(id)) =
         (budget, authority, params["admission_id"].as_str())
     {
-        let selection = params["selection_id"].as_str().filter(|_| continuation);
-        if (continuation && selection.is_some())
+        let selection_id = params["selection_id"].as_str().filter(|_| continuation);
+        if (continuation && selection_id.is_some())
             || (!continuation && params["mode"].as_str().is_none_or(|mode| mode == "admit"))
         {
             let principal = authority.recorded_principal();
             let key = (
                 principal.clone(),
-                authority.admission_key(selection.unwrap_or(id)),
+                authority.admission_key(selection_id.unwrap_or(id)),
             );
             let original = (principal, id.to_owned());
             let surface = if continuation {
@@ -275,12 +310,49 @@ pub(super) async fn account_for_with_budget(
             };
             return budget
                 .admit(key, surface, original, caller, deps.store, |pass| {
-                    account_for_pass(params, caller, deps, Some(pass))
+                    account_for_pass(
+                        params,
+                        caller,
+                        deps,
+                        Some(pass),
+                        &limits,
+                        selection.as_ref(),
+                    )
                 })
                 .await;
         }
     }
-    account_for_pass(params, caller, deps, None)
+    account_for_pass(params, caller, deps, None, &limits, selection.as_ref())
+}
+
+fn limits_selection(
+    params: &Value,
+    caller: &Caller,
+    authority: &AccountCaller<'_>,
+    deps: &Deps<'_>,
+) -> Option<V1Decision> {
+    let continuation = params["mode"] == "continue";
+    let id = params[if continuation {
+        "previous_decision_id"
+    } else {
+        "decision_id"
+    }]
+    .as_str()?;
+    let selection = deps.store.v1_decision(id).ok().flatten()?;
+    if continuation {
+        // Continue has no model in the request. The allocator rechecks the
+        // selection against the running admission before it can make an offer.
+        (selection.runner_module == authority.module).then_some(selection)
+    } else {
+        (caller.attested_module() == Some(selection.runner_module.as_str())
+            && params["provider"]
+                .as_str()
+                .is_some_and(|provider| same_name(provider, &selection.provider))
+            && params["model"]
+                .as_str()
+                .is_some_and(|model| same_name(model, &selection.model)))
+        .then_some(selection)
+    }
 }
 
 fn account_for_pass(
@@ -288,6 +360,8 @@ fn account_for_pass(
     caller: &Caller,
     deps: &Deps<'_>,
     budget: Option<super::budget::Pass>,
+    limits: &AccountLimits,
+    selection: Option<&V1Decision>,
 ) -> Result<Value, Refusal> {
     let runner = account_caller(caller, deps)
         .ok()
@@ -313,18 +387,26 @@ fn account_for_pass(
         None
     };
     let call = account_selection::call_log::AccountCall::routing(
-        params,
         caller,
         runner.as_ref().map(|authority| authority.module),
         head_call_source,
-        deps.store,
+        selection,
     );
     let budget_trace = budget.clone();
     let reply = crate::account_refusal_log::record_if(
         "route.account_for",
         &caller.principal,
         params,
-        || account_for_inner(params, caller, deps, &call, budget),
+        || {
+            let answer = account_for_inner(params, caller, deps, &call, budget, limits)?;
+            // Admission replays can read a record without limits or render the
+            // current reservation after a move. Continue replays are handled
+            // with their recorded offers instead.
+            if params["mode"] != "continue" && answer.get("limits").is_none() {
+                return add_replayed_limits(answer, params, deps, &call, limits);
+            }
+            Ok(answer)
+        },
         || !budget_trace.as_ref().is_some_and(|pass| pass.rolled_back()),
     );
     call.finish();
@@ -337,6 +419,7 @@ fn account_for_inner(
     deps: &Deps<'_>,
     call: &account_selection::call_log::AccountCall,
     budget: Option<super::budget::Pass>,
+    limits: &AccountLimits,
 ) -> Result<Value, Refusal> {
     let authority = account_caller(caller, deps)?;
     if params.get("fork_of").is_some_and(|fork| !fork.is_null())
@@ -369,7 +452,7 @@ fn account_for_inner(
                 "Media engine jobs don't continue an earlier admission. Admit each job with its own engine decision (mode admit).",
             ));
         }
-        return continue_account(params, caller, &authority, deps, call, budget);
+        return continue_account(params, caller, &authority, deps, call, budget, limits);
     }
     checking("account_for_shape");
     super::refuse_unknown_members(params, FOR_MEMBERS)?;
@@ -441,6 +524,7 @@ fn account_for_inner(
         let body_json = body_json.clone();
         let mut hold_wait_max_s = hold_wait_max_s;
         let mut bound_tier = None;
+        let mut consumer = None;
         let mut engine_decision = false;
         if let Some(decision_id) = &request.decision_id {
             checking("decision_binding");
@@ -452,15 +536,16 @@ fn account_for_inner(
                 .map_err(store_unavailable)?;
             engine_decision =
                 super::engines::is_decision(deps, decision_id).map_err(store_unavailable)?;
-            if !decision.is_some_and(|decision| {
+            let Some(decision) = decision.filter(|decision| {
                 caller.attested_module() == Some(decision.runner_module.as_str())
                     && same_name(&decision.provider, &request.provider)
                     && same_name(&decision.model, &request.model)
                     && (!engine_decision
                         || super::engines::now(deps) < decision.expires_at_ms as u64)
-            }) {
+            }) else {
                 return Err(because("unknown_decision", Refusal::unknown_decision()));
-            }
+            };
+            consumer = Some(decision.consumer);
             bound_tier = deps
                 .store
                 .decision_service_tier(decision_id)
@@ -585,6 +670,8 @@ fn account_for_inner(
             body_json,
             bound_tier,
             first_catalog_pending,
+            limits: limits.clone(),
+            consumer,
         };
         match account_selection::admission::account_for_parsed(
             parsed,
@@ -648,6 +735,8 @@ pub(crate) struct AdmissionRecord {
     body_json: String,
     bound_tier: Option<String>,
     pub(crate) first_catalog_pending: bool,
+    limits: AccountLimits,
+    consumer: Option<String>,
     #[cfg(test)]
     answer_mutation: Option<fn(&mut Value)>,
 }
@@ -694,6 +783,7 @@ impl AdmissionRecord {
         tx: &striatum_store::AccountTx<'_>,
         reply: OpReply,
         now: i64,
+        classes: Option<&account_selection::ClassContext>,
     ) -> Result<OpReply, AdmissionError> {
         let result = match reply {
             OpReply::Result(result) => result,
@@ -707,7 +797,9 @@ impl AdmissionRecord {
             }
             result
         };
-        let answer = self.answer(&result).map_err(AdmissionError::Refusal)?;
+        let answer = self
+            .answer(&result, classes)
+            .map_err(AdmissionError::Refusal)?;
         let standing = tx.v1_record_admission(
             &self.principal,
             &self.request.admission_id,
@@ -727,10 +819,21 @@ impl AdmissionRecord {
         }
     }
 
-    fn answer(&self, result: &Value) -> Result<Value, Refusal> {
+    fn answer(
+        &self,
+        result: &Value,
+        classes: Option<&account_selection::ClassContext>,
+    ) -> Result<Value, Refusal> {
         let request = &self.request;
         let bound_tier = &self.bound_tier;
-        let answer = admission_answer(result, request)?;
+        let limits = self.limits.resolve(
+            classes,
+            &request.provider,
+            &request.model,
+            result["account"]["method"].as_str().unwrap_or("oauth"),
+            self.consumer.as_deref(),
+        );
+        let answer = admission_answer(result, request, Some(limits))?;
         let chosen = answer["service_tier_chosen"].as_str();
         let effective_tier = bound_tier
             .as_deref()
@@ -764,6 +867,7 @@ fn continue_account(
     deps: &Deps<'_>,
     call: &account_selection::call_log::AccountCall,
     budget: Option<super::budget::Pass>,
+    limits: &AccountLimits,
 ) -> Result<Value, Refusal> {
     checking("continuation_parse");
     super::refuse_unknown_members(
@@ -822,6 +926,7 @@ fn continue_account(
         &ctx,
         Some(call.clone()),
         budget,
+        Some(limits),
     )
 }
 
@@ -898,12 +1003,16 @@ fn replay_admission_tx(
     result["admission"]["state"] = json!(current.state);
     let mut request = request.clone();
     request.decision_id = Some(current.decision_id);
-    admission_answer(&result, &request)
+    admission_answer(&result, &request, None)
 }
 
 /// The allocator's answer in v1 shape: times in Unix milliseconds, the pin's
 /// mode as the request's mode, and the account named by public id only.
-fn admission_answer(result: &Value, request: &AccountForRequest) -> Result<Value, Refusal> {
+fn admission_answer(
+    result: &Value,
+    request: &AccountForRequest,
+    limits: Option<ResolvedLimits>,
+) -> Result<Value, Refusal> {
     let text = |value: &Value| value.as_str().map(str::to_owned);
     let ms = |value: &Value| {
         value
@@ -979,7 +1088,34 @@ fn admission_answer(result: &Value, request: &AccountForRequest) -> Result<Value
         answer = answer
             .with_budget_hold(serde_json::from_value(hold.clone()).map_err(internal_unavailable)?);
     }
+    if let Some(limits) = limits {
+        answer = answer.with_limits(limits);
+    }
     serde_json::to_value(answer).map_err(internal_unavailable)
+}
+
+fn add_replayed_limits(
+    answer: Value,
+    params: &Value,
+    deps: &Deps<'_>,
+    call: &account_selection::call_log::AccountCall,
+    limits: &AccountLimits,
+) -> Result<Value, Refusal> {
+    let answer: AccountForAnswer = serde_json::from_value(answer).map_err(internal_unavailable)?;
+    let resolved = limits.resolve_catalog(
+        &answer.account.provider,
+        params["model"].as_str().unwrap_or_default(),
+        call.consumer(),
+        |provider, model| {
+            deps.broca_credentials
+                .lock()
+                .ok()
+                .map_or((None, None), |credentials| {
+                    credentials.published_account_limits(provider, model, &answer.account.method)
+                })
+        },
+    );
+    serde_json::to_value(answer.with_limits(resolved)).map_err(internal_unavailable)
 }
 
 /// The allocator's refusal in v1 shape. A hold and an unavailable quota pool are
@@ -1425,7 +1561,7 @@ mod tests {
         let request =
             parse_account_for_request_serving(&params, super::super::describe::CAPABILITIES)
                 .unwrap();
-        let answer = admission_answer(&result, &request).unwrap();
+        let answer = admission_answer(&result, &request, None).unwrap();
         let baseline = json!({
             "admission":{"id":"one","state":"reserved"},
             "account":{"provider":"openai","account_id":"account-1","credential_id":"oauth:1","method":"oauth"},
@@ -1443,7 +1579,7 @@ mod tests {
         let request =
             parse_account_for_request_serving(&params, super::super::describe::CAPABILITIES)
                 .unwrap();
-        let mut explicit = admission_answer(&result, &request).unwrap();
+        let mut explicit = admission_answer(&result, &request, None).unwrap();
         assert_eq!(
             explicit
                 .as_object_mut()
@@ -1457,7 +1593,7 @@ mod tests {
         );
         for state in ["reserved", "future_admission_state"] {
             result["admission"]["state"] = json!(state);
-            let answer = admission_answer(&result, &request).unwrap();
+            let answer = admission_answer(&result, &request, None).unwrap();
             let decoded: AccountForAnswer = serde_json::from_value(answer).unwrap();
             assert_eq!(decoded.admission.state, state);
         }

@@ -1485,15 +1485,24 @@ async fn select_at_tier_attempt(
             .then_some((route.route_key, "no_runner_account".into()))
         })
         .collect();
-    let reachable = context_fit::ContextFit::new(
+    let requirements = &request.requirements;
+    let mut context_fit = context_fit::ContextFit::new(
         live_config.model_limits(),
         tier_settings.model_limits.as_deref(),
         priced.classes.as_ref(),
         &consumer,
         caller,
-    )
-    .reachable(&mut facts, available_fact, runners, registry);
-    let requirements = &request.requirements;
+    );
+    let reachable = context_fit.reachable(
+        &mut facts,
+        available_fact,
+        runners,
+        registry,
+        (!classifier)
+            .then_some(requirements.context_window)
+            .flatten(),
+        requirements.max_output_tokens,
+    );
     let modalities = requirements.modalities.as_deref().unwrap_or_default();
     let vision = modalities.contains(&Modality::Image);
     let audio = modalities.contains(&Modality::Audio);
@@ -2628,10 +2637,7 @@ async fn select_at_tier_attempt(
         expires_at_ms: expires_at_ms as i64,
     };
 
-    let fact = facts
-        .iter()
-        .filter(|fact| fact.provider_id == route.provider && fact.model_id == route.model)
-        .min_by_key(|fact| u8::from(fact.variant != route.variant));
+    let (fact, limits) = context_fit.for_answer(&facts, &inputs.facts, &route);
     let explanation = clamp_sentence(format!(
         "{} on {} for consumer {consumer}, chosen by {}.",
         route.pin(),
@@ -2719,12 +2725,12 @@ async fn select_at_tier_attempt(
         decision_id,
         route.clone(),
         runner_ref,
-        fact.and_then(|fact| fact.context_window)
-            .map_or(0, |window| window as u64),
-        fact.and_then(|fact| fact.max_output_tokens).unwrap_or(0),
+        limits.context_tokens.unwrap_or(0),
+        limits.output_tokens.unwrap_or(0),
         expires_at_ms,
         explanation,
-    );
+    )
+    .with_limits(limits);
     if let Some(tier) = service_tier {
         answer = answer.with_service_tier_chosen(tier);
     }
