@@ -281,7 +281,8 @@ async fn needs_reauth_notice_reloads_and_removes_login_without_polling() {
         .unwrap()
         .send(listing("view-b", "needs_reauth"))
         .unwrap();
-    // Sample credentials as soon as the publisher releases the quota roster lock.
+    // Sample credentials once the quota roster is published: they must
+    // already leave out the login the new roster removed.
     roster_ready.await.unwrap();
     assert!(
         credentials

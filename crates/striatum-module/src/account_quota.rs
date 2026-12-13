@@ -2273,8 +2273,11 @@ async fn apply_live_listing(
                     at_ms,
                     &mut last_view,
                     || {
-                        // Remove disabled logins from the serving cache before
-                        // publishing the new in-memory quota roster.
+                        // Publish the new serving credentials, removals and
+                        // additions alike, before the new quota roster. A reader
+                        // that sees the new roster then never sees a removed login
+                        // still serving. A new login can serve briefly before its
+                        // quota state is published, and reads as usage-unknown.
                         credentials
                             .lock()
                             .map_err(|_| RouteStateStoreError("credential cache poisoned".into()))?
