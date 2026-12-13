@@ -13,6 +13,7 @@ use crate::{
 };
 
 mod admission;
+mod catalog_attestations;
 mod describe_cache;
 pub(crate) mod enrollment;
 mod harness_choice;
@@ -31,6 +32,7 @@ mod watch_tests;
 #[cfg(test)]
 pub(crate) use admission::fetch_describe;
 pub(crate) use admission::{refresh_admission_tiers, tier_view_unknown, AdmissionDescribes};
+use catalog_attestations::CatalogAttestations;
 pub(crate) use describe_cache::DescribeCache;
 pub(crate) use harness_facts::RunnerDeclaration;
 pub(crate) use serves_cache::RunnerServes;
@@ -1056,6 +1058,7 @@ pub(crate) async fn refresh_loop(
     quota_cache: crate::SharedQuotaCache,
 ) {
     use subc_client_rs::{ConsumerOptions, SubcConsumer};
+    let mut attestations = CatalogAttestations::default();
     let mut cache = DescribeCache::default();
     let mut classifiers = super::classifier::DescribeCache::default();
     let (wake, budget) = {
@@ -1083,6 +1086,7 @@ pub(crate) async fn refresh_loop(
                     credentials: &credentials,
                     config_path: &config_path,
                     quota_cache: &quota_cache,
+                    attestations: &mut attestations,
                     cache: &mut cache,
                     classifiers: &mut classifiers,
                     retries: BTreeMap::new(),
@@ -1238,6 +1242,7 @@ struct Discovery<'a> {
     credentials: &'a crate::SharedBrocaCredentials,
     config_path: &'a std::path::Path,
     quota_cache: &'a crate::SharedQuotaCache,
+    attestations: &'a mut CatalogAttestations,
     cache: &'a mut DescribeCache,
     classifiers: &'a mut super::classifier::DescribeCache,
     retries: BTreeMap<DescribeTarget, DescribeRetry>,
@@ -1260,7 +1265,7 @@ impl Discovery<'_> {
             Ok::<_, String>(modules)
         })
         .await;
-        let Ok(Ok(modules)) = result else {
+        let Ok(Ok(mut modules)) = result else {
             if let Ok(mut credentials) = self.credentials.lock() {
                 self.cache
                     .missed_all(&mut credentials, crate::now_ms() as i64);
@@ -1269,6 +1274,7 @@ impl Discovery<'_> {
             }
             return false;
         };
+        self.attestations.apply(&mut modules);
         observe_quota_module(&modules, self.quota_cache);
         super::consumers::replace_catalog(&modules);
         let policies = crate::config_overrides::live_config(self.config_path).v1_runners();
