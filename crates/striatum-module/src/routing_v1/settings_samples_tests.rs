@@ -72,14 +72,47 @@ async fn what_if_attaches_setting_when_rule_prose_replaces_scorer_reason() {
     // provider `pin_only` rule also refuses it. The wire reason is the rule's
     // prose, so the entry must carry that rule's setting pointer.
     let harness = Harness::new("what-if-setting-overrides-scorer-reason");
-    let [subscription, metered] = prepare_preview(&harness);
-    let mut decommissioned = metered.clone();
-    decommissioned.decommissioned = true;
-    harness.install_facts(&[subscription, decommissioned]);
+    prepare_preview(&harness);
+    let snapshot = crate::fusiform_catalog::decode_catalog_get(
+        &serde_json::to_vec(&json!({
+            "catalog_version": 95,
+            "resolved_at_ms": 123,
+            "models": {
+                "fixture-metered/strong": {
+                    "existence": "present",
+                    "quality.decommissioned": true,
+                    "capability.tool_call": true
+                }
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    crate::fusiform_catalog::apply_mapped_catalog(
+        harness.store(),
+        &snapshot,
+        None,
+        Some("fixture-metered"),
+    )
+    .unwrap();
+    let operator = harness.bind(json!({"kind":"direct"}), None).await;
+    let before = call(
+        &operator,
+        "route.what_if",
+        &json!({"consumer": MASON, "iqs": [50]}),
+    )
+    .await;
+    let before_entry = before["result"]["results"][0]["excluded"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["route"] == "fixture-metered/strong")
+        .unwrap_or_else(|| panic!("missing exclusion: {before}"))
+        .clone();
+    assert_eq!(before_entry["reason"], "decommissioned", "{before_entry}");
     harness.edit_config(|config| {
         config["providers"][METERED]["pin_only"] = json!(true);
     });
-    let operator = harness.bind(json!({"kind":"direct"}), None).await;
     let reply = call(
         &operator,
         "route.what_if",
@@ -342,10 +375,29 @@ async fn live_handlers_match_route_settings_v13_samples() {
         assert!(samples.insert((*name).into(), sample).is_none());
     }
 
-    let facts = prepare_preview(&harness);
-    let mut decommissioned = facts[1].clone();
-    decommissioned.decommissioned = true;
-    harness.install_facts(&[facts[0].clone(), decommissioned]);
+    prepare_preview(&harness);
+    let snapshot = crate::fusiform_catalog::decode_catalog_get(
+        &serde_json::to_vec(&json!({
+            "catalog_version": 95,
+            "resolved_at_ms": 123,
+            "models": {
+                "fixture-metered/strong": {
+                    "existence": "present",
+                    "quality.decommissioned": true,
+                    "capability.tool_call": true
+                }
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    crate::fusiform_catalog::apply_mapped_catalog(
+        harness.store(),
+        &snapshot,
+        None,
+        Some("fixture-metered"),
+    )
+    .unwrap();
     let mut settings = Value::Null;
     harness.edit_config(|config| {
         config["providers"][METERED]["pin_only"] = json!(true);
