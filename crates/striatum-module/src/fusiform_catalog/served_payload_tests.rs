@@ -210,11 +210,15 @@ fn captured_context_overrides_stay_in_their_auth_planes() {
     }
 
     assert_eq!(
-        planes.context_window("openai/gpt-5.6-luna", "chatgpt"),
+        planes
+            .token_limits(&("openai".into(), "chatgpt".into()), "openai/gpt-5.6-luna")
+            .and_then(|limits| limits.context),
         Some(872_000)
     );
     assert_eq!(
-        planes.context_window("openai/gpt-5.6-luna", "apikey"),
+        planes
+            .token_limits(&("openai".into(), "apikey".into()), "openai/gpt-5.6-luna")
+            .and_then(|limits| limits.context),
         Some(1_050_000)
     );
 }

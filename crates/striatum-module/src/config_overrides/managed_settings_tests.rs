@@ -43,9 +43,39 @@ refuses!(
 refuses!(
     refuses_old_context_window,
     r#"{"models":{"p/m":{"context_window":1024}}}"#,
-    "/models/p~1m/context_window",
-    "context_window_tokens"
+    "unknown field",
+    "`context_window`"
 );
+refuses!(
+    refuses_removed_context_window_tokens,
+    r#"{"models":{"p/m":{"context_window_tokens":1024}}}"#,
+    "unknown field",
+    "`context_window_tokens`"
+);
+
+#[test]
+fn model_limits_require_positive_integer_token_counts_and_closed_entries() {
+    validate_document(
+        r#"{"model_limits":{"alfonsos":{"head-a":{"p/m":{
+        "context_tokens":1024,"workloads":{"prefrontal.mason":{"output_tokens":512}}
+    }}}}}"#,
+    )
+    .unwrap();
+    for (field, invalid) in [
+        ("context_tokens", "0"),
+        ("context_tokens", "null"),
+        ("output_tokens", "-1"),
+        ("output_tokens", "1.5"),
+        ("context_token", "1"),
+    ] {
+        let document = format!(r#"{{"model_limits":{{"p/m":{{"{field}":{invalid}}}}}}}"#);
+        let error = validate_document(&document).unwrap_err();
+        assert!(
+            error.contains(field) || error.contains("nonzero"),
+            "{document}: {error}"
+        );
+    }
+}
 refuses!(
     refuses_old_speed,
     r#"{"models":{"p/m":{"speed":50}}}"#,
@@ -133,7 +163,7 @@ fn converter_translates_every_old_form_without_touching_ids() {
 
     let before = json!({
         "panels": {"audit":{"topK":7,"by":"iq","extra":1,"extraBy":"eq","floor":null}},
-        "models": {"p/m~1":{"speed":50,"context_window":32768}},
+        "models": {"p/m~1":{"speed":50}},
         "providers": {"speed":{"accounts": {"max_hold":90}}},
         "accounts": {"hold_when_reset_within":900,"unknown_reset_retry":21600},
         "consumers": {"x":{"runner":"broca","runners":null,"pin":null}},
@@ -145,7 +175,7 @@ fn converter_translates_every_old_form_without_touching_ids() {
         after,
         json!({
             "panels": {"audit":{"top_k":7,"by":"iq","extra":1,"extra_by":"eq"}},
-            "models": {"p/m~1":{"output_tokens_per_second":50,"context_window_tokens":32768}},
+            "models": {"p/m~1":{"output_tokens_per_second":50}},
             "providers": {"speed":{"accounts": {"max_hold":"90s"}}},
             "accounts": {"hold_when_reset_within":"900s","unknown_reset_retry":"21600s"},
             "consumers": {"x":{"runner":"broca"}},
@@ -168,10 +198,6 @@ fn converter_translates_every_old_form_without_touching_ids() {
             Edit::Remove("/consumers/x/runners".into()),
             Edit::Remove("/head_agents/3".into()),
             Edit::Remove("/head_agents/1".into()),
-            rename(
-                "/models/p~1m~01/context_window",
-                "/models/p~1m~01/context_window_tokens"
-            ),
             rename(
                 "/models/p~1m~01/speed",
                 "/models/p~1m~01/output_tokens_per_second"
@@ -227,7 +253,8 @@ fn new_settings_load_as_written() {
     let path = scratch.join("striatum.jsonc");
     let settings = json!({
         "concurrency":{"providers":{"p":{"limit":"none"}},"models":{"p/m":{"limit":1}}},
-        "models":{"p/m":{"context_window_tokens":4096,"output_tokens_per_second":24}},
+        "model_limits":{"p/m":{"context_tokens":4096}},
+        "models":{"p/m":{"output_tokens_per_second":24}},
         "providers":{"p":{"accounts":{"max_hold":"90s","hold_when_reset_within":"15m","unknown_reset_retry":"6h"}}},
         "panels":{"audit":{"top_k":2,"extra":1,"by":"iq","extra_by":"eq"}}
     });
@@ -344,6 +371,13 @@ fn schema_pins_field_metadata_and_omission() {
             let project_layers = matches!(
                 (owner, path),
                 ("Root", "/consumers" | "/consumers/*")
+                    | ("Root", "/model_limits")
+                    | ("ModelLimits", "" | "/*")
+                    | (
+                        "ModelLimitRule",
+                        "" | "/context_tokens" | "/output_tokens" | "/workloads" | "/workloads/*"
+                    )
+                    | ("TokenLimits", "" | "/context_tokens" | "/output_tokens")
                     | (
                         "ConsumerPolicy",
                         "" | "/runners"
@@ -397,13 +431,18 @@ fn schema_pins_field_metadata_and_omission() {
     }
     let groups = [
         ("Root", "/consumer_priorities/* /consumers/* /head_agents/* /models/* /pin_origin_callers/* /providers/* /quota_model_pools/* /runners/* /subscription_multipliers/*"),
+        ("AlfonsoModelLimitRule", "/context_tokens /output_tokens /workloads/*"),
+        ("AlfonsoTokenLimits", "/context_tokens /output_tokens"),
         ("AccountPoolFloor", "/model /pool /window_minutes"),
         ("CapOverride", "/scope"),
         ("CapSettings", "/accounts/* /models/* /plans/* /providers/*"),
         ("ConsumerPolicy", "/below_bar /context_tokens /eq /iq /ladder /ladder/* /max_output_tokens /mode /owner /pay_per_token /pin /projects/* /runner /runners /runners/* /service_tier /service_tiers /service_tiers/* /tool_capabilities /tool_capabilities/* /workload"),
         ("ConsumerRunnerPolicy", "/harness /routes /routes/* /tool_capabilities/*"),
         ("DefaultAccountsPolicy", "/floors/* /hold_when_reset_within /order/* /soft_quota_remaining_percent"),
-        ("ModelFactOverride", "/context_window_tokens /cost_per_mtok_out /elo /eq /not_for /not_for/* /only_for /only_for/* /output_tokens_per_second /pin_only /pin_only_for /pin_only_for/* /service_tier /speed_multiplier /subscription /subscription_multiplier /vision"),
+        ("ModelFactOverride", "/cost_per_mtok_out /elo /eq /not_for /not_for/* /only_for /only_for/* /output_tokens_per_second /pin_only /pin_only_for /pin_only_for/* /service_tier /speed_multiplier /subscription /subscription_multiplier /vision"),
+        ("ModelLimits", "/* /alfonsos/* /alfonsos/*/*"),
+        ("ModelLimitRule", "/context_tokens /output_tokens /workloads/*"),
+        ("TokenLimits", "/context_tokens /output_tokens"),
         ("OverqualificationSection", "/base /doubling /threshold"),
         ("PanelPolicies", "/audit /design_review /diagnose /evaluate /explain /lab /spec"),
         ("PanelPolicy", "/extra_by /floor"),

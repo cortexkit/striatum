@@ -2,6 +2,7 @@
   // Every preserved key.
   "catalog": {"poll_ms": 12345},
   "account_selection": {"enabled": true},
+  "model_limits": {"openai/gpt-6/high": {"context_tokens": 100000}},
   "model_routing": {
     "exclude": {
       "all": ["anthropic", "-anthropic/claude-5", "openai/gpt-6/high"],
@@ -16,7 +17,7 @@
     "models": {
       "openai/gpt-6/high": {
         "elo": 1800, "eq": 1750, "output_tokens_per_second": 90,
-        "cost_per_mtok_out": 4, "context_window_tokens": 100000,
+        "cost_per_mtok_out": 4,
         "vision": true, "speed_multiplier": 1.5, "subscription_multiplier": 20
       }
     },

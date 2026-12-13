@@ -51,6 +51,87 @@
       "type": "object",
       "unevaluatedProperties": false
     },
+    "AlfonsoModelLimitRule": {
+      "additionalProperties": false,
+      "properties": {
+        "context_tokens": {
+          "description": "Cap the total context window in tokens without raising the catalog window.",
+          "minimum": 1,
+          "title": "Context tokens",
+          "type": "integer",
+          "x-ck-apply": "live",
+          "x-ck-layers": [
+            "user"
+          ],
+          "x-ck-required": false
+        },
+        "output_tokens": {
+          "description": "Cap generated output in tokens without raising a known catalog limit.",
+          "minimum": 1,
+          "title": "Output tokens",
+          "type": "integer",
+          "x-ck-apply": "live",
+          "x-ck-layers": [
+            "user"
+          ],
+          "x-ck-required": false
+        },
+        "workloads": {
+          "default": {},
+          "description": "Apply more specific limits to these consumers and their dotted descendants.",
+          "patternProperties": {
+            "^[^.\\s]+(?:\\.[^.\\s]+)*$": {
+              "$ref": "#/$defs/AlfonsoTokenLimits",
+              "description": "Token limits for this consumer and its dotted descendants.",
+              "title": "Workload limit",
+              "x-ck-apply": "live",
+              "x-ck-layers": [
+                "user"
+              ],
+              "x-ck-required": false
+            }
+          },
+          "title": "Workload overrides",
+          "type": "object",
+          "unevaluatedProperties": false,
+          "x-ck-apply": "live",
+          "x-ck-layers": [
+            "user"
+          ]
+        }
+      },
+      "type": "object",
+      "unevaluatedProperties": false
+    },
+    "AlfonsoTokenLimits": {
+      "additionalProperties": false,
+      "properties": {
+        "context_tokens": {
+          "description": "Cap the total context window in tokens for this workload.",
+          "minimum": 1,
+          "title": "Context tokens",
+          "type": "integer",
+          "x-ck-apply": "live",
+          "x-ck-layers": [
+            "user"
+          ],
+          "x-ck-required": false
+        },
+        "output_tokens": {
+          "description": "Cap generated output in tokens for this workload.",
+          "minimum": 1,
+          "title": "Output tokens",
+          "type": "integer",
+          "x-ck-apply": "live",
+          "x-ck-layers": [
+            "user"
+          ],
+          "x-ck-required": false
+        }
+      },
+      "type": "object",
+      "unevaluatedProperties": false
+    },
     "CapOverride": {
       "additionalProperties": false,
       "properties": {
@@ -768,17 +849,6 @@
       "additionalProperties": false,
       "description": "Customize catalog details and routing rules for one model; omitted fields keep their usual values.",
       "properties": {
-        "context_window_tokens": {
-          "description": "Override the context window in tokens. Use a number greater than 0, or omit to use the catalog size.",
-          "exclusiveMinimum": 0,
-          "title": "Context window (tokens)",
-          "type": "number",
-          "x-ck-apply": "live",
-          "x-ck-layers": [
-            "user"
-          ],
-          "x-ck-required": false
-        },
         "cost_per_mtok_out": {
           "description": "Override cost in US dollars per million output tokens, from 0 upward.",
           "minimum": 0,
@@ -950,6 +1020,132 @@
       },
       "type": "object",
       "unevaluatedProperties": false
+    },
+    "ModelLimitRule": {
+      "additionalProperties": false,
+      "properties": {
+        "context_tokens": {
+          "description": "Cap the total context window in tokens without raising the catalog window.",
+          "minimum": 1,
+          "title": "Context tokens",
+          "type": "integer",
+          "x-ck-apply": "live",
+          "x-ck-layers": [
+            "user",
+            "workspace",
+            "project"
+          ],
+          "x-ck-required": false
+        },
+        "output_tokens": {
+          "description": "Cap generated output in tokens without raising a known catalog limit.",
+          "minimum": 1,
+          "title": "Output tokens",
+          "type": "integer",
+          "x-ck-apply": "live",
+          "x-ck-layers": [
+            "user",
+            "workspace",
+            "project"
+          ],
+          "x-ck-required": false
+        },
+        "workloads": {
+          "default": {},
+          "description": "Apply more specific limits to these consumers and their dotted descendants.",
+          "patternProperties": {
+            "^[^.\\s]+(?:\\.[^.\\s]+)*$": {
+              "$ref": "#/$defs/TokenLimits",
+              "description": "Token limits for this consumer and its dotted descendants.",
+              "title": "Workload limit",
+              "x-ck-apply": "live",
+              "x-ck-layers": [
+                "user",
+                "workspace",
+                "project"
+              ],
+              "x-ck-required": false
+            }
+          },
+          "title": "Workload overrides",
+          "type": "object",
+          "unevaluatedProperties": false,
+          "x-ck-apply": "live",
+          "x-ck-layers": [
+            "user",
+            "workspace",
+            "project"
+          ]
+        }
+      },
+      "type": "object",
+      "unevaluatedProperties": false,
+      "x-ck-layers": [
+        "user",
+        "workspace",
+        "project"
+      ]
+    },
+    "ModelLimits": {
+      "patternProperties": {
+        "^(?:[^/\\s]+/\\S+|[^/\\s]{1,7}|[^/\\s]{9,}|[^a/\\s][^/\\s]{7}|a[^l/\\s][^/\\s]{6}|al[^f/\\s][^/\\s]{5}|alf[^o/\\s][^/\\s]{4}|alfo[^n/\\s][^/\\s]{3}|alfon[^s/\\s][^/\\s]{2}|alfons[^o/\\s][^/\\s]|alfonso[^s/\\s])$": {
+          "$ref": "#/$defs/ModelLimitRule",
+          "description": "Token limits for this provider or model.",
+          "title": "Provider or model limit",
+          "x-ck-apply": "live",
+          "x-ck-layers": [
+            "user",
+            "workspace",
+            "project"
+          ],
+          "x-ck-required": false
+        }
+      },
+      "properties": {
+        "alfonsos": {
+          "default": {},
+          "description": "Apply these rules first to calls attributed to the named Alfonso.",
+          "patternProperties": {
+            "^\\S+$": {
+              "description": "Limits for calls attributed to this Alfonso.",
+              "patternProperties": {
+                "^(?:[^/\\s]+/\\S+|[^/\\s]{1,7}|[^/\\s]{9,}|[^a/\\s][^/\\s]{7}|a[^l/\\s][^/\\s]{6}|al[^f/\\s][^/\\s]{5}|alf[^o/\\s][^/\\s]{4}|alfo[^n/\\s][^/\\s]{3}|alfon[^s/\\s][^/\\s]{2}|alfons[^o/\\s][^/\\s]|alfonso[^s/\\s])$": {
+                  "$ref": "#/$defs/AlfonsoModelLimitRule",
+                  "description": "Token limits for this provider or model.",
+                  "title": "Provider or model limit",
+                  "x-ck-apply": "live",
+                  "x-ck-layers": [
+                    "user"
+                  ],
+                  "x-ck-required": false
+                }
+              },
+              "title": "Alfonso limits",
+              "type": "object",
+              "unevaluatedProperties": false,
+              "x-ck-apply": "live",
+              "x-ck-layers": [
+                "user"
+              ],
+              "x-ck-required": false
+            }
+          },
+          "title": "Alfonso overrides",
+          "type": "object",
+          "unevaluatedProperties": false,
+          "x-ck-apply": "live",
+          "x-ck-layers": [
+            "user"
+          ]
+        }
+      },
+      "type": "object",
+      "unevaluatedProperties": false,
+      "x-ck-layers": [
+        "user",
+        "workspace",
+        "project"
+      ]
     },
     "OverqualificationSection": {
       "additionalProperties": false,
@@ -1752,6 +1948,44 @@
       ],
       "type": "object",
       "unevaluatedProperties": false
+    },
+    "TokenLimits": {
+      "additionalProperties": false,
+      "properties": {
+        "context_tokens": {
+          "description": "Cap the total context window in tokens for this workload.",
+          "minimum": 1,
+          "title": "Context tokens",
+          "type": "integer",
+          "x-ck-apply": "live",
+          "x-ck-layers": [
+            "user",
+            "workspace",
+            "project"
+          ],
+          "x-ck-required": false
+        },
+        "output_tokens": {
+          "description": "Cap generated output in tokens for this workload.",
+          "minimum": 1,
+          "title": "Output tokens",
+          "type": "integer",
+          "x-ck-apply": "live",
+          "x-ck-layers": [
+            "user",
+            "workspace",
+            "project"
+          ],
+          "x-ck-required": false
+        }
+      },
+      "type": "object",
+      "unevaluatedProperties": false,
+      "x-ck-layers": [
+        "user",
+        "workspace",
+        "project"
+      ]
     }
   },
   "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -1906,6 +2140,21 @@
         "user"
       ],
       "x-ck-level": "expert"
+    },
+    "model_limits": {
+      "$ref": "#/$defs/ModelLimits",
+      "default": {
+        "alfonsos": {}
+      },
+      "description": "Lower catalog token limits by provider, model, workload, or attributed Alfonso.",
+      "title": "Model token limits",
+      "x-ck-apply": "live",
+      "x-ck-layers": [
+        "user",
+        "workspace",
+        "project"
+      ],
+      "x-ck-level": "advanced"
     },
     "models": {
       "default": {},
