@@ -188,8 +188,6 @@ struct ReadingRecord {
 struct ReadingIndex {
     accounts: BTreeMap<String, Vec<ReadingRecord>>,
     credential_keys: BTreeMap<String, Vec<ReadingRecord>>,
-    tombstones: BTreeMap<String, Vec<account_quota::StoredReading>>,
-    binding_conflicts: BTreeMap<String, Vec<account_quota::StoredReading>>,
     quota_signal: BTreeSet<String>,
 }
 
@@ -252,23 +250,9 @@ impl ClassContext {
                 .credentials
                 .credential_keyed_api_key_providers()
                 .collect();
-            for reading in self.quota.readings.readings.values() {
-                if self.quota.binding_conflict(reading) {
-                    if let Some(credential) = reading.entry["credentialRef"].as_str() {
-                        index
-                            .binding_conflicts
-                            .entry(credential.to_owned())
-                            .or_default()
-                            .push(reading.clone());
-                    }
-                    continue;
-                }
-                if reading.tombstoned_at_ms.is_some() {
-                    index
-                        .tombstones
-                        .entry(reading.account_id.clone())
-                        .or_default()
-                        .push(reading.clone());
+            for (key, reading) in &self.quota.readings.readings {
+                let verdict = self.quota.stable_verdict(key, reading);
+                if verdict.binding_conflict || verdict.tombstoned {
                     continue;
                 }
                 let decoded: Option<AccountEntry> =
@@ -1831,14 +1815,6 @@ impl ClassContext {
         let capacity = format!("{}/{}", fact.provider_id, fact.model_id);
         let model_pools = self.config.quota_model_pools();
         let index = self.reading_index();
-        for (rows, reason) in [
-            (index.tombstones.get(&account_id), "tombstoned"),
-            (index.binding_conflicts.get(&row.id), "conflicting_account"),
-        ] {
-            for reading in rows.into_iter().flatten() {
-                warn_rejected_quota(&row.id, reading, reason, self.now_ms);
-            }
-        }
         let reading = self
             .account_readings(row, fact)
             .filter(|reading| {
@@ -3639,5 +3615,7 @@ mod credit_input_tests {
 
 #[cfg(test)]
 mod compiled_class_tests;
+#[cfg(test)]
+mod quota_rejection_tests;
 #[cfg(test)]
 mod serving_index_tests;

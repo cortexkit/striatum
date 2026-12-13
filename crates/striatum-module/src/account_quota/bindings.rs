@@ -59,7 +59,10 @@ impl AccountQuotaState {
     }
 }
 
-fn bound_account<'a>(roster: Option<&'a VaultRoster>, credential: &str) -> Option<&'a str> {
+pub(super) fn bound_account<'a>(
+    roster: Option<&'a VaultRoster>,
+    credential: &str,
+) -> Option<&'a str> {
     let mut identities = roster?
         .identities
         .iter()
