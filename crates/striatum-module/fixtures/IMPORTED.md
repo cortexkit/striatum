@@ -274,6 +274,24 @@ The capture includes the GPT-5.6 Luna ChatGPT context override (872,000) and
 the Antigravity Gemini 4 Neon alias override (524,288), but no 500,000 context
 reply.
 
+## Fusiform media wave 1
+
+`fusiform-media-wave1/` copies the four supplied `catalog.get` replies and
+the served-payload golden from Fusiform build `d274be5a` byte for byte. The
+individual replies were verified against the supplied `SHA256SUMS`.
+`media_wave_golden_reader_matrix` reads the full capture.
+`media_wave_golden_swap_preserves_llm_picks` joins selected replies with the
+same catalog cursor because each golden records independent requests rather
+than a single catalog snapshot.
+
+| Imported path | SHA-256 |
+| --- | --- |
+| `fusiform-media-wave1/fal-flux-3-text-to-image.json` | `2484551057cc56729dd821de620eaadbee23637f78e1523e86337d9cc1f8963c` |
+| `fusiform-media-wave1/fal-kling-video-v3-pro-text-to-video.json` | `9a9fe918e90f00277b30f912f473fecc0dc8970561b1170b4f99eea737561713` |
+| `fusiform-media-wave1/fal-minimax-speech-02-hd.json` | `c4b52ffb341ab2a5215bf7588e240c15b13e14ef0b229629e86fcc8cda6c7399` |
+| `fusiform-media-wave1/replicate-wan-2.2-t2v-fast.json` | `d82e18732b31fced18fc15d178566e86fa2b832b4a8a26ddf751519a52611b8b` |
+| `fusiform-media-wave1/served-payloads-d274be5a.json` | `76b0174e146d5d07272bfadd1d1921787f24ee39431071885a537bd42fde12dc` |
+
 ## Worker-runner unpinned llm_classify routing request
 
 The select envelope was copied byte for byte from the worker runner's capture and verified
