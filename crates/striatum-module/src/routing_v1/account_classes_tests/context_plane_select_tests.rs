@@ -251,6 +251,36 @@ async fn select_model_limits_use_cached_project_leaves_with_fresh_global_setting
 }
 
 #[tokio::test]
+async fn select_model_limits_project_provider_beats_the_global_model() {
+    use crate::managed_settings::test_daemon::ID;
+
+    let _clock = crate::InjectedClock::set(NOW);
+    let harness = with_planes(SOL, synthetic_sol_planes());
+    harness.edit_config(|config| {
+        config["model_limits"]["openai/gpt-6.2-sol"] = json!({
+            "context_tokens": 450_000, "output_tokens": 20_000,
+        });
+    });
+    let daemon = harness.project_daemon().await;
+    daemon.set(
+        ID,
+        json!({"model_limits":{"openai":{"context_tokens":400_000}}}),
+    );
+    let caller = harness.bind(reserved(OWNER), Some(ID)).await;
+    let reply = caller
+        .call(
+            "route.select",
+            &json!({
+                "consumer":"mason", "requirements":{"iq":0,"max_output_tokens":20_000},
+                "pin":"openai/gpt-6.2-sol", "settings":{"project_id":ID},
+            }),
+        )
+        .await;
+    assert_eq!(reply.0, FrameType::Response, "{reply:?}");
+    assert_eq!(reply.1["result"]["context_window"], 400_000);
+}
+
+#[tokio::test]
 async fn select_context_keeps_an_explicit_operator_override_over_the_priced_plane() {
     let _clock = crate::InjectedClock::set(NOW);
     let harness = with_planes(SOL, synthetic_sol_planes());

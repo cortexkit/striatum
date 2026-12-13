@@ -409,7 +409,7 @@ Minimum fit, from 0 to 1, for choosing a fallback model when no model meets the 
 
 ### `/model_limits`
 
-Lower token limits by `provider` or `provider/model`. Routing uses these limits to exclude models that cannot meet a request's declared context or output needs. The most specific model entry wins over its provider entry, independently for each number. General limits can also be set in a workspace or project file.
+Lower token limits by `provider` or `provider/model`. Routing excludes models that cannot meet a request's declared context or output needs. It looks for each limit separately: first in the attributed Alfonso's rules, then in workspace and project rules, then in global rules. Within any of those groups, a model entry wins over a provider entry.
 
 ### `/model_limits/context_tokens`
 
