@@ -45,6 +45,7 @@ use crate::{
 mod catalog_input;
 #[cfg(test)]
 mod consumer_pin_tests;
+mod context_fit;
 #[cfg(test)]
 mod declared_samples_tests;
 mod eligible_routes;
@@ -1463,6 +1464,7 @@ async fn select_at_tier_attempt(
         &runs,
     );
     keyless::clear_account_state(&keyless_routes, &mut facts, &mut snapshot);
+    context_fit::use_priced_windows(&mut facts, priced.classes.as_ref(), live_config);
     let available_facts = || {
         facts
             .iter()
