@@ -32,10 +32,7 @@ impl Site {
     fn renames(self) -> &'static [(&'static str, &'static str)] {
         match self {
             Self::Panel => &[("extraBy", "extra_by"), ("topK", "top_k")],
-            Self::Model => &[
-                ("context_window", "context_window_tokens"),
-                ("speed", "output_tokens_per_second"),
-            ],
+            Self::Model => &[("speed", "output_tokens_per_second")],
             _ => &[],
         }
     }

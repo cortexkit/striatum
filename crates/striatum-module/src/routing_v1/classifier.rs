@@ -269,8 +269,7 @@ pub(crate) fn meets_capabilities(
         return false;
     }
     if requirements.context_window.is_some_and(|floor| {
-        catalog_model
-            .context_window
+        fact.context_window
             .is_some_and(|limit| limit < floor as f64)
     }) {
         return false;

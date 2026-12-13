@@ -633,9 +633,13 @@ fn converted_keys_load_and_camel_case_spellings_are_refused() {
             (model.elo, model.eq, model.output_tokens_per_second),
             (Some(1900.0), Some(1750.0), Some(90.0))
         );
+        assert_eq!(model.cost_per_mtok_out, Some(4.0));
         assert_eq!(
-            (model.cost_per_mtok_out, model.context_window_tokens),
-            (Some(4.0), Some(100000.0))
+            active
+                .model_limits()
+                .resolve("openai", "gpt-6/high", None, None, "mason", None, None)
+                .context_tokens,
+            Some(100_000),
         );
         assert_eq!(
             (

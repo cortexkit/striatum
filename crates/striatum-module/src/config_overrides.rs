@@ -42,9 +42,11 @@ mod contract_tests;
 mod dormant_models;
 #[cfg(test)]
 mod managed_settings_tests;
+mod model_limits;
 mod new_shape;
 mod settings_schema;
 pub(crate) mod settings_shape;
+pub(crate) use model_limits::ModelLimits;
 pub(crate) use new_shape::SelectionPolicyMemo;
 #[cfg(test)]
 mod new_shape_tests;
@@ -647,6 +649,7 @@ fn parse_config_with_paths(
     settings_shape::validate(&mut value)?;
     let mut config: RoutingConfigFile =
         serde_json::from_str(&json).map_err(|error| format!("invalid routing config: {error}"))?;
+    config.model_limits.validate()?;
     let section = &mut config.model_routing;
     let mut ignored = Vec::new();
     section.subscription_multipliers.retain(|key, _| {
@@ -890,14 +893,9 @@ fn validate_live_config(
         if parse_model_key(key, None).is_none() {
             return Err(format!("invalid model key {key}"));
         }
-        for value in [
-            model.elo,
-            model.eq,
-            model.subscription_multiplier,
-            model.context_window_tokens,
-        ]
-        .into_iter()
-        .flatten()
+        for value in [model.elo, model.eq, model.subscription_multiplier]
+            .into_iter()
+            .flatten()
         {
             if !value.is_finite() || value <= 0.0 {
                 return Err(format!("invalid positive model override for {key}"));
@@ -1202,31 +1200,8 @@ impl LiveConfig {
             .collect()
     }
 
-    /// Apply priced-plane windows without replacing explicit operator context limits.
-    pub(crate) fn apply_plane_context_windows(
-        &self,
-        facts: &mut [ModelFact],
-        plane_window: impl Fn(&ModelFact) -> Option<f64>,
-    ) {
-        let models = &self.config.model_routing.models;
-        let explicit: HashSet<_> = if models
-            .values()
-            .any(|model| model.context_window_tokens.is_some())
-        {
-            let catalog = CatalogModelIds::from_facts(facts);
-            models
-                .iter()
-                .filter(|(_, model)| model.context_window_tokens.is_some())
-                .filter_map(|(key, _)| canonical_model_key(key, &catalog))
-                .collect()
-        } else {
-            HashSet::new()
-        };
-        for fact in facts {
-            if !explicit.contains(&fact_model_key(fact)) {
-                fact.context_window = plane_window(fact).or(fact.context_window);
-            }
-        }
+    pub(crate) fn model_limits(&self) -> &ModelLimits {
+        &self.config.model_limits
     }
 
     pub fn apply(&self, facts: &mut Vec<ModelFact>) -> SelectionOverrideOutcome {
@@ -1513,6 +1488,10 @@ struct RoutingConfigFile {
     concurrency: crate::concurrency_caps::CapSettings,
     #[serde(flatten)]
     model_routing: ModelRoutingSection,
+    /// Lower catalog token limits by provider, model, workload, or attributed Alfonso.
+    #[serde(default)]
+    #[schemars(title = "Model token limits")]
+    model_limits: model_limits::ModelLimits,
     /// Routing and account settings by provider ID.
     #[serde(default)]
     #[schemars(title = "Providers")]
@@ -1561,6 +1540,7 @@ impl Default for RoutingConfigFile {
             consumer_priorities: Default::default(),
             concurrency: Default::default(),
             model_routing: Default::default(),
+            model_limits: Default::default(),
             providers: Default::default(),
             consumers: Default::default(),
             runners: Default::default(),
@@ -1997,10 +1977,6 @@ struct ModelFactOverride {
     #[schemars(range(min = 0))]
     #[schemars(title = "Price per million output tokens (USD)")]
     cost_per_mtok_out: Option<f64>,
-    /// Override the context window in tokens. Use a number greater than 0, or omit to use the catalog size.
-    #[schemars(transform = positive_number)]
-    #[schemars(title = "Context window (tokens)")]
-    context_window_tokens: Option<f64>,
     /// Override whether the model can read images. Omit to use catalog support.
     #[schemars(title = "Image support")]
     vision: Option<bool>,
@@ -2127,9 +2103,6 @@ fn merge_override(base: &ModelFact, ov: &ModelFactOverride) -> ModelFact {
     if ov.cost_per_mtok_out.is_some() {
         fact.cost_per_m_tok_out = ov.cost_per_mtok_out;
     }
-    if ov.context_window_tokens.is_some() {
-        fact.context_window = ov.context_window_tokens;
-    }
     if ov.vision.is_some() {
         fact.supports_vision = ov.vision;
     }
@@ -2141,8 +2114,7 @@ fn merge_override(base: &ModelFact, ov: &ModelFactOverride) -> ModelFact {
 }
 
 #[cfg(test)]
-const CONFIG_CATALOG_FACT_FIELDS: [CatalogFactField; 3] = [
-    CatalogFactField::ContextWindow,
+const CONFIG_CATALOG_FACT_FIELDS: [CatalogFactField; 2] = [
     CatalogFactField::CostPerMtokOut,
     CatalogFactField::SupportsVision,
 ];
@@ -2150,9 +2122,6 @@ const CONFIG_CATALOG_FACT_FIELDS: [CatalogFactField; 3] = [
 #[cfg(test)]
 fn named_catalog_fields(ov: &ModelFactOverride) -> Vec<CatalogFactField> {
     let mut fields = Vec::new();
-    if ov.context_window_tokens.is_some() {
-        fields.push(CatalogFactField::ContextWindow);
-    }
     if ov.cost_per_mtok_out.is_some() {
         fields.push(CatalogFactField::CostPerMtokOut);
     }
