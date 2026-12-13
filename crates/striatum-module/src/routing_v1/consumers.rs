@@ -231,10 +231,9 @@ impl Catalog {
     pub(crate) fn from_catalog(modules: &Value) -> Self {
         let mut catalog = Self::default();
         for entry in modules.as_array().into_iter().flatten() {
-            // A stopped or restarting module stays listed with what it last
-            // declared, but not `nonce_verified` (the daemon's proof that it
-            // spawned the running process). It is absent, not untrusted, so it
-            // is skipped without the unverified-entry warning below.
+            // Inactive modules can still be listed with their last declarations.
+            // Skip them without warning, but require proof of the current spawn
+            // before accepting declarations from a present module.
             if !super::runners::catalog_entry_present(entry) {
                 continue;
             }

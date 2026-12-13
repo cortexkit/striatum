@@ -927,20 +927,19 @@ fn report_harness_limits_once(
     }
 }
 
-fn verified_running_entry(entry: &serde_json::Value) -> bool {
+fn verified_present_entry(entry: &serde_json::Value) -> bool {
     catalog_entry_present(entry)
         && (entry["nonce_verified"] == true || entry["first_party"] == true)
 }
 
 pub(super) fn catalog_entry_present(entry: &serde_json::Value) -> bool {
-    // The catalog lists every installed module, including ones that are not
-    // running. Only a running entry counts as present for retention: an
-    // absent state comes from an older daemon that lists running modules
-    // only, while any other state means the module is not running and must
-    // be treated exactly like an absent entry.
+    // Older daemons only list running modules and omit state. Newer daemons
+    // also list modules that are not running. Starting and restarting modules
+    // are expected back; route.open decides admission. In an accepting drain,
+    // the old process can still admit routes even when ready is false.
     entry
         .get("state")
-        .is_none_or(|state| state.as_str() == Some("running"))
+        .is_none_or(|state| matches!(state.as_str(), Some("running" | "starting" | "restarting")))
 }
 
 pub(crate) fn observe_quota_module(modules: &serde_json::Value, cache: &crate::SharedQuotaCache) {
@@ -966,7 +965,7 @@ pub(crate) fn declarations_from_catalog(
         .into_iter()
         .flatten()
         .filter_map(|entry| {
-            if !verified_running_entry(entry) {
+            if !verified_present_entry(entry) {
                 return None;
             }
             let module = entry.get("module_id")?.as_str()?;
@@ -1035,7 +1034,7 @@ pub(crate) fn tier_discovery_modules(
         .into_iter()
         .flatten()
         .filter_map(|entry| {
-            if !verified_running_entry(entry) {
+            if !verified_present_entry(entry) {
                 return None;
             }
             let module = entry.get("module_id")?.as_str()?;

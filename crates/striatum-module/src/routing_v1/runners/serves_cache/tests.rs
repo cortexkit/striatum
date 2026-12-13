@@ -809,6 +809,155 @@ async fn harness_unavailable_names_the_missing_excluded_and_expired_lists() {
 }
 
 #[tokio::test]
+async fn restarting_runner_keeps_select_placements_past_catalog_grace() {
+    check_select_across_catalog_grace("restarting", true).await;
+}
+
+#[tokio::test]
+async fn gone_runner_catalog_states_drop_select_placements_after_grace() {
+    for state in ["stopped", "disabled", "failed", "hibernating"] {
+        check_select_across_catalog_grace(state, false).await;
+    }
+}
+
+const CATALOG_STATE_NOW: u64 = 1_800_000_000_000;
+
+fn catalog_state_select_fixture() -> (std::sync::Arc<Harness>, Value, Value) {
+    let harness = Harness::new("select-runner-catalog-state");
+    let mut catalog = fixture::catalog();
+    catalog.runners.truncate(1);
+    catalog.runners[0].module = MODULE.into();
+    catalog.runners[0].harnesses = Some(vec!["alpha".into()]);
+    catalog.runners[0].default_harness = Some("alpha".into());
+    install_catalog(&harness, &catalog);
+    // Let only the catalog and describe replies below publish runner facts.
+    {
+        let shared = harness.credentials();
+        let mut credentials = shared.lock().unwrap();
+        credentials.runner_declarations.clear();
+        credentials.runner_serves.clear();
+        credentials.runner_describe_observed.clear();
+    }
+    let model = &catalog.models[0];
+    let request = json!({"consumer":"mason", "requirements":{"iq":0},
+        "available_routes":[model.route_key()], "harness":"alpha"});
+    let answer = describe(json!({"generation":"catalog-state", "harnesses":{"alpha":[
+        {"provider":model.provider, "models":[model.model]}
+    ]}}));
+    (harness, request, answer)
+}
+
+fn catalog_state_entry(state: &str) -> Value {
+    // This synthetic catalog.list row models the daemon's accepting drain:
+    // state is restarting and ready is false while the old spawn is still verified.
+    json!([{"module_id":MODULE, "state":state, "ready":state == "running",
+        "nonce_verified":true, "role_declarations":{"routing/v1":{"runner":{
+            "harnesses":["alpha"], "default_harness":"alpha"
+        }}}
+    }])
+}
+
+async fn check_select_across_catalog_grace(state: &str, keeps_placement: bool) {
+    let start = CATALOG_STATE_NOW;
+    let _clock = crate::InjectedClock::set(start);
+    let (harness, request, describe_reply) = catalog_state_select_fixture();
+    let caller = harness.bind(reserved(fixture::CONSUMER), None).await;
+    let policies = harness.operator_config().v1_runners();
+    let shared = harness.credentials();
+    let mut cache = DescribeCache::default();
+    let refresh = |cache: &mut DescribeCache, state, now: u64| {
+        let mut credentials = shared.lock().unwrap();
+        let now = now as i64;
+        let connected = cache.catalog(
+            &catalog_state_entry(state),
+            &policies,
+            &mut credentials,
+            now,
+        );
+        // The refresh loop only asks runners still in the discovery set for a
+        // new describe reply. A runner in an accepting drain can answer it.
+        if connected.contains(MODULE) {
+            assert!(cache.reply(MODULE, Some(&describe_reply), &mut credentials, now));
+        }
+    };
+    for (state, now) in [
+        ("running", start),
+        (state, start + 1),
+        (state, start + LAST_GOOD_MS as u64 / 2),
+    ] {
+        let _clock = crate::InjectedClock::set(now);
+        refresh(&mut cache, state, now);
+        let (ty, reply) = caller.call("route.select", &request).await;
+        assert_eq!(ty, FrameType::Response, "{state}: {reply}");
+        assert_eq!(
+            reply["result"]["runner"]["module"], MODULE,
+            "{state}: {reply}"
+        );
+    }
+
+    let past_grace = start + LAST_GOOD_MS as u64 + 2;
+    let _clock = crate::InjectedClock::set(past_grace);
+    cache.catalog(
+        &catalog_state_entry(state),
+        &policies,
+        &mut shared.lock().unwrap(),
+        past_grace as i64,
+    );
+    let (ty, reply) = caller.call("route.select", &request).await;
+    if keeps_placement {
+        assert_eq!(ty, FrameType::Response, "{state}: {reply}");
+        assert_eq!(
+            reply["result"]["runner"]["module"], MODULE,
+            "{state}: {reply}"
+        );
+        assert_eq!(
+            reply["result"]["runner"]["harness"], "alpha",
+            "{state}: {reply}"
+        );
+    } else {
+        assert_eq!(ty, FrameType::Error, "{state}: {reply}");
+        assert_eq!(reply["code"], "no_route", "{state}: {reply}");
+        assert_eq!(
+            reply["detail"]["reason"], "harness_unavailable",
+            "{state}: {reply}"
+        );
+        assert_eq!(
+            reply["detail"]["runners"],
+            json!([
+                {"module":MODULE, "harness":"alpha", "reason":"not_registered"}
+            ]),
+            "{state}: {reply}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn starting_runner_without_describe_serve_list_has_no_placements() {
+    let _clock = crate::InjectedClock::set(CATALOG_STATE_NOW);
+    let (harness, request, _) = catalog_state_select_fixture();
+    let policies = harness.operator_config().v1_runners();
+    // A verified declaration still cannot place a route before the runner
+    // publishes its first serves list in role.describe.
+    DescribeCache::default().catalog(
+        &catalog_state_entry("starting"),
+        &policies,
+        &mut harness.credentials().lock().unwrap(),
+        CATALOG_STATE_NOW as i64,
+    );
+    let caller = harness.bind(reserved(fixture::CONSUMER), None).await;
+    let (ty, reply) = caller.call("route.select", &request).await;
+    assert_eq!(ty, FrameType::Error, "{reply}");
+    assert_eq!(reply["code"], "no_route", "{reply}");
+    assert_eq!(reply["detail"]["reason"], "missing_capability", "{reply}");
+    let row = &reply["detail"]["runners"][0];
+    assert_eq!(row["module"], MODULE, "{reply}");
+    assert_eq!(
+        row["unavailable_harnesses"][0]["reason"], "serves_list_missing",
+        "{reply}"
+    );
+}
+
+#[tokio::test]
 async fn unreachable_runner_lists_distinguish_pending_expired_and_unlisted() {
     const NOW: u64 = 1_800_000_000_000;
     let _clock = crate::InjectedClock::set(NOW);

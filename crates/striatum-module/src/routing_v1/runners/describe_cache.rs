@@ -97,10 +97,9 @@ impl DescribeCache {
                 .clone_from(&self.modules);
         }
         self.expire(credentials, now);
-        // The catalog lists live connections, so a configured runner can vanish
-        // during a restart without losing tier support. Keep its last answer
-        // until the original deadline, but do not trust an unverified replacement
-        // or keep an absent runner after its routing policy has been removed.
+        // A missing or inactive entry lets a configured runner keep its last
+        // answer until the original deadline. Do not trust an unverified
+        // replacement or keep an absent runner whose policy was removed.
         let observed: BTreeSet<_> = credentials
             .runner_describe_observed
             .keys()
@@ -663,7 +662,7 @@ mod tests {
     }
 
     #[test]
-    fn restarting_catalog_entry_retains_declaration_like_a_gap() {
+    fn failed_catalog_entry_retains_declaration_like_a_gap() {
         let (mut cache, mut credentials, policies, _) = setup();
         let running = running_modules();
         cache.catalog(&running, &policies, &mut credentials, 0);
@@ -671,7 +670,7 @@ mod tests {
         let declaration = credentials.runner_declarations["runner-a"].clone();
         crate::take_operator_warnings();
         cache.catalog(
-            &non_running_modules("restarting"),
+            &non_running_modules("failed"),
             &policies,
             &mut credentials,
             1,
@@ -679,7 +678,7 @@ mod tests {
         assert_eq!(
             credentials.runner_declarations.get("runner-a"),
             Some(&declaration),
-            "a restarting entry must keep the last good declaration like a gap"
+            "a failed entry must keep the last good declaration like a gap"
         );
         assert!(credentials
             .runner_retained_declarations
@@ -693,14 +692,14 @@ mod tests {
             super::super::enrollment::policies_at(&policies, &credentials, 1).len(),
             1
         );
-        // The restarting entry behaves exactly like the module vanishing.
+        // A listed failed entry behaves exactly like a missing catalog row.
         let (mut gap_cache, mut gap_credentials, _, _) = setup();
         gap_cache.catalog(&running, &policies, &mut gap_credentials, 0);
         gap_cache.reply("runner-a", Some(&describe()), &mut gap_credentials, 0);
         gap_cache.catalog(&json!([]), &policies, &mut gap_credentials, 1);
         assert_eq!(
             credentials.runner_declarations, gap_credentials.runner_declarations,
-            "restarting must retain the same declaration as an absent entry"
+            "a failed entry must retain the same declaration as an absent entry"
         );
         assert_eq!(
             credentials.runner_retained_declarations,
@@ -711,7 +710,7 @@ mod tests {
             !warnings
                 .iter()
                 .any(|line| line.contains("auto-enrollment left") && line.contains("runner-a")),
-            "a retained restart must not warn that auto-enrollment left: {warnings:?}"
+            "a retained declaration must not warn that auto-enrollment left: {warnings:?}"
         );
     }
 

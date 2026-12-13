@@ -112,7 +112,8 @@ fn call_failure_reason(error: &CallError) -> Cow<'static, str> {
         })
 }
 
-fn running_owner(modules: &Value) -> Option<String> {
+fn catalog_owner(modules: &Value) -> Option<String> {
+    // budget/v1 has one owner; route.open decides if it can answer during a restart.
     modules.as_array()?.iter().find_map(|module| {
         (super::super::runners::catalog_entry_present(module)
             && module["capabilities"]["provides"]
@@ -125,7 +126,7 @@ fn running_owner(modules: &Value) -> Option<String> {
 
 impl Transport {
     pub(super) fn replace_catalog(&self, modules: &Value, consumer: &Arc<SubcConsumer>) {
-        let owner = running_owner(modules);
+        let owner = catalog_owner(modules);
         let mut state = self.0.lock().unwrap();
         let changed = state.owner != owner
             || state
