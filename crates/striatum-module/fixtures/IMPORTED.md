@@ -342,6 +342,21 @@ capture commits, the shipping HELLO writer, and the OpenCode catalog test.
 | `thalamus-routing-runner-serves-v1/describe-serves.json` | `48356960c5ced2483c6a2f93e46a5d4c9526cfbb530374cf9a95a655b9d23496` |
 | `thalamus-routing-runner-serves-v1/SHA256SUMS` | `0dc8f5cc0882e44b87a568e03c221461753d121dea0b9d8da8c57078931de768` |
 
+## Thalamus Antigravity runner surfaces
+
+`thalamus-antigravity-surfaces-v1/` copies the shipping HELLO runner entry
+and the real OpenCode 2 `role.describe` reply byte for byte from Thalamus
+commit `6c2f287f26d63f7cb4d91879b1f03a7d3b9e7024`. The HELLO lists Antigravity
+before settings are known; the describe reply was captured with Antigravity
+disabled. Source: `.cortexkit/internal-docs/contract-ref/thalamus-antigravity/surfaces-v1/`.
+The supplied `SHA256SUMS` was verified before import (manifest SHA-256
+`4ebbf6b31abada0e8f7032586515481e40a55fa179ba9b52d4b252db3c3ccd4d`).
+
+| Imported path | SHA-256 |
+| --- | --- |
+| `thalamus-antigravity-surfaces-v1/routing-hello-runner.json` | `75a41ab4333d9e656864cbfec69965fc5cc4f6c14534122712eb97294ab324f3` |
+| `thalamus-antigravity-surfaces-v1/role-describe-opencode2.json` | `0044e552b46eabc9c85b7768df66fe8fd24846777242632580fcf8e656059f98` |
+
 ## Thalamus per-harness `role.describe` bodies
 
 `thalamus-describe-530d6c9f9/` copies Thalamus's pinned describe fixtures from
