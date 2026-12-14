@@ -1062,6 +1062,56 @@ async fn continuation_resume_replay_tracks_last_used_offer() {
 }
 
 #[tokio::test]
+async fn continuation_and_resume_replay_use_only_frozen_limits() {
+    let (subject, _, runner, request) = paused().await;
+    let harness = subject.harness();
+    let fresh = runner.call_raw("route.account_for", &request).await;
+    assert_eq!(fresh.0, FrameType::Response);
+    let mut body: Value = serde_json::from_slice(&fresh.1).unwrap();
+    let offer = body["result"].clone();
+    assert_eq!(offer["kind"], "offer", "{offer}");
+    assert_eq!(offer["limits"]["context_tokens"], 200_000);
+
+    harness.edit_config(|config| {
+        config["model_limits"][fixture::SUBSCRIPTION_PROVIDER] = json!({"context_tokens":100_000});
+    });
+    assert_eq!(runner.call_raw("route.account_for", &request).await, fresh);
+    result(
+        runner
+            .call(
+                "route.account_observe",
+                &offer_observation(&offer, "admission_started", "use-frozen-offer"),
+            )
+            .await,
+    );
+    assert_eq!(
+        replay_original(&runner, &request).await["limits"],
+        offer["limits"]
+    );
+
+    // Keep the offer and its reservation, but give its stored answer the
+    // same shape as an offer written by a router that did not emit limits.
+    let legacy = body["result"].as_object_mut().unwrap();
+    assert!(legacy.remove("limits").is_some());
+    let conn = rusqlite::Connection::open(harness.store_path()).unwrap();
+    assert_eq!(
+        conn.execute(
+            "UPDATE account_continue SET answer_json=?1 WHERE selection_id=?2",
+            rusqlite::params![
+                body["result"].to_string(),
+                request["selection_id"].as_str().unwrap()
+            ],
+        )
+        .unwrap(),
+        1
+    );
+    assert_eq!(
+        runner.call_raw("route.account_for", &request).await,
+        (FrameType::Response, serde_json::to_vec(&body).unwrap())
+    );
+}
+
+#[tokio::test]
 async fn continuation_resume_unmoved_replay_is_byte_identical_and_capability_is_advertised() {
     let (subject, _, runner, request) = paused().await;
     let conn = rusqlite::Connection::open(subject.harness().store_path()).unwrap();

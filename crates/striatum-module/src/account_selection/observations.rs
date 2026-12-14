@@ -434,6 +434,7 @@ pub(super) fn record_observation(
             now_ms: ctx.now_ms,
             classes: ctx.classes.clone(),
             concurrency_caps: ctx.concurrency_caps.clone(),
+            continuation_limits: None,
         };
         apply_bound_observation(
             tx,
