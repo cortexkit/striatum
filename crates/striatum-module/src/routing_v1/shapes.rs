@@ -105,6 +105,7 @@ pub(super) fn census_shape(method: &str, params: &Value) -> &'static str {
         | ops::ROUTE_HEAD_CHOICES
         | ops::ROUTE_BUDGET_QUOTE
         | ops::ROUTE_CONSUMER_MODELS
+        | ops::ROUTE_MEDIA_CHOICES
         | ops::ROLE_DESCRIBE => (false, true),
         _ => return "legacy",
     };
@@ -126,7 +127,7 @@ pub(super) fn claims(method: &str, params: &Value) -> bool {
         | ops::ROUTE_BUDGET_QUOTE
         | ops::ROUTE_ACCOUNT_STATUS
         | ops::ROUTE_HEAD_CHOICES => true,
-        ops::ROUTE_CONSUMER_MODELS => true,
+        ops::ROUTE_CONSUMER_MODELS | ops::ROUTE_MEDIA_CHOICES => true,
         ops::ROUTE_SELECT => true,
         ops::ROUTE_SELECT_PANEL => !has(params, PANEL_LEGACY) || has(params, PANEL_CONTRACT),
         ops::ROUTE_EXPLAIN => !has(params, EXPLAIN_LEGACY) || has(params, &["decision_id"]),
