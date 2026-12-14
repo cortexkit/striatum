@@ -435,7 +435,7 @@ async fn handler_samples_regenerate_byte_for_byte() {
     samples.insert("replace-all-full.reply.json".into(), replacement.reply);
     verify_samples(
         samples,
-        "route-concurrency-full-v1",
-        "UPDATE_CONCURRENCY_FULL_SAMPLES",
+        "route-concurrency-full-v1.4",
+        "UPDATE_CONCURRENCY_FULL_V14_SAMPLES",
     );
 }

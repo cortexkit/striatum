@@ -704,14 +704,14 @@ async fn key_pool_public_cases_keep_route_auth_pin_and_admission_contracts() {
                 assert!(ids.insert(result["decision_id"].as_str().unwrap()));
                 assert_eq!(result["expires_at_ms"], NOW + 600_000);
                 assert_eq!(result["context_window"], 200000);
-                assert_eq!(
-                    result["max_output_tokens"],
-                    if case["name"] == "same-vendor-model-subscription-and-pool" {
-                        0
-                    } else {
-                        32000
-                    }
-                );
+                assert_eq!(result["max_output_tokens"], 32_000);
+                assert_eq!(result["limits"]["output_tokens"], 32_000);
+                if case["name"] == "same-vendor-model-subscription-and-pool" {
+                    assert_eq!(
+                        result["limits"]["source"]["output_tokens"]["from"],
+                        "fallback"
+                    );
+                }
                 let route = format!(
                     "{}/{}",
                     result["route"]["provider"].as_str().unwrap(),
