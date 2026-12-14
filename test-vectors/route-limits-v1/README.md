@@ -6,7 +6,7 @@ handlers. Identities, catalog pages, credentials and clock are synthetic.
 | Sample | What the reply shows |
 | --- | --- |
 | `api-key-catalog` | With no rules, API-key admission for GPT-6.2 Sol gets both limits from the catalog: 1,050,000 context and 128,000 output. |
-| `chatgpt-placeholder` | A separate ChatGPT admission for the same model gets the plane's 500,000 context. A catalog output equal to that window is a placeholder, so the reply gives the 32,000 fallback. |
+| `chatgpt-placeholder` | A separate ChatGPT admission for the same model gets the plane's 500,000 context. In this sample's synthetic catalog, the output limit equals that window, which marks it as a placeholder, so the reply gives the 32,000 fallback. A real output limit below the window is used as served. |
 | `continue-oauth` | The failed OAuth credential is replaced by another OAuth credential. The offer still includes both limits. Both accounts use the same catalog plane, so the limits do not change. Continuation does not change auth methods. |
 | `project-rule` | The daemon-stamped project supplies the model/workload context cap; the reply names the project layer and the bound selection's consumer. |
 | `alfonso-rule` | The daemon-attributed Alfonso's context cap wins over the user setting for the same model. |
