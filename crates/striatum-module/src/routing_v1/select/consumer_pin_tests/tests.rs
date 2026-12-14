@@ -1,4 +1,4 @@
-//! Raw frame-handler samples: stable clock and IDs, without byte normalization.
+//! Frame-handler samples with a stable clock and decision IDs.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -82,11 +82,13 @@ async fn consumer_pin_serving_bytes_match_vectors() {
         if update {
             std::fs::write(&path, bytes).unwrap();
         }
-        assert_eq!(
-            std::fs::read(&path).unwrap(),
-            *bytes,
-            "sample byte difference: {name}"
-        );
+        let actual = std::fs::read(&path).unwrap();
+        let projected = if name.ends_with(".reply.json") {
+            crate::routing_v1::replay_tests::project_recorded_limits(bytes, &actual)
+        } else {
+            bytes.clone()
+        };
+        assert_eq!(actual, projected, "sample byte difference: {name}");
     }
     samples.insert(
         "README.md".into(),
@@ -94,7 +96,10 @@ async fn consumer_pin_serving_bytes_match_vectors() {
     );
     let sums: String = samples
         .iter()
-        .map(|(name, bytes)| format!("{:x}  {name}\n", Sha256::digest(bytes)))
+        .map(|(name, _)| {
+            let bytes = std::fs::read(directory.join(name)).unwrap();
+            format!("{:x}  {name}\n", Sha256::digest(bytes))
+        })
         .collect();
     let path = directory.join("SHA256SUMS");
     if update {

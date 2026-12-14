@@ -887,6 +887,7 @@ fn replay_command(
 ) -> OpReply {
     let principal = principal.to_owned();
     let now = ctx.now_ms;
+    let classes = finish.as_ref().and_then(|_| ctx.classes.clone());
     crate::account_writer::execute_with_error(
         ctx.store,
         striatum_store::AccountCommandKind::Replay,
@@ -898,7 +899,7 @@ fn replay_command(
                     .ok_or_else(|| RouteStateStoreError("admission disappeared; retry".into()))?
             };
             let reply = replay(tx, &principal, row, &request_fingerprint, now)?;
-            finish_reply(tx, reply, finish.as_ref(), now)
+            finish_reply(tx, reply, finish.as_ref(), now, classes.as_ref())
         },
     )
     .unwrap_or_else(admission_error)
@@ -1181,6 +1182,7 @@ pub(super) fn prepare_and_admit(
                     budget_checked(reply, &writer_params, &command_ctx, &request_fingerprint)?,
                     finish.as_ref(),
                     command_ctx.now_ms,
+                    command_ctx.classes.as_ref(),
                 )?,
                 pin_diagnostic,
             ))
@@ -1250,9 +1252,10 @@ pub(super) fn finish_reply(
     reply: OpReply,
     finish: Option<&crate::routing_v1::accounts::AdmissionRecord>,
     now: i64,
+    classes: Option<&ClassContext>,
 ) -> Result<OpReply, crate::routing_v1::accounts::AdmissionError> {
     match finish {
-        Some(finish) => finish.finish(tx, reply, now),
+        Some(finish) => finish.finish(tx, reply, now, classes),
         None => Ok(reply),
     }
 }
