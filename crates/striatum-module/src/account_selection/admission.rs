@@ -2700,6 +2700,10 @@ pub(super) fn replay(
             reply = serde_json::from_str(&current.reply_json).map_err(|error| {
                 RouteStateStoreError(format!("stored continuation reply undecodable: {error}"))
             })?;
+            // The caller-bearing reply does not expose routing/v1 limits.
+            if let Some(fields) = reply.as_object_mut() {
+                fields.remove("limits");
+            }
             reply["admission"]["id"] = json!(existing.admission_id);
         }
     }
@@ -2873,6 +2877,13 @@ fn commit_admission(
     });
     if let Some(tier) = params.service_tier_chosen {
         reply["service_tier_chosen"] = json!(tier);
+    }
+    if let Some(limits) = &ctx.continuation_limits {
+        // An admit that resumes a moved run reuses the reservation's reply.
+        // Save the offered account's resolved limits with that reservation.
+        let method = reply["account"]["method"].as_str().unwrap_or("oauth");
+        reply["limits"] =
+            json!(limits.resolve(ctx.classes.as_ref(), provider, &params.model, method));
     }
     if let Some(hold) = params.budget.as_ref().and_then(|pass| pass.hold()) {
         reply["budget_hold"] = json!(hold);

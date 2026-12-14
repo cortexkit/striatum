@@ -2550,12 +2550,11 @@ async fn migration_065_restarts_replays_and_binds_preupgrade_admissions() {
     let harness = Arc::new(state);
     install_catalog(&harness, &fixture::catalog());
     let runner = harness.bind(reserved(fixture::RUNNER_ONE), None).await;
-    for (request, (kind, expected)) in [(&request, &first), (&legacy, &legacy_first)] {
-        let (actual_kind, mut observed) = runner.call("route.account_for", request).await;
-        assert_eq!(actual_kind, *kind);
-        super::replay_tests::project_resolved_limits(&mut observed, expected);
-        assert_eq!(observed, *expected);
-    }
+    assert_eq!(runner.call("route.account_for", &request).await, first);
+    assert_eq!(
+        runner.call("route.account_for", &legacy).await,
+        legacy_first
+    );
     for mut conflicting in [request.clone(), legacy.clone()] {
         conflicting["model"] = json!("different-model");
         let conflict = runner.call("route.account_for", &conflicting).await;
@@ -2912,9 +2911,8 @@ async fn split_restart_replays_a_completed_admission_before_and_after_moving_his
     harness.route_epochs = tokio::sync::Mutex::new(RouteEpochs::new());
     let harness = Arc::new(harness);
     let runner = harness.bind(reserved(fixture::RUNNER_ONE), None).await;
-    let mut replay = runner.call("route.account_for", &request).await;
+    let replay = runner.call("route.account_for", &request).await;
     assert_eq!(replay.0, FrameType::Response, "{}", replay.1);
-    super::replay_tests::project_resolved_limits(&mut replay.1, &expected);
     assert_eq!(replay.1, expected);
     let reading = QuotaReadingLogRow {
         account_key: "p/acct".into(),
@@ -2933,8 +2931,7 @@ async fn split_restart_replays_a_completed_admission_before_and_after_moving_his
         1
     );
     assert_eq!(harness.store().move_history_batch(now).unwrap(), 1);
-    let mut replay = runner.call("route.account_for", &request).await;
+    let replay = runner.call("route.account_for", &request).await;
     assert_eq!(replay.0, FrameType::Response, "{}", replay.1);
-    super::replay_tests::project_resolved_limits(&mut replay.1, &expected);
     assert_eq!(replay.1, expected);
 }

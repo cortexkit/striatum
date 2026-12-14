@@ -182,6 +182,7 @@ impl Ctx<'_> {
             now_ms: self.now_ms,
             classes: self.classes.clone(),
             concurrency_caps,
+            continuation_limits: None,
         }
     }
 
@@ -202,6 +203,7 @@ struct CommandContext {
     now_ms: i64,
     classes: Option<ClassContext>,
     concurrency_caps: crate::concurrency_caps::ResolvedCaps,
+    continuation_limits: Option<continuation::OfferLimits>,
 }
 
 impl CommandContext {
