@@ -40,6 +40,9 @@ pub(crate) use describe::inherit_capabilities;
 mod engines;
 #[cfg(test)]
 mod engines_tests;
+mod media_choices;
+#[cfg(test)]
+mod media_choices_tests;
 #[cfg(test)]
 #[path = "native_fixture_sources/tests.rs"]
 mod native_fixture_sources;
@@ -170,6 +173,7 @@ pub(crate) const V1_ONLY_OPS: &[&str] = &[
     ops::ROUTE_REPORT,
     ops::ROUTE_BUDGET_QUOTE,
     ops::ROUTE_CONSUMER_MODELS,
+    ops::ROUTE_MEDIA_CHOICES,
 ];
 
 /// Whether the `routing/v1` surface answers this request body.
@@ -604,6 +608,7 @@ pub(crate) async fn answer(
         ops::ROUTE_ACCOUNT_STATUS => reads::account_status(params, caller, deps),
         ops::ROUTE_HEAD_CHOICES => reads::head_choices(params, deps),
         ops::ROUTE_CONSUMER_MODELS => reads::consumer_models(params, caller, deps),
+        ops::ROUTE_MEDIA_CHOICES => media_choices::list(params, caller, deps),
         other => Err(Refusal::new(
             RefusalCode::parse("unknown_method"),
             format!("unknown method '{other}'"),

@@ -279,6 +279,7 @@ pub(crate) struct CatalogSnapshot {
     media_grades: BTreeMap<String, MediaGrade>,
     local_grades: media_grades::LocalGrades,
     media_rates: BTreeMap<String, BTreeMap<String, MediaRate>>,
+    media_choice_facts: BTreeMap<String, Arc<MediaChoiceFacts>>,
     video_facts: BTreeMap<String, VideoFacts>,
     quality_scores: Option<QualityScores>,
     grades: BTreeMap<String, striatum_store::OperatorQuality>,
@@ -288,6 +289,42 @@ pub(crate) struct CatalogSnapshot {
     /// snapshot leaves their stored rows and cached base rates as they were:
     /// an entry this consumer cannot read is not evidence the model is gone.
     retained: BTreeSet<(String, String)>,
+}
+
+/// Choices publish catalog values even when the selector does not read them.
+#[derive(Debug, PartialEq)]
+pub(crate) struct MediaChoiceFacts {
+    pub(crate) name: Option<String>,
+    pub(crate) prices: serde_json::Map<String, Value>,
+    pub(crate) facts: serde_json::Map<String, Value>,
+}
+
+impl MediaChoiceFacts {
+    fn decode(entry: &Value, kind: Option<&str>) -> Option<Arc<Self>> {
+        if !matches!(
+            kind,
+            Some("image" | "video" | "speech" | "transcription" | "music")
+        ) {
+            return None;
+        }
+        let mut prices = serde_json::Map::new();
+        let mut facts = serde_json::Map::new();
+        for (key, value) in entry.as_object().into_iter().flatten() {
+            if key.starts_with("rate.") {
+                prices.insert(key.clone(), value.clone());
+            } else if key.starts_with("limit.") || key.starts_with("capability.") {
+                facts.insert(key.clone(), value.clone());
+            }
+        }
+        Some(Arc::new(Self {
+            name: entry
+                .get("model.name")
+                .and_then(Value::as_str)
+                .map(str::to_owned),
+            prices,
+            facts,
+        }))
+    }
 }
 
 /// Video output limits are independent of an engine's input-duration limit.
@@ -332,6 +369,10 @@ impl VideoFacts {
 }
 
 impl CatalogSnapshot {
+    pub(crate) fn media_choice_facts(&self, route: &str) -> Option<&MediaChoiceFacts> {
+        self.media_choice_facts.get(route).map(Arc::as_ref)
+    }
+
     pub(crate) fn speed_twin_ids(&self) -> impl Iterator<Item = (&str, &str)> {
         self.facts
             .iter()
@@ -916,6 +957,7 @@ fn decode_catalog_get_legacy(bytes: &[u8]) -> Result<CatalogSnapshot, FusiformCa
     let mut audio_input_prices = BTreeMap::new();
     let mut media_grades = BTreeMap::new();
     let mut media_rates = BTreeMap::new();
+    let mut media_choice_facts = BTreeMap::new();
     let mut video_facts = BTreeMap::new();
     let mut grades = BTreeMap::new();
     let mut decommissioned = BTreeMap::new();
@@ -984,6 +1026,9 @@ fn decode_catalog_get_legacy(bytes: &[u8]) -> Result<CatalogSnapshot, FusiformCa
                 if entry.get("model.type").and_then(Value::as_str) == Some("video") {
                     video_facts.insert(served_key.clone(), VideoFacts::decode(&served_key, &entry));
                 }
+                if let Some(fields) = MediaChoiceFacts::decode(&entry, fact.model_type.as_deref()) {
+                    media_choice_facts.insert(served_key.clone(), fields);
+                }
                 media_rates.insert(
                     served_key.clone(),
                     entry
@@ -1041,6 +1086,7 @@ fn decode_catalog_get_legacy(bytes: &[u8]) -> Result<CatalogSnapshot, FusiformCa
         media_grades,
         local_grades: Default::default(),
         media_rates,
+        media_choice_facts,
         video_facts,
         quality_scores: reply.quality_scores,
         grades,
