@@ -123,7 +123,7 @@ impl AccountQuotaState {
             if let Some(credential) = conflicting {
                 warn_rejected_quota(credential, reading, "conflicting_account", now_ms);
             }
-            // A conflict is reported once against the credential the producer
+            // A live conflict is reported once against the credential the producer
             // named. The reading account's own credentials get the tombstone
             // reason when there is one, so no credential is warned twice.
             if let Some(reason) = if verdict.tombstoned {
@@ -191,6 +191,11 @@ pub(crate) fn warn_rejected_quota(
 ) {
     use std::sync::OnceLock;
 
+    // A withdrawn reading is not evidence that the producer still uses the old binding.
+    if reason == "conflicting_account" && reading.tombstoned_at_ms.is_some() {
+        return;
+    }
+
     #[cfg(test)]
     note_rejected_quota(reading, reason);
     static WARNINGS: OnceLock<Mutex<crate::account_refusal_log::LogLimiter>> = OnceLock::new();
@@ -220,6 +225,7 @@ pub(crate) fn warn_rejected_quota(
 pub(crate) struct RejectionCounts {
     pub(crate) classified: usize,
     pub(crate) tombstone_warnings: usize,
+    pub(crate) conflict_warnings: usize,
 }
 
 #[cfg(test)]
@@ -250,8 +256,10 @@ fn count_classification(reading: &StoredReading) {
 
 #[cfg(test)]
 pub(crate) fn note_rejected_quota(reading: &StoredReading, reason: &str) {
-    if reason == "tombstoned" {
-        count_for_account(reading, |counts| counts.tombstone_warnings += 1);
+    match reason {
+        "tombstoned" => count_for_account(reading, |counts| counts.tombstone_warnings += 1),
+        "conflicting_account" => count_for_account(reading, |counts| counts.conflict_warnings += 1),
+        _ => {}
     }
 }
 

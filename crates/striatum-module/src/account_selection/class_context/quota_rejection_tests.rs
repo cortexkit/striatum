@@ -1,5 +1,8 @@
 use super::*;
-use crate::account_quota::{apply_and_persist_listing, stable_readings::measure_rejections};
+use crate::account_quota::{
+    apply_and_persist_listing, stable_readings::measure_rejections, AccountQuotaState,
+    StoredReading,
+};
 use crate::broca_credentials::{BrocaCredentials, SharedBrocaCredentials};
 use crate::quota_events::admission_test_ingest::{
     claude, AdmissionIngest, A, B, CRED_A, CRED_B, NOW,
@@ -179,4 +182,73 @@ fn unchanged_tombstone_is_classified_once_across_selection_calls() {
             .stable_verdict(&key, &quota.readings.readings[&key])
             .binding_conflict
     );
+}
+
+fn conflict_warnings_for_bare_reading(tombstoned_at_ms: Option<i64>) -> usize {
+    let qualified = format!("{A}:{B}");
+    let mut state = AccountQuotaState::default();
+    for (account, tombstone) in [(A, tombstoned_at_ms), (qualified.as_str(), None)] {
+        let mut entry = claude(account, NOW);
+        entry["credentialRef"] = json!(CRED_A);
+        state.readings.readings.insert(
+            ("claude".into(), account.into()),
+            StoredReading {
+                provider: "claude".into(),
+                account_id: account.into(),
+                entry,
+                received_at_ms: NOW,
+                tombstoned_at_ms: tombstone,
+            },
+        );
+    }
+    account_quota::apply_roster_listing(
+        &mut state,
+        &ScopedCredentialListing {
+            view: "qualified-account".into(),
+            credentials: vec![ListedCredential {
+                id: CRED_A.into(),
+                account_id: Some(qualified.clone()),
+                refresh_adapter: Some("claude".into()),
+                provider_ids: vec!["anthropic".into()],
+                credential_type: "oauth".into(),
+                state: "active".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        },
+        NOW + 1,
+    );
+
+    let published = measure_rejections(A, || {
+        state.publish_stable_readings(None, None, true, NOW + 1);
+    });
+    let key = ("claude".into(), A.into());
+    let verdict = state.stable_verdict(&key, &state.readings.readings[&key]);
+    assert!(verdict.binding_conflict);
+    assert_eq!(verdict.tombstoned, tombstoned_at_ms.is_some());
+
+    let roster = measure_rejections(A, || {
+        let built = allocator_roster(&state, "anthropic", NOW + 1);
+        let roster = built.roster.unwrap();
+        let [account] = roster.accounts.as_slice() else {
+            panic!("expected one vault account in the roster");
+        };
+        assert_eq!(account.account_id, qualified);
+        assert!(account.quota.is_some());
+    });
+    assert_eq!(
+        roster.conflict_warnings, 0,
+        "roster must not repeat warnings"
+    );
+    published.conflict_warnings
+}
+
+#[test]
+fn tombstoned_bare_reading_does_not_warn_about_binding_conflict() {
+    assert_eq!(conflict_warnings_for_bare_reading(Some(NOW + 1)), 0);
+}
+
+#[test]
+fn live_bare_reading_warns_once_about_binding_conflict() {
+    assert_eq!(conflict_warnings_for_bare_reading(None), 1);
 }
