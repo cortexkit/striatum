@@ -25,13 +25,13 @@ use crate::broca_credentials::BrocaCredentials;
 use crate::fusiform_catalog::PlanConcurrencyCatalog;
 use crate::{service_tiers, InjectedClock};
 
-const CURRENT: &str = include_str!("../../fixtures/fusiform-charge-basis-834d4bf8/current.json");
+const CURRENT: &str = include_str!("../../fixtures/fusiform-charge-basis-2e2ea88a/current.json");
 const BEFORE_ENTRIES: &str =
-    include_str!("../../fixtures/fusiform-charge-basis-834d4bf8/before-entries.json");
+    include_str!("../../fixtures/fusiform-charge-basis-2e2ea88a/before-entries.json");
 const AT_TRANSITION: &str =
-    include_str!("../../fixtures/fusiform-charge-basis-834d4bf8/synthetic-at-transition.json");
+    include_str!("../../fixtures/fusiform-charge-basis-2e2ea88a/synthetic-at-transition.json");
 const BEFORE_TRANSITION: &str =
-    include_str!("../../fixtures/fusiform-charge-basis-834d4bf8/synthetic-before-transition.json");
+    include_str!("../../fixtures/fusiform-charge-basis-2e2ea88a/synthetic-before-transition.json");
 
 // Inside every sample's review window, so per-model speed-tier review dates
 // stay live on both sides of the comparison.
@@ -188,14 +188,18 @@ fn fee_of(prices: &Value, provider: &str, tier: &str) -> Option<f64> {
 fn charge_basis_member_leaves_routing_derivations_unchanged() {
     let _clock = InjectedClock::set(NOW_MS);
     let now = NOW_MS as i64;
-    // Expected top-level `charge_basis` entry counts: the dated read carries
-    // none yet, the transition read supersedes one entry, and the current
-    // read carries the full production timeline.
-    for ((sample, entries, superseded), label) in [
-        ((CURRENT, 17, false), "current"),
-        ((BEFORE_ENTRIES, 0, false), "before-entries"),
-        ((AT_TRANSITION, 2, true), "synthetic-at-transition"),
-        ((BEFORE_TRANSITION, 1, false), "synthetic-before-transition"),
+    // Expected top-level `charge_basis` entry counts and plan rows carrying
+    // the value in force: the dated read carries none yet, the transition
+    // read supersedes one entry, and the current read carries the full
+    // production timeline and eleven curated plans.
+    for ((sample, entries, superseded, row_members), label) in [
+        ((CURRENT, 17, false, 11), "current"),
+        ((BEFORE_ENTRIES, 0, false, 0), "before-entries"),
+        ((AT_TRANSITION, 2, true, 1), "synthetic-at-transition"),
+        (
+            (BEFORE_TRANSITION, 1, false, 1),
+            "synthetic-before-transition",
+        ),
     ] {
         let full = live_wire_decode(label, sample.as_bytes());
         let charge_basis = full
@@ -214,10 +218,19 @@ fn charge_basis_member_leaves_routing_derivations_unchanged() {
             "{label}: superseded charge_basis entries differ from the recorded timeline"
         );
 
-        let stripped = without_charge_basis(&full);
+        assert_eq!(
+            full["prices"].as_array().map(|rows| rows
+                .iter()
+                .filter(|row| row.get("charge_basis").is_some())
+                .count()),
+            Some(row_members),
+            "{label}: plan rows must carry their recorded charge_basis values"
+        );
+
+        let stripped = without_charge_basis_members(&full);
         assert_ne!(
             stripped, full,
-            "{label}: stripping must remove the new member"
+            "{label}: stripping must remove the new members"
         );
         assert_derivations_equal(label, &full, &stripped, now);
     }

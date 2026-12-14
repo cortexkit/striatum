@@ -15,6 +15,7 @@
   "prices": [
     {
       "boundary_at_ms": 1791504000000,
+      "charge_basis": "metered_api",
       "established_at_ms": 1796515200000,
       "established_by": "fusiform",
       "name": "Plus",
