@@ -1,6 +1,6 @@
 //! Run continuation uses the admission allocator, with the previous selection's boundaries.
 use super::*;
-use crate::routing_v1::resolved_limits::AccountLimits;
+use crate::routing_v1::resolved_limits::{recorded_limits, AccountLimits};
 use cortexkit_role_routing::account_continue::{
     ContinueAnswer, ContinueHold, ContinueOffer, ContinueRefusal, ContinueRequest,
 };
@@ -37,6 +37,25 @@ struct PreviousDecision {
     selection: Option<V1Decision>,
 }
 
+#[derive(Clone)]
+pub(super) struct OfferLimits {
+    settings: AccountLimits,
+    consumer: Option<String>,
+}
+
+impl OfferLimits {
+    pub(super) fn resolve(
+        &self,
+        classes: Option<&ClassContext>,
+        provider: &str,
+        model: &str,
+        method: &str,
+    ) -> cortexkit_role_routing::limits::ResolvedLimits {
+        self.settings
+            .resolve(classes, provider, model, method, self.consumer.as_deref())
+    }
+}
+
 fn refuse(code: &str, detail: &str) -> ContinueAnswer {
     ContinueAnswer::Refuse(ContinueRefusal::new(code, json!(detail)))
 }
@@ -70,12 +89,13 @@ fn standing(record: V1Recorded, request: &ContinueRequest) -> Result<Value, Refu
             "selection_id already names a different request",
         ));
     }
-    Ok(
-        match serde_json::from_str::<ContinueAnswer>(&record.answer_json) {
-            Ok(answer) => json!(answer),
-            Err(_) => json!(invalid_stored_state()),
-        },
-    )
+    let Ok(answer) = serde_json::from_str::<Value>(&record.answer_json) else {
+        return Ok(json!(invalid_stored_state()));
+    };
+    if serde_json::from_value::<ContinueAnswer>(answer.clone()).is_err() {
+        return Ok(json!(invalid_stored_state()));
+    }
+    Ok(answer)
 }
 
 fn record_signed_out(
@@ -394,21 +414,6 @@ pub(crate) fn continue_account_with_call(
     let runner = runner.to_owned();
     let project = project.map(str::to_owned);
     let limits = limits.cloned();
-    let offer_limits =
-        move |previous: &PreviousDecision, classes: Option<&ClassContext>, method: &str| {
-            limits.as_ref().map(|limits| {
-                limits.resolve(
-                    classes,
-                    &previous.provider,
-                    &previous.model,
-                    method,
-                    previous
-                        .selection
-                        .as_ref()
-                        .map(|selection| selection.consumer.as_str()),
-                )
-            })
-        };
     crate::account_writer::execute_with_error(store, striatum_store::AccountCommandKind::Repair, move |tx| {
         let ctx = &ctx;
         let request = &request;
@@ -418,24 +423,7 @@ pub(crate) fn continue_account_with_call(
         tx.release_expired(ctx.now_ms)?;
         tx.release_expired_continuations(ctx.now_ms)?;
         if let Some(first) = tx.continuation(principal, &request.selection_id)? {
-            let mut answer = match standing(first, request) {
-                Ok(answer) => answer,
-                Err(refusal) => return Ok(Err(refusal)),
-            };
-            // If the stored offer has no limits, use its credential to look up
-            // the auth method. The previous decision supplies the model and consumer.
-            if answer["kind"] == "offer" && answer.get("limits").is_none() {
-                if let Some(previous) = &previous {
-                    let classes = ctx.classes.as_ref();
-                    let method = classes.map_or("unknown", |classes| {
-                        classes.method(answer["credential_id"].as_str().unwrap_or_default())
-                    });
-                    if let Some(limits) = offer_limits(previous, classes, method) {
-                        answer["limits"] = json!(limits);
-                    }
-                }
-            }
-            return Ok(Ok(answer));
+            return Ok(standing(first, request));
         }
         let mut reservation = None;
         let answer = (|| -> Result<ContinueAnswer, crate::routing_v1::accounts::AdmissionError> {
@@ -482,7 +470,14 @@ pub(crate) fn continue_account_with_call(
             }
             let provider = &previous.provider;
             let policy = ctx.provider_policy(provider);
-            let scoped = CommandContext { policy: policy.clone(), ..ctx.clone() };
+            let scoped = CommandContext {
+                policy: policy.clone(),
+                continuation_limits: limits.clone().map(|settings| OfferLimits {
+                    settings,
+                    consumer: previous.selection.as_ref().map(|selection| selection.consumer.clone()),
+                }),
+                ..ctx.clone()
+            };
             let family = policy.family_for_model(&previous.model);
             let pool = admission::request_pool(request.exhausted.pool.as_deref(), provider, &previous.model);
             let reported_at = request.exhausted.observed_at_ms as i64;
@@ -667,7 +662,7 @@ pub(crate) fn continue_account_with_call(
                     }
                     reservation=Some((id.to_owned(),params.admission_id.clone(),row.admission_valid_until));
                     let mut offer = ContinueOffer::new(row.credential_id,row.account_id,id,row.admission_valid_until.max(0) as u64);
-                    if let Some(limits) = offer_limits(previous, Some(classes), result["account"]["method"].as_str().unwrap_or(method)) {
+                    if let Some(limits) = recorded_limits(&result).map_err(|error| RouteStateStoreError(error.to_string()))? {
                         offer = offer.with_limits(limits);
                     }
                     Ok(ContinueAnswer::Offer(offer))
