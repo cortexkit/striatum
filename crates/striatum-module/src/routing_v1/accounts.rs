@@ -22,7 +22,11 @@ use cortexkit_role_routing::service_tier::{check_chosen, ServiceTier};
 use serde_json::{json, Value};
 use striatum_store::{V1Decision, V1Recorded};
 
-use super::{account_ctx, now_ms, provider_refusal, resolved_limits::AccountLimits, Caller, Deps};
+use super::{
+    account_ctx, now_ms, provider_refusal,
+    resolved_limits::{recorded_limits, AccountLimits},
+    Caller, Deps,
+};
 use crate::account_refusal_log::{because, checking};
 use crate::account_selection::{self, OpReply};
 use crate::{account_quota, config_overrides};
@@ -397,16 +401,7 @@ fn account_for_pass(
         "route.account_for",
         &caller.principal,
         params,
-        || {
-            let answer = account_for_inner(params, caller, deps, &call, budget, limits)?;
-            // Admission replays can read a record without limits or render the
-            // current reservation after a move. Continue replays are handled
-            // with their recorded offers instead.
-            if params["mode"] != "continue" && answer.get("limits").is_none() {
-                return add_replayed_limits(answer, params, deps, &call, limits);
-            }
-            Ok(answer)
-        },
+        || account_for_inner(params, caller, deps, &call, budget, limits),
         || !budget_trace.as_ref().is_some_and(|pass| pass.rolled_back()),
     );
     call.finish();
@@ -998,12 +993,14 @@ fn replay_admission_tx(
     let Some(current) = current else {
         return Ok(original);
     };
-    // Keep the public admission id while returning the serving decision and pin.
+    // Keep the public admission id while returning the last used offer's
+    // serving decision, pin and frozen limits.
     let mut result: Value = serde_json::from_str(&current.reply_json).map_err(store_unavailable)?;
     result["admission"]["state"] = json!(current.state);
     let mut request = request.clone();
     request.decision_id = Some(current.decision_id);
-    admission_answer(&result, &request, None)
+    let limits = recorded_limits(&result).map_err(store_unavailable)?;
+    admission_answer(&result, &request, limits)
 }
 
 /// The allocator's answer in v1 shape: times in Unix milliseconds, the pin's
@@ -1092,30 +1089,6 @@ fn admission_answer(
         answer = answer.with_limits(limits);
     }
     serde_json::to_value(answer).map_err(internal_unavailable)
-}
-
-fn add_replayed_limits(
-    answer: Value,
-    params: &Value,
-    deps: &Deps<'_>,
-    call: &account_selection::call_log::AccountCall,
-    limits: &AccountLimits,
-) -> Result<Value, Refusal> {
-    let answer: AccountForAnswer = serde_json::from_value(answer).map_err(internal_unavailable)?;
-    let resolved = limits.resolve_catalog(
-        &answer.account.provider,
-        params["model"].as_str().unwrap_or_default(),
-        call.consumer(),
-        |provider, model| {
-            deps.broca_credentials
-                .lock()
-                .ok()
-                .map_or((None, None), |credentials| {
-                    credentials.published_account_limits(provider, model, &answer.account.method)
-                })
-        },
-    );
-    serde_json::to_value(answer.with_limits(resolved)).map_err(internal_unavailable)
 }
 
 /// The allocator's refusal in v1 shape. A hold and an unavailable quota pool are

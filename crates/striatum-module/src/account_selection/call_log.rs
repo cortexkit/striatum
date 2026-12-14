@@ -14,10 +14,6 @@ pub(crate) struct AccountCall {
 }
 
 impl AccountCall {
-    pub(crate) fn consumer(&self) -> Option<&str> {
-        self.consumer.as_deref()
-    }
-
     pub(crate) fn with_attributed_agent(mut self, caller: &crate::routing_v1::Caller) -> Self {
         self.attributed_agent = caller.attributed_agent().cloned();
         self

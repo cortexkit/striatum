@@ -36,23 +36,11 @@ impl AccountLimits {
         method: &str,
         consumer: Option<&str>,
     ) -> ResolvedLimits {
-        self.resolve_catalog(provider, model, consumer, |provider, model| {
-            classes.map_or((None, None), |classes| {
-                classes.catalog_limits_for_account(provider, model, method)
-            })
-        })
-    }
-
-    pub(super) fn resolve_catalog(
-        &self,
-        provider: &str,
-        model: &str,
-        consumer: Option<&str>,
-        catalog: impl FnOnce(&str, &str) -> (Option<u64>, Option<u64>),
-    ) -> ResolvedLimits {
         let provider = normalize(provider);
         let model = normalize(model);
-        let (context, output) = catalog(&provider, &model);
+        let (context, output) = classes.map_or((None, None), |classes| {
+            classes.catalog_limits_for_account(&provider, &model, method)
+        });
         // Account requests have no consumer field. Without a bound selection,
         // resolve only the rules that do not name a workload.
         self.user
@@ -68,4 +56,14 @@ impl AccountLimits {
             )
             .into()
     }
+}
+
+pub(crate) fn recorded_limits(
+    reply: &serde_json::Value,
+) -> Result<Option<ResolvedLimits>, serde_json::Error> {
+    reply
+        .get("limits")
+        .cloned()
+        .map(serde_json::from_value)
+        .transpose()
 }
