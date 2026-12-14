@@ -268,8 +268,9 @@ pub(super) async fn account_for_with_budget(
     let selection = authority
         .as_ref()
         .and_then(|authority| limits_selection(params, caller, authority, deps));
-    // The selection ledger records the daemon's bind stamp, not the request's
-    // settings hint. An unscoped runner can inherit that project's rules.
+    // The selection ledger keeps the project the daemon stamped on the select
+    // call, never a project named in the request. An unscoped runner can
+    // inherit that project's rules.
     let project = authority
         .as_ref()
         .and(caller.stamped_project())
