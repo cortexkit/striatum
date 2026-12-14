@@ -191,8 +191,12 @@ pub(crate) fn warn_rejected_quota(
 ) {
     use std::sync::OnceLock;
 
-    // A withdrawn reading is not evidence that the producer still uses the old binding.
-    if reason == "conflicting_account" && reading.tombstoned_at_ms.is_some() {
+    // A withdrawn reading, or one received longer ago than even last-good quota
+    // can remain usable, is not evidence that the producer still uses the old binding.
+    if reason == "conflicting_account"
+        && (reading.tombstoned_at_ms.is_some()
+            || now_ms.saturating_sub(reading.received_at_ms) > LAST_GOOD_MAX_AGE_MS)
+    {
         return;
     }
 
