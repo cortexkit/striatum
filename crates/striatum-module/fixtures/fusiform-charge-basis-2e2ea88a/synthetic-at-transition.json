@@ -26,6 +26,7 @@
   "prices": [
     {
       "boundary_at_ms": 1791504000000,
+      "charge_basis": "subscription_included",
       "established_at_ms": 1796515200000,
       "established_by": "fusiform",
       "name": "Plus",
