@@ -422,25 +422,26 @@ both members). Source:
 
 ## Fusiform charge-basis reader check
 
-`fusiform-charge-basis-2e2ea88a/` copies four `plan.prices` replies byte for
-byte from the Fusiform charge-basis reader samples at commit `2e2ea88a`
-(`fusiform-protocol` 0.101.0): the unfiltered current read with production
-charge-basis curation (the top-level timeline plus the value in force on 11
-plan rows), the unfiltered dated read one millisecond before the first
-production charge-basis entry, and two provider-filtered synthetic reads
-around a value change (the at-transition read ends the old value at the new
-one's start and carries `review_by_ms`; the before-transition read carries
-neither the successor nor the older entry's `until_ms`). Source:
+`fusiform-charge-basis-0f7c2103/` copies four `plan.prices` replies byte for
+byte from the Fusiform charge-basis reader samples at commit `0f7c2103`
+(`fusiform-protocol` 0.102.0): the unfiltered current read with production
+charge-basis curation (the pair timeline, the `plan_charge_basis` timeline
+and the value in force on 11 plan rows), the unfiltered dated read one
+millisecond before the first production charge-basis entry, and two
+provider-filtered synthetic reads around a value change (the at-transition
+read ends the old values at the new ones' start and carries `review_by_ms`;
+the before-transition read carries neither the successors nor the older
+entries' `until_ms`). Source:
 `.cortexkit/internal-docs/research/charge-basis-samples/`. The supplied
 `SHA256SUMS` was verified before import (manifest SHA-256
-`86d1f9f2c9b3519626204a1c3e380e5ca4574d22898411156d8c7cdbab917ff2`).
+`cc3a4fcb5fd5ad60ba505fd91150d27e5cb33f102c984dd41f58235cf406f42f`).
 
 | Imported path | SHA-256 |
 | --- | --- |
-| `fusiform-charge-basis-2e2ea88a/current.json` | `261527b4a480cfd878440666dd03e0eca6b6135c077d11b2020a06008d56ca82` |
-| `fusiform-charge-basis-2e2ea88a/before-entries.json` | `597aa1518f337a62c6d2191070d3ac2393bb9ed7b3ab436a50461ccfcfb29e7a` |
-| `fusiform-charge-basis-2e2ea88a/synthetic-at-transition.json` | `591bedca373e8adedfdbf3ceafa631383d1085bec9cd9da1b438c6a572a622f0` |
-| `fusiform-charge-basis-2e2ea88a/synthetic-before-transition.json` | `d6a292f7b9376f8bc8450eb707fe163c9112959ed6c5bc027f9c2b7e8d7aa119` |
+| `fusiform-charge-basis-0f7c2103/current.json` | `edf29af799a5f1ed144370bc44ab131d92af6dcd98ce0144731b553ad0137074` |
+| `fusiform-charge-basis-0f7c2103/before-entries.json` | `45ae15e18867db6f2d0e2f3413a3ddea4878654c6a49c46becdf9b247ebd6e1e` |
+| `fusiform-charge-basis-0f7c2103/synthetic-at-transition.json` | `cbd85da02225134017531b32c93a3a01a481604703e342f9c7398a77f988945a` |
+| `fusiform-charge-basis-0f7c2103/synthetic-before-transition.json` | `35bb77f900501aeff7b983c792ebbac06c543f24a767f492c8bb311c0d633594` |
 
 ## Fusiform document-budget reader check
 

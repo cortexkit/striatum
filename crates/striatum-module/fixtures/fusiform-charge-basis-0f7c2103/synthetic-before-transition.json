@@ -9,24 +9,36 @@
       "source": {
         "quote": "Synthetic: each token is billed.",
         "ref": "https://example.invalid/metered"
-      },
-      "until_ms": 1797206401000
-    },
+      }
+    }
+  ],
+  "plan_charge_basis": [
     {
-      "auth_method": "oauth",
       "basis": "subscription_included",
-      "established_at_ms": 1797206401000,
-      "provider_id": "synthetic-billing",
+      "established_at_ms": 1797206400000,
+      "provider_id": "anthropic",
       "source": {
         "quote": "Synthetic: usage is included in the plan.",
         "ref": "https://example.invalid/included"
-      }
+      },
+      "tier": "pro"
+    },
+    {
+      "basis": "metered_api",
+      "established_at_ms": 1797206400000,
+      "provider_id": "openai",
+      "review_by_ms": 1802390400000,
+      "source": {
+        "quote": "Synthetic: each token is billed.",
+        "ref": "https://example.invalid/metered"
+      },
+      "tier": "plus"
     }
   ],
   "prices": [
     {
       "boundary_at_ms": 1791504000000,
-      "charge_basis": "subscription_included",
+      "charge_basis": "metered_api",
       "established_at_ms": 1796515200000,
       "established_by": "fusiform",
       "name": "Plus",
@@ -237,7 +249,7 @@
       "tier": "pro_500"
     }
   ],
-  "resolved_at_ms": 1797206401000,
+  "resolved_at_ms": 1797206400999,
   "service_tier_models": [
     {
       "credit_rate": {
