@@ -9,6 +9,7 @@ use crate::quota_events::admission_test_ingest::{
 };
 use cortexkit_claustrum_client::{ListedCredential, ScopedCredentialListing};
 use std::sync::{Arc, Mutex};
+use striatum_core::quota::LAST_GOOD_MAX_AGE_MS;
 use striatum_core::RouteStateStore;
 
 struct Fixture {
@@ -184,11 +185,15 @@ fn unchanged_tombstone_is_classified_once_across_selection_calls() {
     );
 }
 
-fn conflict_warnings_for_bare_reading(tombstoned_at_ms: Option<i64>) -> usize {
+fn conflict_warnings_for_bare_reading(tombstoned_at_ms: Option<i64>, bare_age_ms: i64) -> usize {
+    let now_ms = NOW + 1;
     let qualified = format!("{A}:{B}");
     let mut state = AccountQuotaState::default();
-    for (account, tombstone) in [(A, tombstoned_at_ms), (qualified.as_str(), None)] {
-        let mut entry = claude(account, NOW);
+    for (account, tombstone, received_at_ms) in [
+        (A, tombstoned_at_ms, now_ms - bare_age_ms),
+        (qualified.as_str(), None, NOW),
+    ] {
+        let mut entry = claude(account, received_at_ms);
         entry["credentialRef"] = json!(CRED_A);
         state.readings.readings.insert(
             ("claude".into(), account.into()),
@@ -196,7 +201,7 @@ fn conflict_warnings_for_bare_reading(tombstoned_at_ms: Option<i64>) -> usize {
                 provider: "claude".into(),
                 account_id: account.into(),
                 entry,
-                received_at_ms: NOW,
+                received_at_ms,
                 tombstoned_at_ms: tombstone,
             },
         );
@@ -216,11 +221,11 @@ fn conflict_warnings_for_bare_reading(tombstoned_at_ms: Option<i64>) -> usize {
             }],
             ..Default::default()
         },
-        NOW + 1,
+        now_ms,
     );
 
     let published = measure_rejections(A, || {
-        state.publish_stable_readings(None, None, true, NOW + 1);
+        state.publish_stable_readings(None, None, true, now_ms);
     });
     let key = ("claude".into(), A.into());
     let verdict = state.stable_verdict(&key, &state.readings.readings[&key]);
@@ -228,7 +233,7 @@ fn conflict_warnings_for_bare_reading(tombstoned_at_ms: Option<i64>) -> usize {
     assert_eq!(verdict.tombstoned, tombstoned_at_ms.is_some());
 
     let roster = measure_rejections(A, || {
-        let built = allocator_roster(&state, "anthropic", NOW + 1);
+        let built = allocator_roster(&state, "anthropic", now_ms);
         let roster = built.roster.unwrap();
         let [account] = roster.accounts.as_slice() else {
             panic!("expected one vault account in the roster");
@@ -245,10 +250,26 @@ fn conflict_warnings_for_bare_reading(tombstoned_at_ms: Option<i64>) -> usize {
 
 #[test]
 fn tombstoned_bare_reading_does_not_warn_about_binding_conflict() {
-    assert_eq!(conflict_warnings_for_bare_reading(Some(NOW + 1)), 0);
+    assert_eq!(conflict_warnings_for_bare_reading(Some(NOW + 1), 1), 0);
 }
 
 #[test]
 fn live_bare_reading_warns_once_about_binding_conflict() {
-    assert_eq!(conflict_warnings_for_bare_reading(None), 1);
+    assert_eq!(conflict_warnings_for_bare_reading(None, 1), 1);
+}
+
+#[test]
+fn expired_bare_reading_does_not_warn_about_binding_conflict() {
+    assert_eq!(
+        conflict_warnings_for_bare_reading(None, LAST_GOOD_MAX_AGE_MS + 1),
+        0
+    );
+}
+
+#[test]
+fn bare_reading_just_inside_cutoff_warns_once_about_binding_conflict() {
+    assert_eq!(
+        conflict_warnings_for_bare_reading(None, LAST_GOOD_MAX_AGE_MS - 1),
+        1
+    );
 }
