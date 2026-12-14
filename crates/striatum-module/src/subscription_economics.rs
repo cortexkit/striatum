@@ -10,6 +10,8 @@ use crate::{
 };
 use serde_json::{json, Value};
 
+#[cfg(test)]
+mod charge_basis_tests;
 pub(crate) mod multiplier;
 #[cfg(test)]
 mod plan_names_tests;
