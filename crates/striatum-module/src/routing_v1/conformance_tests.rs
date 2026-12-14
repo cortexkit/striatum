@@ -2172,16 +2172,7 @@ const NOT_APPLICABLE: &[&str] = &[
 // Consumer priority is read for classification. concurrency_full is a refusal
 // reason, not a capability: `route.account_for` serves it only with
 // concurrency enforcement on, and `select` does not serve it yet.
-const PENDING_READERS: &[(&str, &[&str])] = &[
-    // Remove this entry when routing serves route.media_choices.
-    (
-        "media_choices",
-        &[
-            "media_choices_unknown_member_refused",
-            "media_choices_valid",
-        ],
-    ),
-];
+const PENDING_READERS: &[(&str, &[&str])] = &[];
 const PENDING_REFUSAL_REASONS: &[&str] = &[];
 
 fn assert_no_pending_refusal(reply: &Frame, enforced: impl FnOnce() -> bool) {
