@@ -441,6 +441,38 @@ fn annotate(node: &mut Value, description: Option<&str>, required: bool) {
     }
 }
 
+// Serde preserves omissions in the accounts, catalog, and retention sections
+// so routing can apply its defaults and provider overrides. Publish the resolved
+// values for both the groups and their fields without changing the loader.
+pub(super) fn account_defaults() -> Value {
+    let policy = AllocatorPolicy::default();
+    json!({
+        "strategy": policy.strategy,
+        "order": policy.account_order,
+        "ordered": if policy.fallback_first { "fallback-first" } else { "main-first" },
+        "floors": policy.pool_floors,
+        "max_hold": format!("{}s", policy.max_hold_s),
+        "unknown_reset_retry": format!("{}s", policy.unknown_reset_retry_ms / 1000),
+        "paid_credits": policy.paid_credits,
+    })
+}
+
+pub(super) fn catalog_defaults() -> Value {
+    json!({ "poll_ms": DEFAULT_CATALOG_POLL_MS })
+}
+
+pub(super) fn retention_defaults() -> Value {
+    let windows = crate::retention::RetentionWindows::default();
+    json!({
+        "account_selection_days": windows.account_selection_days,
+        "account_observation_days": windows.account_observation_days,
+        "model_route_decisions_days": windows.model_route_decisions_days,
+        "model_route_decisions_full_detail_days": windows.model_route_decisions_full_detail_days,
+        "model_route_decisions_full_detail_sample_one_in": windows.model_route_decisions_full_detail_sample_one_in,
+        "model_route_usage_days": windows.model_route_usage_days,
+    })
+}
+
 fn effective_default(owner: &str, field: &str) -> Option<Value> {
     Some(match (owner, field) {
         ("", "consecutive_terminal_failure_threshold") => {
@@ -449,46 +481,13 @@ fn effective_default(owner: &str, field: &str) -> Option<Value> {
         ("", "demand_exponent") => json!(DEFAULT_DEMAND_EXPONENT),
         ("", "min_best_effort_adequacy") => json!(MIN_BEST_EFFORT_ADEQUACY),
         ("", "subscription_multipliers") => json!({}),
-        ("CatalogSection", "poll_ms") => json!(DEFAULT_CATALOG_POLL_MS),
-        ("DefaultAccountsPolicy", field) => {
-            let policy = AllocatorPolicy::default();
-            match field {
-                "strategy" => json!(policy.strategy),
-                "order" => json!(policy.account_order),
-                "ordered" => json!(if policy.fallback_first {
-                    "fallback-first"
-                } else {
-                    "main-first"
-                }),
-                "floors" => json!(policy.pool_floors),
-                "max_hold" => json!(format!("{}s", policy.max_hold_s)),
-                "unknown_reset_retry" => {
-                    json!(format!("{}s", policy.unknown_reset_retry_ms / 1000))
-                }
-                "paid_credits" => json!(policy.paid_credits),
-                _ => return None,
-            }
-        }
+        ("CatalogSection", field) => return catalog_defaults().get(field).cloned(),
+        ("DefaultAccountsPolicy", field) => return account_defaults().get(field).cloned(),
         ("ProviderPolicy", "prompt_cache") => json!(true),
         ("ProviderPolicy", "keep_free_percent") => {
             json!(striatum_core::RoutePricing::default().keep_free_percent(""))
         }
-        ("RetentionSection", field) => {
-            let windows = crate::retention::RetentionWindows::default();
-            match field {
-                "account_selection_days" => json!(windows.account_selection_days),
-                "account_observation_days" => json!(windows.account_observation_days),
-                "model_route_decisions_days" => json!(windows.model_route_decisions_days),
-                "model_route_decisions_full_detail_days" => {
-                    json!(windows.model_route_decisions_full_detail_days)
-                }
-                "model_route_decisions_full_detail_sample_one_in" => {
-                    json!(windows.model_route_decisions_full_detail_sample_one_in)
-                }
-                "model_route_usage_days" => json!(windows.model_route_usage_days),
-                _ => return None,
-            }
-        }
+        ("RetentionSection", field) => return retention_defaults().get(field).cloned(),
         _ => return None,
     })
 }
@@ -628,6 +627,67 @@ mod tests {
 
         let schema: Value = serde_json::from_str(&render()).unwrap();
         walk(&schema, "");
+    }
+
+    #[test]
+    fn object_defaults_match_child_defaults_throughout_schema() {
+        fn walk(schema: &Value, node: &Value, path: &str, mismatches: &mut Vec<String>) {
+            let Some(object) = node.as_object() else {
+                if let Some(items) = node.as_array() {
+                    for (index, item) in items.iter().enumerate() {
+                        walk(schema, item, &format!("{path}/{index}"), mismatches);
+                    }
+                }
+                return;
+            };
+            let shape = match node.get("$ref").and_then(Value::as_str) {
+                Some(reference) => schema
+                    .pointer(reference.strip_prefix('#').unwrap())
+                    .unwrap(),
+                None => node,
+            };
+            if let (Some(default), Some(fields)) =
+                (node.get("default"), shape["properties"].as_object())
+            {
+                for (field, child) in fields {
+                    let expected = child.get("default");
+                    let actual = default.get(field);
+                    if actual != expected {
+                        mismatches.push(format!(
+                            "{path}/{field}: expected {expected:?}, found {actual:?}"
+                        ));
+                    }
+                }
+            }
+            for (key, child) in object {
+                match key.as_str() {
+                    "$defs" | "properties" | "patternProperties" => {
+                        for (name, entry) in child.as_object().unwrap() {
+                            walk(schema, entry, &format!("{path}/{key}/{name}"), mismatches);
+                        }
+                    }
+                    "items"
+                    | "additionalProperties"
+                    | "unevaluatedProperties"
+                    | "propertyNames"
+                    | "not"
+                    | "if"
+                    | "then"
+                    | "else"
+                    | "allOf"
+                    | "anyOf"
+                    | "oneOf" => {
+                        walk(schema, child, &format!("{path}/{key}"), mismatches);
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        let schema: Value = serde_json::from_str(&render()).unwrap();
+        let mut mismatches = Vec::new();
+        walk(&schema, &schema, "", &mut mismatches);
+        assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
     }
 
     const UNENFORCED_KEYWORDS: &[&str] = &[

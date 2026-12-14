@@ -1993,7 +1993,15 @@
   "properties": {
     "accounts": {
       "$ref": "#/$defs/DefaultAccountsPolicy",
-      "default": {},
+      "default": {
+        "floors": [],
+        "max_hold": "3600s",
+        "order": [],
+        "ordered": "main-first",
+        "paid_credits": true,
+        "strategy": "sticky",
+        "unknown_reset_retry": "900s"
+      },
       "description": "Default account selection and spending rules, unless a provider overrides them.",
       "title": "Default account settings",
       "x-ck-apply": "live",
@@ -2004,7 +2012,9 @@
     },
     "catalog": {
       "$ref": "#/$defs/CatalogSection",
-      "default": {},
+      "default": {
+        "poll_ms": 1800000
+      },
       "description": "Settings for refreshing the model catalog.",
       "title": "Model catalog refresh",
       "x-ck-apply": "live",
@@ -2270,7 +2280,14 @@
     },
     "retention": {
       "$ref": "#/$defs/RetentionSection",
-      "default": {},
+      "default": {
+        "account_observation_days": 7,
+        "account_selection_days": 30,
+        "model_route_decisions_days": 30,
+        "model_route_decisions_full_detail_days": 2,
+        "model_route_decisions_full_detail_sample_one_in": 20,
+        "model_route_usage_days": 30
+      },
       "description": "How long to keep routing and account history, and how much scoring detail to keep.",
       "title": "Routing history retention",
       "x-ck-apply": "live",
