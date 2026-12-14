@@ -445,7 +445,12 @@ fn verify(samples: BTreeMap<String, Vec<u8>>) {
             std::fs::write(&path, bytes).unwrap();
         }
         let actual = std::fs::read(&path).unwrap_or_else(|error| panic!("{name}: {error}"));
-        assert_eq!(&actual, bytes, "sample byte difference: {name}");
+        let projected = if name.ends_with(".reply.json") {
+            crate::routing_v1::replay_tests::project_recorded_limits(bytes, &actual)
+        } else {
+            bytes.clone()
+        };
+        assert_eq!(actual, projected, "sample byte difference: {name}");
     }
     let mut files = samples;
     files.insert(
@@ -454,7 +459,10 @@ fn verify(samples: BTreeMap<String, Vec<u8>>) {
     );
     let sums: String = files
         .iter()
-        .map(|(name, bytes)| format!("{:x}  {name}\n", Sha256::digest(bytes)))
+        .map(|(name, _)| {
+            let bytes = std::fs::read(directory.join(name)).unwrap();
+            format!("{:x}  {name}\n", Sha256::digest(bytes))
+        })
         .collect();
     let path = directory.join("SHA256SUMS");
     if update {

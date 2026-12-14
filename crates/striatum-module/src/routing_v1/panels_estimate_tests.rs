@@ -183,7 +183,7 @@ fn rows(harness: &Harness) -> BTreeMap<String, Vec<Vec<SqlValue>>> {
         .collect()
 }
 
-fn without_ids(mut answer: Value) -> Value {
+fn as_estimate(mut answer: Value, estimate: &Value) -> Value {
     answer.as_object_mut().unwrap().remove("panel_id");
     for seat in answer["seats"].as_array_mut().unwrap() {
         seat["answer"]
@@ -191,6 +191,7 @@ fn without_ids(mut answer: Value) -> Value {
             .unwrap()
             .remove("decision_id");
     }
+    super::replay_tests::project_resolved_limits(&mut answer, estimate);
     answer
 }
 
@@ -229,7 +230,7 @@ async fn panel_estimate_matches_live_seats_and_changes_no_store_rows() {
     live_params.as_object_mut().unwrap().remove("estimate");
     let (_, live) = route.call("route.select_panel", &live_params).await;
     assert!(live["result"]["panel_id"].is_string(), "{live}");
-    assert_eq!(estimate, without_ids(live["result"].clone()));
+    assert_eq!(estimate, as_estimate(live["result"].clone(), &estimate));
     assert_ne!(
         rows(&harness),
         before,
@@ -265,7 +266,7 @@ async fn panel_estimate_shortfall_preserves_candidate_package_limits() {
     assert_eq!(rows(&harness), before);
     params["estimate"] = json!(false);
     let (_, live) = route.call("route.select_panel", &params).await;
-    assert_eq!(*estimate, without_ids(live["result"].clone()));
+    assert_eq!(*estimate, as_estimate(live["result"].clone(), estimate));
 }
 
 #[tokio::test]
@@ -400,7 +401,10 @@ async fn panel_estimate_retains_project_settings_and_refuses_foreign_stamp() {
         assert_eq!(rows(&harness), before);
         params["estimate"] = json!(false);
         let (_, live) = route.call("route.select_panel", &params).await;
-        assert_eq!(estimate["result"], without_ids(live["result"].clone()));
+        assert_eq!(
+            estimate["result"],
+            as_estimate(live["result"].clone(), &estimate["result"])
+        );
         let scoped = harness
             .bind(reserved("prefrontal"), Some("other-project"))
             .await;

@@ -108,9 +108,10 @@ async fn broca_complete_child_request_reaches_selection() {
         .remove("max_cost_usd");
     let (ty, mixed) = route.call_raw("route.select", &uncapped).await;
     assert_eq!(ty, FrameType::Response);
+    let expected = uncapped_bytes(0, METERED, 128000, 16000);
     assert_eq!(
-        String::from_utf8(mixed).unwrap(),
-        uncapped_bytes(0, METERED, 128000, 16000)
+        super::super::replay_tests::project_recorded_limits(&mixed, expected.as_bytes()),
+        expected.as_bytes(),
     );
     for (id, key, context, output) in [
         (1, UNPRICEABLE[0], 200000, 32000),
@@ -121,9 +122,10 @@ async fn broca_complete_child_request_reaches_selection() {
         harness.edit_config(|config| config["runners"][0]["routes"] = json!([key]));
         let (ty, baseline) = route.call_raw("route.select", &uncapped).await;
         assert_eq!(ty, FrameType::Response, "uncapped {key}");
+        let expected = uncapped_bytes(id, key, context, output);
         assert_eq!(
-            String::from_utf8(baseline).unwrap(),
-            uncapped_bytes(id, key, context, output)
+            super::super::replay_tests::project_recorded_limits(&baseline, expected.as_bytes()),
+            expected.as_bytes(),
         );
     }
     harness.edit_config(|config| {

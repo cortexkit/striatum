@@ -417,13 +417,20 @@ impl Samples {
     }
 
     fn insert(&mut self, name: &str, request: &[u8], reply: &[u8]) {
+        assert!(self
+            .0
+            .insert(format!("{name}.json"), Self::pair(request, reply))
+            .is_none());
+    }
+
+    fn pair(request: &[u8], reply: &[u8]) -> Vec<u8> {
         // Keep the captured bodies verbatim; reserializing would hide wire-order drift.
         let mut pair = b"{\"request\":".to_vec();
         pair.extend_from_slice(request);
         pair.extend_from_slice(b",\"reply\":");
         pair.extend_from_slice(reply);
         pair.push(b'}');
-        assert!(self.0.insert(format!("{name}.json"), pair).is_none());
+        pair
     }
 
     fn verify(self) {
@@ -442,8 +449,21 @@ impl Samples {
                 std::fs::create_dir_all(&directory).unwrap();
                 std::fs::write(&path, bytes).unwrap();
             }
-            assert_eq!(std::fs::read(&path).expect(name), *bytes, "{name}");
-            sums.push_str(&format!("{:x}  {name}\n", Sha256::digest(bytes)));
+            let actual = std::fs::read(&path).expect(name);
+            let projected = if name == "decision-admitted.json" {
+                type Pair<'a> = BTreeMap<&'a str, &'a serde_json::value::RawValue>;
+                let observed: Pair<'_> = serde_json::from_slice(bytes).unwrap();
+                let expected: Pair<'_> = serde_json::from_slice(&actual).unwrap();
+                let reply = crate::routing_v1::replay_tests::project_recorded_limits(
+                    observed["reply"].get().as_bytes(),
+                    expected["reply"].get().as_bytes(),
+                );
+                Self::pair(observed["request"].get().as_bytes(), &reply)
+            } else {
+                bytes.clone()
+            };
+            assert_eq!(actual, projected, "{name}");
+            sums.push_str(&format!("{:x}  {name}\n", Sha256::digest(&actual)));
         }
         let path = directory.join("SHA256SUMS");
         if update {

@@ -200,6 +200,34 @@ async fn daemon_catalog_round_trip_selects_both_colliculus_transcription_engines
 }
 
 #[test]
+fn catalog_engines_accept_video_aspect_ratios_and_audio_but_refuse_bad_ratios() {
+    let video = json!({"kind":"video","provider":"media-vendor","model":"video-test","local":false,
+        "latency_class":"interactive","formats":["video/mp4"],"aspect_ratios":["16:9","9:16"],"audio":true});
+    let mut invalid = video.clone();
+    invalid["aspect_ratios"] = json!(["16:0"]);
+    crate::take_operator_warnings();
+    super::consumers::replace_catalog(&json!([
+        {"module_id":"valid-video-slot","nonce_verified":true,
+            "role_declarations":{"media-provider/v1":{"engines":[video]}}},
+        {"module_id":"invalid-video-slot","nonce_verified":true,
+            "role_declarations":{"media-provider/v1":{"engines":[invalid]}}}
+    ]));
+    let declarations = super::consumers::engine_declarations();
+    assert_eq!(declarations.len(), 1);
+    assert_eq!(declarations["valid-video-slot"].engines.len(), 1);
+    let registered = serde_json::to_value(&declarations["valid-video-slot"].engines[0]).unwrap();
+    assert_eq!(registered["aspect_ratios"], json!(["16:9", "9:16"]));
+    assert_eq!(registered["audio"], true);
+    let warnings = crate::take_operator_warnings();
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert!(warnings[0].contains("invalid-video-slot"), "{warnings:?}");
+    assert!(
+        warnings[0].contains("aspect_ratios_invalid"),
+        "{warnings:?}"
+    );
+}
+
+#[test]
 fn catalog_engines_ignore_slot_extensions_but_report_each_invalid_engine_issue_once() {
     let mut unknown = engine("unknown-field", false);
     unknown["unexpected"] = json!(true);

@@ -26,13 +26,15 @@ fn model_limits_resolve_each_dimension_by_model_and_longest_dotted_prefix() {
             context_source: LimitSource::Rule {
                 key: "p/m",
                 workload: Some("prefrontal.mason"),
-                alfonso: None
+                alfonso: None,
+                scoped_layer: None,
             },
             output_tokens: 20,
             output_source: LimitSource::Rule {
                 key: "p",
                 workload: None,
-                alfonso: None
+                alfonso: None,
+                scoped_layer: None,
             },
         }
     );
@@ -66,7 +68,8 @@ fn model_limits_use_attributed_alfonso_first_and_fall_through_for_missing_values
         LimitSource::Rule {
             key: "p",
             workload: Some("prefrontal.mason"),
-            alfonso: Some("head-a")
+            alfonso: Some("head-a"),
+            scoped_layer: None,
         }
     );
     assert_eq!(attributed.output_tokens, 30);
@@ -75,7 +78,8 @@ fn model_limits_use_attributed_alfonso_first_and_fall_through_for_missing_values
         LimitSource::Rule {
             key: "p/m",
             workload: None,
-            alfonso: None
+            alfonso: None,
+            scoped_layer: None,
         }
     );
     assert_eq!(resolve(Some("head-b")), resolve(None));
@@ -114,7 +118,8 @@ fn model_limits_clamp_to_each_planes_catalog_window_and_output() {
         LimitSource::Rule {
             key: "p/m",
             workload: None,
-            alfonso: None
+            alfonso: None,
+            scoped_layer: None,
         }
     );
     assert_eq!(api_key.output_source, api_key.context_source);
@@ -123,8 +128,13 @@ fn model_limits_clamp_to_each_planes_catalog_window_and_output() {
 #[test]
 fn model_limits_unknown_output_falls_back_unless_a_rule_supplies_it() {
     let empty = ModelLimits::default();
-    for output in [None, Some(500_000), Some(1_050_000)] {
-        let fallback = empty.resolve("p", "m", Some(500_000), output, "consumer", None, None);
+    for (context, output) in [
+        (500_000, None),
+        (500_000, Some(500_000)),
+        (500_000, Some(1_050_000)),
+        (16_384, Some(16_384)),
+    ] {
+        let fallback = empty.resolve("p", "m", Some(context), output, "consumer", None, None);
         assert_eq!(fallback.output_tokens, 32_000);
         assert_eq!(fallback.output_source, LimitSource::Fallback);
     }
@@ -136,10 +146,50 @@ fn model_limits_unknown_output_falls_back_unless_a_rule_supplies_it() {
         LimitSource::Rule {
             key: "p",
             workload: None,
-            alfonso: None
+            alfonso: None,
+            scoped_layer: None,
         }
     );
     let clamped = rules.resolve("p", "m", Some(16_384), Some(20_000), "consumer", None, None);
     assert_eq!(clamped.output_tokens, 16_384);
     assert_eq!(clamped.output_source, LimitSource::Catalog);
+}
+
+#[test]
+fn scoped_limits_keep_each_leafs_layer_and_project_precedes_workspace() {
+    let user = limits(r#"{"p/m":{"context_tokens":80000,"output_tokens":16000}}"#);
+    let scoped = limits(
+        r#"{
+        "p":{"context_tokens":60000},
+        "p/m":{"context_tokens":50000,"workloads":{"work":{"output_tokens":8000}}}
+    }"#,
+    )
+    .scoped(|path| match path {
+        "/model_limits/p/context_tokens" => Some(Layer::Project),
+        "/model_limits/p~1m/context_tokens" | "/model_limits/p~1m/workloads/work/output_tokens" => {
+            Some(Layer::Workspace)
+        }
+        _ => None,
+    });
+    let resolved: WireLimits = user
+        .resolve(
+            "p",
+            "m",
+            Some(100_000),
+            Some(20_000),
+            "work.child",
+            None,
+            Some(&scoped),
+        )
+        .into();
+    assert_eq!(
+        serde_json::to_value(resolved).unwrap(),
+        serde_json::json!({
+            "context_tokens":60_000, "output_tokens":8_000,
+            "source":{
+                "context_tokens":{"from":"rule","level":"project","key":"p"},
+                "output_tokens":{"from":"rule","level":"workspace","key":"p/m","workload":"work"}
+            }
+        })
+    );
 }

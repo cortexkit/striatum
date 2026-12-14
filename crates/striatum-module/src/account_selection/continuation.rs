@@ -1,5 +1,6 @@
 //! Run continuation uses the admission allocator, with the previous selection's boundaries.
 use super::*;
+use crate::routing_v1::resolved_limits::AccountLimits;
 use cortexkit_role_routing::account_continue::{
     ContinueAnswer, ContinueHold, ContinueOffer, ContinueRefusal, ContinueRequest,
 };
@@ -133,9 +134,10 @@ pub(crate) fn continue_account(
     project: Option<&str>,
     ctx: &Ctx<'_>,
 ) -> Result<Value, Refusal> {
-    continue_account_with_call(request, principal, runner, project, ctx, None, None)
+    continue_account_with_call(request, principal, runner, project, ctx, None, None, None)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn continue_account_with_call(
     request: &ContinueRequest,
     principal: &str,
@@ -144,6 +146,7 @@ pub(crate) fn continue_account_with_call(
     ctx: &Ctx<'_>,
     call: Option<call_log::AccountCall>,
     budget: Option<crate::routing_v1::budget::Pass>,
+    limits: Option<&AccountLimits>,
 ) -> Result<Value, Refusal> {
     // Expired offers are released by the command below before it decides
     // (`AccountCommand::release_expired`); this read sends no command.
@@ -390,6 +393,22 @@ pub(crate) fn continue_account_with_call(
     let principal = principal.to_owned();
     let runner = runner.to_owned();
     let project = project.map(str::to_owned);
+    let limits = limits.cloned();
+    let offer_limits =
+        move |previous: &PreviousDecision, classes: Option<&ClassContext>, method: &str| {
+            limits.as_ref().map(|limits| {
+                limits.resolve(
+                    classes,
+                    &previous.provider,
+                    &previous.model,
+                    method,
+                    previous
+                        .selection
+                        .as_ref()
+                        .map(|selection| selection.consumer.as_str()),
+                )
+            })
+        };
     crate::account_writer::execute_with_error(store, striatum_store::AccountCommandKind::Repair, move |tx| {
         let ctx = &ctx;
         let request = &request;
@@ -399,7 +418,24 @@ pub(crate) fn continue_account_with_call(
         tx.release_expired(ctx.now_ms)?;
         tx.release_expired_continuations(ctx.now_ms)?;
         if let Some(first) = tx.continuation(principal, &request.selection_id)? {
-            return Ok(standing(first, request));
+            let mut answer = match standing(first, request) {
+                Ok(answer) => answer,
+                Err(refusal) => return Ok(Err(refusal)),
+            };
+            // If the stored offer has no limits, use its credential to look up
+            // the auth method. The previous decision supplies the model and consumer.
+            if answer["kind"] == "offer" && answer.get("limits").is_none() {
+                if let Some(previous) = &previous {
+                    let classes = ctx.classes.as_ref();
+                    let method = classes.map_or("unknown", |classes| {
+                        classes.method(answer["credential_id"].as_str().unwrap_or_default())
+                    });
+                    if let Some(limits) = offer_limits(previous, classes, method) {
+                        answer["limits"] = json!(limits);
+                    }
+                }
+            }
+            return Ok(Ok(answer));
         }
         let mut reservation = None;
         let answer = (|| -> Result<ContinueAnswer, crate::routing_v1::accounts::AdmissionError> {
@@ -630,7 +666,11 @@ pub(crate) fn continue_account_with_call(
                         tx.bind_continued_account_decision(id,&request.admission_id)?;
                     }
                     reservation=Some((id.to_owned(),params.admission_id.clone(),row.admission_valid_until));
-                    Ok(ContinueAnswer::Offer(ContinueOffer::new(row.credential_id,row.account_id,id,row.admission_valid_until.max(0) as u64)))
+                    let mut offer = ContinueOffer::new(row.credential_id,row.account_id,id,row.admission_valid_until.max(0) as u64);
+                    if let Some(limits) = offer_limits(previous, Some(classes), result["account"]["method"].as_str().unwrap_or(method)) {
+                        offer = offer.with_limits(limits);
+                    }
+                    Ok(ContinueAnswer::Offer(offer))
                 }
                 OpReply::Error {code,detail,..} => {
                     if code == "account_unservable" || code == "no_eligible_account" {
