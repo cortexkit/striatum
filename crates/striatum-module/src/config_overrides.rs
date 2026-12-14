@@ -1518,15 +1518,24 @@ struct RoutingConfigFile {
     quota_model_pools: Vec<QuotaModelPoolConfig>,
     /// Settings for refreshing the model catalog.
     #[serde(default)]
-    #[schemars(title = "Model catalog refresh")]
+    #[schemars(
+        title = "Model catalog refresh",
+        default = "settings_schema::catalog_defaults"
+    )]
     catalog: CatalogSection,
     /// How long to keep routing and account history, and how much scoring detail to keep.
     #[serde(default)]
-    #[schemars(title = "Routing history retention")]
+    #[schemars(
+        title = "Routing history retention",
+        default = "settings_schema::retention_defaults"
+    )]
     retention: RetentionSection,
     /// Default account selection and spending rules, unless a provider overrides them.
     #[serde(default)]
-    #[schemars(title = "Default account settings")]
+    #[schemars(
+        title = "Default account settings",
+        default = "settings_schema::account_defaults"
+    )]
     accounts: DefaultAccountsPolicy,
 }
 
