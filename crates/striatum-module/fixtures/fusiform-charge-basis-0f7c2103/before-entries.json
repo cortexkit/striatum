@@ -1,5 +1,6 @@
 {
   "charge_basis": [],
+  "plan_charge_basis": [],
   "prices": [
     {
       "boundary_at_ms": 1789689600000,

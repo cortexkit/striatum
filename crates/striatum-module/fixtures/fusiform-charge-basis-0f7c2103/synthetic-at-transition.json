@@ -23,6 +23,40 @@
       }
     }
   ],
+  "plan_charge_basis": [
+    {
+      "basis": "subscription_included",
+      "established_at_ms": 1797206400000,
+      "provider_id": "anthropic",
+      "source": {
+        "quote": "Synthetic: usage is included in the plan.",
+        "ref": "https://example.invalid/included"
+      },
+      "tier": "pro"
+    },
+    {
+      "basis": "metered_api",
+      "established_at_ms": 1797206400000,
+      "provider_id": "openai",
+      "review_by_ms": 1802390400000,
+      "source": {
+        "quote": "Synthetic: each token is billed.",
+        "ref": "https://example.invalid/metered"
+      },
+      "tier": "plus",
+      "until_ms": 1797206401000
+    },
+    {
+      "basis": "subscription_included",
+      "established_at_ms": 1797206401000,
+      "provider_id": "openai",
+      "source": {
+        "quote": "Synthetic: usage is included in the plan.",
+        "ref": "https://example.invalid/included"
+      },
+      "tier": "plus"
+    }
+  ],
   "prices": [
     {
       "boundary_at_ms": 1791504000000,

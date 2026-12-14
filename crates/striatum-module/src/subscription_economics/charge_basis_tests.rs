@@ -3,14 +3,15 @@
 //! saying whether usage is `metered_api` or `subscription_included` as a
 //! dated timeline (superseded entries carry `until_ms`; a missing pair means
 //! unknown). Newer replies also carry the value in force at read time on each
-//! plan row; an absent row member means unknown. Routing derives plan values,
-//! speed-tier entitlements, quota pools and concurrency caps from the same
-//! reply but keeps no charge-basis fact, so a reply carrying either member
-//! must decode exactly as it would without it.
+//! plan row (an absent row member means unknown) and a top-level
+//! `plan_charge_basis` timeline per (provider, tier). Routing derives plan
+//! values, speed-tier entitlements, quota pools and concurrency caps from the
+//! same reply but keeps no charge-basis fact, so a reply carrying any of these
+//! members must decode exactly as it would without them.
 //!
 //! This test feeds the four imported samples through routing's real
 //! `plan.prices` publication path and checks that everything routing derives
-//! is identical with and without the member, then repeats the comparison for
+//! is identical with and without the members, then repeats the comparison for
 //! a plan-row member built from the current read. Fixture provenance is in
 //! `fixtures/IMPORTED.md`.
 
@@ -25,13 +26,13 @@ use crate::broca_credentials::BrocaCredentials;
 use crate::fusiform_catalog::PlanConcurrencyCatalog;
 use crate::{service_tiers, InjectedClock};
 
-const CURRENT: &str = include_str!("../../fixtures/fusiform-charge-basis-2e2ea88a/current.json");
+const CURRENT: &str = include_str!("../../fixtures/fusiform-charge-basis-0f7c2103/current.json");
 const BEFORE_ENTRIES: &str =
-    include_str!("../../fixtures/fusiform-charge-basis-2e2ea88a/before-entries.json");
+    include_str!("../../fixtures/fusiform-charge-basis-0f7c2103/before-entries.json");
 const AT_TRANSITION: &str =
-    include_str!("../../fixtures/fusiform-charge-basis-2e2ea88a/synthetic-at-transition.json");
+    include_str!("../../fixtures/fusiform-charge-basis-0f7c2103/synthetic-at-transition.json");
 const BEFORE_TRANSITION: &str =
-    include_str!("../../fixtures/fusiform-charge-basis-2e2ea88a/synthetic-before-transition.json");
+    include_str!("../../fixtures/fusiform-charge-basis-0f7c2103/synthetic-before-transition.json");
 
 // Inside every sample's review window, so per-model speed-tier review dates
 // stay live on both sides of the comparison.
@@ -58,17 +59,18 @@ fn live_wire_decode(label: &str, bytes: &[u8]) -> Value {
     reply
 }
 
-/// Remove the top-level member under test, returning the stripped reply.
+/// Remove the top-level members under test, returning the stripped reply.
 fn without_charge_basis(reply: &Value) -> Value {
     let mut stripped = reply.clone();
-    stripped
+    let object = stripped
         .as_object_mut()
-        .expect("plan.prices reply is an object")
-        .remove("charge_basis");
+        .expect("plan.prices reply is an object");
+    object.remove("charge_basis");
+    object.remove("plan_charge_basis");
     stripped
 }
 
-/// Remove every charge-basis member under test: the top-level timeline and
+/// Remove every charge-basis member under test: the top-level timelines and
 /// any per-row value in force.
 fn without_charge_basis_members(reply: &Value) -> Value {
     let mut stripped = without_charge_basis(reply);
@@ -188,16 +190,20 @@ fn fee_of(prices: &Value, provider: &str, tier: &str) -> Option<f64> {
 fn charge_basis_member_leaves_routing_derivations_unchanged() {
     let _clock = InjectedClock::set(NOW_MS);
     let now = NOW_MS as i64;
-    // Expected top-level `charge_basis` entry counts and plan rows carrying
-    // the value in force: the dated read carries none yet, the transition
-    // read supersedes one entry, and the current read carries the full
-    // production timeline and eleven curated plans.
-    for ((sample, entries, superseded, row_members), label) in [
-        ((CURRENT, 17, false, 11), "current"),
-        ((BEFORE_ENTRIES, 0, false, 0), "before-entries"),
-        ((AT_TRANSITION, 2, true, 1), "synthetic-at-transition"),
+    // Expected top-level `charge_basis` entry counts, `plan_charge_basis`
+    // entry counts and plan rows carrying the value in force: the dated read
+    // carries none yet, the transition reads supersede one entry of each
+    // timeline, and the current read carries the full production timelines
+    // and eleven curated plans.
+    for ((sample, entries, superseded, plan_entries, plan_superseded, row_members), label) in [
+        ((CURRENT, 17, false, 11, false, 11), "current"),
+        ((BEFORE_ENTRIES, 0, false, 0, false, 0), "before-entries"),
         (
-            (BEFORE_TRANSITION, 1, false, 1),
+            (AT_TRANSITION, 2, true, 3, true, 1),
+            "synthetic-at-transition",
+        ),
+        (
+            (BEFORE_TRANSITION, 1, false, 2, false, 1),
             "synthetic-before-transition",
         ),
     ] {
@@ -216,6 +222,22 @@ fn charge_basis_member_leaves_routing_derivations_unchanged() {
                 .is_some_and(|entries| entries.iter().any(|entry| entry.get("until_ms").is_some())),
             superseded,
             "{label}: superseded charge_basis entries differ from the recorded timeline"
+        );
+
+        let plan_charge_basis = full
+            .get("plan_charge_basis")
+            .unwrap_or_else(|| panic!("{label}: sample must carry plan_charge_basis"));
+        assert_eq!(
+            plan_charge_basis.as_array().map(Vec::len),
+            Some(plan_entries),
+            "{label}: sample must carry its plan_charge_basis timeline or the test proves nothing"
+        );
+        assert_eq!(
+            plan_charge_basis
+                .as_array()
+                .is_some_and(|entries| entries.iter().any(|entry| entry.get("until_ms").is_some())),
+            plan_superseded,
+            "{label}: superseded plan_charge_basis entries differ from the recorded timeline"
         );
 
         assert_eq!(

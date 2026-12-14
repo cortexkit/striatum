@@ -193,6 +193,136 @@
       }
     }
   ],
+  "plan_charge_basis": [
+    {
+      "basis": "subscription_included",
+      "established_at_ms": 1797206400000,
+      "provider_id": "anthropic",
+      "review_by_ms": 1802390400000,
+      "source": {
+        "note": "Ultra is the current name of the Max 20x tier.",
+        "quote": "With Pro, Max, and Ultra plans, you now have access to both Claude on the web, desktop, and mobile apps and Claude Code in your terminal with one unified subscription.",
+        "ref": "https://support.claude.com/en/articles/11145838-use-claude-code-with-your-pro-max-or-ultra-plan"
+      },
+      "tier": "max_20x"
+    },
+    {
+      "basis": "subscription_included",
+      "established_at_ms": 1797206400000,
+      "provider_id": "anthropic",
+      "review_by_ms": 1802390400000,
+      "source": {
+        "note": "Max is the current name of the Max 5x tier.",
+        "quote": "With Pro, Max, and Ultra plans, you now have access to both Claude on the web, desktop, and mobile apps and Claude Code in your terminal with one unified subscription.",
+        "ref": "https://support.claude.com/en/articles/11145838-use-claude-code-with-your-pro-max-or-ultra-plan"
+      },
+      "tier": "max_5x"
+    },
+    {
+      "basis": "subscription_included",
+      "established_at_ms": 1797206400000,
+      "provider_id": "anthropic",
+      "review_by_ms": 1802390400000,
+      "source": {
+        "quote": "With Pro, Max, and Ultra plans, you now have access to both Claude on the web, desktop, and mobile apps and Claude Code in your terminal with one unified subscription.",
+        "ref": "https://support.claude.com/en/articles/11145838-use-claude-code-with-your-pro-max-or-ultra-plan"
+      },
+      "tier": "pro"
+    },
+    {
+      "basis": "subscription_included",
+      "established_at_ms": 1797206400000,
+      "provider_id": "google",
+      "review_by_ms": 1802390400000,
+      "source": {
+        "note": "Google attributes this allowance to the $100/month AI Ultra tier. It does not cover calls billed to a separate Gemini API key.",
+        "quote": "a 5X higher usage limit in the Gemini app and Google Antigravity than our Pro plan",
+        "ref": "https://blog.google/products-and-platforms/products/google-one/google-ai-subscriptions/"
+      },
+      "tier": "ultra_5x"
+    },
+    {
+      "basis": "subscription_included",
+      "established_at_ms": 1797206400000,
+      "provider_id": "meta",
+      "review_by_ms": 1802390400000,
+      "source": {
+        "note": "The Power Usage ($50/month) listing includes this allowance. Separately purchased API keys are pay-as-you-go.",
+        "quote": "20x more usage than the Everyday Usage plan",
+        "ref": "https://dev.meta.ai/help/subscriptions/what-is-a-muse-code-subscription"
+      },
+      "tier": "power_usage"
+    },
+    {
+      "basis": "subscription_included",
+      "established_at_ms": 1797206400000,
+      "provider_id": "openai",
+      "review_by_ms": 1802390400000,
+      "source": {
+        "note": "Applies to the included usage on ChatGPT Plus, not optional overage.",
+        "quote": "Codex is included across ChatGPT plans, including Free and Go.",
+        "ref": "https://help.openai.com/en/articles/11369540-using-codex-with-your-chatgpt-plan"
+      },
+      "tier": "plus"
+    },
+    {
+      "basis": "subscription_included",
+      "established_at_ms": 1797206400000,
+      "provider_id": "openai",
+      "review_by_ms": 1802390400000,
+      "source": {
+        "quote": "Pro 100 and Pro 500 now include twice their previous Work and Codex allowance",
+        "ref": "https://help.openai.com/en/articles/9793128-about-chatgpt-pro-tiers"
+      },
+      "tier": "pro_100"
+    },
+    {
+      "basis": "subscription_included",
+      "established_at_ms": 1797206400000,
+      "provider_id": "openai",
+      "review_by_ms": 1802390400000,
+      "source": {
+        "quote": "Pro 200 includes more usage than Pro 100. Pro 500 offers the highest included usage of the three plans.",
+        "ref": "https://help.openai.com/en/articles/9793128-about-chatgpt-pro-tiers"
+      },
+      "tier": "pro_200"
+    },
+    {
+      "basis": "subscription_included",
+      "established_at_ms": 1797206400000,
+      "provider_id": "openai",
+      "review_by_ms": 1802390400000,
+      "source": {
+        "quote": "Pro 100 and Pro 500 now include twice their previous Work and Codex allowance",
+        "ref": "https://help.openai.com/en/articles/9793128-about-chatgpt-pro-tiers"
+      },
+      "tier": "pro_500"
+    },
+    {
+      "basis": "subscription_included",
+      "established_at_ms": 1797206400000,
+      "provider_id": "opencode-go",
+      "review_by_ms": 1802390400000,
+      "source": {
+        "note": "OpenCode Go can fall back to a separately funded pay-as-you-go balance if enabled.",
+        "quote": "The paid models you use on Go share one allowance",
+        "ref": "https://opencode.ai/v2/docs/console/go/"
+      },
+      "tier": "go"
+    },
+    {
+      "basis": "subscription_included",
+      "established_at_ms": 1797206400000,
+      "provider_id": "xai",
+      "review_by_ms": 1802390400000,
+      "source": {
+        "note": "The 4x column is Included usage. The shared allowance covers first-party Grok usage, not third-party models or separately purchased credits.",
+        "quote": "Premium | $30/mo | $300/yr ($25/mo) | 4x",
+        "ref": "https://docs.x.ai/x-subscription/pricing"
+      },
+      "tier": "premium"
+    }
+  ],
   "prices": [
     {
       "boundary_at_ms": 1789689600000,
@@ -717,7 +847,7 @@
       "source_ref": "https://github.com/cortexkit/antigravity-auth/blob/6616c84d/packages/core/src/quota-manager.ts#L655-L668 (bucket ids to pools), https://github.com/cortexkit/antigravity-auth/blob/6616c84d/packages/core/src/model-registry.ts#L612-L642 (getQuotaGroupForModel), https://github.com/cortexkit/antigravity-auth/blob/6616c84d/packages/core/src/__fixtures__/quota/pro-ruqs.json (Google's quota summary groups)"
     }
   ],
-  "resolved_at_ms": 1797246853669,
+  "resolved_at_ms": 1797253369534,
   "service_tier_models": [
     {
       "credit_rate": {
