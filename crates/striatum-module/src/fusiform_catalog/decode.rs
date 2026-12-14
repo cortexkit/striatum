@@ -133,6 +133,7 @@ struct ModelRow {
     media_grade: MediaGrade,
     video: Option<VideoFacts>,
     media_rates: BTreeMap<String, MediaRate>,
+    media_choice_facts: Option<Arc<MediaChoiceFacts>>,
     audio: Option<AudioInputPrice>,
     kind: Option<String>,
     wire_api: bool,
@@ -157,6 +158,10 @@ impl ModelRow {
             None => Err("key is not provider/model".to_string()),
         };
         let readable = decoded.is_ok();
+        let media_choice_facts = decoded
+            .as_ref()
+            .ok()
+            .and_then(|row| MediaChoiceFacts::decode(entry, row.fact.model_type.as_deref()));
         Self {
             decoded,
             decommissioned: (entry.get("quality.decommissioned").and_then(Value::as_bool)
@@ -186,6 +191,7 @@ impl ModelRow {
                 BTreeMap::new()
             },
             audio: readable.then(|| AudioInputPrice::decode(key, entry)),
+            media_choice_facts,
             kind: readable
                 .then(|| {
                     entry
@@ -308,6 +314,7 @@ impl CatalogPage {
             media_grades: BTreeMap::new(),
             local_grades: Default::default(),
             media_rates: BTreeMap::new(),
+            media_choice_facts: BTreeMap::new(),
             video_facts: BTreeMap::new(),
             quality_scores: self.quality_scores,
             grades: BTreeMap::new(),
@@ -347,6 +354,9 @@ impl CatalogPage {
                         snapshot.input_modalities.insert(key.clone(), modalities);
                     }
                     snapshot.media_rates.insert(key.clone(), row.media_rates);
+                    if let Some(fields) = row.media_choice_facts {
+                        snapshot.media_choice_facts.insert(key.clone(), fields);
+                    }
                     if let Some(audio) = row.audio {
                         snapshot.audio_input_prices.insert(key.clone(), audio);
                     }

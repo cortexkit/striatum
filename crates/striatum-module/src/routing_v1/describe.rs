@@ -28,6 +28,7 @@ pub(super) const CAPABILITIES: &[&str] = &[
     "select_panel",
     cortexkit_role_routing::capabilities::SELECT_PANEL_ESTIMATE,
     "consumer_models",
+    "media_choices",
     "explain",
     "budget_quote",
     "account_status",

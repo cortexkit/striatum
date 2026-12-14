@@ -30,7 +30,7 @@ impl<'a> Capture<'a> {
         self.0[case].response.unwrap().get().as_bytes()
     }
 
-    fn media_replies(&self) -> impl Iterator<Item = &'a [u8]> + '_ {
+    pub(crate) fn media_replies(&self) -> impl Iterator<Item = &'a [u8]> + '_ {
         self.0
             .keys()
             // The search case is a group of exchanges, not one media reply.
