@@ -420,6 +420,27 @@ both members). Source:
 | `plan-names-v1/all-providers.json` | `6c31b37a15d7e2bff4be40449ee494f305d7b75d7ece4f474b45bb76c790be88` |
 | `plan-names-v1/anthropic.json` | `c66fbb9d26739f31e773fec6172be4d08a3e7e1bdec3392d47ebcf3f63c7fd4b` |
 
+## Fusiform charge-basis reader check
+
+`fusiform-charge-basis-834d4bf8/` copies four `plan.prices` replies byte for
+byte from the Fusiform charge-basis reader samples at commit `834d4bf8`
+(`fusiform-protocol` 0.100.0): the unfiltered current read with production
+charge-basis curation, the unfiltered dated read one millisecond before the
+first production charge-basis entry, and two provider-filtered synthetic reads
+around a value change (the at-transition read ends the old value at the new
+one's start and carries `review_by_ms`; the before-transition read carries
+neither the successor nor the older entry's `until_ms`). Source:
+`.cortexkit/internal-docs/research/charge-basis-samples/`. The supplied
+`SHA256SUMS` was verified before import (manifest SHA-256
+`8a996b330bba97092faa7032d8c5b7911bd14fa5ad35b54c964797c87a269f4f`).
+
+| Imported path | SHA-256 |
+| --- | --- |
+| `fusiform-charge-basis-834d4bf8/current.json` | `2a8dd757102cda1d76618f4f484afbf173596d9144fdbdba7635c9528e3a2bd0` |
+| `fusiform-charge-basis-834d4bf8/before-entries.json` | `597aa1518f337a62c6d2191070d3ac2393bb9ed7b3ab436a50461ccfcfb29e7a` |
+| `fusiform-charge-basis-834d4bf8/synthetic-at-transition.json` | `565862b8ee33c1c619494d3c808420c75cfe69b7cefa09fca3c9796fc51d655a` |
+| `fusiform-charge-basis-834d4bf8/synthetic-before-transition.json` | `1d3099b9bddbaf87721a484ea3fef9b278fb4dcaff81ca11bbb947f0b8e196ac` |
+
 ## Fusiform document-budget reader check
 
 `document-budget-v1/` copies three single-model `catalog.get` replies byte for
