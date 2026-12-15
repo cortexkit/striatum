@@ -997,6 +997,10 @@ fn apply_confirmation(
 ) -> RouteStateResult<()> {
     match confirm_exhaustion(observation) {
         ConfirmationOutcome::Confirmed { mut fence } => {
+            let reported_limit = matches!(
+                observation.kind,
+                ObservationKind::BrocaLimitExhausted { .. }
+            );
             let limit_window = match &observation.kind {
                 ObservationKind::BrocaLimitExhausted { limit_window, .. } => limit_window
                     .as_deref()
@@ -1016,16 +1020,14 @@ fn apply_confirmation(
             }
             let mut prior = fence.clone();
             prior.observed_at_ms = i64::MIN;
-            if matches!(
-                observation.kind,
-                ObservationKind::BrocaLimitExhausted { .. }
-            ) && block_end(
-                &prior,
-                latest_reading,
-                ctx.now_ms,
-                &ctx.provider_policy(&admission.provider),
-            )
-            .is_some()
+            if reported_limit
+                && block_end(
+                    &prior,
+                    latest_reading,
+                    ctx.now_ms,
+                    &ctx.provider_policy(&admission.provider),
+                )
+                .is_some()
             {
                 tx.record_non_quota_route_fence(
                     &striatum_store::AccountRouteFence {
@@ -1055,12 +1057,7 @@ fn apply_confirmation(
                     .push(json!({"effect":"fence","fence_id":new_id("acf"),"fence":wire(&fence)}));
                 return Ok(());
             }
-            if fence.pool.is_none()
-                && matches!(
-                    observation.kind,
-                    ObservationKind::BrocaLimitExhausted { .. }
-                )
-            {
+            if fence.pool.is_none() && reported_limit {
                 let model_pools = ctx
                     .classes
                     .as_ref()
@@ -1080,18 +1077,39 @@ fn apply_confirmation(
                 // every pool the account's latest fresh reading reported.
                 fence.recovery_set = recovery_set_from(latest_reading, ctx.now_ms, &ctx.policy);
             }
-            let fence_id = new_id("acf");
+            let prior_blocks = if reported_limit {
+                merge_limit_evidence(tx, &admission.provider, &mut fence, ctx.now_ms)?
+            } else {
+                Vec::new()
+            };
             let mut evidence = wire(&fence);
             if let Some(window) = limit_window {
                 evidence["limit_window"] = json!(window);
             }
+            let evidence = evidence.to_string();
+            // Equivalent reports keep the existing recheck schedule and claim.
+            // A changed block replaces its old origins so a stale claim cannot
+            // complete against new evidence. Observation records stay intact.
+            let unchanged = prior_blocks.iter().find(|row| {
+                row.evidence.fence_json == evidence && row.recovery_set == fence.recovery_set
+            });
+            for row in &prior_blocks {
+                if unchanged.is_none_or(|kept| kept.evidence.fence_id != row.evidence.fence_id) {
+                    tx.clear_held_fence(&row.evidence, ctx.now_ms, "quota_evidence_updated")?;
+                }
+            }
+            if unchanged.is_some() {
+                return Ok(());
+            }
+
+            let fence_id = new_id("acf");
             tx.insert_pool_fence(&AccountPoolFenceRow {
                 evidence: AccountFenceRow {
                     fence_id: fence_id.clone(),
                     provider: admission.provider.clone(),
                     account_id: fence.account_id.clone(),
                     scope_json: wire(&fence.pool).to_string(),
-                    fence_json: evidence.to_string(),
+                    fence_json: evidence,
                     source: wire_str(&fence.source),
                     observed_at: fence.observed_at_ms,
                     principal: principal.to_string(),
@@ -1109,6 +1127,48 @@ fn apply_confirmation(
         other => effects.push(json!({ "effect": "not_confirmed", "evaluation": wire(&other) })),
     }
     Ok(())
+}
+
+fn merge_limit_evidence(
+    tx: &crate::account_state::AccountCommand<'_>,
+    provider: &str,
+    fence: &mut Fence,
+    now: i64,
+) -> RouteStateResult<Vec<AccountPoolFenceRow>> {
+    let rows: Vec<_> = tx
+        .active_pool_fences(provider)?
+        .into_iter()
+        .filter(|row| {
+            // Credential-conversion holds have their own recovery lifecycle.
+            row.evidence.observation_id.is_some()
+                && row.evidence.account_id == fence.account_id
+                && row.pool_key == fence.pool
+        })
+        .collect();
+
+    // A provider can correct its reset in either direction. At equal evidence
+    // times, keep the later reset, and do not trade a still-future reset for a
+    // missing one. An older report must not make an older reading heal the block.
+    let mut reset = fence.reset.at_ms().map(|at| (fence.observed_at_ms, at));
+    for row in &rows {
+        if let Ok(prior) = serde_json::from_str::<StoredBlockEvidence>(&row.evidence.fence_json) {
+            let observed = prior.observed_at_ms.min(row.evidence.created_at);
+            if let Some(at) = prior.reset.at_ms().filter(|at| *at > now) {
+                reset = reset.max(Some((observed, at)));
+            }
+            fence.observed_at_ms = fence.observed_at_ms.max(observed);
+        }
+        for key in &row.recovery_set {
+            if !fence.recovery_set.contains(key) {
+                fence.recovery_set.push(key.clone());
+            }
+        }
+    }
+    if let Some((_, at)) = reset {
+        fence.reset = ResetTime::At(at);
+        fence.retry_hint_ms = None;
+    }
+    Ok(rows)
 }
 
 // ---------------------------------------------------------------------------
