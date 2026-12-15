@@ -219,8 +219,10 @@ fn ended_provider_resets<'a>(
             resets.insert(key);
         }
     }
-    // A retry hint cannot end a block on its own. Only retire the copy of the
-    // same refusal whose hint repeats the reset proved by its companion.
+    // A retry hint cannot end a block on its own. A block with no stated reset
+    // ends only when it is the other row of the same refusal (same account,
+    // pool, admission, time and source) and its hint equals the reset that
+    // refusal's dated row just proved passed.
     for (row, fence) in rows {
         if fence.reset == ResetTime::Missing
             && fence
