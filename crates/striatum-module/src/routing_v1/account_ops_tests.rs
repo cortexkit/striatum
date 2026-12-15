@@ -13,6 +13,7 @@ mod fork_tests;
 mod session_continue_tests;
 mod shadow_lines_tests;
 mod sticky_full_tests;
+mod thalamus_chatgpt_usage_limit_tests;
 
 const NOW: u64 = 1_800_000_000_000;
 
