@@ -143,3 +143,5 @@ fn fresh(list: &List, now: i64) -> bool {
 mod tests;
 #[cfg(test)]
 mod thalamus_antigravity_tests;
+#[cfg(test)]
+mod thalamus_antigravity_v2_tests;
