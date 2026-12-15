@@ -357,6 +357,21 @@ The supplied `SHA256SUMS` was verified before import (manifest SHA-256
 | `thalamus-antigravity-surfaces-v1/routing-hello-runner.json` | `75a41ab4333d9e656864cbfec69965fc5cc4f6c14534122712eb97294ab324f3` |
 | `thalamus-antigravity-surfaces-v1/role-describe-opencode2.json` | `0044e552b46eabc9c85b7768df66fe8fd24846777242632580fcf8e656059f98` |
 
+## Thalamus Antigravity runner surfaces v2
+
+`thalamus-antigravity-surfaces-v2/routing-hello-runner.json` copies the shipping
+HELLO runner entry byte for byte from
+`.cortexkit/internal-docs/contract-ref/thalamus-antigravity/surfaces-v2/`, where
+Antigravity now declares `plans`, `submit_tool`, and `final_text` before
+settings are known. The settings and OpenCode-only `role.describe` bodies are
+unchanged and remain in v1. The supplied `SHA256SUMS` was verified before
+import (manifest SHA-256
+`7fcba4a1b6c5ddd5ec49aa8a1a75ac0a6fe240572d9258d2e0e665a09104d1cb`).
+
+| Imported path | SHA-256 |
+| --- | --- |
+| `thalamus-antigravity-surfaces-v2/routing-hello-runner.json` | `0a0d2575adbb71324ff56c3d0ef644477eb753ae1468799073d59fce241b85f0` |
+
 ## Thalamus per-harness `role.describe` bodies
 
 `thalamus-describe-530d6c9f9/` copies Thalamus's pinned describe fixtures from
