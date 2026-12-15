@@ -42,6 +42,10 @@ How to choose among available accounts: `sticky`, `round_robin`, `hybrid`, or `o
 
 Wait this long before retrying an account whose reset time is unknown. Use seconds (`s`), minutes (`m`), or hours (`h`).
 
+## accounts.weekly_reserve_percent
+
+Share of each weekly quota that no request may use, from 0 to 100 percent. Default: `1`. Set to `0` to use all quota that the provider still reports as available.
+
 ## catalog
 
 Settings for refreshing the model catalog.
@@ -323,6 +327,10 @@ Routing and account settings by provider ID.
 ## providers.*.accounts.metered_fallback
 
 Allow this provider to use a pay-per-token account when its subscription accounts are unavailable. Set this only per provider; there is no global setting. Default: `false`.
+
+## providers.*.accounts.weekly_reserve_percent
+
+This provider's weekly quota reserve, from 0 to 100 percent. Omit it to use `accounts.weekly_reserve_percent`. This is separate from the provider's `keep_free_percent` for operator-facing sessions.
 
 ## quota_model_pools
 

@@ -139,11 +139,13 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use startup_settings::{check_config_at, ModuleConfig};
 use striatum_core::launch_policy::resolve_routing_policy_with_catalog_targets;
-use striatum_core::model_facts::{Confidence, ModelScores, RoutePricing, ScoreProvenance};
+#[cfg(test)]
+use striatum_core::model_facts::RoutePricing;
+use striatum_core::model_facts::{Confidence, ModelScores, ScoreProvenance};
 use striatum_core::model_router::{
     ModelRouteStateSnapshot, NoRouteError, RequiredCapabilities, SelectedModelRoute,
 };
-use striatum_core::quota::{merge_quota_overlay, ProviderUsage};
+use striatum_core::quota::ProviderUsage;
 use striatum_core::route_state_store::FactSource;
 use striatum_core::routing_config::ANCHOR_VERSION;
 use striatum_core::{

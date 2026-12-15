@@ -446,7 +446,7 @@ fn schema_pins_field_metadata_and_omission() {
         ("OverqualificationSection", "/base /doubling /threshold"),
         ("PanelPolicies", "/audit /design_review /diagnose /evaluate /explain /lab /spec"),
         ("PanelPolicy", "/extra_by /floor"),
-        ("ProviderAccountsPolicy", "/floors /floors/* /hold_when_reset_within /max_hold /order /order/* /ordered /paid_credits /soft_quota_remaining_percent /strategy /unknown_reset_retry"),
+        ("ProviderAccountsPolicy", "/floors /floors/* /hold_when_reset_within /max_hold /order /order/* /ordered /paid_credits /soft_quota_remaining_percent /strategy /unknown_reset_retry /weekly_reserve_percent"),
         ("ProviderPolicy", "/models /models/* /not_for /not_for/* /only_for /only_for/* /pin_only /pin_only_for /pin_only_for/* /service_tier /subscription /subscription_multiplier"),
         ("RunnerPolicy", "/harness /routes /routes/* /tool_capabilities/*"),
         ("SynthesizerPin", "/variant"),
@@ -569,6 +569,32 @@ fn schema_publishes_titled_account_choices_and_inheriting_overrides() {
         );
     }
     assert_eq!(provider["metered_fallback"]["default"], false);
+}
+
+#[test]
+fn weekly_reserve_schema_is_live_expert_user_only_and_bounded() {
+    use serde_json::{json, Value};
+
+    let schema: Value = serde_json::from_str(&super::routing_config_schema()).unwrap();
+    let field = |policy: &str| &schema["$defs"][policy]["properties"]["weekly_reserve_percent"];
+    let global = field("DefaultAccountsPolicy");
+    let provider = field("ProviderAccountsPolicy");
+    for node in [global, provider] {
+        assert_eq!(node["type"], "number");
+        assert_eq!(node["minimum"].as_f64(), Some(0.0));
+        assert_eq!(node["maximum"].as_f64(), Some(100.0));
+        assert_eq!(node["x-ck-apply"], "live");
+        assert_eq!(node["x-ck-layers"], json!(["user"]));
+        assert!(node["description"].as_str().unwrap().len() < 120);
+    }
+    assert_eq!(global["default"].as_f64(), Some(1.0));
+    assert_eq!(global["x-ck-level"], "expert");
+    assert!(provider.get("default").is_none());
+    assert!(provider.get("x-ck-level").is_none());
+    assert_eq!(
+        provider["x-ck-inherits"],
+        "/accounts/weekly_reserve_percent"
+    );
 }
 
 #[test]

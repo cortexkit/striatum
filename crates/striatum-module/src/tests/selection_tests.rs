@@ -92,8 +92,8 @@ fn prepared_inputs_price_and_reserve_every_candidate_on_the_held_configuration()
     assert!(!Arc::ptr_eq(&held, &published));
 
     let quota = Arc::new(Mutex::new(QuotaCache::default()));
-    let judged = |pricing: &RoutePricing| {
-        let prepared = prepare_selection_inputs(&quota, &store, pricing, &[]).unwrap();
+    let judged = |config: &config_overrides::LiveConfig| {
+        let prepared = prepare_selection_inputs(&quota, &store, config).unwrap();
         let a = prepared
             .facts
             .iter()
@@ -107,8 +107,8 @@ fn prepared_inputs_price_and_reserve_every_candidate_on_the_held_configuration()
             .keep_free_percent;
         (a.speed_multiplier, a.scores.speed, reserve)
     };
-    assert_eq!(judged(held.pricing()), (Some(0.5), 45.0, 20.0));
-    assert_eq!(judged(published.pricing()), (Some(2.0), 180.0, 0.0));
+    assert_eq!(judged(&held), (Some(0.5), 45.0, 20.0));
+    assert_eq!(judged(&published), (Some(2.0), 180.0, 0.0));
 }
 
 #[test]
@@ -156,8 +156,7 @@ fn prepare_selection_inputs_preserves_the_catalog_observed_speed_overlay() {
     let prepared = prepare_selection_inputs(
         &Arc::new(Mutex::new(QuotaCache::default())),
         &store,
-        &RoutePricing::default(),
-        &[],
+        &config_overrides::LiveConfig::default(),
     )
     .unwrap();
     let actual = prepared

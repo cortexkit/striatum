@@ -453,6 +453,9 @@ pub struct DefaultAccountsPolicy {
     /// Minimum remaining quota for individual quota pools.
     #[schemars(title = "Minimum quotas by pool")]
     pub floors: Option<Vec<AccountPoolFloor>>,
+    /// Share of each weekly quota no request may use, 0 to 100 percent.
+    #[schemars(title = "Weekly quota always kept free (%)", range(min = 0, max = 100))]
+    pub weekly_reserve_percent: Option<f64>,
     /// Set the longest time a request may wait for an account.
     #[schemars(title = "Maximum wait for an account")]
     pub max_hold: Option<AccountDuration>,
