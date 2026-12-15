@@ -834,6 +834,7 @@ pub(super) fn pool_recovery_reset(
                                         family,
                                         request_pool(None, &account.routing_provider, model)
                                             .as_deref(),
+                                        &policy.model_pools,
                                     )
                             })
                             .collect();

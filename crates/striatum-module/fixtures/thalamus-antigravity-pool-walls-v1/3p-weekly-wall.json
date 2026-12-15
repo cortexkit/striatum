@@ -1,0 +1,9 @@
+{
+  "admission_id": "96c6afec-8b9c-44f8-92de-e551ef245973",
+  "event_id": "96c6afec-8b9c-44f8-92de-e551ef245973:2:account_limit_exhausted",
+  "kind": "account_limit_exhausted",
+  "limit_window": "seven_day",
+  "pool": "3p-weekly",
+  "resets_at_ms": 1797718500000,
+  "resets_at_source": "body"
+}

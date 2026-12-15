@@ -52,6 +52,7 @@ fn old_applies(
                                 .allocator_policy_ref(provider)
                                 .family_for_model(model),
                             request_pool(None, provider, model).as_deref(),
+                            c.config.quota_model_pools_ref(),
                         )
                 })
             }))
