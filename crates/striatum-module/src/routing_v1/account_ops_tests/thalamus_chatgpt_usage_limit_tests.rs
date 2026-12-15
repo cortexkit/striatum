@@ -96,6 +96,9 @@ async fn setup(with_spare: bool) -> (Arc<Harness>, Route, Route) {
                     serves: vec!["openai".into()],
                     credential_type: "oauth".into(),
                     auth_method: Some("chatgpt".into()),
+                    refresh_adapter: Some("codex".into()),
+                    record_version: 1,
+                    operations: vec!["list".into()],
                     ..Default::default()
                 })
                 .collect(),
@@ -329,4 +332,162 @@ async fn chatgpt_weekly_plugin_and_relay_reports_leave_one_block() {
         "{repeated}"
     );
     assert_single_weekly_block(&harness);
+}
+
+async fn report_limit(runner: &Route, event_id: &str, observed_at: u64, reset: Option<i64>) {
+    let mut request = json!({"kind":"account_limit_exhausted", "event_id":event_id,
+        "admission_id":ADMISSION, "limit_window":"seven_day", "observed_at_ms":observed_at});
+    if let Some(reset) = reset {
+        request["resets_at_ms"] = json!(reset);
+        request["resets_at_source"] = json!("body");
+    }
+    let reply = result(runner.call("route.account_observe", &request).await);
+    assert_eq!(reply["observation"]["bound"], true, "{reply}");
+    assert_eq!(reply["observation"]["duplicate"], false, "{reply}");
+}
+
+fn active_resets(harness: &Harness) -> Vec<Option<i64>> {
+    harness
+        .store()
+        .account_read(|tx| tx.active_pool_fences("openai"))
+        .unwrap()
+        .iter()
+        .map(|row| {
+            serde_json::from_str::<Fence>(&row.evidence.fence_json)
+                .unwrap()
+                .reset
+                .at_ms()
+        })
+        .collect()
+}
+
+async fn admit_only_login(runner: &Route, id: &str) -> (FrameType, Value) {
+    let mut request = account_request(MODELS[0], id, id);
+    request["candidates"] = json!({"view_digest":"only-login", "accounts":[
+        {"account_id":EXHAUSTED.0,"credential_id":EXHAUSTED.1}
+    ]});
+    runner.call("route.account_for", &request).await
+}
+
+#[tokio::test]
+async fn chatgpt_weekly_newer_earlier_reset_replaces_the_old_block_and_heals() {
+    let _clock = crate::InjectedClock::set(NOW);
+    let (harness, runner, consumer) = setup(false).await;
+    start(&runner).await;
+    let status_request = json!({"provider":"openai", "account_id":EXHAUSTED.0});
+    let status_before = result(consumer.call("route.account_status", &status_request).await);
+
+    observe_limit(&runner).await;
+    report_limit(&runner, "same-reset", NOW, Some(RESET)).await;
+    let evidence =
+        crate::diagnostics_findings::Evidence::gather(harness.store(), NOW as i64, 60_000).unwrap();
+    let findings = crate::diagnostics_findings::report(&evidence, NOW as i64, 60_000);
+    let weekly_findings = findings["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|finding| finding["key"] == "pool_block:openai/a/10080m/every_model")
+        .count();
+    let status_during = result(consumer.call("route.account_status", &status_request).await);
+    let duplicate_refusal = admit_only_login(&runner, "same-reset-refusal").await;
+
+    let _later = crate::InjectedClock::set(NOW + 1_000);
+    let earlier = NOW as i64 + 30_000;
+    report_limit(&runner, "earlier-reset", NOW + 1_000, Some(earlier)).await;
+    let replaced_resets = active_resets(&harness);
+    let earlier_refusal = admit_only_login(&runner, "earlier-reset-refusal").await;
+
+    let _due = crate::InjectedClock::set(earlier as u64 + 1);
+    let at_reset = admit_only_login(&runner, "reset-probe").await;
+    let tried_resets = active_resets(&harness);
+
+    let fresh = earlier + 2_000;
+    let _fresh = crate::InjectedClock::set(fresh as u64);
+    let quota = {
+        let mut state = crate::ACCOUNT_QUOTA.get().unwrap().lock().unwrap();
+        crate::account_quota::apply_roster_listing(
+            &mut state,
+            &ScopedCredentialListing {
+                view: "chatgpt-sign-ins".into(),
+                credentials: harness
+                    .credentials()
+                    .lock()
+                    .unwrap()
+                    .listed_credentials()
+                    .to_vec(),
+                ..Default::default()
+            },
+            fresh,
+        );
+        crate::account_quota::apply_provider_reply(
+            &mut state,
+            "codex",
+            &serde_json::to_vec(&json!({"result":[{
+                "provider":"codex", "apiProvider":"openai", "account":EXHAUSTED.0,
+                "source":"vault", "fetchedAt":crate::account_selection::rfc3339(fresh),
+                "usage":{"primary":{"usedPercent":0.0, "windowMinutes":10080,
+                    "resetsAt":crate::account_selection::rfc3339(fresh + 604_800_000)}}
+            }]}))
+            .unwrap(),
+            fresh,
+        )
+        .unwrap();
+        state.clone()
+    };
+    crate::account_selection::block_recovery::refresh_all_blocks(
+        harness.store(),
+        &quota,
+        &harness.operator_config(),
+        fresh,
+    )
+    .unwrap();
+    let healed_resets = active_resets(&harness);
+    let recovered = admit_only_login(&runner, "admission-after-fresh-reading").await;
+
+    assert_eq!(replaced_resets, [Some(earlier)]);
+    assert_eq!(weekly_findings, 1);
+    assert_eq!(status_before, status_during);
+    assert_eq!(earlier_refusal.0, FrameType::Error, "{}", earlier_refusal.1);
+    assert_eq!(
+        duplicate_refusal.0,
+        FrameType::Error,
+        "{}",
+        duplicate_refusal.1
+    );
+    assert_eq!(duplicate_refusal.1["code"], "account_pool_exhausted");
+    assert_eq!(
+        duplicate_refusal.1["detail"]["exclusions"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(result(at_reset)["reason"]["code"], "credential_fence_probe");
+    assert_eq!(tried_resets, [Some(earlier)]);
+    assert!(healed_resets.is_empty(), "{healed_resets:?}");
+    assert_login(&result(recovered)["account"], EXHAUSTED);
+}
+
+#[tokio::test]
+async fn chatgpt_weekly_older_or_resetless_report_preserves_the_future_reset() {
+    let _clock = crate::InjectedClock::set(NOW);
+    let (harness, runner, _) = setup(false).await;
+    start(&runner).await;
+    observe_limit(&runner).await;
+    report_limit(&runner, "same-time-earlier-reset", NOW, Some(RESET - 1_000)).await;
+    assert_single_weekly_block(&harness);
+
+    let _later = crate::InjectedClock::set(NOW + 1_000);
+    report_limit(&runner, "older-reset", NOW - 1, Some(RESET + 1_000)).await;
+    assert_single_weekly_block(&harness);
+    report_limit(&runner, "missing-reset", NOW + 1_000, None).await;
+    assert_single_weekly_block(&harness);
+
+    let stored: u32 = rusqlite::Connection::open(harness.store_path()).unwrap()
+        .query_row("SELECT count(*) FROM account_observation WHERE admission_id=?1 AND kind='account_limit_exhausted' AND bound=1",
+            [ADMISSION], |row| row.get(0)).unwrap();
+    assert_eq!(
+        stored, 4,
+        "all four observations remain available as evidence"
+    );
 }

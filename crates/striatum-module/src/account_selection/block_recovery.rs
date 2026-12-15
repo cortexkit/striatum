@@ -7,7 +7,7 @@ use super::*;
 /// set are stored in their own columns, so blocks confirmed before blocks
 /// were keyed by pool decode the same way.
 #[derive(Deserialize)]
-struct StoredBlockEvidence {
+pub(super) struct StoredBlockEvidence {
     pub(super) account_id: String,
     pub(super) observed_at_ms: EpochMs,
     pub(super) reset: ResetTime,
