@@ -1301,7 +1301,7 @@ struct CycleOutcome {
 /// Apply one fetched catalog snapshot. A
 /// catalog apply can add, withdraw, or re-price a route, so when `ladder` is
 /// given the winner ladder is compared around it and a move is announced.
-fn apply_catalog_snapshot(
+pub(crate) fn apply_catalog_snapshot(
     store: &SqliteRouteStateStore,
     snapshot: &Arc<CatalogSnapshot>,
     config_path: Option<&Path>,
@@ -1328,7 +1328,7 @@ fn apply_catalog_snapshot(
                 "[striatum] these models entries set elo or eq over the grade Fusiform serves, and the settings win: {shadowed:?}"
             );
         }
-        report_dormant_config_models(store, path, snapshot.cursor.catalog_version, credentials)?;
+        refresh_catalog_diagnostics(store, path, snapshot.cursor.catalog_version, credentials)?;
     }
     if let Some(sources) = ladder {
         winner_ladder::announce(
@@ -1340,7 +1340,7 @@ fn apply_catalog_snapshot(
     Ok(())
 }
 
-fn report_dormant_config_models(
+fn refresh_catalog_diagnostics(
     store: &SqliteRouteStateStore,
     path: &Path,
     version: i64,
@@ -1355,6 +1355,13 @@ fn report_dormant_config_models(
             ))
         })?;
     config.report_dormant_models(path, version, presence);
+    if let Some(credentials) = credentials {
+        if let Err(reason) =
+            crate::unscored_reachable::refresh(store, &config, credentials, crate::now_ms() as i64)
+        {
+            tracing::warn!(%reason, "could not refresh unscored reachability sightings");
+        }
+    }
     Ok(())
 }
 
@@ -1643,7 +1650,7 @@ async fn poll_cycle<C: CatalogWire>(
             let store = Arc::clone(store);
             let credentials = client.credentials();
             on_blocking_thread(move || {
-                report_dormant_config_models(
+                refresh_catalog_diagnostics(
                     &store,
                     &path,
                     cursor.catalog_version,

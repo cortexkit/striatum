@@ -142,6 +142,10 @@ pub(super) const EXCLUDED_TABLES: &[(&str, &str)] = &[
         "diagnostic: ungraded model sightings",
     ),
     (
+        "routing_unscored_reachable_models",
+        "diagnostic: ungraded model reachability sightings",
+    ),
+    (
         "routing_v1_panel",
         "history: persisted panel selection/answer ledger",
     ),
@@ -303,7 +307,7 @@ fn replay_state_schema_requires_every_table_to_be_explicitly_classified() {
     let conn = rusqlite::Connection::open(harness.store_path()).unwrap();
     let history = frozen_audit::open_archive(&harness);
     check_tables(&conn, &history).unwrap();
-    assert_eq!((INCLUDED_TABLES.len(), EXCLUDED_TABLES.len()), (38, 23));
+    assert_eq!((INCLUDED_TABLES.len(), EXCLUDED_TABLES.len()), (38, 24));
     let captured = snapshot(&harness);
     assert_eq!(
         captured

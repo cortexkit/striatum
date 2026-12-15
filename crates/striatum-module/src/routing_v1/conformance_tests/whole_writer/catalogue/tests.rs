@@ -72,6 +72,34 @@ impl World {
             (fact.provider_id.clone(), fact.model_id.clone()),
             (update.provider_id.clone(), update.model_id.clone()),
         ]);
+        let discovered = format!("{}/{}", update.provider_id, update.model_id);
+        let settings = self.harness.dir.join("catalogue-reachability.jsonc");
+        crate::test_config::write(
+            &settings,
+            &json!({"runners":[{"module":"catalogue-runner"}]}).to_string(),
+        )
+        .unwrap();
+        let config = crate::config_overrides::settle_live_config(&settings);
+        let mut credentials = crate::broca_credentials::BrocaCredentials::default();
+        credentials.runner_declarations.insert(
+            "catalogue-runner".into(),
+            crate::routing_v1::runners::parse_declaration(
+                &json!({"runner":{"follows_account_choice":false}}),
+            )
+            .unwrap()
+            .unwrap(),
+        );
+        {
+            let _clock = crate::InjectedClock::set(self.now);
+            publish_runner_serves(
+                &mut credentials,
+                "catalogue-runner",
+                &json!({
+                    "generation":"discovered-model", "entries":[{"provider":update.provider_id, "models":[update.model_id], "login":"none"}],
+                }),
+            );
+        }
+        let credentials = Arc::new(Mutex::new(credentials));
         self.adapter("catalogue/provider snapshot adapter", |store| {
             writer::apply_fusiform_catalog_snapshot_for_providers(
                 store,
@@ -82,7 +110,13 @@ impl World {
                 },
                 &mapped,
                 &retained,
-            )
+            )?;
+            crate::unscored_reachable::refresh(store, &config, &credentials, now).unwrap();
+            assert_eq!(
+                store.unscored_reachable_model_sightings()?[&discovered].first_seen_ms,
+                now
+            );
+            Ok(())
         });
         let roster = PersistedVaultRoster {
             view: format!("whole-writer-{nonce}"),

@@ -219,6 +219,7 @@ fn has_usable_login(
     module: &str,
     follows_account_choice: bool,
     fact: &ModelFact,
+    sign_in_required: Option<&BTreeSet<String>>,
     unoffered: &mut bool,
 ) -> bool {
     let eligible = |row: &cortexkit_claustrum_client::ListedCredential| {
@@ -229,7 +230,7 @@ fn has_usable_login(
         })
     };
     let mut usable = |row: &cortexkit_claustrum_client::ListedCredential| {
-        if !eligible(row) {
+        if !eligible(row) || sign_in_required.is_some_and(|ids| ids.contains(&row.id)) {
             return false;
         }
         let offers = can_offer_account(module, follows_account_choice, row);
@@ -254,6 +255,7 @@ pub(crate) struct RunnerPolicies<'a> {
     config: Option<&'a crate::config_overrides::LiveConfig>,
     consumer: Option<&'a crate::config_policy::ConsumerPolicy>,
     auto_enroll: bool,
+    sign_in_required: Option<&'a BTreeMap<String, BTreeSet<String>>>,
 }
 
 impl<'a> RunnerPolicies<'a> {
@@ -266,6 +268,7 @@ impl<'a> RunnerPolicies<'a> {
             config: Some(config),
             consumer: Some(consumer),
             auto_enroll: true,
+            sign_in_required: None,
         }
     }
 
@@ -301,6 +304,7 @@ impl<'a> From<&'a crate::config_overrides::LiveConfig> for RunnerPolicies<'a> {
             config: Some(config),
             consumer: None,
             auto_enroll: true,
+            sign_in_required: None,
         }
     }
 }
@@ -313,11 +317,32 @@ impl From<Vec<RunnerPolicy>> for RunnerPolicies<'_> {
             config: None,
             consumer: None,
             auto_enroll: false,
+            sign_in_required: None,
         }
     }
 }
 
 impl Registry {
+    /// Use the same enrollment, serves and login join as selection, but treat
+    /// reported sign-in loss as unavailable without applying quota blocks.
+    pub(crate) fn for_reachability(
+        config: &crate::config_overrides::LiveConfig,
+        credentials: &BrocaCredentials,
+        facts: &[ModelFact],
+        now_ms: u64,
+        sign_in_required: &BTreeMap<String, BTreeSet<String>>,
+    ) -> Self {
+        Self::build(
+            RunnerPolicies {
+                sign_in_required: Some(sign_in_required),
+                ..RunnerPolicies::from(config)
+            },
+            credentials,
+            facts,
+            now_ms,
+        )
+    }
+
     pub(super) fn has_keyless_routes(&self) -> bool {
         self.entries
             .iter()
@@ -572,6 +597,9 @@ impl Registry {
                             &policy.module,
                             follows_account_choice,
                             fact,
+                            source
+                                .sign_in_required
+                                .and_then(|rows| rows.get(&fact.provider_id)),
                             &mut unoffered,
                         );
                     if keyless || has_login {

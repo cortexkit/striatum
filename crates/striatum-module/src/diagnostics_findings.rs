@@ -78,6 +78,7 @@ const CHECK_ROUTE_BLOCKS: &str = "route_blocks";
 const CHECK_REFUSAL_RATE: &str = "refusal_rate";
 const CHECK_EMPTY_CANDIDATE_SETS: &str = "empty_candidate_sets";
 const CHECK_UNSCORED_ADMISSIBLE_MODEL: &str = "unscored_admissible_model";
+const CHECK_UNSCORED_REACHABLE_MODEL: &str = "unscored_reachable_model";
 const CHECK_DORMANT_MODEL_CONFIG: &str = "dormant_model_config";
 
 #[derive(Debug, Default, Deserialize)]
@@ -116,6 +117,7 @@ pub(crate) struct Evidence {
     pub manual_upsert_model_keys: BTreeSet<String>,
     pub catalog_version: Option<i64>,
     pub unscored_admissible_models: Vec<striatum_store::UnscoredAdmissibleModel>,
+    pub unscored_reachable_models: Vec<crate::unscored_reachable::ReachableModel>,
     pub fences: Vec<CredentialEntitlementFence>,
     pub route_walls: Vec<DiagnosticRouteWall>,
     pub holds: Vec<DiagnosticAccountHold>,
@@ -163,6 +165,7 @@ impl Evidence {
             unscored_admissible_models: store
                 .unscored_admissible_models(now_ms.saturating_sub(window_ms), now_ms)
                 .map_err(text)?,
+            unscored_reachable_models: Vec::new(),
             fences: store.credential_entitlement_fences().map_err(text)?,
             route_walls: store.diagnostic_route_walls(now_ms).map_err(text)?,
             holds: store.diagnostic_account_holds(now_ms).map_err(text)?,
@@ -235,6 +238,17 @@ pub(crate) fn report(evidence: &Evidence, now_ms: i64, window_ms: i64) -> Value 
                 hint: format!("ask the operator to grade {} in Fusiform", row.model),
             }),
     );
+    findings.extend(evidence.unscored_reachable_models.iter().map(|row| Finding {
+        check: CHECK_UNSCORED_REACHABLE_MODEL,
+        key: row.model.clone(),
+        severity: Severity::Info,
+        count: 1,
+        first_seen_ms: row.sighting.first_seen_ms,
+        last_seen_ms: row.sighting.last_seen_ms,
+        summary: clip(&format!("{} is reachable without an operator grade", row.model), MAX_SUMMARY_CHARS),
+        samples: vec![json!({"model": row.model, "routes": row.routes, "first_seen_ms": row.sighting.first_seen_ms})],
+        hint: format!("ask the operator to grade {} in Fusiform", row.model),
+    }));
     let check_rank = |check: &str| {
         [
             CHECK_CREDENTIAL_FENCES,
@@ -242,6 +256,7 @@ pub(crate) fn report(evidence: &Evidence, now_ms: i64, window_ms: i64) -> Value 
             CHECK_REFUSAL_RATE,
             CHECK_EMPTY_CANDIDATE_SETS,
             CHECK_UNSCORED_ADMISSIBLE_MODEL,
+            CHECK_UNSCORED_REACHABLE_MODEL,
             CHECK_DORMANT_MODEL_CONFIG,
         ]
         .iter()
@@ -270,8 +285,14 @@ pub(crate) fn report(evidence: &Evidence, now_ms: i64, window_ms: i64) -> Value 
         let Ok(mut value) = serde_json::to_value(&finding) else {
             continue;
         };
-        if finding.check == CHECK_UNSCORED_ADMISSIBLE_MODEL {
+        if matches!(
+            finding.check,
+            CHECK_UNSCORED_ADMISSIBLE_MODEL | CHECK_UNSCORED_REACHABLE_MODEL
+        ) {
             value["model"] = json!(finding.key);
+        }
+        if finding.check == CHECK_UNSCORED_REACHABLE_MODEL {
+            value["routes"] = finding.samples[0]["routes"].clone();
         }
         let size = serde_json::to_vec(&value).map_or(usize::MAX, |body| body.len()) + 1;
         if used.saturating_add(size) >= MAX_REPLY_BYTES {
@@ -1190,11 +1211,15 @@ fn answer(
     let now_ms = crate::now_ms() as i64;
     let mut evidence = Evidence::gather(store, now_ms, window_ms)
         .map_err(|message| ErrorBody::new("store_error", format!("{OP}: {message}")))?;
-    let presence = crate::config_overrides::live_config(config_path)
+    let config = crate::config_overrides::live_config(config_path);
+    let presence = config
         .model_config_presence(store, Some(credentials))
         .map_err(|message| ErrorBody::new("store_error", format!("{OP}: {message}")))?;
     evidence.dormant_model_keys = presence.dormant_keys;
     evidence.manual_upsert_model_keys = presence.manual_upsert_keys.into_iter().collect();
+    evidence.unscored_reachable_models =
+        crate::unscored_reachable::findings(store, &config, credentials, &evidence.fences, now_ms)
+            .map_err(|message| ErrorBody::new("store_error", format!("{OP}: {message}")))?;
     Ok(report(&evidence, now_ms, window_ms))
 }
 
@@ -1247,6 +1272,7 @@ mod tests {
             manual_upsert_model_keys: BTreeSet::new(),
             catalog_version: None,
             unscored_admissible_models: Vec::new(),
+            unscored_reachable_models: Vec::new(),
             fences: Vec::new(),
             route_walls: Vec::new(),
             holds: Vec::new(),

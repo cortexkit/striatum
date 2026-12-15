@@ -99,6 +99,10 @@ pub const BACKUP_REQUIRED_TABLES: &[(&str, &str)] = &[
          previously observed ungraded models appear newly discovered",
     ),
     (
+        "routing_unscored_reachable_models",
+        "routing-owned first-reachability timestamps for ungraded models",
+    ),
+    (
         "model_route_usage",
         "per-message usage is the scoring input itself: observed speed per route and the \
          workload-class token profiles are computed from its trailing seven days, and no \
