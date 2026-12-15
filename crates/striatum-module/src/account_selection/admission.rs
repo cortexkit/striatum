@@ -1793,6 +1793,10 @@ pub(super) fn serve_with_pin_diagnostic(
             return Ok(pin_conflict(affinity_row.as_ref(), expected));
         }
     }
+    let quota_without_source = ctx
+        .classes
+        .as_ref()
+        .and_then(ClassContext::quota_without_source);
     refresh_blocks(
         tx,
         provider,
@@ -1802,6 +1806,7 @@ pub(super) fn serve_with_pin_diagnostic(
             .map_or(&[][..], |roster| &roster.accounts),
         now,
         &policy,
+        quota_without_source,
     )?;
     // The allocation context comes first: whether an account may go on paid
     // credits decides how much of its demand history the allocator can use.
@@ -1869,6 +1874,21 @@ pub(super) fn serve_with_pin_diagnostic(
             |classes| classes.origin_targets(origin, provider, account, credential, &params.model),
         )
     };
+    if let (Some(_), Some(roster)) = (quota_without_source, &roster.roster) {
+        // The prepared classes may still name a probe for a block just
+        // cleared by its reset. Only an origin still standing can need a test.
+        inputs.credential_probe_notes.retain(|credential, _| {
+            roster.accounts.iter().any(|account| {
+                account
+                    .credentials
+                    .iter()
+                    .any(|row| row.credential_id == *credential)
+                    && origins
+                        .iter()
+                        .any(|origin| targets(origin, &account.account_id, credential))
+            })
+        });
+    }
     let size = striatum_core::accounts::input_size_class(
         params
             .request_input_tokens

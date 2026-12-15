@@ -561,7 +561,7 @@ pub(crate) fn continue_account_with_call(
                 }
                 roster.accounts.retain(|a| (!still_exhausted || a.account_id != current.account_id) && !a.credentials.is_empty());
             }
-            refresh_blocks(tx,provider,roster.roster.as_ref().map_or(&[],|r|r.accounts.as_slice()),ctx.now_ms,&policy)?;
+            refresh_blocks(tx,provider,roster.roster.as_ref().map_or(&[],|r|r.accounts.as_slice()),ctx.now_ms,&policy,classes.quota_without_source())?;
             let blocks = load_blocks(tx,provider)?;
             let mut account_holds = BTreeMap::<&str, Option<i64>>::new();
             let mut fence_windows = BTreeMap::<&str, Vec<limit_window::Evidence>>::new();

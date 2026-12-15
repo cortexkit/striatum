@@ -47,6 +47,23 @@ pub fn age_band(
     }
 }
 
+/// A reading disclosed as last-good has its own age limit, measured from
+/// fetchedAt just like an ordinary reading.
+pub fn reading_age_band(
+    observed_at_ms: Option<EpochMs>,
+    last_good: bool,
+    now: EpochMs,
+    policy: &AllocatorPolicy,
+) -> Result<(AgeBand, f64, i64), ExclusionReason> {
+    if last_good {
+        let mut policy = policy.clone();
+        policy.excluded_band_ms = crate::quota::LAST_GOOD_MAX_AGE_MS;
+        age_band(observed_at_ms, now, &policy)
+    } else {
+        age_band(observed_at_ms, now, policy)
+    }
+}
+
 /// The scoped-window predicate for one requested model and account reading.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ScopeCheck {
@@ -259,11 +276,7 @@ pub fn assess_reading(
     // Both subscription budgeting and worker admission may use last-good for less than
     // 30 minutes from fetchedAt, never from stale.since or local receipt time.
     // Stale is a disclosure, not unknown quota; unrecognized classes still fail closed.
-    let mut freshness_policy = policy.clone();
-    if reading.stale.is_some() {
-        freshness_policy.excluded_band_ms = crate::quota::LAST_GOOD_MAX_AGE_MS;
-    }
-    match age_band(reading.observed_at_ms, now, &freshness_policy) {
+    match reading_age_band(reading.observed_at_ms, reading.stale.is_some(), now, policy) {
         Ok((band, factor, age_ms)) => {
             eval.age_band = Some(band);
             if band == AgeBand::Excluded {
