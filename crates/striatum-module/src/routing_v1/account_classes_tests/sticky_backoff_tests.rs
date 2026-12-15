@@ -2,6 +2,7 @@ use super::*;
 use crate::routing_v1::conformance_tests::Route;
 
 mod quota_probe_tests;
+mod quota_source_absent_tests;
 mod raw_header_reset_tests;
 
 const MODEL: &str = "claude-opus-5-5";
@@ -23,6 +24,10 @@ fn subscription_fact() -> striatum_core::ModelFact {
 }
 
 fn set_logins(harness: &Harness, view: &str, logins: &[(&str, &str)]) {
+    set_logins_at(harness, view, logins, NOW);
+}
+
+fn set_logins_at(harness: &Harness, view: &str, logins: &[(&str, &str)], now: u64) {
     let fact = subscription_fact();
     let mut credentials = BrocaCredentials::default();
     credentials.apply_listing(
@@ -44,9 +49,9 @@ fn set_logins(harness: &Harness, view: &str, logins: &[(&str, &str)]) {
                 .collect(),
             ..Default::default()
         },
-        NOW,
+        now,
     );
-    credentials.refresh_serving_methods(&Default::default(), &[fact.clone()], NOW as i64, &[]);
+    credentials.refresh_serving_methods(&Default::default(), &[fact.clone()], now as i64, &[]);
     credentials.publish_billing_catalog(
         crate::fusiform_catalog::PlaneCatalog::ordinary_test_catalog(&[fact]),
     );
