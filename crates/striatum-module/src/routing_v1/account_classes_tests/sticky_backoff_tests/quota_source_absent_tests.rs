@@ -110,19 +110,11 @@ async fn mark_spare_exhausted(harness: &Harness, broca: &Route) {
         .iter()
         .map(|row| serde_json::from_str(&row.evidence.fence_json).unwrap())
         .collect();
-    assert_eq!(fences.len(), 2, "{fences:?}");
-    assert!(
-        fences
-            .iter()
-            .any(|fence| fence["reset"] == json!({"kind":"at","at_ms":SPARE_RESET})),
-        "{fences:?}"
-    );
-    assert!(
-        fences
-            .iter()
-            .any(|fence| fence["reset"] == json!({"kind":"missing"})
-                && fence["retry_hint_ms"] == SPARE_RESET),
-        "{fences:?}"
+    assert_eq!(fences.len(), 1, "{fences:?}");
+    assert_eq!(
+        fences[0]["reset"],
+        json!({"kind":"at","at_ms":SPARE_RESET}),
+        "the retry-only repeat must not displace the provider reset: {fences:?}"
     );
 }
 
@@ -281,27 +273,66 @@ async fn expired_spare_with_failing_quota_source_still_needs_a_probe_or_reading(
         .unwrap();
     assert!(
         rows.is_empty(),
-        "the fresh reading heals both fences: {rows:?}"
+        "the fresh reading heals the fence: {rows:?}"
     );
 }
 
 #[tokio::test]
-async fn expired_reset_does_not_clear_a_resetless_fence_with_a_different_hint() {
+async fn expired_reset_clears_only_its_matching_legacy_twin() {
     let _clock = crate::InjectedClock::set(NOW);
-    let (harness, _, broca) = fixture().await;
-    quota_source(&harness, false);
-    mark_spare_exhausted(&harness, &broca).await;
     let other_hint = SPARE_RESET + DAY;
-    report_limit_at(
-        &broca,
-        "other-spare-refusal",
-        "old-spare",
-        ACCOUNT_B,
-        NOW,
-        other_hint,
-        "retry_after",
-    )
-    .await;
+    let legacy = cortexkit_test_support::ScratchDir::new("legacy-account-fence-twins");
+    let path = legacy.join("store.db");
+    let descriptor =
+        striatum_store::dev_descriptor(crate::DEFAULT_MODULE_ID, path.to_string_lossy());
+    drop(striatum_store::SqliteRouteStateStore::open_at_version_for_test(&descriptor, 95).unwrap());
+    {
+        // Routing now coalesces these reports. Load the rows into the
+        // old schema while the store is closed, then lift them through the
+        // registered migration rather than adding a live write path for tests.
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        let pool = json!({"window_minutes":10080,"scope":{"kind":"every_model"},"name":null});
+        for (id, reset, hint) in [
+            (
+                "legacy-dated",
+                json!({"kind":"at","at_ms":SPARE_RESET}),
+                None,
+            ),
+            ("legacy-twin", json!({"kind":"missing"}), Some(SPARE_RESET)),
+            ("legacy-other", json!({"kind":"missing"}), Some(other_hint)),
+        ] {
+            let evidence = json!({"account_id":ACCOUNT_B,"pool":pool,"observed_at_ms":NOW,
+                "reset":reset,"retry_hint_ms":hint,"source":"broca_account_limit",
+                "limit_window":"seven_day"});
+            conn.execute(
+                "INSERT INTO account_fence (fence_id,provider,account_id,scope_json,fence_json,source,
+                    observed_at,principal,admission_id,created_at,pool_key_json)
+                 VALUES (?1,'anthropic',?2,?3,?4,'broca_account_limit',?5,'reserved:broca','old-spare',?5,?3)",
+                rusqlite::params![id, ACCOUNT_B, pool.to_string(), evidence.to_string(), NOW as i64],
+            ).unwrap();
+        }
+    }
+    drop(striatum_store::SqliteRouteStateStore::open_at_version_for_test(&descriptor, 96).unwrap());
+    // Production open rejects a populated pre-split history table. Version 96
+    // copied the active fences into `block`, so remove only the legacy copies.
+    let legacy_rows = rusqlite::Connection::open(&path)
+        .unwrap()
+        .execute("DELETE FROM account_fence", [])
+        .unwrap();
+    assert_eq!(legacy_rows, 3);
+    drop(striatum_store::SqliteRouteStateStore::open(&descriptor).unwrap());
+    let (harness, _, broca) =
+        fixture_with_harness(Harness::from_template("legacy-fence-twins", &path), TWO).await;
+    quota_source(&harness, false);
+    let rows = harness
+        .store()
+        .account_read(|tx| tx.active_pool_fences("anthropic"))
+        .unwrap();
+    assert_eq!(
+        rows.len(),
+        3,
+        "all three legacy fences must reach admission: {rows:?}"
+    );
 
     let _later = crate::InjectedClock::set(LATER);
     refresh_logins(&harness, TWO);
@@ -324,6 +355,7 @@ async fn expired_reset_does_not_clear_a_resetless_fence_with_a_different_hint() 
         1,
         "the independent resetless fence must remain: {rows:?}"
     );
+    assert_eq!(rows[0].evidence.fence_id, "legacy-other");
     let fence: Value = serde_json::from_str(&rows[0].evidence.fence_json).unwrap();
     assert_eq!(fence["reset"], json!({"kind":"missing"}), "{fence}");
     assert_eq!(fence["retry_hint_ms"], other_hint, "{fence}");
