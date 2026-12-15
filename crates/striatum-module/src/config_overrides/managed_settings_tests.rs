@@ -508,6 +508,59 @@ fn subc_accepts_the_full_routing_settings_schema() {
 }
 
 #[test]
+fn routing_settings_schema_declares_exact_fleet_settings() {
+    use serde_json::json;
+    use subc_config::{RefusalCode, Schema, ValidationContext};
+
+    let schema = Schema::new(serde_json::from_str(&super::routing_config_schema()).unwrap())
+        .expect("routing settings declaration refused");
+    let mut pointers = schema.fleet_settings();
+    pointers.sort_unstable();
+    assert_eq!(
+        pointers,
+        [
+            "/accounts",
+            "/consecutive_terminal_failure_threshold",
+            "/consumer_priorities",
+            "/consumers",
+            "/demand_exponent",
+            "/head_agents",
+            "/min_best_effort_adequacy",
+            "/model_limits",
+            "/models",
+            "/overqualification",
+            "/panels",
+            "/providers",
+            "/quota_model_pools",
+            "/subscription_multipliers",
+        ]
+    );
+
+    let context = ValidationContext::new(crate::DEFAULT_MODULE_ID, None);
+    for (pointer, value) in [
+        ("/models", json!({"example-provider/model": {"elo": 1800}})),
+        (
+            "/consumers",
+            json!({"example": {"pin": {"model": "example-provider/model"}}}),
+        ),
+        ("/accounts", json!({"weekly_reserve_percent": 10})),
+    ] {
+        schema
+            .review_fleet_value(pointer, &value, &context)
+            .unwrap_or_else(|error| panic!("fleet value at {pointer} refused: {error}"));
+    }
+    for (pointer, value) in [
+        ("/runners", json!([])),
+        ("/concurrency", json!({"enforcement_enabled": true})),
+    ] {
+        let refusal = schema
+            .review_fleet_value(pointer, &value, &context)
+            .expect_err("computer-specific setting accepted as a fleet value");
+        assert_eq!(refusal.code, RefusalCode::LayerForbidden, "{pointer}");
+    }
+}
+
+#[test]
 fn schema_publishes_titled_account_choices_and_inheriting_overrides() {
     use serde_json::Value;
 
