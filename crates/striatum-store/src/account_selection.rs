@@ -2237,9 +2237,9 @@ impl AccountTx<'_> {
             .map_err(err)
     }
 
-    /// End a standing block that a decision read as `row`: the update is
-    /// keyed and names the row's evidence, so it fails with
-    /// [`crate::block_state::diverged`] if SQL no longer holds that block.
+    /// End the standing block as the allocator saw it. Match the current
+    /// account and fence projection, not the original refusal that probe
+    /// authorizations keep unchanged when a block moves to a new account.
     pub fn clear_held_fence(
         &self,
         row: &AccountFenceRow,
@@ -2254,14 +2254,16 @@ impl AccountTx<'_> {
             .execute(
                 "UPDATE block SET source_present=0,cleared_at=?2,cleared_by='kept',cleared_reason=?3,claim_owner=NULL
                  WHERE kind='account' AND origin_key=json_array(?1) AND source_present=1 AND observed_at=?4
-                   AND created_at=?5 AND evidence=?6",
+                   AND created_at=?5 AND json_extract(source_metadata_json,'$.fence_json')=?6
+                   AND account_id=?7",
                 params![
                     row.fence_id,
                     at,
                     reason,
                     row.observed_at,
                     row.created_at,
-                    row.fence_json
+                    row.fence_json,
+                    row.account_id
                 ],
             )
             .map_err(err)?;
@@ -2291,8 +2293,9 @@ impl AccountTx<'_> {
             .execute(
                 "UPDATE block SET source_present=0,cleared_at=?2,cleared_by='kept',cleared_reason=?3,claim_owner=NULL
                  WHERE kind='account' AND is_origin=1 AND origin_key=json_array(?1) AND source_present=1 AND observed_at=?4
-                   AND created_at=?5 AND evidence=?6 AND pool_key_json IS ?7
-                    AND (SELECT count(*) FROM success_proof WHERE fence_id=?1 AND evidence_at=?8)=?9 AND recovery_set_json=?10",
+                   AND created_at=?5 AND json_extract(source_metadata_json,'$.fence_json')=?6 AND pool_key_json IS ?7
+                   AND (SELECT count(*) FROM success_proof WHERE fence_id=?1 AND evidence_at=?8)=?9 AND recovery_set_json=?10
+                   AND account_id=?11",
                 params![
                     row.fence_id,
                     at,
@@ -2303,7 +2306,8 @@ impl AccountTx<'_> {
                     pool_key_json,
                     successes.0,
                     successes.1 as i64,
-                    recovery_set_json
+                    recovery_set_json,
+                    row.account_id
                 ],
             )
             .map_err(err)?;

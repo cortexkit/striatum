@@ -1,5 +1,7 @@
 use super::*;
 
+mod carried_blocks_tests;
+
 const DAY: u64 = 86_400_000;
 const SPARE_RESET: u64 = NOW + 5 * DAY;
 const LATER: u64 = SPARE_RESET + 8 * DAY;
