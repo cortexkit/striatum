@@ -59,11 +59,9 @@ pub(crate) const FENCE_PROBE_RECHECK_MS: i64 = CREDENTIAL_REFUSED_REPROBE_MS;
 pub(crate) const CREDENTIAL_REFUSED_REPROBE_MS: i64 =
     striatum_core::fence_lifetimes::NON_QUOTA_FENCE_MAX_MS;
 
-/// A window reading at or above this used percent counts as exhausted for
-/// turning a billing-class refusal into a quota hold. The
-/// one-point margin catches a producer that reports 99.x for a full window
-/// while keeping the hold to genuinely full windows.
-pub(crate) const QUOTA_HOLD_USED_THRESHOLD: f64 = 99.0;
+/// For windows other than an account's weekly quota, keep the one-point
+/// margin that catches a producer reporting 99.x for a full window.
+const NON_WEEKLY_HOLD_USED_THRESHOLD: f64 = 99.0;
 
 /// Whether a timed probe may be admitted for a fence of this age.
 ///
@@ -109,21 +107,8 @@ pub(crate) fn exhausted_quota_reset_for_account(
     let entry = latest_fresh_entry(quota, account_id, now_ms)?;
     let usage = entry.usage.as_ref()?;
     let mut resets = Vec::new();
-    for window in [
-        usage.primary.as_ref(),
-        usage.secondary.as_ref(),
-        usage.tertiary.as_ref(),
-    ]
-    .into_iter()
-    .flatten()
-    .chain(
-        usage
-            .extra_rate_windows
-            .iter()
-            .flatten()
-            .filter_map(|extra| extra.window.as_ref()),
-    ) {
-        if window.used_percent.is_finite() && !window_has_headroom(window, policy) {
+    for (window, weekly) in hold_windows(usage) {
+        if window.used_percent.is_finite() && !window_has_headroom(window, weekly, policy) {
             if let Some(reset) = window
                 .resets_at
                 .as_deref()
@@ -208,27 +193,10 @@ pub(crate) fn fresh_headroom_after_for_account(
         return false;
     };
     let mut saw_window = false;
-    for window in [
-        usage.primary.as_ref(),
-        usage.secondary.as_ref(),
-        usage.tertiary.as_ref(),
-    ]
-    .into_iter()
-    .flatten()
-    {
+    for (window, weekly) in hold_windows(usage) {
         saw_window = true;
-        if !window_has_headroom(window, policy) {
+        if !window_has_headroom(window, weekly, policy) {
             return false;
-        }
-    }
-    if let Some(extras) = usage.extra_rate_windows.as_ref() {
-        for extra in extras {
-            if let Some(window) = extra.window.as_ref() {
-                saw_window = true;
-                if !window_has_headroom(window, policy) {
-                    return false;
-                }
-            }
         }
     }
     saw_window
@@ -270,27 +238,13 @@ pub(crate) fn current_quota_reading(
         .as_deref()
         .and_then(crate::account_quota::parse_rfc3339_ms)
         .unwrap_or(i64::MIN);
-    let windows = [
-        usage.primary.as_ref(),
-        usage.secondary.as_ref(),
-        usage.tertiary.as_ref(),
-    ]
-    .into_iter()
-    .flatten()
-    .chain(
-        usage
-            .extra_rate_windows
-            .iter()
-            .flatten()
-            .filter_map(|extra| extra.window.as_ref()),
-    );
     let mut valid = false;
     let mut binding = false;
-    for window in windows.filter(|window| {
+    for (window, weekly) in hold_windows(usage).filter(|(window, _)| {
         window.used_percent.is_finite() && (0.0..=100.0).contains(&window.used_percent)
     }) {
         valid = true;
-        if !window_has_headroom(window, policy) {
+        if !window_has_headroom(window, weekly, policy) {
             binding = true;
             if !window
                 .resets_at
@@ -305,18 +259,45 @@ pub(crate) fn current_quota_reading(
     valid && !binding
 }
 
+fn hold_windows(
+    usage: &striatum_core::quota::Usage,
+) -> impl Iterator<Item = (&striatum_core::quota::RateWindow, bool)> {
+    let week = i64::from(striatum_core::accounts::GeneralWindow::SevenDay.window_minutes());
+    [&usage.primary, &usage.secondary, &usage.tertiary]
+        .into_iter()
+        .flatten()
+        .map(move |window| (window, window.window_minutes == Some(week)))
+        .chain(
+            usage
+                .extra_rate_windows
+                .iter()
+                .flatten()
+                .filter_map(|extra| {
+                    Some((
+                        extra.window.as_ref()?,
+                        striatum_core::quota_extract::is_weekly_account_pool_window(extra),
+                    ))
+                }),
+        )
+}
+
 fn window_has_headroom(
     window: &striatum_core::quota::RateWindow,
+    weekly: bool,
     policy: &striatum_core::accounts::AllocatorPolicy,
 ) -> bool {
-    let reserve = if window.window_minutes == Some(300) {
-        policy.reserve_five_hour
-    } else {
+    let reserve = if weekly {
         policy.reserve_seven_day
+    } else if window.window_minutes == Some(300) {
+        policy
+            .reserve_five_hour
+            .max(100.0 - NON_WEEKLY_HOLD_USED_THRESHOLD)
+    } else {
+        100.0 - NON_WEEKLY_HOLD_USED_THRESHOLD
     }
     .max(policy.soft_quota_remaining_percent.unwrap_or(0.0));
     window.used_percent.is_finite()
-        && (0.0..QUOTA_HOLD_USED_THRESHOLD).contains(&window.used_percent)
+        && window.used_percent >= 0.0
         && 100.0 - window.used_percent > reserve
 }
 
@@ -918,6 +899,35 @@ pub(crate) fn is_billing_code(code: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn credential_hold_uses_the_weekly_reserve_without_changing_other_windows() {
+        let usage: striatum_core::quota::Usage = serde_json::from_value(serde_json::json!({
+            "primary":{"usedPercent":99.7,"windowMinutes":10080},
+            "secondary":{"usedPercent":99.7,"windowMinutes":300},
+            "tertiary":{"usedPercent":100.0,"windowMinutes":10080},
+            "extraRateWindows":[
+                {"id":"gemini-weekly","window":{"usedPercent":99.7}},
+                {"id":"scoped-weekly","window":{"usedPercent":99.7,"windowMinutes":10080}}
+            ]
+        }))
+        .unwrap();
+        let default = striatum_core::accounts::AllocatorPolicy::default();
+        let no_weekly_reserve = striatum_core::accounts::AllocatorPolicy {
+            reserve_seven_day: 0.0,
+            ..default.clone()
+        };
+        let headroom = |policy| {
+            hold_windows(&usage)
+                .map(|(window, weekly)| window_has_headroom(window, weekly, policy))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(headroom(&default), [false, false, false, false, false]);
+        assert_eq!(
+            headroom(&no_weekly_reserve),
+            [true, false, false, true, false]
+        );
+    }
 
     #[test]
     fn quota_signals_disable_only_billing_probes() {

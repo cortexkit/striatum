@@ -730,11 +730,11 @@ impl RequestInputs {
             .then(|| crate::stale_quota_age_ms(refreshed_at_ms, now as u64))
             .flatten();
         if stale_age_ms.is_none() {
-            striatum_core::merge_quota_overlay(
+            crate::select::merge_live_quota_overlay(
                 &mut snapshot,
                 &windows,
                 &self.facts,
-                self.live_config.quota_model_pools_ref(),
+                &self.live_config,
             );
         }
         crate::subscription_economics::overlay(

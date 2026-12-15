@@ -90,6 +90,8 @@ mod account_ops_tests;
 #[cfg(test)]
 mod account_refusal_codes_tests;
 #[cfg(test)]
+mod account_weekly_reserve_tests;
+#[cfg(test)]
 mod add_shapes_tests;
 #[cfg(test)]
 mod broca_one_harness_1203_tests;

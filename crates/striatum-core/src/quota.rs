@@ -319,7 +319,7 @@ use std::collections::HashMap;
 use crate::model_facts::{make_capacity_key, ModelFact};
 use crate::model_router::ModelRouteStateSnapshot;
 use crate::quota_extract::{
-    antigravity_pool_capacities, extract_windows, ModelPool, WindowScopeKind,
+    antigravity_pool_capacities, extract_windows, ExtractedWindow, ModelPool, WindowScopeKind,
 };
 use crate::quota_pace::{
     project_quota_abundance, project_quota_pressure, PaceConfig, PaceError, PaceInput,
@@ -483,6 +483,38 @@ pub fn merge_quota_overlay(
         now_default(snapshot),
         &DEFAULT_PACE_CONFIG,
         DEFAULT_HARD_BLOCK_THRESHOLD,
+        model_pools,
+    );
+}
+
+/// Apply the provider allocator's reserve to weekly account quota walls only.
+/// Short windows and extra per-model windows keep the normal hard-block threshold.
+pub fn merge_quota_overlay_with_weekly_reserve(
+    snapshot: &mut ModelRouteStateSnapshot,
+    windows: &[ProviderUsage],
+    facts: &[ModelFact],
+    model_pools: &[ModelPool],
+    weekly_reserve_percent: impl Fn(&str) -> f64,
+) {
+    let week_ms = f64::from(crate::accounts::GeneralWindow::SevenDay.window_minutes()) * 60_000.0;
+    merge_quota_overlay_by_window(
+        snapshot,
+        windows,
+        facts,
+        now_default(snapshot),
+        &DEFAULT_PACE_CONFIG,
+        |provider, window| {
+            if window.window_ms == Some(week_ms)
+                && matches!(
+                    window.scope_kind,
+                    WindowScopeKind::Account | WindowScopeKind::AntigravityPool
+                )
+            {
+                (100.0 - weekly_reserve_percent(provider)) / 100.0
+            } else {
+                DEFAULT_HARD_BLOCK_THRESHOLD
+            }
+        },
         model_pools,
     );
 }
@@ -661,6 +693,26 @@ pub fn merge_quota_overlay_with(
     hard_block_threshold: f64,
     model_pools: &[ModelPool],
 ) {
+    merge_quota_overlay_by_window(
+        snapshot,
+        windows,
+        facts,
+        now_ms,
+        pace_config,
+        |_, _| hard_block_threshold,
+        model_pools,
+    );
+}
+
+fn merge_quota_overlay_by_window(
+    snapshot: &mut ModelRouteStateSnapshot,
+    windows: &[ProviderUsage],
+    facts: &[ModelFact],
+    now_ms: f64,
+    pace_config: &PaceConfig,
+    hard_block_threshold: impl Fn(&str, &ExtractedWindow) -> f64,
+    model_pools: &[ModelPool],
+) {
     // provider_id -> its capacity keys present in the catalog (for window scoping +
     // the antigravity per-model title match).
     let mut caps_by_provider: HashMap<String, Vec<String>> = HashMap::new();
@@ -737,7 +789,8 @@ pub fn merge_quota_overlay_with(
                 Err(PaceError::RollingWindow) => None,
             };
             let blocked = !carries_prepaid_credits
-                && (win.limit_reached || win.utilization >= hard_block_threshold);
+                && (win.limit_reached
+                    || win.utilization >= hard_block_threshold(join.provider_id, &win));
 
             // The capacities this window applies to.
             let targets: Vec<String> = match win.scope_kind {
@@ -989,6 +1042,70 @@ mod tests {
             &model_pools(),
         );
         snapshot
+    }
+
+    #[test]
+    fn weekly_reserve_changes_only_account_wide_and_named_weekly_pool_walls() {
+        use serde_json::json;
+
+        let scopes = [
+            (
+                "wide",
+                "model",
+                json!({"primary":{"usedPercent":99.7,"windowMinutes":10080}}),
+                false,
+            ),
+            (
+                "pooled",
+                "antigravity-gemini-fixture",
+                json!({"extraRateWindows":[
+                    {"id":"gemini-weekly","window":{"usedPercent":99.7}}
+                ]}),
+                false,
+            ),
+            (
+                "short",
+                "model",
+                json!({"primary":{"usedPercent":99.7,"windowMinutes":300}}),
+                true,
+            ),
+            (
+                "scoped",
+                "model",
+                json!({"extraRateWindows":[
+                    {"title":"model","window":{"usedPercent":99.7,"windowMinutes":10080}}
+                ]}),
+                true,
+            ),
+            (
+                "full",
+                "model",
+                json!({"primary":{"usedPercent":100.0,"windowMinutes":10080}}),
+                true,
+            ),
+        ];
+        for (provider, model, quota, blocked) in scopes {
+            let entries = [usage(
+                json!({"provider":"test-source","apiProvider":provider,"usage":quota}),
+            )];
+            let mut snapshot = ModelRouteStateSnapshot {
+                now: NOW_MS,
+                ..Default::default()
+            };
+            merge_quota_overlay_with_weekly_reserve(
+                &mut snapshot,
+                &entries,
+                &[fact(provider, model, 1.0)],
+                &[],
+                |_| 0.0,
+            );
+            let capacity = &snapshot.by_capacity[&format!("{provider}/{model}")];
+            assert_eq!(
+                capacity.quota_exhausted_until.is_some(),
+                blocked,
+                "{provider}"
+            );
+        }
     }
 
     fn select(facts: Vec<ModelFact>, snapshot: ModelRouteStateSnapshot) -> String {

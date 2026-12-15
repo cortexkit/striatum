@@ -80,8 +80,7 @@ pub(super) fn what_if(params: &Value, caller: &Caller, deps: &Deps<'_>) -> Resul
         crate::select::prepare_selection_inputs_for_sweep(
             &quota,
             deps.store,
-            config.pricing(),
-            &config.quota_model_pools(),
+            &config,
             Some(&accounts),
         )
         .map_err(store_refusal)?,

@@ -80,8 +80,7 @@ pub(super) fn list(params: &Value, caller: &Caller, deps: &Deps<'_>) -> Result<V
     let inputs = crate::select::prepare_selection_inputs_for_sweep(
         deps.quota_cache,
         deps.store,
-        config.pricing(),
-        &config.quota_model_pools(),
+        &config,
         Some(&sweep),
     )
     .map_err(store_refusal)?;

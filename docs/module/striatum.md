@@ -223,6 +223,10 @@ Default: `sticky`.
 
 How long to wait before trying an account again when its quota reset time is unknown, written like `900s`, `15m` or `1h`. Default: `900s`.
 
+### `/accounts/weekly_reserve_percent`
+
+Share of each weekly quota that no request may use, from 0 to 100 percent. Default: `1`. Setting it to `0` does not lift a provider-reported quota limit.
+
 ### `/catalog`
 
 Settings for refreshing model information from the Model Catalog.
@@ -750,6 +754,10 @@ Prefer this provider's accounts with at least this percentage of quota remaining
 ### `/providers/accounts/unknown_reset_retry`
 
 How long to wait before trying one of this provider's accounts again when its reset time is unknown, written like `15m`. Omit it to use the `/accounts` value.
+
+### `/providers/accounts/weekly_reserve_percent`
+
+This provider's weekly quota reserve, from 0 to 100 percent. Omit it to use `/accounts/weekly_reserve_percent`. Unlike `/providers/keep_free_percent`, this reserve applies to all requests.
 
 ### `/providers/banked_resets`
 

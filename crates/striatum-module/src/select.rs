@@ -280,23 +280,37 @@ pub(super) fn quota_signal_json(
 /// configuration's multipliers and keep-free reserves: facts and subscription
 /// pools are both read against it, so a configuration published mid-selection
 /// cannot price or reserve some candidates differently from others.
+pub(super) fn merge_live_quota_overlay(
+    snapshot: &mut ModelRouteStateSnapshot,
+    windows: &[ProviderUsage],
+    facts: &[ModelFact],
+    config: &config_overrides::LiveConfig,
+) {
+    striatum_core::quota::merge_quota_overlay_with_weekly_reserve(
+        snapshot,
+        windows,
+        facts,
+        config.quota_model_pools_ref(),
+        |provider| config.allocator_policy_ref(provider).reserve_seven_day,
+    );
+}
+
 pub(super) fn prepare_selection_inputs(
     quota_cache: &SharedQuotaCache,
     store: &SharedStore,
-    pricing: &RoutePricing,
-    model_pools: &[striatum_core::quota_extract::ModelPool],
+    config: &config_overrides::LiveConfig,
 ) -> Result<PreparedSelectionInputs, String> {
-    prepare_selection_inputs_for_sweep(quota_cache, store, pricing, model_pools, None)
+    prepare_selection_inputs_for_sweep(quota_cache, store, config, None)
 }
 
 pub(super) fn prepare_selection_inputs_for_sweep(
     quota_cache: &SharedQuotaCache,
     store: &SharedStore,
-    pricing: &RoutePricing,
-    model_pools: &[striatum_core::quota_extract::ModelPool],
+    config: &config_overrides::LiveConfig,
     sweep: Option<&account_selection::Sweep>,
 ) -> Result<PreparedSelectionInputs, String> {
     let now = now_ms() as f64;
+    let pricing = config.pricing();
     let (catalog_snapshot, facts) = store
         .get_facts_with_observed_speed_and_generation(now, pricing)
         .map_err(|e| format!("reading facts from route-state store: {e}"))?;
@@ -336,7 +350,7 @@ pub(super) fn prepare_selection_inputs_for_sweep(
         .as_ref()
         .and_then(|_| stale_quota_age_ms(quota_refreshed_at_ms, now as u64));
     if let Some(windows) = quota_windows.as_ref().filter(|_| stale_age_ms.is_none()) {
-        merge_quota_overlay(&mut snapshot, windows, &facts, model_pools);
+        merge_live_quota_overlay(&mut snapshot, windows, &facts, config);
     }
     subscription_economics::overlay(&mut snapshot, &facts, now as i64, pricing);
     let quota_signal_json = quota_signal_json(
@@ -1159,12 +1173,7 @@ async fn handle_select_panel(
         )
         .await;
     }
-    let mut prepared = match prepare_selection_inputs(
-        quota_cache,
-        store,
-        live_config.pricing(),
-        live_config.quota_model_pools_ref(),
-    ) {
+    let mut prepared = match prepare_selection_inputs(quota_cache, store, &live_config) {
         Ok(prepared) => prepared,
         Err(e) => {
             return send_route_error(writer, ver, channel, epoch, corr, "store_error", &e).await;

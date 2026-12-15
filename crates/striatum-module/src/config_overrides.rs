@@ -1602,6 +1602,12 @@ fn allocator_policy_from(
             }
             policy.soft_quota_remaining_percent = Some(floor);
         }
+        if let Some(reserve) = source.weekly_reserve_percent {
+            if !(0.0..=100.0).contains(&reserve) {
+                return Err("weekly_reserve_percent must be in 0..100".into());
+            }
+            policy.reserve_seven_day = reserve;
+        }
         if let Some(floors) = &source.floors {
             policy.pool_floors = floors
                 .iter()
@@ -1719,6 +1725,26 @@ impl LiveConfig {
 #[cfg(test)]
 mod account_policy_config_tests {
     use super::*;
+
+    #[test]
+    fn weekly_reserve_percent_accepts_only_percentages_in_range() {
+        for document in [
+            r#"{"accounts":{"weekly_reserve_percent":-0.1}}"#,
+            r#"{"providers":{"p":{"accounts":{"weekly_reserve_percent":100.1}}}}"#,
+        ] {
+            assert!(parse_config(document).is_err(), "{document}");
+        }
+        let config = parse_config(
+            r#"{
+            "accounts":{"weekly_reserve_percent":100},
+            "providers":{"p":{"accounts":{"weekly_reserve_percent":0}}}
+        }"#,
+        )
+        .unwrap();
+        let live = LiveConfig::new(config, None);
+        assert_eq!(live.allocator_policy_ref("p").reserve_seven_day, 0.0);
+        assert_eq!(live.allocator_policy_ref("other").reserve_seven_day, 100.0);
+    }
 
     #[test]
     fn provider_account_policy_overrides_defaults_without_weakening_the_schema() {

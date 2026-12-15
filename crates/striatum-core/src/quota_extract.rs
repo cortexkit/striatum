@@ -471,6 +471,19 @@ pub fn is_account_pool_window(extra: &ExtraWindow) -> bool {
     antigravity_pool_window(extra).is_some()
 }
 
+/// A named account pool can report its weekly period by id alone.
+pub fn is_weekly_account_pool_window(extra: &ExtraWindow) -> bool {
+    antigravity_pool_window(extra).is_some_and(|(_, period)| {
+        extra.window.as_ref().is_some_and(|window| {
+            window
+                .window_minutes
+                .map_or(period == PoolPeriod::Weekly, |minutes| {
+                    minutes == i64::from(crate::accounts::GeneralWindow::SevenDay.window_minutes())
+                })
+        })
+    })
+}
+
 /// The windows of a pooled or per-model reading (Antigravity, for one), whose
 /// aggregate windows are ignored because they reflect pools the routed models
 /// may not draw on. Pool windows (`gemini-5h`,

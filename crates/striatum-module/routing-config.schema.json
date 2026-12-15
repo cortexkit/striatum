@@ -815,6 +815,19 @@
             "user"
           ],
           "x-ck-level": "expert"
+        },
+        "weekly_reserve_percent": {
+          "default": 1.0,
+          "description": "Share of each weekly quota no request may use, 0 to 100 percent.",
+          "maximum": 100,
+          "minimum": 0,
+          "title": "Weekly quota always kept free (%)",
+          "type": "number",
+          "x-ck-apply": "live",
+          "x-ck-layers": [
+            "user"
+          ],
+          "x-ck-level": "expert"
         }
       },
       "type": "object",
@@ -1552,6 +1565,19 @@
             "user"
           ],
           "x-ck-required": false
+        },
+        "weekly_reserve_percent": {
+          "description": "Share of each weekly quota no request may use, 0 to 100 percent. Leave unset to use the default account setting.",
+          "maximum": 100,
+          "minimum": 0,
+          "title": "Weekly quota always kept free (%)",
+          "type": "number",
+          "x-ck-apply": "live",
+          "x-ck-inherits": "/accounts/weekly_reserve_percent",
+          "x-ck-layers": [
+            "user"
+          ],
+          "x-ck-required": false
         }
       },
       "type": "object",
@@ -2000,7 +2026,8 @@
         "ordered": "main-first",
         "paid_credits": true,
         "strategy": "sticky",
-        "unknown_reset_retry": "900s"
+        "unknown_reset_retry": "900s",
+        "weekly_reserve_percent": 1.0
       },
       "description": "Default account selection and spending rules, unless a provider overrides them.",
       "title": "Default account settings",

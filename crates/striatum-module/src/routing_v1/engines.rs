@@ -338,13 +338,8 @@ fn select_request(
         view.inputs.clone()
     } else {
         std::sync::Arc::new(
-            crate::prepare_selection_inputs(
-                deps.quota_cache,
-                deps.store,
-                config.pricing(),
-                &config.quota_model_pools(),
-            )
-            .map_err(store_refusal)?,
+            crate::prepare_selection_inputs(deps.quota_cache, deps.store, &config)
+                .map_err(store_refusal)?,
         )
     };
     let mut candidates: Vec<EngineCandidate<EvalScore, FactNumber>> = Vec::new();
