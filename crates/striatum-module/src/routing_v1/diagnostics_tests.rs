@@ -9,6 +9,9 @@ use subc_protocol::FrameType;
 
 use super::conformance_tests::{reserved, Harness, Route};
 
+#[path = "diagnostics_reachable_tests.rs"]
+mod reachable;
+
 const NOW: u64 = 1_800_000_000_000;
 const OP: &str = crate::diagnostics_findings::OP;
 

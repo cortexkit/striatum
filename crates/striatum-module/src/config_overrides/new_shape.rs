@@ -643,6 +643,21 @@ impl LiveConfig {
         .is_none()
     }
 
+    /// A named pin is enough for the reachability report; only restrictions
+    /// that leave no possible consumer remove the route from the report.
+    pub(crate) fn route_allowed_for_any_consumer(&self, route: &str) -> bool {
+        self.config
+            .refusal_with_models(
+                None,
+                route,
+                true,
+                false,
+                PinOnlyScope::ProviderAndModel,
+                self.compiled.entities.matching(route),
+            )
+            .is_none()
+    }
+
     /// Media engines have no subscription alternative, so chat provider pin-only
     /// rules must not disable automatic media choice. Model pin-only rules still
     /// bind; the built-in rule requiring metered chat routes to be pinned does not.
@@ -691,7 +706,7 @@ impl LiveConfig {
         scope: PinOnlyScope,
     ) -> Option<EntityRefusal<'a>> {
         self.config.refusal_with_models(
-            consumer,
+            Some(consumer),
             route,
             pinned,
             default_pin_only,
@@ -788,7 +803,7 @@ impl RoutingConfigFile {
     ) -> Option<String> {
         let index = EntityPolicyIndex::compile(self);
         self.refusal_with_models(
-            consumer,
+            Some(consumer),
             route,
             pinned,
             false,
@@ -816,7 +831,7 @@ impl RoutingConfigFile {
             .collect();
         models.sort_by_key(|(key, _)| key.len());
         self.refusal_with_models(
-            consumer,
+            Some(consumer),
             route,
             pinned,
             default_pin_only,
@@ -829,7 +844,7 @@ impl RoutingConfigFile {
 
     fn refusal_with_models<'a, 'rules>(
         &self,
-        consumer: &str,
+        consumer: Option<&str>,
         route: &'a str,
         pinned: bool,
         default_pin_only: bool,
@@ -879,15 +894,31 @@ impl RoutingConfigFile {
             pin_only = Some((RuleSource::BuiltIn, true));
         }
         if let Some((source, names)) = only_for {
-            if !names.iter().any(|name| consumer_matches(name, consumer)) {
+            let allowed = |consumer| names.iter().any(|name| consumer_matches(name, consumer));
+            // If an allowed prefix is itself blocked, all of its children are
+            // blocked as well. If it is not blocked, the prefix itself is a witness.
+            let admits = consumer.map_or_else(
+                || {
+                    names.iter().any(|name| {
+                        !not_for.is_some_and(|(_, blocked)| {
+                            blocked.iter().any(|prefix| consumer_matches(prefix, name))
+                        })
+                    })
+                },
+                allowed,
+            );
+            if !admits {
                 return Some(EntityRefusal::new(
                     source,
-                    format!("{source} {names:?} does not name {consumer:?}"),
+                    format!(
+                        "{source} {names:?} does not name {:?}",
+                        consumer.unwrap_or_default()
+                    ),
                     names.iter().any(|name| name.contains('.')),
                 ));
             }
         }
-        if let Some((source, names)) = not_for {
+        if let (Some((source, names)), Some(consumer)) = (not_for, consumer) {
             if let Some(name) = names.iter().find(|name| consumer_matches(name, consumer)) {
                 return Some(EntityRefusal::new(
                     source,
@@ -905,7 +936,7 @@ impl RoutingConfigFile {
                 ));
             }
         }
-        if let Some((source, names)) = pin_only_for {
+        if let (Some((source, names)), Some(consumer)) = (pin_only_for, consumer) {
             if !pinned {
                 if let Some(name) = names.iter().find(|name| consumer_matches(name, consumer)) {
                     return Some(EntityRefusal::new(

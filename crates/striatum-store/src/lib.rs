@@ -61,7 +61,9 @@ mod diagnostics;
 pub mod job_timing;
 mod operator_quality;
 mod prune_facts;
+mod unscored_reachable;
 pub use operator_quality::{OperatorQuality, UnscoredAdmissibleModel};
+pub use unscored_reachable::ReachableModelSighting;
 mod block_state;
 #[cfg(feature = "test-support")]
 pub use block_state::{count_recheck_rows, recheck_row_visits};
@@ -331,7 +333,7 @@ const MIGRATION_068: &str = include_str!("../migrations/068_account_demand_by_ac
 const MIGRATION_069: &str = include_str!("../migrations/069_task_workload.sql");
 const MIGRATION_071: &str = include_str!("../migrations/071_service_tiers.sql");
 
-fn route_state_migrations() -> [Migration; 105] {
+fn route_state_migrations() -> [Migration; 106] {
     [
         Migration {
             version: 1,
@@ -749,6 +751,10 @@ fn route_state_migrations() -> [Migration; 105] {
         Migration {
             version: 106,
             statements: include_str!("../migrations/106_cover_catalog_prune_decisions.sql"),
+        },
+        Migration {
+            version: 107,
+            statements: include_str!("../migrations/107_unscored_reachable_models.sql"),
         },
     ]
 }

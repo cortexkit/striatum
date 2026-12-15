@@ -149,6 +149,7 @@ impl SqliteRouteStateStore {
                     OR model IN (SELECT route_key FROM routing_operator_quality)",
                     [],
                 )?;
+                crate::unscored_reachable::remove_graded_sightings(&tx)?;
                 tx.commit()
             })
             .map_err(err)

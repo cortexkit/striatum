@@ -1,0 +1,33 @@
+{
+  "result": {
+    "findings": [
+      {
+        "check": "unscored_reachable_model",
+        "count": 1,
+        "first_seen_ms": 1800000000000,
+        "hint": "ask the operator to grade fixture-lab/new-chat in Fusiform",
+        "key": "fixture-lab/new-chat",
+        "last_seen_ms": 1800000000000,
+        "model": "fixture-lab/new-chat",
+        "routes": [
+          "fixture-provider/keyless-chat",
+          "fixture-provider/new-chat"
+        ],
+        "samples": [
+          {
+            "first_seen_ms": 1800000000000,
+            "model": "fixture-lab/new-chat",
+            "routes": [
+              "fixture-provider/keyless-chat",
+              "fixture-provider/new-chat"
+            ]
+          }
+        ],
+        "severity": "info",
+        "summary": "fixture-lab/new-chat is reachable without an operator grade"
+      }
+    ],
+    "generated_at_ms": 1800000000000,
+    "window_ms": 21600000
+  }
+}

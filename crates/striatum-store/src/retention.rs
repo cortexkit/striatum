@@ -699,6 +699,23 @@ impl SqliteRouteStateStore {
         })
     }
 
+    /// Delete inactive reachability sightings in bounded oldest-first batches.
+    pub fn prune_unscored_reachable_models(
+        &self,
+        before: i64,
+        limit: usize,
+    ) -> RouteStateResult<usize> {
+        self.retention_write(|tx| {
+            tx.execute(
+                "DELETE FROM routing_unscored_reachable_models WHERE rowid IN ( \
+                   SELECT rowid FROM routing_unscored_reachable_models \
+                     INDEXED BY routing_unscored_reachable_models_by_last_seen \
+                   WHERE last_seen_ms < ?1 ORDER BY last_seen_ms LIMIT ?2)",
+                params![before, limit_param(limit)],
+            )
+        })
+    }
+
     /// Delete at most `limit` quota readings observed before `before`, oldest
     /// first.
     pub fn prune_quota_reading_log(&self, before: i64, limit: usize) -> RouteStateResult<usize> {

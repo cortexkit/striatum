@@ -53,6 +53,8 @@
 //!   [`RETIRED_FENCE_ORIGIN_WINDOW_MS`].
 //! - `routing_unscored_admissible_models`: diagnostics read sightings within
 //!   their scan window; kept for the decision window after the last sighting.
+//! - `routing_unscored_reachable_models`: kept for the same decision window
+//!   after routing last found a usable runner and login for the model.
 //! - `quota_reading_log`: kept for `READING_LOG_RETENTION_DAYS` (three).
 //!
 //! The windows come from the `retention` block of the routing file, re-read
@@ -388,6 +390,7 @@ pub struct RetentionPassReport {
     /// and the retirement archive.
     pub retired_fence_origins: usize,
     pub unscored_admissible_models: usize,
+    pub unscored_reachable_models: usize,
     pub quota_readings: usize,
     /// Key-pool leases and session bindings past
     /// [`POOL_KEY_HISTORY_WINDOW_MS`].
@@ -423,6 +426,7 @@ impl RetentionPassReport {
             + self.routing_call_counts
             + self.retired_fence_origins
             + self.unscored_admissible_models
+            + self.unscored_reachable_models
             + self.quota_readings
             + self.pool_key_rows
     }
@@ -839,6 +843,13 @@ fn run_retention_pass_with_affinity_sweep(
         batches,
         || counted(store.prune_unscored_admissible_models(decided_before, rows)),
     );
+    let (reachable, reachable_drained) = drain(
+        "routing_unscored_reachable_models",
+        control,
+        per_table,
+        batches,
+        || counted(store.prune_unscored_reachable_models(decided_before, rows)),
+    );
     let readings_before = striatum_core::quota_poll::reading_log_retention_cutoff(now_ms);
     let (quota_readings, quota_readings_drained) =
         drain("quota_reading_log", control, per_table, batches, || {
@@ -876,6 +887,7 @@ fn run_retention_pass_with_affinity_sweep(
     report.routing_call_counts = call_counts;
     report.retired_fence_origins = retired_origins;
     report.unscored_admissible_models = unscored;
+    report.unscored_reachable_models = reachable;
     report.quota_readings = quota_readings;
     report.pool_key_rows = pool_key_rows;
     report.drained = shadow_drained
@@ -900,6 +912,7 @@ fn run_retention_pass_with_affinity_sweep(
         && call_counts_drained
         && retired_origins_drained
         && unscored_drained
+        && reachable_drained
         && quota_readings_drained
         && pool_key_rows_drained;
     report
@@ -2159,6 +2172,8 @@ mod tests {
                  INSERT INTO retirement_tombstone VALUES ('route', '[\"x/new\"]', 'e', 0, {recent});
                  INSERT INTO routing_unscored_admissible_models VALUES ('m/old', 0, {idle});
                  INSERT INTO routing_unscored_admissible_models VALUES ('m/new', 0, {recent});
+                 INSERT INTO routing_unscored_reachable_models VALUES ('m/old', 0, {idle});
+                 INSERT INTO routing_unscored_reachable_models VALUES ('m/new', 0, {recent});
                  INSERT INTO pending_quota_reading_log (account_key, window_key, observed_at, used_percent, is_stale)
                    VALUES ('a/b', 'w', {four_days}, 10.0, 0), ('a/b', 'w', {two_days}, 20.0, 0);",
                 start = NOW - 100 * DAY_MS,
@@ -2175,6 +2190,15 @@ mod tests {
         assert_eq!(report.routing_call_counts, 1);
         assert_eq!(report.retired_fence_origins, 1);
         assert_eq!(report.unscored_admissible_models, 1);
+        assert_eq!(report.unscored_reachable_models, 1);
+        assert_eq!(
+            store
+                .unscored_reachable_model_sightings()
+                .unwrap()
+                .into_keys()
+                .collect::<Vec<_>>(),
+            ["m/new"]
+        );
         assert_eq!(report.quota_readings, 1);
         assert!(report.drained);
         assert_eq!(

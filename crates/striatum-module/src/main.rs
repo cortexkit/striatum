@@ -43,6 +43,7 @@ mod legacy_wire;
 mod literal_census_tests;
 mod logging;
 mod managed_settings;
+mod unscored_reachable;
 pub(crate) use logging::{info_operator, warn_operator};
 #[cfg(test)]
 pub(crate) use logging::{

@@ -136,6 +136,18 @@ pub(crate) fn apply_fusiform_catalog_snapshot_for_providers(
     store.apply_fusiform_catalog_snapshot_for_providers(facts, cursor, mapped_providers, retained)
 }
 
+pub(crate) fn observe_unscored_reachable_models(
+    store: &SqliteRouteStateStore,
+    models: &[&str],
+    now_ms: i64,
+) -> RouteStateResult<()> {
+    #[cfg(test)]
+    let _writer_entry = striatum_store::writer_entry_trace::enter(
+        "module_adapter::observe_unscored_reachable_models",
+    );
+    store.observe_unscored_reachable_models(models, now_ms)
+}
+
 pub(crate) fn put_account_vault_roster(
     store: &SqliteRouteStateStore,
     roster: &PersistedVaultRoster,
