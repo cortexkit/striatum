@@ -459,6 +459,17 @@ fn publish_readings(quota: &crate::account_quota::SharedAccountQuota) {
 /// the account loop does, with the vault roster the loop reads them through.
 fn refresh_blocks(harness: &Harness, quota: &crate::account_quota::SharedAccountQuota, now: i64) {
     let mut state = quota.lock().unwrap().clone();
+    attach_quota_roster(&mut state, now);
+    crate::account_selection::block_recovery::refresh_all_blocks(
+        harness.store(),
+        &state,
+        &harness.operator_config(),
+        now,
+    )
+    .unwrap();
+}
+
+fn attach_quota_roster(state: &mut crate::account_quota::AccountQuotaState, now: i64) {
     let row = |id: &str, account: &str| ListedCredential {
         id: id.into(),
         account_id: Some(account.into()),
@@ -471,7 +482,7 @@ fn refresh_blocks(harness: &Harness, quota: &crate::account_quota::SharedAccount
         ..Default::default()
     };
     crate::account_quota::apply_roster_listing(
-        &mut state,
+        state,
         &ScopedCredentialListing {
             view: "two-google-sign-ins".into(),
             credentials: vec![row(OPEN, OPEN_ACCOUNT), row(SPENT, SPENT_ACCOUNT)],
@@ -479,13 +490,6 @@ fn refresh_blocks(harness: &Harness, quota: &crate::account_quota::SharedAccount
         },
         now,
     );
-    crate::account_selection::block_recovery::refresh_all_blocks(
-        harness.store(),
-        &state,
-        &harness.operator_config(),
-        now,
-    )
-    .unwrap();
 }
 
 /// The account a request for `model` is admitted to, or `None` when refused.
@@ -716,6 +720,41 @@ async fn a_refusal_on_a_model_drawing_on_two_pools_blocks_the_account_and_is_pro
         "one recheck later the account is probed"
     );
     assert_eq!(account_blocks(&harness), vec![Value::Null]);
+}
+
+#[tokio::test]
+async fn an_inferred_argon_pool_block_applies_to_argon_but_not_to_carbon() {
+    let _clock = crate::InjectedClock::set(NOW as u64);
+    let harness = setup_models(&[CARBON, ARGON]);
+    harness.edit_config(|config| {
+        config["quota_model_pools"] = json!([{"model_prefix": ARGON, "pool": "gemini-argon"}]);
+    });
+    let quota = readings(
+        NOW - 30_000,
+        open_spent_windows(),
+        vec![window(
+            "gemini-argon-wtu-weekly",
+            100.0,
+            10080,
+            SPENT_GEMINI_RESET,
+        )],
+    );
+    attach_quota_roster(&mut quota.lock().unwrap(), NOW - 30_000);
+    refuse_on_grace(&harness, ARGON, quota).await;
+    assert_eq!(
+        account_blocks(&harness),
+        vec![json!({"window_minutes":null,"scope":{"kind":"every_model"},"name":"gemini-argon"})]
+    );
+
+    // Both models can use the family pool, but only Argon draws on the extra
+    // pool. The partial reading doesn't speak for the blocked Argon pool.
+    let family_headroom = readings(NOW + 60_000, open_spent_windows(), grace_windows(5.0, 5.0));
+    let context = load(&harness, &family_headroom, NOW + 60_000);
+    assert_eq!(
+        model_account(&context, CARBON).as_deref(),
+        Some(SPENT_ACCOUNT)
+    );
+    assert_eq!(model_account(&context, ARGON), None);
 }
 
 /// Whether, 16 minutes after Broca's Carbon refusal on the other account,

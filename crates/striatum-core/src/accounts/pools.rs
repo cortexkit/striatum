@@ -183,12 +183,28 @@ impl PoolKey {
         }
     }
 
-    /// Whether a block on this key restricts a request for `model` of
-    /// `family` that draws on `request_pool`. A named pool restricts every
-    /// model in its scope except one known to draw on a different pool.
-    pub fn applies_to(&self, model: &str, family: ModelFamily, request_pool: Option<&str>) -> bool {
+    /// Named Antigravity pools follow model membership: a model can draw on
+    /// its family pool and a separate configured pool. Other names still
+    /// match the request's pool exactly when it names one.
+    pub fn applies_to(
+        &self,
+        model: &str,
+        family: ModelFamily,
+        request_pool: Option<&str>,
+        model_pools: &[crate::quota_extract::ModelPool],
+    ) -> bool {
         self.scope.applies_to(model, family)
             && match (&self.name, request_pool) {
+                (Some(name), _)
+                    if crate::quota_extract::requires_account_pool(model)
+                        && crate::quota_extract::is_antigravity_pool_name(name, model_pools) =>
+                {
+                    crate::quota_extract::antigravity_capacity_draws_on_pool(
+                        model,
+                        name,
+                        model_pools,
+                    )
+                }
                 (Some(name), Some(pool)) => name == pool,
                 _ => true,
             }
@@ -728,8 +744,8 @@ mod tests {
             Some(key(None, PoolScope::Family(ModelFamily::Opus), Some("x"))),
             ResetTime::Missing,
         );
-        assert!(x.applies_to("claude-opus-5-5", ModelFamily::Opus, None));
-        assert!(!x.applies_to("claude-fable-5", ModelFamily::Fable, None));
+        assert!(x.applies_to("claude-opus-5-5", ModelFamily::Opus, None, &[]));
+        assert!(!x.applies_to("claude-fable-5", ModelFamily::Fable, None, &[]));
         let gemini = block(
             Some(key(Some(300), PoolScope::EveryModel, Some("gemini"))),
             ResetTime::Missing,
@@ -737,10 +753,21 @@ mod tests {
         assert!(gemini.applies_to(
             "antigravity-gemini-3.6-flash",
             ModelFamily::Other,
-            Some("gemini")
+            Some("gemini"),
+            &[],
         ));
-        assert!(!gemini.applies_to("antigravity-claude-opus", ModelFamily::Other, Some("3p")));
-        assert!(block(None, ResetTime::Missing).applies_to("any", ModelFamily::Other, Some("3p")));
+        assert!(!gemini.applies_to(
+            "antigravity-claude-opus",
+            ModelFamily::Other,
+            Some("3p"),
+            &[]
+        ));
+        assert!(block(None, ResetTime::Missing).applies_to(
+            "any",
+            ModelFamily::Other,
+            Some("3p"),
+            &[]
+        ));
     }
 
     #[test]
