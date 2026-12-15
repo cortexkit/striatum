@@ -338,12 +338,15 @@ impl PoolPeriod {
         }
     }
 
+    fn window_minutes(self) -> u32 {
+        match self {
+            Self::FiveHour => 300,
+            Self::Weekly => 10_080,
+        }
+    }
+
     fn window_ms(self) -> f64 {
-        let minutes = match self {
-            Self::FiveHour => 300.0,
-            Self::Weekly => 10_080.0,
-        };
-        minutes * 60_000.0
+        f64::from(self.window_minutes()) * 60_000.0
     }
 }
 
@@ -366,6 +369,26 @@ const ANTIGRAVITY_POOL_WINDOW_IDS: &[(&str, &str, PoolPeriod)] = &[
     ),
 ];
 
+fn antigravity_pool_and_period(id: &str) -> Option<(&'static str, PoolPeriod)> {
+    ANTIGRAVITY_POOL_WINDOW_IDS
+        .iter()
+        .find_map(|&(known, pool, period)| (known == id).then_some((pool, period)))
+}
+
+/// Turn a limit report's exact window ID into the pool and duration that
+/// Usage Limits readings use for the same window.
+pub fn antigravity_pool_key_for_window(id: &str) -> Option<(&'static str, u32)> {
+    let (pool, period) = antigravity_pool_and_period(id)?;
+    Some((pool, period.window_minutes()))
+}
+
+pub(crate) fn is_antigravity_pool_name(pool: &str, model_pools: &[ModelPool]) -> bool {
+    ANTIGRAVITY_POOL_WINDOW_IDS
+        .iter()
+        .any(|&(_, name, _)| name == pool)
+        || model_pools.iter().any(|entry| entry.pool == pool)
+}
+
 /// Recognize an Antigravity pool window by its exact id. The id fixes both the
 /// pool and the period. A `windowKind` we know must name the same period; when it
 /// names another, the producer and this table disagree about what the window
@@ -377,18 +400,15 @@ const ANTIGRAVITY_POOL_WINDOW_IDS: &[(&str, &str, PoolPeriod)] = &[
 /// the routing module's account status still lists it, so a new bucket stays
 /// visible.
 fn antigravity_pool_window(item: &ExtraWindow) -> Option<(&'static str, PoolPeriod)> {
-    let id = item.id.as_deref()?;
-    let (_, pool, period) = ANTIGRAVITY_POOL_WINDOW_IDS
-        .iter()
-        .find(|(known_id, _, _)| *known_id == id)?;
+    let (pool, period) = antigravity_pool_and_period(item.id.as_deref()?)?;
     let window_kind = item.window_kind.as_deref().or_else(|| {
         item.window
             .as_ref()
             .and_then(|window| window.window_kind.as_deref())
     });
     match window_kind.and_then(PoolPeriod::from_window_kind) {
-        Some(declared) if declared != *period => None,
-        _ => Some((pool, *period)),
+        Some(declared) if declared != period => None,
+        _ => Some((pool, period)),
     }
 }
 

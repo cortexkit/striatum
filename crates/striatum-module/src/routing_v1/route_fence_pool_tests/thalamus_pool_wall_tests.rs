@@ -11,6 +11,7 @@ const REPORTED_AT: i64 = RESET - 5 * 60_000;
 const GEMINI: Wall = Wall {
     model: NEON,
     pool: "gemini-weekly",
+    stored_pool: "gemini",
     body: include_str!(
         "../../../fixtures/thalamus-antigravity-pool-walls-v1/gemini-weekly-wall.json"
     ),
@@ -18,12 +19,14 @@ const GEMINI: Wall = Wall {
 const THIRD_PARTY: Wall = Wall {
     model: CLAUDE,
     pool: "3p-weekly",
+    stored_pool: "3p",
     body: include_str!("../../../fixtures/thalamus-antigravity-pool-walls-v1/3p-weekly-wall.json"),
 };
 
 struct Wall {
     model: &'static str,
     pool: &'static str,
+    stored_pool: &'static str,
     body: &'static str,
 }
 
@@ -108,7 +111,7 @@ fn assert_block(block: &AccountPoolFenceRow, wall: &Wall, admission: &str) {
     assert_eq!(block.evidence.account_id, SPENT_ACCOUNT);
     assert_eq!(block.evidence.admission_id.as_deref(), Some(admission));
     let key = block.pool_key.as_ref().expect("not a whole-account block");
-    assert_eq!(key.name.as_deref(), Some(wall.pool));
+    assert_eq!(key.name.as_deref(), Some(wall.stored_pool));
     assert_eq!(key.window_minutes, Some(10080));
     let fence: Fence = serde_json::from_str(&block.evidence.fence_json).unwrap();
     assert_eq!(fence.reset, ResetTime::At(RESET));
@@ -165,8 +168,8 @@ async fn assert_selective_refill(wall: &Wall, sibling: &Wall) {
             .find(|block| block.pool_key.as_ref().and_then(|key| key.name.as_deref()) == Some(pool))
             .unwrap()
     };
-    assert_block(find(wall.pool), wall, "refill-target");
-    assert_block(find(sibling.pool), sibling, "refill-sibling");
+    assert_block(find(wall.stored_pool), wall, "refill-target");
+    assert_block(find(sibling.stored_pool), sibling, "refill-sibling");
 
     // A partial reading refills just the exact named pool. The other weekly
     // block on the same account has the same reset and window length, but no refill.

@@ -186,6 +186,7 @@ pub(super) fn decision_window(
                         model,
                         family,
                         request_pool(None, &account.routing_provider, model).as_deref(),
+                        &policy.model_pools,
                     )
             }) {
                 if let Some(window) = classes.and_then(|classes| {

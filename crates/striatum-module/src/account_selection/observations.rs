@@ -1007,6 +1007,23 @@ fn apply_confirmation(
                     .and_then(limit_window::runner_window),
                 _ => None,
             };
+            // The relay names a window; Usage Limits names its pool and
+            // duration separately. Keep both parts so another period of the
+            // same pool cannot clear this block.
+            if let ObservationKind::BrocaLimitExhausted { pool: Some(id), .. } = &observation.kind {
+                if striatum_core::quota_extract::requires_account_pool(&normalize(&admission.model))
+                {
+                    if let Some((name, minutes)) =
+                        striatum_core::quota_extract::antigravity_pool_key_for_window(id)
+                    {
+                        fence.pool = Some(striatum_core::accounts::PoolKey {
+                            window_minutes: Some(minutes),
+                            scope: striatum_core::accounts::PoolScope::EveryModel,
+                            name: Some(name.into()),
+                        });
+                    }
+                }
+            }
             // A runner clock ahead of routing cannot postpone both recovery
             // and the next probe. The original timestamp remains in the
             // append-only observation, separate from this operational fence.
