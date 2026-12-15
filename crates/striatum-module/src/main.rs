@@ -1040,6 +1040,9 @@ pub(crate) fn manifest(module_id: &str) -> ModuleManifest {
         .expect("the display name constant is valid plain text")
         .module_name(Some("Striatum".into()))
         .expect("the module name is valid plain text")
+        // The Lucide icon the desktop app's Settings shows beside the module.
+        .icon("route")
+        .expect("the icon name is a valid Lucide name")
         .trust_tier(Some(TrustTier::FirstParty))
         // Routing runs no third-party code in its own process. Without this
         // explicit `false`, Connected Devices ignores the phone declarations
