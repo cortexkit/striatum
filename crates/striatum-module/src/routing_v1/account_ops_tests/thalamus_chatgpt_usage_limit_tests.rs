@@ -309,7 +309,7 @@ async fn chatgpt_weekly_plugin_and_relay_reports_leave_one_block() {
     start(&runner).await;
 
     // Both the OpenCode sign-in plugin and the relay report through Thalamus.
-    // They describe one refusal on the same admitted run with separate event IDs.
+    // They describe one refusal for the same run, with separate event IDs.
     let plugin = replay(
         &runner,
         LIMIT,

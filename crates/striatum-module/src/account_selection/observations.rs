@@ -1088,8 +1088,9 @@ fn apply_confirmation(
             }
             let evidence = evidence.to_string();
             // Equivalent reports keep the existing recheck schedule and claim.
-            // A changed block replaces its old origins so a stale claim cannot
-            // complete against new evidence. Observation records stay intact.
+            // A changed block clears its earlier block rows, so a recovery probe
+            // claimed on an old row cannot complete against the new evidence.
+            // The observation records themselves stay intact.
             let unchanged = prior_blocks.iter().find(|row| {
                 row.evidence.fence_json == evidence && row.recovery_set == fence.recovery_set
             });
@@ -1139,7 +1140,9 @@ fn merge_limit_evidence(
         .active_pool_fences(provider)?
         .into_iter()
         .filter(|row| {
-            // Credential-conversion holds have their own recovery lifecycle.
+            // Only blocks written from a runner's observation merge. Blocks that
+            // routing derives from a credential's refusal record have no
+            // observation id and are cleared together with that record.
             row.evidence.observation_id.is_some()
                 && row.evidence.account_id == fence.account_id
                 && row.pool_key == fence.pool
