@@ -319,10 +319,16 @@ pub struct Fence {
 impl Fence {
     /// Whether this block restricts a request for `model` of `family` that
     /// draws on `request_pool`. A whole-account block restricts every model.
-    pub fn applies_to(&self, model: &str, family: ModelFamily, request_pool: Option<&str>) -> bool {
+    pub fn applies_to(
+        &self,
+        model: &str,
+        family: ModelFamily,
+        request_pool: Option<&str>,
+        model_pools: &[crate::quota_extract::ModelPool],
+    ) -> bool {
         self.pool
             .as_ref()
-            .is_none_or(|key| key.applies_to(model, family, request_pool))
+            .is_none_or(|key| key.applies_to(model, family, request_pool, model_pools))
     }
 }
 

@@ -372,6 +372,22 @@ import (manifest SHA-256
 | --- | --- |
 | `thalamus-antigravity-surfaces-v2/routing-hello-runner.json` | `0a0d2575adbb71324ff56c3d0ef644477eb753ae1468799073d59fce241b85f0` |
 
+## Thalamus Antigravity weekly pool walls
+
+`thalamus-antigravity-pool-walls-v1/` copies the two supplied Thalamus
+`route.account_observe` bodies byte for byte from
+`.cortexkit/internal-docs/contract-ref/thalamus-antigravity-pool-walls-v1/`.
+They record the Antigravity gateway's observations for `QUOTA_EXHAUSTED` on
+the Gemini and third-party weekly pools. The source `SHA256SUMS` was verified
+before import (manifest SHA-256
+`3fd0f8a5c12112298b4b36d90885879a86eb0594ed0fee543397258c5e6bf1e2`).
+The reader tests replace only the admission and event IDs when sending the bodies.
+
+| Imported path | SHA-256 |
+| --- | --- |
+| `thalamus-antigravity-pool-walls-v1/gemini-weekly-wall.json` | `9f7a31e9765db5f061bdbff829d42bf08b00361d0d035951520352d84d233a07` |
+| `thalamus-antigravity-pool-walls-v1/3p-weekly-wall.json` | `90626b794f204a8ce7c5f534557614dfa192cfaca1994bc404c3f20cbeb33ffc` |
+
 ## Thalamus ChatGPT usage-limit routing v1
 
 `thalamus-chatgpt-usage-limit-routing-v1/` copies the relay's three request

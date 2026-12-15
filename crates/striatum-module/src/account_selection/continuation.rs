@@ -488,7 +488,7 @@ pub(crate) fn continue_account_with_call(
             let observed_reset = if reported_reset.is_none() && request.exhausted.limit_window != "signed_out" {
                 load_fences(tx, provider)?.iter().filter(|fence| {
                     fence.account_id == current.account_id && fence.observed_at_ms == same_refusal_at
-                        && fence.applies_to(&previous.model, family, pool.as_deref())
+                         && fence.applies_to(&previous.model, family, pool.as_deref(), &policy.model_pools)
                 }).filter_map(|fence| fence.reset.at_ms().filter(|at| *at > reported_at)).max()
             } else { None };
             let own_reset = reported_reset.or(observed_reset);
@@ -565,7 +565,7 @@ pub(crate) fn continue_account_with_call(
             let blocks = load_blocks(tx,provider)?;
             let mut account_holds = BTreeMap::<&str, Option<i64>>::new();
             let mut fence_windows = BTreeMap::<&str, Vec<limit_window::Evidence>>::new();
-            for (id, fence) in blocks.iter().filter(|(_, fence)| fence.applies_to(&previous.model, family, pool.as_deref())) {
+             for (id, fence) in blocks.iter().filter(|(_, fence)| fence.applies_to(&previous.model, family, pool.as_deref(), &policy.model_pools)) {
                 let reset = fence.reset.at_ms();
                 // Leave past-reset fences to the ordinary admission allocator.
                 // It checks for a binding reading and claims any due recovery

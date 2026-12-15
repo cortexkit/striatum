@@ -1585,7 +1585,14 @@ pub(crate) fn preflight_model_for_class_with_reset(
                 .chain(
                     fences
                         .iter()
-                        .filter(|fence| fence.applies_to(model, family, request.pool.as_deref()))
+                        .filter(|fence| {
+                            fence.applies_to(
+                                model,
+                                family,
+                                request.pool.as_deref(),
+                                &policy.model_pools,
+                            )
+                        })
                         .filter_map(|fence| fence.reset.at_ms()),
                 );
             let reset_at_ms = if matches!(
@@ -1840,6 +1847,7 @@ pub(super) fn serve_with_pin_diagnostic(
                         &params.model,
                         policy.family_for_model(&params.model),
                         bound_pool.as_deref(),
+                        &policy.model_pools,
                     )
             })
     });

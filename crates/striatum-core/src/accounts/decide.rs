@@ -461,7 +461,12 @@ impl<'a> Allocator<'a> {
             .iter()
             .filter(|fence| {
                 fence.account_id == account_id
-                    && fence.applies_to(&self.model, self.family, self.request.pool.as_deref())
+                    && fence.applies_to(
+                        &self.model,
+                        self.family,
+                        self.request.pool.as_deref(),
+                        &self.policy.model_pools,
+                    )
             })
             .filter(|fence| block_end(fence, reading, self.now, self.policy).is_none())
             .collect();
@@ -942,7 +947,12 @@ impl<'a> Allocator<'a> {
         let account = &affinity.account_id;
         let fence = self.context.due_quota_probe_fences.iter().find(|fence| {
             &fence.account_id == account
-                && fence.applies_to(&self.model, self.family, self.request.pool.as_deref())
+                && fence.applies_to(
+                    &self.model,
+                    self.family,
+                    self.request.pool.as_deref(),
+                    &self.policy.model_pools,
+                )
         })?;
         if self.using_credits(account) || !self.roster_usable() {
             return None;
