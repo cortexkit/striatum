@@ -372,6 +372,21 @@ import (manifest SHA-256
 | --- | --- |
 | `thalamus-antigravity-surfaces-v2/routing-hello-runner.json` | `0a0d2575adbb71324ff56c3d0ef644477eb753ae1468799073d59fce241b85f0` |
 
+## Thalamus ChatGPT usage-limit routing v1
+
+`thalamus-chatgpt-usage-limit-routing-v1/` copies the relay's three request
+envelopes byte for byte from
+`.cortexkit/internal-docs/contract-ref/thalamus-chatgpt-usage-limit-routing-v1/`.
+Thalamus captured them by running its relay against a stand-in routing peer,
+without a ChatGPT sign-in. The supplied `SHA256SUMS` was verified before import
+(manifest SHA-256 `a43a9631f74667694590af237162e6a25f74c45a22b0ec37fbf202aeaef5079f`).
+
+| Imported path | SHA-256 |
+| --- | --- |
+| `thalamus-chatgpt-usage-limit-routing-v1/account-observe-limit.json` | `f98c359df3a1c0eb7dedfd2553312c064e44415e05a37f7fc878b45df22e067e` |
+| `thalamus-chatgpt-usage-limit-routing-v1/account-observe-run-finished.json` | `dbc247e87d12c196b8d26d5d81b090f9ba9d7e3f1798c5b3161afbc0ff97fd1f` |
+| `thalamus-chatgpt-usage-limit-routing-v1/account-for-continue.json` | `78693f5ec9d512343300ae7c67c4b9e8b0bc2a811877f4a5b1460e01210e7dc1` |
+
 ## Thalamus per-harness `role.describe` bodies
 
 `thalamus-describe-530d6c9f9/` copies Thalamus's pinned describe fixtures from
