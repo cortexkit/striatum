@@ -28,6 +28,7 @@ pub(super) fn render() -> String {
     allow_project_consumers(&mut schema, defs);
     allow_project_model_limits(&mut schema, defs);
     apply_levels(&mut schema, defs);
+    apply_fleet_settings(&mut schema);
     schema["$defs"] = json!(defs);
     strip_unenforced_keywords(&mut schema);
     serde_json::to_string_pretty(&schema).unwrap() + "\n"
@@ -242,6 +243,31 @@ fn apply_levels(schema: &mut Value, defs: &mut Map<String, Value>) {
     }
     for name in ["by", "extra", "extra_by", "floor", "top_k"] {
         tag_group_setting(defs, "PanelPolicy", name, "expert");
+    }
+}
+
+fn apply_fleet_settings(schema: &mut Value) {
+    let properties = schema["properties"].as_object_mut().unwrap();
+    for name in [
+        "accounts",
+        "consecutive_terminal_failure_threshold",
+        "consumer_priorities",
+        "consumers",
+        "demand_exponent",
+        "head_agents",
+        "min_best_effort_adequacy",
+        "model_limits",
+        "models",
+        "overqualification",
+        "panels",
+        "providers",
+        "quota_model_pools",
+        "subscription_multipliers",
+    ] {
+        let setting = properties
+            .get_mut(name)
+            .unwrap_or_else(|| panic!("settings schema has no {name} setting"));
+        setting["x-ck-fleet"] = json!(true);
     }
 }
 

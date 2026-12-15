@@ -871,6 +871,16 @@ Tools this runner can provide, named by capability tags such as `code.read/v1`. 
 
 Divide estimated subscription costs by these numbers, as a map from provider ID to a number greater than 0. A provider's own `/providers/subscription_multiplier` takes precedence. Default: empty.
 
+## Settings shared by every computer
+
+You can set a fleet-wide value for each of these routing settings:
+
+- Models, providers, consumer routing preferences, model token limits, panel selection rules, and account selection rules.
+- Subscription cost multipliers, quota model pools, agents allowed to use reserved quota, and consumer scheduling priorities.
+- Overqualification rules, the demand exponent, the minimum best-effort adequacy, and the threshold for consecutive terminal failures.
+
+If a computer sets any part of one of these settings locally, its own value wins for that whole setting. The daemon does not mix in any part of the fleet value. Remove the local setting to use the fleet value again.
+
 ## Commands
 
 Routing adds no commands to `ck`. Its program, `ck-striatum`, is in CortexKit's program folder rather than on your `PATH`, and has these one-off modes for checking it by hand:

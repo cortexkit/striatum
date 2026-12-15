@@ -2032,6 +2032,7 @@
       "description": "Default account selection and spending rules, unless a provider overrides them.",
       "title": "Default account settings",
       "x-ck-apply": "live",
+      "x-ck-fleet": true,
       "x-ck-layers": [
         "user"
       ],
@@ -2074,6 +2075,7 @@
       "title": "Failures before a route is avoided",
       "type": "integer",
       "x-ck-apply": "live",
+      "x-ck-fleet": true,
       "x-ck-layers": [
         "user"
       ],
@@ -2103,6 +2105,7 @@
       "type": "object",
       "unevaluatedProperties": false,
       "x-ck-apply": "live",
+      "x-ck-fleet": true,
       "x-ck-layers": [
         "user"
       ],
@@ -2128,6 +2131,7 @@
       "type": "object",
       "unevaluatedProperties": false,
       "x-ck-apply": "live",
+      "x-ck-fleet": true,
       "x-ck-layers": [
         "user",
         "workspace",
@@ -2142,6 +2146,7 @@
       "title": "How quickly the reasoning target rises",
       "type": "number",
       "x-ck-apply": "live",
+      "x-ck-fleet": true,
       "x-ck-layers": [
         "user"
       ],
@@ -2162,6 +2167,7 @@
       "title": "Agents allowed to use reserved quota",
       "type": "array",
       "x-ck-apply": "live",
+      "x-ck-fleet": true,
       "x-ck-layers": [
         "user"
       ],
@@ -2173,6 +2179,7 @@
       "title": "Minimum fit for a fallback model",
       "type": "number",
       "x-ck-apply": "live",
+      "x-ck-fleet": true,
       "x-ck-layers": [
         "user"
       ],
@@ -2186,6 +2193,7 @@
       "description": "Lower catalog token limits by provider, model, workload, or attributed Alfonso.",
       "title": "Model token limits",
       "x-ck-apply": "live",
+      "x-ck-fleet": true,
       "x-ck-layers": [
         "user",
         "workspace",
@@ -2211,6 +2219,7 @@
       "type": "object",
       "unevaluatedProperties": false,
       "x-ck-apply": "live",
+      "x-ck-fleet": true,
       "x-ck-layers": [
         "user"
       ],
@@ -2224,6 +2233,7 @@
       "description": "How much to discourage using a stronger model than a request needs.",
       "title": "Penalty for using stronger models",
       "x-ck-apply": "live",
+      "x-ck-fleet": true,
       "x-ck-layers": [
         "user"
       ],
@@ -2235,6 +2245,7 @@
       "description": "How many models to choose and how to rank them for each panel type.",
       "title": "Model selection for panels",
       "x-ck-apply": "live",
+      "x-ck-fleet": true,
       "x-ck-layers": [
         "user"
       ],
@@ -2280,6 +2291,7 @@
       "type": "object",
       "unevaluatedProperties": false,
       "x-ck-apply": "live",
+      "x-ck-fleet": true,
       "x-ck-layers": [
         "user"
       ],
@@ -2300,6 +2312,7 @@
       "title": "Additional model quota pools",
       "type": "array",
       "x-ck-apply": "live",
+      "x-ck-fleet": true,
       "x-ck-layers": [
         "user"
       ],
@@ -2361,6 +2374,7 @@
       "type": "object",
       "unevaluatedProperties": false,
       "x-ck-apply": "live",
+      "x-ck-fleet": true,
       "x-ck-layers": [
         "user"
       ],
