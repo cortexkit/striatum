@@ -45,6 +45,7 @@ pub(crate) struct ClassContext {
     pub facts: Vec<striatum_core::ModelFact>,
     pub refusals: Vec<striatum_core::route_state_store::CredentialEntitlementFence>,
     pub quota: AccountQuotaState,
+    quota_module_absent: bool,
     pub fences: BTreeMap<String, Vec<Fence>>,
     pub now_ms: i64,
     pub(super) eligibility: Vec<striatum_store::AccountEligibilityFact>,
@@ -1377,6 +1378,7 @@ impl ClassContext {
             facts,
             refusals,
             quota,
+            quota_module_absent: false,
             vendorless_quota,
             fences,
             now_ms,
@@ -1830,6 +1832,33 @@ impl ClassContext {
         self.continuation_credential = Some(credential.into());
     }
 
+    pub(crate) fn with_quota_module_absent(mut self, absent: bool) -> Self {
+        self.quota_module_absent = absent;
+        self
+    }
+
+    pub(super) fn quota_without_source(&self) -> Option<&AccountQuotaState> {
+        self.quota_module_absent.then_some(&self.quota)
+    }
+
+    fn leftover_reading(&self, reading: &ReadingRecord, provider: &str) -> bool {
+        use striatum_core::accounts::{decision::AgeBand, eligibility::reading_age_band};
+
+        self.quota_module_absent
+            && matches!(
+                reading_age_band(
+                    reading.fetched,
+                    reading
+                        .decoded
+                        .as_ref()
+                        .is_some_and(|entry| entry.stale.is_some()),
+                    self.now_ms,
+                    self.config.allocator_policy_ref(provider),
+                ),
+                Ok((AgeBand::Excluded, _, _))
+            )
+    }
+
     pub(super) fn view(
         &self,
         row: &cortexkit_claustrum_client::ListedCredential,
@@ -1868,7 +1897,9 @@ impl ClassContext {
                 warn_rejected_quota(&row.id, reading, reason, self.now_ms);
                 false
             })
-            .max_by_key(|reading| reading.fetched);
+            .max_by_key(|reading| reading.fetched)
+            // Only confirmed absence makes old evidence equivalent to no poll.
+            .filter(|reading| !self.leftover_reading(reading, &fact.provider_id));
         let usage = reading
             .and_then(|reading| reading.decoded.as_ref())
             .and_then(|entry| entry.usage.as_ref());
@@ -3441,6 +3472,7 @@ impl ClassContext {
                 if let Some(reading) = self
                     .account_readings(row, fact)
                     .max_by_key(|reading| reading.fetched)
+                    .filter(|reading| !self.leftover_reading(reading, provider))
                 {
                     add_credit_inputs(&mut context, account, &reading.reading.entry);
                 }

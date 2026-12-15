@@ -2,6 +2,7 @@
 //! Quota refresh can reconcile these records without admitting a new request.
 
 use super::*;
+use striatum_core::accounts::PoolKey;
 
 /// The confirming evidence stored with a block. Its pool key and recovery
 /// set are stored in their own columns, so blocks confirmed before blocks
@@ -21,6 +22,16 @@ pub(super) fn load_blocks(
     tx: &(impl BlockReads + ?Sized),
     provider: &str,
 ) -> RouteStateResult<Vec<(String, Fence)>> {
+    Ok(load_block_rows(tx, provider)?
+        .into_iter()
+        .map(|(row, fence)| (row.fence_id, fence))
+        .collect())
+}
+
+fn load_block_rows(
+    tx: &(impl BlockReads + ?Sized),
+    provider: &str,
+) -> RouteStateResult<Vec<(AccountFenceRow, Fence)>> {
     // The pool-key columns are read only when a block stands. A provider with
     // none reads just the base columns, which every schema version has: the
     // upgrade tests serve admissions on a store opened before the pool-key
@@ -33,9 +44,8 @@ pub(super) fn load_blocks(
         .into_iter()
         .filter_map(|row| {
             match serde_json::from_str::<StoredBlockEvidence>(&row.evidence.fence_json) {
-                Ok(evidence) => Some((
-                    row.evidence.fence_id,
-                    Fence {
+                Ok(evidence) => {
+                    let fence = Fence {
                         account_id: evidence.account_id,
                         pool: row.pool_key,
                         recovery_set: row.recovery_set,
@@ -43,8 +53,9 @@ pub(super) fn load_blocks(
                         reset: evidence.reset,
                         retry_hint_ms: evidence.retry_hint_ms,
                         source: evidence.source,
-                    },
-                )),
+                    };
+                    Some((row.evidence, fence))
+                }
                 Err(error) => {
                     tracing::warn!(fence = %row.evidence.fence_id, error = %error, "stored fence undecodable; ignored");
                     None
@@ -134,28 +145,120 @@ pub(super) fn quota_reading_binds_origin(
 
 /// Bring the standing blocks on `provider` up to date with the accounts'
 /// latest readings: clear blocks proved recovered by newer headroom, and add
-/// newly reported pools to each whole-account recovery set. A reset or retry
-/// check never deletes quota evidence. Clearing a recovered block keeps a
-/// later partial reading from bringing it back.
+/// newly reported pools to each whole-account recovery set. Without a quota
+/// source or a recent reading, a known provider reset also ends its block.
+/// Clearing a recovered block keeps a later partial reading from bringing it back.
 pub(super) fn refresh_blocks(
     tx: &AccountCommand<'_>,
     provider: &str,
     accounts: &[AccountView],
     now: EpochMs,
     policy: &AllocatorPolicy,
+    quota_without_source: Option<&AccountQuotaState>,
 ) -> RouteStateResult<()> {
-    for (fence_id, fence) in load_blocks(tx, provider)? {
+    use striatum_core::accounts::pools::BlockEnd;
+
+    let rows = load_block_rows(tx, provider)?;
+    let reset_ended = quota_without_source
+        .map(|quota| ended_provider_resets(&rows, quota, now, policy))
+        .unwrap_or_default();
+    for (row, fence) in &rows {
         let reading = accounts
             .iter()
             .find(|view| view.account_id == fence.account_id)
             .and_then(|view| view.quota.as_ref());
-        if let Some(end) = block_cleared(&fence, reading, now, policy) {
-            tx.clear_fence(&fence_id, now, &wire_str(&end))?;
-        } else if let Some(set) = grown_recovery_set(&fence, reading, now, policy) {
-            tx.set_fence_recovery_set(&fence_id, &set)?;
+        let end = block_cleared(fence, reading, now, policy).or_else(|| {
+            reset_ended
+                .contains(row.fence_id.as_str())
+                .then_some(BlockEnd::ResetPassed)
+        });
+        if let Some(end) = end {
+            tx.clear_fence(&row.fence_id, now, &wire_str(&end))?;
+        } else if let Some(set) = grown_recovery_set(fence, reading, now, policy) {
+            tx.set_fence_recovery_set(&row.fence_id, &set)?;
         }
     }
     Ok(())
+}
+
+fn ended_provider_resets<'a>(
+    rows: &'a [(AccountFenceRow, Fence)],
+    quota: &AccountQuotaState,
+    now: EpochMs,
+    policy: &AllocatorPolicy,
+) -> BTreeSet<&'a str> {
+    let mut ended = BTreeSet::new();
+    let mut resets = BTreeSet::new();
+    let mut recent = BTreeMap::new();
+    for (row, fence) in rows {
+        let Some(reset) = fence
+            .reset
+            .at_ms()
+            .filter(|at| *at > fence.observed_at_ms && *at <= now)
+        else {
+            continue;
+        };
+        // A probe view can omit its reading. Check the original account
+        // snapshot before falling back to the provider's stated reset.
+        if *recent.entry(fence.account_id.as_str()).or_insert_with(|| {
+            let reading =
+                crate::credential_fences::latest_reading_for_account(quota, &fence.account_id)
+                    .and_then(|reading| {
+                        quota_reading_for_model(&reading.entry, &fence.account_id, None, &[])
+                    });
+            reading.as_ref().is_some_and(|reading| {
+                striatum_core::accounts::eligibility::assess_reading(Some(reading), now, policy)
+                    .unknown
+                    .is_empty()
+            })
+        }) {
+            continue;
+        }
+        ended.insert(row.fence_id.as_str());
+        if let Some(key) = refusal_reset_key(row, fence, reset) {
+            resets.insert(key);
+        }
+    }
+    // A retry hint cannot end a block on its own. Only retire the copy of the
+    // same refusal whose hint repeats the reset proved by its companion.
+    for (row, fence) in rows {
+        if fence.reset == ResetTime::Missing
+            && fence
+                .retry_hint_ms
+                .and_then(|hint| refusal_reset_key(row, fence, hint))
+                .is_some_and(|key| resets.contains(&key))
+        {
+            ended.insert(row.fence_id.as_str());
+        }
+    }
+    ended
+}
+
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+struct RefusalReset<'a> {
+    account: &'a str,
+    pool: Option<&'a PoolKey>,
+    principal: &'a str,
+    admission: &'a str,
+    observed_at: EpochMs,
+    source: &'a str,
+    reset: EpochMs,
+}
+
+fn refusal_reset_key<'a>(
+    row: &'a AccountFenceRow,
+    fence: &'a Fence,
+    reset: EpochMs,
+) -> Option<RefusalReset<'a>> {
+    Some(RefusalReset {
+        account: &fence.account_id,
+        pool: fence.pool.as_ref(),
+        principal: &row.principal,
+        admission: row.admission_id.as_deref()?,
+        observed_at: fence.observed_at_ms,
+        source: &row.source,
+        reset,
+    })
 }
 
 /// Refresh the standing blocks of every provider against the current
@@ -184,6 +287,7 @@ pub(crate) fn refresh_all_blocks(
                 &accounts,
                 now,
                 &config.allocator_policy(&provider),
+                None,
             )?;
         }
         Ok(())
