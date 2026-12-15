@@ -298,3 +298,35 @@ async fn chatgpt_weekly_continue_holds_when_no_other_login_is_usable() {
     assert!(hold.get("account").is_none(), "{hold}");
     assert!(hold.get("credential_id").is_none(), "{hold}");
 }
+
+#[tokio::test]
+async fn chatgpt_weekly_plugin_and_relay_reports_leave_one_block() {
+    let _clock = crate::InjectedClock::set(NOW);
+    let (harness, runner, _) = setup(false).await;
+    start(&runner).await;
+
+    // Both the OpenCode sign-in plugin and the relay report through Thalamus.
+    // They describe one refusal on the same admitted run with separate event IDs.
+    let plugin = replay(
+        &runner,
+        LIMIT,
+        &[(
+            "48a22d92-303d-4d5b-bf47-38fae52b5ead:end:account_limit_exhausted",
+            "plugin-limit",
+        )],
+    )
+    .await;
+    assert_eq!(plugin["observation"]["bound"], true, "{plugin}");
+    assert_eq!(plugin["observation"]["duplicate"], false, "{plugin}");
+    assert_single_weekly_block(&harness);
+
+    let relay = observe_limit(&runner).await;
+    let repeated = replay(&runner, LIMIT, &[]).await;
+    assert_eq!(repeated["observation"]["bound"], true, "{repeated}");
+    assert_eq!(repeated["observation"]["duplicate"], true, "{repeated}");
+    assert_eq!(
+        repeated["observation"]["id"], relay["observation"]["id"],
+        "{repeated}"
+    );
+    assert_single_weekly_block(&harness);
+}
