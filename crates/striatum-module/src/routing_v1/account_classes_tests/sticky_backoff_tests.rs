@@ -65,7 +65,13 @@ async fn fixture() -> (Arc<Harness>, Route, Route) {
 }
 
 async fn fixture_with_logins(logins: &[(&str, &str)]) -> (Arc<Harness>, Route, Route) {
-    let harness = Harness::new("sticky-backoff");
+    fixture_with_harness(Harness::new("sticky-backoff"), logins).await
+}
+
+async fn fixture_with_harness(
+    harness: Arc<Harness>,
+    logins: &[(&str, &str)],
+) -> (Arc<Harness>, Route, Route) {
     let fact = subscription_fact();
     harness.install_facts(&[fact.clone()]);
     catalog_fact(&harness, &fact);
