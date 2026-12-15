@@ -18,6 +18,7 @@ use super::conformance_tests::{reserved, Harness};
 use crate::broca_credentials::BrocaCredentials;
 
 mod allocator_tests;
+mod thalamus_pool_wall_tests;
 
 const NOW: i64 = 1_794_828_400_000;
 const CARBON: &str = "antigravity-gemini-4-carbon";
@@ -38,6 +39,10 @@ fn setup() -> Arc<Harness> {
 
 /// Two Google sign-ins serving every model in `models` through Antigravity.
 fn setup_models(models: &[&str]) -> Arc<Harness> {
+    setup_models_at(models, RUNNER, NOW)
+}
+
+fn setup_models_at(models: &[&str], runner: &str, now: i64) -> Arc<Harness> {
     let harness = Harness::new("route-fence-pools");
     let facts: Vec<_> = models
         .iter()
@@ -80,17 +85,17 @@ fn setup_models(models: &[&str]) -> Arc<Harness> {
                 .collect(),
             ..Default::default()
         },
-        NOW as u64,
+        now as u64,
     );
-    credentials.refresh_serving_methods(&Default::default(), &facts, NOW, &[]);
+    credentials.refresh_serving_methods(&Default::default(), &facts, now, &[]);
     credentials.publish_billing_catalog(
         crate::fusiform_catalog::PlaneCatalog::ordinary_test_catalog(&facts),
     );
     credentials.publish_plan_prices(&json!({"prices":[]}));
-    super::conformance_tests::publish_fixture_models(&mut credentials, RUNNER, &facts, true);
+    super::conformance_tests::publish_fixture_models(&mut credentials, runner, &facts, true);
     harness.set_credentials(credentials);
     harness.edit_config(|config| {
-        config["runners"] = json!([{"module":RUNNER,"via_vault":true}]);
+        config["runners"] = json!([{"module":runner,"via_vault":true}]);
         config["consumers"] = json!({"athena":{"owner":OWNER,"mode":"demand"}});
     });
     harness

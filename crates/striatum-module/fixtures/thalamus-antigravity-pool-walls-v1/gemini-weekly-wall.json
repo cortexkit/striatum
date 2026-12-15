@@ -1,0 +1,9 @@
+{
+  "admission_id": "95767e15-845a-4305-99e4-40af1945ac2d",
+  "event_id": "95767e15-845a-4305-99e4-40af1945ac2d:1:account_limit_exhausted",
+  "kind": "account_limit_exhausted",
+  "limit_window": "seven_day",
+  "pool": "gemini-weekly",
+  "resets_at_ms": 1797718500000,
+  "resets_at_source": "body"
+}
