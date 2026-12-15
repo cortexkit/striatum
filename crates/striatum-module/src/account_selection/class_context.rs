@@ -1898,7 +1898,8 @@ impl ClassContext {
                 false
             })
             .max_by_key(|reading| reading.fetched)
-            // Only confirmed absence makes old evidence equivalent to no poll.
+            // When the Usage Limits module is known to be absent, a reading too
+            // old to use counts as no reading, since nothing will ever refresh it.
             .filter(|reading| !self.leftover_reading(reading, &fact.provider_id));
         let usage = reading
             .and_then(|reading| reading.decoded.as_ref())
