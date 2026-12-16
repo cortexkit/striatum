@@ -3,7 +3,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use cortexkit_role_budget::{
-    decode_verdict_reply, ReleaseRequest, ReplyDecodeError, Verdict, VerdictRequest,
+    decode_verdict_reply, decode_withdraw_reply, ReleaseRequest, ReplyDecodeError, Verdict,
+    VerdictRequest, WithdrawReply, WithdrawRequest,
 };
 use serde_json::{json, Value};
 use subc_client_rs::{CallError, CallOptions, NotSentCause, OutcomeUnknownCause, SubcConsumer};
@@ -51,7 +52,7 @@ impl State {
 #[derive(Clone)]
 pub(super) struct Endpoint {
     consumer: Arc<SubcConsumer>,
-    module: String,
+    pub(super) module: String,
 }
 
 impl Endpoint {
@@ -197,6 +198,12 @@ impl Transport {
                 .unwrap_or_else(|_| Err("timed_out".into())),
             Err(reason) => Err((*reason).into()),
         };
+        // A media approval reply is unexpected for a model request; track Ask only to close its card.
+        let (answered, unexpected_card) = match answered {
+            Ok(ask @ Verdict::Ask { .. }) => (Err("unreadable_answer".into()), Some(ask)),
+            Ok(Verdict::Declined { .. }) => (Err("unreadable_answer".into()), None),
+            answer => (answer, None),
+        };
         let mut state = self.0.lock().unwrap();
         match answered {
             Ok(verdict) => {
@@ -217,7 +224,10 @@ impl Transport {
                 {
                     self.queue_warm_up(&mut state);
                 }
-                (None, None)
+                (
+                    endpoint.ok().filter(|_| unexpected_card.is_some()),
+                    unexpected_card,
+                )
             }
         }
     }
@@ -228,5 +238,43 @@ impl Transport {
             endpoint.call("budget.release", ReleaseRequest::new(hold_id), DEADLINE),
         )
         .await;
+    }
+
+    pub(super) fn endpoint_for(&self, module: &str) -> Option<Endpoint> {
+        self.0
+            .lock()
+            .unwrap()
+            .endpoint()
+            .ok()
+            .filter(|endpoint| endpoint.module == module)
+    }
+
+    pub(super) async fn withdraw(&self, owner: &str, request_id: String) -> Option<WithdrawReply> {
+        let request = WithdrawRequest::new(request_id);
+        // Try once more after a transport failure; the owner's card expiry is the backstop.
+        for _ in 0..2 {
+            let Some(endpoint) = self.endpoint_for(owner) else {
+                continue;
+            };
+            match timeout(
+                DEADLINE,
+                endpoint.call("budget.withdraw", &request, DEADLINE),
+            )
+            .await
+            {
+                Ok(Ok(reply)) => return decode_withdraw_reply(&reply).ok(),
+                Err(_) => {}
+                Ok(Err(error))
+                    if matches!(
+                        error,
+                        CallError::NotSent(_)
+                            | CallError::OutcomeUnknown(_)
+                            | CallError::RouteDead(_)
+                            | CallError::StaleRouteHandle(_)
+                    ) && error.not_sent_cause() != Some(NotSentCause::InvalidResponse) => {}
+                Ok(Err(_)) => return None,
+            }
+        }
+        None
     }
 }

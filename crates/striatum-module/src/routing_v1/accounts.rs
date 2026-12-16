@@ -302,19 +302,14 @@ pub(super) async fn account_for_with_budget(
         if (continuation && selection_id.is_some())
             || (!continuation && params["mode"].as_str().is_none_or(|mode| mode == "admit"))
         {
-            let principal = authority.recorded_principal();
-            let key = (
-                principal.clone(),
-                authority.admission_key(selection_id.unwrap_or(id)),
-            );
-            let original = (principal, id.to_owned());
+            let original = (authority.recorded_principal(), id.to_owned());
             let surface = if continuation {
                 super::budget::Surface::Continuation
             } else {
                 super::budget::Surface::RoutingV1
             };
             return budget
-                .admit(key, surface, original, caller, deps.store, |pass| {
+                .admit(surface, original, caller, deps.store, |pass| {
                     account_for_pass(
                         params,
                         caller,
@@ -1334,20 +1329,31 @@ fn quota_recovery_exclusions(exclusions: Option<&Value>, reset: u64) -> bool {
     }
 }
 
-pub(super) fn account_observe(
+pub(super) async fn account_observe(
     params: &Value,
     caller: &Caller,
     deps: &Deps<'_>,
 ) -> Result<Value, Refusal> {
-    crate::account_refusal_log::record("route.account_observe", &caller.principal, params, || {
-        account_observe_inner(params, caller, deps)
-    })
+    let mut finished = None;
+    let answer = crate::account_refusal_log::record(
+        "route.account_observe",
+        &caller.principal,
+        params,
+        || account_observe_inner(params, caller, deps, &mut finished),
+    );
+    if let (Ok(_), Some(key)) = (&answer, finished) {
+        if let Some(budget) = super::budget::Budget::for_connection(deps.broca_credentials) {
+            budget.end_run(key).await;
+        }
+    }
+    answer
 }
 
 fn account_observe_inner(
     params: &Value,
     caller: &Caller,
     deps: &Deps<'_>,
+    finished: &mut Option<super::budget::Key>,
 ) -> Result<Value, Refusal> {
     let runner_authority = account_caller(caller, deps);
     if let Err(refusal) = &runner_authority {
@@ -1453,12 +1459,59 @@ fn account_observe_inner(
         &ctx,
     );
     match reply {
-        OpReply::Result(result) => observation_answer(&result),
+        OpReply::Result(result) => {
+            if super::budget::finished_admission(&result) {
+                if let Some(id) = request.admission_id {
+                    let principal = if authority.session.is_some() {
+                        authority.recorded_principal()
+                    } else {
+                        admission_principal
+                    };
+                    *finished = Some((principal, id));
+                }
+            }
+            observation_answer(&result)
+        }
         OpReply::Error {
             code,
             message,
             detail,
         } => Err(account_refusal(&code, message, detail.as_ref())),
+    }
+}
+
+pub(crate) async fn cleanup_legacy_budget(
+    method: &str,
+    params: &Value,
+    caller: &Caller,
+    deps: &Deps<'_>,
+    reply: &OpReply,
+) {
+    use account_selection::{ACCOUNT_OBSERVE_OP, ACCOUNT_RELEASE_OP};
+    let (OpReply::Result(result), Some(id)) = (reply, params["admission_id"].as_str()) else {
+        return;
+    };
+    let principal = match method {
+        ACCOUNT_OBSERVE_OP if super::budget::finished_admission(result) => caller.principal.clone(),
+        ACCOUNT_RELEASE_OP if caller.binding_is_current() => {
+            // A paused admission may have no allocator row. The same verified
+            // caller namespace still owns its in-memory spending request.
+            if let Some(authority) = caller
+                .scope_authority
+                .as_ref()
+                .and_then(|_| account_caller(caller, deps).ok())
+            {
+                authority.recorded_principal()
+            } else if caller.attested_module().is_some() {
+                caller.principal.clone()
+            } else {
+                return;
+            }
+        }
+        _ => return,
+    };
+    if let Some(budget) = super::budget::Budget::for_connection(deps.broca_credentials) {
+        budget.end_run((principal, id.to_owned())).await;
     }
 }
 
