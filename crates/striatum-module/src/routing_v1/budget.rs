@@ -22,7 +22,7 @@ use super::Caller;
 use crate::account_selection::OpReply;
 use crate::route_transport::AttributedAgent;
 
-type Key = (String, String);
+pub(crate) type Key = (String, String);
 type Flight = tokio::sync::Mutex<()>;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -80,7 +80,15 @@ struct State {
     standing: HashMap<Key, Standing>,
     holds: HashMap<Key, RunHold>,
     continuation_pending: HashMap<Key, Standing>,
+    pending_cards: HashMap<Key, HashMap<String, PendingCard>>,
     unpriced: HashSet<(String, String)>,
+}
+
+#[derive(Debug)]
+struct PendingCard {
+    card_id: String,
+    owner: String,
+    hold_id: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -174,6 +182,17 @@ fn continuation_budget_key(run: &str, paid_moves: u64) -> String {
     } else {
         format!("continue-{:x}", Sha256::digest(key))
     }
+}
+
+pub(crate) fn finished_admission(result: &Value) -> bool {
+    let observation = &result["observation"];
+    observation["bound"] == true
+        && observation["duplicate"] == false
+        && observation["effects"].as_array().is_some_and(|effects| {
+            effects
+                .iter()
+                .any(|effect| effect["effect"] == "admission_finished")
+        })
 }
 
 impl Pass {
@@ -328,9 +347,66 @@ impl Budget {
         self.1.owner_for_test()
     }
 
+    fn flight(&self, original: &Key) -> Arc<Flight> {
+        let mut state = self.0.lock().unwrap();
+        state.flights.retain(|_, flight| flight.strong_count() != 0);
+        state
+            .flights
+            .get(original)
+            .and_then(Weak::upgrade)
+            .unwrap_or_else(|| {
+                let flight = Arc::new(Flight::default());
+                state
+                    .flights
+                    .insert(original.clone(), Arc::downgrade(&flight));
+                flight
+            })
+    }
+
+    pub(crate) async fn end_run(&self, original: Key) {
+        // A cancellation can arrive before the verdict that opens the card.
+        let flight = self.flight(&original);
+        let _attempt = flight.lock().await;
+        let (cards, hold) = {
+            let mut state = self.0.lock().unwrap();
+            state.standing.remove(&original);
+            state.continuation_pending.remove(&original);
+            let Some(cards) = state.pending_cards.remove(&original) else {
+                return;
+            };
+            let hold = state.holds.get(&original).and_then(|run| {
+                cards
+                    .values()
+                    .find(|card| card.hold_id.as_ref() == Some(&run.hold.hold_id))
+                    .map(|card| (card.owner.clone(), run.hold.hold_id.clone()))
+            });
+            if hold.is_some() {
+                state.holds.remove(&original);
+            }
+            (cards, hold)
+        };
+        if let Some((owner, hold_id)) = hold {
+            if let Some(endpoint) = self.1.endpoint_for(&owner) {
+                self.1.release(endpoint, &hold_id).await;
+            }
+        }
+        for (request_id, card) in cards {
+            if self
+                .1
+                .withdraw(&card.owner, request_id.clone())
+                .await
+                .is_some_and(|reply| reply.withdrawn)
+            {
+                crate::info_operator(format!(
+                    "[striatum] INFO: withdrew spending card {:?} for request {request_id:?}",
+                    card.card_id
+                ));
+            }
+        }
+    }
+
     pub(crate) async fn admit<R: AllocationReply>(
         &self,
-        key: Key,
         surface: Surface,
         original: Key,
         caller: &Caller,
@@ -338,21 +414,7 @@ impl Budget {
         allocate: impl Fn(Pass) -> R,
     ) -> R {
         let continuation = surface == Surface::Continuation;
-        let flight = {
-            let mut state = self.0.lock().unwrap();
-            state.flights.retain(|_, flight| flight.strong_count() != 0);
-            state
-                .flights
-                .get(&original)
-                .and_then(Weak::upgrade)
-                .unwrap_or_else(|| {
-                    let flight = Arc::new(Flight::default());
-                    state
-                        .flights
-                        .insert(original.clone(), Arc::downgrade(&flight));
-                    flight
-                })
-        };
+        let flight = self.flight(&original);
         // Serialize budget work for one run, not the allocator. Other requests may
         // use the writer and the same budget owner while a verdict is pending.
         let _attempt = flight.lock().await;
@@ -369,7 +431,7 @@ impl Budget {
                 if continuation {
                     state.continuation_pending.get(&original)
                 } else {
-                    state.standing.get(&key)
+                    state.standing.get(&original)
                 }
                 .cloned(),
                 state.holds.get(&original).cloned(),
@@ -456,6 +518,33 @@ impl Budget {
         };
 
         let (endpoint, verdict) = self.1.verdict(&request).await;
+        if let (Some(endpoint), Some(verdict)) = (&endpoint, &verdict) {
+            let mut state = self.0.lock().unwrap();
+            match verdict {
+                Verdict::Pending { card_id, .. } | Verdict::Ask { card_id, .. } => {
+                    state
+                        .pending_cards
+                        .entry(original.clone())
+                        .or_default()
+                        .insert(
+                            request.request_id.clone(),
+                            PendingCard {
+                                card_id: card_id.clone(),
+                                owner: endpoint.module.clone(),
+                                hold_id: request.hold_id.clone(),
+                            },
+                        );
+                }
+                _ => {
+                    if let Some(cards) = state.pending_cards.get_mut(&original) {
+                        cards.remove(&request.request_id);
+                        if cards.is_empty() {
+                            state.pending_cards.remove(&original);
+                        }
+                    }
+                }
+            }
+        }
         let limit = match &verdict {
             Some(Verdict::Refuse { limit }) => Some(SpendLimitReached::new(limit.clone())),
             Some(Verdict::Pending { limit, card_id }) => {
@@ -489,7 +578,7 @@ impl Budget {
             let mut state = self.0.lock().unwrap();
             if limit.card_id.is_some() {
                 state.standing.insert(
-                    key,
+                    original,
                     Standing {
                         proposal,
                         request,
@@ -498,7 +587,7 @@ impl Budget {
                     },
                 );
             } else {
-                state.standing.remove(&key);
+                state.standing.remove(&original);
             }
             return R::refused(answer);
         }
@@ -536,9 +625,10 @@ impl Budget {
             };
         }
         let mut state = self.0.lock().unwrap();
-        state.standing.remove(&key);
         if continuation {
             state.continuation_pending.remove(&original);
+        } else {
+            state.standing.remove(&original);
         }
         if let Some(hold) = hold {
             let paid_moves = existing_hold

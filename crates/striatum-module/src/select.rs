@@ -762,20 +762,31 @@ pub(super) async fn handle_legacy_request(
                 (Some(budget), Some(id)) => {
                     let key = (principal.to_owned(), id.to_owned());
                     budget
-                        .admit(
-                            key.clone(),
-                            Surface::CallerBearing,
-                            key,
-                            caller,
-                            store,
-                            |pass| answer(Some(pass)),
-                        )
+                        .admit(Surface::CallerBearing, key, caller, store, |pass| {
+                            answer(Some(pass))
+                        })
                         .await
                 }
                 _ => answer(None),
             }
         } else {
-            answer(None)
+            let reply = answer(None);
+            let deps = routing_v1::Deps {
+                quota_cache,
+                store,
+                routing_config_path,
+                operator_config_path,
+                broca_credentials,
+            };
+            routing_v1::accounts::cleanup_legacy_budget(
+                &envelope.method,
+                params,
+                caller,
+                &deps,
+                &reply,
+            )
+            .await;
+            reply
         };
         if let Some(call) = call {
             call.finish();

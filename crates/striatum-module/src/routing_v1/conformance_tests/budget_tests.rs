@@ -10,6 +10,7 @@ mod caller_bearing_tests;
 mod owner_reply_fixtures_tests;
 mod pricing_tests;
 mod transport_tests;
+mod withdrawal_tests;
 
 const BUDGET_MODULE: &str = "fixture-spending-owner";
 const HOLD: &str = "fixture-budget-hold";

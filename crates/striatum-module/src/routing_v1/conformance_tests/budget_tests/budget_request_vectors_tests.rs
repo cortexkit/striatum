@@ -1,11 +1,11 @@
 //! Captured `budget/v1` owner traffic for the Spending Tracker.
 //!
-//! The Spending Tracker replays the exact `budget.verdict` and
-//! `budget.release` bodies routing sends, so this test rebuilds those bodies
-//! through the real admission and continuation handlers and compares them byte
-//! for byte with `test-vectors/route-budget-requests-v1/`. The fake owner
-//! answers with synthetic holds and cards; the request bytes are the ones the
-//! transport serialised, not a re-encoded copy.
+//! The Spending Tracker replays the exact `budget.verdict`, `budget.release`,
+//! and `budget.withdraw` bodies routing sends. This test captures those bodies
+//! from real routing handlers and compares them byte for byte with
+//! `test-vectors/route-budget-requests-v1/`. The fake owner answers with
+//! synthetic holds and cards; the request bytes come from the transport,
+//! not a re-encoded copy.
 
 use super::*;
 use std::collections::{BTreeMap, BTreeSet};
@@ -532,6 +532,46 @@ async fn capture_release_moved_login(samples: &mut BTreeMap<String, Vec<u8>>) {
     );
 }
 
+async fn capture_withdraw_pending_admission(samples: &mut BTreeMap<String, Vec<u8>>) {
+    let _guards = install_deterministic_clocks();
+    let (subject, _) = setup(true, true).await;
+    let runner = bind_sample_head(&subject.harness()).await;
+    let withdrawn = json!({"withdrawn":true});
+    let owner = RawOwner::register(
+        &subject.harness(),
+        running_owner(),
+        vec![
+            Some(sample_pending(SAMPLE_CARD_PENDING)),
+            Some(withdrawn.clone()),
+        ],
+    )
+    .await;
+    let id = "sample-admission-withdraw";
+    let (ty, answer) = runner.call("route.account_for", &request(id)).await;
+    assert_eq!(ty, FrameType::Error, "{answer}");
+    assert_eq!(answer["detail"]["card_id"], SAMPLE_CARD_PENDING);
+    let (ty, answer) = runner
+        .call("route.account_release", &json!({"admission_id":id}))
+        .await;
+    assert_eq!(ty, FrameType::Response, "{answer}");
+    let requests = owner.requests.lock().unwrap();
+    let calls = parsed(&requests);
+    assert_eq!(calls.len(), 2, "{calls:?}");
+    assert_eq!(calls[0]["method"], "budget.verdict");
+    assert_eq!(
+        calls[1],
+        json!({"method":"budget.withdraw","params":{"request_id":id}})
+    );
+    samples.insert(
+        "08-withdraw-pending-admission.request.json".into(),
+        requests[1].clone(),
+    );
+    samples.insert(
+        "08-withdraw-pending-admission.reply.json".into(),
+        reply_bytes(&withdrawn),
+    );
+}
+
 async fn capture_all() -> BTreeMap<String, Vec<u8>> {
     let mut samples = BTreeMap::new();
     capture_admission_allow(&mut samples).await;
@@ -540,6 +580,7 @@ async fn capture_all() -> BTreeMap<String, Vec<u8>> {
     capture_continuation_extend(&mut samples).await;
     capture_continuation_fresh(&mut samples).await;
     capture_release_moved_login(&mut samples).await;
+    capture_withdraw_pending_admission(&mut samples).await;
     samples
 }
 
@@ -584,6 +625,6 @@ fn verify(samples: BTreeMap<String, Vec<u8>>) {
 #[tokio::test]
 async fn serving_bytes_match_tagged_vectors() {
     let samples = capture_all().await;
-    assert_eq!(samples.len(), 14);
+    assert_eq!(samples.len(), 16);
     verify(samples);
 }

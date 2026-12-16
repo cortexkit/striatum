@@ -36,5 +36,8 @@ input tokens at the fallback catalog rate plus the output reserve).
 - `07-release-moved-login`: the commit pass moved to a different paid login,
   so routing releases the first hold `sample-hold-moved` and does not admit.
   The owner replies `{"released":true}`.
+- `08-withdraw-pending-admission`: releasing the paused admission
+  `sample-admission-withdraw` withdraws its open card by verdict request id.
+  The owner replies `{"withdrawn":true}`.
 
 From this directory, verify the bodies with `sha256sum --check SHA256SUMS`.

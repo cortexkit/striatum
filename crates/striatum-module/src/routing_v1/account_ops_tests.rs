@@ -250,6 +250,7 @@ async fn session_authority_requires_a_current_head_scope_and_verified_host_capab
             &caller,
             &deps
         )
+        .await
         .unwrap_err()
         .code
         .as_str(),
