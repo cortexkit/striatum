@@ -55,8 +55,16 @@ fn paid_anthropic_harness_with_listing(listing: ScopedCredentialListing) -> Arc<
 }
 
 fn paid_anthropic_harness_with_catalog(
+    listing: ScopedCredentialListing,
+    direct_catalog: bool,
+) -> Arc<Harness> {
+    paid_anthropic_harness_with_keys(listing, direct_catalog, &KEYS)
+}
+
+fn paid_anthropic_harness_with_keys(
     mut listing: ScopedCredentialListing,
     direct_catalog: bool,
+    keys: &[&str],
 ) -> Arc<Harness> {
     let harness = Harness::new("paid-anthropic-shape");
     let mut fact = account_fact("anthropic");
@@ -74,7 +82,7 @@ fn paid_anthropic_harness_with_catalog(
     for fact in &paid_facts {
         catalog_fact(&harness, fact);
     }
-    let mut rows: Vec<_> = KEYS
+    let mut rows: Vec<_> = keys
         .iter()
         .map(|id| ListedCredential {
             id: (*id).into(),

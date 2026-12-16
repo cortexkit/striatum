@@ -2,7 +2,7 @@ use serde::Deserialize;
 use serde_json::Value;
 use striatum_core::{accounts::CreditExpiry, quota::SpendBalance};
 
-use super::{parse_rfc3339_ms, AccountQuotaState, StoredReading};
+use super::{age_band, parse_rfc3339_ms, AccountQuotaState, AgeBand, StoredReading};
 
 pub(crate) fn org_credit_reading<'a, I>(
     quota: &AccountQuotaState,
@@ -35,6 +35,24 @@ pub(crate) fn live_total_micros(
 }
 
 pub(crate) fn live_reading_total_micros(reading: &Value, now_ms: i64) -> Option<i64> {
+    let fetched_at = reading
+        .get("fetchedAt")
+        .and_then(Value::as_str)
+        .and_then(parse_rfc3339_ms);
+    if ["error", "errorClass"]
+        .into_iter()
+        .any(|field| reading.get(field).is_some_and(|value| !value.is_null()))
+        || reading
+            .get("stale")
+            .and_then(|stale| stale.get("class"))
+            .is_some_and(|class| !class.is_null() && class != super::UNDERSTOOD_STALE_CLASS)
+        || !matches!(
+            age_band(fetched_at, now_ms).band,
+            AgeBand::Full | AgeBand::Discounted
+        )
+    {
+        return None;
+    }
     reading
         .get("spend")?
         .as_array()?

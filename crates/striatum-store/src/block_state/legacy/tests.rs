@@ -2063,7 +2063,9 @@ impl BlockState {
                 });
             if let Some((rowid, key, mut block)) = found {
                 block.next_recheck_at = now;
-                block.last_claimed_at = None;
+                if !FenceRecheck::from(&block).keeps_billing_claim_time() {
+                    block.last_claimed_at = None;
+                }
                 block.claim_owner = None;
                 block.claim_generation += 1;
                 self.tables[CLOCK_TABLE].put(
