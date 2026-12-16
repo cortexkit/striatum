@@ -1,0 +1,145 @@
+use super::*;
+use crate::fusiform_catalog::PlaneCatalog;
+use striatum_core::billing::{BillingPlane, BillingRate};
+
+const ZERO_RATES: &[(&str, f64)] = &[("rate.input", 0.0), ("rate.output", 0.0)];
+
+async fn setup_with_rates(
+    single_account: bool,
+    fact_rates: [Option<f64>; 2],
+    plane_rates: &[(&str, f64)],
+) -> (KitSubject, Route) {
+    let (subject, runner) = setup(true, single_account).await;
+    let catalog = fixture::continue_catalog();
+    let (rank, model) = catalog
+        .models
+        .iter()
+        .enumerate()
+        .find(|(_, model)| {
+            model.provider == fixture::SUBSCRIPTION_PROVIDER && model.model == "model-c"
+        })
+        .unwrap();
+    let mut fact = catalog_fact(model, rank);
+    fact.family = model.family.clone();
+    [fact.input_rate, fact.cost_per_m_tok_out] = fact_rates;
+    let harness = subject.harness();
+    harness
+        .store()
+        .upsert_fact(&fact, FactSource::Override)
+        .unwrap();
+    fact.billing_plane = Some(BillingPlane {
+        provider_id: fact.provider_id.clone(),
+        auth_method: "apikey".into(),
+        kind: "upstream".into(),
+        selection_reason: "fixture API key".into(),
+        rates: plane_rates
+            .iter()
+            .map(|&(key, rate)| (key.into(), BillingRate::Priced { rate }))
+            .collect(),
+    });
+    let shared = harness.credentials();
+    let mut credentials = shared.lock().unwrap();
+    let catalog =
+        PlaneCatalog::ordinary_test_catalog(&[fact]).with_wire_apis(&credentials.wire_apis);
+    credentials.publish_billing_catalog(catalog);
+    (subject, runner)
+}
+
+fn zero_limit() -> Value {
+    json!({"scope":"overall","period":"day","limit_nanos":0,"spent_nanos":99480,"resets_at_ms":EXPIRES})
+}
+
+async fn refusing_owner(subject: &KitSubject) -> Provider {
+    Provider::register(
+        &subject.harness(),
+        running_owner(),
+        vec![Some(json!({"decision":"refuse","limit":zero_limit()}))],
+    )
+    .await
+}
+
+#[tokio::test]
+async fn free_metered_admission_skips_the_zero_spend_limit() {
+    let (subject, runner) = setup_with_rates(true, [Some(0.0); 2], ZERO_RATES).await;
+    let owner = refusing_owner(&subject).await;
+    let params = request("fixture-free-model");
+    let (ty, answer) = runner.call("route.account_for", &params).await;
+    let calls = owner.calls.lock().unwrap();
+    assert_eq!(ty, FrameType::Response, "{answer}; budget calls: {calls:?}");
+    assert_eq!(answer["result"]["account"]["method"], "apikey");
+    assert_eq!(answer["result"]["account"]["credential_id"], "credential-1");
+    assert!(answer["result"].get("budget_hold").is_none());
+    assert!(calls.is_empty(), "{calls:?}");
+}
+
+async fn assert_spend_refused(
+    fact_rates: [Option<f64>; 2],
+    plane_rates: &[(&str, f64)],
+    expected_nanos: u64,
+) {
+    let (subject, runner) = setup_with_rates(true, fact_rates, plane_rates).await;
+    let owner = refusing_owner(&subject).await;
+    let params = request("fixture-metered-model");
+    let (ty, answer) = runner.call("route.account_for", &params).await;
+    assert_eq!(ty, FrameType::Error, "{answer}");
+    assert_eq!(answer["code"], "spend_limit_reached");
+    assert_eq!(answer["detail"]["limit"], zero_limit());
+    let calls = owner.calls.lock().unwrap();
+    assert_eq!(calls.len(), 1, "{calls:?}");
+    assert_eq!(calls[0]["method"], "budget.verdict");
+    assert_eq!(calls[0]["params"]["credential_id"], "credential-1");
+    assert_eq!(calls[0]["params"]["est_cost_nanos"], expected_nanos);
+}
+
+#[tokio::test]
+async fn positive_input_rate_still_checks_the_zero_spend_limit() {
+    assert_spend_refused(
+        [Some(0.0); 2],
+        &[("rate.input", 2.0), ("rate.output", 0.0)],
+        2_048_000,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn positive_cache_rate_keeps_the_spending_check() {
+    assert_spend_refused(
+        [Some(0.0); 2],
+        &[
+            ("rate.input", 0.0),
+            ("rate.output", 0.0),
+            ("rate.cache_read", 2.0),
+        ],
+        1,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn positive_fact_rate_keeps_the_spending_check() {
+    assert_spend_refused([Some(2.0), Some(0.0)], ZERO_RATES, 1).await;
+}
+
+#[tokio::test]
+async fn unpriced_metered_admission_checks_the_one_nanodollar_minimum() {
+    assert_spend_refused([None; 2], &[], 1).await;
+}
+
+#[tokio::test]
+async fn free_metered_continuation_skips_the_zero_spend_limit() {
+    let (subject, runner) = setup_with_rates(false, [Some(0.0); 2], ZERO_RATES).await;
+    // Install the tracker after starting the run so this test isolates the continuation check.
+    let (original, params) = start_continuation(&runner, "fixture-free-model-continued").await;
+    assert_eq!(original["account"]["method"], "apikey");
+    let owner = refusing_owner(&subject).await;
+    let (ty, answer) = runner.call("route.account_for", &params).await;
+    let calls = owner.calls.lock().unwrap();
+    assert_eq!(ty, FrameType::Response, "{answer}");
+    let offer = &answer["result"];
+    assert_eq!(offer["kind"], "offer", "{answer}; budget calls: {calls:?}");
+    assert_ne!(
+        offer["credential_id"].as_str().unwrap(),
+        original["account"]["credential_id"].as_str().unwrap()
+    );
+    assert!(calls.is_empty(), "{calls:?}");
+}
