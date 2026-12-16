@@ -128,15 +128,24 @@ impl FenceRecheck {
         })
     }
 
-    pub fn is_untried_legacy_billing_wall(&self) -> bool {
-        self.kind == "credential"
-            && self.classified
-            && !self.quota
+    pub fn is_legacy_billing_wall(&self) -> bool {
+        self.keeps_billing_claim_time()
             && self.console_credit_micros_at_refusal.is_none()
-            && self.claim_owner.is_none()
-            && self.last_claimed_at.is_none()
-            && serde_json::from_str::<(&str, i64)>(&self.evidence)
-                .is_ok_and(|(code, at)| code == "billing_exhausted" && at == self.evidence_at)
+            && (self.kind == "pool_billing" || self.classified)
+    }
+
+    pub(crate) fn keeps_billing_claim_time(&self) -> bool {
+        !self.quota
+            && (self.kind == "pool_billing"
+                || self.credential_refusal_code() == Some("billing_exhausted"))
+    }
+
+    pub fn credential_refusal_code(&self) -> Option<&str> {
+        if self.kind != "credential" {
+            return None;
+        }
+        let (code, at) = serde_json::from_str::<(&str, i64)>(&self.evidence).ok()?;
+        (at == self.evidence_at).then_some(code)
     }
 
     pub fn applies(&self, provider: &str, account: &str, credential: &str, model: &str) -> bool {
@@ -150,6 +159,11 @@ impl FenceRecheck {
             && !self.cleared_models.iter().any(|cleared| cleared == model)
     }
 }
+
+// Reopening the timed slot must not let the same Console reading grant another
+// probe. Keep the claim timestamp for billing walls even on an unused admission.
+const LAST_CLAIM_ON_RELEASE: &str = "CASE WHEN quota=0 AND
+    (kind='pool_billing' OR (kind='credential' AND code='billing_exhausted')) THEN last_claimed_at END";
 
 pub(crate) fn enabled(conn: &Connection) -> rusqlite::Result<bool> {
     conn.prepare_cached(
@@ -846,6 +860,7 @@ struct ClaimState {
     quota: bool,
     next: i64,
     reset: Option<i64>,
+    last_claimed_at: Option<i64>,
     owner: Option<String>,
     generation: i64,
 }
@@ -871,6 +886,7 @@ fn claim_states(
                         quota: clock.lifetime == LifetimeClass::Quota,
                         next: clock.next_recheck_at,
                         reset: clock.reset_check_at,
+                        last_claimed_at: clock.last_claimed_at,
                         owner: clock.claim_owner.clone(),
                         generation: clock.claim_generation,
                     })
@@ -881,7 +897,7 @@ fn claim_states(
         .iter()
         .map(|origin| {
             conn.query_row(
-                "SELECT quota,next_recheck_at,reset_check_at,claim_owner,claim_generation FROM block
+                "SELECT quota,next_recheck_at,reset_check_at,claim_owner,claim_generation,last_claimed_at FROM block
              WHERE kind=?1 AND origin_key=?2 AND is_origin=1 AND managed=1 AND evidence_at=?3 AND evidence=?4 AND cleared_at IS NULL",
                 params![origin.kind, origin.origin_key, origin.evidence_at, origin.evidence],
                 |row| {
@@ -891,6 +907,7 @@ fn claim_states(
                         reset: row.get(2)?,
                         owner: row.get(3)?,
                         generation: row.get(4)?,
+                        last_claimed_at: row.get(5)?,
                     })
                 },
             )
@@ -1010,9 +1027,9 @@ fn claim_decided(
         // The caller saw positive linked credit for this refusal. Use it only
         // for this claim, not to reschedule a wall on an unchosen credential.
         let expedited = origin.early_billing_probe
-            && origin.is_untried_legacy_billing_wall()
-            && state.generation == 0
+            && origin.is_legacy_billing_wall()
             && state.owner.is_none()
+            && state.last_claimed_at == origin.last_claimed_at
             && state.next == origin.next_recheck_at
             && state.reset == origin.reset_check_at;
         if !quota && !due && !owned && !expedited {
@@ -1886,9 +1903,9 @@ impl AccountTx<'_> {
                         let current = *current;
                         // Run for a clock the state calls superseded too: SQL
                         // must then change nothing, or it disagrees.
-                        let changed = self.conn.execute("UPDATE block SET next_recheck_at=?3,last_claimed_at=NULL,claim_owner=NULL,
+                        let changed = self.conn.execute(&format!("UPDATE block SET next_recheck_at=?3,last_claimed_at={LAST_CLAIM_ON_RELEASE},claim_owner=NULL,
                             claim_generation=claim_generation+1 WHERE kind=?1 AND origin_key=?2 AND is_origin=1 AND managed=1 AND cleared_at IS NULL
-                            AND evidence=?4 AND evidence_at=?5 AND claim_generation=?6",
+                            AND evidence=?4 AND evidence_at=?5 AND claim_generation=?6"),
                             params![row.kind,row.origin_key,now,row.evidence,row.evidence_at,row.claim_generation]).map_err(err)?;
                         crate::block_state::expect_changes(
                             changed,
@@ -1900,12 +1917,12 @@ impl AccountTx<'_> {
                     self.delete_authorizations(&owner, Some(&held))?;
                 }
                 None => {
-                    self.conn.execute("UPDATE block AS r SET next_recheck_at=?2,last_claimed_at=NULL,claim_owner=NULL,
+                    self.conn.execute(&format!("UPDATE block AS r SET next_recheck_at=?2,last_claimed_at={LAST_CLAIM_ON_RELEASE},claim_owner=NULL,
                          claim_generation=claim_generation+1
                         WHERE r.is_origin=1 AND r.managed=1 AND r.cleared_at IS NULL AND EXISTS (
                             SELECT 1 FROM probe_authorization p WHERE p.owner=?1
                               AND p.kind=r.kind AND p.origin_key=r.origin_key AND p.evidence=r.evidence
-                              AND p.evidence_at=r.evidence_at AND p.claim_generation=r.claim_generation)",
+                               AND p.evidence_at=r.evidence_at AND p.claim_generation=r.claim_generation)"),
                         params![owner,now]).map_err(err)?;
                     self.delete_authorizations(&owner, None)?;
                 }

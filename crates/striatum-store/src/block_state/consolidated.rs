@@ -1141,7 +1141,9 @@ impl BlockState {
                 .expect("current authorization has a block")
                 .clone();
             row.block.next_recheck_at = now;
-            row.block.last_claimed_at = None;
+            if !FenceRecheck::from(&row.block).keeps_billing_claim_time() {
+                row.block.last_claimed_at = None;
+            }
             row.block.claim_owner = None;
             row.block.claim_generation += 1;
             let key = serde_json::json!([row.block.kind, row.block.origin_key]).to_string();

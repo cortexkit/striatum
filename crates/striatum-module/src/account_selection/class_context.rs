@@ -724,9 +724,12 @@ impl ClassContext {
             .iter()
             .filter(|origin| {
                 !matches!(origin.kind.as_str(), "pool_billing" | "pool_rate")
-                    && providers.iter().any(|provider| {
-                        self.origin_applies(origin, provider, account, credential, model)
-                    })
+                    || self.console_credit_binds_origin(origin)
+            })
+            .filter(|origin| {
+                providers.iter().any(|provider| {
+                    self.origin_applies(origin, provider, account, credential, model)
+                })
             })
             .collect();
         let quota_due = striatum_store::FenceRecheck::quota_group_due(
@@ -1639,6 +1642,12 @@ impl ClassContext {
             // claim, because the claim names only the chosen origins.
             tx.check_decision_inputs(&[provider, ""])?;
             let retry_at = origins.iter().map(|origin| origin.next_recheck_at).max();
+            if origins
+                .iter()
+                .any(|origin| context.console_credit_binds_origin(origin))
+            {
+                return Ok((false, true, retry_at));
+            }
             context.mark_early_billing_probes(&mut origins);
             let claimed = tx.bind_decision_probe(
                 &origins,
@@ -2182,25 +2191,6 @@ impl ClassContext {
             || owned
             || self.legacy_billing_credit_probe(origin))
             && (!origin.quota || !self.origin_has_binding_reading(origin, account))
-    }
-
-    pub(super) fn console_credit_binds_origin(
-        &self,
-        origin: &striatum_store::FenceRecheck,
-    ) -> bool {
-        // A linked reading replaces timed probing. Recovery clears the origin
-        // when credit has increased; it does not spend a probe to test the increase.
-        origin.console_credit_micros_at_refusal.is_some()
-            && origin.credential_id.as_deref().is_some_and(|credential| {
-                self.org_credit_reading(credential)
-                    .and_then(|reading| {
-                        crate::account_quota::console_credit::live_reading_total_micros(
-                            reading,
-                            self.now_ms,
-                        )
-                    })
-                    .is_some()
-            })
     }
 
     pub(super) fn origin_has_binding_reading(

@@ -4,7 +4,9 @@ use serde_json::Value;
 use striatum_core::accounts::{CreditExpiry, Roster};
 
 use super::ClassContext;
-use crate::account_quota::console_credit::{live_credit, org_credit_reading};
+use crate::account_quota::console_credit::{
+    live_credit, live_reading_total_micros, org_credit_reading,
+};
 use crate::account_quota::parse_rfc3339_ms;
 
 impl ClassContext {
@@ -19,11 +21,13 @@ impl ClassContext {
         })
     }
 
-    pub(in crate::account_selection) fn legacy_billing_credit_probe(
-        &self,
-        origin: &striatum_store::FenceRecheck,
-    ) -> bool {
-        if !origin.is_untried_legacy_billing_wall()
+    fn billing_credit(&self, origin: &striatum_store::FenceRecheck) -> Option<(&Value, i64)> {
+        if origin.quota
+            || !(origin.kind == "pool_billing"
+                || origin.console_credit_micros_at_refusal.is_some()
+                || origin
+                    .credential_refusal_code()
+                    .is_some_and(crate::credential_fences::is_billing_code))
             || !self.credentials.listing_version().is_some_and(|(view, _)| {
                 self.quota
                     .roster
@@ -31,24 +35,54 @@ impl ClassContext {
                     .is_some_and(|roster| roster.view == view)
             })
         {
-            return false;
+            return None;
         }
-        let Some(reading) = origin
-            .credential_id
-            .as_deref()
-            .and_then(|id| self.org_credit_reading(id))
-        else {
-            return false;
-        };
-        // With no refusal-time balance, a newer positive reading justifies one
-        // test, not clearing evidence from a request that the provider refused.
-        reading
-            .get("fetchedAt")
-            .and_then(Value::as_str)
-            .and_then(parse_rfc3339_ms)
-            .is_some_and(|at| at > origin.evidence_at)
-            && crate::account_quota::console_credit::live_reading_total_micros(reading, self.now_ms)
-                .is_some_and(|total| total > 0)
+        let reading = self.org_credit_reading(origin.credential_id.as_deref()?)?;
+        Some((reading, live_reading_total_micros(reading, self.now_ms)?))
+    }
+
+    fn new_credit_for_legacy_wall(
+        &self,
+        origin: &striatum_store::FenceRecheck,
+        reading: &Value,
+    ) -> bool {
+        // A positive reading can authorize one test, but cannot clear a provider
+        // refusal without a balance to compare. Do not reuse it after a claim.
+        origin.is_legacy_billing_wall()
+            && reading
+                .get("fetchedAt")
+                .and_then(Value::as_str)
+                .and_then(parse_rfc3339_ms)
+                .is_some_and(|at| {
+                    at <= self.now_ms
+                        && at > origin.evidence_at
+                        && origin.last_claimed_at.is_none_or(|claimed| at > claimed)
+                })
+    }
+
+    pub(super) fn console_credit_binds_origin(
+        &self,
+        origin: &striatum_store::FenceRecheck,
+    ) -> bool {
+        self.billing_credit(origin).is_some_and(|(reading, total)| {
+            // A captured balance is cleared separately when it rises. For an
+            // older wall, keep a probe already granted to this decision usable
+            // while there is still credit, but do not grant more timed probes.
+            total <= 0
+                || origin.console_credit_micros_at_refusal.is_some()
+                || !(self.probe_owner.is_some() && self.probe_owner == origin.claim_owner
+                    || self.new_credit_for_legacy_wall(origin, reading))
+        })
+    }
+
+    pub(super) fn legacy_billing_credit_probe(
+        &self,
+        origin: &striatum_store::FenceRecheck,
+    ) -> bool {
+        origin.is_legacy_billing_wall()
+            && self.billing_credit(origin).is_some_and(|(reading, total)| {
+                total > 0 && self.new_credit_for_legacy_wall(origin, reading)
+            })
     }
 
     pub(in crate::account_selection) fn mark_early_billing_probes(

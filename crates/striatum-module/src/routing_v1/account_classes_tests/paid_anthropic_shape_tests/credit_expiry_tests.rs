@@ -4,6 +4,7 @@ use crate::account_selection::rfc3339;
 use sha2::{Digest, Sha256};
 
 const VIEW: &str = "paid-anthropic-vault";
+const BILLING_RECHECK_MS: u64 = 3_600_000;
 const ORGS: [&str; 2] = ["org-first", "org-second"];
 const CONSOLE_ORGS: [&str; 2] = [
     "00000000-0000-4000-8000-000000000001",
@@ -124,6 +125,248 @@ fn credit_fence_harness(direct_catalog: bool) -> Arc<Harness> {
     )
 }
 
+fn one_key_credit_harness() -> Arc<Harness> {
+    let harness = paid_anthropic_harness_with_keys(
+        ScopedCredentialListing {
+            view: VIEW.into(),
+            ..Default::default()
+        },
+        false,
+        &KEYS[..1],
+    );
+    harness.edit_config(|config| {
+        config["providers"][POOL] = json!({"only_for":["codemode"], "pin_only":false});
+    });
+    harness
+}
+
+fn install_retest_reading(bal: i64, fetched_at: u64, errored: bool) {
+    let mut reading = console_reading(ORGS[0], "cookie:console", vec![credit(bal, 10_800_000)]);
+    reading["fetchedAt"] = json!(rfc3339(fetched_at as i64));
+    if errored {
+        reading["errorClass"] = json!("credential_rejected");
+    }
+    install_quota([Some(ORGS[0]), None], &[("claude-console", vec![reading])]);
+}
+
+fn retest_select() -> Value {
+    json!({"consumer":"codemode", "requirements":{"iq":0}, "hold_wait_max_s":0})
+}
+
+fn refresh_retest_runner(harness: &Harness) {
+    super::super::super::conformance_tests::publish_runner_serves(
+        &mut harness.credentials().lock().unwrap(),
+        "broca",
+        &json!({"generation":format!("clock-{}", crate::now_ms()),
+            "entries":[{"provider":"anthropic","models":[MODEL]}, {"provider":POOL,"models":[MODEL]}]}),
+    );
+}
+
+#[tokio::test]
+async fn fresh_zero_console_credit_keeps_due_legacy_and_pool_billing_walls_closed() {
+    let _clock = crate::InjectedClock::set(NOW);
+    let harness = one_key_credit_harness();
+    let owner = harness.bind(reserved(OWNER), None).await;
+    let broca = harness.bind(reserved("broca"), None).await;
+    refuse_first_key(&broca).await;
+    install_legacy_billing_wall(&harness, NOW as i64);
+
+    let due = NOW + BILLING_RECHECK_MS;
+    let _due = crate::InjectedClock::set(due);
+    refresh_retest_runner(&harness);
+    install_retest_reading(0, due, false);
+    let pick = owner.call("route.select", &retest_select()).await;
+    assert_ne!(
+        pick.1["result"]["route"]["provider"], POOL,
+        "zero credit selected: {}",
+        pick.1
+    );
+    let held = broca
+        .call("route.account_for", &single_key_request("zero-credit"))
+        .await;
+    assert_eq!(held.0, FrameType::Error, "zero credit admitted: {}", held.1);
+    assert_eq!(held.1["code"], "account_pool_exhausted");
+    assert!(harness
+        .store()
+        .fence_rechecks()
+        .unwrap()
+        .iter()
+        .all(|origin| origin.last_claimed_at.is_none()));
+}
+
+#[tokio::test]
+async fn positive_console_credit_selects_one_early_legacy_retest_for_its_decision() {
+    let _clock = crate::InjectedClock::set(NOW);
+    let harness = one_key_credit_harness();
+    let owner = harness.bind(reserved(OWNER), None).await;
+    let broca = harness.bind(reserved("broca"), None).await;
+    refuse_first_key(&broca).await;
+    install_legacy_billing_wall(&harness, NOW as i64);
+    let _top_up = crate::InjectedClock::set(NOW + 1_000);
+    install_retest_reading(80, NOW + 1_000, false);
+
+    let pick = result(owner.call("route.select", &retest_select()).await);
+    assert_eq!(pick["route"]["provider"], POOL, "{pick}");
+    let mut request = single_key_request("early-positive");
+    request["decision_id"] = pick["decision_id"].clone();
+    let probe = result(broca.call("route.account_for", &request).await);
+    assert_eq!(probe["account"]["credential_id"], KEYS[0]);
+    assert_eq!(probe["reason"]["code"], "credential_fence_probe");
+    let other = broca
+        .call(
+            "route.account_for",
+            &single_key_request("early-positive-duplicate"),
+        )
+        .await;
+    assert_eq!(other.0, FrameType::Error, "{other:?}");
+}
+
+#[tokio::test]
+async fn fresh_top_up_reopens_previously_claimed_billing_walls_once() {
+    let _clock = crate::InjectedClock::set(NOW);
+    let harness = one_key_credit_harness();
+    let broca = harness.bind(reserved("broca"), None).await;
+    refuse_first_key(&broca).await;
+    install_legacy_billing_wall(&harness, NOW as i64);
+    let first = NOW + BILLING_RECHECK_MS;
+    let _due = crate::InjectedClock::set(first);
+    let prior = result(
+        broca
+            .call("route.account_for", &single_key_request("prior-hourly"))
+            .await,
+    );
+    assert_eq!(prior["reason"]["code"], "credential_fence_probe");
+    let clocks = harness.store().fence_rechecks().unwrap();
+    assert_eq!(clocks.len(), 2);
+    assert!(clocks
+        .iter()
+        .all(|origin| origin.last_claimed_at == Some(first as i64)
+            && origin.console_credit_micros_at_refusal.is_none()));
+
+    let later = first + 1_000;
+    let _later = crate::InjectedClock::set(later);
+    install_retest_reading(0, later, false);
+    let refused = broca
+        .call("route.account_for", &single_key_request("prior-claim-zero"))
+        .await;
+    assert_eq!(refused.0, FrameType::Error, "{refused:?}");
+
+    let top_up = later + 1_000;
+    let _top_up = crate::InjectedClock::set(top_up);
+    install_retest_reading(80, top_up, false);
+    let admit = result(
+        broca
+            .call(
+                "route.account_for",
+                &single_key_request("prior-claim-top-up"),
+            )
+            .await,
+    );
+    assert_eq!(admit["reason"]["code"], "credential_fence_probe");
+    observe_ok(
+        &broca,
+        &json!({"event_id":"top-up-unused", "kind":"run_finished",
+        "admission_id":"prior-claim-top-up"}),
+    )
+    .await;
+    assert!(harness
+        .store()
+        .fence_rechecks()
+        .unwrap()
+        .iter()
+        .all(|origin| origin.next_recheck_at == top_up as i64
+            && origin.last_claimed_at == Some(top_up as i64)));
+
+    let repeat = broca
+        .call(
+            "route.account_for",
+            &single_key_request("prior-claim-same-reading"),
+        )
+        .await;
+    assert_eq!(repeat.0, FrameType::Error, "{repeat:?}");
+}
+
+#[tokio::test]
+async fn hourly_api_pool_retest_follows_the_select_decision_not_a_new_pin() {
+    let observed = NOW - BILLING_RECHECK_MS;
+    let _clock = crate::InjectedClock::set(observed);
+    let harness = one_key_credit_harness();
+    let owner = harness.bind(reserved(OWNER), None).await;
+    let broca = harness.bind(reserved("broca"), None).await;
+    refuse_first_key(&broca).await;
+    install_legacy_billing_wall(&harness, observed as i64);
+    let _due = crate::InjectedClock::set(NOW);
+    refresh_retest_runner(&harness);
+    let picked = result(owner.call("route.select", &retest_select()).await);
+    assert_eq!(picked["route"]["provider"], POOL, "{picked}");
+    let decision = picked["decision_id"].as_str().unwrap();
+    let before_retry = harness.store().fence_rechecks().unwrap();
+    assert_eq!(before_retry.len(), 2, "{before_retry:?}");
+    for origin in &before_retry {
+        assert_eq!(
+            origin.claim_owner.as_deref(),
+            Some(decision),
+            "pick={picked}; clocks={before_retry:?}"
+        );
+        assert_eq!(origin.next_recheck_at, (NOW + BILLING_RECHECK_MS) as i64);
+    }
+
+    let mut pin = retest_select();
+    pin["pin"] = json!(format!("{POOL}/{MODEL}"));
+    let pinned = owner.call("route.select", &pin).await;
+    assert_eq!(pinned.0, FrameType::Error, "{pinned:?}");
+    assert_eq!(pinned.1["code"], "pin_unavailable");
+    assert_eq!(pinned.1["detail"]["reason"], "credential_billing_exhausted");
+
+    let unbound = single_key_request("unbound-retry");
+    let held = broca.call("route.account_for", &unbound).await;
+    assert_eq!(held.0, FrameType::Error, "{held:?}");
+    let report = json!({"decision_id":decision,"outcome":"interrupted"});
+    result(owner.call("route.report", &report).await);
+    let still_held = broca.call("route.account_for", &unbound).await;
+    assert_eq!(still_held.0, FrameType::Error, "{still_held:?}");
+
+    let mut bound = single_key_request("bound-retry");
+    bound["decision_id"] = json!(decision);
+    let retry = result(broca.call("route.account_for", &bound).await);
+    assert_eq!(retry["account"]["credential_id"], KEYS[0]);
+    assert_eq!(retry["reason"]["code"], "credential_fence_probe");
+    observe_ok(
+        &broca,
+        &json!({"event_id":"retried-billing-failure", "kind":"credential_refused",
+            "admission_id":"bound-retry", "provider_code":"billing_exhausted"}),
+    )
+    .await;
+
+    bound["admission_id"] = json!("bound-duplicate");
+    let duplicate = broca.call("route.account_for", &bound).await;
+    assert_eq!(duplicate.0, FrameType::Error, "{duplicate:?}");
+}
+
+#[tokio::test]
+async fn unusable_console_credit_reading_keeps_the_hourly_retest() {
+    for (name, errored) in [("stale", false), ("errored", true)] {
+        let _clock = crate::InjectedClock::set(NOW);
+        let harness = one_key_credit_harness();
+        let broca = harness.bind(reserved("broca"), None).await;
+        install_retest_reading(80, NOW, false);
+        refuse_first_key(&broca).await;
+
+        let due = NOW + BILLING_RECHECK_MS;
+        let _due = crate::InjectedClock::set(due);
+        if errored {
+            install_retest_reading(80, due, true);
+        }
+        let probe = broca
+            .call("route.account_for", &single_key_request(name))
+            .await;
+        assert_eq!(probe.0, FrameType::Response, "{name}: {}", probe.1);
+        let probe = result(probe);
+        assert_eq!(probe["account"]["credential_id"], KEYS[0]);
+        assert_eq!(probe["reason"]["code"], "credential_fence_probe");
+    }
+}
+
 #[tokio::test]
 async fn unchanged_console_credit_does_not_admit_a_billing_probe() {
     for direct_catalog in [false, true] {
@@ -137,6 +380,7 @@ async fn unchanged_console_credit_does_not_admit_a_billing_probe() {
         refuse_first_key(&broca).await;
 
         let _later = crate::InjectedClock::set(NOW + 3_600_001);
+        install_retest_reading(80, NOW + 3_600_001, false);
         let held = broca
             .call("route.account_for", &single_key_request("no-probe"))
             .await;
@@ -148,6 +392,9 @@ async fn unchanged_console_credit_does_not_admit_a_billing_probe() {
         assert_eq!(fences[0].console_credit_micros_at_refusal, Some(800_000));
 
         let _expired = crate::InjectedClock::set(NOW + 7_200_000);
+        let mut expired = console_reading(ORGS[0], "cookie:console", vec![credit(80, 7_200_000)]);
+        expired["fetchedAt"] = json!(rfc3339((NOW + 7_200_000) as i64));
+        install_quota([Some(ORGS[0]), None], &[("claude-console", vec![expired])]);
         let held = broca
             .call("route.account_for", &single_key_request("after-expiry"))
             .await;
@@ -242,11 +489,16 @@ async fn billing_fence_uses_an_org_reading_without_a_provider_name_match() {
     let org = CONSOLE_ORGS[0];
     let mut reading = console_reading(org, "cookie:example", vec![credit(80, 7_200_000)]);
     reading["provider"] = json!("other-spend-feed");
-    install_quota([Some(org), None], &[("other-spend-feed", vec![reading])]);
+    install_quota(
+        [Some(org), None],
+        &[("other-spend-feed", vec![reading.clone()])],
+    );
     let broca = harness.bind(reserved("broca"), None).await;
     refuse_first_key(&broca).await;
 
     let _later = crate::InjectedClock::set(NOW + 3_600_001);
+    reading["fetchedAt"] = json!(rfc3339((NOW + 3_600_001) as i64));
+    install_quota([Some(org), None], &[("other-spend-feed", vec![reading])]);
     let held = broca
         .call(
             "route.account_for",

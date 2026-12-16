@@ -38,11 +38,11 @@ impl AccountTx<'_> {
         }
         for claim in claims {
             let changed = self.conn.execute(
-                "UPDATE block SET next_recheck_at=?3, last_claimed_at=NULL, claim_owner=NULL,
+                &format!("UPDATE block SET next_recheck_at=?3, last_claimed_at={LAST_CLAIM_ON_RELEASE}, claim_owner=NULL,
                     claim_generation=claim_generation+1
                  WHERE kind=?1 AND origin_key=?2 AND is_origin=1 AND managed=1 AND cleared_at IS NULL AND quota=0
                    AND evidence=?4 AND evidence_at=?5 AND claim_generation=?6
-                   AND (claim_owner IS NULL OR claim_owner=?7)",
+                    AND (claim_owner IS NULL OR claim_owner=?7)"),
                 params![claim.kind, claim.origin_key, now, claim.evidence, claim.evidence_at,
                     claim.claim_generation, owner],
             ).map_err(err)?;
