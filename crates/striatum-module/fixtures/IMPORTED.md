@@ -416,6 +416,20 @@ to each body to reproduce the opt-in response.
 | --- | --- |
 | `thalamus-describe-530d6c9f9/SHA256SUMS` | `80c0a899ff531b9f33b84d8b32b94d509dcb283fb250bff528d49e505e9d652a` |
 
+## Thalamus Speed declarations
+
+`thalamus-speed-choice-v1/` copies both supplied `role.describe` replies byte
+for byte from `.cortexkit/internal-docs/contract-ref/thalamus-speed-choice-v1/`.
+Thalamus recorded them with its runner tests at commit `2dea846e8`, enabling
+the Speed declaration only in the tests. Both replies were checked against
+the supplied `SHA256SUMS` (manifest SHA-256
+`c23e85a4c1f8e8a0a7f1766f3dfe1661372af3ef54314d89a5038f3466be2d65`).
+
+| Imported path | SHA-256 |
+| --- | --- |
+| `thalamus-speed-choice-v1/role.describe-opencode2.json` | `00d88d9dafe11fe789670398be53d347bc1bcda946489d642c539c21b5032153` |
+| `thalamus-speed-choice-v1/role.describe-pi.json` | `f7240492fb564b618f5860eee05252c61e1ae7610eb87cf684431e5b832b8921` |
+
 ## Broca runner serves lists
 
 `broca-runner-serves-1126/` copies the supplied Broca HELLO slot and
