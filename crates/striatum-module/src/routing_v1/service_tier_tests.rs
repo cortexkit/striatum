@@ -17,6 +17,7 @@ mod follow_up_tests;
 #[path = "media_batch2_tier_tests.rs"]
 mod media_batch2;
 mod model_rates_tests;
+mod thalamus_speed_tests;
 mod unservable_tests;
 
 const NOW: u64 = 1_800_000_000_000;
