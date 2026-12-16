@@ -33,10 +33,12 @@ fn a_paid_subscription_probe_needs_a_spending_verdict() {
         "account":{"account_id":"fixture-account","credential_id":"fixture-credential","method":"oauth"},
         "reason":{"decision_id":"fixture-decision","code":"credential_fence_probe"}
     });
-    assert!(pass.check(&result, "fixture", None, || (None, 42)).is_ok());
+    assert!(pass
+        .check(&result, "fixture", None, |_| true, || (None, 42))
+        .is_ok());
     pass.note_paid_credits(true);
     assert!(matches!(
-        pass.check(&result, "fixture", None, || (None, 42)),
+        pass.check(&result, "fixture", None, |_| true, || (None, 42)),
         Err(AdmissionError::Budget)
     ));
     assert_eq!(

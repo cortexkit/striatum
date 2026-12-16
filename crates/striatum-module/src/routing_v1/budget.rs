@@ -266,6 +266,7 @@ impl Pass {
         result: &Value,
         fingerprint: &str,
         select_id: Option<&str>,
+        subscription_covers: impl FnOnce(&str) -> bool,
         price_inputs: impl FnOnce() -> (Option<ModelFact>, u64),
     ) -> Result<(), AdmissionError> {
         // A replay didn't run the allocator, and its standing answer needs
@@ -283,10 +284,15 @@ impl Pass {
                 paid_credits,
                 ..
             } => {
-                let metered = account["method"]
-                    .as_str()
-                    .is_some_and(striatum_core::billing::is_api_metered_auth_method);
-                if !metered && !paid_credits.load(Ordering::Relaxed) {
+                let method = account["method"].as_str();
+                let metered =
+                    method.is_some_and(striatum_core::billing::is_api_metered_auth_method);
+                // An API key can draw included quota instead of paying per token.
+                // Once the allocator draws paid credits, the sign-in is no exemption.
+                if !paid_credits.load(Ordering::Relaxed)
+                    && (!metered
+                        || (method == Some("apikey") && subscription_covers(credential_id)))
+                {
                     return Ok(());
                 }
                 let (fact, input_tokens) = price_inputs();

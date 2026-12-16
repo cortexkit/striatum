@@ -1219,11 +1219,14 @@ pub(super) fn budget_checked(
     let (Some(pass), OpReply::Result(result)) = (&params.budget, &reply) else {
         return Ok(reply);
     };
-    let fact = || {
+    let route = std::cell::LazyCell::new(|| {
         let classes = ctx.classes.as_ref()?;
-        let mut fact = classes
-            .fact_for(&normalize(&params.provider), &normalize(&params.model))?
-            .clone();
+        let fact = classes.fact_for(&normalize(&params.provider), &normalize(&params.model))?;
+        Some((classes, fact))
+    });
+    let fact = || {
+        let (classes, fact) = (*route)?;
+        let mut fact = fact.clone();
         if let Some(method) = result["account"]["method"].as_str() {
             classes
                 .credentials
@@ -1235,6 +1238,9 @@ pub(super) fn budget_checked(
         result,
         fingerprint,
         params.model_decision_id.as_deref(),
+        |credential| {
+            route.is_some_and(|(classes, fact)| classes.subscription_covers(fact, credential))
+        },
         || {
             (
                 fact(),
