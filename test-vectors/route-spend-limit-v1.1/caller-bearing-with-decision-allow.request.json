@@ -1,0 +1,1 @@
+{"method":"route.account_for","params":{"admission_id":"sample-caller-bearing-with-decision-allow","caller":{"runner":"runner-one"},"conversation_key":"sample-caller-bearing-with-decision-allow","decision_id":"dec_000000000000","initial_input_bytes":4096,"model":"model-c","provider":"example-subscription"}}

@@ -99,10 +99,13 @@ async fn use_offer(runner: &Route, offer: &Value, event: &str) {
 #[tokio::test]
 async fn legacy_continue_snapshot_chains_and_resume_uses_only_used_offers() {
     let (subject, runner, admit, admitted, request) = legacy(json!({}), false).await;
+    let allocation_id = admitted["reason"]["decision_id"].as_str().unwrap();
+    assert!(allocation_id.starts_with("acd_"));
+    assert_eq!(request["previous_decision_id"], allocation_id);
     let decision = subject
         .harness()
         .store()
-        .account_decision(admitted["reason"]["decision_id"].as_str().unwrap())
+        .account_decision(allocation_id)
         .unwrap()
         .unwrap();
     let context: Value = serde_json::from_str(decision.context_json.as_ref().unwrap()).unwrap();
@@ -148,10 +151,17 @@ async fn legacy_continue_snapshot_chains_and_resume_uses_only_used_offers() {
 
 #[tokio::test]
 async fn legacy_select_bound_continue_requires_selection_not_account_decision() {
-    let (subject, runner, _admit, admitted, request) = legacy(json!({}), true).await;
+    let (subject, runner, admit, _, request) = legacy(json!({}), true).await;
+    let principal = format!("reserved:{}", fixture::RUNNER_ONE);
+    let allocation = subject
+        .harness()
+        .store()
+        .account_read(|tx| tx.admission(&principal, admit["admission_id"].as_str().unwrap()))
+        .unwrap()
+        .unwrap();
     let mut wrong = request.clone();
     wrong["selection_id"] = json!("wrong-predecessor");
-    wrong["previous_decision_id"] = admitted["reason"]["decision_id"].clone();
+    wrong["previous_decision_id"] = json!(allocation.decision_id);
     let refused = result(runner.call("route.account_for", &wrong).await);
     assert_eq!(refused["routing_code"], "unknown_decision");
     assert_eq!(
@@ -178,6 +188,28 @@ async fn legacy_select_bound_continue_requires_selection_not_account_decision() 
         offered.allowed_account_class,
         previous.allowed_account_class
     );
+}
+
+#[tokio::test]
+async fn legacy_select_bound_continue_moves_and_replays_the_current_decision() {
+    let (_, runner, admit, admitted, request) = legacy(json!({}), true).await;
+    let unmoved = result(runner.call("route.account_for", &admit).await);
+    assert_eq!(
+        unmoved["reason"]["decision_id"],
+        admitted["reason"]["decision_id"]
+    );
+
+    let offer = result(runner.call("route.account_for", &request).await);
+    assert_eq!(offer["kind"], "offer", "{offer}");
+    assert_ne!(offer["account"], admitted["account"]["account_id"]);
+    use_offer(&runner, &offer, "use-model-bound-offer").await;
+    let resumed = result(runner.call("route.account_for", &admit).await);
+    assert_eq!(resumed["admission"]["id"], admit["admission_id"]);
+    assert_eq!(resumed["account"]["account_id"], offer["account"]);
+    assert_eq!(resumed["reason"]["decision_id"], offer["decision_id"]);
+
+    assert_eq!(request["previous_decision_id"], admit["decision_id"]);
+    assert_eq!(admitted["reason"]["decision_id"], admit["decision_id"]);
 }
 
 #[tokio::test]
