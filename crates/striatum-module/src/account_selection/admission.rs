@@ -501,6 +501,7 @@ pub(crate) struct AccountForParams {
     /// it fills `model_decision_id` when that is absent. Not a serde alias:
     /// the v1 wrapper sends `model_decision_id` beside a continuation's own
     /// `decision_id`, and an alias would refuse that body as a duplicate.
+    /// Keep the original value for the caller-bearing reply.
     #[serde(default)]
     pub(super) decision_id: Option<String>,
     #[serde(default)]
@@ -754,7 +755,7 @@ pub(super) fn parse_account_for(params: &Value) -> Result<AccountForParams, OpRe
     let mut parsed: AccountForParams = serde_json::from_value(params.clone())
         .map_err(|error| invalid(format!("invalid route.account_for params: {error}")))?;
     if parsed.model_decision_id.is_none() {
-        parsed.model_decision_id = parsed.decision_id.take();
+        parsed.model_decision_id = parsed.decision_id.clone();
     }
     parsed.validate()?;
     Ok(parsed)
@@ -839,6 +840,7 @@ pub(crate) fn account_for_parsed(
     }
     checking("admission_replay");
     let admission_id = parsed.admission_id.clone();
+    let decision_id = parsed.decision_id.clone();
     // An admission the published state holds open replays at once. Any other
     // id goes on: the writer command checks it against SQL by key before
     // allocating, and a refusal before the writer checks it here, so a closed
@@ -850,7 +852,14 @@ pub(crate) fn account_for_parsed(
         ctx.now_ms,
     ) {
         Ok(Some(row)) => {
-            return replay_command(ctx, principal, row, request_fingerprint, finish);
+            return replay_command(
+                ctx,
+                principal,
+                row,
+                request_fingerprint,
+                finish,
+                decision_id,
+            );
         }
         Ok(None) => {}
         Err(error) => return store_error(error),
@@ -867,7 +876,14 @@ pub(crate) fn account_for_parsed(
         Ok(reply) => reply,
         Err(refusal) => {
             match crate::account_state::closed_admission(ctx.store, principal, &admission_id) {
-                Ok(Some(row)) => replay_command(ctx, principal, row, request_fingerprint, finish),
+                Ok(Some(row)) => replay_command(
+                    ctx,
+                    principal,
+                    row,
+                    request_fingerprint,
+                    finish,
+                    decision_id,
+                ),
                 Ok(None) => refusal,
                 Err(error) => store_error(error),
             }
@@ -884,6 +900,7 @@ fn replay_command(
     row: AccountAdmissionRow,
     request_fingerprint: String,
     finish: Option<crate::routing_v1::accounts::AdmissionRecord>,
+    decision_id: Option<String>,
 ) -> OpReply {
     let principal = principal.to_owned();
     let now = ctx.now_ms;
@@ -898,8 +915,13 @@ fn replay_command(
                 tx.admission(&principal, &row.admission_id)?
                     .ok_or_else(|| RouteStateStoreError("admission disappeared; retry".into()))?
             };
-            let reply = replay(tx, &principal, row, &request_fingerprint, now)?;
-            finish_reply(tx, reply, finish.as_ref(), now, classes.as_ref())
+            let (reply, replayed_move) = replay(tx, &principal, row, &request_fingerprint, now)?;
+            let reply = finish_reply(tx, reply, finish.as_ref(), now, classes.as_ref())?;
+            Ok(echo_requested_decision(
+                reply,
+                decision_id.as_deref(),
+                replayed_move,
+            ))
         },
     )
     .unwrap_or_else(admission_error)
@@ -1162,8 +1184,8 @@ pub(super) fn prepare_and_admit(
             // released before the admission decides.
             tx.release_expired(command_ctx.now_ms)?;
             tx.release_expired_continuations(command_ctx.now_ms)?;
-            let mut pin_diagnostic = None;
-            let reply = serve_with_pin_diagnostic(
+            let mut details = ServeDetails::default();
+            let reply = serve_with_details(
                 tx,
                 &command_ctx,
                 &principal,
@@ -1174,17 +1196,25 @@ pub(super) fn prepare_and_admit(
                 route_refusal.as_ref(),
                 None,
                 &request_fingerprint,
-                &mut pin_diagnostic,
+                &mut details,
+            )?;
+            // The spending check matches its proposed account allocation by
+            // allocation decision ID. Echo the model selection ID only in the reply.
+            let reply = budget_checked(reply, &writer_params, &command_ctx, &request_fingerprint)?;
+            let reply = finish_reply(
+                tx,
+                reply,
+                finish.as_ref(),
+                command_ctx.now_ms,
+                command_ctx.classes.as_ref(),
             )?;
             Ok((
-                finish_reply(
-                    tx,
-                    budget_checked(reply, &writer_params, &command_ctx, &request_fingerprint)?,
-                    finish.as_ref(),
-                    command_ctx.now_ms,
-                    command_ctx.classes.as_ref(),
-                )?,
-                pin_diagnostic,
+                echo_requested_decision(
+                    reply,
+                    writer_params.decision_id.as_deref(),
+                    details.replayed_move,
+                ),
+                details.pin_diagnostic,
             ))
         },
     );
@@ -1264,6 +1294,21 @@ pub(super) fn finish_reply(
         Some(finish) => finish.finish(tx, reply, now, classes),
         None => Ok(reply),
     }
+}
+
+fn echo_requested_decision(
+    mut reply: OpReply,
+    decision_id: Option<&str>,
+    replayed_move: bool,
+) -> OpReply {
+    // A resumed run reports the decision for its current login, not the
+    // selection that placed it on the original login.
+    if let (false, Some(decision_id), OpReply::Result(result)) =
+        (replayed_move, decision_id, &mut reply)
+    {
+        result["reason"]["decision_id"] = json!(decision_id);
+    }
+    reply
 }
 
 #[cfg(test)]
@@ -1722,7 +1767,7 @@ pub(super) fn serve(
     roster: &RosterBuild,
     request_fingerprint: &str,
 ) -> RouteStateResult<OpReply> {
-    serve_with_pin_diagnostic(
+    serve_with_details(
         tx,
         ctx,
         principal,
@@ -1733,12 +1778,18 @@ pub(super) fn serve(
         None,
         None,
         request_fingerprint,
-        &mut None,
+        &mut ServeDetails::default(),
     )
 }
 
+#[derive(Default)]
+pub(super) struct ServeDetails {
+    pin_diagnostic: Option<Value>,
+    replayed_move: bool,
+}
+
 #[allow(clippy::too_many_arguments)]
-pub(super) fn serve_with_pin_diagnostic(
+pub(super) fn serve_with_details(
     tx: &mut crate::account_state::AccountCommand<'_>,
     ctx: &CommandContext,
     principal: &str,
@@ -1749,7 +1800,7 @@ pub(super) fn serve_with_pin_diagnostic(
     route_refusal: Option<&OpReply>,
     continuation_pin_view: Option<std::sync::Arc<AccountView>>,
     request_fingerprint: &str,
-    pin_diagnostic: &mut Option<Value>,
+    details: &mut ServeDetails,
 ) -> RouteStateResult<OpReply> {
     if let Some(call) = &params.call {
         call.reset();
@@ -1765,7 +1816,9 @@ pub(super) fn serve_with_pin_diagnostic(
         tx.admission(principal, &params.admission_id)?
     };
     if let Some(existing) = existing {
-        return replay(tx, principal, existing, request_fingerprint, now);
+        let (reply, replayed_move) = replay(tx, principal, existing, request_fingerprint, now)?;
+        details.replayed_move = replayed_move;
+        return Ok(reply);
     }
     let salt = tx.salt(now, fresh_salt)?;
     let hash = conversation_hash(&salt, principal, &params.conversation_key);
@@ -2314,7 +2367,7 @@ pub(super) fn serve_with_pin_diagnostic(
         .as_ref()
         .filter(|_| params.bound_tier.is_some())
     {
-        *pin_diagnostic = bound_pin_diagnostic(
+        details.pin_diagnostic = bound_pin_diagnostic(
             params,
             pin,
             &decision,
@@ -2695,30 +2748,33 @@ pub(super) fn serve_with_pin_diagnostic(
     }
 }
 
-/// A duplicate admission id: the same identity gets the committed decision
-/// back (marked `expired` once its start window has passed) and charges
-/// nothing; different identity fields are a conflict.
+/// A duplicate admission id with the same identity replays without charging;
+/// different identity fields are a conflict. The flag marks a replay of a
+/// used continuation rather than of the original admission.
 pub(super) fn replay(
     tx: &mut crate::account_state::AccountCommand<'_>,
     principal: &str,
     existing: AccountAdmissionRow,
     request_fingerprint: &str,
     now: i64,
-) -> RouteStateResult<OpReply> {
+) -> RouteStateResult<(OpReply, bool)> {
     if existing.request_fingerprint != request_fingerprint {
         checking("admission_fingerprint");
-        return Ok(OpReply::typed(
-            "admission_conflict",
-            format!(
-                "admission {} was already decided with different parameters",
-                existing.admission_id
+        return Ok((
+            OpReply::typed(
+                "admission_conflict",
+                format!(
+                    "admission {} was already decided with different parameters",
+                    existing.admission_id
+                ),
+                json!({
+                    "code": "admission_conflict",
+                    "retry_after_s": null,
+                    "decision_id": existing.decision_id,
+                    "exclusions": [],
+                }),
             ),
-            json!({
-                "code": "admission_conflict",
-                "retry_after_s": null,
-                "decision_id": existing.decision_id,
-                "exclusions": [],
-            }),
+            false,
         ));
     }
     let mut state = existing.state.clone();
@@ -2729,8 +2785,10 @@ pub(super) fn replay(
     let mut reply: Value = serde_json::from_str(&existing.reply_json).map_err(|error| {
         RouteStateStoreError(format!("stored admission reply undecodable: {error}"))
     })?;
+    let mut replayed_move = false;
     if existing.request_mode == "admit" && state == "started" {
         if let Some(current) = tx.latest_used_continuation(principal, &existing.admission_id)? {
+            replayed_move = true;
             reply = serde_json::from_str(&current.reply_json).map_err(|error| {
                 RouteStateStoreError(format!("stored continuation reply undecodable: {error}"))
             })?;
@@ -2742,7 +2800,7 @@ pub(super) fn replay(
         }
     }
     reply["admission"]["state"] = json!(state);
-    Ok(OpReply::Result(reply))
+    Ok((OpReply::Result(reply), replayed_move))
 }
 
 fn pin_conflict(current: Option<&AccountAffinityRow>, expected: &PinRef) -> OpReply {

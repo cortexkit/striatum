@@ -584,10 +584,11 @@ async fn capture_all() -> BTreeMap<String, Vec<u8>> {
     samples
 }
 
-fn verify(samples: BTreeMap<String, Vec<u8>>) {
-    let directory =
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../test-vectors/route-budget-requests-v1");
-    let update = std::env::var_os("UPDATE_ROUTE_BUDGET_REQUESTS_VECTORS").is_some();
+fn verify(samples: BTreeMap<String, Vec<u8>>, vector_set: &str, update_var: &str) {
+    let directory = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../test-vectors")
+        .join(vector_set);
+    let update = std::env::var_os(update_var).is_some();
     let mut expected: BTreeSet<_> = samples.keys().cloned().collect();
     expected.extend(["README.md".into(), "SHA256SUMS".into()]);
     for entry in std::fs::read_dir(&directory).unwrap() {
@@ -626,5 +627,122 @@ fn verify(samples: BTreeMap<String, Vec<u8>>) {
 async fn serving_bytes_match_tagged_vectors() {
     let samples = capture_all().await;
     assert_eq!(samples.len(), 16);
-    verify(samples);
+    verify(
+        samples,
+        "route-budget-requests-v1",
+        "UPDATE_ROUTE_BUDGET_REQUESTS_VECTORS",
+    );
+}
+
+async fn capture_decision_admission(
+    samples: &mut BTreeMap<String, Vec<u8>>,
+    case: &str,
+    caller_bearing: bool,
+    pause: bool,
+) -> (Value, Value) {
+    let _guards = install_deterministic_clocks();
+    let (subject, _) = setup(true, true).await;
+    let harness = subject.harness();
+    let runner = bind_sample_head(&harness).await;
+    let consumer = harness.bind(reserved(fixture::CONSUMER), None).await;
+    let (ty, selected) = consumer
+        .call(
+            "route.select",
+            &json!({"consumer":fixture::SUMMARY,"pin":fixture::HOLD_FIRST,
+                "requirements":{"iq":50},"task_ref":case}),
+        )
+        .await;
+    assert_eq!(ty, FrameType::Response, "{selected}");
+    let decision_id = selected["result"]["decision_id"].as_str().unwrap();
+    let decision = harness.store().v1_decision(decision_id).unwrap().unwrap();
+    let id = format!("sample-{case}");
+    let mut params = request(&id);
+    assert_eq!(decision.runner_module, fixture::RUNNER_ONE);
+    assert_eq!(decision.provider, params["provider"]);
+    assert_eq!(decision.model, params["model"]);
+    params["decision_id"] = json!(decision_id);
+    if caller_bearing {
+        params["caller"] = json!({"runner":fixture::RUNNER_ONE});
+    }
+    let allow = Some(sample_allow(SAMPLE_HOLD_ALLOW));
+    let answers = if pause {
+        vec![Some(sample_pending(SAMPLE_CARD_PENDING)), allow]
+    } else {
+        vec![allow]
+    };
+    let owner = RawOwner::register(&harness, running_owner(), answers).await;
+
+    let admitted_case = if pause {
+        let frame = runner.request_frame("route.account_for", &params);
+        samples.insert(format!("{case}.pending.request.json"), frame.body.clone());
+        let pending = harness.handle(frame).await;
+        assert_eq!(pending.header.ty, FrameType::Error, "{case}");
+        let error: Value = serde_json::from_slice(&pending.body).unwrap();
+        assert_eq!(error["code"], "spend_limit_reached");
+        assert_eq!(error["detail"]["card_id"], SAMPLE_CARD_PENDING);
+        no_admission(&subject, &id);
+        samples.insert(format!("{case}.pending.reply.json"), pending.body);
+        format!("{case}.approved")
+    } else {
+        case.to_owned()
+    };
+
+    let frame = runner.request_frame("route.account_for", &params);
+    if pause {
+        assert_eq!(frame.body, samples[&format!("{case}.pending.request.json")]);
+    }
+    samples.insert(format!("{admitted_case}.request.json"), frame.body.clone());
+    let admitted = harness.handle(frame).await;
+    let reply: Value = serde_json::from_slice(&admitted.body).unwrap();
+    assert_eq!(admitted.header.ty, FrameType::Response, "{case}: {reply}");
+    let result = &reply["result"];
+    assert_eq!(result["admission"]["id"], params["admission_id"]);
+    assert_eq!(result["account"]["provider"], params["provider"]);
+    assert_eq!(result["account"]["method"], "apikey");
+    assert_eq!(
+        result["budget_hold"],
+        json!({"hold_id":SAMPLE_HOLD_ALLOW,"expires_at_ms":EXPIRES})
+    );
+    samples.insert(format!("{admitted_case}.reply.json"), admitted.body);
+    let requests = owner.requests.lock().unwrap();
+    assert_eq!(requests.len(), 1 + usize::from(pause));
+    if pause {
+        assert_eq!(requests[0], requests[1]);
+    }
+    (
+        params["decision_id"].clone(),
+        result["reason"]["decision_id"].clone(),
+    )
+}
+
+#[tokio::test]
+async fn decision_admission_wire_matches_vectors() {
+    let mut samples = BTreeMap::new();
+    let mut sent = Vec::new();
+    let mut echoed = Vec::new();
+    for (case, caller_bearing, pause) in [
+        ("with-decision-allow", false, false),
+        ("with-decision-pause-then-approve", false, true),
+        ("caller-bearing-with-decision-allow", true, false),
+        (
+            "caller-bearing-with-decision-pause-then-approve",
+            true,
+            true,
+        ),
+    ] {
+        let (decision_id, reason_id) =
+            capture_decision_admission(&mut samples, case, caller_bearing, pause).await;
+        sent.push((case, decision_id));
+        echoed.push((case, reason_id));
+    }
+    assert_eq!(
+        echoed, sent,
+        "each success must echo its request's decision_id"
+    );
+    assert_eq!(samples.len(), 12);
+    verify(
+        samples,
+        "route-spend-limit-v1.1",
+        "UPDATE_ROUTE_SPEND_LIMIT_DECISION_VECTORS",
+    );
 }

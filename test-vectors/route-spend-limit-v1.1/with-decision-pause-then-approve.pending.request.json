@@ -1,0 +1,1 @@
+{"method":"route.account_for","params":{"admission_id":"sample-with-decision-pause-then-approve","conversation_key":"sample-with-decision-pause-then-approve","decision_id":"dec_000000000000","initial_input_bytes":4096,"model":"model-c","provider":"example-subscription"}}

@@ -642,9 +642,9 @@ pub(crate) fn continue_account_with_call(
             // Bind the offered account only after creating its model decision, so the
             // previous decision keeps the credential and account that actually served it.
             let select_id = params.model_decision_id.take();
-            let result = serve_with_pin_diagnostic(
+            let result = serve_with_details(
                 tx, &scoped, principal, params, provider, &roster, None, None,
-                continuation_pin_view.clone(), &fingerprint(params), &mut None,
+                continuation_pin_view.clone(), &fingerprint(params), &mut ServeDetails::default(),
             )?;
             params.model_decision_id = select_id;
             let result = admission::budget_checked(result, params, &scoped, &fingerprint(params))?;
