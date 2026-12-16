@@ -511,6 +511,36 @@ async fn paid_continuation_extends_original_hold_and_caches_a_refused_move() {
 }
 
 #[tokio::test]
+async fn carded_continuation_does_not_change_the_original_admission_replay() {
+    let (subject, runner) = setup(true, false).await;
+    let owner = Provider::register(
+        &subject.harness(),
+        running_owner(),
+        vec![
+            Some(allow()),
+            Some(json!({"decision":"pending","limit":limit(),"card_id":"fixture-card"})),
+        ],
+    )
+    .await;
+    let id = "fixture-carded-continuation-replay";
+    let (original, continuation) = start_continuation(&runner, id).await;
+    let (ty, held) = runner.call("route.account_for", &continuation).await;
+    assert_eq!(ty, FrameType::Response, "{held}");
+    assert_eq!(held["result"]["detail"]["card_id"], "fixture-card");
+
+    let (ty, replay) = runner.call("route.account_for", &request(id)).await;
+    assert_eq!(ty, FrameType::Response, "{replay}");
+    assert_eq!(replay["result"], original);
+    let calls = owner.calls.lock().unwrap();
+    assert_eq!(
+        calls.len(),
+        2,
+        "the replay asked for another verdict: {calls:?}"
+    );
+    assert_eq!(calls[1]["params"]["request_id"], format!("{id}:continue-1"));
+}
+
+#[tokio::test]
 async fn fresh_continuation_selection_rechecks_the_existing_card_under_the_run_id() {
     let (subject, runner) = setup(true, false).await;
     let card = json!({"decision":"pending","limit":limit(),"card_id":"fixture-card"});
