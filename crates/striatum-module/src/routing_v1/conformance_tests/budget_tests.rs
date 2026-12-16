@@ -239,6 +239,13 @@ async fn setup(paid: bool, one: bool) -> (KitSubject, Route) {
             .retain(|account| account.account_id == "account-1");
     }
     if paid {
+        // The route must be pay-per-use for the spending check to apply to its API keys.
+        catalog
+            .models
+            .iter_mut()
+            .find(|model| model.route_key() == fixture::HOLD_FIRST)
+            .unwrap()
+            .priced_per_token = true;
         for account in &mut catalog.accounts {
             account.method = "apikey".into();
         }

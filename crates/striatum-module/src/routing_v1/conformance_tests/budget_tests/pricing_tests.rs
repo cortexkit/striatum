@@ -143,3 +143,66 @@ async fn free_metered_continuation_skips_the_zero_spend_limit() {
     );
     assert!(calls.is_empty(), "{calls:?}");
 }
+
+async fn setup_key_with_plan(covered: bool, single_account: bool) -> (KitSubject, Route) {
+    let (subject, runner) = setup_with_rates(
+        single_account,
+        [Some(2.0), Some(3.0)],
+        &[("rate.input", 2.0), ("rate.output", 3.0)],
+    )
+    .await;
+    subject.harness().edit_config(|config| {
+        config["providers"][fixture::SUBSCRIPTION_PROVIDER]["subscription"] = json!(covered);
+    });
+    (subject, runner)
+}
+
+#[tokio::test]
+async fn plan_covered_api_key_admission_skips_the_spending_check() {
+    let (subject, runner) = setup_key_with_plan(true, true).await;
+    let owner = refusing_owner(&subject).await;
+    let (ty, answer) = runner
+        .call("route.account_for", &request("fixture-plan-key"))
+        .await;
+    let calls = owner.calls.lock().unwrap();
+    assert_eq!(ty, FrameType::Response, "{answer}; budget calls: {calls:?}");
+    assert_eq!(answer["result"]["account"]["method"], "apikey");
+    assert_eq!(answer["result"]["account"]["credential_id"], "credential-1");
+    assert!(answer["result"].get("budget_hold").is_none());
+    assert!(calls.is_empty(), "{calls:?}");
+}
+
+#[tokio::test]
+async fn pay_per_use_api_key_on_the_same_model_still_checks_spending() {
+    let (subject, runner) = setup_key_with_plan(false, true).await;
+    let owner = refusing_owner(&subject).await;
+    let (ty, answer) = runner
+        .call("route.account_for", &request("fixture-pay-per-use-key"))
+        .await;
+    assert_eq!(ty, FrameType::Error, "{answer}");
+    assert_eq!(answer["code"], "spend_limit_reached", "{answer}");
+    let calls = owner.calls.lock().unwrap();
+    assert_eq!(calls.len(), 1, "{calls:?}");
+    assert_eq!(calls[0]["method"], "budget.verdict");
+    assert_eq!(calls[0]["params"]["credential_id"], "credential-1");
+}
+
+#[tokio::test]
+async fn plan_covered_api_key_continuation_skips_the_spending_check() {
+    let (subject, runner) = setup_key_with_plan(true, false).await;
+    let (original, params) = start_continuation(&runner, "fixture-plan-key-continued").await;
+    assert_eq!(original["account"]["method"], "apikey");
+    let owner = refusing_owner(&subject).await;
+    let (ty, answer) = runner.call("route.account_for", &params).await;
+    let calls = owner.calls.lock().unwrap();
+    assert_eq!(ty, FrameType::Response, "{answer}");
+    let offer = &answer["result"];
+    assert_eq!(offer["kind"], "offer", "{answer}; budget calls: {calls:?}");
+    let credential = offer["credential_id"].as_str().unwrap();
+    assert_ne!(
+        Some(credential),
+        original["account"]["credential_id"].as_str()
+    );
+    assert!(matches!(credential, "credential-1" | "credential-2"));
+    assert!(calls.is_empty(), "{calls:?}");
+}

@@ -1805,6 +1805,27 @@ impl ClassContext {
         resolved
     }
 
+    /// Read the chosen login's plan coverage from the same serving rows that
+    /// determine which accounts selection prices as subscription-covered.
+    pub(super) fn subscription_covers(
+        &self,
+        fact: &striatum_core::ModelFact,
+        credential: &str,
+    ) -> bool {
+        let rows = self.credentials.listed_credentials();
+        self.serving_index
+            .fact(
+                &self.config,
+                &self.credentials,
+                fact,
+                &self.catalog,
+                &self.targets,
+            )
+            .selection
+            .iter()
+            .any(|row| row.covered && rows[row.index].id == credential)
+    }
+
     /// Whether `row` serves `fact` in the account class a routing decision
     /// allows. Unlike [`Self::class`], this ignores which class quota and
     /// metered fallback pick right now: a fork stays on its parent's login
