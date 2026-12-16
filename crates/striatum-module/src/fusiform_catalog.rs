@@ -35,6 +35,8 @@ use crate::winner_ladder::{self, LadderSources};
 
 #[cfg(test)]
 pub(crate) mod allocation_tests;
+#[cfg(test)]
+pub(crate) mod combined_mode_band_tests;
 mod consumer;
 mod decode;
 #[cfg(test)]

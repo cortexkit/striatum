@@ -261,6 +261,24 @@ also exercises a copy of the exhaustion body without the two reset members.
 | --- | --- | --- |
 | `served-payloads-710f929f.json` | Fusiform `710f929f`, `crates/fusiform-module/fixtures/served-payloads.json` | `cdb5589a6d054ff5a0e1887dcaa7f78025f0b96ab0903f7eb0a74d6404eb2ce9` |
 
+## Fusiform combined context-band and mode rates
+
+`combined-mode-band-v1/` copies four rate-filtered `catalog.get` replies from
+Fusiform publisher v29's `.cortexkit/internal-docs/research/combined-mode-band-samples/`.
+All entries in the supplied `SHA256SUMS` were verified before import; the
+manifest's SHA-256 is `308684a774c870c078944446c2108f6376e4ed6477099dc43d77ea9a05556bfa`.
+The dated replies bracket a synthetic 2027-02-01 UTC boundary for the Sol
+Ultrafast price change, which was originally scheduled for 2027-03-01.
+The tests complete the rate-only rows with synthetic non-rate facts for routing;
+the recorded replies are unchanged.
+
+| Imported path | SHA-256 |
+| --- | --- |
+| `combined-mode-band-v1/sol-current.json` | `1f6cec936f0aba3192a8aaf7a98087198d4f01cf5df26c650ecc0e9c255c6d64` |
+| `combined-mode-band-v1/astra-current.json` | `43cd0412fc9ed2422c9d5643778446f806ff8691f4cce27ac50a9d3944f7a5c2` |
+| `combined-mode-band-v1/sol-dated-before.json` | `ce7241f95c747a556fc83d9f0a0f92002385803d48f191f0786836395656ba93` |
+| `combined-mode-band-v1/sol-dated-after.json` | `12f3bd3b904143e2cec6bf2b55150e2a6188ef0e6f81e12aff6ef345a173e60c` |
+
 ## Fusiform Antigravity alias login methods
 
 | Imported path | Source | SHA-256 |
