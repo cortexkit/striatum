@@ -2,10 +2,24 @@ use cortexkit_role_routing::select::SelectAnswer;
 use striatum_core::package_ceiling::{
     BROCA_UNKNOWN_OUTPUT_FALLBACK_TOKENS, PACKAGE_OUTPUT_RESERVE_TOKENS,
 };
+use striatum_core::ModelFact;
 
 use super::{Budget, Estimate, Proposal};
 
 const MAX_NANOS: u64 = (1 << 53) - 1;
+
+pub(super) fn is_explicitly_free(fact: &ModelFact) -> bool {
+    let Some(plane) = &fact.billing_plane else {
+        return false;
+    };
+    // Missing prices are not evidence of free usage, and zero input and output
+    // prices alone do not rule out charges for other dimensions, such as caching.
+    plane.rate("rate.input") == Some(0.0)
+        && plane.rate("rate.output") == Some(0.0)
+        && plane.rates.keys().all(|key| plane.rate(key) == Some(0.0))
+        && fact.input_rate.is_none_or(|rate| rate == 0.0)
+        && fact.cost_per_m_tok_out.is_none_or(|rate| rate == 0.0)
+}
 
 fn nanos(dollars: f64) -> u64 {
     (dollars * 1_000_000_000.0)

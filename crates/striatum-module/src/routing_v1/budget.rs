@@ -271,6 +271,9 @@ impl Pass {
                     return Ok(());
                 }
                 let (fact, input_tokens) = price_inputs();
+                if fact.as_ref().is_some_and(estimate::is_explicitly_free) {
+                    return Ok(());
+                }
                 *output.lock().unwrap() = Some(Proposal {
                     decision_id: self.decision_id.clone(),
                     credential_id: credential_id.into(),

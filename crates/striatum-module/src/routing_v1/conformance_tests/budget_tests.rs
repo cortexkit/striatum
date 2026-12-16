@@ -8,6 +8,7 @@ use tokio::net::{TcpListener, TcpStream};
 mod budget_request_vectors_tests;
 mod caller_bearing_tests;
 mod owner_reply_fixtures_tests;
+mod pricing_tests;
 mod transport_tests;
 
 const BUDGET_MODULE: &str = "fixture-spending-owner";
