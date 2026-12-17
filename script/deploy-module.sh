@@ -214,10 +214,11 @@ if [ -f "$LEDGER" ]; then
   fi
 fi
 # The supervisor probes health on its own cadence; right after a restart the row
-# reads "unknown" until the first probe lands. Wait for a real reading (up to a
-# minute) before judging it.
+# reads "unknown" until the first probe lands. Wait for a real reading (up to two
+# minutes: loading a large store and the first catalog apply can delay that
+# probe past a minute) before judging it.
 HEALTH=unknown
-for _ in $(seq 1 12); do
+for _ in $(seq 1 24); do
   HEALTH="$("$CK" --subc "$CONN" module list --json 2>/dev/null \
     | python3 -c 'import json,sys; m=[x for x in json.load(sys.stdin).get("modules",[]) if x.get("module_id")==sys.argv[1]]; print(m[0].get("health","absent") if m else "absent")' "$MODULE" 2>/dev/null || echo unknown)"
   [ "$HEALTH" != "unknown" ] && break
