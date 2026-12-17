@@ -459,6 +459,27 @@ the supplied `SHA256SUMS` (manifest SHA-256
 | `thalamus-speed-choice-v1/role.describe-opencode2.json` | `00d88d9dafe11fe789670398be53d347bc1bcda946489d642c539c21b5032153` |
 | `thalamus-speed-choice-v1/role.describe-pi.json` | `f7240492fb564b618f5860eee05252c61e1ae7610eb87cf684431e5b832b8921` |
 
+## Thalamus serves with a harness-local Gemini API key provider
+
+`thalamus-serves-google-platform-v1/` copies the four supplied `role.describe`
+wire reply bodies byte for byte from
+`.cortexkit/internal-docs/contract-ref/thalamus-serves-google-platform-v1/`.
+Thalamus recorded them on Linux with a stand-in vault sign-in plugin that
+registers a harness-local `google-platform` provider (the paid Gemini API key)
+with one model, `gemini-platform-fixture`, on Pi 1.10.0 and OpenCode 2.5.1.
+Each recording configures only its own host, so the other host's list is
+empty; the `harness-less` files were requested without a bound harness. The
+supplied `SHA256SUMS` was verified before import (manifest SHA-256
+`9608155e71e293e74e7ebd10048f4993d35919ff8e97881d47c343512be220a0`). Both
+OpenCode 2 replies are byte-identical.
+
+| Imported path | SHA-256 |
+| --- | --- |
+| `thalamus-serves-google-platform-v1/harness-less.pi.reply.json` | `dcdc91722e910d7a7d5306c3bd7709eac2ac1ba3eece9c845f4f345e19ef4153` |
+| `thalamus-serves-google-platform-v1/pi.reply.json` | `9fb5f4355f9d59ba0c090501de6d36b03281f2e7eb4e18075c3b844eb25a6e0e` |
+| `thalamus-serves-google-platform-v1/harness-less.opencode2.reply.json` | `ce1d73066525c2c885263211244c91bf17ed4efa0f3778fdec87d2ad7bc4a967` |
+| `thalamus-serves-google-platform-v1/opencode2.reply.json` | `ce1d73066525c2c885263211244c91bf17ed4efa0f3778fdec87d2ad7bc4a967` |
+
 ## Broca runner serves lists
 
 `broca-runner-serves-1126/` copies the supplied Broca HELLO slot and
