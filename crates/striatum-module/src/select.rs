@@ -804,6 +804,29 @@ pub(super) async fn handle_legacy_request(
         if let Some(call) = call {
             call.finish();
         }
+        if envelope.method == account_selection::ACCOUNT_FOR_OP && params.get("caller").is_some() {
+            if let account_selection::OpReply::Error {
+                code,
+                message,
+                detail,
+            } = reply
+            {
+                let refusal = routing_v1::accounts::caller_bearing_refusal(&code, message, detail);
+                return send_route_error_body(
+                    writer,
+                    ver,
+                    channel,
+                    epoch,
+                    corr,
+                    ErrorBody {
+                        code: refusal.code.as_str().to_owned(),
+                        message: refusal.message,
+                        detail: Some(serde_json::Value::Object(refusal.detail)),
+                    },
+                )
+                .await;
+            }
+        }
         return send_account_reply(writer, ver, channel, epoch, corr, reply).await;
     }
 

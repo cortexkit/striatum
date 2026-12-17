@@ -100,7 +100,7 @@ async fn head_turn_nonrunner_and_direct_caller_are_ignored_not_granted_body_runn
                 .await;
             assert_eq!(reply.0, FrameType::Error, "{}", reply.1);
             if legacy {
-                assert_eq!(reply.1["code"], "concurrency_full", "{}", reply.1);
+                assert_caller_bearing_concurrency_full(reply, NOW + 30_000);
             } else {
                 // The routing/v1 path still applies its separate caller authorization.
                 assert_eq!(reply.1["code"], "account_not_authorized", "{}", reply.1);

@@ -123,6 +123,17 @@ fn assert_concurrency_full(reply: &(FrameType, Value), reset_at_ms: u64) {
     );
 }
 
+fn assert_caller_bearing_concurrency_full(mut reply: (FrameType, Value), reset_at_ms: u64) {
+    let decision_id = reply.1["detail"]
+        .as_object_mut()
+        .and_then(|detail| detail.remove("decision_id"));
+    assert!(decision_id
+        .as_ref()
+        .and_then(Value::as_str)
+        .is_some_and(|id| !id.is_empty()));
+    assert_concurrency_full(&reply, reset_at_ms);
+}
+
 type Rows = BTreeMap<String, Vec<Vec<rusqlite::types::Value>>>;
 
 /// A concurrency refusal's only store write is its decision row.
@@ -174,16 +185,14 @@ async fn enforced_cap_moves_new_conversations_to_a_free_sibling_then_refuses_wit
                 {"account_id":B,"count":6,"cap":6},{"account_id":A,"count":6,"cap":6}]})
         ]
     );
-    // Legacy `route.account_for` answers the allocator's own code and reset,
-    // also on a route that carries a head scope: it is never a head call.
+    // A caller-bearing request also reports the reset on a route with head
+    // scope: the request itself did not qualify as a head call.
     let head = harness.bind(reserved("class-runner"), Some("head")).await;
     for route in [&runner, &head] {
         let mut legacy = fresh("legacy");
         legacy["caller"] = json!({"runner":"class-runner"});
         let refused = route.call("route.account_for", &legacy).await;
-        assert_eq!(refused.0, FrameType::Error, "{}", refused.1);
-        assert_eq!(refused.1["code"], "concurrency_full", "{}", refused.1);
-        assert_eq!(refused.1["detail"]["reset_at_ms"], NOW + 30_000);
+        assert_caller_bearing_concurrency_full(refused, NOW + 30_000);
     }
     let (_, pressure) = lines();
     assert_eq!(pressure.len(), 2);

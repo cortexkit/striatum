@@ -359,7 +359,11 @@ async fn account_for_refusal_preserves_allocator_reset_without_is_wait() {
     );
     let legacy = sample.legacy_reply.unwrap();
     assert_eq!(legacy.0, FrameType::Error, "{}", legacy.1);
-    assert_eq!(legacy.1["code"], "concurrency_full", "{}", legacy.1);
+    assert_eq!(legacy.1["code"], "no_route", "{}", legacy.1);
+    assert_eq!(legacy.1["detail"]["reason"], body["detail"]["reason"]);
+    assert!(legacy.1["detail"]["decision_id"]
+        .as_str()
+        .is_some_and(|id| !id.is_empty()));
     assert_eq!(
         legacy.1["detail"]["reset_at_ms"],
         body["detail"]["reset_at_ms"]

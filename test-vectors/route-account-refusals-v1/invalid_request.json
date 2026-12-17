@@ -1,0 +1,1 @@
+{"code":"invalid_request","message":"`provider` and `model` must not be empty","detail":{"field":"params"}}
