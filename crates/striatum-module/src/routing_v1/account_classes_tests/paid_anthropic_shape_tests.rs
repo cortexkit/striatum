@@ -353,7 +353,7 @@ async fn broca_paid_anthropic_attempts_and_limits_use_the_admission_pool() {
             assert_eq!(
                 refused.1,
                 json!({"code":"invalid_request",
-                "detail":{"field":"provider"},"message":"provider is not a member of this request"})
+                "detail":{"field":"provider"},"message":"member requires kind model_retired"})
             );
             attempt["caller"] = json!({"runner":"broca"});
             let observed = observe_ok(&broca, &attempt).await;
