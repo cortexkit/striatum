@@ -8,8 +8,8 @@
 //! and its answer back.
 
 use cortexkit_role_routing::account::{
-    parse_account_for_request_serving, Account, AccountForAnswer, AccountForRequest, AccountPin,
-    AccountReason, AccountReasonCode, Admission,
+    parse_account_for_request_serving, Account, AccountForAnswer, AccountForRequest, AccountMode,
+    AccountPin, AccountReason, AccountReasonCode, Admission,
 };
 use cortexkit_role_routing::errors::{
     AccountUnservableDetail, AccountUnservableReason, NoRouteReason, Refusal, RefusalCode,
@@ -24,7 +24,7 @@ use striatum_store::{V1Decision, V1Recorded};
 
 use super::{
     account_ctx, now_ms, provider_refusal,
-    resolved_limits::{recorded_limits, AccountLimits},
+    resolved_limits::{project_model_limits, recorded_limits, AccountLimits},
     Caller, Deps,
 };
 use crate::account_refusal_log::{because, checking};
@@ -202,7 +202,7 @@ pub(super) fn admission_runner(caller: &Caller, deps: &Deps<'_>) -> Option<Strin
         .map(|authority| authority.module.to_owned())
 }
 
-fn same_name(left: &str, right: &str) -> bool {
+pub(super) fn same_name(left: &str, right: &str) -> bool {
     left.trim().eq_ignore_ascii_case(right.trim())
 }
 
@@ -283,13 +283,7 @@ pub(super) async fn account_for_with_budget(
                 .as_ref()
                 .and_then(|selection| selection.project_id.as_deref())
         });
-    let scoped = if let Some(project) = project {
-        crate::managed_settings::project_view(deps.routing_config_path, project)
-            .await
-            .map(|view| view.model_limits.clone())
-    } else {
-        None
-    };
+    let scoped = project_model_limits(deps.routing_config_path, project).await;
     let limits = AccountLimits::new(
         config_overrides::live_config(deps.routing_config_path),
         scoped,
@@ -669,6 +663,7 @@ fn account_for_inner(
             &authority.principal,
             ctx,
             Some(record),
+            None,
         ) {
             OpReply::Result(result) => Ok(Some(result)),
             error if account_selection::admission::needs_rekey_retry(&error) => Ok(None),
@@ -993,17 +988,49 @@ fn replay_admission_tx(
     // serving decision, pin and frozen limits.
     let mut result: Value = serde_json::from_str(&current.reply_json).map_err(store_unavailable)?;
     result["admission"]["state"] = json!(current.state);
-    let mut request = request.clone();
-    request.decision_id = Some(current.decision_id);
     let limits = recorded_limits(&result).map_err(store_unavailable)?;
-    admission_answer(&result, &request, limits)
+    account_for_answer(
+        &result,
+        &request.admission_id,
+        request.mode(),
+        Some(&current.decision_id),
+        limits,
+    )
 }
 
-/// The allocator's answer in v1 shape: times in Unix milliseconds, the pin's
-/// mode as the request's mode, and the account named by public id only.
 fn admission_answer(
     result: &Value,
     request: &AccountForRequest,
+    limits: Option<ResolvedLimits>,
+) -> Result<Value, Refusal> {
+    account_for_answer(
+        result,
+        &request.admission_id,
+        request.mode(),
+        request.decision_id.as_deref(),
+        limits,
+    )
+}
+
+pub(crate) fn caller_bearing_answer(
+    result: &Value,
+    admission_id: &str,
+    mode: AccountMode,
+) -> Result<Value, Refusal> {
+    let limits = recorded_limits(result).map_err(store_unavailable)?;
+    // The allocator already chose which decision to echo. If a continuation
+    // switched logins, replay returns the decision for the current login.
+    account_for_answer(result, admission_id, mode, None, limits)
+}
+
+/// Both request parsers use this wire shape. The allocator keeps its own pin
+/// mode and timestamps internally; the public pin names the request mode and
+/// uses Unix milliseconds.
+fn account_for_answer(
+    result: &Value,
+    admission_id: &str,
+    mode: AccountMode,
+    decision_id: Option<&str>,
     limits: Option<ResolvedLimits>,
 ) -> Result<Value, Refusal> {
     let text = |value: &Value| value.as_str().map(str::to_owned);
@@ -1034,7 +1061,7 @@ fn admission_answer(
     };
     let mut answer = AccountForAnswer::new(
         Admission {
-            id: request.admission_id.clone(),
+            id: admission_id.to_owned(),
             state: text(&result["admission"]["state"]).ok_or_else(|| missing("admission state"))?,
         },
         Account {
@@ -1054,13 +1081,12 @@ fn admission_answer(
             ms(&result["pin"]["admission_valid_until"])
                 .ok_or_else(|| missing("admission validity"))?,
             ms(&result["pin"]["lease_valid_until"]).ok_or_else(|| missing("lease validity"))?,
-            request.mode(),
+            mode,
         ),
         AccountReason {
             code: AccountReasonCode::parse(&reason_code),
-            decision_id: request
-                .decision_id
-                .clone()
+            decision_id: decision_id
+                .map(str::to_owned)
                 .or_else(|| text(&reason["decision_id"]))
                 .ok_or_else(|| missing("decision id"))?,
             policy_version: match &reason["policy_version"] {

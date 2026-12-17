@@ -230,6 +230,65 @@ async fn resolved_limits_handler_samples_regenerate_byte_for_byte() {
 }
 
 #[tokio::test]
+async fn caller_bearing_admission_omits_uncached_inherited_project_limits() {
+    let _clock = crate::InjectedClock::set(NOW);
+    let harness = setup_sol();
+    let daemon = harness.project_daemon().await;
+    daemon.set(
+        PROJECT,
+        json!({"model_limits":{KEY:{"workloads":{"codemode":{"context_tokens":250_000}}}}}),
+    );
+    let owner = harness.bind(reserved(OWNER), None).await;
+    let runner = harness.bind(reserved(RUNNER), None).await;
+    let scoped_runner = harness.bind(reserved(RUNNER), Some(PROJECT)).await;
+    let selected = call(&owner, "route.select", &select_request("codemode")).await;
+    let mut decision = harness
+        .store()
+        .v1_decision(selected["decision_id"].as_str().unwrap())
+        .unwrap()
+        .unwrap();
+    // Restore a decision with a project stamped on it before its settings
+    // are cached, as can happen after a router restarts.
+    decision.decision_id = "selection-from-before-restart".into();
+    decision.project_id = Some(PROJECT.into());
+    crate::account_writer::v1_record_selection(harness.store(), &decision, None).unwrap();
+    let request = |id| {
+        let mut params = account_request(id);
+        params["caller"] = json!({"runner":RUNNER});
+        params["decision_id"] = json!(decision.decision_id);
+        params
+    };
+
+    let first = request("inherited-without-cache");
+    let admitted = call(&runner, "route.account_for", &first).await;
+    assert!(admitted.get("limits").is_none(), "{admitted}");
+    assert_eq!(daemon.gets(PROJECT), 0);
+
+    let stamped = call(
+        &scoped_runner,
+        "route.account_for",
+        &request("stamped-project"),
+    )
+    .await;
+    assert_eq!(stamped["limits"]["context_tokens"], 250_000);
+    assert_eq!(
+        stamped["limits"]["source"]["context_tokens"]["level"],
+        "project"
+    );
+    assert_eq!(daemon.gets(PROJECT), 1);
+
+    let inherited = call(
+        &runner,
+        "route.account_for",
+        &request("inherited-from-cache"),
+    )
+    .await;
+    assert_eq!(inherited["limits"], stamped["limits"]);
+    assert_eq!(daemon.gets(PROJECT), 1);
+    assert_eq!(call(&runner, "route.account_for", &first).await, admitted);
+}
+
+#[tokio::test]
 async fn budget_quote_uses_resolved_output_but_keeps_legacy_placeholder_refusal() {
     let _clock = crate::InjectedClock::set(NOW);
     let harness = setup_sol();

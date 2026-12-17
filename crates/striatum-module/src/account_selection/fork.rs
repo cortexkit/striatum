@@ -50,6 +50,7 @@ pub(super) fn prepare_and_admit(
     provider: String,
     request_fingerprint: String,
     finish: &mut Option<crate::routing_v1::accounts::AdmissionRecord>,
+    limits: Option<&crate::routing_v1::resolved_limits::CallerBearingLimits>,
 ) -> Result<OpReply, OpReply> {
     let (class, selection) = decision_class(&parsed, ctx)?;
     let priced = class == striatum_core::accounts::AllowedAccountClass::PricedPerTokenOnly;
@@ -125,7 +126,9 @@ pub(super) fn prepare_and_admit(
         class,
         selection.as_ref(),
     ));
-    let command_ctx = ctx.command_context();
+    let mut command_ctx = ctx.command_context();
+    command_ctx.reply_limits =
+        limits.and_then(|limits| limits.bind(selection.as_ref(), &provider, &parsed.model));
     let principal = principal.to_owned();
     let finish = finish.take();
     Ok(crate::account_writer::execute_with_error(
@@ -134,16 +137,21 @@ pub(super) fn prepare_and_admit(
         move |tx| {
             tx.release_expired(command_ctx.now_ms)?;
             tx.release_expired_continuations(command_ctx.now_ms)?;
-            let reply = serve(
+            let mut details = ServeDetails::default();
+            let reply = serve_with_details(
                 tx,
                 &command_ctx,
                 &principal,
                 &parsed,
                 &provider,
                 &roster,
+                None,
+                None,
+                None,
                 &request_fingerprint,
+                &mut details,
             )?;
-            finish_reply(
+            let reply = finish_reply(
                 tx,
                 super::admission::budget_checked(
                     reply,
@@ -154,7 +162,12 @@ pub(super) fn prepare_and_admit(
                 finish.as_ref(),
                 command_ctx.now_ms,
                 command_ctx.classes.as_ref(),
-            )
+            )?;
+            Ok(echo_requested_decision(
+                reply,
+                parsed.decision_id.as_deref(),
+                details.replayed_move,
+            ))
         },
     )
     .unwrap_or_else(admission_error))

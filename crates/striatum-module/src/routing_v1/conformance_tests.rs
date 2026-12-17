@@ -2524,7 +2524,7 @@ async fn migration_065_restarts_replays_and_binds_preupgrade_admissions() {
     legacy["admission_id"] = json!("preupgrade-legacy");
     legacy["conversation_key"] = json!("legacy-upgrade-conversation");
     legacy["caller"] = json!({"runner": fixture::RUNNER_ONE});
-    let legacy_first = (
+    let legacy_expected = (
         FrameType::Response,
         seed_062_admission(&harness, &legacy, false, now),
     );
@@ -2553,7 +2553,7 @@ async fn migration_065_restarts_replays_and_binds_preupgrade_admissions() {
     assert_eq!(runner.call("route.account_for", &request).await, first);
     assert_eq!(
         runner.call("route.account_for", &legacy).await,
-        legacy_first
+        legacy_expected
     );
     for mut conflicting in [request.clone(), legacy.clone()] {
         conflicting["model"] = json!("different-model");
@@ -2640,8 +2640,8 @@ async fn migration_065_restarts_replays_and_binds_preupgrade_admissions() {
 // directly: its model_facts table lacks columns today's fact readers require.
 fn seed_062_admission(harness: &Harness, request: &Value, v1: bool, now: i64) -> Value {
     use cortexkit_role_routing::account::{
-        parse_account_for_request_serving, Account, AccountForAnswer, AccountPin, AccountReason,
-        AccountReasonCode, Admission,
+        parse_account_for_request_serving, Account, AccountForAnswer, AccountMode, AccountPin,
+        AccountReason, AccountReasonCode, Admission,
     };
     use sha2::{Digest, Sha256};
     let provider = request["provider"].as_str().unwrap();
@@ -2709,37 +2709,42 @@ fn seed_062_admission(harness: &Harness, request: &Value, v1: bool, now: i64) ->
           'reserved',1,0,0,?9,?10,?11,?12)",
         rusqlite::params![principal,id,fingerprint,decision,conversation_hash,provider,model,pin,
             now,valid_until,lease_until,legacy_reply.to_string()]).unwrap();
-    let answer = if v1 {
-        let parsed =
-            parse_account_for_request_serving(request, super::describe::CAPABILITIES).unwrap();
-        let answer = AccountForAnswer::new(
-            Admission {
-                id: id.into(),
-                state: "reserved".into(),
-            },
-            Account {
-                provider: provider.into(),
-                account_id: "historical-account".into(),
-                credential_id: "historical-credential".into(),
-                method: "oauth".into(),
-            },
-            AccountPin::new(
-                &pin,
-                1,
-                affinity_until as u64,
-                valid_until as u64,
-                lease_until as u64,
-                parsed.mode(),
-            ),
-            AccountReason {
-                code: AccountReasonCode::parse("cold_scored"),
-                decision_id: decision,
-                policy_version: "2".into(),
-                quota_fetched_at_ms: Some(now as u64),
-                quota_age_band: "fresh".into(),
-            },
-        );
-        let answer = serde_json::to_value(answer).unwrap();
+    // Both request shapes now expect the same public reply; the historical
+    // allocator row above still stores its original JSON without limits.
+    let v1_request = v1.then(|| {
+        parse_account_for_request_serving(request, super::describe::CAPABILITIES).unwrap()
+    });
+    let answer = serde_json::to_value(AccountForAnswer::new(
+        Admission {
+            id: id.into(),
+            state: "reserved".into(),
+        },
+        Account {
+            provider: provider.into(),
+            account_id: "historical-account".into(),
+            credential_id: "historical-credential".into(),
+            method: "oauth".into(),
+        },
+        AccountPin::new(
+            &pin,
+            1,
+            affinity_until as u64,
+            valid_until as u64,
+            lease_until as u64,
+            v1_request
+                .as_ref()
+                .map_or(AccountMode::Admit, |parsed| parsed.mode()),
+        ),
+        AccountReason {
+            code: AccountReasonCode::parse("cold_scored"),
+            decision_id: decision,
+            policy_version: "2".into(),
+            quota_fetched_at_ms: Some(now as u64),
+            quota_age_band: "fresh".into(),
+        },
+    ))
+    .unwrap();
+    if let Some(parsed) = v1_request {
         connection
             .execute(
                 "INSERT INTO routing_v1_admission VALUES (?1,?2,?3,?4,?5)",
@@ -2752,10 +2757,7 @@ fn seed_062_admission(harness: &Harness, request: &Value, v1: bool, now: i64) ->
                 ],
             )
             .unwrap();
-        answer
-    } else {
-        legacy_reply
-    };
+    }
     json!({"result":answer})
 }
 

@@ -182,7 +182,7 @@ impl Ctx<'_> {
             now_ms: self.now_ms,
             classes: self.classes.clone(),
             concurrency_caps,
-            continuation_limits: None,
+            reply_limits: None,
         }
     }
 
@@ -203,7 +203,7 @@ struct CommandContext {
     now_ms: i64,
     classes: Option<ClassContext>,
     concurrency_caps: crate::concurrency_caps::ResolvedCaps,
-    continuation_limits: Option<continuation::OfferLimits>,
+    reply_limits: Option<crate::routing_v1::resolved_limits::AdmissionLimits>,
 }
 
 impl CommandContext {
@@ -364,6 +364,7 @@ pub fn handle(method: &str, body: &[u8], principal: &str, ctx: &Ctx<'_>) -> OpRe
     reply
 }
 
+#[cfg(test)]
 pub(crate) fn handle_with_call(
     method: &str,
     body: &[u8],
@@ -371,7 +372,7 @@ pub(crate) fn handle_with_call(
     ctx: &Ctx<'_>,
     call: Option<call_log::AccountCall>,
 ) -> OpReply {
-    handle_with_budget(method, body, principal, ctx, call, None)
+    handle_with_budget(method, body, principal, ctx, call, None, None)
 }
 
 pub(crate) fn handle_with_budget(
@@ -381,6 +382,7 @@ pub(crate) fn handle_with_budget(
     ctx: &Ctx<'_>,
     call: Option<call_log::AccountCall>,
     budget: Option<crate::routing_v1::budget::Pass>,
+    limits: Option<&crate::routing_v1::resolved_limits::CallerBearingLimits>,
 ) -> OpReply {
     checking("account_selection_enabled");
     // This query bypasses the serving transactions and answers even while
@@ -404,7 +406,7 @@ pub(crate) fn handle_with_budget(
         Err(reply) => return reply,
     };
     match method {
-        ACCOUNT_FOR_OP => account_for(&params, principal, ctx, call, budget),
+        ACCOUNT_FOR_OP => account_for(&params, principal, ctx, call, budget, limits),
         ACCOUNT_OBSERVE_OP => observe(&params, principal, ctx),
         ACCOUNT_RELEASE_OP => release(&params, principal, ctx),
         other => OpReply::error("unknown_method", format!("unknown method '{other}'")),

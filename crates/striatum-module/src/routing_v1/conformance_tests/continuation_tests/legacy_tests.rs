@@ -207,6 +207,10 @@ async fn legacy_select_bound_continue_moves_and_replays_the_current_decision() {
     assert_eq!(resumed["admission"]["id"], admit["admission_id"]);
     assert_eq!(resumed["account"]["account_id"], offer["account"]);
     assert_eq!(resumed["reason"]["decision_id"], offer["decision_id"]);
+    let answer: cortexkit_role_routing::account::AccountForAnswer =
+        serde_json::from_value(resumed.clone()).unwrap();
+    assert!(answer.limits.is_some());
+    assert_eq!(resumed["limits"], offer["limits"]);
 
     assert_eq!(request["previous_decision_id"], admit["decision_id"]);
     assert_eq!(admitted["reason"]["decision_id"], admit["decision_id"]);

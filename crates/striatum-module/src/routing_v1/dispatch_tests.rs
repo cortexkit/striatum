@@ -1,9 +1,9 @@
 //! Which surface answers a request on a name the older ops and `routing/v1`
-//! share. Each marker is pinned both ways over the module's frame handler:
-//! an older body carrying it gets the older reply, the same op without it
-//! gets the v1 reply, and a v1 body carrying a member only the older op
-//! defines is refused naming that member.
+//! share. The marker selects the request parser, but both account admission
+//! paths return the same success shape. The v1 parser names older-only
+//! members it refuses.
 
+use cortexkit_role_routing::account::AccountForAnswer;
 use cortexkit_role_routing_conformance::fixture;
 use serde_json::{json, Value};
 use subc_protocol::FrameType;
@@ -278,17 +278,22 @@ async fn describe_omits_all_pin_slots_and_select_refuses_them_as_consumers() {
 }
 
 #[tokio::test]
-async fn route_account_for_is_older_with_caller_and_v1_without() {
+async fn route_account_for_with_and_without_caller_returns_contract_success() {
     let (harness, _) = configured().await;
+    harness.edit_config(|config| {
+        let model = format!("{}/model-c", fixture::SUBSCRIPTION_PROVIDER);
+        config["model_limits"][model] = json!({"context_tokens":123_456});
+    });
     let runner = harness.bind(reserved(fixture::RUNNER_ONE), None).await;
 
     let mut older = admission("older");
     older["caller"] = json!({"runner": fixture::RUNNER_ONE});
     let older = runner.call("route.account_for", &older).await;
     assert_eq!(older.0, FrameType::Response, "{}", older.1);
-    // The older answer states times as RFC 3339 text.
+    let caller_answer: AccountForAnswer = serde_json::from_value(older.1["result"].clone())
+        .unwrap_or_else(|error| panic!("caller-bearing success: {error}: {}", older.1));
     assert!(
-        older.1["result"]["pin"]["lease_valid_until"].is_string(),
+        older.1["result"]["pin"]["lease_valid_until_ms"].is_u64(),
         "{}",
         older.1
     );
@@ -300,6 +305,10 @@ async fn route_account_for_is_older_with_caller_and_v1_without() {
         "{}",
         v1.1
     );
+    let plain_answer: AccountForAnswer = serde_json::from_value(v1.1["result"].clone()).unwrap();
+    let plain_limits = plain_answer.limits.expect("plain admission has limits");
+    assert_eq!(v1.1["result"]["limits"]["context_tokens"], 123_456);
+    assert_eq!(caller_answer.limits, Some(plain_limits));
     assert!(
         v1.1["result"]["pin"].get("lease_valid_until").is_none(),
         "{}",
