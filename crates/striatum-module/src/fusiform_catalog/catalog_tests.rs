@@ -1,7 +1,9 @@
 mod plane_retry_tests {
     include!("plane_retry_tests.rs");
 }
-mod runtime_provider_import_tests;
+mod runtime_provider_import_tests {
+    include!("runtime_provider_import_tests.rs");
+}
 include!("../fusiform_local_grade_tests.rs");
 include!("../fusiform_catalog_login_methods_tests.rs");
 include!("../operator_quality_tests.rs");
