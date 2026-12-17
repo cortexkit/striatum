@@ -201,14 +201,12 @@ pub(crate) fn choices_for_harness_with_effort_detail(
                 .cloned()
                 .collect()
         };
-        // The head picker offers model-plan provider ids. A borrowed API-key
-        // pool can be selected by routing, but only gateways own their runner's
-        // provider identity and appear as borrowed model ids in the picker.
-        if aliases.contains_key(provider)
-            && !reachable_credentials
+        let alias = aliases.contains_key(provider);
+        let gateway_alias = alias
+            && reachable_credentials
                 .iter()
-                .any(|row| row.auth_method.as_deref() == Some("gateway"))
-        {
+                .any(|row| row.auth_method.as_deref() == Some("gateway"));
+        if alias && keyless {
             continue;
         }
         let subscription = if keyless {
@@ -216,18 +214,30 @@ pub(crate) fn choices_for_harness_with_effort_detail(
         } else {
             // A picker pin can use any covered account, regardless of temporary
             // quota or refusal fences; use account selection's coverage rule.
+            // Check non-gateway aliases against their own subscription policy:
+            // borrowing model facts must not make a plan-covered key look metered.
             let class = account_selection::class_context::resolve_class(
                 &reachable_credentials,
                 fact,
                 &providers,
                 credentials,
                 subscription_specs,
-                aliases.contains_key(provider),
+                gateway_alias,
                 false,
                 false,
                 |_| true,
             );
             if class.rows.iter().all(|row| row.condition.is_some()) && !class.rows.is_empty() {
+                continue;
+            }
+            if alias
+                && !gateway_alias
+                && (class.subscription
+                    || !class
+                        .rows
+                        .iter()
+                        .any(|row| row.auth_method.as_deref() == Some("apikey")))
+            {
                 continue;
             }
             class.subscription

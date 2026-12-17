@@ -14,7 +14,7 @@ use crate::{broca_credentials::BrocaCredentials, fusiform_catalog::PlaneCatalog}
 const GATEWAY: &str = "anthropic-gw-acme";
 const GATEWAY_ROUTE: &str = "anthropic-gw-acme/claude";
 const DIRECT_ROUTE: &str = "anthropic-platform/claude";
-const RUNNER: &str = "thalamus-like";
+pub(super) const RUNNER: &str = "thalamus-like";
 
 #[test]
 fn gateway_is_not_an_implicit_fallback_for_an_exhausted_subscription() {
@@ -175,7 +175,7 @@ fn ordinary_consumers_do_not_reject_gateway_billing() {
     }
 }
 
-fn fixture() -> Arc<Harness> {
+pub(super) fn fixture() -> Arc<Harness> {
     fixture_for_catalog("anthropic", "claude")
 }
 
@@ -296,9 +296,9 @@ async fn gateway_reach_is_runner_and_harness_local_on_select_choices_and_what_if
     let consumer = harness.bind(reserved("example-consumer"), None).await;
     let operator = harness.bind(json!({"kind":"direct"}), None).await;
     for (module, harness_name, expected) in [
-        ("broca", "broca", None),
-        (RUNNER, "claude-code", Some(GATEWAY_ROUTE)),
-        (RUNNER, "direct-api", None),
+        ("broca", "broca", DIRECT_ROUTE),
+        (RUNNER, "claude-code", GATEWAY_ROUTE),
+        (RUNNER, "direct-api", DIRECT_ROUTE),
     ] {
         let (ty, choices) = operator
             .call(
@@ -310,22 +310,17 @@ async fn gateway_reach_is_runner_and_harness_local_on_select_choices_and_what_if
             .await;
         assert_eq!(ty, FrameType::Response, "{choices}");
         let models = choices["result"]["models"].as_array().unwrap();
-        if let Some(expected) = expected {
-            assert_eq!(models.len(), 1, "{choices}");
-            assert_eq!(
-                format!(
-                    "{}/{}",
-                    models[0]["provider"].as_str().unwrap(),
-                    models[0]["model"].as_str().unwrap()
-                ),
-                expected
-            );
-            assert_eq!(models[0]["billing"], "per_token", "{choices}");
-            assert_eq!(models[0]["pin_only"], true, "{choices}");
-        } else {
-            // API-key pools are not model-plan provider ids, unlike gateways.
-            assert!(models.is_empty(), "{choices}");
-        }
+        assert_eq!(models.len(), 1, "{choices}");
+        assert_eq!(
+            format!(
+                "{}/{}",
+                models[0]["provider"].as_str().unwrap(),
+                models[0]["model"].as_str().unwrap()
+            ),
+            expected
+        );
+        assert_eq!(models[0]["billing"], "per_token", "{choices}");
+        assert_eq!(models[0]["pin_only"], true, "{choices}");
 
         let (ty, preview) = operator
             .call(
@@ -370,7 +365,7 @@ async fn gateway_reach_is_runner_and_harness_local_on_select_choices_and_what_if
 }
 
 #[tokio::test]
-async fn head_choices_show_gateway_pool_but_hide_api_key_pool_on_mixed_runner() {
+async fn head_choices_show_gateway_and_api_key_pools_on_mixed_runner() {
     let harness = fixture();
     let operator = harness.bind(json!({"kind":"direct"}), None).await;
     let (ty, choices) = operator
@@ -378,11 +373,15 @@ async fn head_choices_show_gateway_pool_but_hide_api_key_pool_on_mixed_runner() 
         .await;
     assert_eq!(ty, FrameType::Response, "{choices}");
     let models = choices["result"]["models"].as_array().unwrap();
-    assert_eq!(models.len(), 1, "{choices}");
+    assert_eq!(models.len(), 2, "{choices}");
     assert_eq!(models[0]["provider"], GATEWAY, "{choices}");
     assert_eq!(models[0]["model"], "claude", "{choices}");
     assert_eq!(models[0]["billing"], "per_token", "{choices}");
     assert_eq!(models[0]["pin_only"], true, "{choices}");
+    assert_eq!(models[1]["provider"], "anthropic-platform", "{choices}");
+    assert_eq!(models[1]["model"], "claude", "{choices}");
+    assert_eq!(models[1]["billing"], "per_token", "{choices}");
+    assert_eq!(models[1]["pin_only"], true, "{choices}");
 }
 
 #[tokio::test]

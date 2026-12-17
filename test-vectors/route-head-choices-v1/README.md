@@ -31,7 +31,10 @@ that replay uses a different catalog and model set.
 - `harness-runner-wide.json`: the same runner with `harness: "opencode2"`. It has no harness-specific limits, so both Anthropic and OpenAI models are listed.
 - `harness-unavailable.json`: the same runner with `harness: "pi"`, which it does not host. The refusal pair captures `no_route` with `detail.reason: "harness_unavailable"`.
 - `broca-live-catalog.json`: a phone picker sample with 25 models, including subscription and per-token entries, pin-only models, and fast tiers.
-- `SHA256SUMS`: SHA-256 hashes of the eleven captured pairs (ten replies and one refusal).
+- `api-key-alias-only.json`: Model Runner serves `openai-platform/a-head`; the only vault login is an API key, so the picker shows one pin-only per-token model.
+- `api-key-alias-and-sign-in.json`: OpenCode 2 on Third-Party Harnesses serves both the canonical model and the alias; the sign-in and API key produce separate subscription and per-token rows.
+- `company-gateway.json`: the selected harness serves a company gateway; the gateway remains a pin-only per-token choice under its own provider ID.
+- `SHA256SUMS`: SHA-256 hashes of every JSON sample in this directory.
 
 The published Broca sample was first produced from live picker inputs. The test
 now reproduces it byte-for-byte using
@@ -39,17 +42,26 @@ now reproduces it byte-for-byte using
 The synthetic inputs retain the published catalog version and model identities
 so the same wire reply can be checked without the live configuration or roster.
 
-Regenerate from the worktree root. When using CortexKit's `bash` tool with
-`runon` for a remote build, set its `return_paths` argument to all eleven JSON
-paths listed above and `SHA256SUMS` under `test-vectors/route-head-choices-v1/`. That argument
-copies the generated files back to the same paths in the local worktree:
+The API-key samples use `api_key_alias_fixture` in
+`crates/striatum-module/src/head_choices_tests.rs`: the vault maps the key to
+`openai-platform` with `serves: ["openai"]`, and the selected runners list that
+alias. The gateway sample uses the synthetic mixed gateway and direct-key
+fixture in `crates/striatum-module/src/routing_v1/gateway_tests.rs`, narrowed to
+the harness that serves only the gateway. All three are captured from real
+handler Response frames by `serving_bytes_match_tagged_vectors`.
+
+Regenerate from the worktree root. The remote build server cannot overwrite
+tracked files, so write to a separate directory:
 
 ```sh
-UPDATE_ROUTE_HEAD_CHOICES_VECTORS=1 cargo nextest run --locked -p striatum-module --bin ck-striatum -E 'test(=routing_v1::head_choices_tests::serving_bytes_match_tagged_vectors)'
+UPDATE_ROUTE_HEAD_CHOICES_VECTORS="$PWD/head-choices-vector-output" cargo nextest run --locked -p striatum-module --bin ck-striatum -E 'test(=routing_v1::head_choices_tests::serving_bytes_match_tagged_vectors)'
 ```
 
-Setting `UPDATE_ROUTE_HEAD_CHOICES_VECTORS=1` writes the generated files.
-Without `UPDATE_ROUTE_HEAD_CHOICES_VECTORS`, the same test regenerates the pairs
+For a remote job, use `return_paths` for the generated JSON files you need and
+`SHA256SUMS` under `head-choices-vector-output/`. Copy the intended updates into
+this directory. Setting `UPDATE_ROUTE_HEAD_CHOICES_VECTORS=1` writes in place
+when running on a machine that allows it. Without
+`UPDATE_ROUTE_HEAD_CHOICES_VECTORS`, the same test regenerates the pairs
 in memory and fails on any byte or digest difference, with no normalization of
 the published samples. Check the captured files with:
 
