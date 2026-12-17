@@ -1,15 +1,17 @@
 use super::super::{
-    decode, decode_catalog_get, decode_catalog_status, decode_plane_get, PlaneCatalog, PlaneReply,
-    CONTEXT_OVERRIDE_GOLDEN,
+    decode, decode_catalog_get, decode_catalog_status, decode_plane_get, CatalogSnapshot,
+    FusiformCatalogError, PlaneCatalog, PlaneReply, CONTEXT_OVERRIDE_GOLDEN,
 };
 use serde::Deserialize;
-use serde_json::{value::RawValue, Value};
+use serde_json::{json, value::RawValue, Value};
 use sha2::{Digest, Sha256};
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, sync::Arc};
+use striatum_core::BillingRate;
 
 const GOLDEN: &[u8] = include_bytes!("../../fixtures/served-payloads-710f929f.json");
 const ANTIGRAVITY_GOLDEN: &[u8] = include_bytes!("../../fixtures/served-payloads-dd928ca5.json");
 const STORE_ONLY_GOLDEN: &[u8] = include_bytes!("../../fixtures/served-payloads-c478bb11.json");
+const GEMINI_LIVE_GOLDEN: &[u8] = include_bytes!("../../fixtures/served-payloads-a09bc6cf.json");
 
 #[derive(Deserialize)]
 struct Case<'a> {
@@ -18,6 +20,32 @@ struct Case<'a> {
     response: Option<&'a RawValue>,
     #[serde(borrow)]
     error: Option<&'a RawValue>,
+}
+
+impl<'a> Case<'a> {
+    fn exchanges(&self, name: &str) -> Vec<(&Value, &'a RawValue)> {
+        if let Some(requests) = self.request.as_array() {
+            let replies: Vec<&RawValue> =
+                serde_json::from_str(self.response.unwrap().get()).unwrap();
+            assert_eq!(requests.len(), replies.len(), "{name}");
+            requests.iter().zip(replies).collect()
+        } else {
+            vec![(&self.request, self.response.or(self.error).unwrap())]
+        }
+    }
+}
+
+fn catalog_snapshot(
+    request: &Value,
+    reply: &[u8],
+) -> Result<Arc<CatalogSnapshot>, FusiformCatalogError> {
+    if request["arguments"]["paged"] == true {
+        let page = decode::CatalogPage::read(reply, true)?;
+        assert!(page.next_page_token.is_some());
+        page.finish()
+    } else {
+        decode_catalog_get(reply)
+    }
 }
 
 fn check(request: &Value, response: &[u8], error: bool) -> Result<(), String> {
@@ -53,14 +81,7 @@ fn check(request: &Value, response: &[u8], error: bool) -> Result<(), String> {
         }
         "catalog.get" => {
             assert!(!error);
-            let snapshot = if arguments["paged"] == true {
-                let page = decode::CatalogPage::read(response, true).map_err(|e| e.to_string())?;
-                assert!(page.next_page_token.is_some());
-                page.finish()
-            } else {
-                decode_catalog_get(response)
-            }
-            .map_err(|err| err.to_string())?;
+            let snapshot = catalog_snapshot(request, response).map_err(|err| err.to_string())?;
             let payload: Value = serde_json::from_slice(response).unwrap();
             let models = payload["models"].as_object().unwrap();
             // A reply limited to selected facts can omit existence. Do not apply those rows.
@@ -103,18 +124,7 @@ fn check_golden(golden: &[u8], methods: &[&str]) -> BTreeMap<String, usize> {
         if name == "quality.grades — history" {
             continue;
         }
-        let (requests, replies) = if let Some(requests) = case.request.as_array() {
-            let replies: Vec<&RawValue> =
-                serde_json::from_str(case.response.unwrap().get()).unwrap();
-            assert_eq!(requests.len(), replies.len(), "{name}");
-            (requests.as_slice(), replies)
-        } else {
-            (
-                std::slice::from_ref(&case.request),
-                vec![case.response.or(case.error).unwrap()],
-            )
-        };
-        for (index, (request, reply)) in requests.iter().zip(replies).enumerate() {
+        for (index, (request, reply)) in case.exchanges(&name).into_iter().enumerate() {
             let method = request["name"].as_str().unwrap();
             if !methods.contains(&method) {
                 continue;
@@ -224,6 +234,207 @@ fn media_batch2_golden_reader_matrix() {
         ]
         .into()
     );
+}
+
+#[test]
+fn gemini_live_golden_reader_matrix() {
+    assert_eq!(
+        format!("{:x}", Sha256::digest(GEMINI_LIVE_GOLDEN)),
+        "d0b68eaa0e319208c1e18e1765a40ac77e96f9d4809e338303d3ccae5bc5c364"
+    );
+    assert_eq!(
+        check_golden(
+            GEMINI_LIVE_GOLDEN,
+            &["catalog.get", "catalog.status", "quality.grades"]
+        ),
+        [
+            ("catalog.get".to_owned(), 161),
+            ("catalog.status".to_owned(), 5),
+            ("quality.grades".to_owned(), 2)
+        ]
+        .into()
+    );
+}
+
+#[test]
+fn gemini_live_golden_preserves_prior_catalog_facts_except_published_additions() {
+    let before: BTreeMap<String, Case<'_>> =
+        serde_json::from_slice(super::super::media_batch2_tests::AFTER).unwrap();
+    let after: BTreeMap<String, Case<'_>> = serde_json::from_slice(GEMINI_LIVE_GOLDEN).unwrap();
+    let mut compared = 0;
+    for (name, old_case) in before {
+        let earlier = old_case.exchanges(&name);
+        if !earlier
+            .iter()
+            .any(|(request, _)| request["name"] == "catalog.get")
+        {
+            continue;
+        }
+        let new_case = &after[&name];
+        assert_eq!(old_case.request, new_case.request, "{name}");
+        for ((request, old), (_, new)) in earlier.into_iter().zip(new_case.exchanges(&name)) {
+            if request["name"] != "catalog.get" {
+                continue;
+            }
+            compared += 1;
+            let (old, new) = (old.get().as_bytes(), new.get().as_bytes());
+            if request["arguments"]["auth_method"].is_string() {
+                assert_eq!(
+                    decode_plane_get(old).unwrap(),
+                    decode_plane_get(new).unwrap(),
+                    "{name}"
+                );
+                continue;
+            }
+            let mut actual = catalog_snapshot(request, new).unwrap();
+            let expected = match name.as_str() {
+                "catalog.get — Antigravity Flash and Argon included as retired" => {
+                    // This existence-only query adds the two curated models to the Google page.
+                    let mut page = decode::CatalogPage::read(old, true).unwrap();
+                    let additions = br#"{
+                        "source":"models.dev","catalog_version":0,"resolved_at_ms":-1,
+                        "models":{
+                            "google/gemini-live-1":{"existence":"present"},
+                            "google/gemini-live-duplex-1":{"existence":"present"}
+                        },
+                        "curated":[
+                            {"model":"google/gemini-live-1","auth_methods":["apikey"]},
+                            {"model":"google/gemini-live-duplex-1","auth_methods":["apikey"]}
+                        ]
+                    }"#;
+                    page.append(decode::CatalogPage::read(additions, true).unwrap())
+                        .unwrap();
+                    page.finish().unwrap()
+                }
+                "catalog.get — cache lifetimes dated openai/gpt-6.1-sol"
+                | "catalog.get — cache lifetimes openai/gpt-6.1-sol"
+                | "catalog.get — provider default endpoint" => {
+                    // The newer producer also publishes combined band/mode prices for Sol.
+                    let snapshot = Arc::make_mut(&mut actual);
+                    let route = "openai/gpt-6.1-sol";
+                    let rates = Arc::make_mut(snapshot.rates.get_mut(route).unwrap());
+                    let media = snapshot.media_rates.get_mut(route).unwrap();
+                    for (dimension, amounts) in [
+                        ("input", [8.0, 2.0, 24.0]),
+                        ("cache_read", [0.4, 0.1, 1.2]),
+                        ("cache_write", [10.0, 2.5, 30.0]),
+                        ("output", [30.0, 7.5, 90.0]),
+                    ] {
+                        for (mode, rate) in ["fast", "flex", "ultrafast"].into_iter().zip(amounts) {
+                            let key = format!("rate.{dimension}.above_context.272000.mode.{mode}");
+                            assert_eq!(
+                                rates.rates.remove(&key),
+                                Some(BillingRate::Priced { rate }),
+                                "{name}: {key}"
+                            );
+                            assert_eq!(
+                                media.remove(&key).unwrap().state.as_deref(),
+                                Some("priced"),
+                                "{name}: {key}"
+                            );
+                        }
+                    }
+                    catalog_snapshot(request, old).unwrap()
+                }
+                _ => catalog_snapshot(request, old).unwrap(),
+            };
+            assert_eq!(actual, expected, "{name}");
+        }
+    }
+    assert_eq!(compared, 158);
+}
+
+#[test]
+fn gemini_live_realtime_rows_keep_token_facts_and_metered_rate_metadata() {
+    use super::super::RateQuantityKind;
+
+    let capture = super::super::media_batch2_tests::Capture::read(GEMINI_LIVE_GOLDEN);
+    for (case, model, input, cache_read, output) in [
+        (
+            "catalog.get — curated Gemini Live 1",
+            "gemini-live-1",
+            0.75,
+            0.0375,
+            4.5,
+        ),
+        (
+            "catalog.get — curated Gemini Live Duplex 1",
+            "gemini-live-duplex-1",
+            1.5,
+            0.075,
+            7.5,
+        ),
+    ] {
+        let snapshot = decode_catalog_get(capture.reply(case)).unwrap();
+        assert!(snapshot.retained.is_empty(), "{model}: no unreadable rows");
+        let [fact] = snapshot.facts.as_slice() else {
+            panic!("{model}: expected one decoded row")
+        };
+        assert_eq!(
+            (fact.provider_id.as_str(), fact.model_id.as_str()),
+            ("google", model)
+        );
+        assert!(fact.present);
+        assert_eq!(fact.model_type.as_deref(), Some("realtime"));
+        assert_eq!(fact.auth_methods.as_deref().unwrap(), ["apikey"]);
+        let route = format!("google/{model}");
+        let tokens = &snapshot.rates[&route].rates;
+        for (key, rate) in [
+            ("rate.input", input),
+            ("rate.cache_read", cache_read),
+            ("rate.output", output),
+        ] {
+            assert_eq!(tokens[key], BillingRate::Priced { rate }, "{route}: {key}");
+        }
+        assert_eq!(
+            tokens["rate.reasoning"],
+            BillingRate::BilledAs {
+                key: "rate.output".into()
+            }
+        );
+        let media = snapshot.media_rates(&route).unwrap();
+        if model == "gemini-live-1" {
+            for key in [
+                "rate.input_video",
+                "rate.cached_input_image",
+                "rate.cached_input_video",
+            ] {
+                assert!(
+                    !tokens.contains_key(key),
+                    "{route}: {key} is not a basket dimension"
+                );
+                assert_eq!(
+                    media[key].state.as_deref(),
+                    Some("priced"),
+                    "{route}: {key}"
+                );
+                assert_eq!(media[key].unit_price, None, "{route}: {key} is per token");
+            }
+        } else {
+            for (key, price) in [
+                ("rate.input_audio.per_second", 0.0015),
+                ("rate.input_video.per_second", 0.00175),
+            ] {
+                assert!(
+                    !tokens.contains_key(key),
+                    "{route}: {key} is not a basket dimension"
+                );
+                assert_eq!(
+                    media[key].state.as_deref(),
+                    Some("priced"),
+                    "{route}: {key}"
+                );
+                assert_eq!(media[key].unit_price, Some(price), "{route}: {key}");
+                assert_eq!(media[key].per, Some(1));
+                assert_eq!(
+                    media[key].increment,
+                    RateQuantityKind::Unrecognised(json!("none"))
+                );
+                assert_eq!(media[key].minimum_quantity, RateQuantityKind::Unspecified);
+                assert_eq!(media[key].minimum, None);
+            }
+        }
+    }
 }
 
 #[test]

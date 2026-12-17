@@ -336,6 +336,17 @@ Decisions row is fact-filtered and carries neither `existence` nor `wire.api`.
 The classifier and head/tier probes complete that row with synthetic facts
 and vary only `wire.api` on it. The recorded files are not changed.
 
+## Fusiform Gemini Live reader check
+
+| Imported path | Source | SHA-256 |
+| --- | --- | --- |
+| `served-payloads-a09bc6cf.json` | Fusiform `a09bc6cf` on master, `crates/fusiform-module/fixtures/served-payloads.json` | `d0b68eaa0e319208c1e18e1765a40ac77e96f9d4809e338303d3ccae5bc5c364` |
+
+The supplied golden is unchanged. The reader tests compare it with the earlier
+[`c2d5806f` capture](fusiform-media-batch2/served-payloads-c2d5806f.json). The
+selection tests use the captured OpenAI and Gemini model replies and add
+test-only media declarations for the two Gemini engines.
+
 ## Worker-runner unpinned llm_classify routing request
 
 The select envelope was copied byte for byte from the worker runner's capture and verified
