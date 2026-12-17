@@ -737,6 +737,18 @@ pub(super) async fn handle_legacy_request(
             .with_attributed_agent(caller)
         });
         let params = &request["params"];
+        let limits = if envelope.method == account_selection::ACCOUNT_FOR_OP {
+            Some(
+                routing_v1::resolved_limits::CallerBearingLimits::new(
+                    live_config.clone(),
+                    routing_config_path,
+                    caller,
+                )
+                .await,
+            )
+        } else {
+            None
+        };
         let answer = |pass| {
             answer_legacy_account(
                 &envelope.method,
@@ -749,6 +761,7 @@ pub(super) async fn handle_legacy_request(
                 &live_config,
                 call.clone(),
                 pass,
+                limits.as_ref(),
             )
         };
         let reply = if envelope.method == account_selection::ACCOUNT_FOR_OP
@@ -1940,6 +1953,7 @@ pub(crate) fn answer_legacy_account(
     live_config: &config_overrides::LiveConfig,
     call: Option<account_selection::call_log::AccountCall>,
     budget: Option<routing_v1::budget::Pass>,
+    limits: Option<&routing_v1::resolved_limits::CallerBearingLimits>,
 ) -> account_selection::OpReply {
     if method == account_selection::ACCOUNT_OBSERVE_OP
         && params["caller"]["runner"].as_str().is_some_and(|runner| {
@@ -2001,11 +2015,9 @@ pub(crate) fn answer_legacy_account(
                 now_ms: account_selection::now_ms(),
                 classes: Some(classes),
             };
-            if budget.is_some() {
-                account_selection::handle_with_budget(method, body, principal, &ctx, call, budget)
-            } else {
-                account_selection::handle_with_call(method, body, principal, &ctx, call)
-            }
+            account_selection::handle_with_budget(
+                method, body, principal, &ctx, call, budget, limits,
+            )
         },
         || !budget_trace.as_ref().is_some_and(|pass| pass.rolled_back()),
     )

@@ -775,6 +775,7 @@ pub(super) fn account_for(
     ctx: &Ctx<'_>,
     call: Option<call_log::AccountCall>,
     budget: Option<crate::routing_v1::budget::Pass>,
+    limits: Option<&crate::routing_v1::resolved_limits::CallerBearingLimits>,
 ) -> OpReply {
     checking("account_for_parse");
     let mut parsed = match parse_account_for(params) {
@@ -799,7 +800,23 @@ pub(super) fn account_for(
         now_ms: ctx.now_ms,
         classes: ctx.classes.clone(),
     };
-    account_for_parsed(parsed, principal, ctx, None)
+    let admission_id = parsed.admission_id.clone();
+    let mode = parsed.mode;
+    let reply = account_for_parsed(parsed, principal, ctx, None, limits);
+    match (limits, reply) {
+        (Some(_), OpReply::Result(result)) => crate::routing_v1::accounts::caller_bearing_answer(
+            &result,
+            &admission_id,
+            cortexkit_role_routing::account::AccountMode::parse(mode.as_str()),
+        )
+        .map(OpReply::Result)
+        .unwrap_or_else(|refusal| {
+            admission_error(crate::routing_v1::accounts::AdmissionError::Refusal(
+                refusal,
+            ))
+        }),
+        (_, reply) => reply,
+    }
 }
 
 /// Takes the request's context by value: it was built for this one request,
@@ -810,6 +827,7 @@ pub(crate) fn account_for_parsed(
     principal: &str,
     mut ctx: Ctx<'_>,
     finish: Option<crate::routing_v1::accounts::AdmissionRecord>,
+    limits: Option<&crate::routing_v1::resolved_limits::CallerBearingLimits>,
 ) -> OpReply {
     if !ctx.flags.enabled {
         return OpReply::typed(
@@ -872,6 +890,7 @@ pub(crate) fn account_for_parsed(
         provider,
         request_fingerprint.clone(),
         &mut finish,
+        limits,
     ) {
         Ok(reply) => reply,
         Err(refusal) => {
@@ -964,6 +983,7 @@ pub(super) fn prepare_and_admit(
     provider: String,
     request_fingerprint: String,
     finish: &mut Option<crate::routing_v1::accounts::AdmissionRecord>,
+    limits: Option<&crate::routing_v1::resolved_limits::CallerBearingLimits>,
 ) -> Result<OpReply, OpReply> {
     if parsed.fork_of.is_some() {
         return fork::prepare_and_admit(
@@ -973,6 +993,7 @@ pub(super) fn prepare_and_admit(
             provider,
             request_fingerprint,
             finish,
+            limits,
         );
     }
     checking("roster_prepare");
@@ -1169,7 +1190,9 @@ pub(super) fn prepare_and_admit(
     }
     // The roster is read before the transaction: no lock or fetch happens
     // while the selection transaction is open.
-    let command_ctx = ctx.command_context();
+    let mut command_ctx = ctx.command_context();
+    command_ctx.reply_limits =
+        limits.and_then(|limits| limits.bind(selection.as_ref(), &provider, &parsed.model));
     let principal = principal.to_owned();
     let finish = finish.take();
     let admission_id = parsed.admission_id.clone();
@@ -1296,7 +1319,7 @@ pub(super) fn finish_reply(
     }
 }
 
-fn echo_requested_decision(
+pub(super) fn echo_requested_decision(
     mut reply: OpReply,
     decision_id: Option<&str>,
     replayed_move: bool,
@@ -1758,6 +1781,7 @@ fn probe_origin_retry(
     }
 }
 
+#[cfg(test)]
 pub(super) fn serve(
     tx: &mut crate::account_state::AccountCommand<'_>,
     ctx: &CommandContext,
@@ -1785,7 +1809,7 @@ pub(super) fn serve(
 #[derive(Default)]
 pub(super) struct ServeDetails {
     pin_diagnostic: Option<Value>,
-    replayed_move: bool,
+    pub(super) replayed_move: bool,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2792,10 +2816,6 @@ pub(super) fn replay(
             reply = serde_json::from_str(&current.reply_json).map_err(|error| {
                 RouteStateStoreError(format!("stored continuation reply undecodable: {error}"))
             })?;
-            // The caller-bearing reply does not expose routing/v1 limits.
-            if let Some(fields) = reply.as_object_mut() {
-                fields.remove("limits");
-            }
             reply["admission"]["id"] = json!(existing.admission_id);
         }
     }
@@ -2970,9 +2990,9 @@ fn commit_admission(
     if let Some(tier) = params.service_tier_chosen {
         reply["service_tier_chosen"] = json!(tier);
     }
-    if let Some(limits) = &ctx.continuation_limits {
+    if let Some(limits) = &ctx.reply_limits {
         // An admit that resumes a moved run reuses the reservation's reply.
-        // Save the offered account's resolved limits with that reservation.
+        // Freeze the admitted account's caps so a replay never uses new rules.
         let method = reply["account"]["method"].as_str().unwrap_or("oauth");
         reply["limits"] =
             json!(limits.resolve(ctx.classes.as_ref(), provider, &params.model, method));

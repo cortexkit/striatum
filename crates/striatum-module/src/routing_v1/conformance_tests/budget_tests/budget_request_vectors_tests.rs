@@ -703,6 +703,16 @@ async fn capture_decision_admission(
         result["budget_hold"],
         json!({"hold_id":SAMPLE_HOLD_ALLOW,"expires_at_ms":EXPIRES})
     );
+    if caller_bearing {
+        let decoded: cortexkit_role_routing::account::AccountForAnswer =
+            serde_json::from_value(result.clone())
+                .unwrap_or_else(|error| panic!("{admitted_case}: {error}: {result}"));
+        assert_eq!(
+            serde_json::to_value(decoded).unwrap(),
+            *result,
+            "{admitted_case}"
+        );
+    }
     samples.insert(format!("{admitted_case}.reply.json"), admitted.body);
     let requests = owner.requests.lock().unwrap();
     assert_eq!(requests.len(), 1 + usize::from(pause));

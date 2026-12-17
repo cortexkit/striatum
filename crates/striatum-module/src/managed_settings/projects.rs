@@ -108,6 +108,20 @@ pub(crate) async fn project_view(path: &Path, project: &str) -> Option<Arc<Overr
     }
 }
 
+pub(crate) fn cached_project_view(path: &Path, project: &str) -> Option<Arc<Overrides>> {
+    let wire = sessions().lock().unwrap().get(path)?.upgrade()?;
+    let slot = wire
+        .projects
+        .state
+        .lock()
+        .unwrap()
+        .projects
+        .get(project)?
+        .clone();
+    let view = slot.last_good.lock().unwrap().clone();
+    view
+}
+
 impl Projects {
     pub(super) fn enable(&self, wire: &Arc<Wire>, path: &Path) {
         let mut state = self.state.lock().unwrap();

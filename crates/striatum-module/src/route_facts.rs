@@ -163,6 +163,7 @@ impl Handler {
                     &crate::config_overrides::live_config(&handler.config_path),
                     None,
                     None,
+                    None,
                 );
                 routing_v1::accounts::cleanup_legacy_budget(
                     &fact.op,

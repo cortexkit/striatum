@@ -7,7 +7,7 @@ mod session;
 pub(crate) mod test_daemon;
 #[cfg(test)]
 mod tests;
-pub(super) use projects::{project_view, RequestViews};
+pub(super) use projects::{cached_project_view, project_view, RequestViews};
 pub(super) use session::{Session, PROJECTS_CAPABILITY, WAITING};
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};

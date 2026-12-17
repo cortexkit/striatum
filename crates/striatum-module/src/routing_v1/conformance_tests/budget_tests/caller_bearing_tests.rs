@@ -1,4 +1,5 @@
 use super::*;
+use cortexkit_role_routing::account::AccountForAnswer;
 
 fn caller_bearing(id: &str) -> Value {
     let mut params = request(id);
@@ -53,11 +54,15 @@ async fn caller_bearing_paid_admission_returns_hold_and_sends_the_stamped_agent(
         result["budget_hold"],
         json!({"hold_id":HOLD,"expires_at_ms":EXPIRES})
     );
+    let _: AccountForAnswer = serde_json::from_value(result.clone()).unwrap();
     assert!(
-        result["pin"]["lease_valid_until"].is_string(),
-        "caller-bearing times remain RFC3339"
+        result["pin"]["lease_valid_until_ms"].is_u64(),
+        "caller-bearing lease expiry is in Unix milliseconds"
     );
-    assert_eq!(runner.call("route.account_for", &params).await.1, answer);
+    let (ty, replay) = runner.call("route.account_for", &params).await;
+    assert_eq!(ty, FrameType::Response, "{replay}");
+    let _: AccountForAnswer = serde_json::from_value(replay["result"].clone()).unwrap();
+    assert_eq!(replay, answer);
     let calls = owner.calls.lock().unwrap();
     assert_eq!(calls.len(), 1);
     let ask = &calls[0]["params"];
@@ -65,6 +70,28 @@ async fn caller_bearing_paid_admission_returns_hold_and_sends_the_stamped_agent(
     assert_eq!(ask["agent_id"], "fixture-head-agent");
     assert_eq!(ask["project_id"], "fixture-project");
     assert_eq!(ask["decision_id"], result["reason"]["decision_id"]);
+}
+
+#[tokio::test]
+async fn caller_bearing_paid_admission_decodes_when_budget_allows_without_a_hold() {
+    let (subject, runner) = setup(true, true).await;
+    let owner = Provider::register(
+        &subject.harness(),
+        running_owner(),
+        vec![Some(json!({"decision":"allow"}))],
+    )
+    .await;
+    let (ty, answer) = runner
+        .call(
+            "route.account_for",
+            &caller_bearing("fixture-unreserved-caller"),
+        )
+        .await;
+    assert_eq!(ty, FrameType::Response, "{answer}");
+    let result: AccountForAnswer = serde_json::from_value(answer["result"].clone()).unwrap();
+    assert_eq!(result.account.method, "apikey");
+    assert!(result.budget_hold.is_none());
+    assert_eq!(owner.calls.lock().unwrap().len(), 1);
 }
 
 #[tokio::test]

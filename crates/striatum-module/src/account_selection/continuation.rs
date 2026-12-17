@@ -1,6 +1,6 @@
 //! Run continuation uses the admission allocator, with the previous selection's boundaries.
 use super::*;
-use crate::routing_v1::resolved_limits::{recorded_limits, AccountLimits};
+use crate::routing_v1::resolved_limits::{recorded_limits, AccountLimits, AdmissionLimits};
 use cortexkit_role_routing::account_continue::{
     ContinueAnswer, ContinueHold, ContinueOffer, ContinueRefusal, ContinueRequest,
 };
@@ -35,25 +35,6 @@ struct PreviousDecision {
     provider: String,
     model: String,
     selection: Option<V1Decision>,
-}
-
-#[derive(Clone)]
-pub(super) struct OfferLimits {
-    settings: AccountLimits,
-    consumer: Option<String>,
-}
-
-impl OfferLimits {
-    pub(super) fn resolve(
-        &self,
-        classes: Option<&ClassContext>,
-        provider: &str,
-        model: &str,
-        method: &str,
-    ) -> cortexkit_role_routing::limits::ResolvedLimits {
-        self.settings
-            .resolve(classes, provider, model, method, self.consumer.as_deref())
-    }
 }
 
 fn refuse(code: &str, detail: &str) -> ContinueAnswer {
@@ -472,8 +453,8 @@ pub(crate) fn continue_account_with_call(
             let policy = ctx.provider_policy(provider);
             let scoped = CommandContext {
                 policy: policy.clone(),
-                continuation_limits: limits.clone().map(|settings| OfferLimits {
-                    settings,
+                reply_limits: limits.clone().map(|settings| AdmissionLimits {
+                    limits: settings,
                     consumer: previous.selection.as_ref().map(|selection| selection.consumer.clone()),
                 }),
                 ..ctx.clone()
