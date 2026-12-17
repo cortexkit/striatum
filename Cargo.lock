@@ -381,9 +381,9 @@ dependencies = [
 
 [[package]]
 name = "cortexkit-role-routing"
-version = "0.9.1"
+version = "0.9.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "12ee9803cc91aea90c1236fd866931ec578120b6e8aab78f34843b754a2e4a52"
+checksum = "d06ea0cb397c6ba9140512cd8711d42654d93c36c2e6caba447dc95509bbba94"
 dependencies = [
  "cortexkit-role-budget",
  "cortexkit-role-media",
@@ -393,9 +393,9 @@ dependencies = [
 
 [[package]]
 name = "cortexkit-role-routing-conformance"
-version = "0.12.1"
+version = "0.12.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3e461b8e07bc8c4462816eb748bd8c7e29aea50bcdf2ee3822f6f104f50b8d1c"
+checksum = "999453139a7dbb2d1285d8c784841484cddc8567bc68b5412f2b2153acd7c960"
 dependencies = [
  "async-trait",
  "cortexkit-role-routing",

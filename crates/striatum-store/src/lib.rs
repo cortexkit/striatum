@@ -87,7 +87,7 @@ pub mod writer_entry_trace;
 pub use block_state::reviewed_exempt_reads;
 pub use block_state::{
     block_read_backs, block_reconcile_reloads, BlockRows, BlockState, DryRunRepair,
-    ProbeAuthorization, SuccessPool, BLOCK_TABLES,
+    ModelRetirement, ModelRetirementReceipt, ProbeAuthorization, SuccessPool, BLOCK_TABLES,
 };
 #[cfg(any(test, feature = "test-support"))]
 pub use frozen_block_data::FrozenBlockData;
@@ -333,7 +333,7 @@ const MIGRATION_068: &str = include_str!("../migrations/068_account_demand_by_ac
 const MIGRATION_069: &str = include_str!("../migrations/069_task_workload.sql");
 const MIGRATION_071: &str = include_str!("../migrations/071_service_tiers.sql");
 
-fn route_state_migrations() -> [Migration; 106] {
+fn route_state_migrations() -> [Migration; 107] {
     [
         Migration {
             version: 1,
@@ -755,6 +755,10 @@ fn route_state_migrations() -> [Migration; 106] {
         Migration {
             version: 107,
             statements: include_str!("../migrations/107_unscored_reachable_models.sql"),
+        },
+        Migration {
+            version: 108,
+            statements: include_str!("../migrations/108_model_retired_block.sql"),
         },
     ]
 }

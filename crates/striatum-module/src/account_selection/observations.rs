@@ -3,6 +3,8 @@
 
 use super::*;
 
+pub(crate) mod model_retirement;
+
 /// Return the selected identity's actual vault adapter. Catalog vendors and
 /// refresh adapters are different namespaces and must not be interchanged.
 pub(super) fn refresh_adapter_for(roster: &RosterBuild, account_id: &str) -> Option<String> {

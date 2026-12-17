@@ -1427,6 +1427,7 @@ impl crate::AccountTx<'_> {
                         ],
                     )?;
                 }
+                crate::block_state::model_retirement::clear_confirmed_retirements(tx, facts)?;
                 tx.execute(
                     "INSERT INTO fusiform_catalog_cursor (
                        singleton, catalog_version, resolved_at_ms, updated_at

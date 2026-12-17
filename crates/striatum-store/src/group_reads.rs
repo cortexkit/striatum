@@ -30,7 +30,7 @@ pub fn reads_admission_group(sql: &str) -> bool {
 }
 
 /// The physical tables whose rows feed the published block state.
-pub const BLOCK_READ_TABLES: [&str; 8] = crate::block_state::BLOCK_TABLES;
+pub const BLOCK_READ_TABLES: [&str; 10] = crate::block_state::BLOCK_TABLES;
 
 /// Whether `sql` reads one of the block-state tables.
 pub fn reads_block_tables(sql: &str) -> bool {
@@ -236,7 +236,7 @@ impl SqliteRouteStateStore {
 }
 
 /// The physical tables watched by [`BlockReadTrace`].
-pub const BLOCK_TRACE_TABLES: [&str; 8] = crate::block_state::BLOCK_TABLES;
+pub const BLOCK_TRACE_TABLES: [&str; 10] = crate::block_state::BLOCK_TABLES;
 
 /// The schema triggers that read block tables when a write fires them, each
 /// with the key it reads by. A statement whose only block reads come from

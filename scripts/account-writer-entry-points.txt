@@ -31,6 +31,7 @@ v1_record_report
 v1_record_admission
 put_account_vault_roster
 clear_route_cooldowns
+record_model_retirement
 record_provider_cooldown
 update_route_state
 set_decision_outcome

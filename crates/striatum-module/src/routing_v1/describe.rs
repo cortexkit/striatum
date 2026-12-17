@@ -46,6 +46,7 @@ pub(super) const CAPABILITIES: &[&str] = &[
     cortexkit_role_routing::capabilities::RESOLVED_LIMITS,
     "observe_backoff",
     "observe_credential_refused",
+    "observe_model_retired",
     cortexkit_role_routing::capabilities::ACCOUNT_OBSERVE_SUCCESS,
     cortexkit_role_routing::capabilities::SELECT_HARNESS,
     cortexkit_role_routing::capabilities::RUNNER_HARNESS_FACTS,

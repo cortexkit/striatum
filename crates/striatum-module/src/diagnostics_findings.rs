@@ -120,6 +120,7 @@ pub(crate) struct Evidence {
     pub unscored_reachable_models: Vec<crate::unscored_reachable::ReachableModel>,
     pub fences: Vec<CredentialEntitlementFence>,
     pub route_walls: Vec<DiagnosticRouteWall>,
+    pub model_retirements: Vec<striatum_store::ModelRetirement>,
     pub holds: Vec<DiagnosticAccountHold>,
     pub account_blocks: Vec<DiagnosticAccountBlock>,
     pub key_walls: Vec<DiagnosticKeyWall>,
@@ -168,6 +169,12 @@ impl Evidence {
             unscored_reachable_models: Vec::new(),
             fences: store.credential_entitlement_fences().map_err(text)?,
             route_walls: store.diagnostic_route_walls(now_ms).map_err(text)?,
+            model_retirements: crate::account_state::snapshot(store)
+                .map_err(text)?
+                .blocks
+                .model_retirements()
+                .cloned()
+                .collect(),
             holds: store.diagnostic_account_holds(now_ms).map_err(text)?,
             account_blocks: store.diagnostic_account_blocks().map_err(text)?,
             key_walls: store.diagnostic_key_walls(now_ms).map_err(text)?,
@@ -198,6 +205,21 @@ pub(crate) fn report(evidence: &Evidence, now_ms: i64, window_ms: i64) -> Value 
         now_ms,
     ));
     findings.extend(route_blocks(evidence, now_ms));
+    findings.extend(evidence.model_retirements.iter().map(|report| {
+        let route = striatum_core::make_capacity_key(&report.provider, &report.model);
+        let status = report.status.map(|code| format!(" (HTTP {code})")).unwrap_or_default();
+        Finding {
+            check: "model_retired_reported",
+            key: route.clone(),
+            severity: Severity::Warning,
+            count: 1,
+            first_seen_ms: report.observed_at_ms,
+            last_seen_ms: report.observed_at_ms,
+            summary: clip(&format!("{} reported that {} is retired: {}{status}", report.provider, report.model, report.provider_code), MAX_SUMMARY_CHARS),
+            samples: vec![json!(report)],
+            hint: format!("Verify the retirement with the provider and mark {route} deprecated or absent in the model catalog; if the report is wrong, clear the route's fences."),
+        }
+    }));
     findings.extend(refusal_rate(evidence));
     findings.extend(empty_candidate_sets(evidence));
     findings.extend(evidence.dormant_model_keys.iter().map(|key| Finding {
@@ -253,6 +275,7 @@ pub(crate) fn report(evidence: &Evidence, now_ms: i64, window_ms: i64) -> Value 
         [
             CHECK_CREDENTIAL_FENCES,
             CHECK_ROUTE_BLOCKS,
+            "model_retired_reported",
             CHECK_REFUSAL_RATE,
             CHECK_EMPTY_CANDIDATE_SETS,
             CHECK_UNSCORED_ADMISSIBLE_MODEL,
@@ -1275,6 +1298,7 @@ mod tests {
             unscored_reachable_models: Vec::new(),
             fences: Vec::new(),
             route_walls: Vec::new(),
+            model_retirements: Vec::new(),
             holds: Vec::new(),
             account_blocks: Vec::new(),
             key_walls: Vec::new(),

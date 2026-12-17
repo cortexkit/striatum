@@ -3824,7 +3824,7 @@ async fn entitlement_finding_with_quota_reading_names_the_probe_and_hand_lift() 
     }
 }
 
-fn backoff_fixture() -> Arc<Harness> {
+pub(super) fn backoff_fixture() -> Arc<Harness> {
     let (harness, mut credentials) = setup("synthetic", false);
     let facts: Vec<_> = ["model", "second"]
         .into_iter()
@@ -3879,7 +3879,7 @@ fn backoff_fixture() -> Arc<Harness> {
     harness
 }
 
-fn chosen_account(id: &str, model: &str, account: &str) -> Value {
+pub(super) fn chosen_account(id: &str, model: &str, account: &str) -> Value {
     json!({"provider":"synthetic","model":model,"admission_id":id,"conversation_key":id,
         "candidates":{"view_digest":"two-accounts", "accounts":[{"account_id":account,"credential_id":format!("oauth:{account}")}]},
         "hold_wait_max_s":0})

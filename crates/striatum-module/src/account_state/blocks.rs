@@ -160,6 +160,24 @@ impl AccountCommand<'_> {
         Ok(Some(Cow::Owned(blocks)))
     }
 
+    pub(crate) fn model_is_retired(&self, provider: &str, model: &str) -> RouteStateResult<bool> {
+        Ok(self
+            .working_blocks()?
+            .is_some_and(|blocks| blocks.model_is_retired(provider, model)))
+    }
+
+    pub(crate) fn model_retirement_receipt(
+        &self,
+        principal: &str,
+        event_id: &str,
+    ) -> RouteStateResult<Option<striatum_store::ModelRetirementReceipt>> {
+        Ok(self.working_blocks()?.and_then(|blocks| {
+            blocks
+                .model_retirement_receipt(principal, event_id)
+                .cloned()
+        }))
+    }
+
     pub(crate) fn fence_rechecks(&self) -> RouteStateResult<Vec<FenceRecheck>> {
         match self.working_blocks()? {
             Some(blocks) => blocks.fence_rechecks(wall_now()),
@@ -334,6 +352,12 @@ impl Published<'_> {
     /// The published block state, or `None` where SQL answers.
     pub(crate) fn block_state(&self) -> Option<&BlockState> {
         self.blocks()
+    }
+
+    pub(crate) fn overlay_model_retirements(&self, facts: &mut [striatum_core::ModelFact]) {
+        if let Some(blocks) = self.blocks() {
+            blocks.overlay_model_retirements(facts);
+        }
     }
 
     fn blocks(&self) -> Option<&BlockState> {

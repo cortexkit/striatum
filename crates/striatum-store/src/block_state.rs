@@ -7,12 +7,14 @@ use std::sync::Arc;
 mod consolidated;
 pub(crate) use consolidated::read_back;
 pub use consolidated::{BlockRows, BlockState, DryRunRepair};
+pub(crate) mod model_retirement;
+pub use model_retirement::{ModelRetirement, ModelRetirementReceipt};
 #[cfg(any(test, feature = "test-support"))]
 #[path = "block_state/legacy/tests.rs"]
 pub(crate) mod legacy;
 #[cfg(test)]
 pub(crate) mod tests;
-pub const BLOCK_TABLES: [&str; 8] = [
+pub const BLOCK_TABLES: [&str; 10] = [
     "block",
     "probe_authorization",
     "success_proof",
@@ -21,6 +23,8 @@ pub const BLOCK_TABLES: [&str; 8] = [
     "provider_cooldown_state",
     "model_route_state",
     "account_eligibility",
+    "model_retired_block",
+    "model_retired_event",
 ];
 pub(crate) const MAINTENANCE_READ: &str = "/* block state maintenance */";
 pub(crate) const STATE_CHECK: &str = "/* block state check */";
@@ -30,6 +34,9 @@ pub(crate) fn sql_fingerprints(conn: &Connection) -> rusqlite::Result<Vec<(usize
         .iter()
         .enumerate()
         .map(|(table, name)| {
+            if name.starts_with("model_retired_") && !model_retirement::table_exists(conn, name)? {
+                return Ok((0, None));
+            }
             conn.prepare_cached(&fingerprint_sql(table, name))?
                 .query_row([], |row| Ok((row.get::<_, i64>(0)? as usize, row.get(1)?)))
         })
