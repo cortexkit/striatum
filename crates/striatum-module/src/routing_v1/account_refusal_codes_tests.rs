@@ -19,6 +19,8 @@ use super::conformance_tests::{reserved, Harness};
 use crate::account_selection::{self, OpReply, ACCOUNT_FOR_OP};
 use crate::broca_credentials::BrocaCredentials;
 
+mod caller_bearing_refusals_tests;
+
 const NOW: u64 = 1_800_000_000_000;
 const RUNNER: &str = "class-runner";
 const OWNER: &str = "class-owner";

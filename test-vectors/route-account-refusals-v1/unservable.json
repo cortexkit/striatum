@@ -1,0 +1,1 @@
+{"code":"account_unservable","message":"the account request cannot be served","detail":{"eligible_credential_count":1,"eligible_credential_ids":["oauth:test"],"offered_credential_count":1,"offered_credential_ids":["oauth:other"],"reason":"candidates_disjoint"}}

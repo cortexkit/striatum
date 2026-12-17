@@ -1023,6 +1023,45 @@ pub(crate) fn caller_bearing_answer(
     account_for_answer(result, admission_id, mode, None, limits)
 }
 
+pub(crate) fn caller_bearing_refusal(
+    code: &str,
+    message: String,
+    mut detail: Option<Value>,
+) -> Refusal {
+    // The budget check already supplied the spending limit and any card ID.
+    // Forward them without applying the allocator's detail mapping.
+    if code == "spend_limit_reached" {
+        return Refusal::with(RefusalCode::SpendLimitReached, message, &detail);
+    }
+    if let Some(fields) = detail.as_mut().and_then(Value::as_object_mut) {
+        // A missing reset lets the adapter derive it from a retry delay. A
+        // legacy null would overwrite that derived reset when copied back.
+        fields.retain(|_, value| !value.is_null());
+    }
+    let mut refusal = account_refusal(code, message, detail.as_ref());
+    // Exclusions can inform quota retry calculation without appearing in the
+    // reply. Selection unavailability deliberately exposes candidate diagnostics
+    // so the caller can see why no login could be used yet.
+    if refusal.code != RefusalCode::AccountSelectionUnavailable {
+        for key in ["code", "exclusions", "eligible_accounts_not_offered"] {
+            refusal.detail.remove(key);
+        }
+    }
+    if let Some(detail) = detail {
+        if let Some(id) = detail["decision_id"].as_str() {
+            refusal.detail.insert("decision_id".into(), json!(id));
+        }
+        if refusal.code == RefusalCode::AccountHold {
+            if let Some(seconds) = detail["retry_after_s"].as_u64() {
+                refusal
+                    .detail
+                    .insert("retry_after_s".into(), json!(seconds));
+            }
+        }
+    }
+    refusal
+}
+
 /// Both request parsers use this wire shape. The allocator keeps its own pin
 /// mode and timestamps internally; the public pin names the request mode and
 /// uses Unix milliseconds.
