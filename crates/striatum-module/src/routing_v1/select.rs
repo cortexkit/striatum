@@ -4024,6 +4024,9 @@ fn pin_reason(
     };
     match code {
         "invalid_model_pin" => (PinUnavailableReason::Invalid, None),
+        striatum_core::REASON_DEPRECATED_UPSTREAM => {
+            (PinUnavailableReason::DeprecatedUpstream, None)
+        }
         "decommissioned" => (PinUnavailableReason::parse("decommissioned"), None),
         "unknown_model_provider" => (PinUnavailableReason::UnknownProvider, None),
         "unknown_model" => (PinUnavailableReason::UnknownModel, None),

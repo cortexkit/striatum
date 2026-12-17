@@ -294,6 +294,17 @@ pub(crate) struct CatalogSnapshot {
     retained: BTreeSet<(String, String)>,
 }
 
+impl CatalogSnapshot {
+    pub(crate) fn marks_deprecated(&self, provider: &str, model: &str) -> bool {
+        self.facts.iter().any(|fact| {
+            fact.provider_id == provider
+                && fact.model_id == model
+                && fact.upstream_status.as_deref()
+                    == Some(striatum_core::model_facts::UPSTREAM_STATUS_DEPRECATED)
+        })
+    }
+}
+
 /// Choices publish catalog values even when the selector does not read them.
 #[derive(Debug, PartialEq)]
 pub(crate) struct MediaChoiceFacts {

@@ -450,6 +450,10 @@ pub(crate) fn continue_account_with_call(
                 return Ok(refuse("unknown_decision", "previous decision is no longer current"));
             }
             let provider = &previous.provider;
+            if tx.model_is_retired(provider, &previous.model)? {
+                return Ok(ContinueAnswer::Refuse(ContinueRefusal::new("account_unservable",
+                    json!({"reason":striatum_core::REASON_DEPRECATED_UPSTREAM}))));
+            }
             let policy = ctx.provider_policy(provider);
             let scoped = CommandContext {
                 policy: policy.clone(),

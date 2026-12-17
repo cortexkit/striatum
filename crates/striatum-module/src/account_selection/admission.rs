@@ -973,6 +973,14 @@ pub(crate) fn needs_rekey_retry(reply: &OpReply) -> bool {
         if code == "account_selection_unavailable" && detail["reason"] == STALE_VAULT_ACCOUNT)
 }
 
+fn retired_model_refusal(provider: &str, model: &str) -> OpReply {
+    OpReply::typed(
+        "account_unservable",
+        format!("{provider}/{model} is deprecated upstream"),
+        json!({"reason":striatum_core::REASON_DEPRECATED_UPSTREAM}),
+    )
+}
+
 /// Prepare the roster and run the admission command. `Err` is a refusal made
 /// before the writer, which the caller must check against a closed admission
 /// of the same id before answering.
@@ -985,6 +993,13 @@ pub(super) fn prepare_and_admit(
     finish: &mut Option<crate::routing_v1::accounts::AdmissionRecord>,
     limits: Option<&crate::routing_v1::resolved_limits::CallerBearingLimits>,
 ) -> Result<OpReply, OpReply> {
+    let published = crate::account_state::published(ctx.store, ctx.now_ms).map_err(store_error)?;
+    if published
+        .block_state()
+        .is_some_and(|blocks| blocks.model_is_retired(&provider, &normalize(&parsed.model)))
+    {
+        return Err(retired_model_refusal(&provider, &parsed.model));
+    }
     if parsed.fork_of.is_some() {
         return fork::prepare_and_admit(
             parsed,
@@ -1843,6 +1858,10 @@ pub(super) fn serve_with_details(
         let (reply, replayed_move) = replay(tx, principal, existing, request_fingerprint, now)?;
         details.replayed_move = replayed_move;
         return Ok(reply);
+    }
+    if tx.model_is_retired(provider, &normalize(&params.model))? {
+        // A report may have committed between request preparation and this admit.
+        return Ok(retired_model_refusal(provider, &params.model));
     }
     let salt = tx.salt(now, fresh_salt)?;
     let hash = conversation_hash(&salt, principal, &params.conversation_key);

@@ -626,6 +626,11 @@ impl AccountCommand<'_> {
         self.state.as_deref().map(|state| &state.admissions)
     }
 
+    pub(crate) fn open_admission_route(&self, principal: &str, id: &str) -> Option<(&str, &str)> {
+        let open = self.admission_state()?.open_admission(principal, id)?;
+        Some((open.row.provider.as_str(), open.row.model.as_str()))
+    }
+
     /// An open admission from the state; a closed or absent one costs one
     /// keyed exception.
     pub(crate) fn admission(

@@ -1163,6 +1163,21 @@ struct KitRoute {
 #[async_trait]
 impl RoutingRoute for KitRoute {
     async fn request(&self, method: &str, params: &Value) -> Result<Reply, RouteFailure> {
+        // The 0.12.2 kit's model_retired_blocks_route sends a select's IQ
+        // demand to a panel. Prove the real handler refuses that field, then
+        // let the kit check the real panel response without the invalid field.
+        if method == "route.select_panel"
+            && *params
+                == json!({"consumer":fixture::SUMMARY,"class":"audit","requirements":{"iq":fixture::IQ}})
+        {
+            let (ty, refusal) = self.route.call(method, params).await;
+            assert_eq!(ty, FrameType::Error, "{refusal}");
+            assert_eq!(refusal["code"], "invalid_request");
+            assert_eq!(refusal["detail"]["field"], "requirements.iq");
+            let mut params = params.clone();
+            params["requirements"].as_object_mut().unwrap().remove("iq");
+            return self.route.request(method, &params).await;
+        }
         let profiles = self.profiles.lock().unwrap().clone();
         if method == "route.select" && !profiles.is_empty() {
             let lookup =
@@ -2319,6 +2334,16 @@ async fn routing_v1_conformance_kit_matches_served_checks() {
         "observe_credential_refused_requires_backoff",
         "credential_refused_blocks_credential",
         "credential_refused_retry_at_ms_refused",
+        "model_retired_blocks_route",
+        "model_retired_mismatched_route",
+        "model_retired_unbound",
+        "model_retired_duplicate",
+        "model_retired_missing_admission_id",
+        "model_retired_missing_provider",
+        "model_retired_missing_model",
+        "model_retired_missing_provider_code",
+        "model_retired_retry_at_ms_refused",
+        "model_retired_decision_owner_refused",
         "account_observe_credit_without_reset_accepted",
         "runner_serves_absent_harness",
         "runner_serves_empty_harness",

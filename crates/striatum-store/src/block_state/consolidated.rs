@@ -7,23 +7,18 @@ use std::sync::Arc;
 use rusqlite::{Connection, OptionalExtension, Row};
 use striatum_core::blocks::Block;
 
-use super::{ProbeAuthorization, Shards, SuccessPool};
+use super::{
+    ModelRetirement, ModelRetirementReceipt, ProbeAuthorization, Shards, SuccessPool,
+    BLOCK_TABLES as TABLES,
+};
 use crate::block_storage::{self, Meta, StoredBlock};
 use crate::fence_rechecks::{self, FenceRecheck, LoadedBlocks, ViewOrigin};
 use crate::sql_real::{SqlReal, SqlValue};
 mod dry_run;
 pub use dry_run::DryRunRepair;
 
-const TABLES: [&str; 8] = [
-    "block",
-    "probe_authorization",
-    "success_proof",
-    "retirement_tombstone",
-    "pool_key_state",
-    "provider_cooldown_state",
-    "model_route_state",
-    "account_eligibility",
-];
+const MODEL_RETIRED_TABLE: usize = 8;
+const MODEL_RETIRED_EVENT_TABLE: usize = 9;
 
 #[cfg(feature = "test-support")]
 static RECHECK_ROW_VISITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -128,6 +123,8 @@ enum Record {
         row: RouteTelemetry,
     },
     Eligibility(crate::AccountEligibilityFact),
+    ModelRetired(ModelRetirement),
+    ModelRetiredEvent(ModelRetirementReceipt),
 }
 
 #[derive(Clone, Default, PartialEq, Eq)]
@@ -165,7 +162,10 @@ impl Record {
             Self::Pool(row) => vec![provider_scope(&row.provider)],
             Self::Provider(row) => vec![provider_scope(row.provider_key())],
             Self::Route { provider, .. } => vec![provider_scope(provider)],
-            Self::Authorization(_) | Self::Eligibility(_) => Vec::new(),
+            Self::Authorization(_)
+            | Self::Eligibility(_)
+            | Self::ModelRetired(_)
+            | Self::ModelRetiredEvent(_) => Vec::new(),
         }
     }
 }
@@ -280,6 +280,11 @@ impl BlockState {
             if table == 3 {
                 continue;
             }
+            if matches!(table, MODEL_RETIRED_TABLE | MODEL_RETIRED_EVENT_TABLE)
+                && !super::model_retirement::table_exists(conn, TABLES[table])?
+            {
+                continue;
+            }
             let mut statement = conn.prepare(&format!("{marker} {}", load_select(table)))?;
             let mut rows = statement.query([])?;
             while let Some(row) = rows.next()? {
@@ -377,6 +382,48 @@ impl BlockState {
 
     pub fn enabled(&self) -> bool {
         self.enabled
+    }
+
+    pub fn model_is_retired(&self, provider: &str, model: &str) -> bool {
+        self.tables.get(MODEL_RETIRED_TABLE).is_some_and(|table| {
+            table.rows.len != 0
+                && table
+                    .keys
+                    .get(&serde_json::json!([provider, model]).to_string())
+                    .is_some()
+        })
+    }
+
+    pub fn model_retirements(&self) -> impl Iterator<Item = &ModelRetirement> {
+        self.rows(MODEL_RETIRED_TABLE)
+            .filter_map(|(_, record)| match record {
+                Record::ModelRetired(report) => Some(report),
+                _ => None,
+            })
+    }
+
+    pub fn model_retirement_receipt(
+        &self,
+        principal: &str,
+        event_id: &str,
+    ) -> Option<&ModelRetirementReceipt> {
+        let table = self.tables.get(MODEL_RETIRED_EVENT_TABLE)?;
+        let rowid = table
+            .keys
+            .get(&serde_json::json!([principal, event_id]).to_string())?;
+        match table.rows.get(rowid)?.1.as_ref() {
+            Record::ModelRetiredEvent(receipt) => Some(receipt),
+            _ => None,
+        }
+    }
+
+    pub fn overlay_model_retirements(&self, facts: &mut [striatum_core::ModelFact]) {
+        for fact in facts {
+            if self.model_is_retired(&fact.provider_id, &fact.model_id) {
+                fact.upstream_status =
+                    Some(striatum_core::model_facts::UPSTREAM_STATUS_DEPRECATED.into());
+            }
+        }
     }
 
     pub fn stored_clocks(&self) -> impl Iterator<Item = (&Block, Option<i64>)> {
@@ -1784,6 +1831,8 @@ fn select(table: usize) -> String {
         5 => "SELECT rowid,json_array(provider_key),provider_key,NULL,NULL,quota_pressure,NULL,last_error FROM provider_cooldown_state".into(),
         6 => "SELECT rowid,json_array(route_key),provider_id,route_key,capacity_key,NULL,NULL,quota_pressure,latency_ema_ms,success_ema,NULL,NULL,last_error,NULL,0 FROM model_route_state".into(),
         7 => "SELECT rowid,json_array(provider,credential_id,model),provider,credential_id,model,listing_fingerprint,code,observed_at FROM account_eligibility".into(),
+        MODEL_RETIRED_TABLE => "SELECT rowid,json_array(provider,model),provider,model,observed_at_ms,provider_code,status,replacement FROM model_retired_block".into(),
+        MODEL_RETIRED_EVENT_TABLE => "SELECT rowid,json_array(principal,event_id),observation_id,bound FROM model_retired_event".into(),
         _ => unreachable!("unknown captured block table"),
     }
 }
@@ -1845,6 +1894,18 @@ fn decode(table: usize, row: &Row<'_>) -> rusqlite::Result<(i64, String, Option<
             listing_fingerprint: row.get(5)?,
             code: row.get(6)?,
             observed_at: row.get(7)?,
+        }),
+        MODEL_RETIRED_TABLE => Record::ModelRetired(ModelRetirement {
+            provider: row.get(2)?,
+            model: row.get(3)?,
+            observed_at_ms: row.get(4)?,
+            provider_code: row.get(5)?,
+            status: row.get(6)?,
+            replacement: row.get(7)?,
+        }),
+        MODEL_RETIRED_EVENT_TABLE => Record::ModelRetiredEvent(ModelRetirementReceipt {
+            observation_id: row.get(2)?,
+            bound: row.get(3)?,
         }),
         _ => unreachable!("unknown captured block table"),
     };

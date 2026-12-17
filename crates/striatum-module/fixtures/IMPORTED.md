@@ -26,6 +26,13 @@ folders are routing-produced samples; these are frozen consumer inputs.
 | `crates/prefrontal-core-module/fixtures/routing-wire/panels.json` | `460ffaf99610412ea664e2a599c152cad5d63e024b7e500484f3b098b36b8540` |
 | `test-vectors/broca-request-invalid-v1/run_status.request_invalid_openai.json` | `cb03a7ce9d9fa35ff201b6efc4ce3824ab1bdd18da3594bd5c130c8878a86f25` |
 
+## Model Runner retirement observations
+
+`broca-model-retired-prepin/examples.jsonl` is the Model Runner's supplied
+pre-pin recording (`contract-ref/broca-model-retired-prepin/examples.jsonl`),
+copied byte for byte. Its SHA-256 is
+`82d6ef330aa5cf6409073ca948a136233f6ccbeaafaba4df061b078ea12bae2f`.
+
 ## Spending Tracker owner replies
 
 `budget-owner-v1.2/` copies the supplied Astrocyte publication at tag

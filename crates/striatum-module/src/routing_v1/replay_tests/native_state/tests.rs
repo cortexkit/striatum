@@ -12,6 +12,22 @@ pub(super) fn audit_writes(harness: &Harness, label: &str) -> impl Drop {
     write_audit::begin(harness, label)
 }
 
+pub(super) const MODEL_RETIREMENT_TABLES: &[&str] = &["model_retired_block", "model_retired_event"];
+
+pub(super) fn project_empty_retirement_tables(object: &mut serde_json::Map<String, Value>) {
+    // Older recordings predate retirement reports; only an empty table
+    // can be absent from their state comparison.
+    for &table in MODEL_RETIREMENT_TABLES {
+        if object
+            .get(table)
+            .and_then(Value::as_array)
+            .is_some_and(Vec::is_empty)
+        {
+            object.remove(table);
+        }
+    }
+}
+
 // Request-mutated state plus pre-migration refusal/probe tables, such as
 // account_fence and fence_recheck, now kept only as frozen evidence. Every new
 // table needs explicit classification rather than a match on its spelling.
@@ -41,6 +57,8 @@ pub(super) const INCLUDED_TABLES: &[&str] = &[
     "model_route_decisions",
     "model_route_state",
     "model_route_usage",
+    "model_retired_block",
+    "model_retired_event",
     "pool_key_lease",
     "pool_key_state",
     "pool_session_affinity",
@@ -307,7 +325,7 @@ fn replay_state_schema_requires_every_table_to_be_explicitly_classified() {
     let conn = rusqlite::Connection::open(harness.store_path()).unwrap();
     let history = frozen_audit::open_archive(&harness);
     check_tables(&conn, &history).unwrap();
-    assert_eq!((INCLUDED_TABLES.len(), EXCLUDED_TABLES.len()), (38, 24));
+    assert_eq!((INCLUDED_TABLES.len(), EXCLUDED_TABLES.len()), (40, 24));
     let captured = snapshot(&harness);
     assert_eq!(
         captured
@@ -323,6 +341,8 @@ fn replay_state_schema_requires_every_table_to_be_explicitly_classified() {
         "probe_authorization",
         "success_proof",
         "retirement_tombstone",
+        "model_retired_block",
+        "model_retired_event",
     ] {
         assert!(
             captured[table].is_array(),
@@ -406,16 +426,30 @@ pub(super) fn capture_for_comparison(file: &str, observed: &Value) -> Option<Rep
         expected.keys().collect::<Vec<_>>()
     );
     let included = INCLUDED_TABLES.iter().copied().collect::<BTreeSet<_>>();
-    for state in expected.values().chain(captured.values()) {
-        assert_eq!(
-            state
-                .as_object()
-                .unwrap()
-                .keys()
-                .map(String::as_str)
-                .collect::<BTreeSet<_>>(),
-            included
-        );
+    let columns = |state: &Value| {
+        state
+            .as_object()
+            .unwrap()
+            .keys()
+            .cloned()
+            .collect::<BTreeSet<_>>()
+    };
+    let historic = included
+        .iter()
+        .copied()
+        .filter(|table| !MODEL_RETIREMENT_TABLES.contains(table))
+        .map(str::to_owned)
+        .collect::<BTreeSet<_>>();
+    for state in expected.values() {
+        assert_eq!(columns(state), historic);
+    }
+    let included = included
+        .into_iter()
+        .map(str::to_owned)
+        .collect::<BTreeSet<_>>();
+    for state in captured.values_mut() {
+        assert_eq!(columns(state), included);
+        project_empty_retirement_tables(state.as_object_mut().unwrap());
     }
     Some(ReplayStates {
         observed: captured,

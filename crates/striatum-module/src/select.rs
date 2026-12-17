@@ -521,6 +521,14 @@ pub(super) fn price_selection_inputs_for_sweep(
     // Borrowed rows are added after the live overlays so they carry the target's
     // current quality data, and before pricing so they get their own plane.
     striatum_core::score_alias::append_alias_rows(facts, sources.catalog_targets);
+    // Apply each report to the exact route, after aliases borrow catalog facts.
+    if let Some(sweep) = sweep {
+        sweep.initial.blocks.overlay_model_retirements(facts);
+    } else {
+        crate::account_state::published(store, now_ms() as i64)
+            .map_err(|error| ModuleError::Message(error.to_string()))?
+            .overlay_model_retirements(facts);
+    }
     facts.retain(|fact| fact.mode_of.is_none());
     let subscription_plan_providers = if let Ok(credentials) = broca_credentials.lock() {
         credentials.price_facts(facts, sources.live_config.pricing());
@@ -1244,6 +1252,9 @@ async fn handle_select_panel(
         })
         .unwrap_or_default();
     striatum_core::score_alias::append_alias_rows(&mut prepared.facts, &catalog_targets);
+    crate::account_state::published(store, now_ms() as i64)
+        .map_err(|error| ModuleError::Message(error.to_string()))?
+        .overlay_model_retirements(&mut prepared.facts);
     prepared.facts.retain(|fact| fact.mode_of.is_none());
     if let Ok(credentials) = broca_credentials.lock() {
         credentials.price_facts(&mut prepared.facts, live_config.pricing());

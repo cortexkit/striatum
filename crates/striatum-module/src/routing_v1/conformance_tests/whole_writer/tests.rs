@@ -332,6 +332,34 @@ impl World {
         }
     }
 
+    async fn model_retirement_witness(&mut self, seed: u64) {
+        let provider = fixture::SUBSCRIPTION_PROVIDER;
+        let admission = format!("model-retirement-{seed}");
+        self.ok(Caller::Runner, "route.account_for", json!({
+            "admission_id":admission,"conversation_key":admission,"provider":provider,"model":"model-c"
+        })).await;
+        let first = self.trace.entries().len();
+        let observed = self.ok(Caller::Runner, "route.account_observe", json!({
+            "kind":"model_retired","event_id":admission,"admission_id":admission,
+            "provider":provider,"model":"model-c","provider_code":"ModelDeprecated","status":410
+        })).await;
+        assert_eq!(observed["observation"]["bound"], true);
+        assert_eq!(
+            observed["observation"]["effects"].as_array().unwrap().len(),
+            1
+        );
+        self.assert_writes_since(
+            first,
+            &["account_tx::block_state::model_retirement::record_model_retirement"],
+        );
+        self.ok(
+            Caller::Operator,
+            "route.clear_cooldown",
+            json!({"routeKey":format!("{provider}/model-c")}),
+        )
+        .await;
+    }
+
     async fn request_group(&mut self, draw: u8, nonce: u64) {
         let key = format!("generated-{nonce}-{}", self.sequence);
         let subscription = format!("{}/model-c", fixture::SUBSCRIPTION_PROVIDER);
@@ -706,8 +734,9 @@ async fn generated_request_groups_compare_all_state_after_every_real_step() {
         // Each of 24 paired charge witnesses starts an admission in
         // both the charged and uncharged worlds, adding 24 * 2 comparisons
         // to the original count of 6,547. The separate rate-limit reopening
-        // case adds another 55 comparisons.
-        assert_eq!((seeds, groups, states), (6, 264, 6_650));
+        // case adds another 55 comparisons. Each seed also compares the three
+        // steps that admit, report and clear a model retirement.
+        assert_eq!((seeds, groups, states), (6, 264, 6_668));
         println!("compared {states} whole states across {seeds} seeds and {groups} generated request groups");
         return;
     };
@@ -720,6 +749,7 @@ async fn generated_request_groups_compare_all_state_after_every_real_step() {
     {
         let _case = CaseLabel(|| format!("whole-writer seed {seed} (case index {index})"));
         let mut world = World::new(&format!("whole-writer-requests-{seed}")).await;
+        world.model_retirement_witness(seed).await;
         for (draw, nonce) in shuffled_request_groups(seed) {
             world.request_group(draw, nonce).await;
             groups += 1;

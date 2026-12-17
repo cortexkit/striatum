@@ -27,7 +27,7 @@ pub(super) fn err(e: impl std::fmt::Display) -> RouteStateStoreError {
 }
 
 #[cfg(any(test, feature = "test-support"))]
-const ACCOUNT_COPY_BLOCK_TABLES: [&str; 8] = [
+const ACCOUNT_COPY_BLOCK_TABLES: [&str; 10] = [
     "block",
     "probe_authorization",
     "success_proof",
@@ -36,6 +36,8 @@ const ACCOUNT_COPY_BLOCK_TABLES: [&str; 8] = [
     "provider_cooldown_state",
     "model_route_state",
     "account_eligibility",
+    "model_retired_block",
+    "model_retired_event",
 ];
 
 // Durable stores keep the shared library's lease and pooled reads unchanged.
@@ -83,6 +85,8 @@ pub const ACCOUNT_TABLES: &[&str] = &[
     "success_proof",
     "retirement_tombstone",
     "account_eligibility",
+    "model_retired_block",
+    "model_retired_event",
     "account_admission",
     "account_observation",
     "account_continue",

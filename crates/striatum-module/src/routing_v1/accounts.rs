@@ -76,6 +76,10 @@ const OBSERVE_MEMBERS: &[&str] = &[
     "decision_id",
     "retry_at_ms",
     "provider_code",
+    "provider",
+    "model",
+    "status",
+    "replacement",
     "event_id",
     "kind",
     "admission_id",
@@ -1427,8 +1431,26 @@ fn account_observe_inner(
         }
     }
     checking("account_observe_parse");
+    let mut recorded;
+    let params = if params["kind"] == "model_retired" && params.get("caller").is_some() {
+        // Some runners still send the caller-bearing observation envelope.
+        // The supplied name must agree with the runner attested by the route.
+        let authority = runner_authority.as_ref().map_err(Clone::clone)?;
+        if params["caller"]["runner"].as_str() != Some(authority.module) {
+            return Err(Refusal::new(
+                RefusalCode::AccountNotAuthorized,
+                "observation caller.runner must match the authenticated module",
+            ));
+        }
+        recorded = params.clone();
+        recorded.as_object_mut().unwrap().remove("caller");
+        &recorded
+    } else {
+        params
+    };
     super::refuse_unknown_members(params, OBSERVE_MEMBERS)?;
-    let request = parse_account_observe_request_serving(params, &super::describe::capabilities())?;
+    let mut request =
+        parse_account_observe_request_serving(params, &super::describe::capabilities())?;
     let owner_decision;
     let admission_principal;
     let authority = match runner_authority {
@@ -1437,6 +1459,9 @@ fn account_observe_inner(
             authority
         }
         Err(refusal) => {
+            if request.kind == cortexkit_role_routing::observe::ObserveKind::ModelRetired {
+                return Err(refusal);
+            }
             checking("observation_owner_authorization");
             let (Some(decision_id), Some(admission_id)) =
                 (&request.decision_id, &request.admission_id)
@@ -1503,6 +1528,23 @@ fn account_observe_inner(
                 )
             })?;
     }
+    let flags = config_overrides::live_config(deps.routing_config_path).account_flags();
+    if request.kind == cortexkit_role_routing::observe::ObserveKind::ModelRetired {
+        request.event_id = authority.admission_key(&request.event_id);
+        request.admission_id = request.admission_id.map(|id| authority.admission_key(&id));
+        let reply = account_selection::observations::model_retirement::observe(
+            request,
+            &authority.principal,
+            deps.store,
+            deps.broca_credentials,
+            now_ms() as i64,
+            flags.enabled,
+        );
+        return match reply {
+            OpReply::Result(result) => observation_answer(&result),
+            error => Err(op_refusal(error)),
+        };
+    }
     let mut legacy = serde_json::to_value(&request)
         .map_err(|error| provider_refusal("internal_error", error.to_string()))?;
     legacy["caller"] = json!({ "runner": authority.module });
@@ -1512,7 +1554,6 @@ fn account_observe_inner(
             legacy["admission_id"] = json!(authority.admission_key(id));
         }
     }
-    let flags = config_overrides::live_config(deps.routing_config_path).account_flags();
     let policy = config_overrides::live_config(deps.routing_config_path).allocator_policy("");
     checking("account_context");
     let ctx = account_ctx(deps, flags, &policy)?;

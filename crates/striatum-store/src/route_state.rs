@@ -789,8 +789,15 @@ impl crate::AccountTx<'_> {
             crate::writer_entry_trace::enter("account_tx::route_state::clear_route_cooldowns");
         self.command_sql(|conn: &Connection| {
             let tx = conn;
+            let has_retirements = crate::block_state::model_retirement::table_exists(tx, "model_retired_block")?;
+            let retired_identity = |key: &str| -> rusqlite::Result<Option<(String, String, Option<String>)>> {
+                if !has_retirements { return Ok(None); }
+                tx.query_row("SELECT provider,model,NULL FROM model_retired_block WHERE provider||'/'||model=?1", [key],
+                    |row| Ok((row.get(0)?,row.get(1)?,None))).optional()
+            };
             let known = |key: &str| -> rusqlite::Result<bool> {
-                tx.query_row("SELECT EXISTS(SELECT 1 FROM model_facts WHERE route_key=?1 OR capacity_key=?1 UNION ALL SELECT 1 FROM model_route_state WHERE route_key=?1 OR capacity_key=?1 UNION ALL SELECT 1 FROM routing_v1_decision WHERE provider||'/'||model=?1 OR provider||'/'||model||'/'||variant=?1 UNION ALL SELECT 1 FROM account_admission WHERE provider||'/'||model=?1)", [key], |row| row.get(0))
+                let known: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM model_facts WHERE route_key=?1 OR capacity_key=?1 UNION ALL SELECT 1 FROM model_route_state WHERE route_key=?1 OR capacity_key=?1 UNION ALL SELECT 1 FROM routing_v1_decision WHERE provider||'/'||model=?1 OR provider||'/'||model||'/'||variant=?1 UNION ALL SELECT 1 FROM account_admission WHERE provider||'/'||model=?1)", [key], |row| row.get(0))?;
+                Ok(known || retired_identity(key)?.is_some())
             };
             let requested = requested.trim();
             let route_key = if known(requested)? {
@@ -804,6 +811,7 @@ impl crate::AccountTx<'_> {
                 "SELECT provider_id,model_id,variant FROM model_facts WHERE route_key=?1 OR capacity_key=?1 UNION ALL SELECT provider_id,model_id,variant FROM model_route_state WHERE route_key=?1 OR capacity_key=?1 UNION ALL SELECT provider,model,variant FROM routing_v1_decision WHERE provider||'/'||model=?1 OR provider||'/'||model||'/'||variant=?1 UNION ALL SELECT provider,model,NULL FROM account_admission WHERE provider||'/'||model=?1 LIMIT 1",
                 [&route_key], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?))
             ).optional()?;
+            let identity = match identity { Some(identity) => Some(identity), None => retired_identity(&route_key)? };
             let Some((provider, model, _variant)) = identity else { return Ok(None); };
             let capacity = striatum_core::make_capacity_key(&provider, &model);
             let base = route_key == capacity;
@@ -816,6 +824,9 @@ impl crate::AccountTx<'_> {
             tx.execute("UPDATE model_route_state SET updated_at=?4 WHERE route_key=?1 OR (?2 AND capacity_key=?3)",params![route_key,base,capacity,at])?;
             tx.execute(OPERATOR_CLEAR_PROVIDER_MODEL,params![provider,model])?;
             tx.execute(&keyed_updates::operator_account_routes_sql(),params![provider,model,at])?;
+            if has_retirements {
+                tx.execute("DELETE FROM model_retired_block WHERE provider=?1 AND model=?2",params![provider,model])?;
+            }
             // Clearing one route also lifts the provider's credential-wide
             // billing wall, allowing an early retry as the operator requested.
             tx.execute("UPDATE block SET source_present=0,cleared_at=?2,cleared_by='removed',claim_owner=NULL
