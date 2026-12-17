@@ -302,6 +302,7 @@ pub struct CredentialData {
     listing_loaded: Arc<(Mutex<bool>, std::sync::Condvar)>,
     restored_catalog_cursor: bool,
     pub(crate) catalog_snapshot: Option<Arc<crate::fusiform_catalog::CatalogSnapshot>>,
+    pub(crate) catalog_import_coverage: Arc<crate::fusiform_catalog::ImportCoverage>,
     pub(crate) catalog_retirements: Arc<crate::fusiform_catalog::retirements::CatalogRetirements>,
     pub(crate) catalog_wake: Arc<tokio::sync::Notify>,
     pub(crate) catalog_rebind_wake: Arc<tokio::sync::Notify>,
@@ -930,7 +931,9 @@ impl CredentialData {
             }
             self.providers.extend(providers);
         }
-        self.catalog_wake.notify_one();
+        // The normal poll can load prices for a new sign-in method or import
+        // a newly reachable provider without refetching the whole catalog.
+        self.catalog_rebind_wake.notify_one();
         true
     }
 

@@ -69,6 +69,7 @@ use rates::{
     cost_tier, decoded_rate, entry_rates, model_rates, AudioInputPrice, CatalogRate, ModelRates,
 };
 pub(crate) use rates::{MediaRate, RateQuantityKind};
+pub(crate) use refresh::ImportCoverage;
 
 pub const RETRY_INTERVAL: Duration = Duration::from_secs(3);
 
@@ -1393,20 +1394,11 @@ pub(crate) fn apply_mapped_catalog(
     credentials: Option<&crate::broca_credentials::SharedBrocaCredentials>,
     explicit_provider: Option<&str>,
 ) -> Result<(), FusiformCatalogError> {
+    let (_, catalog_providers) = snapshot.provider_index();
     let mut providers = credentials
         .and_then(|cache| {
             let guard = cache.lock().ok()?;
-            let mut providers = guard.mapped_providers();
-            // A fresh store has no rows for an alias to borrow. Resolve against
-            // the incoming catalog so the store can discover the target first.
-            let (_, catalog_providers) = snapshot.provider_index();
-            providers.extend(
-                guard
-                    .catalog_resolution_for_providers(&catalog_providers)
-                    .targets
-                    .into_values(),
-            );
-            Some(providers)
+            Some(refresh::providers_to_import(&guard, &catalog_providers))
         })
         .unwrap_or_default();
     if let Some(provider) = explicit_provider {
@@ -1469,6 +1461,10 @@ pub(crate) fn apply_mapped_catalog(
             .as_ref()
             .is_none_or(|previous| previous.cursor != snapshot.cursor);
         credentials.catalog_snapshot = Some(Arc::clone(snapshot));
+        credentials.catalog_import_coverage = Arc::new(ImportCoverage {
+            catalog_providers,
+            applied_providers: providers,
+        });
         if changed {
             credentials.runner_catalog_wake.notify_one();
         }
@@ -1543,8 +1539,7 @@ async fn on_blocking_thread<T: Send + 'static>(
     }
 }
 
-/// The store half of a cycle that fetched a snapshot: apply it, then prune and
-/// report the routes Fusiform no longer serves.
+/// Apply a snapshot, then prune and report the routes Fusiform no longer serves.
 async fn apply_and_report(
     store: &Arc<SqliteRouteStateStore>,
     health: &SharedCatalogHealth,
@@ -1647,7 +1642,20 @@ async fn poll_cycle<C: CatalogWire>(
         media_grades::retry_if_due(client, credentials.as_ref()).await?;
         striatum_store::job_timing::run("billing_plane_refresh", client.refresh_planes(None))
             .await?;
-        if let (Some(path), Some(cursor)) = (config_path, cursor) {
+        if let Some(snapshot) =
+            refresh::snapshot_with_new_providers(credentials.as_ref(), status.catalog_version)?
+        {
+            apply_and_report(
+                store,
+                health,
+                snapshot,
+                config_path,
+                ladder,
+                credentials,
+                "provider discovery",
+            )
+            .await?;
+        } else if let (Some(path), Some(cursor)) = (config_path, cursor) {
             let path = path.to_path_buf();
             let store = Arc::clone(store);
             let credentials = client.credentials();

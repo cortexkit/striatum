@@ -62,20 +62,36 @@ pub(super) enum ListStatus {
 }
 
 impl RunnerServes {
+    /// Report whether publishing or renewing the lists may add a keyless provider.
     pub(super) fn apply(
         &mut self,
         raw: &Value,
         declared: Option<&[String]>,
         now: i64,
-    ) -> Result<(), ServesError> {
+    ) -> Result<bool, ServesError> {
         if self.last_answer.as_deref() == Some(raw) {
             // The same answer renews only the lists it actually carried.
+            let mut revived_keyless = false;
             for list in self.lists.values_mut().filter(|list| list.in_last_answer) {
+                revived_keyless |=
+                    !fresh(list, now) && list.entries.iter().any(|entry| entry.keyless);
                 list.at_ms = now;
             }
+            Ok(revived_keyless)
         } else {
             // Validate the entire answer before publishing any part of it.
             let serves = decode_serves(raw, declared)?;
+            let previous: HashSet<_> = self.keyless_providers(now).collect();
+            let grew = serves
+                .harnesses
+                .iter()
+                .flat_map(|lists| lists.values())
+                .chain(serves.entries.iter())
+                .flatten()
+                .any(|entry| {
+                    entry.login == Some(ServesLogin::None)
+                        && !previous.contains(entry.provider.as_str())
+                });
             for list in self.lists.values_mut() {
                 list.in_last_answer = false;
             }
@@ -96,8 +112,15 @@ impl RunnerServes {
                 );
             }
             self.last_answer = Some(Arc::new(raw.clone()));
+            Ok(grew)
         }
-        Ok(())
+    }
+
+    pub(crate) fn keyless_providers(&self, now: i64) -> impl Iterator<Item = &str> {
+        self.lists(now)
+            .flat_map(|(_, entries)| entries)
+            .filter(|entry| entry.keyless)
+            .map(|entry| entry.provider.as_str())
     }
 
     pub(super) fn lists(&self, now: i64) -> impl Iterator<Item = (Option<&str>, &[IndexedEntry])> {

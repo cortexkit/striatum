@@ -648,7 +648,7 @@ async fn new_vault_mapping_wakes_catalog_and_ingests_prices_and_auth_at_unchange
         .get_fact_by_route_key("meta/muse-wonder-1.0")
         .unwrap()
         .is_none());
-    let wake = Arc::clone(&credentials.lock().unwrap().catalog_wake);
+    let wake = Arc::clone(&credentials.lock().unwrap().catalog_rebind_wake);
     credentials.lock().unwrap().apply_listing(
         &cortexkit_claustrum_client::ScopedCredentialListing {
             view: "mapped".into(),
