@@ -487,6 +487,25 @@ OpenCode 2 replies are byte-identical.
 | `thalamus-serves-google-platform-v1/harness-less.opencode2.reply.json` | `ce1d73066525c2c885263211244c91bf17ed4efa0f3778fdec87d2ad7bc4a967` |
 | `thalamus-serves-google-platform-v1/opencode2.reply.json` | `ce1d73066525c2c885263211244c91bf17ed4efa0f3778fdec87d2ad7bc4a967` |
 
+## Thalamus OpenCode unattended Google login
+
+`thalamus-google-platform-v1.1-unattended-login/` copies the supplied README
+and four `role.describe {serves:true}` reply bodies byte for byte from
+`.cortexkit/internal-docs/contract-ref/thalamus-google-platform-v1.1-unattended-login/`.
+Thalamus recorded them with OpenCode 2.5.1 and the unattended `claustrum-auth`
+Gemini API key login, alone and alongside the Antigravity sign-in. The capture
+records advertised models, not inference. The source `SHA256SUMS` was verified
+before import (manifest SHA-256
+`07ee87e184f769fe3bc3acf3ba4c7a8bcdd221dc1f36ccb02210dd091e8b7369`).
+
+| Imported path (relative to `thalamus-google-platform-v1.1-unattended-login/`) | SHA-256 |
+| --- | --- |
+| `README.md` | `895b004d87292351958c9c4c9f4820b7839cd79cddefa00f9c78e69039c74bc5` |
+| `standalone/opencode2.reply.json` | `b32010dfb6224e51176d4d4aaf20abef6827908ff10960e22113597972b81ba7` |
+| `standalone/harness-less.opencode2.reply.json` | `b32010dfb6224e51176d4d4aaf20abef6827908ff10960e22113597972b81ba7` |
+| `mixed/opencode2.reply.json` | `a0e4a8995527dfbdc2b8bc12ca375bf0d3cb146140a50422e27eb4040a9dbaeb` |
+| `mixed/harness-less.opencode2.reply.json` | `a0e4a8995527dfbdc2b8bc12ca375bf0d3cb146140a50422e27eb4040a9dbaeb` |
+
 ## Thalamus OpenCode Go model retirement
 
 `thalamus-model-retired-v1/` copies the supplied README and `route.account_observe`

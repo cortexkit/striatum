@@ -20,6 +20,8 @@ use crate::config_policy::RunnerPolicy;
 use crate::fusiform_catalog::{decode_catalog_get, PlaneCatalog};
 use crate::routing_v1::conformance_tests::{reserved, Harness, Route};
 
+mod unattended_tests;
+
 const MODULE: &str = "thalamus-harness";
 const NOW: u64 = 1_800_000_000_000;
 const HELLO: &[u8] = include_bytes!(
