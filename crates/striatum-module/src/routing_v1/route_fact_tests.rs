@@ -543,6 +543,24 @@ async fn fact_catalog_event_with_reader_token_wakes_existing_refresh_and_acks() 
     let (bus, mut cursor) = bus(&handler).await;
     cursor.expect_finished = false;
     let wake = handler.credentials.lock().unwrap().catalog_wake.clone();
+    // Start with no stored permit, so only the event below can satisfy the wait.
+    let _ = tokio::time::timeout(Duration::ZERO, wake.notified()).await;
+    let applied = handler
+        .credentials
+        .lock()
+        .unwrap()
+        .catalog_snapshot
+        .as_ref()
+        .map(|snapshot| snapshot.version())
+        .or_else(|| {
+            handler
+                .store
+                .fusiform_catalog_cursor()
+                .unwrap()
+                .map(|cursor| cursor.catalog_version)
+        })
+        .unwrap_or(0);
+    let body = serde_json::to_vec(&json!({"catalog_version": applied + 1})).unwrap();
     let receipt = bus
         .publish(
             "ck.box_test.event.fusiform.catalog_changed.v1.striatum",
@@ -553,7 +571,7 @@ async fn fact_catalog_event_with_reader_token_wakes_existing_refresh_and_acks() 
         .await
         .unwrap();
     assert!(!receipt.duplicate());
-    consume(&handler, &mut cursor, br#"{"catalog_version":1}"#).await;
+    consume(&handler, &mut cursor, &body).await;
     tokio::time::timeout(Duration::from_millis(50), wake.notified())
         .await
         .unwrap();

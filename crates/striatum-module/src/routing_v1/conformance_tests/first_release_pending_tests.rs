@@ -266,9 +266,10 @@ impl Peer {
         let config = harness.config_path_for_test();
         let ladder = crate::winner_ladder::LadderSources::live(&config, &config);
         let credentials = harness.credentials();
-        // The vault listing is already in place. Measure the timer without a
+        // The vault listing is already in place, and loading it woke the
+        // catalog loop's non-forcing channel. Measure the timer without a
         // concurrent listing change or Fusiform publication waking the loop.
-        let wake = credentials.lock().unwrap().catalog_wake.clone();
+        let wake = credentials.lock().unwrap().catalog_rebind_wake.clone();
         tokio::time::timeout(Duration::ZERO, wake.notified())
             .await
             .unwrap();
