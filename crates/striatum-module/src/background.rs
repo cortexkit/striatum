@@ -482,17 +482,33 @@ async fn checkpoint_tick(ticks: &mut tokio::time::Interval, store: &SharedStore)
 }
 
 async fn flush_call_counts_loop(store: SharedStore, period: std::time::Duration) {
+    const COALESCE: std::time::Duration = std::time::Duration::from_secs(1);
     let mut ticks = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
-    ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut eager = true;
     loop {
-        ticks.tick().await;
-        striatum_store::job_timing::run(
+        tokio::select! {
+            _ = ticks.tick() => {},
+            () = async {
+                store.wait_for_pending_routing_calls().await;
+                // Start with the first dirty call; later calls must neither
+                // extend the window nor start additional SQLite transactions.
+                tokio::time::sleep(COALESCE).await;
+            }, if eager => {},
+        }
+        // A failed batch has been put back. Wait for the retry timer rather
+        // than immediately waking again for the same dirty buffer.
+        eager = striatum_store::job_timing::run(
             "routing_call_counts",
             flush_call_counts(Arc::clone(&store)),
         )
         .await;
+        ticks.reset();
     }
 }
+
+#[cfg(test)]
+#[path = "call_count_flush_tests.rs"]
+mod call_count_flush_tests;
 
 #[cfg(test)]
 mod tests {
@@ -812,7 +828,7 @@ mod tests {
     }
 }
 
-pub(super) async fn flush_call_counts(store: SharedStore) {
+pub(super) async fn flush_call_counts(store: SharedStore) -> bool {
     match crate::stage_timing::spawn_job_blocking(move || {
         let result = store.flush_routing_calls();
         if let Ok(rows) = &result {
@@ -822,11 +838,15 @@ pub(super) async fn flush_call_counts(store: SharedStore) {
     })
     .await
     {
-        Ok(Ok(_)) => {}
+        Ok(Ok(_)) => true,
         Ok(Err(error)) => {
-            tracing::warn!(%error, "routing call count flush failed; the next tick will retry")
+            tracing::warn!(%error, "routing call count flush failed; a later flush will retry");
+            false
         }
-        Err(error) => tracing::warn!(%error, "routing call count flush worker failed"),
+        Err(error) => {
+            tracing::warn!(%error, "routing call count flush worker failed");
+            false
+        }
     }
 }
 
