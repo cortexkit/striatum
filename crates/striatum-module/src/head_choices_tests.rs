@@ -13,6 +13,7 @@ const LEGACY: &str = "legacy-runner";
 const NO_TIERS: &str = "no-tiers-runner";
 const API_KEY_RUNNER: &str = "api-key-runner";
 const WIRE: &str = "openai.responses";
+const OPENAI_KEY_ALIAS: &str = "openai-platform";
 
 fn declare_picker_runner(credentials: &mut BrocaCredentials, module: &str, providers: &[&str]) {
     credentials.runner_declarations.insert(
@@ -418,10 +419,22 @@ fn broca_catalog_fixture(mark_speed_twin: bool, antigravity_login_methods: bool)
     harness
 }
 
+fn picker_params(runner: &str, harness: Option<&str>) -> Value {
+    let mut params = json!({"runner_module":runner});
+    if let Some(harness) = harness {
+        params["harness"] = json!(harness);
+    }
+    params
+}
+
 async fn query(harness: &Arc<Harness>, runner: &str) -> Value {
+    query_harness(harness, runner, None).await
+}
+
+async fn query_harness(harness: &Arc<Harness>, runner: &str, selected: Option<&str>) -> Value {
     let route = harness.bind(reserved("occipital"), None).await;
     let (ty, reply) = route
-        .call("route.head_choices", &json!({"runner_module":runner}))
+        .call("route.head_choices", &picker_params(runner, selected))
         .await;
     assert_eq!(ty, FrameType::Response, "{reply}");
     check_contract(runner, &reply["result"]);
@@ -449,6 +462,137 @@ fn ids(reply: &Value) -> Vec<String> {
             )
         })
         .collect()
+}
+
+fn api_key_alias_fixture(alias: &str, with_sign_in: bool) -> Arc<Harness> {
+    let (harness, mut credentials) = fixture();
+    let mut rows = vec![ListedCredential {
+        id: "picker-fixture-api-key".into(),
+        state: "active".into(),
+        categories: vec!["llm-provider".into()],
+        provider_ids: vec![alias.into()],
+        serves: vec!["openai".into()],
+        credential_type: "apikey".into(),
+        auth_method: Some("apikey".into()),
+        ..Default::default()
+    }];
+    if with_sign_in {
+        let mut sign_in = credentials
+            .listed_credentials()
+            .iter()
+            .find(|row| row.id == "openai-account")
+            .unwrap()
+            .clone();
+        sign_in.account_id = Some("picker-fixture-sign-in-account".into());
+        rows.push(sign_in);
+    }
+    credentials.apply_listing(
+        &ScopedCredentialListing {
+            view: "picker-fixture-alias-logins".into(),
+            credentials: rows,
+            ..Default::default()
+        },
+        crate::now_ms(),
+    );
+    let facts = harness.store().get_facts().unwrap();
+    credentials.refresh_serving_methods(&Default::default(), &facts, crate::now_ms() as i64, &[]);
+    assert_eq!(
+        credentials
+            .catalog_targets(&facts)
+            .get(alias)
+            .map(String::as_str),
+        Some("openai")
+    );
+    for (runner, harnesses) in [("broca", vec!["broca"]), (RUNNER, vec!["opencode2", "pi"])] {
+        credentials.runner_declarations.insert(
+            runner.into(),
+            super::runners::parse_declaration(&json!({"runner":{
+                "follows_account_choice":true, "harnesses":harnesses
+            }}))
+            .unwrap()
+            .unwrap(),
+        );
+        let serves: serde_json::Map<_, _> = harnesses
+            .into_iter()
+            .map(|name| {
+                (
+                    name.into(),
+                    json!([
+                        {"provider":"openai","models":["a-head"]},
+                        {"provider":alias,"models":["a-head"]}
+                    ]),
+                )
+            })
+            .collect();
+        publish_runner_serves(
+            &mut credentials,
+            runner,
+            &json!({"generation":"picker-alias-fixture", "harnesses":serves}),
+        );
+    }
+    harness.edit_config(|config| {
+        config["runners"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"module":"broca","via_vault":true}));
+    });
+    harness.set_credentials(credentials);
+    harness
+}
+
+#[tokio::test]
+async fn broca_lists_the_metered_alias_with_only_an_api_key() {
+    let harness = api_key_alias_fixture(OPENAI_KEY_ALIAS, false);
+    let reply = query(&harness, "broca").await;
+    assert_eq!(ids(&reply), ["openai-platform/a-head"], "{reply}");
+    let choice = &reply["models"][0];
+    assert_eq!(choice["billing"], "per_token");
+    assert_eq!(choice["pin_only"], true);
+    assert_eq!(
+        choice["variants"],
+        json!(["high", "low", "medium", "xhigh"])
+    );
+    assert_eq!(choice["default_variant"], "high");
+    assert_eq!(choice["service_tiers"], json!(["standard"]));
+}
+
+#[tokio::test]
+async fn api_key_and_sign_in_are_separate_choices_on_broca_and_thalamus() {
+    let harness = api_key_alias_fixture(OPENAI_KEY_ALIAS, true);
+    for (runner, selected) in [
+        ("broca", None),
+        (RUNNER, Some("opencode2")),
+        (RUNNER, Some("pi")),
+    ] {
+        let reply = query_harness(&harness, runner, selected).await;
+        assert_eq!(
+            ids(&reply),
+            ["openai/a-head", "openai-platform/a-head"],
+            "{selected:?}: {reply}"
+        );
+        assert_eq!(reply["models"][0]["billing"], "subscription");
+        assert_eq!(reply["models"][1]["billing"], "per_token");
+    }
+}
+
+#[tokio::test]
+async fn api_key_alias_needs_a_runner_serves_entry() {
+    let harness = api_key_alias_fixture(OPENAI_KEY_ALIAS, true);
+    let reply = query(&harness, NO_TIERS).await;
+    assert_eq!(ids(&reply), ["openai/a-head", "openai/pinned"], "{reply}");
+    assert_eq!(reply["models"][0]["billing"], "subscription");
+}
+
+#[tokio::test]
+async fn borrowed_api_key_alias_marked_as_subscription_stays_hidden() {
+    let alias = "example-coding-plan";
+    let harness = api_key_alias_fixture(alias, true);
+    harness.edit_config(|config| {
+        config["providers"][alias] = json!({"subscription":true});
+    });
+    let reply = query(&harness, "broca").await;
+    assert_eq!(ids(&reply), ["openai/a-head"], "{reply}");
+    assert_eq!(reply["models"][0]["billing"], "subscription");
 }
 
 #[tokio::test]
