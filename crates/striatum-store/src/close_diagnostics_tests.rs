@@ -31,6 +31,11 @@ fn split_store_close_reports_checkpoints_and_handle_drop_order() {
             "release remaining store fields",
         ]
     );
+    let reader = progress.finished[2].to_string();
+    assert!(
+        reader.contains("[archive detach=") && reader.contains(", main close="),
+        "{reader}"
+    );
     assert_eq!(progress.finished[3].checkpoint.unwrap().busy, 0);
     assert_eq!(progress.finished[4].checkpoint.unwrap().busy, 0);
 }

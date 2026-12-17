@@ -2,8 +2,10 @@
 //! rows in the outbox; moving a committed batch never enlists both file writers.
 
 use super::*;
-use rusqlite::{types::Value, OpenFlags};
+use close_diagnostics::ReaderClose;
+use rusqlite::{config::DbConfig, types::Value, OpenFlags};
 use std::path::{Path, PathBuf};
+use std::time::Instant;
 
 mod pair;
 pub(super) use pair::{inspect_files, migrate_split, refuse_moved_rows, state_binding, version};
@@ -166,6 +168,10 @@ impl History {
         let conn =
             Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY).map_err(err)?;
         conn.busy_timeout(WAL_TRUNCATE_WAIT_BOUND).map_err(err)?;
+        // Closing either read-only pager should release handles, not try for
+        // SQLite's last-connection checkpoint. The writers own WAL cleanup.
+        conn.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)
+            .map_err(err)?;
         attach_reader(&conn, &self.attachment).map_err(err)?;
         self.reader = Some(Mutex::new(conn));
         Ok(())
@@ -187,7 +193,28 @@ impl History {
         if let Some(progress) = progress {
             progress.step("close attached history reader");
         }
-        if self.reader.take().is_some() {
+        if let Some(reader) = self.reader.take() {
+            let conn = reader.into_inner().unwrap_or_else(|p| p.into_inner());
+            if let Some(progress) = progress {
+                progress.reader_close(ReaderClose::DetachingArchive);
+            }
+            let started = Instant::now();
+            let detached = detach(&conn);
+            let archive = started.elapsed();
+            if let Some(progress) = progress {
+                progress.reader_close(ReaderClose::ClosingMain { archive });
+            }
+            let started = Instant::now();
+            drop(conn);
+            if let Some(progress) = progress {
+                progress.reader_close(ReaderClose::Closed {
+                    archive,
+                    main: started.elapsed(),
+                });
+            }
+            if let Err(error) = detached {
+                tracing::warn!(%error, "could not detach routing history separately from reader close");
+            }
             if let Some(progress) = progress {
                 progress.step("checkpoint history through history writer");
             }

@@ -1,7 +1,9 @@
 //! Buffered diagnostic counts for retiring a request shape, with durable flushes.
 
 use std::collections::BTreeMap;
+use std::future::poll_fn;
 use std::sync::Mutex;
+use std::task::{Poll, Waker};
 
 use rusqlite::{params, Connection};
 
@@ -13,8 +15,14 @@ type CallDeltas = BTreeMap<CallKey, (u64, i64)>;
 
 #[derive(Default)]
 pub(crate) struct RoutingCallBuffer {
-    pending: Mutex<CallDeltas>,
+    pending: Mutex<PendingCalls>,
     flushing: Mutex<()>,
+}
+
+#[derive(Default)]
+struct PendingCalls {
+    deltas: CallDeltas,
+    worker: Option<Waker>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -73,19 +81,49 @@ impl SqliteRouteStateStore {
         principal: &str,
     ) -> RouteStateResult<()> {
         let mut pending = self.call_counts.pending.lock().map_err(err)?;
+        let worker = if pending.deltas.is_empty() {
+            pending.worker.take()
+        } else {
+            None
+        };
         let delta = pending
+            .deltas
             .entry((method.into(), shape.into(), principal.into()))
             .or_default();
         delta.0 += 1;
         delta.1 = delta.1.max(crate::now_ms());
+        drop(pending);
+        if let Some(worker) = worker {
+            worker.wake();
+        }
         Ok(())
+    }
+
+    /// Wake the single background flusher on the first buffered call. Using
+    /// the buffer lock for registration also catches calls recorded before the
+    /// worker starts waiting.
+    pub async fn wait_for_pending_routing_calls(&self) {
+        poll_fn(|cx| {
+            let mut pending = self
+                .call_counts
+                .pending
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            if pending.deltas.is_empty() {
+                pending.worker = Some(cx.waker().clone());
+                Poll::Pending
+            } else {
+                Poll::Ready(())
+            }
+        })
+        .await
     }
 
     /// Diagnostics are batched off the request path. A crash may lose the
     /// current batch; a failed flush restores it for the next timer tick.
     pub fn flush_routing_calls(&self) -> RouteStateResult<usize> {
         let _flushing = self.call_counts.flushing.lock().map_err(err)?;
-        let deltas = std::mem::take(&mut *self.call_counts.pending.lock().map_err(err)?);
+        let deltas = std::mem::take(&mut self.call_counts.pending.lock().map_err(err)?.deltas);
         if deltas.is_empty() {
             return Ok(0);
         }
@@ -106,7 +144,7 @@ impl SqliteRouteStateStore {
         if let Err(error) = result {
             let mut pending = self.call_counts.pending.lock().map_err(err)?;
             for (key, (calls, last)) in deltas {
-                let delta = pending.entry(key).or_default();
+                let delta = pending.deltas.entry(key).or_default();
                 delta.0 += calls;
                 delta.1 = delta.1.max(last);
             }
@@ -136,6 +174,7 @@ impl SqliteRouteStateStore {
             .pending
             .lock()
             .map_err(err)?
+            .deltas
             .iter()
             .map(
                 |((method, shape, principal), (calls, last_called_at_ms))| RoutingCallCount {

@@ -24,6 +24,14 @@ struct Step {
     elapsed: Duration,
     wal_bytes: Option<u64>,
     checkpoint: Option<Checkpoint>,
+    reader_close: Option<ReaderClose>,
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum ReaderClose {
+    DetachingArchive,
+    ClosingMain { archive: Duration },
+    Closed { archive: Duration, main: Duration },
 }
 
 #[derive(Clone, Copy)]
@@ -45,6 +53,16 @@ impl fmt::Display for Step {
                 " [busy={}, WAL frames={}, backfilled={}]",
                 result.busy, result.wal_frames, result.backfilled_frames
             )?;
+        }
+        match self.reader_close {
+            Some(ReaderClose::DetachingArchive) => write!(f, " [detaching archive]")?,
+            Some(ReaderClose::ClosingMain { archive }) => {
+                write!(f, " [archive detach={archive:?}, closing main]")?;
+            }
+            Some(ReaderClose::Closed { archive, main }) => {
+                write!(f, " [archive detach={archive:?}, main close={main:?}]")?;
+            }
+            None => {}
         }
         Ok(())
     }
@@ -83,6 +101,7 @@ impl StoreCloseProgress {
                     elapsed: Duration::ZERO,
                     wal_bytes: None,
                     checkpoint: None,
+                    reader_close: None,
                 };
                 (now, step)
             });
@@ -100,6 +119,12 @@ impl StoreCloseProgress {
     pub(super) fn checkpoint(&self, result: Checkpoint) {
         if let Some((_, step)) = self.0.lock().unwrap().current.as_mut() {
             step.checkpoint = Some(result);
+        }
+    }
+
+    pub(super) fn reader_close(&self, state: ReaderClose) {
+        if let Some((_, step)) = self.0.lock().unwrap().current.as_mut() {
+            step.reader_close = Some(state);
         }
     }
 

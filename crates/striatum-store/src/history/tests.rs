@@ -776,6 +776,55 @@ fn shutdown_state_checkpoint_replaces_the_serving_busy_handler() {
 }
 
 #[test]
+fn attached_reader_detach_leaves_committed_archive_wal_untouched() {
+    use rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE;
+
+    let scratch = ScratchDir::new("history-reader-detach");
+    let mut store = open(&scratch.path().join("store.db"));
+    let wal = scratch.path().join("history.db-wal");
+    assert_eq!(
+        store
+            .append_quota_readings(&[quota("detaching", NOW - QUOTA_PENDING_MS - 1)])
+            .unwrap(),
+        1
+    );
+    assert_eq!(store.move_history_batch(NOW).unwrap(), 1);
+    let before = std::fs::read(&wal).unwrap();
+    assert!(
+        before.len() > 32,
+        "archive should contain committed WAL frames"
+    );
+
+    let history = store.history.as_mut().unwrap();
+    let reader = history.reader.take().unwrap().into_inner().unwrap();
+    let no_checkpoint = reader.db_config(SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE).unwrap();
+    let count = |conn: &Connection, schema| {
+        conn.query_row(
+            &format!("SELECT count(*) FROM {schema}.quota_reading_log"),
+            [],
+            |row| row.get::<_, i64>(0),
+        )
+    };
+    assert_eq!(count(&reader, "archive").unwrap(), 1);
+    detach(&reader).unwrap();
+    drop(reader);
+    assert_eq!(std::fs::read(wal).unwrap(), before);
+    assert_eq!(
+        history
+            .writer
+            .with_conn(|conn| count(conn, "main"))
+            .unwrap(),
+        1
+    );
+    // The writer is still open, so unchanged frames alone cannot rule out a
+    // close-time attempt to take the exclusive lock for an implicit checkpoint.
+    assert!(
+        no_checkpoint,
+        "the attached reader can try to checkpoint on close"
+    );
+}
+
+#[test]
 fn shutdown_history_checkpoint_uses_the_state_wait_bound() {
     let scratch = ScratchDir::new("history-close-timeout");
     let mut store = open(&scratch.path().join("store.db"));
