@@ -182,7 +182,12 @@ impl DescribeCache {
                     .or_default()
                     .apply(raw, declared, now)
                 {
-                    Ok(()) => true,
+                    Ok(keyless_added) => {
+                        if keyless_added && credentials.runner_declarations.contains_key(module) {
+                            credentials.catalog_rebind_wake.notify_one();
+                        }
+                        true
+                    }
                     Err(error) => {
                         warn_serves_error_once(module, error);
                         false

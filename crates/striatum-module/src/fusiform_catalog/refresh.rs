@@ -1,10 +1,72 @@
-use std::time::Duration;
+use std::{
+    collections::{BTreeSet, HashSet},
+    sync::Arc,
+    time::Duration,
+};
 
 use striatum_store::FusiformCatalogCursor;
 use tokio::time::Instant;
 
-use super::{error, FusiformCatalogError};
-use crate::SharedBrocaCredentials;
+use super::{error, CatalogSnapshot, FusiformCatalogError};
+use crate::{BrocaCredentials, SharedBrocaCredentials};
+
+/// Provider coverage of the published snapshot. Keep the provider index here
+/// so checking a same-version poll does not scan all the catalog's models.
+#[derive(Debug, Default)]
+pub(crate) struct ImportCoverage {
+    pub(super) catalog_providers: BTreeSet<String>,
+    pub(super) applied_providers: HashSet<String>,
+}
+
+pub(super) fn providers_to_import(
+    credentials: &BrocaCredentials,
+    catalog_providers: &BTreeSet<String>,
+) -> HashSet<String> {
+    let mut providers = credentials.mapped_providers();
+    // A fresh store has no rows for an alias to borrow. Resolve against
+    // the incoming catalog so the store can discover the target first.
+    providers.extend(
+        credentials
+            .catalog_resolution_for_providers(catalog_providers)
+            .targets
+            .into_values(),
+    );
+    let now = crate::now_ms() as i64;
+    providers.extend(
+        credentials
+            .runner_serves
+            .iter()
+            .filter(|(module, _)| credentials.runner_declarations.contains_key(*module))
+            .flat_map(|(_, serves)| serves.keyless_providers(now))
+            .filter(|provider| catalog_providers.contains(*provider))
+            .map(str::to_owned),
+    );
+    providers.retain(|provider| catalog_providers.contains(provider));
+    providers
+}
+
+pub(super) fn snapshot_with_new_providers(
+    credentials: Option<&SharedBrocaCredentials>,
+    version: i64,
+) -> Result<Option<Arc<CatalogSnapshot>>, FusiformCatalogError> {
+    let Some(credentials) = credentials else {
+        return Ok(None);
+    };
+    let guard = credentials
+        .lock()
+        .map_err(|_| error("credential cache poisoned"))?;
+    let Some(snapshot) = guard
+        .catalog_snapshot
+        .as_ref()
+        .filter(|s| s.version() == version)
+    else {
+        return Ok(None);
+    };
+    let coverage = &guard.catalog_import_coverage;
+    let providers = providers_to_import(&guard, &coverage.catalog_providers);
+    // Removing access neither deletes catalog rows nor requires a replay.
+    Ok((!providers.is_subset(&coverage.applied_providers)).then(|| Arc::clone(snapshot)))
+}
 
 pub(super) fn needs_catalog_get(
     credentials: Option<&SharedBrocaCredentials>,
