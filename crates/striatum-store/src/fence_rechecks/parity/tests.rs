@@ -111,6 +111,11 @@ impl SqliteRouteStateStore {
                         )?
                         .query_map([table], |row| row.get::<_, String>(0))?
                         .collect::<rusqlite::Result<Vec<_>>>()?;
+                    // A source opened at an older version lacks tables added
+                    // later; it has no rows of theirs to import.
+                    if columns.is_empty() {
+                        continue;
+                    }
                     let mut statement = conn.prepare(&format!(
                         "SELECT {} FROM {table} ORDER BY rowid",
                         columns.join(",")
