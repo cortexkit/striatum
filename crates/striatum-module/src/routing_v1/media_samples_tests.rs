@@ -14,10 +14,13 @@ use sha2::{Digest, Sha256};
 use striatum_core::{route_state_store::RouteStateUpdate, RouteStateStore};
 use subc_protocol::FrameType;
 
-use crate::routing_v1::{
-    conformance_tests::{reserved, Harness, Route},
-    consumers, describe,
-    engines::MEDIA_KINDS,
+use crate::{
+    fusiform_catalog::{media_batch2_tests, media_wave_tests::join_replies},
+    routing_v1::{
+        conformance_tests::{reserved, Harness, Route},
+        consumers, describe,
+        engines::MEDIA_KINDS,
+    },
 };
 
 pub(super) const NOW: i64 = 1_750_000_000_000;
@@ -348,6 +351,120 @@ async fn colliculus_5b_voice_excluded_never_substitutes_dictation() {
         "excluded",
     )
     .await;
+}
+
+const OPENAI_VOICE_CASE: &str = "catalog.get — GPT-Realtime-2.1 audio rates";
+const GEMINI_LIVE_ROUTES: [(&str, &str, &str); 2] = [
+    (
+        "colliculus.gemini_live",
+        "gemini-live-1",
+        "catalog.get — curated Gemini Live 1",
+    ),
+    (
+        "colliculus.gemini_duplex",
+        "gemini-live-duplex-1",
+        "catalog.get — curated Gemini Live Duplex 1",
+    ),
+];
+
+fn gemini_live_fixture() -> Arc<Harness> {
+    let harness = super::super::setup(vec![]);
+    let mut routing: Value = serde_json::from_str(include_str!(
+        "../../fixtures/colliculus-5b/routing-v1-declaration.json"
+    ))
+    .unwrap();
+    let mut media: Value = serde_json::from_str(include_str!(
+        "../../fixtures/colliculus-5b/media-role-describe.json"
+    ))
+    .unwrap();
+    for (consumer, model, _) in GEMINI_LIVE_ROUTES {
+        routing["consumers"].as_array_mut().unwrap().push(json!({
+            "name":consumer,"kind":"realtime","selectors":["callosum"],
+            "ladder":[format!("google/{model}")]
+        }));
+        media["engines"].as_array_mut().unwrap().push(json!({
+            "kind":"realtime","latency_class":"realtime","local":false,
+            "provider":"google","model":model,
+            "formats":["audio/L16;rate=16000;channels=1"],"max_duration_ms":3600000
+        }));
+    }
+    crate::take_operator_warnings();
+    consumers::replace_catalog(&json!([{
+        "module_id":"colliculus","nonce_verified":true,"role_declarations":{
+            "routing/v1":routing,"media-provider/v1":media
+        }
+    }]));
+    let warnings = crate::take_operator_warnings();
+    assert!(warnings.is_empty(), "{warnings:?}");
+    let keys = ["openai", "google"].map(|provider| {
+        let mut key = super::super::key(&format!("opaque-{provider}-media"));
+        key.provider_ids = vec![provider.into()];
+        key
+    });
+    harness.set_credentials(super::super::media_credentials(keys.into()));
+    harness
+}
+
+fn install_gemini_live_catalog(harness: &Harness) {
+    let capture = media_batch2_tests::Capture::read(include_bytes!(
+        "../../fixtures/served-payloads-a09bc6cf.json"
+    ));
+    // The golden records independent requests with the same catalog identity.
+    let replies = std::iter::once(capture.reply(OPENAI_VOICE_CASE))
+        .chain(GEMINI_LIVE_ROUTES.map(|(_, _, case)| capture.reply(case)));
+    harness.credentials().lock().unwrap().catalog_snapshot = Some(join_replies(replies));
+}
+
+async fn select_realtime(route: &Route, consumer: &str, provider: &str, model: &str) -> Value {
+    let (frame, reply) = route
+        .call(
+            "route.select",
+            &json!({
+                "consumer":consumer,"kind":"realtime","requirements":{},"privacy":"remote_allowed"
+            }),
+        )
+        .await;
+    assert_eq!(frame, FrameType::Response, "{consumer}: {reply}");
+    let answer = &reply["result"];
+    assert_eq!(answer["engine"]["provider"], provider);
+    assert_eq!(answer["engine"]["model"], model);
+    assert_eq!(answer["engine"]["module"], "colliculus");
+    answer.clone()
+}
+
+#[tokio::test]
+async fn gemini_live_golden_swap_preserves_colliculus_voice_front_answer() {
+    let _clock = crate::InjectedClock::set(NOW as u64);
+    let harness = gemini_live_fixture();
+    let before = media_batch2_tests::Capture::read(media_batch2_tests::AFTER);
+    harness.credentials().lock().unwrap().catalog_snapshot =
+        Some(join_replies([before.reply(OPENAI_VOICE_CASE)]));
+    let phone = harness.bind(reserved("callosum"), None).await;
+    let mut previous = select_realtime(&phone, VOICE_FRONT, "openai", "gpt-realtime-2.1").await;
+    install_gemini_live_catalog(&harness);
+    let mut current = select_realtime(&phone, VOICE_FRONT, "openai", "gpt-realtime-2.1").await;
+    // The decision identifier belongs to the individual request, not the pick.
+    for answer in [&mut previous, &mut current] {
+        assert!(answer
+            .as_object_mut()
+            .unwrap()
+            .remove("decision_id")
+            .unwrap()
+            .is_string());
+    }
+    assert_eq!(current, previous);
+}
+
+#[tokio::test]
+async fn gemini_live_declared_realtime_ladders_select_without_a_price() {
+    let _clock = crate::InjectedClock::set(NOW as u64);
+    let harness = gemini_live_fixture();
+    install_gemini_live_catalog(&harness);
+    let phone = harness.bind(reserved("callosum"), None).await;
+    for (consumer, model, _) in GEMINI_LIVE_ROUTES {
+        let answer = select_realtime(&phone, consumer, "google", model).await;
+        assert!(answer.get("price").is_none(), "{consumer}: {answer}");
+    }
 }
 
 #[derive(Default)]
