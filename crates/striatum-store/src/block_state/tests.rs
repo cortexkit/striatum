@@ -507,6 +507,11 @@ fn seed_captured_native_parity_fixture(destination: &Rig, now: i64) -> Vec<i64> 
                     .prepare("SELECT name FROM pragma_table_xinfo(?1) WHERE hidden=0 ORDER BY cid")?
                     .query_map([table], |row| row.get::<_, String>(0))?
                     .collect::<rusqlite::Result<Vec<_>>>()?;
+                // The parity source is pinned to schema 96 and has no rows
+                // to copy from tables added by later migrations.
+                if columns.is_empty() {
+                    continue;
+                }
                 columns.insert(0, "rowid".into());
                 let mut statement = conn.prepare(&format!(
                     "SELECT {} FROM {table} ORDER BY rowid",
@@ -2451,6 +2456,13 @@ fn admission_row(
 fn block_rows(conn: &Connection) -> RouteStateResult<Vec<String>> {
     let mut rows = Vec::new();
     for table in BLOCK_TABLES {
+        // The retirement archive and stale-state tests use schemas from
+        // before migration 108. Compare the new tables whenever they exist.
+        if matches!(table, "model_retired_block" | "model_retired_event")
+            && !model_retirement::table_exists(conn, table).map_err(err)?
+        {
+            continue;
+        }
         let mut statement = conn
             .prepare(&format!("SELECT * FROM {table} ORDER BY rowid"))
             .map_err(err)?;
