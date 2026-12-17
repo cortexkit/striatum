@@ -506,6 +506,22 @@ before import (manifest SHA-256
 | `mixed/opencode2.reply.json` | `a0e4a8995527dfbdc2b8bc12ca375bf0d3cb146140a50422e27eb4040a9dbaeb` |
 | `mixed/harness-less.opencode2.reply.json` | `a0e4a8995527dfbdc2b8bc12ca375bf0d3cb146140a50422e27eb4040a9dbaeb` |
 
+## Thalamus paid OpenAI and Anthropic provider serves lists
+
+`thalamus-platform-providers-v1/` copies the supplied README and two
+`role.describe {serves:true}` reply bodies byte for byte from
+`.cortexkit/internal-docs/contract-ref/thalamus-platform-providers-v1/`.
+Thalamus recorded them with synthetic catalog rows. Since the request did
+not select OpenCode 2 or Pi, each reply contains a map of per-harness lists.
+The source `SHA256SUMS` was verified before import (manifest SHA-256
+`c4b96da53944d7e355a1a0114aa690ea4ec02ce64c0bdfd7c67ee37734b7260f`).
+
+| Imported path (relative to `thalamus-platform-providers-v1/`) | SHA-256 |
+| --- | --- |
+| `README.md` | `04d85bd3e152b15748819e7fa6351a0cc0ec491a9fdfed4922c6a5c09e847a6a` |
+| `opencode2.reply.json` | `941fbac1b7d44e303ee4ebfbf654ef03502ed8225febc6e70d22f843c924024f` |
+| `pi.reply.json` | `4306157109ffe19d5e4cbf212fdb2637abbbafcdf0bc5d10358fd567bc1324ca` |
+
 ## Thalamus OpenCode Go model retirement
 
 `thalamus-model-retired-v1/` copies the supplied README and `route.account_observe`

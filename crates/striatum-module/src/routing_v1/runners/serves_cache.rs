@@ -170,3 +170,5 @@ mod thalamus_antigravity_tests;
 mod thalamus_antigravity_v2_tests;
 #[cfg(test)]
 mod thalamus_google_platform_tests;
+#[cfg(test)]
+mod thalamus_platform_providers_tests;
