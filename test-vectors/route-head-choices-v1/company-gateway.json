@@ -1,0 +1,1 @@
+{"reply":{"result":{"catalog_version":"41","models":[{"billing":"per_token","model":"claude","pin_only":true,"provider":"anthropic-gw-acme","service_tiers":["standard"],"variants":[]}],"runner_module":"thalamus-like"}},"request":{"method":"route.head_choices","params":{"harness":"claude-code","runner_module":"thalamus-like"}}}

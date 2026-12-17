@@ -827,7 +827,7 @@ async fn reachability_uses_declared_lists() {
 }
 
 #[tokio::test]
-async fn head_choices_hide_api_key_pool_aliases_on_every_runner() {
+async fn head_choices_hide_api_key_aliases_omitted_from_runner_serves_lists() {
     let (harness, mut credentials) = fixture();
     let facts = harness.store().get_facts().unwrap();
     let mut rows = credentials.listed_credentials().to_vec();
@@ -1377,11 +1377,28 @@ async fn serving_bytes_match_tagged_vectors() {
     let route = harness.bind(reserved("occipital"), None).await;
     let broca_harness = broca_catalog_fixture(false, true);
     let broca_route = broca_harness.bind(reserved("occipital"), None).await;
+    let alias_only_harness = api_key_alias_fixture(OPENAI_KEY_ALIAS, false);
+    let alias_only_route = alias_only_harness.bind(reserved("occipital"), None).await;
+    let alias_and_sign_in_harness = api_key_alias_fixture(OPENAI_KEY_ALIAS, true);
+    let alias_and_sign_in_route = alias_and_sign_in_harness
+        .bind(reserved("occipital"), None)
+        .await;
+    let gateway_harness = super::gateway_tests::fixture();
+    let gateway_route = gateway_harness.bind(reserved("occipital"), None).await;
     let directory = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../test-vectors/route-head-choices-v1");
-    let update = std::env::var_os("UPDATE_ROUTE_HEAD_CHOICES_VECTORS").is_some();
+    let output = std::env::var_os("UPDATE_ROUTE_HEAD_CHOICES_VECTORS").map(|path| {
+        if path == "1" {
+            directory.clone()
+        } else {
+            std::path::PathBuf::from(path)
+        }
+    });
+    if let Some(output) = &output {
+        std::fs::create_dir_all(output).unwrap();
+    }
     let mut sums = String::new();
-    for (name, runner, selected_harness) in [
+    let existing = [
         ("with-tiers.json", RUNNER, None),
         ("without-tiers.json", NO_TIERS, None),
         ("policy-excluded.json", "policy-runner", None),
@@ -1401,21 +1418,38 @@ async fn serving_bytes_match_tagged_vectors() {
         ),
         ("harness-unavailable.json", harness_runner, Some("pi")),
         ("broca-live-catalog.json", "broca", None),
-    ] {
-        let mut request = json!({"method":"route.head_choices","params":{"runner_module":runner}});
-        if let Some(selected_harness) = selected_harness {
-            request["params"]["harness"] = json!(selected_harness);
-        }
-        let selected_route = if runner == "broca" {
+    ];
+    let alias_samples = [
+        ("api-key-alias-only.json", "broca", None, &alias_only_route),
+        (
+            "api-key-alias-and-sign-in.json",
+            RUNNER,
+            Some("opencode2"),
+            &alias_and_sign_in_route,
+        ),
+        (
+            "company-gateway.json",
+            super::gateway_tests::RUNNER,
+            Some("claude-code"),
+            &gateway_route,
+        ),
+    ];
+    let cases = existing.into_iter().map(|(name, runner, selected)| {
+        let route = if runner == "broca" {
             &broca_route
         } else {
             &route
         };
+        (name, runner, selected, route)
+    });
+    for (name, runner, selected_harness, selected_route) in cases.chain(alias_samples) {
+        let request =
+            json!({"method":"route.head_choices","params":picker_params(runner, selected_harness)});
         let (ty, bytes) = selected_route
             .call_raw("route.head_choices", &request["params"])
             .await;
         let body: Value = serde_json::from_slice(&bytes).unwrap();
-        let bytes = if selected_harness == Some("pi") {
+        let bytes = if name == "harness-unavailable.json" {
             assert_eq!(ty, FrameType::Error, "{body}");
             assert_eq!(body["code"], "no_route", "{name}");
             assert_eq!(body["detail"]["reason"], "harness_unavailable", "{name}");
@@ -1432,7 +1466,7 @@ async fn serving_bytes_match_tagged_vectors() {
             if ["missing", non_starting_runner].contains(&runner) {
                 assert_eq!(body["result"]["models"], json!([]), "{name}");
             }
-            if runner == "broca" {
+            if name == "broca-live-catalog.json" {
                 let models = body["result"]["models"].as_array().unwrap();
                 assert_eq!(models.len(), 25, "{body}");
                 assert!(models.iter().any(|model| model["pin_only"] == true));
@@ -1443,11 +1477,11 @@ async fn serving_bytes_match_tagged_vectors() {
                     .iter()
                     .any(|tier| tier == "fast")));
             }
-            match selected_harness {
-                Some("claude-code") => {
+            match name {
+                "harness-narrowed.json" => {
                     assert_eq!(ids(&body["result"]), vec!["anthropic/claude"], "{name}");
                 }
-                Some("opencode2") => {
+                "harness-runner-wide.json" => {
                     assert_eq!(
                         ids(&body["result"]),
                         vec!["anthropic/claude", "openai/a-head", "openai/pinned"],
@@ -1463,18 +1497,25 @@ async fn serving_bytes_match_tagged_vectors() {
             let bytes = std::fs::read(directory.join(historical)).unwrap();
             sums.push_str(&format!("{:x}  {historical}\n", Sha256::digest(bytes)));
         }
-        let path = directory.join(name);
-        if update {
-            std::fs::write(&path, &bytes).unwrap();
+        if let Some(output) = &output {
+            std::fs::write(output.join(name), &bytes).unwrap();
+        } else {
+            assert_eq!(
+                std::fs::read(directory.join(name)).unwrap(),
+                bytes,
+                "{name}"
+            );
         }
-        assert_eq!(std::fs::read(path).unwrap(), bytes, "{name}");
         sums.push_str(&format!("{:x}  {name}\n", Sha256::digest(&bytes)));
     }
-    let path = directory.join("SHA256SUMS");
-    if update {
-        std::fs::write(&path, &sums).unwrap();
+    if let Some(output) = &output {
+        std::fs::write(output.join("SHA256SUMS"), &sums).unwrap();
+    } else {
+        assert_eq!(
+            std::fs::read_to_string(directory.join("SHA256SUMS")).unwrap(),
+            sums
+        );
     }
-    assert_eq!(std::fs::read_to_string(path).unwrap(), sums);
 
     let no_login_facts = broca_catalog_fixture(false, false);
     let mut control = query(&no_login_facts, "broca").await;
