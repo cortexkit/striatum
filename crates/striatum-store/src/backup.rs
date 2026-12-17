@@ -172,6 +172,8 @@ pub const BACKUP_REQUIRED_TABLES: &[(&str, &str)] = &[
         "durable selection replies, decision lineage and continuation reservations",
     ),
     ("block", "refusal evidence, retry clocks, partial route recovery, classification and source tombstones; losing them repeats refused requests or admits duplicate probes"),
+    ("model_retired_block", "restoring it empty reopens retired routes the catalog has not withdrawn yet"),
+    ("model_retired_event", "first observation receipts; restoring them empty lets a replay act again, including recreating a cleared retirement block"),
     ("probe_authorization", "links an admitted probe to the exact refusal evidence its success may heal"),
     ("retirement_tombstone", "all retired refusal generations; restoring them empty can re-arm delayed evidence"),
     ("success_proof", "scoped success proofs required to recover whole-account quota without erasing another pool"),

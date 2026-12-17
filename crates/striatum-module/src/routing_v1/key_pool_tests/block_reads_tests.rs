@@ -277,9 +277,9 @@ async fn request_paths_read_no_block_table_outside_the_writer() {
         .account_transaction(|tx| tx.active_fences(POOL))
         .unwrap();
     let seen = trace.take();
-    // The active_fences(POOL) calibration loads all seven native record sets,
-    // one statement each. Every statement must be on the writer connection.
-    assert_eq!((seen.reader.len(), seen.writer.len()), (0, 7), "{seen:#?}");
+    // The active_fences(POOL) calibration loads the nine tables feeding the
+    // in-memory block state, one statement each on the writer connection.
+    assert_eq!((seen.reader.len(), seen.writer.len()), (0, 9), "{seen:#?}");
     assert_eq!(
         (
             seen.triggers.len(),
@@ -322,6 +322,8 @@ async fn request_paths_read_no_block_table_outside_the_writer() {
             ("provider_cooldown_state".into(), 1),
             ("model_route_state".into(), 1),
             ("account_eligibility".into(), 1),
+            ("model_retired_block".into(), 1),
+            ("model_retired_event".into(), 1),
         ]),
         "the calibration sees exactly one writer statement per native record set"
     );
