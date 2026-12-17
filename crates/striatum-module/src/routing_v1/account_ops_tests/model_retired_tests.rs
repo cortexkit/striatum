@@ -1,10 +1,21 @@
 use super::super::account_classes_tests::{
     account_fact, backoff_fixture, catalog_fact, chosen_account, OWNER, RUNNER,
 };
+use super::super::conformance_tests::publish_fixture_models;
 use super::*;
+use cortexkit_claustrum_client::{ListedCredential, ScopedCredentialListing};
 use striatum_core::RouteStateStore;
 
 const RECORDED: &str = include_str!("../../../fixtures/broca-model-retired-prepin/examples.jsonl");
+const THALAMUS_PARAMS: &[u8] =
+    include_bytes!("../../../fixtures/thalamus-model-retired-v1/account-observe.json");
+const THALAMUS: &str = "thalamus-harness";
+const THALAMUS_PRINCIPAL: &str = "reserved:thalamus-harness";
+const GO_PROVIDER: &str = "opencode-go";
+const GO_MODEL: &str = "fixture-retired-model";
+const GO_KEY: &str = "apikey:opencode-go";
+const REPORTED_ADMISSION: &str = "d8db12b8-55e4-88e1-85b1-a7dbb073b557";
+const LATER_ADMISSION: &str = "later-admission";
 
 #[tokio::test]
 async fn bound_model_retired_report_stops_placing_the_route() {
@@ -162,6 +173,188 @@ fn retirement_findings(harness: &Harness) -> Vec<Value> {
         .filter(|finding| finding["check"] == "model_retired_reported")
         .cloned()
         .collect()
+}
+
+async fn thalamus_retirement_fixture() -> (Arc<Harness>, Route, Route) {
+    let (harness, mut credentials) = setup(GO_PROVIDER, false);
+    let mut fact = account_fact(GO_PROVIDER);
+    fact.model_id = GO_MODEL.into();
+    fact.auth_methods = Some(vec!["apikey".into()]);
+    let facts = [fact];
+    harness.install_facts(&facts);
+    catalog_fact(&harness, &facts[0]);
+    credentials.apply_listing(
+        &ScopedCredentialListing {
+            view: "fixture-go-key".into(),
+            credentials: vec![ListedCredential {
+                id: GO_KEY.into(),
+                account_id: Some("fixture-go-account".into()),
+                state: "active".into(),
+                categories: vec!["llm-provider".into()],
+                provider_ids: vec![GO_PROVIDER.into()],
+                serves: vec![GO_PROVIDER.into()],
+                credential_type: "apikey".into(),
+                auth_method: Some("apikey".into()),
+                ..Default::default()
+            }],
+            ..Default::default()
+        },
+        NOW,
+    );
+    credentials.refresh_serving_methods(&Default::default(), &facts, NOW as i64, &[]);
+    credentials.publish_billing_catalog(
+        crate::fusiform_catalog::PlaneCatalog::ordinary_test_catalog(&facts),
+    );
+    publish_fixture_models(&mut credentials, THALAMUS, &facts, true);
+    harness.set_credentials(credentials);
+    harness.edit_config(|config| config["runners"] = json!([{"module":THALAMUS,"via_vault":true}]));
+    let runner = harness.bind(reserved(THALAMUS), None).await;
+    let consumer = harness.bind(reserved(OWNER), None).await;
+    (harness, runner, consumer)
+}
+
+fn thalamus_retirement_pin() -> Value {
+    json!({"consumer":"mason","requirements":{"iq":30,"eq":0},"pin":format!("{GO_PROVIDER}/{GO_MODEL}")})
+}
+
+fn thalamus_retirement_admission(id: &str) -> Value {
+    json!({"provider":GO_PROVIDER,"model":GO_MODEL,"admission_id":id,"conversation_key":id})
+}
+
+async fn open_thalamus_retirement_admissions(runner: &Route) {
+    for id in [REPORTED_ADMISSION, LATER_ADMISSION] {
+        let reply = runner
+            .call("route.account_for", &thalamus_retirement_admission(id))
+            .await;
+        let admitted = response(&reply);
+        assert_eq!(admitted["account"]["credential_id"], GO_KEY, "{admitted}");
+    }
+}
+
+fn thalamus_admission_is_open(harness: &Harness, id: &str) -> bool {
+    crate::account_state::snapshot(harness.store())
+        .unwrap()
+        .admissions
+        .open_admission(THALAMUS_PRINCIPAL, id)
+        .is_some()
+}
+
+async fn replay_thalamus_retirement(runner: &Route) -> Value {
+    let (kind, body) = runner
+        .call_raw_params("route.account_observe", THALAMUS_PARAMS)
+        .await;
+    let reply = (kind, serde_json::from_slice(&body).unwrap());
+    response(&reply)["observation"].clone()
+}
+
+#[tokio::test]
+async fn thalamus_model_retired_recording_binds_and_blocks_once() {
+    let _clock = crate::InjectedClock::set(NOW);
+    let (harness, runner, consumer) = thalamus_retirement_fixture().await;
+    let pin = thalamus_retirement_pin();
+    response(&consumer.call("route.select", &pin).await);
+    open_thalamus_retirement_admissions(&runner).await;
+    assert!(thalamus_admission_is_open(&harness, REPORTED_ADMISSION));
+    assert!(thalamus_admission_is_open(&harness, LATER_ADMISSION));
+
+    let first = replay_thalamus_retirement(&runner).await;
+    let id = first["id"].as_str().filter(|id| !id.is_empty()).unwrap();
+    assert_eq!(first["bound"], true, "{first}");
+    assert_eq!(first["duplicate"], false, "{first}");
+    let effects = first["effects"].as_array().unwrap();
+    assert_eq!(effects.len(), 1, "{first}");
+    // The v1 reply lists effects as strings, including structured effects
+    // carried as JSON text.
+    let effect: Value = serde_json::from_str(effects[0].as_str().unwrap()).unwrap();
+    assert_eq!(
+        effect,
+        json!({"effect":"deprecated_upstream","provider":GO_PROVIDER,"model":GO_MODEL})
+    );
+    assert!(thalamus_admission_is_open(&harness, LATER_ADMISSION));
+    assert_retired_pin(&consumer.call("route.select", &pin).await);
+    let denied = runner
+        .call(
+            "route.account_for",
+            &thalamus_retirement_admission("after-retirement"),
+        )
+        .await;
+    assert_eq!(denied.0, FrameType::Error, "{}", denied.1);
+    assert_eq!(
+        denied.1["detail"]["reason"], "deprecated_upstream",
+        "{}",
+        denied.1
+    );
+
+    let findings = retirement_findings(&harness);
+    assert_eq!(findings.len(), 1, "{findings:?}");
+    let duplicate = replay_thalamus_retirement(&runner).await;
+    assert_eq!(
+        duplicate,
+        json!({"id":id,"bound":true,"duplicate":true,"effects":[]})
+    );
+    assert_eq!(retirement_findings(&harness), findings);
+}
+
+#[tokio::test]
+async fn thalamus_model_retired_recording_cannot_bind_to_the_later_admission() {
+    let _clock = crate::InjectedClock::set(NOW);
+    let (harness, runner, consumer) = thalamus_retirement_fixture().await;
+    open_thalamus_retirement_admissions(&runner).await;
+    let started = runner
+        .call(
+            "route.account_observe",
+            &json!({"kind":"admission_started","event_id":"start-reported-admission",
+                "admission_id":REPORTED_ADMISSION,"run_id":"fixture-run"}),
+        )
+        .await;
+    assert_eq!(response(&started)["observation"]["bound"], true);
+    let finished = runner
+        .call(
+            "route.account_observe",
+            &json!({"kind":"run_finished","event_id":"finish-reported-admission",
+                "admission_id":REPORTED_ADMISSION,"run_id":"fixture-run"}),
+        )
+        .await;
+    assert_eq!(response(&finished)["observation"]["bound"], true);
+    assert!(!thalamus_admission_is_open(&harness, REPORTED_ADMISSION));
+    // The later admission is for the same route and account, but is not the
+    // admission named by the report. It must not be used as a fallback.
+    assert!(thalamus_admission_is_open(&harness, LATER_ADMISSION));
+
+    let unbound = replay_thalamus_retirement(&runner).await;
+    let id = unbound["id"].as_str().filter(|id| !id.is_empty()).unwrap();
+    assert_eq!(
+        unbound,
+        json!({"id":id,"bound":false,"duplicate":false,"effects":[]})
+    );
+    assert!(retirement_findings(&harness).is_empty());
+    response(
+        &consumer
+            .call("route.select", &thalamus_retirement_pin())
+            .await,
+    );
+    let next = runner
+        .call(
+            "route.account_for",
+            &thalamus_retirement_admission("after-unbound-report"),
+        )
+        .await;
+    assert_eq!(response(&next)["account"]["credential_id"], GO_KEY);
+}
+
+#[tokio::test]
+async fn thalamus_model_retired_reader_capabilities_are_advertised() {
+    let harness = Harness::new("thalamus-model-retired-describe");
+    let runner = harness.bind(reserved(THALAMUS), None).await;
+    let reply = runner.call("role.describe", &json!({})).await;
+    let description = response(&reply);
+    let capabilities = description["capabilities"].as_array().unwrap();
+    for required in ["observe_model_retired", "observe_backoff"] {
+        assert!(
+            capabilities.contains(&json!(required)),
+            "missing {required}: {description}"
+        );
+    }
 }
 
 fn report(admission: &str, event: &str) -> Value {

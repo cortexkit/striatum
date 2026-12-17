@@ -487,6 +487,22 @@ OpenCode 2 replies are byte-identical.
 | `thalamus-serves-google-platform-v1/harness-less.opencode2.reply.json` | `ce1d73066525c2c885263211244c91bf17ed4efa0f3778fdec87d2ad7bc4a967` |
 | `thalamus-serves-google-platform-v1/opencode2.reply.json` | `ce1d73066525c2c885263211244c91bf17ed4efa0f3778fdec87d2ad7bc4a967` |
 
+## Thalamus OpenCode Go model retirement
+
+`thalamus-model-retired-v1/` copies the supplied README and `route.account_observe`
+params byte for byte from
+`.cortexkit/internal-docs/contract-ref/thalamus-model-retired-v1/`. Thalamus
+recorded the params at commit `a7c056443c9e5495629ee5004d94397297154005`
+after accepting a retirement report for the earlier of two held admissions.
+The runner-side samples are not routing inputs. All ten source files matched
+the supplied `SHA256SUMS` before import (manifest SHA-256
+`22bb1668d72e451cefb11f256c657844336e6f326ae86f45b02c78d45e15a82f`).
+
+| Imported path | SHA-256 |
+| --- | --- |
+| `thalamus-model-retired-v1/README.md` | `2b7fbfc5c2fc3b8dd59016e18f0b250dd4de1afd9ebca7d3120296ba3898591c` |
+| `thalamus-model-retired-v1/account-observe.json` | `c6b2e80e3fa589e67e3895156b1736e58433f6c564880dedbb809c2d50209769` |
+
 ## Broca runner serves lists
 
 `broca-runner-serves-1126/` copies the supplied Broca HELLO slot and
