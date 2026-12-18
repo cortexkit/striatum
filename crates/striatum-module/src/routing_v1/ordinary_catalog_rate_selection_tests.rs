@@ -95,3 +95,81 @@ async fn cached_image_rate_golden_preserves_openai_media_picks_and_prices() {
     })
     .await;
 }
+
+const STANDBY_GOLDEN: &[u8] = include_bytes!("../../fixtures/served-payloads-813d6a59.json");
+const GPT_LIVE: &str = "gpt-live-1.2";
+const STANDBY: &str = "rate.standby.per_second";
+
+/// The paused-inference price on GPT-Live-1.2 is read as media rate metadata
+/// and leaves the call engine pick and its unpriced answer as they were.
+#[tokio::test]
+async fn gpt_live_standby_rate_stays_out_of_routing_prices() {
+    advertised_media(async {
+        let _clock = crate::InjectedClock::set(super::samples::NOW as u64);
+        let harness = Harness::new("gpt-live-standby-rate");
+        crate::routing_v1::consumers::replace_catalog(&json!([
+            {"module_id":"colliculus","nonce_verified":true,"role_declarations":{
+                "routing/v1":{"consumers":[
+                    {"name":VOICE,"kind":"realtime","selectors":["callosum"],
+                        "ladder":[format!("openai/{GPT_LIVE}")]}
+                ]},
+                "media-provider/v1":{"engines":[
+                    {"kind":"realtime","provider":"openai","model":GPT_LIVE,"local":false,
+                        "formats":["audio/L16;rate=16000;channels=1"],"latency_class":"realtime"}
+                ]}
+            }}
+        ]));
+        let mut credential = key("fixture-openai-media");
+        credential.provider_ids = vec!["openai".into()];
+        harness.set_credentials(media_credentials(vec![credential]));
+        let voice = harness.bind(reserved("callosum"), None).await;
+
+        // The golden case asks for rate facts only, which routing would retain
+        // unapplied, so the row gets the presence and type a full read carries.
+        let mut with: serde_json::Value = serde_json::from_slice(
+            Capture::read(STANDBY_GOLDEN).reply("catalog.get — GPT-Live-1.2 sourced standby rate"),
+        )
+        .unwrap();
+        let route = format!("openai/{GPT_LIVE}");
+        let row = with["models"][&route].as_object_mut().unwrap();
+        row.insert("existence".into(), json!("present"));
+        row.insert("model.type".into(), json!("realtime"));
+        let with_standby = serde_json::to_vec(&with).unwrap();
+        let mut without = with.clone();
+        assert!(without["models"][&route]
+            .as_object_mut()
+            .unwrap()
+            .remove(STANDBY)
+            .is_some());
+        let without_standby = serde_json::to_vec(&without).unwrap();
+
+        let request = json!({"consumer":VOICE,"kind":"realtime","privacy":"remote_allowed",
+            "requirements":{}});
+        let mut answers = Vec::new();
+        for (reply, has_standby) in [(&without_standby, false), (&with_standby, true)] {
+            let snapshot = decode_catalog_get(reply).unwrap();
+            let rates = snapshot.media_rates(&route).unwrap();
+            assert_eq!(rates.contains_key(STANDBY), has_standby);
+            if has_standby {
+                assert_eq!(rates[STANDBY].state.as_deref(), Some("priced"));
+                assert!(rates[STANDBY].unit_price.is_some_and(|price| price > 0.0));
+                assert_eq!(rates[STANDBY].per, Some(60));
+            }
+            harness.credentials().lock().unwrap().catalog_snapshot = Some(snapshot);
+            let mut answer = select(&voice, &request).await;
+            assert_eq!(answer["engine"]["provider"], "openai");
+            assert_eq!(answer["engine"]["model"], GPT_LIVE);
+            // Realtime selection meters no media charge, so a new rate can't price it.
+            assert!(answer.get("price").is_none(), "{answer}");
+            assert!(answer
+                .as_object_mut()
+                .unwrap()
+                .remove("decision_id")
+                .unwrap()
+                .is_string());
+            answers.push(answer);
+        }
+        assert_eq!(answers[0], answers[1], "selection changed for {route}");
+    })
+    .await;
+}

@@ -322,6 +322,19 @@ The capture includes the GPT-5.6 Luna ChatGPT context override (872,000) and
 the Antigravity Gemini 4 Neon alias override (524,288), but no 500,000 context
 reply.
 
+## Fusiform standby rate and seed refresh
+
+| Imported path | Source | SHA-256 |
+| --- | --- | --- |
+| `served-payloads-813d6a59.json` | Fusiform `813d6a59`, `crates/fusiform-module/fixtures/served-payloads.json` | `15386edd413c8e05845a53d4f873c09325390f983d41a032e69cbbdd2f99814f` |
+
+The capture adds `rate.standby.per_second` on `openai/gpt-live-1.2` (a live
+session's price while inference is paused) and refreshes the models.dev seed.
+`standby_rate_golden_reader_matrix` reads every routing method in it, and
+`gpt_live_standby_rate_stays_out_of_routing_prices` checks that the new key
+is carried as media rate metadata without changing the audio rate routing
+prices realtime engines by.
+
 ## Fusiform media wave 1
 
 `fusiform-media-wave1/` copies the four supplied `catalog.get` replies and
