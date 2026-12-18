@@ -225,8 +225,79 @@ pub(super) fn account_status(
         now_ms: super::now_ms() as i64,
         classes: None,
     };
+    let seats = deps
+        .broca_credentials
+        .lock()
+        .map(|credentials| std::sync::Arc::clone(&credentials.seat_accounts))
+        .unwrap_or_default();
+    let Some(keys) = seats.workspace_seats(&request.account_id) else {
+        return account_key_status(params, &request.provider, &request.account_id, &ctx, deps);
+    };
+    // A runner asks about the vault's workspace id. Each seat is its own
+    // account, so the workspace is limited only while every seat is: an
+    // available seat answers for it, and otherwise the seat that resets first.
+    let mut answers = Vec::new();
+    for key in keys {
+        let mut seat_params = params.clone();
+        seat_params["account_id"] = json!(key);
+        answers.push(account_key_status(
+            &seat_params,
+            &request.provider,
+            key,
+            &ctx,
+            deps,
+        )?);
+    }
+    let state = |answer: &Value| {
+        answer["limit_state"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned()
+    };
+    let mut chosen = answers
+        .iter()
+        .find(|answer| state(answer) == "available")
+        .or_else(|| {
+            answers
+                .iter()
+                .all(|answer| state(answer) == "limited")
+                .then(|| {
+                    answers
+                        .iter()
+                        .min_by_key(|answer| answer["reset_at_ms"].as_i64().unwrap_or(i64::MAX))
+                })
+                .flatten()
+        })
+        .or_else(|| answers.iter().find(|answer| state(answer) == "unknown"))
+        .or(answers.first())
+        .cloned()
+        .unwrap_or_default();
+    let marked: Vec<Value> = answers
+        .iter()
+        .flat_map(|answer| {
+            answer["credentials"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default()
+        })
+        .collect();
+    if !marked.is_empty() {
+        chosen["credentials"] = json!(marked);
+    }
+    chosen["account_id"] = json!(request.account_id);
+    Ok(chosen)
+}
+
+/// `route.account_status` for one routing account key.
+fn account_key_status(
+    params: &Value,
+    provider: &str,
+    account_id: &str,
+    ctx: &crate::account_selection::Ctx<'_>,
+    deps: &Deps<'_>,
+) -> Result<Value, Refusal> {
     let crate::account_selection::OpReply::Result(mut answer) =
-        crate::account_selection::status::account_status(params, &ctx)
+        crate::account_selection::status::account_status(params, ctx)
     else {
         return Err(provider_refusal(
             "internal_error",
@@ -258,8 +329,8 @@ pub(super) fn account_status(
     if let Ok(credentials) = deps.broca_credentials.lock() {
         let quota = ctx.accounts.and_then(|state| state.lock().ok());
         let marked = credentials.credential_conditions(
-            &crate::account_selection::normalize(&request.provider),
-            &request.account_id,
+            &crate::account_selection::normalize(provider),
+            account_id,
             quota.as_deref(),
         );
         if !marked.is_empty() {

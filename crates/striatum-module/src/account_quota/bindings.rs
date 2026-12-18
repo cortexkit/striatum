@@ -177,6 +177,7 @@ pub(crate) fn stage_new_bindings(
         &roster,
         &listing,
         &state.credential_orgs,
+        &state.seat_accounts,
         &state.identity_aliases,
     )?;
     state.credential_identities = credential_identities(&effective);
@@ -186,6 +187,10 @@ pub(crate) fn stage_new_bindings(
 }
 
 pub(super) fn restore_bindings(state: &mut AccountQuotaState, listing: ScopedCredentialListing) {
+    // The boot listing keeps the vault's own ids and persons; derive the same
+    // seat keys the live listing produced before this restart.
+    let (listing, seats) = crate::seat_accounts::derive(&listing);
+    state.seat_accounts = seats;
     let effective = effective_listing(&listing, |row| {
         bound_account(state.roster.as_ref(), &row.id).map(str::to_owned)
     });

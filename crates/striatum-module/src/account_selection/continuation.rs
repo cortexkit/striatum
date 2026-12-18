@@ -167,6 +167,21 @@ pub(crate) fn continue_account_with_call(
             ));
         }
     }
+    // A runner reports the vault's workspace id with the seat's credential;
+    // routing's admission names that seat's own key.
+    let seated;
+    let request = match ctx.classes.as_ref().map(|c| &c.credentials.seat_accounts) {
+        Some(seats) if !seats.is_empty() => {
+            let mut copy = request.clone();
+            copy.exhausted.account = seats.incoming_one(
+                &request.exhausted.account,
+                Some(&request.exhausted.credential_id),
+            );
+            seated = copy;
+            &seated
+        }
+        _ => request,
+    };
     let selection = ctx
         .store
         .v1_decision(&request.previous_decision_id)

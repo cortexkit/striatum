@@ -141,7 +141,8 @@ impl LiveQuota {
     /// Both event bodies and full replies commit their reading log and account
     /// poll together. The periodically flushed quota cache is only a boot bridge.
     fn commit_body(&self, body: &[u8], incremental: bool) -> Result<CommittedQuota, String> {
-        let envelope: Value = serde_json::from_slice(body).map_err(|e| e.to_string())?;
+        let mut envelope: Value = serde_json::from_slice(body).map_err(|e| e.to_string())?;
+        self.place_seat_readings(&mut envelope)?;
         let windows = crate::quota_consumer::decode_usage_result(&envelope["result"])
             .map_err(|e| e.to_string())?;
         let updated = incremental
@@ -171,6 +172,7 @@ impl LiveQuota {
                 credential_identities: accounts.credential_identities.clone(),
                 roster: accounts.roster.clone(),
                 binding_listing: accounts.binding_listing.clone(),
+                seat_accounts: accounts.seat_accounts.clone(),
                 credential_orgs: accounts.credential_orgs.clone(),
                 catalog_providers: accounts.catalog_providers.clone(),
                 ..Default::default()
@@ -284,6 +286,34 @@ impl LiveQuota {
         // Publish on the consumer task, not in the detached blocking job. A
         // clean shutdown aborts delivery before taking its final cache snapshot.
         self.publish(committed)
+    }
+
+    /// Key every reading by routing's account for its sign-in before the
+    /// inventory, cache, history and account readings see it, so a split
+    /// workspace's seats each keep their own reading everywhere.
+    fn place_seat_readings(&self, envelope: &mut Value) -> Result<(), String> {
+        let seats = self
+            .accounts
+            .lock()
+            .map_err(|_| "account cache poisoned")?
+            .seat_accounts
+            .clone();
+        let now_ms = crate::now_ms();
+        if let Some(rows) = envelope.get_mut("result").and_then(Value::as_array_mut) {
+            rows.retain_mut(|row| seats.place_reading(row, now_ms));
+        }
+        Ok(())
+    }
+
+    /// The incremental-notice form of `place_seat_readings`; `None` drops it.
+    fn place_seat_reading(&self, mut body: Value) -> Result<Option<Value>, String> {
+        let keep = self
+            .accounts
+            .lock()
+            .map_err(|_| "account cache poisoned")?
+            .seat_accounts
+            .place_reading(&mut body, crate::now_ms());
+        Ok(keep.then_some(body))
     }
 
     #[cfg(test)]
@@ -785,8 +815,10 @@ async fn consume_one<C: StreamCursor, S: SampleSource>(
                     live.store_body(body, false).await?;
                     state.owe_snapshot = false;
                 }
-                if !live.covered_by_snapshot(&body, recovery)? {
-                    live.store_body(live.sample_body(body)?, true).await?;
+                if let Some(body) = live.place_seat_reading(body)? {
+                    if !live.covered_by_snapshot(&body, recovery)? {
+                        live.store_body(live.sample_body(body)?, true).await?;
+                    }
                 }
                 state.commit(sample);
             }

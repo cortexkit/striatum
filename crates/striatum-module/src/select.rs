@@ -812,6 +812,18 @@ pub(super) async fn handle_legacy_request(
         if let Some(call) = call {
             call.finish();
         }
+        // A seat key stays inside routing; send the vault's own account id.
+        let mut reply = reply;
+        if let Ok(credentials) = broca_credentials.lock() {
+            match &mut reply {
+                account_selection::OpReply::Result(value)
+                | account_selection::OpReply::Error {
+                    detail: Some(value),
+                    ..
+                } => credentials.seat_accounts.to_wire(value),
+                _ => {}
+            }
+        }
         if envelope.method == account_selection::ACCOUNT_FOR_OP && params.get("caller").is_some() {
             if let account_selection::OpReply::Error {
                 code,

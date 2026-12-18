@@ -242,6 +242,22 @@ pub(super) fn record_observation(
     roster_digests: &BTreeMap<String, ProviderRosterFacts>,
 ) -> RouteStateResult<OpReply> {
     let now = ctx.now_ms;
+    // A runner reports the vault's workspace id; with the seat's credential it
+    // names routing's key for that seat.
+    let seated;
+    let parsed = match (
+        ctx.classes.as_ref().map(|c| &c.credentials.seat_accounts),
+        &parsed.served_account_id,
+    ) {
+        (Some(seats), Some(served)) if seats.workspace_seats(served).is_some() => {
+            let mut copy = parsed.clone();
+            copy.served_account_id =
+                Some(seats.incoming_one(served, parsed.credential_id.as_deref()));
+            seated = copy;
+            &seated
+        }
+        _ => parsed,
+    };
     let runner = normalize(&parsed.caller.runner);
     let existing = if fresh_event {
         None
@@ -304,7 +320,13 @@ pub(super) fn record_observation(
                         .listed_credentials()
                         .iter()
                         .filter(|row| {
-                            parsed.served_account_id.as_deref() == Some(classes.account_id(row))
+                            parsed.served_account_id.as_deref().is_some_and(|served| {
+                                classes.credentials.seat_accounts.names(
+                                    served,
+                                    parsed.credential_id.as_deref(),
+                                    classes.account_id(row),
+                                )
+                            })
                         })
                         .flat_map(|row| row.serves.iter().chain(&row.provider_ids).cloned())
                         .collect()
@@ -344,6 +366,15 @@ pub(super) fn record_observation(
             }
             let matches_account = |admission: &AccountAdmissionRow, served: &str| {
                 served == admission.account_id
+                    || ctx.classes.as_ref().is_some_and(|classes| {
+                        // A workspace id without a credential names each of
+                        // its seats, including the admitted one.
+                        classes.credentials.seat_accounts.names(
+                            served,
+                            parsed.credential_id.as_deref(),
+                            &admission.account_id,
+                        )
+                    })
                     || ctx.classes.as_ref().is_some_and(|classes| {
                         parsed
                             .credential_id

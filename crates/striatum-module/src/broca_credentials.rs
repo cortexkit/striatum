@@ -266,7 +266,11 @@ pub struct CredentialData {
     unmapped_ids: Vec<String>,
     unreadable: usize,
     last_error: Option<String>,
+    /// Listed sign-ins, each split workspace's sign-ins carrying their seat
+    /// keys as `account_id` (see `crate::seat_accounts`).
     listed: Vec<ListedCredential>,
+    /// How those seat keys relate to the vault's own account ids.
+    pub(crate) seat_accounts: Arc<crate::seat_accounts::SeatAccounts>,
     media_list_granted: bool,
     gateway_grant_warned: bool,
     catalog_providers: AuthCatalog,
@@ -911,6 +915,10 @@ impl CredentialData {
         if self.view.as_deref() == Some(&listing.view) {
             return false;
         }
+        // Derive seat keys before any account join reads the rows.
+        let (listing, seats) = crate::seat_accounts::derive(listing);
+        let listing = &listing;
+        self.seat_accounts = Arc::new(seats);
         self.watch_confirmed = false;
         self.view = Some(listing.view.clone());
         self.listed = listing.credentials.clone();

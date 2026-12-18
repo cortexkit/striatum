@@ -597,6 +597,41 @@ pub(crate) async fn answer(
     caller: &Caller,
     deps: &Deps<'_>,
 ) -> Result<Value, Refusal> {
+    let answer = answer_inner(method, params, caller, deps).await;
+    if !matches!(
+        method,
+        ops::ROUTE_ACCOUNT_FOR | ops::ROUTE_ACCOUNT_OBSERVE | ops::ROUTE_ACCOUNT_STATUS
+    ) {
+        return answer;
+    }
+    // Sign-in plugins accept routing's pick only on the vault's own account
+    // id, so a seat key never leaves routing. Replays pass through here too.
+    let seats = match deps.broca_credentials.lock() {
+        Ok(credentials) => std::sync::Arc::clone(&credentials.seat_accounts),
+        Err(_) => return answer,
+    };
+    match answer {
+        Ok(mut value) => {
+            seats.to_wire(&mut value);
+            Ok(value)
+        }
+        Err(mut refusal) => {
+            let mut detail = Value::Object(std::mem::take(&mut refusal.detail));
+            seats.to_wire(&mut detail);
+            if let Value::Object(detail) = detail {
+                refusal.detail = detail;
+            }
+            Err(refusal)
+        }
+    }
+}
+
+async fn answer_inner(
+    method: &str,
+    params: &Value,
+    caller: &Caller,
+    deps: &Deps<'_>,
+) -> Result<Value, Refusal> {
     match method {
         crate::ROUTE_WHAT_IF_OP => what_if::what_if(params, caller, deps).await,
         ops::ROLE_DESCRIBE => describe::describe(deps),
