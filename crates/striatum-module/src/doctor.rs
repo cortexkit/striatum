@@ -133,7 +133,7 @@ fn database_findings(
         findings.push(finding(
             &format!("{name}.newer_than_build"),
             Severity::Error,
-            &format!("AI Model Routing's {file} was upgraded by a newer build, so this build can't start on it. Install that build again, or restore AI Model Routing from Backup & Restore in Alfonso Desktop."),
+            &format!("AI Model Routing's {file} was upgraded by a newer build, so this build can't start on it. Run `ck upgrade` to install the newest release."),
             vec![
                 path_evidence("path", PathCategory::Data, path)?,
                 count_evidence("store_version", recorded),
