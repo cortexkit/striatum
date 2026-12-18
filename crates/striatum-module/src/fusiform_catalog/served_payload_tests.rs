@@ -15,6 +15,7 @@ const GOLDEN: &[u8] = include_bytes!("../../fixtures/served-payloads-710f929f.js
 const ANTIGRAVITY_GOLDEN: &[u8] = include_bytes!("../../fixtures/served-payloads-dd928ca5.json");
 const STORE_ONLY_GOLDEN: &[u8] = include_bytes!("../../fixtures/served-payloads-c478bb11.json");
 const GEMINI_LIVE_GOLDEN: &[u8] = include_bytes!("../../fixtures/served-payloads-a09bc6cf.json");
+const STANDBY_GOLDEN: &[u8] = include_bytes!("../../fixtures/served-payloads-813d6a59.json");
 
 #[derive(Deserialize)]
 struct Case<'a> {
@@ -252,6 +253,26 @@ fn gemini_live_golden_reader_matrix() {
         ),
         [
             ("catalog.get".to_owned(), 161),
+            ("catalog.status".to_owned(), 5),
+            ("quality.grades".to_owned(), 2)
+        ]
+        .into()
+    );
+}
+
+#[test]
+fn standby_rate_golden_reader_matrix() {
+    assert_eq!(
+        format!("{:x}", Sha256::digest(STANDBY_GOLDEN)),
+        "15386edd413c8e05845a53d4f873c09325390f983d41a032e69cbbdd2f99814f"
+    );
+    assert_eq!(
+        check_golden(
+            STANDBY_GOLDEN,
+            &["catalog.get", "catalog.status", "quality.grades"]
+        ),
+        [
+            ("catalog.get".to_owned(), 162),
             ("catalog.status".to_owned(), 5),
             ("quality.grades".to_owned(), 2)
         ]
