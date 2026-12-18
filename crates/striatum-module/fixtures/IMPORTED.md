@@ -536,6 +536,22 @@ The source `SHA256SUMS` was verified before import (manifest SHA-256
 | `opencode2.reply.json` | `941fbac1b7d44e303ee4ebfbf654ef03502ed8225febc6e70d22f843c924024f` |
 | `pi.reply.json` | `4306157109ffe19d5e4cbf212fdb2637abbbafcdf0bc5d10358fd567bc1324ca` |
 
+## Thalamus paid and subscription providers with claustrum-auth 0.6.2
+
+`thalamus-platform-062-v1/` copies ten `role.describe {serves:true}` reply
+bodies and `SHA256SUMS` byte for byte from the supplied
+`.cortexkit/internal-docs/contract-ref/thalamus-platform-062-v1/`. Thalamus
+recorded Pi 1.10.0 (`alone`, `paid-first`, `subscription-first`) and OpenCode
+2.5.1 (`paid`, `mixed`) using the published `claustrum-auth` 0.6.2 plugin,
+synthetic accounts, and no network or paid requests. Each case contains a reply
+with a bound harness and one without. Both Pi plugin orders have identical
+bytes for each binding; bound and harness-less Pi replies agree on `serves`
+but differ outside it. Both OpenCode pairs have identical bytes.
+
+The source manifest matched SHA-256
+`7a0ee36103bed11747498b39116125918bf2d77fb6d64c514896dee8acec020c`;
+all ten originals and imported copies matched their entries in the manifest.
+
 ## Thalamus OpenCode Go model retirement
 
 `thalamus-model-retired-v1/` copies the supplied README and `route.account_observe`
