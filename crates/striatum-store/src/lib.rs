@@ -69,6 +69,8 @@ mod block_state;
 pub use block_state::{count_recheck_rows, recheck_row_visits};
 mod block_storage;
 mod catalog_efforts;
+mod doctor_probe;
+pub use doctor_probe::{probe_database, DatabaseKind, DatabaseProbe};
 mod engine_measurements;
 mod fence_rechecks;
 #[cfg(any(test, feature = "test-support"))]

@@ -10,8 +10,8 @@ use std::process::{Command, Output};
 use subc_protocol::SUBC_MODULE_ID_ENV;
 
 /// Every flag `operator_commands::KNOWN_OPTIONS` accepts, plus the
-/// `config-convert` positional mode: `--help` must describe all of them, so a
-/// flag added without help text fails `help_lists_every_flag`.
+/// offline positional modes: `--help` must describe all of them, so a
+/// mode added without help text fails `help_lists_every_flag`.
 const KNOWN_FLAGS: &[&str] = &[
     "--subc",
     "--check-config",
@@ -24,6 +24,7 @@ const KNOWN_FLAGS: &[&str] = &[
     "--help",
     "-h",
     "config-convert",
+    "doctor <command>",
 ];
 
 fn run(args: &[&str]) -> Output {
@@ -150,6 +151,11 @@ fn manifest_prints_the_registered_manifest_object() {
     let manifest: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(manifest["module_id"], "striatum");
     assert_eq!(manifest["module_name"], "Striatum");
+    assert!(manifest["capabilities"]["provides"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|id| id == "doctor/v1"));
     // The same object HELLO registers: `--print-manifest` wraps it in a
     // `manifest` member, `--manifest` prints it bare.
     let wrapped = run(&["--print-manifest"]);

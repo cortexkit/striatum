@@ -892,7 +892,15 @@ Routing adds no commands to `ck`. Its program, `ck-striatum`, is in CortexKit's 
 
 ## Troubleshooting
 
-`ck doctor` checks that its program is installed and that it runs healthy. Run `ck health striatum` for detail. Routing reports itself degraded, with the reason, when:
+### Offline diagnostics
+
+`ck doctor` checks routing's settings file and whether `store.db` or `history.db` was upgraded by a newer routing build. Run `ck-striatum --check-config` to see why a settings file was rejected. `ck doctor --full` also checks both databases for damage; use Backup & Restore in the Alfonso Desktop app to recover a damaged file.
+
+The version and integrity checks need routing stopped. If either database is in use, `ck doctor` reports which one it skipped. Checks are read-only and offer no automatic fixes. Routing writes logs to stderr today, which the daemon captures outside routing's data folder; the report's `logs/*.log` pattern has no matches until routing writes its own log files there.
+
+### Live health
+
+Run `ck health striatum` for detail. Routing reports itself degraded, with the reason, when:
 
 - its pricing information hasn't loaded yet ("routing pricing not ready");
 - its quota readings have gone stale ("quota snapshot stale"); routing then treats quota as unknown;

@@ -14,11 +14,15 @@ pub(super) const STATE_MIGRATION: Migration = Migration {
     version: 98,
     statements: include_str!("../migrations/098_history_outbox.sql"),
 };
-const NAMESPACE: &str = "route_history";
+pub(super) const NAMESPACE: &str = "route_history";
 const CHAIN: [Migration; 1] = [Migration {
     version: 1,
     statements: include_str!("../history-migrations/001_split_baseline.sql"),
 }];
+
+pub(super) fn latest_migration_version() -> u32 {
+    CHAIN.last().unwrap().version
+}
 pub(super) const TABLES: &str = include_str!("../history-migrations/tables.txt");
 const BATCH: usize = 64;
 const QUOTA_PENDING_MS: i64 = 60 * 60 * 1000;
