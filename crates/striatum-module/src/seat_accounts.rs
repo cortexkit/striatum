@@ -267,8 +267,8 @@ impl SeatAccounts {
     ///
     /// A reading's sign-in decides first: it carries that sign-in's key unless
     /// it names a person the vault does not list for it. Without a listed
-    /// sign-in, a reading naming a split workspace needs a person to choose a
-    /// seat.
+    /// sign-in, a reading naming a split workspace needs the person of one of
+    /// its seats.
     pub(crate) fn reading_account(
         &self,
         account: Option<&str>,
@@ -303,12 +303,14 @@ impl SeatAccounts {
         let Some(account) = account else {
             return ReadingAccount::Keep;
         };
-        if !self.workspaces.contains_key(account) {
+        let Some(seats) = self.workspaces.get(account) else {
             return ReadingAccount::Keep;
-        }
-        match person {
-            Some(person) => ReadingAccount::Rekey(format!("{account}:{person}")),
-            None => ReadingAccount::NoSeat {
+        };
+        // A person who is not one of the workspace's listed seats names no
+        // account routing has.
+        match person.map(|person| format!("{account}:{person}")) {
+            Some(key) if seats.contains(&key) => ReadingAccount::Rekey(key),
+            _ => ReadingAccount::NoSeat {
                 workspace: account.to_owned(),
             },
         }
@@ -332,7 +334,8 @@ impl SeatAccounts {
     /// ids only. Each seat key in an account member becomes its workspace id.
     /// A refusal's `exclusions` name a split workspace once, and only when
     /// every one of its seats is excluded: a workspace with a seat still open
-    /// is not limited as a whole.
+    /// is not limited as a whole. The one entry kept is that of the seat that
+    /// becomes usable first, so the workspace reports its earliest retry.
     pub(crate) fn to_wire(&self, value: &mut serde_json::Value) {
         use serde_json::Value;
         if self.is_empty() {
@@ -373,33 +376,79 @@ impl SeatAccounts {
     }
 
     fn merge_exclusions(&self, entries: &mut Vec<serde_json::Value>) {
-        let workspace_of = |entry: &serde_json::Value| {
-            entry
-                .get("account_id")
-                .and_then(serde_json::Value::as_str)
-                .and_then(|key| self.workspace_of_key.get(key))
-                .cloned()
-        };
-        let mut excluded: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-        for entry in entries.iter() {
-            if let Some(workspace) = workspace_of(entry) {
-                let key = entry["account_id"].as_str().unwrap_or_default().to_owned();
-                excluded.entry(workspace).or_default().insert(key);
+        // The excluding entries of each split workspace, by seat key.
+        let mut excluded: BTreeMap<String, BTreeMap<String, Vec<usize>>> = BTreeMap::new();
+        for (index, entry) in entries.iter().enumerate() {
+            let Some(key) = entry.get("account_id").and_then(serde_json::Value::as_str) else {
+                continue;
+            };
+            if let Some(workspace) = self.workspace_of_key.get(key) {
+                excluded
+                    .entry(workspace.clone())
+                    .or_default()
+                    .entry(key.to_owned())
+                    .or_default()
+                    .push(index);
             }
         }
-        let mut listed = BTreeSet::new();
-        entries.retain_mut(|entry| {
-            let Some(workspace) = workspace_of(entry) else {
-                return true;
-            };
-            if excluded.get(&workspace) != self.workspaces.get(&workspace) {
-                return false;
+        // An entry without a stated time sorts after every dated one.
+        let retry = |index: usize| exclusion_retry(&entries[index]).unwrap_or(u64::MAX);
+        let mut kept = BTreeMap::new();
+        for (workspace, seats) in excluded {
+            if self.workspaces.get(&workspace).is_none_or(|all| {
+                all.len() != seats.len() || !all.iter().all(|key| seats.contains_key(key))
+            }) {
+                continue;
             }
-            entry["account_id"] = serde_json::Value::String(workspace);
-            // Seats excluded for the same reason read as one exclusion.
-            listed.insert(entry.to_string())
+            // A seat is usable again once its last exclusion ends, so its
+            // binding entry is its latest. The workspace is usable again when
+            // its first seat is, so it reports the seat that recovers first.
+            let binding = seats.values().filter_map(|indices| {
+                indices.iter().copied().reduce(|best, index| {
+                    if retry(index) > retry(best) {
+                        index
+                    } else {
+                        best
+                    }
+                })
+            });
+            if let Some(first) = binding.reduce(|best, index| {
+                if retry(index) < retry(best) {
+                    index
+                } else {
+                    best
+                }
+            }) {
+                kept.insert(first, workspace);
+            }
+        }
+        let mut index = 0;
+        entries.retain_mut(|entry| {
+            let position = index;
+            index += 1;
+            let is_seat = entry
+                .get("account_id")
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|key| self.workspace_of_key.contains_key(key));
+            if !is_seat {
+                return true;
+            }
+            match kept.remove(&position) {
+                Some(workspace) => {
+                    entry["account_id"] = serde_json::Value::String(workspace);
+                    true
+                }
+                None => false,
+            }
         });
     }
+}
+
+/// When an exclusion entry stops applying, when it says.
+fn exclusion_retry(entry: &serde_json::Value) -> Option<u64> {
+    ["reset_at_ms", "retry_at_ms"]
+        .iter()
+        .find_map(|field| entry.get(*field).and_then(serde_json::Value::as_u64))
 }
 
 impl SeatAccounts {

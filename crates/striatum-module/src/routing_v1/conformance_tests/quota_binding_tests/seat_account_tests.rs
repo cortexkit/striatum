@@ -518,3 +518,131 @@ async fn a_restart_derives_the_same_seat_accounts_from_the_boot_listing() {
         [KEY_B]
     );
 }
+
+/// Model Runner's own request shapes: candidates and `requested_account` from
+/// the vault rows (the workspace id, and only a credential), then `exhausted`
+/// and `served_account_id` copied from routing's previous answer. It accepts an
+/// answer only when the (`account_id`, `credential_id`) pair equals one it
+/// offered, and the account id equals the token's vault `account_id`.
+#[tokio::test]
+async fn model_runner_round_trip_with_vault_ids_reaches_each_seat() {
+    let fixture = split_fixture().await;
+    fixture.harness.edit_config(|config| {
+        config["runners"] = json!([
+            {"module": RUNNER, "via_vault": true},
+            {"module": "broca", "via_vault": true}
+        ]);
+    });
+    let runner = fixture.harness.bind(reserved("broca"), None).await;
+    let offered = [(WORKSPACE, SEAT_A), (WORKSPACE, SEAT_B)];
+    let accepts = |answer_account: &Value, answer_credential: &Value| {
+        assert_eq!(answer_account, WORKSPACE, "not the token's account id");
+        assert!(
+            offered
+                .iter()
+                .any(|(account, credential)| answer_account == account
+                    && answer_credential == credential),
+            "{answer_account} / {answer_credential} was not offered"
+        );
+    };
+    let _clock = crate::InjectedClock::set(NOW as u64);
+    let candidates = json!({"view_digest": "runner-list", "accounts": offered
+        .iter()
+        .map(|(account, credential)| json!({"account_id": account, "credential_id": credential}))
+        .collect::<Vec<_>>()});
+    // A request naming only a seat's credential gets a pair it offered.
+    let requested = runner
+        .call(
+            "route.account_for",
+            &json!({
+                "mode": "admit", "provider": "anthropic", "model": MODEL,
+                "admission_id": "runner-requested", "conversation_key": "runner-requested",
+                "initial_input_bytes": 1000, "hold_wait_max_s": 0,
+                "requested_account": {"credential_id": SEAT_B}, "candidates": candidates,
+            }),
+        )
+        .await;
+    assert_no_seat_key(&requested.1);
+    assert_eq!(requested.0, FrameType::Response, "{requested:?}");
+    let pinned = &requested.1["result"]["account"];
+    accepts(&pinned["account_id"], &pinned["credential_id"]);
+
+    // A requested account pins the run to it, and a pinned run is not moved
+    // by a continuation, so the run that moves seats is admitted unpinned.
+    let admit = runner
+        .call(
+            "route.account_for",
+            &json!({
+                "mode": "admit", "provider": "anthropic", "model": MODEL,
+                "admission_id": "runner-run", "conversation_key": "runner-conversation",
+                "initial_input_bytes": 1000, "hold_wait_max_s": 0, "candidates": candidates,
+            }),
+        )
+        .await;
+    assert_no_seat_key(&admit.1);
+    assert_eq!(admit.0, FrameType::Response, "{admit:?}");
+    let admitted = &admit.1["result"]["account"];
+    accepts(&admitted["account_id"], &admitted["credential_id"]);
+    assert_eq!(admitted["credential_id"], SEAT_A, "{admit:?}");
+    let started = runner
+        .call(
+            "route.account_observe",
+            &json!({
+                "event_id": "runner-started", "kind": "admission_started",
+                "admission_id": "runner-run", "run_id": "runner-run",
+            }),
+        )
+        .await;
+    assert_eq!(started.0, FrameType::Response, "{started:?}");
+    drop(_clock);
+
+    exhaust(&fixture, SEAT_A, Some(PERSON_A)).await;
+    let _clock = crate::InjectedClock::set(NOW as u64);
+    let next = runner.call("route.account_for", &json!({
+        "mode": "continue", "run_id": "runner-run", "admission_id": "runner-run",
+        "conversation_key": "runner-conversation",
+        "previous_decision_id": admit.1["result"]["reason"]["decision_id"],
+        "selection_id": "runner-continue",
+        "exhausted": {
+            "account": admitted["account_id"], "credential_id": admitted["credential_id"],
+            "limit_window": "seven_day", "observed_at_ms": NOW, "resets_at_ms": NOW + 7_200_000,
+        },
+    })).await;
+    assert_no_seat_key(&next.1);
+    assert_eq!(next.0, FrameType::Response, "{next:?}");
+    let offer = &next.1["result"];
+    assert_eq!(offer["kind"], "offer", "{offer}");
+    accepts(&offer["account"], &offer["credential_id"]);
+    assert_eq!(offer["credential_id"], SEAT_B, "{offer}");
+
+    // The run reports the seat it moved to with the vault id it was given.
+    let served = runner
+        .call(
+            "route.account_observe",
+            &json!({
+                "event_id": "runner-moved", "kind": "admission_started",
+                "admission_id": "runner-run", "run_id": "runner-run",
+                "served_account_id": offer["account"], "credential_id": offer["credential_id"],
+            }),
+        )
+        .await;
+    assert_no_seat_key(&served.1);
+    assert_eq!(served.0, FrameType::Response, "{served:?}");
+    let effects: Vec<Value> = served.1["result"]["observation"]["effects"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|effect| serde_json::from_str(effect.as_str().unwrap()).unwrap())
+        .collect();
+    assert!(
+        effects.contains(&json!({"effect": "continuation_used"})),
+        "{served:?}"
+    );
+    assert!(
+        !effects
+            .iter()
+            .any(|effect| effect["effect"] == "served_account_mismatch"),
+        "{served:?}"
+    );
+    assert_eq!(served.1["result"]["observation"]["bound"], true);
+}
