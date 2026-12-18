@@ -17,9 +17,12 @@ pub(super) fn restore_complete_listing(
 
 // The client listing types do not implement serde. Keep the published wire shape
 // so restoration uses the client's row validation rather than a second decoder.
+// A split workspace's sign-ins are stored under the vault's own account id with
+// their person, so a restart derives the same seat keys from the same rows.
 pub(super) fn encode_with_orgs(
     listing: &ScopedCredentialListing,
     orgs: &BTreeMap<String, String>,
+    seats: &crate::seat_accounts::SeatAccounts,
 ) -> Value {
     json!({
         "view": listing.view,
@@ -29,7 +32,8 @@ pub(super) fn encode_with_orgs(
                 "serves": row.serves, "provider_ids": row.provider_ids,
                 "auth_method": row.auth_method, "refresh_adapter": row.refresh_adapter,
                 "state": row.state, "record_version": row.record_version,
-                "operations": row.operations, "account_id": row.account_id,
+                "operations": row.operations,
+                "account_id": row.account_id.as_deref().map(|id| seats.vault_account(id)),
                 "email": row.email, "org_name": row.org_name, "plan_tier": row.plan_tier,
                 "plan_tier_source": row.plan_tier_source,
             });
@@ -41,6 +45,9 @@ pub(super) fn encode_with_orgs(
             }
             if let Some(incarnation) = &row.incarnation {
                 value["incarnation"] = json!(incarnation);
+            }
+            if let Some(person) = seats.person(&row.id) {
+                value["person_id"] = json!(person);
             }
             value
         }).collect::<Vec<_>>(),
@@ -127,7 +134,11 @@ mod tests {
     use super::*;
 
     fn encode(listing: &ScopedCredentialListing) -> Value {
-        encode_with_orgs(listing, &super::super::credential_orgs(listing))
+        encode_with_orgs(
+            listing,
+            &super::super::credential_orgs(listing),
+            &Default::default(),
+        )
     }
 
     #[test]

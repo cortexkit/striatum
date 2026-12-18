@@ -128,11 +128,15 @@ pub(super) fn apply_listing_before_publish(
     let _writer = gate
         .lock()
         .map_err(|_| RouteStateStoreError("vault roster writer poisoned".into()))?;
+    // The previous listing already carries seat keys. Compare it with this
+    // listing's seat keys, so a workspace that splits into seats, or merges
+    // back, moves each sign-in's state like any other account change.
+    let (seated, _) = crate::seat_accounts::derive(listing);
     let (changes, mut staged) = {
         let live = state
             .lock()
             .map_err(|_| RouteStateStoreError("account cache poisoned".into()))?;
-        let changes = changes(&live, listing);
+        let changes = changes(&live, &seated);
         let mut staged = AccountQuotaState {
             roster: live.roster.clone(),
             binding_listing: live.binding_listing.clone(),
@@ -147,7 +151,7 @@ pub(super) fn apply_listing_before_publish(
         (changes, staged)
     };
     staged.identity_aliases.retain(|credential, alias| {
-        listing.credentials.iter().any(|row| {
+        seated.credentials.iter().any(|row| {
             row.id == *credential
                 && row.incarnation.as_ref() == Some(&alias.incarnation)
                 && row.account_id.as_ref() == Some(&alias.new)
@@ -179,8 +183,9 @@ pub(super) fn apply_listing_before_publish(
     };
     let row = roster_with_listing(
         staged.roster.as_ref().unwrap(),
-        listing,
+        &seated,
         &staged.credential_orgs,
+        &staged.seat_accounts,
         &staged.identity_aliases,
     )
     .ok_or_else(|| RouteStateStoreError("vault roster cannot be serialized".into()))?;
@@ -214,6 +219,7 @@ pub(super) fn apply_listing_before_publish(
     };
     live.roster = staged.roster;
     live.binding_listing = staged.binding_listing;
+    live.seat_accounts = staged.seat_accounts;
     live.credential_identities = staged.credential_identities;
     live.credential_orgs = staged.credential_orgs;
     live.provider_mappings = staged.provider_mappings;

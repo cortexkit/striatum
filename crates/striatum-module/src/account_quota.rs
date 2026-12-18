@@ -1502,7 +1502,11 @@ pub struct AccountQuotaState {
     pub roster: Option<VaultRoster>,
     pub(crate) provider_mappings: BTreeMap<String, Vec<ProviderMapping>>,
     pub(crate) catalog_providers: BTreeSet<String>,
+    /// The last vault listing, with each split workspace's sign-ins already
+    /// carrying their seat keys (see `crate::seat_accounts`).
     pub(crate) binding_listing: Option<Arc<ScopedCredentialListing>>,
+    /// How the seat keys in `binding_listing` relate to the vault's ids.
+    pub(crate) seat_accounts: crate::seat_accounts::SeatAccounts,
     /// Only the background publishers take this lock. Both replace the same
     /// persisted roster, so a vault refresh cannot overwrite a newer binding.
     pub(crate) roster_write_gate: Arc<Mutex<()>>,
@@ -1531,6 +1535,7 @@ impl Default for AccountQuotaState {
             provider_mappings: BTreeMap::new(),
             catalog_providers: BTreeSet::new(),
             binding_listing: None,
+            seat_accounts: Default::default(),
             roster_write_gate: Default::default(),
             logged_inferred: BTreeSet::new(),
             credential_identities: BTreeMap::new(),
@@ -1800,6 +1805,10 @@ pub fn apply_roster_listing(
     listing: &ScopedCredentialListing,
     at_ms: i64,
 ) -> Option<PersistedVaultRoster> {
+    // Seat keys are derived before anything groups rows by account, so the
+    // roster, the credential table and the carry all see the same keys.
+    let (listing, seats) = crate::seat_accounts::derive(listing);
+    let listing = &listing;
     let effective = bindings::carry_bindings(state, listing);
     let roster = build_roster(&effective, state.roster.as_ref(), at_ms);
     if state
@@ -1813,10 +1822,12 @@ pub fn apply_roster_listing(
     state.credential_orgs = credential_orgs(listing);
     state.provider_mappings = provider_mappings(&effective);
     state.binding_listing = Some(Arc::new(listing.clone()));
+    state.seat_accounts = seats;
     let row = roster_with_listing(
         &roster,
         listing,
         &state.credential_orgs,
+        &state.seat_accounts,
         &state.identity_aliases,
     );
     state.roster = Some(roster);
@@ -1830,12 +1841,13 @@ fn roster_with_listing(
     roster: &VaultRoster,
     listing: &ScopedCredentialListing,
     credential_orgs: &BTreeMap<String, String>,
+    seats: &crate::seat_accounts::SeatAccounts,
     aliases: &BTreeMap<String, reconcile::IdentityAlias>,
 ) -> Option<PersistedVaultRoster> {
     serde_json::to_value(roster).ok().map(|mut value| {
         // Keep the vault's original rows alongside any inferred identity so
         // restore can distinguish an inferred account from a vault assertion.
-        value["listing"] = listing::encode_with_orgs(listing, credential_orgs);
+        value["listing"] = listing::encode_with_orgs(listing, credential_orgs, seats);
         value["listing_includes_conditions"] = Value::Bool(true);
         value["listing_includes_org_ids"] = Value::Bool(true);
         value["listing_includes_incarnation"] = Value::Bool(true);

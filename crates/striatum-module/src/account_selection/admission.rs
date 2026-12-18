@@ -856,6 +856,25 @@ pub(crate) fn account_for_parsed(
             }
         }
     }
+    // Runners name a seat by the vault's workspace id and the seat's
+    // credential. Each pair names routing's seat key for that sign-in.
+    if let Some(classes) = &ctx.classes {
+        let seats = &classes.credentials.seat_accounts;
+        for candidate in parsed
+            .candidates
+            .iter_mut()
+            .flat_map(|candidates| &mut candidates.accounts)
+        {
+            candidate.account_id =
+                seats.incoming_one(&candidate.account_id, Some(&candidate.credential_id));
+        }
+        if let Some(requested) = &mut parsed.requested_account {
+            if let Some(account) = &requested.account_id {
+                requested.account_id =
+                    Some(seats.incoming_one(account, requested.credential_id.as_deref()));
+            }
+        }
+    }
     checking("admission_replay");
     let admission_id = parsed.admission_id.clone();
     let decision_id = parsed.decision_id.clone();

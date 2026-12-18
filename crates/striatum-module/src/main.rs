@@ -70,6 +70,7 @@ mod routing_cli;
 mod routing_clock;
 mod routing_v1;
 mod runtime_lag;
+mod seat_accounts;
 mod select;
 mod select_concurrency;
 mod select_policy;

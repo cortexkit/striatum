@@ -253,6 +253,9 @@ pub(crate) struct CapInputs {
     catalog: crate::fusiform_catalog::PlanConcurrencyCatalog,
     settings: CapSettings,
     accounts: BTreeMap<(String, String), Option<String>>,
+    /// Settings name a split workspace by its vault id; each seat is its own
+    /// account and takes that workspace's cap.
+    seats: crate::seat_accounts::SeatAccounts,
     warned: std::collections::BTreeSet<String>,
     selection_cache: Arc<SelectionCapCache>,
 }
@@ -322,8 +325,9 @@ impl CapInputs {
                 }
             }
         }
-        if self.accounts != accounts {
+        if self.accounts != accounts || self.seats != state.seat_accounts {
             self.accounts = accounts;
+            self.seats = state.seat_accounts.clone();
             self.rebuild();
         }
     }
@@ -337,8 +341,17 @@ impl CapInputs {
     ) -> AccountCaps {
         let catalog = tier.and_then(|tier| self.catalog.cap(provider, tier));
         let scope = catalog.map_or(CapScope::Account, |cap| cap.scope);
-        let account_override =
-            account.and_then(|account| settings.accounts.get(&format!("{provider}/{account}")));
+        let account_override = account.and_then(|account| {
+            settings
+                .accounts
+                .get(&format!("{provider}/{account}"))
+                .or_else(|| {
+                    let workspace = self.seats.vault_account(account);
+                    (workspace != account)
+                        .then(|| settings.accounts.get(&format!("{provider}/{workspace}")))
+                        .flatten()
+                })
+        });
         let general = tier
             .and_then(|tier| settings.plans.get(&format!("{provider}/{tier}")))
             .or_else(|| settings.providers.get(provider));
@@ -427,9 +440,12 @@ impl CapInputs {
         for key in settings.accounts.keys() {
             if let Some((provider, account)) = key.split_once('/') {
                 let row = resolved.providers.get_mut(provider).unwrap();
-                row.accounts
-                    .entry(account.to_owned())
-                    .or_insert_with(|| self.account_caps(settings, provider, None, Some(account)));
+                let seats = self.seats.workspace_seats(account).into_iter().flatten();
+                for account in std::iter::once(account).chain(seats.map(String::as_str)) {
+                    row.accounts.entry(account.to_owned()).or_insert_with(|| {
+                        self.account_caps(settings, provider, None, Some(account))
+                    });
+                }
             }
         }
         for provider in resolved.providers.values_mut() {

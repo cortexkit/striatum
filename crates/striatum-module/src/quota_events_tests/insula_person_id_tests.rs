@@ -72,16 +72,39 @@ fn assert_decodes(body: &[u8], expected: &[(&str, f64)]) {
 }
 
 fn assert_workspace_reading(live: &LiveQuota, winner: &str, used: f64, credentials: &[&str]) {
+    assert_account_readings(live, &[(WORKSPACE, winner, used, credentials)]);
+}
+
+/// Every stored reading, cache window and quota account, in account order:
+/// (routing account, credentialRef of its reading, five-hour percent, the
+/// active sign-ins the report joins to it).
+fn assert_account_readings(live: &LiveQuota, expected: &[(&str, &str, f64, &[&str])]) {
     let rows = live.store.account_quota_readings().unwrap();
-    assert_eq!(rows.len(), 1);
-    assert_eq!(rows[0].account_id, WORKSPACE);
-    let raw: Value = serde_json::from_str(&rows[0].entry_json).unwrap();
-    assert_eq!(raw["credentialRef"], winner);
-    assert_eq!(raw["usage"]["primary"]["usedPercent"], used);
+    assert_eq!(rows.len(), expected.len(), "{rows:?}");
+    for (row, &(account, credential, used, _)) in rows.iter().zip(expected) {
+        assert_eq!(row.account_id, account);
+        let raw: Value = serde_json::from_str(&row.entry_json).unwrap();
+        assert_eq!(raw["credentialRef"], credential);
+        assert_eq!(raw["usage"]["primary"]["usedPercent"], used);
+    }
 
     let cache = live.cache.lock().unwrap();
-    assert_eq!(cache.windows.len(), 1);
-    assert_eq!(cache.windows[0].credential_ref.as_deref(), Some(winner));
+    let mut windows: Vec<_> = cache
+        .windows
+        .iter()
+        .map(|window| {
+            (
+                window.account.clone().unwrap_or_default(),
+                window.credential_ref.clone().unwrap_or_default(),
+            )
+        })
+        .collect();
+    windows.sort();
+    let expected_windows: Vec<_> = expected
+        .iter()
+        .map(|&(account, credential, _, _)| (account.to_owned(), credential.to_owned()))
+        .collect();
+    assert_eq!(windows, expected_windows);
     drop(cache);
 
     let accounts = live.accounts.lock().unwrap();
@@ -91,41 +114,60 @@ fn assert_workspace_reading(live: &LiveQuota, winner: &str, used: f64, credentia
         &accounts.roster_poll,
         NOW,
     );
-    assert_eq!(report.roster.identity_count, 1);
-    let [account] = report.accounts.as_slice() else {
-        panic!("expected one quota account: {:?}", report.accounts);
-    };
-    assert_eq!(account.account_id, WORKSPACE);
-    assert_eq!(account.five_hour.as_ref().unwrap().used_percent, used);
-    assert!(account.vault.joined);
-    assert_eq!(account.vault.active_credential_ids, credentials);
+    assert_eq!(report.roster.identity_count, expected.len());
+    assert_eq!(
+        report.accounts.len(),
+        expected.len(),
+        "{:?}",
+        report.accounts
+    );
+    for (account, &(id, _, used, credentials)) in report.accounts.iter().zip(expected) {
+        assert_eq!(account.account_id, id);
+        assert_eq!(account.five_hour.as_ref().unwrap().used_percent, used);
+        assert!(account.vault.joined);
+        assert_eq!(account.vault.active_credential_ids, credentials);
+    }
 }
 
+const PERSON_A: &str = "user-0000000000000000000000a1";
+const PERSON_B: &str = "user-0000000000000000000000b2";
+const KEY_A: &str = "00000000-0000-4000-8000-00000000a001:user-0000000000000000000000a1";
+const KEY_B: &str = "00000000-0000-4000-8000-00000000a001:user-0000000000000000000000b2";
+
 #[test]
-fn insula_two_chatgpt_seats_currently_share_one_workspace_reading() {
+fn insula_two_chatgpt_seats_each_keep_their_own_reading() {
     assert_decodes(TWO_SEATS, &[(SEAT_A, 40.0), (SEAT_B, 100.0)]);
     let (_scratch, live) = fixture();
+    crate::seat_accounts::test_persons::set(SEAT_A, Some(PERSON_A));
+    crate::seat_accounts::test_persons::set(SEAT_B, Some(PERSON_B));
     apply_vault_listing(
         &live,
         vec![
-            vault_row(SEAT_A, Some("user-0000000000000000000000a1")),
-            vault_row(SEAT_B, Some("user-0000000000000000000000b2")),
+            vault_row(SEAT_A, Some(PERSON_A)),
+            vault_row(SEAT_B, Some(PERSON_B)),
         ],
     );
     let _clock = crate::InjectedClock::set(NOW as u64);
-    let counts = account_quota::stable_readings::measure_rejections(WORKSPACE, || {
+    let counts = account_quota::stable_readings::measure_rejections(KEY_B, || {
         live.store(TWO_SEATS, false).expect("inventory accepted");
     });
-    // Pin today's behavior for the seat-identity design: the newer workspace
-    // reading is shared by both logins instead of attaching one reading per seat.
+    // Every sign-in of the workspace names a distinct person, so each seat is
+    // its own account: seat A keeps its 40% reading instead of losing to
+    // seat B's newer 100% one, and neither reading is a conflict.
     assert_eq!(counts.classified, 1);
     assert_eq!(counts.conflict_warnings, 0);
     assert_eq!(counts.tombstone_warnings, 0);
-    assert_workspace_reading(&live, SEAT_B, 100.0, &[SEAT_A, SEAT_B]);
+    assert_account_readings(
+        &live,
+        &[
+            (KEY_A, SEAT_A, 40.0, &[SEAT_A]),
+            (KEY_B, SEAT_B, 100.0, &[SEAT_B]),
+        ],
+    );
 }
 
 #[test]
-fn insula_chatgpt_person_unknown_currently_joins_by_workspace() {
+fn insula_chatgpt_person_unknown_still_joins_by_workspace() {
     assert_decodes(PERSON_UNKNOWN, &[(SEAT_A, 40.0)]);
     let (_scratch, live) = fixture();
     apply_vault_listing(&live, vec![vault_row(SEAT_A, None)]);
@@ -133,4 +175,30 @@ fn insula_chatgpt_person_unknown_currently_joins_by_workspace() {
     live.store(PERSON_UNKNOWN, false)
         .expect("inventory accepted");
     assert_workspace_reading(&live, SEAT_A, 40.0, &[SEAT_A]);
+}
+
+#[test]
+fn insula_reading_without_a_seat_in_a_split_workspace_is_not_used() {
+    let (_scratch, live) = fixture();
+    crate::seat_accounts::test_persons::set(SEAT_A, Some(PERSON_A));
+    crate::seat_accounts::test_persons::set(SEAT_B, Some(PERSON_B));
+    apply_vault_listing(
+        &live,
+        vec![
+            vault_row(SEAT_A, Some(PERSON_A)),
+            vault_row(SEAT_B, Some(PERSON_B)),
+        ],
+    );
+    let _clock = crate::InjectedClock::set(NOW as u64);
+    let mut envelope: Value = serde_json::from_slice(TWO_SEATS).unwrap();
+    let rows = envelope["result"].as_array_mut().unwrap();
+    // Seat B's row names a person the vault does not list for seat A's sign-in.
+    rows[1]["credentialRef"] = json!(SEAT_A);
+    // Seat A's row names neither a person nor a listed sign-in.
+    rows[0].as_object_mut().unwrap().remove("personId");
+    rows[0]["credentialRef"] = json!("chatgpt:openai:unlisted");
+    live.store(&serde_json::to_vec(&envelope).unwrap(), false)
+        .expect("inventory accepted");
+    assert!(live.store.account_quota_readings().unwrap().is_empty());
+    assert!(live.cache.lock().unwrap().windows.is_empty());
 }
