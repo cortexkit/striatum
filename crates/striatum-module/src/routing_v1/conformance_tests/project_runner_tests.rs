@@ -600,6 +600,99 @@ async fn project_may_choose_an_auto_enrolled_verified_runner() {
 }
 
 #[tokio::test]
+async fn workspace_project_refreshes_stay_within_the_daemon_get_limit() {
+    use crate::managed_settings::{cached_project_view, project_view};
+    use crate::tier_settings::Tier;
+    use std::time::Duration;
+
+    let harness = fixture_with_runners(&HARNESSES);
+    let daemon = harness.project_daemon().await;
+    let path = harness.config_path_for_test();
+    let warnings = WarningLog::default();
+    let _subscriber = tracing::subscriber::set_default(warnings.clone());
+    let projects: Vec<_> = (0..20).map(|id| format!("pj-workspace-{id:02}")).collect();
+    for project in &projects {
+        daemon.set(
+            project,
+            json!({"consumers": {MASON: {"service_tier": "fast"}}}),
+        );
+        let view = project_view(&path, project).await.unwrap();
+        assert_eq!(view.consumers[MASON].service_tier, Some(Tier::Fast));
+        daemon.set(
+            project,
+            json!({"consumers": {MASON: {"service_tier": "ultrafast"}}}),
+        );
+    }
+
+    tokio::time::pause();
+    daemon.limit_project_gets(8);
+    for project in &projects {
+        daemon.notify_changed(project);
+    }
+    // Read only the cache: a live lookup could retry failed refreshes and
+    // make a dropped workspace change look as if the notice had applied it.
+    let unresolved = || {
+        projects
+            .iter()
+            .filter(|project| {
+                cached_project_view(&path, project).unwrap().consumers[MASON].service_tier
+                    != Some(Tier::Ultrafast)
+            })
+            .count()
+    };
+    let _ = tokio::time::timeout(Duration::from_secs(2), async {
+        while unresolved() != 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    let log = warnings.0.lock().unwrap();
+    assert_eq!(
+        (
+            unresolved(),
+            daemon.peak_project_gets(),
+            daemon.busy_refusals(),
+            log.len()
+        ),
+        (0, 8, 0, 0),
+        "unresolved, peak in flight, config_busy refusals, WARN count; logs: {log:?}"
+    );
+}
+
+#[tokio::test]
+async fn busy_project_gets_retry_before_warning() {
+    use crate::managed_settings::project_view;
+    use std::time::Duration;
+
+    let harness = fixture_with_runners(&HARNESSES);
+    let daemon = harness.project_daemon().await;
+    let path = harness.config_path_for_test();
+    let warnings = WarningLog::default();
+    let _subscriber = tracing::subscriber::set_default(warnings.clone());
+    tokio::time::pause();
+
+    daemon.no_overrides("recovering");
+    daemon.refuse_busy_for("recovering", 2);
+    let start = tokio::time::Instant::now();
+    assert!(
+        project_view(&path, "recovering").await.is_some(),
+        "busy replies should be retried"
+    );
+    assert_eq!(daemon.gets("recovering"), 3);
+    assert!(start.elapsed() >= Duration::from_millis(150));
+    assert!(warnings.0.lock().unwrap().is_empty());
+
+    daemon.no_overrides("still-busy");
+    daemon.refuse_busy_for("still-busy", 3);
+    assert!(project_view(&path, "still-busy").await.is_none());
+    assert_eq!(daemon.gets("still-busy"), 3);
+    let log = warnings.0.lock().unwrap();
+    assert_eq!(log.len(), 1, "{log:?}");
+    assert!(log[0].contains("project settings unresolved"), "{log:?}");
+    assert!(log[0].contains("config_busy"), "{log:?}");
+}
+
+#[tokio::test]
 async fn slow_or_refused_project_get_uses_user_settings_and_retries_after_change() {
     let harness = fixture_with_runners(&HARNESSES);
     let daemon = harness.project_daemon().await;
