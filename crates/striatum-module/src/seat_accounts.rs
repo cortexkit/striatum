@@ -13,11 +13,13 @@
 //! account, now more specific", so a split and a later re-merge move routing
 //! state through that carry in both directions.
 //!
-//! The derived key never leaves routing. Sign-in plugins accept routing's pick
-//! only when the (`account_id`, `credential_id`) pair equals the vault's own
-//! values, so every account id routing sends is mapped back to the vault
-//! `account_id` with [`SeatAccounts::vault_account`], and every account id
-//! routing receives is mapped in with [`SeatAccounts::incoming`].
+//! The derived key reaches no sign-in plugin. Sign-in plugins accept routing's
+//! pick only when the (`account_id`, `credential_id`) pair equals the vault's
+//! own values, so every account id routing sends to a runner is mapped back to
+//! the vault `account_id` with [`SeatAccounts::vault_account`], and every
+//! account id routing receives is mapped in with [`SeatAccounts::incoming`].
+//! The one exception is `route.account_choices`, a settings-screen read that
+//! lists each seat by its key because that is the id `accounts.order` takes.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Mutex;
