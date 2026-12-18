@@ -138,8 +138,6 @@ const KEY_B: &str = "00000000-0000-4000-8000-00000000a001:user-00000000000000000
 fn insula_two_chatgpt_seats_each_keep_their_own_reading() {
     assert_decodes(TWO_SEATS, &[(SEAT_A, 40.0), (SEAT_B, 100.0)]);
     let (_scratch, live) = fixture();
-    crate::seat_accounts::test_persons::set(SEAT_A, Some(PERSON_A));
-    crate::seat_accounts::test_persons::set(SEAT_B, Some(PERSON_B));
     apply_vault_listing(
         &live,
         vec![
@@ -180,8 +178,6 @@ fn insula_chatgpt_person_unknown_still_joins_by_workspace() {
 #[test]
 fn insula_reading_without_a_seat_in_a_split_workspace_is_not_used() {
     let (_scratch, live) = fixture();
-    crate::seat_accounts::test_persons::set(SEAT_A, Some(PERSON_A));
-    crate::seat_accounts::test_persons::set(SEAT_B, Some(PERSON_B));
     apply_vault_listing(
         &live,
         vec![

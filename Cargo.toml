@@ -19,7 +19,7 @@ debug = 1
 strip = false
 
 [workspace.dependencies]
-cortexkit-claustrum-client = "=0.20.3"
+cortexkit-claustrum-client = "=0.23.0"
 subc-protocol = "=0.40.0"
 subc-transport = "=0.20.0"
 subc-client-rs = "=0.50.2"

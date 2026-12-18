@@ -46,7 +46,7 @@ pub(super) fn encode_with_orgs(
             if let Some(incarnation) = &row.incarnation {
                 value["incarnation"] = json!(incarnation);
             }
-            if let Some(person) = seats.person(&row.id) {
+            if let Some(person) = crate::seat_accounts::listed_person_id(row) {
                 value["person_id"] = json!(person);
             }
             value

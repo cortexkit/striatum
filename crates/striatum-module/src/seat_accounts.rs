@@ -25,45 +25,11 @@ use std::sync::Mutex;
 use cortexkit_claustrum_client::{ListedCredential, ScopedCredentialListing};
 
 /// The person a listed vault sign-in belongs to, when the vault knows it.
+/// Absent means not known yet, never "the same person as another sign-in".
 ///
 /// Every routing reader of `person_id` goes through this accessor.
 pub(crate) fn listed_person_id(row: &ListedCredential) -> Option<&str> {
-    // TODO(claustrum-client person_id): the published client does not decode
-    // the vault row's `person_id` yet. Return `row.person_id.as_deref()` (empty
-    // strings filtered out) once the pinned client carries the field.
-    #[cfg(test)]
-    if let Some(person) = test_persons::person(&row.id) {
-        return Some(person);
-    }
-    let _ = row;
-    None
-}
-
-/// Persons for listed sign-ins in tests, until the client decodes the vault's
-/// `person_id`. Keyed by credential id, so a test must use credential ids no
-/// other test lists.
-#[cfg(test)]
-pub(crate) mod test_persons {
-    use std::collections::BTreeMap;
-    use std::sync::Mutex;
-
-    static PERSONS: Mutex<BTreeMap<String, &'static str>> = Mutex::new(BTreeMap::new());
-
-    pub(crate) fn set(credential: &str, person: Option<&str>) {
-        let mut persons = PERSONS.lock().unwrap();
-        match person {
-            Some(person) => {
-                persons.insert(credential.to_owned(), Box::leak(person.to_owned().into()));
-            }
-            None => {
-                persons.remove(credential);
-            }
-        }
-    }
-
-    pub(super) fn person(credential: &str) -> Option<&'static str> {
-        PERSONS.lock().unwrap().get(credential).copied()
-    }
+    row.person_id.as_deref().filter(|id| !id.is_empty())
 }
 
 /// One sign-in of a split workspace.
@@ -113,19 +79,10 @@ pub(crate) enum ReadingAccount {
 /// Rewrite each split sign-in's `account_id` to its seat key and index the
 /// result. Every other row is returned unchanged.
 pub(crate) fn derive(listing: &ScopedCredentialListing) -> (ScopedCredentialListing, SeatAccounts) {
-    derive_with(listing, |row| listed_person_id(row).map(str::to_owned))
-}
-
-/// Apply [`derive`] with `person_of` naming each row's person. Tests use this
-/// to supply persons the published client cannot decode yet.
-pub(crate) fn derive_with(
-    listing: &ScopedCredentialListing,
-    person_of: impl Fn(&ListedCredential) -> Option<String>,
-) -> (ScopedCredentialListing, SeatAccounts) {
     let persons: Vec<Option<String>> = listing
         .credentials
         .iter()
-        .map(|row| person_of(row).filter(|id| !id.is_empty()))
+        .map(|row| listed_person_id(row).map(str::to_owned))
         .collect();
     // The group rule: rows sharing (`refresh_adapter`, `account_id`) split only
     // when every row names a person and they name at least two. One person
@@ -217,6 +174,11 @@ impl SeatAccounts {
     /// seat, and every other key unchanged.
     pub(crate) fn vault_account<'a>(&'a self, key: &'a str) -> &'a str {
         self.workspace_of_key.get(key).map_or(key, String::as_str)
+    }
+
+    /// The vault account id behind each seat key.
+    pub(crate) fn seat_workspaces(&self) -> &BTreeMap<String, String> {
+        &self.workspace_of_key
     }
 
     /// The seat keys of a split workspace, or `None` when `account` is not one.

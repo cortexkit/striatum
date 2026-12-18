@@ -189,9 +189,17 @@ impl Ctx<'_> {
     fn provider_policy(&self, provider: &str) -> AllocatorPolicy {
         self.classes.as_ref().map_or_else(
             || self.policy.clone(),
-            |classes| classes.config.allocator_policy(provider),
+            |classes| seated_policy(classes, provider),
         )
     }
+}
+
+/// The provider's allocator policy, with the vault workspace of each seat so an
+/// account order naming a workspace still ranks its seats.
+fn seated_policy(classes: &ClassContext, provider: &str) -> AllocatorPolicy {
+    let mut policy = classes.config.allocator_policy(provider);
+    policy.account_workspaces = classes.credentials.seat_accounts.seat_workspaces().clone();
+    policy
 }
 
 /// The immutable request inputs a command may use while holding the writer.
@@ -210,7 +218,7 @@ impl CommandContext {
     fn provider_policy(&self, provider: &str) -> AllocatorPolicy {
         self.classes.as_ref().map_or_else(
             || self.policy.clone(),
-            |classes| classes.config.allocator_policy(provider),
+            |classes| seated_policy(classes, provider),
         )
     }
 }
