@@ -1369,15 +1369,15 @@ impl<'a> Allocator<'a> {
                 }
             }
             let order = || {
-                let order = self
-                    .order_index(&a.view.account_id)
-                    .cmp(&self.order_index(&b.view.account_id))
-                    .then_with(|| a.view.account_id.cmp(&b.view.account_id));
-                if self.policy.fallback_first {
-                    order.reverse()
+                let a_index = self.order_index(&a.view.account_id);
+                let b_index = self.order_index(&b.view.account_id);
+                let both_listed = a_index != usize::MAX && b_index != usize::MAX;
+                let positions = if both_listed && self.policy.fallback_first {
+                    b_index.cmp(&a_index)
                 } else {
-                    order
-                }
+                    a_index.cmp(&b_index)
+                };
+                positions.then_with(|| a.view.account_id.cmp(&b.view.account_id))
             };
             if self.policy.strategy == AccountStrategy::Ordered {
                 return order();

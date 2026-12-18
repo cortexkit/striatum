@@ -198,7 +198,7 @@ Preferred account order, as a list of account IDs. Used by the `ordered` strateg
 
 ### `/accounts/ordered`
 
-For the `ordered` strategy: `main-first` tries accounts in `/accounts/order` order; `fallback-first` reverses that order. Default: `main-first`.
+For the `ordered` strategy: `main-first` tries accounts in `/accounts/order` order; `fallback-first` reverses the listed accounts. In either mode, unlisted accounts come last, in ascending account ID order. Default: `main-first`.
 
 ### `/accounts/paid_credits`
 
