@@ -7,7 +7,7 @@ use subc_protocol::config::{
     ConfigGetReply, ConfigGetRequest, ConfigStatus, ConfigView, Layer, CONFIG_APPLIED_OP,
     CONFIG_GET_OP,
 };
-use tokio::time::Instant;
+use tokio::{sync::Semaphore, time::Instant};
 
 use super::session::{applied_request, Wire};
 use crate::project_settings::Overrides;
@@ -16,6 +16,9 @@ use subc_client_rs::config::ConfigError;
 const CALL_TIMEOUT: Duration = Duration::from_secs(1);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(2);
 const RETRY_DELAY: Duration = Duration::from_secs(1);
+// The daemon limits project-scoped config.get calls per module connection.
+const MAX_PROJECT_GETS: usize = 8;
+const BUSY_BACKOFFS: [Duration; 2] = [Duration::from_millis(50), Duration::from_millis(100)];
 
 type RequestView = tokio::sync::OnceCell<Option<Arc<Overrides>>>;
 
@@ -38,9 +41,18 @@ impl RequestViews {
     }
 }
 
-#[derive(Default)]
 pub(super) struct Projects {
     state: Mutex<State>,
+    gets: Semaphore,
+}
+
+impl Default for Projects {
+    fn default() -> Self {
+        Self {
+            state: Mutex::default(),
+            gets: Semaphore::new(MAX_PROJECT_GETS),
+        }
+    }
 }
 
 #[derive(Default)]
@@ -268,10 +280,37 @@ enum Delivery {
     },
 }
 
-async fn fetch(wire: &Wire, project: &str) -> Result<Delivery, String> {
+async fn get_project_config(wire: &Wire, project: &str) -> Result<serde_json::Value, ConfigError> {
     let mut request = ConfigGetRequest::new();
     request.project_id = Some(project.into());
-    let body = match wire.call(CONFIG_GET_OP, &request, CALL_TIMEOUT).await {
+    let mut backoffs = BUSY_BACKOFFS.into_iter();
+    loop {
+        let result = {
+            let _permit = wire
+                .projects
+                .gets
+                .acquire()
+                .await
+                .map_err(|_| ConfigError::ConnectionClosed)?;
+            wire.call(CONFIG_GET_OP, &request, CALL_TIMEOUT).await
+        };
+        if matches!(&result, Err(ConfigError::Refused(error)) if error.code == "config_busy") {
+            if let Some(delay) = backoffs.next() {
+                tracing::debug!(
+                    project_id = project,
+                    ?delay,
+                    "config_busy: retrying project settings lookup"
+                );
+                tokio::time::sleep(delay).await;
+                continue;
+            }
+        }
+        return result;
+    }
+}
+
+async fn fetch(wire: &Wire, project: &str) -> Result<Delivery, String> {
+    let body = match get_project_config(wire, project).await {
         Ok(body) => body,
         Err(ConfigError::Refused(error)) if error.code == "unknown_project" => {
             return Ok(Delivery::UnknownProject)

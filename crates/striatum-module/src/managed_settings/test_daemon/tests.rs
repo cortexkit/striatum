@@ -30,6 +30,10 @@ struct State {
     global: Option<ConfigView>,
     projects: BTreeMap<String, Reply>,
     gets: BTreeMap<String, usize>,
+    project_get_limit: Option<usize>,
+    peak_project_gets: usize,
+    busy_refusals: usize,
+    busy_replies: BTreeMap<String, usize>,
     reports: Vec<ConfigAppliedRequest>,
     report_bytes: Vec<Vec<u8>>,
     report_attempts: usize,
@@ -117,6 +121,7 @@ impl Daemon {
         };
         let connection = tokio::spawn(async move {
             let mut ready_tx = Some(ready_tx);
+            let mut project_replies = JoinSet::new();
             loop {
                 let frame = tokio::select! {
                     req = rx.recv() => {
@@ -148,6 +153,23 @@ impl Daemon {
                                     continue;
                                 };
                                 *state.gets.entry(project.clone()).or_default() += 1;
+                                let scripted_busy = state.busy_replies.get_mut(&project)
+                                    .filter(|remaining| **remaining > 0);
+                                let busy = if let Some(remaining) = scripted_busy {
+                                    *remaining -= 1;
+                                    true
+                                } else {
+                                    state.project_get_limit.is_some_and(|limit| project_replies.len() >= limit)
+                                };
+                                if busy {
+                                    state.busy_refusals += 1;
+                                    let reply = response(&request, FrameType::Error, crate::ErrorBody::new(
+                                        "config_busy", "live project config queue is full",
+                                    ));
+                                    assert!(session.dispatch(&reply));
+                                    replied_tx.send_modify(|count| *count += 1);
+                                    continue;
+                                }
                                 let frame = match state.projects.get(&project) {
                                     Some(Reply::Layer(layer)) => {
                                         response(&request, kind, ConfigGetReply::new(Some(project_view(&user, &project, layer)), None))
@@ -164,8 +186,17 @@ impl Daemon {
                                     Some(Reply::Captured(kind, bytes)) => raw_frame(*kind, request.header.corr, bytes.to_vec()),
                                     None => response(&request, FrameType::Error, crate::ErrorBody::new("unknown_project", "no such project")),
                                 };
-                                assert!(session.dispatch(&frame));
-                                replied_tx.send_modify(|count| *count += 1);
+                                if state.project_get_limit.is_some() {
+                                    // Keep replies outstanding while the connection accepts more calls.
+                                    project_replies.spawn(async move {
+                                        tokio::time::sleep(Duration::from_millis(25)).await;
+                                        frame
+                                    });
+                                    state.peak_project_gets = state.peak_project_gets.max(project_replies.len());
+                                } else {
+                                    assert!(session.dispatch(&frame));
+                                    replied_tx.send_modify(|count| *count += 1);
+                                }
                                 continue;
                             }
                             CONFIG_APPLIED_OP => {
@@ -182,6 +213,11 @@ impl Daemon {
                         }
                     }
                     Some(hint) = pushes.recv() => hint,
+                    Some(reply) = project_replies.join_next(), if !project_replies.is_empty() => {
+                        assert!(session.dispatch(&reply.unwrap()));
+                        replied_tx.send_modify(|count| *count += 1);
+                        continue;
+                    }
                     result = session.ready(), if ready_tx.is_some() => {
                         ready_tx.take().unwrap().send(result).unwrap();
                         continue;
@@ -256,6 +292,26 @@ impl Daemon {
             .unwrap_or_default()
     }
 
+    pub(crate) fn limit_project_gets(&self, max_in_flight: usize) {
+        self.state.lock().unwrap().project_get_limit = Some(max_in_flight);
+    }
+
+    pub(crate) fn peak_project_gets(&self) -> usize {
+        self.state.lock().unwrap().peak_project_gets
+    }
+
+    pub(crate) fn busy_refusals(&self) -> usize {
+        self.state.lock().unwrap().busy_refusals
+    }
+
+    pub(crate) fn refuse_busy_for(&self, project: &str, count: usize) {
+        self.state
+            .lock()
+            .unwrap()
+            .busy_replies
+            .insert(project.into(), count);
+    }
+
     pub(crate) fn describes(&self) -> usize {
         self.state.lock().unwrap().describes
     }
@@ -310,8 +366,7 @@ impl Daemon {
         self.change(Some(project)).await;
     }
 
-    /// Send a project change notice without waiting for routing to fetch,
-    /// for a project whose fetch the daemon will not answer.
+    /// Send a project change notice without waiting for routing to fetch.
     pub(crate) fn notify_changed(&self, project: &str) {
         let mut notice = ConfigChanged::new(0, vec![]);
         notice.project_id = Some(project.into());
