@@ -1187,10 +1187,14 @@ impl<'a> Allocator<'a> {
     }
 
     fn order_index(&self, account_id: &str) -> usize {
-        self.policy
-            .account_order
-            .iter()
-            .position(|id| id == account_id)
+        let position = |wanted: &str| self.policy.account_order.iter().position(|id| id == wanted);
+        position(account_id)
+            .or_else(|| {
+                self.policy
+                    .account_workspaces
+                    .get(account_id)
+                    .and_then(|workspace| position(workspace))
+            })
             .unwrap_or(usize::MAX)
     }
 

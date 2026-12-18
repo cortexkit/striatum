@@ -731,3 +731,17 @@ route-bind cases byte for byte.
 | Imported path | Source repository | Source tag | Source commit | SHA-256 |
 | --- | --- | --- | --- | --- |
 | `callosum-provider-route-binds-v1.1/cases.json` | Connected Devices (`callosum`) | `provider-route-binds-vectors-v1.1` | `52521188463c9acec4618026958524c27c0c07b7` | `c797d2f48854bc60b3cac80a753d8325e2712b6df9a1c41f3f8e1f6d1b9679da` |
+
+## Vault ChatGPT per-person identity samples
+
+`claustrum-chatgpt-person-identity-v1/` copies the vault's recorded
+`credential.list_scoped`, `credential.get_scoped` and `auth.watch_scoped`
+replies over synthetic ChatGPT sign-ins byte for byte: one sign-in before and
+after its person is known, two seats of one workspace, and a re-login onto
+another seat. The files matched the folder's `SHA256SUMS` before import.
+
+| Imported path | Source repository | Source commit | Source path | SHA-256 |
+| --- | --- | --- | --- | --- |
+| `claustrum-chatgpt-person-identity-v1/samples.json` | Credentials (`claustrum`) | `c6d99aa4` | `crates/credentials-module/tests/fixtures/chatgpt-person-identity-v1/samples.json` | `adbdec403dccac08213e41254184da9ec735850745bf18970b0e9daa4a17071c` |
+| `claustrum-chatgpt-person-identity-v1/README.md` | Credentials (`claustrum`) | `c6d99aa4` | `crates/credentials-module/tests/fixtures/chatgpt-person-identity-v1/README.md` | `eed92c2e12bb560dbf35336824a80f57eaff4027efd88758a86348ebb6f1f330` |
+| `claustrum-chatgpt-person-identity-v1/SHA256SUMS` | Credentials (`claustrum`) | `c6d99aa4` | `crates/credentials-module/tests/fixtures/chatgpt-person-identity-v1/SHA256SUMS` | `fa928ed7581b60d4f75cb40a151a7f2dc91a283e37184ddce231ca53fa70dd68` |

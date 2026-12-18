@@ -450,3 +450,65 @@ async fn recorded_samples_match_the_handler() {
     }
     crate::route_transport::clear_route_scope(channel, epoch);
 }
+
+/// The workspace seats of `listing()` with the vault's persons, if known.
+fn seated_harness(person_one: Option<&str>, person_two: Option<&str>) -> Arc<Harness> {
+    let mut rows = listing();
+    for row in &mut rows {
+        if row.id.starts_with("oauth:openai:seat-") {
+            // Vault sign-in rows name the adapter that refreshes them.
+            row.refresh_adapter = Some("openai".into());
+        }
+        match row.id.as_str() {
+            "oauth:openai:seat-1" => row.person_id = person_one.map(str::to_owned),
+            "oauth:openai:seat-2" => row.person_id = person_two.map(str::to_owned),
+            _ => {}
+        }
+    }
+    let mut credentials = BrocaCredentials::default();
+    credentials.apply_listing(
+        &ScopedCredentialListing {
+            view: "account-choices-seated".into(),
+            credentials: rows,
+            ..Default::default()
+        },
+        crate::now_ms(),
+    );
+    let harness = Harness::new("account-choices-seats");
+    harness.set_credentials(credentials);
+    harness
+}
+
+async fn openai_accounts(harness: &Arc<Harness>) -> Value {
+    let route = operator(harness).await;
+    let (ty, reply) = route.call(OP, &json!({"provider": "openai"})).await;
+    assert_eq!(ty, FrameType::Response, "{reply}");
+    reply["result"]["providers"][0]["accounts"].clone()
+}
+
+#[tokio::test]
+async fn split_workspace_seats_list_as_separate_accounts() {
+    // Every seat names a distinct person: each is its own account, listed by
+    // the id `accounts.order` takes for it.
+    let harness = seated_harness(Some("person-one"), Some("person-two"));
+    assert_eq!(
+        openai_accounts(&harness).await,
+        json!([
+            {"account_id":"acct-openai-workspace:person-one","kind":"sign_in","sign_ins":[
+                {"email":"seat-one@example.com","org_name":"Example Workspace","plan":"business"}
+            ]},
+            {"account_id":"acct-openai-workspace:person-two","kind":"sign_in","sign_ins":[
+                {"email":"seat-two@example.com","org_name":"Example Workspace","plan":"business"}
+            ]}
+        ])
+    );
+}
+
+#[tokio::test]
+async fn a_workspace_with_an_unknown_seat_lists_as_one_account() {
+    let harness = seated_harness(Some("person-one"), None);
+    assert_eq!(
+        openai_accounts(&harness).await,
+        every_provider()["providers"][2]["accounts"]
+    );
+}

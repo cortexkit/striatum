@@ -20,15 +20,20 @@ fn listing(rows: Vec<ListedCredential>) -> ScopedCredentialListing {
     }
 }
 
+/// `listing` with the vault's `person_id` on the named rows, and its seats.
 fn derive_persons(
     listing: &ScopedCredentialListing,
     persons: &[(&str, &str)],
 ) -> (ScopedCredentialListing, SeatAccounts) {
-    let persons: BTreeMap<String, String> = persons
-        .iter()
-        .map(|(credential, person)| ((*credential).to_owned(), (*person).to_owned()))
-        .collect();
-    derive_with(listing, |row| persons.get(&row.id).cloned())
+    let mut listing = listing.clone();
+    for row in &mut listing.credentials {
+        row.person_id = persons
+            .iter()
+            .find(|(credential, _)| *credential == row.id)
+            .map(|(_, person)| (*person).to_owned());
+    }
+    let (derived, seats) = derive(&listing);
+    (derived, seats)
 }
 
 fn accounts(listing: &ScopedCredentialListing) -> Vec<Option<&str>> {
@@ -77,7 +82,7 @@ fn seat_keys_keep_a_workspace_with_any_unknown_person_merged() {
         row("seat-b", "adapter", WORKSPACE),
     ]);
     let (derived, seats) = derive_persons(&raw, &[("seat-a", "pa")]);
-    assert_eq!(derived, raw);
+    assert_eq!(accounts(&derived), accounts(&raw));
     assert!(seats.is_empty());
     assert_eq!(seats.incoming(WORKSPACE, Some("seat-a")), [WORKSPACE]);
 }
@@ -100,7 +105,7 @@ fn seat_keys_never_change_a_single_person_or_a_single_sign_in() {
             ("combined", "person-1"),
         ],
     );
-    assert_eq!(derived, raw);
+    assert_eq!(accounts(&derived), accounts(&raw));
     assert!(seats.is_empty());
 }
 
@@ -111,7 +116,7 @@ fn seat_keys_group_by_refresh_adapter_as_well_as_account() {
         row("seat-b", "another", WORKSPACE),
     ]);
     let (derived, _) = derive_persons(&raw, &[("seat-a", "pa"), ("seat-b", "pb")]);
-    assert_eq!(derived, raw);
+    assert_eq!(accounts(&derived), accounts(&raw));
 }
 
 #[test]
@@ -200,7 +205,11 @@ fn seat_keys_leave_a_combined_person_organization_row_unchanged() {
         .as_deref()
         .unwrap()
         .starts_with(&format!("{person}:")));
-    let (derived, seats) = derive_with(&raw, |_| Some(person.clone()));
+    assert_eq!(
+        raw.credentials[0].person_id.as_deref(),
+        Some(person.as_str())
+    );
+    let (derived, seats) = derive(&raw);
     assert_eq!(derived, raw);
     assert!(seats.is_empty());
     assert_eq!(seats.person(&raw.credentials[0].id), Some(person.as_str()));
@@ -293,5 +302,129 @@ fn seat_exclusions_report_the_seat_that_recovers_first() {
         serde_json::json!([
             {"account_id": WORKSPACE, "reason": "confirmed_fence", "reset_at_ms": 9_000}
         ])
+    );
+}
+
+#[test]
+fn seat_keys_count_a_copied_row_as_its_original_person() {
+    // A row read from another computer's vault carries its original's person
+    // and is not marked as a copy.
+    let raw = listing(vec![
+        row("seat-a", "adapter", WORKSPACE),
+        row("seat-a-copy", "adapter", WORKSPACE),
+        row("seat-b", "adapter", WORKSPACE),
+    ]);
+    let (derived, seats) = derive_persons(
+        &raw,
+        &[("seat-a", "pa"), ("seat-a-copy", "pa"), ("seat-b", "pb")],
+    );
+    assert_eq!(
+        accounts(&derived),
+        [
+            Some("workspace-1:pa"),
+            Some("workspace-1:pa"),
+            Some("workspace-1:pb")
+        ]
+    );
+    assert_eq!(
+        seats.workspace_seats(WORKSPACE).unwrap(),
+        &BTreeSet::from(["workspace-1:pa".to_owned(), "workspace-1:pb".to_owned()])
+    );
+    assert_eq!(
+        seats.incoming(WORKSPACE, Some("seat-a-copy")),
+        ["workspace-1:pa"]
+    );
+
+    // A copy whose person is not known yet keeps the workspace merged.
+    let (derived, seats) = derive_persons(&raw, &[("seat-a", "pa"), ("seat-b", "pb")]);
+    assert_eq!(accounts(&derived), accounts(&raw));
+    assert!(seats.is_empty());
+}
+
+/// The vault's recorded `credential.list_scoped` reply for one sample case,
+/// decoded from its exact bytes.
+fn person_sample(case: &str) -> ScopedCredentialListing {
+    use base64::Engine;
+    let samples: serde_json::Value = serde_json::from_str(include_str!(
+        "../fixtures/claustrum-chatgpt-person-identity-v1/samples.json"
+    ))
+    .unwrap();
+    let encoded = samples["cases"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["case"] == case)
+        .unwrap_or_else(|| panic!("no sample {case}"))["reply_b64url"]
+        .as_str()
+        .unwrap();
+    let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(encoded)
+        .unwrap();
+    let listing = cortexkit_claustrum_client::decode_list_scoped_reply(
+        serde_json::from_slice(&bytes).unwrap(),
+    )
+    .unwrap();
+    assert!(
+        listing.undecodable_credentials.is_empty(),
+        "{case}: {listing:?}"
+    );
+    listing
+}
+
+#[test]
+fn seat_keys_follow_the_vaults_recorded_person_samples() {
+    const SHARED: &str = "workspace-synthetic-shared";
+    let keys = |case: &str| {
+        let raw = person_sample(case);
+        let (derived, _) = derive(&raw);
+        derived
+            .credentials
+            .iter()
+            .map(|row| (row.id.clone(), row.account_id.clone().unwrap()))
+            .collect::<Vec<_>>()
+    };
+    // Before and after the person is known, one sign-in keeps the workspace key.
+    let before = person_sample("before_list_scoped");
+    assert_eq!(listed_person_id(&before.credentials[0]), None);
+    assert_eq!(
+        keys("before_list_scoped"),
+        [("chatgpt:openai".into(), SHARED.into())]
+    );
+    let established = person_sample("established_list_scoped");
+    assert_eq!(
+        listed_person_id(&established.credentials[0]),
+        Some("person-synthetic-first")
+    );
+    assert_eq!(
+        keys("established_list_scoped"),
+        [("chatgpt:openai".into(), SHARED.into())]
+    );
+    // Two seats with distinct persons are two accounts.
+    assert_eq!(
+        keys("workspace_seats_list_scoped"),
+        [
+            (
+                "chatgpt:openai".into(),
+                format!("{SHARED}:person-synthetic-first")
+            ),
+            (
+                "chatgpt:openai:second-seat".into(),
+                format!("{SHARED}:person-synthetic-second")
+            ),
+        ]
+    );
+    // A re-login onto another seat is another person's allowance.
+    assert_eq!(
+        keys("relogin_list_scoped"),
+        [
+            (
+                "chatgpt:openai".into(),
+                format!("{SHARED}:person-synthetic-relogin")
+            ),
+            (
+                "chatgpt:openai:second-seat".into(),
+                format!("{SHARED}:person-synthetic-second")
+            ),
+        ]
     );
 }

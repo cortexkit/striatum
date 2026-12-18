@@ -4,7 +4,6 @@
 //! vault's own workspace id and the seat's credential.
 
 use super::*;
-use crate::seat_accounts::test_persons;
 
 const WORKSPACE: &str = "00000000-0000-4000-8000-0000000000aa";
 const SEAT_A: &str = "oauth:anthropic:seat-split-a";
@@ -15,14 +14,11 @@ const PERSON_B: &str = "person-split-b";
 const KEY_A: &str = "00000000-0000-4000-8000-0000000000aa:person-split-a";
 const KEY_B: &str = "00000000-0000-4000-8000-0000000000aa:person-split-b";
 
-/// The vault rows of one workspace. Each row carries `person_id` on the wire
-/// as the vault sends it; the test person table supplies the same value until
-/// the pinned client decodes it.
+/// The vault rows of one workspace, each with `person_id` when the vault knows it.
 fn workspace_listing(view: &str, seats: &[(&str, Option<&str>)]) -> ScopedCredentialListing {
     let credentials: Vec<Value> = seats
         .iter()
         .map(|(credential, person)| {
-            test_persons::set(credential, *person);
             let mut row = json!({
                 "id": credential, "type": "oauth", "auth_method": "oauth", "state": "active",
                 "incarnation": format!("incarnation-{credential}"), "record_version": 1,
@@ -645,4 +641,160 @@ async fn model_runner_round_trip_with_vault_ids_reaches_each_seat() {
         "{served:?}"
     );
     assert_eq!(served.1["result"]["observation"]["bound"], true);
+}
+
+#[tokio::test]
+async fn an_account_order_naming_the_workspace_ranks_each_seat_there() {
+    const OTHER_LOGIN: &str = "oauth:anthropic:seat-split-other";
+    const OTHER: &str = "00000000-0000-4000-8000-0000000000bb";
+    let _clock = crate::InjectedClock::set(NOW as u64);
+    let mut fixture = Fixture::empty();
+    let mut listing = workspace_listing(
+        "ordered",
+        &[(SEAT_A, Some(PERSON_A)), (SEAT_B, Some(PERSON_B))],
+    );
+    let mut other = listing.credentials[0].clone();
+    other.id = OTHER_LOGIN.into();
+    other.account_id = Some(OTHER.into());
+    other.person_id = None;
+    other.incarnation = Some("incarnation-other".into());
+    listing.credentials.push(other);
+    fixture.apply_listing(NOW, &listing);
+    fixture.bind().await;
+    let mut other_usage = seat_usage(OTHER_LOGIN, None, NOW, 5.0);
+    other_usage["account"] = json!(OTHER);
+    fixture
+        .ingest
+        .snapshot(
+            NOW,
+            &[
+                seat_usage(SEAT_A, Some(PERSON_A), NOW, 30.0),
+                seat_usage(SEAT_B, Some(PERSON_B), NOW, 40.0),
+                other_usage,
+            ],
+            true,
+        )
+        .await;
+    let fixture = &fixture;
+    let pick =
+        |order: Value, id: &'static str| {
+            fixture.harness.edit_config(|config| {
+                config["accounts"] = json!({"strategy": "ordered", "order": order});
+            });
+            async move {
+                let _clock = crate::InjectedClock::set(NOW as u64);
+                let reply = fixture.route.as_ref().unwrap().call("route.account_for", &json!({
+                "provider": "anthropic", "model": MODEL, "admission_id": id,
+                "conversation_key": id, "initial_input_bytes": 1000, "hold_wait_max_s": 0,
+                "candidates": {"view_digest": "runner-list", "accounts": [
+                    {"account_id": WORKSPACE, "credential_id": SEAT_A},
+                    {"account_id": WORKSPACE, "credential_id": SEAT_B},
+                    {"account_id": OTHER, "credential_id": OTHER_LOGIN},
+                ]},
+            })).await;
+                assert_no_seat_key(&reply.1);
+                assert_eq!(reply.0, FrameType::Response, "{reply:?}");
+                reply.1["result"]["account"]["credential_id"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned()
+            }
+        };
+    // An order written before the split names the workspace: its seats keep
+    // that place, ahead of the account with more quota left.
+    let first = pick(json!([WORKSPACE, OTHER]), "workspace-first").await;
+    assert!([SEAT_A, SEAT_B].contains(&first.as_str()), "{first}");
+    assert_eq!(
+        pick(json!([OTHER, WORKSPACE]), "other-first").await,
+        OTHER_LOGIN
+    );
+    // An entry naming the seat itself wins over the workspace entry.
+    assert_eq!(
+        pick(json!([KEY_B, OTHER, WORKSPACE]), "seat-b-first").await,
+        SEAT_B
+    );
+}
+
+#[tokio::test]
+async fn a_copied_row_joins_its_original_seat() {
+    const COPY: &str = "oauth:anthropic:seat-split-a-copy";
+    let _clock = crate::InjectedClock::set(NOW as u64);
+    let mut fixture = Fixture::empty();
+    // Another computer's copy of seat A, listed without a marker.
+    fixture.apply_listing(
+        NOW,
+        &workspace_listing(
+            "with-copy",
+            &[
+                (SEAT_A, Some(PERSON_A)),
+                (COPY, Some(PERSON_A)),
+                (SEAT_B, Some(PERSON_B)),
+            ],
+        ),
+    );
+    fixture.bind().await;
+    let quota = crate::ACCOUNT_QUOTA.get().unwrap().lock().unwrap();
+    let identities: Vec<_> = quota
+        .roster
+        .iter()
+        .flat_map(|roster| &roster.identities)
+        .map(|identity| {
+            (
+                identity.account_id.as_str(),
+                identity.credential_ids.clone(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        identities,
+        [
+            (KEY_A, vec![SEAT_A.to_owned(), COPY.to_owned()]),
+            (KEY_B, vec![SEAT_B.to_owned()]),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn the_vaults_recorded_seat_split_carries_the_first_sign_in() {
+    // The vault's own samples: one sign-in whose person becomes known, then a
+    // second seat in the same workspace, both for the same incarnation.
+    let sample = |case: &str| {
+        use base64::Engine;
+        let samples: Value = serde_json::from_str(include_str!(
+            "../../../../fixtures/claustrum-chatgpt-person-identity-v1/samples.json"
+        ))
+        .unwrap();
+        let entry = samples["cases"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|entry| entry["case"] == case)
+            .unwrap()
+            .clone();
+        let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .decode(entry["reply_b64url"].as_str().unwrap())
+            .unwrap();
+        decode_list_scoped_reply(serde_json::from_slice(&bytes).unwrap()).unwrap()
+    };
+    let _clock = crate::InjectedClock::set(NOW as u64);
+    let mut fixture = Fixture::empty();
+    fixture.apply_listing(NOW, &sample("established_list_scoped"));
+    {
+        let quota = crate::ACCOUNT_QUOTA.get().unwrap().lock().unwrap();
+        assert_eq!(
+            quota.credential_identities["chatgpt:openai"].account_id,
+            "workspace-synthetic-shared"
+        );
+        assert!(quota.identity_aliases.is_empty());
+    }
+    fixture.apply_listing(NOW + 1_000, &sample("workspace_seats_list_scoped"));
+    let quota = crate::ACCOUNT_QUOTA.get().unwrap().lock().unwrap();
+    assert_eq!(
+        quota.carried_account("chatgpt:openai", "workspace-synthetic-shared"),
+        Some("workspace-synthetic-shared:person-synthetic-first")
+    );
+    assert_eq!(
+        quota.credential_identities["chatgpt:openai:second-seat"].account_id,
+        "workspace-synthetic-shared:person-synthetic-second"
+    );
 }

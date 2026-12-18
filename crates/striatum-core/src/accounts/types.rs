@@ -505,6 +505,13 @@ pub struct AllocatorPolicy {
     pub account_request_principals: Vec<String>,
     /// Tie-break order, before account UUID byte order.
     pub account_order: Vec<String>,
+    /// The vault account id behind each account key that names one person's
+    /// seat in a shared workspace. An `account_order` entry naming the
+    /// workspace ranks each of its seats that no entry names itself, so an
+    /// order written before the workspace split keeps applying. Routing fills
+    /// it from the vault listing; it is not part of the published policy.
+    #[serde(skip)]
+    pub account_workspaces: std::collections::BTreeMap<String, String>,
     /// When a block has no known reset and no Retry-After hint, the next
     /// admission may try the account this long after confirmation.
     #[serde(default = "default_unknown_reset_retry_ms")]
@@ -568,6 +575,7 @@ impl Default for AllocatorPolicy {
             requested_account_factor: 2.0,
             account_request_principals: Vec::new(),
             account_order: Vec::new(),
+            account_workspaces: Default::default(),
             unknown_reset_retry_ms: default_unknown_reset_retry_ms(),
             full_band_ms: 5 * 60_000,
             excluded_band_ms: 20 * 60_000,
