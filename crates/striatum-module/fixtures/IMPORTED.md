@@ -354,6 +354,20 @@ The supplied golden is unchanged. The reader tests compare it with the earlier
 selection tests use the captured OpenAI and Gemini model replies and add
 test-only media declarations for the two Gemini engines.
 
+## Fusiform ordinary catalog video and cached image rates
+
+Source: `crates/fusiform-module/fixtures/served-payloads.json` in Fusiform.
+
+| Imported path | Source commit | SHA-256 |
+| --- | --- | --- |
+| `fusiform-74103148/served-payloads.json` | `74103148` | `8a1946a9d273bb6aabb0999894aa4aa4402011d8db42334e04a0502c498de406` |
+| `fusiform-74103148/served-payloads.parent.json` | `4ee92cb0` (two-case extract) | `a60bb5a2e05beeecc7ae9314e17437f71f155ce3d0c237cc8f2a91cd7ae6872d` |
+
+The full capture is byte-for-byte unchanged. The parent extract keeps the
+GPT Image Flare and GPT-Realtime-2.1 cases byte for byte inside a new enclosing
+object. The full parent capture's SHA-256 is
+`67c168a7c291209f8b2de704c725b774d7c6cc4b1d910bf8048c1c7d1122d4d3`.
+
 ## Worker-runner unpinned llm_classify routing request
 
 The select envelope was copied byte for byte from the worker runner's capture and verified

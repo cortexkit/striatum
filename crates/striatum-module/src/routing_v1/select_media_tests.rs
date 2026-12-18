@@ -39,6 +39,9 @@ mod local_grades;
 #[path = "media_wave_select_tests.rs"]
 mod media_wave;
 
+#[path = "ordinary_catalog_rate_selection_tests.rs"]
+mod ordinary_catalog_rate_selection;
+
 #[path = "desktop_voice_selection_tests.rs"]
 mod desktop_voice;
 
