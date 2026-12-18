@@ -184,6 +184,44 @@ fn strategies_order_within_the_supplied_account_class() {
 }
 
 #[test]
+fn configured_account_order_keeps_unlisted_accounts_last() {
+    let order = ["listed-b", "listed-c", "listed-a"];
+    let main_first = ["listed-b", "listed-c", "listed-a", "extra-a", "extra-z"];
+    let fallback_first = ["listed-a", "listed-c", "listed-b", "extra-a", "extra-z"];
+    for strategy in [
+        AccountStrategy::Ordered,
+        AccountStrategy::RoundRobin,
+        AccountStrategy::Hybrid,
+        AccountStrategy::Sticky,
+    ] {
+        for reverse in [false, true] {
+            let mut state = state(&["extra-z", "listed-a", "listed-b", "extra-a", "listed-c"]);
+            state.policy.strategy = strategy;
+            state.policy.account_order = order.map(String::from).to_vec();
+            state.policy.fallback_first = reverse;
+
+            let mut choices = Vec::new();
+            for _ in 0..main_first.len() {
+                let id = chosen(decide(&request(), &state, NOW));
+                state
+                    .roster
+                    .as_mut()
+                    .unwrap()
+                    .accounts
+                    .retain(|account| account.account_id != id);
+                choices.push(id);
+            }
+            let expected = if reverse && strategy != AccountStrategy::Sticky {
+                fallback_first
+            } else {
+                main_first
+            };
+            assert_eq!(choices, expected, "{strategy:?}, fallback-first={reverse}");
+        }
+    }
+}
+
+#[test]
 fn absent_quota_still_spreads_new_sticky_conversations() {
     let mut state = state(&["a", "b"]);
     state.admissions.push(AdmissionDemand {
