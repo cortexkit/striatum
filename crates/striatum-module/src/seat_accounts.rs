@@ -168,6 +168,7 @@ impl SeatAccounts {
     }
 
     /// The person the vault lists for `credential`, when it names one.
+    #[cfg(test)]
     pub(crate) fn person(&self, credential: &str) -> Option<&str> {
         self.persons.get(credential)?.as_deref()
     }
