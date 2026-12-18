@@ -151,6 +151,13 @@ fn seat_readings_map_by_sign_in_then_by_person() {
         seats.reading_account(Some(WORKSPACE), Some("gone"), Some("pb")),
         rekey("workspace-1:pb")
     );
+    // A person who is no listed seat of the workspace names no account.
+    assert_eq!(
+        seats.reading_account(Some(WORKSPACE), Some("gone"), Some("px")),
+        ReadingAccount::NoSeat {
+            workspace: WORKSPACE.into()
+        }
+    );
     assert_eq!(
         seats.reading_account(Some(WORKSPACE), None, None),
         ReadingAccount::NoSeat {
@@ -220,7 +227,7 @@ fn seat_keys_never_reach_the_wire() {
     // Only account members are mapped.
     assert_eq!(answer["unrelated"], "workspace-1:pa");
 
-    // Every seat excluded: the workspace is listed once per reason.
+    // Every seat excluded: the workspace is listed once.
     let mut all = serde_json::json!({"exclusions": [
         {"account_id": "workspace-1:pa", "reason": "confirmed_fence"},
         {"account_id": "workspace-1:pb", "reason": "confirmed_fence"},
@@ -240,4 +247,51 @@ fn seat_keys_never_reach_the_wire() {
     ]});
     seats.to_wire(&mut partial);
     assert_eq!(partial["exclusions"], serde_json::json!([]));
+}
+
+#[test]
+fn seat_exclusions_report_the_seat_that_recovers_first() {
+    let raw = listing(vec![
+        row("seat-a", "adapter", WORKSPACE),
+        row("seat-b", "adapter", WORKSPACE),
+    ]);
+    let (_, seats) = derive_persons(&raw, &[("seat-a", "pa"), ("seat-b", "pb")]);
+    let later = serde_json::json!(
+        {"account_id": "workspace-1:pa", "reason": "confirmed_fence", "reset_at_ms": 9_000}
+    );
+    let earlier = serde_json::json!(
+        {"account_id": "workspace-1:pb", "reason": "below_reserve", "reset_at_ms": 5_000}
+    );
+    // A seat's own latest exclusion binds it: seat A is usable at 9 000 only.
+    let seat_a_undated =
+        serde_json::json!({"account_id": "workspace-1:pa", "reason": "quota_missing"});
+    for order in [
+        vec![later.clone(), earlier.clone()],
+        vec![earlier.clone(), later.clone()],
+        vec![seat_a_undated.clone(), earlier.clone(), later.clone()],
+        vec![later.clone(), earlier.clone(), seat_a_undated.clone()],
+    ] {
+        let mut detail = serde_json::json!({ "exclusions": order });
+        seats.to_wire(&mut detail);
+        assert_eq!(
+            detail["exclusions"],
+            serde_json::json!([
+                {"account_id": WORKSPACE, "reason": "below_reserve", "reset_at_ms": 5_000}
+            ]),
+            "{detail}"
+        );
+    }
+    // Seat B's latest exclusion is later than seat A's: seat A recovers first.
+    let mut detail = serde_json::json!({"exclusions": [
+        later.clone(),
+        earlier.clone(),
+        {"account_id": "workspace-1:pb", "reason": "confirmed_fence", "reset_at_ms": 12_000},
+    ]});
+    seats.to_wire(&mut detail);
+    assert_eq!(
+        detail["exclusions"],
+        serde_json::json!([
+            {"account_id": WORKSPACE, "reason": "confirmed_fence", "reset_at_ms": 9_000}
+        ])
+    );
 }

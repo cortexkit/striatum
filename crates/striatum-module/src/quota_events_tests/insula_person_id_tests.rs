@@ -197,6 +197,11 @@ fn insula_reading_without_a_seat_in_a_split_workspace_is_not_used() {
     // Seat A's row names neither a person nor a listed sign-in.
     rows[0].as_object_mut().unwrap().remove("personId");
     rows[0]["credentialRef"] = json!("chatgpt:openai:unlisted");
+    // A row naming a person who is no listed seat of the workspace.
+    let mut stranger = rows[1].clone();
+    stranger["credentialRef"] = json!("chatgpt:openai:unlisted-seat");
+    stranger["personId"] = json!("user-0000000000000000000000c3");
+    rows.push(stranger);
     live.store(&serde_json::to_vec(&envelope).unwrap(), false)
         .expect("inventory accepted");
     assert!(live.store.account_quota_readings().unwrap().is_empty());

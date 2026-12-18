@@ -600,12 +600,16 @@ pub(crate) async fn answer(
     let answer = answer_inner(method, params, caller, deps).await;
     if !matches!(
         method,
-        ops::ROUTE_ACCOUNT_FOR | ops::ROUTE_ACCOUNT_OBSERVE | ops::ROUTE_ACCOUNT_STATUS
+        ops::ROUTE_ACCOUNT_FOR
+            | ops::ROUTE_ACCOUNT_OBSERVE
+            | ops::ROUTE_ACCOUNT_STATUS
+            | ops::ROUTE_EXPLAIN
     ) {
         return answer;
     }
     // Sign-in plugins accept routing's pick only on the vault's own account
-    // id, so a seat key never leaves routing. Replays pass through here too.
+    // id, so a seat key never leaves routing. Replays pass through here too,
+    // and `route.explain` repeats a stored admission answer.
     let seats = match deps.broca_credentials.lock() {
         Ok(credentials) => std::sync::Arc::clone(&credentials.seat_accounts),
         Err(_) => return answer,
