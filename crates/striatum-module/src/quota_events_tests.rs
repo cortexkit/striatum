@@ -11,6 +11,8 @@ use striatum_store::{dev_descriptor, SqliteRouteStateStore};
 
 #[path = "quota_events_tests/admission_roster_tests.rs"]
 pub(crate) mod admission_roster_tests;
+#[path = "quota_events_tests/insula_person_id_tests.rs"]
+mod insula_person_id_tests;
 #[path = "quota_events_tests/quota_health_tests.rs"]
 mod quota_health_tests;
 #[path = "quota_events_tests/startup_outage_tests.rs"]

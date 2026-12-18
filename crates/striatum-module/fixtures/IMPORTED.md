@@ -227,6 +227,20 @@ person and organization ids alongside the combined account id. SHA-256:
 - Get: `2e45527258c1dc9af997dc9e9fbc5d03015f50ffcd8a1a801d2ae660f3471429`
 - List: `df03ace8d4637a8c9a445338276f6a09ad39e079df86213060ec7d0e0834777c`
 
+## Usage Limits ChatGPT seat identity
+
+`insula-person-id-v1.1/` copies the two supplied `usage.get` replies from
+`.cortexkit/internal-docs/contract-ref/insula-person-id-v1.1/` byte for byte.
+They were constructed, not recorded live, for `provider-usage` 0.18.0 on the
+commons branch `provider-usage/person-id`. The supplied `SHA256SUMS` was
+verified before import (manifest SHA-256
+`9ffd39ca3eabc5eeb560491c894c8a9a6202693bbb50141564e25bb3d8d9b932`).
+
+| Imported path | SHA-256 |
+| --- | --- |
+| `insula-person-id-v1.1/usage-get-two-seats.reply.json` | `6ec922f36b43af5d718936a311ab994d368eef41d04d51a298934b74d5d380ae` |
+| `insula-person-id-v1.1/usage-get-person-unknown.reply.json` | `77b4125bc6643962aa2da5135b717bcf73e62201b71e14ffcdc88500a5c24694` |
+
 ## Worker-runner split output-cap harness
 
 `broca-output-cap-harness-1124/routing-slot.json` preserves the exact proposed
