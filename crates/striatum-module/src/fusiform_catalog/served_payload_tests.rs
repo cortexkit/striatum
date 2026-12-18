@@ -8,6 +8,9 @@ use sha2::{Digest, Sha256};
 use std::{collections::BTreeMap, sync::Arc};
 use striatum_core::BillingRate;
 
+#[path = "ordinary_catalog_rates_tests.rs"]
+mod ordinary_catalog_rates;
+
 const GOLDEN: &[u8] = include_bytes!("../../fixtures/served-payloads-710f929f.json");
 const ANTIGRAVITY_GOLDEN: &[u8] = include_bytes!("../../fixtures/served-payloads-dd928ca5.json");
 const STORE_ONLY_GOLDEN: &[u8] = include_bytes!("../../fixtures/served-payloads-c478bb11.json");
