@@ -362,6 +362,14 @@ fn manifest_declares_the_phone_operations_connected_devices_supplied() {
         .expect("route.head_choices in the supplied declaration");
     assert_eq!(head_choices["audience"], serde_json::json!(["phone"]));
     head_choices["audience"] = serde_json::json!(["app", "phone"]);
+    // Routing also declares the desktop's account list, for paired apps only.
+    supplied["provider_declarations"]["callosum"]["phone_operations"]
+        .as_array_mut()
+        .unwrap()
+        .insert(
+            1,
+            serde_json::json!({"surface":"management","name":ROUTE_ACCOUNT_CHOICES_OP,"audience":["app"]}),
+        );
     let manifest = serde_json::to_value(manifest(DEFAULT_MODULE_ID)).unwrap();
     assert_eq!(
         manifest["provider_declarations"],

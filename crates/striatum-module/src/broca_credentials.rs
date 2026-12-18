@@ -613,6 +613,12 @@ impl CredentialData {
         &self.listed
     }
 
+    /// The routing providers one listed credential belongs to, by the same
+    /// mapping the listing join and route admission use.
+    pub(crate) fn listed_providers(&self, row: &ListedCredential) -> Vec<String> {
+        credential_providers(row, &self.catalog_providers)
+    }
+
     /// Exact API-key vault ids grouped by the providers they serve, using the same
     /// metadata mapping as route admission. Credential names are not provider ids.
     pub(crate) fn api_key_credentials_by_provider(

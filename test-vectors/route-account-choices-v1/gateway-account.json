@@ -1,0 +1,1 @@
+{"reply":{"result":{"providers":[{"accounts":[{"account_id":"gateway:anthropic-gw-example","kind":"gateway","sign_ins":[{"email":"gateway-admin@example.com","org_name":"Example Company","plan":"enterprise"}]}],"provider":"anthropic-gw-example"}]}},"request":{"method":"route.account_choices","params":{"provider":"anthropic-gw-example"}}}
