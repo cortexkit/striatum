@@ -1,6 +1,7 @@
 mod both_modules_e2e;
 mod clean_shutdown;
 mod connection_file;
+mod doctor_tests;
 mod help_tests;
 mod managed_settings;
 mod module_page_tests;

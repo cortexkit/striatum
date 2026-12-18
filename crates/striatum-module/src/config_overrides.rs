@@ -465,16 +465,8 @@ pub fn check_config_offline(
     module_id: &str,
     store_path: Option<&Path>,
 ) -> Result<String, String> {
-    let document = match std::fs::read_to_string(path) {
-        Ok(document) => Some(document),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-        Err(error) => return Err(format!("reading {}: {error}", path.display())),
-    };
-    // Check the original text first so duplicate keys and retired settings
-    // still get the routing parser's diagnostics.
-    let active = build_live_config(path, document)?;
-    crate::managed_settings::validate_user_file(module_id, active.document.as_deref())
-        .map_err(|error| format!("invalid config in {}: {error}", path.display()))?;
+    let active = load_offline_config(path, module_id, report_config_warning)
+        .map_err(|error| error.message(path))?;
     let (facts, roster) = store_path
         .map(striatum_store::read_counts_offline)
         .unwrap_or_else(|| {
@@ -490,6 +482,41 @@ pub fn check_config_offline(
     let (subscription_count, exclusion_count, runner_count) = active.rule_counts();
     Ok(format!("subscription_rules={}\nexclusion_rules={exclusion_count}\nrunner_route_rules={runner_count}\ncatalog_facts={}\nvault_roster_credentials={}",
         subscription_count, count(facts), count(roster)))
+}
+
+pub(super) enum OfflineConfigError {
+    Read(std::io::Error),
+    Routing(String),
+    Managed(String),
+}
+
+impl OfflineConfigError {
+    fn message(self, path: &Path) -> String {
+        match self {
+            Self::Read(error) => format!("reading {}: {error}", path.display()),
+            Self::Routing(message) => message,
+            Self::Managed(error) => format!("invalid config in {}: {error}", path.display()),
+        }
+    }
+}
+
+pub(super) fn load_offline_config(
+    path: &Path,
+    module_id: &str,
+    report: impl FnMut(&str),
+) -> Result<LiveConfig, OfflineConfigError> {
+    let document = match std::fs::read_to_string(path) {
+        Ok(document) => Some(document),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => return Err(OfflineConfigError::Read(error)),
+    };
+    // Validate the original text before applying the daemon's settings schema
+    // so the routing parser can still diagnose duplicate keys and retired settings.
+    let active = build_live_config_with_reporter(path, document, report)
+        .map_err(OfflineConfigError::Routing)?;
+    crate::managed_settings::validate_user_file(module_id, active.document.as_deref())
+        .map_err(OfflineConfigError::Managed)?;
+    Ok(active)
 }
 
 pub fn live_config(path: &Path) -> Arc<LiveConfig> {
@@ -532,9 +559,11 @@ fn file_stamp(path: &Path) -> Result<FileStamp, String> {
 }
 
 fn parse_config(document: &str) -> Result<RoutingConfigFile, String> {
-    parse_config_with_reporter(document, |warning| {
-        crate::warn_operator(format!("[striatum] {warning}"));
-    })
+    parse_config_with_reporter(document, report_config_warning)
+}
+
+fn report_config_warning(warning: &str) {
+    crate::warn_operator(format!("[striatum] {warning}"));
 }
 
 fn parse_config_with_reporter(
@@ -693,8 +722,16 @@ pub(super) fn validate_review_document(document: &str) -> Result<(), (Vec<String
 }
 
 fn build_live_config(path: &Path, document: Option<String>) -> Result<LiveConfig, String> {
+    build_live_config_with_reporter(path, document, report_config_warning)
+}
+
+fn build_live_config_with_reporter(
+    path: &Path,
+    document: Option<String>,
+    report: impl FnMut(&str),
+) -> Result<LiveConfig, String> {
     let config = match &document {
-        Some(document) => parse_config(document)
+        Some(document) => parse_config_with_reporter(document, report)
             .map_err(|error| format!("invalid config in {}: {error}", path.display()))?,
         None => RoutingConfigFile::default(),
     };

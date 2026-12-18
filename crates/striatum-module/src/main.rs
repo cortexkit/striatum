@@ -34,6 +34,7 @@ mod config_overrides;
 mod config_policy;
 mod credential_fences;
 mod diagnostics_findings;
+mod doctor;
 mod engram_catalog;
 mod fusiform_catalog;
 mod head_choices;
@@ -274,14 +275,19 @@ fn resolve_storage_descriptor(
         .into_owned();
     Ok(dev_descriptor(module_id, path))
 }
-fn main() {
+fn main() -> std::process::ExitCode {
     // `ck` decides whether `ck striatum ...` is a command domain by running
     // `ck-striatum --ck-domain` once: one headline line and exit 0. Answer
     // before logging, settings or a daemon connection, which the probe has
     // none of.
-    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--ck-domain")) {
-        println!("AI Model Routing: lift a key's block and preview model picks");
-        std::process::exit(0);
+    let mut args = std::env::args_os().skip(1);
+    match args.next().as_deref().and_then(std::ffi::OsStr::to_str) {
+        Some("--ck-domain") => {
+            println!("AI Model Routing: lift a key's block and preview model picks");
+            return std::process::ExitCode::SUCCESS;
+        }
+        Some("doctor") => return doctor::run(&args.collect::<Vec<_>>()),
+        _ => {}
     }
     // Print startup and option errors as plain text (Display), never as Rust
     // `Debug`: returning `Result` from `main` would render each error as
@@ -291,8 +297,9 @@ fn main() {
     logging::startup_phase("entered main");
     if let Err(error) = shutdown::run_main() {
         eprintln!("{error}");
-        std::process::exit(1);
+        return std::process::ExitCode::FAILURE;
     }
+    std::process::ExitCode::SUCCESS
 }
 
 fn initialize_logging() {
@@ -1092,6 +1099,7 @@ pub(crate) fn manifest(module_id: &str) -> ModuleManifest {
                 subc_protocol::scope::SCOPE_ON_BEHALF_OF_CAPABILITY.to_string(),
                 subc_protocol::scope::WORKER_RUNS_CAPABILITY.to_string(),
                 subc_protocol::scope::AGENT_RUN_SCOPES_CAPABILITY.to_string(),
+                "doctor/v1".to_string(),
             ],
             requires: Vec::new(),
             must_never_reach: Vec::new(),
