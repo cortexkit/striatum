@@ -196,6 +196,8 @@ Longest time a request may wait for an account, written like `3600s`, `60m` or `
 
 Preferred account order, as a list of account IDs. Used by the `ordered` strategy and to break ties. Default: empty.
 
+The desktop app's account picker gets these IDs from routing's read-only query `route.account_choices`, which lists, for each provider, every account routing would rank: sign-ins, API keys and company gateway logins. Each account appears once under its ID, with the email, organization name and plan the Credential Vault lists for each login behind it, and `condition` (such as `needs_reauth`) when the vault marks that login unusable. Two logins under one ID, such as two seats in one business workspace, share one position. It never returns a credential ID, key, token or quota figure. Only you can call it, from this computer (not from an agent's session) or from a paired app; a paired phone can't.
+
 ### `/accounts/ordered`
 
 For the `ordered` strategy: `main-first` tries accounts in `/accounts/order` order; `fallback-first` reverses the listed accounts. In either mode, unlisted accounts come last, in ascending account ID order. Default: `main-first`.

@@ -1,0 +1,1 @@
+{"refusal":{"code":"not_permitted","detail":{},"message":"route.account_choices is available only to a local direct route that is not an agent's, or to a paired app through Connected Devices"},"request":{"method":"route.account_choices","params":{}}}

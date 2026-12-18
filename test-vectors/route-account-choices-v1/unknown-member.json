@@ -1,0 +1,1 @@
+{"refusal":{"code":"invalid_request","detail":{"field":"order"},"message":"order is not a member of this request"},"request":{"method":"route.account_choices","params":{"order":["acct-openai-workspace"],"provider":"openai"}}}

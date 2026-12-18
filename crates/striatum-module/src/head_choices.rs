@@ -66,6 +66,18 @@ pub(super) fn recorded_operator_for_test(channel: u16, epoch: u32) -> Option<boo
         .map(|(_, operator)| *operator)
 }
 
+/// Whether the route was bound by the person at this computer or one of their
+/// paired devices, by the rule `remember_bind` recorded at bind time: a local
+/// direct route that is not an agent's, or Connected Devices' attested route.
+/// A rebind under a new epoch, or no recorded bind, is not an operator route.
+pub(crate) fn operator_route(channel: u16, epoch: u32) -> bool {
+    operator_binds()
+        .lock()
+        .ok()
+        .and_then(|binds| binds.get(&channel).copied())
+        .is_some_and(|(bound, operator)| bound == epoch && operator)
+}
+
 pub(super) fn forget_bind(channel: u16, epoch: u32) {
     if let Ok(mut binds) = operator_binds().lock() {
         if binds

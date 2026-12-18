@@ -1,0 +1,1 @@
+{"refusal":{"code":"routing_not_ready","detail":{"retry_after_ms":1000,"retryable":true},"message":"Routing is still loading the vault's list of logins, so it can't list accounts yet. Try again in a second."},"request":{"method":"route.account_choices","params":{}}}

@@ -27,6 +27,9 @@ use crate::{
     account_selection, send, ModuleError, SharedBrocaCredentials, SharedQuotaCache, SharedStore,
 };
 
+mod account_choices;
+#[cfg(test)]
+mod account_choices_tests;
 pub(crate) mod accounts;
 pub(crate) mod budget;
 pub(crate) mod classifier;
@@ -609,6 +612,7 @@ pub(crate) async fn answer(
         ops::ROUTE_BUDGET_QUOTE => reads::budget_quote(params, caller, deps),
         ops::ROUTE_ACCOUNT_STATUS => reads::account_status(params, caller, deps),
         ops::ROUTE_HEAD_CHOICES => reads::head_choices(params, deps),
+        crate::ROUTE_ACCOUNT_CHOICES_OP => account_choices::list(params, caller, deps),
         ops::ROUTE_CONSUMER_MODELS => reads::consumer_models(params, caller, deps),
         ops::ROUTE_MEDIA_CHOICES => media_choices::list(params, caller, deps),
         other => Err(Refusal::new(
