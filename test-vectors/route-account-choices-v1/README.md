@@ -34,7 +34,7 @@ vault listing has no display-name field for a key, so no sample has `label`.
 | `unknown-member.json` | A request member the op does not define: refused `invalid_request`. |
 | `not-ready.json` | Before routing's first vault listing: refused `routing_not_ready` with `retryable` and `retry_after_ms`. |
 | `agent-scoped-refused.json` | A direct route bound under an agent's scope: refused `not_permitted`. |
-| `paired-app.json` | Connected Devices' recorded paired-app bind: admitted, same reply as `every-provider.json`. |
+| `paired-app.json` | The app used a paired computer's connection through Connected Devices: admitted, same reply as `every-provider.json`. |
 
 The test `routing_v1::account_choices_tests::recorded_samples_match_the_handler`
 fails when a recorded file no longer matches the handler's bytes. To re-record
