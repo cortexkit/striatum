@@ -1,6 +1,7 @@
 use super::{advertised_media, key, media_credentials, reserved, select, Harness};
 use crate::fusiform_catalog::{decode_catalog_get, media_batch2_tests::Capture, PlaneCatalog};
 use serde_json::{json, Value};
+use std::collections::BTreeMap;
 
 const BEFORE: &[u8] =
     include_bytes!("../../fixtures/fusiform-74103148/served-payloads.parent.json");
@@ -256,4 +257,220 @@ async fn gpt_live_call_model_ladders_pick_their_engine_on_the_api_key() {
         }
     })
     .await;
+}
+
+const TIME_WINDOW_GOLDEN: &[u8] = include_bytes!("../../fixtures/served-payloads-62368b98.json");
+const DEEPSEEK: &str = "deepseek/deepseek-flash";
+
+fn api_key() -> crate::broca_credentials::ServingMethod {
+    crate::broca_credentials::ServingMethod {
+        auth_method: Some("apikey".into()),
+        reason: "peak-hour fixture".into(),
+    }
+}
+
+/// The settlement rates routing quotes for `plane`'s DeepSeek route.
+fn deepseek_price(
+    plane: &striatum_core::BillingPlane,
+    tier: Option<&str>,
+    input_tokens: u64,
+) -> striatum_core::price_rates::PriceRates {
+    let mut fact = crate::tests::fact("deepseek", "deepseek-flash");
+    fact.billing_plane = Some(plane.clone());
+    striatum_core::price_rates::resolve_price_rates(
+        &fact,
+        Default::default(),
+        striatum_core::price_rates::PriceRateRequest {
+            service_tier: tier,
+            input_tokens: Some(input_tokens),
+            ..Default::default()
+        },
+    )
+    .unwrap()
+}
+
+fn assert_no_peak_keys(plane: &striatum_core::BillingPlane, context: &str) {
+    assert!(
+        plane.rates.keys().all(|key| !key.ends_with(".window.peak")),
+        "{context}: {:?}",
+        plane.rates.keys().collect::<Vec<_>>()
+    );
+}
+
+/// Peak-hour prices on the DeepSeek and Ollama Cloud DeepSeek rows leave the
+/// stored catalog facts and every quoted rate at the base (off-peak) price.
+#[tokio::test]
+async fn peak_hour_rates_stay_out_of_stored_facts_and_quoted_prices() {
+    let _clock = crate::InjectedClock::set(super::samples::NOW as u64);
+    let harness = Harness::new("peak-hour-rates");
+    let capture = Capture::read(TIME_WINDOW_GOLDEN);
+    let methods = ["fast", "flex", "priority", "peak", "window.peak"];
+    for (case, provider, rows) in [
+        (
+            "catalog.get \u{2014} time windows: DeepSeek peak rates and both schedules",
+            "deepseek",
+            &[(DEEPSEEK, Some(0.6))][..],
+        ),
+        (
+            "catalog.get \u{2014} time windows: Ollama Cloud scoped to its DeepSeek rows",
+            "ollama-cloud",
+            &[("ollama-cloud/deepseek-v4.1-flash", None)],
+        ),
+    ] {
+        // The cases ask for rate facts only, which routing would retain
+        // unapplied, so each row gets the presence a full read carries.
+        let mut reply: Value = serde_json::from_slice(capture.reply(case)).unwrap();
+        for row in reply["models"].as_object_mut().unwrap().values_mut() {
+            row["existence"] = json!("present");
+        }
+        let bytes = serde_json::to_vec(&reply).unwrap();
+        let snapshot = decode_catalog_get(&bytes).unwrap();
+        crate::fusiform_catalog::apply_mapped_catalog(
+            harness.store(),
+            &snapshot,
+            None,
+            Some(provider),
+        )
+        .unwrap();
+        let stored = harness.store().get_catalog_facts().unwrap();
+
+        // Without a served API-key plane the ordinary catalog's rates are the
+        // API card, as they are when Fusiform has no plane for the provider.
+        let catalog = PlaneCatalog::default()
+            .with_test_catalog(&bytes)
+            .with_test_refusal(
+                provider,
+                "apikey",
+                br#"{"code":"no_coverage","message":"no plane in this fixture"}"#,
+            );
+        for (route, reasoning) in rows {
+            let (provider_id, model_id) = route.split_once('/').unwrap();
+            let fact = &stored
+                .iter()
+                .find(|row| row.fact.provider_id == provider_id && row.fact.model_id == model_id)
+                .unwrap_or_else(|| panic!("{case}: {route} was not stored"))
+                .fact;
+            assert_eq!(fact.input_rate, Some(0.15), "{route}");
+            assert_eq!(fact.cache_read_rate, Some(0.003), "{route}");
+            assert_eq!(fact.cost_per_m_tok_out, Some(0.6), "{route}");
+            assert_eq!(fact.reasoning_rate, *reasoning, "{route}");
+
+            for method in methods {
+                assert!(catalog.mode_rates(route, Some("apikey"), method).is_empty());
+            }
+            let plane = catalog.for_route(route, &api_key(), false);
+            assert_no_peak_keys(&plane, route);
+            assert_eq!(plane.rate("rate.input"), Some(0.15), "{route}");
+            assert_eq!(plane.rate("rate.cache_read"), Some(0.003), "{route}");
+            assert_eq!(plane.rate("rate.output"), Some(0.6), "{route}");
+            assert_eq!(plane.rate("rate.reasoning"), Some(0.6), "{route}");
+        }
+    }
+
+    // DeepSeek's API-key plane carries the same peak prices beside its base.
+    let plane_reply = capture.reply("apikey deepseek \u{2014} cache-write fill");
+    let served: Value = serde_json::from_slice(plane_reply).unwrap();
+    let peaks: Vec<&String> = served["models"][DEEPSEEK]
+        .as_object()
+        .unwrap()
+        .keys()
+        .filter(|key| key.ends_with(".window.peak"))
+        .collect();
+    assert_eq!(peaks.len(), 4);
+    let catalog = PlaneCatalog::default().with_test_plane(plane_reply);
+    let plane = catalog.for_route(DEEPSEEK, &api_key(), false);
+    assert_no_peak_keys(&plane, "DeepSeek API-key plane");
+    for method in methods {
+        assert!(catalog
+            .mode_rates(DEEPSEEK, Some("apikey"), method)
+            .is_empty());
+    }
+    for input_tokens in [1_000, 1_000_000] {
+        let price = deepseek_price(&plane, None, input_tokens);
+        assert_eq!(
+            (
+                price.input,
+                price.output,
+                price.cache_read,
+                price.cache_write
+            ),
+            (0.15, 0.6, Some(0.003), Some(0.15))
+        );
+        assert_eq!(
+            price.reasoning,
+            striatum_core::price_rates::ReasoningRate::Separate(0.6)
+        );
+    }
+}
+
+/// No served row combines a peak price with a band or a mode yet. These keys
+/// follow the published selector order (above_context, then mode, then
+/// window), so a band, mode or combined quote still picks its off-peak price.
+#[test]
+fn peak_hour_rates_never_stand_in_for_band_or_mode_rates() {
+    let priced = |units: u64| json!({"state":"priced","currency":"USD","units":units,"exponent":9});
+    let mut reply: Value = serde_json::from_slice(
+        Capture::read(TIME_WINDOW_GOLDEN).reply("apikey deepseek \u{2014} cache-write fill"),
+    )
+    .unwrap();
+    let row = reply["models"][DEEPSEEK].as_object_mut().unwrap();
+    for (role, band, mode, combined) in [
+        ("input", 450_000_000_u64, 50_000_000, 600_000_000),
+        ("output", 1_800_000_000, 200_000_000, 2_400_000_000),
+    ] {
+        for (selector, units) in [
+            ("above_context.128000", band),
+            ("mode.flex", mode),
+            ("above_context.128000.mode.flex", combined),
+        ] {
+            row.insert(format!("rate.{role}.{selector}"), priced(units));
+            row.insert(
+                format!("rate.{role}.{selector}.window.peak"),
+                priced(units * 2),
+            );
+        }
+    }
+    let catalog = PlaneCatalog::default().with_test_plane(&serde_json::to_vec(&reply).unwrap());
+    let plane = catalog.for_route(DEEPSEEK, &api_key(), false);
+    assert_eq!(
+        plane
+            .rates
+            .keys()
+            .filter(|key| key.ends_with(".window.peak"))
+            .count(),
+        6,
+        "only band and mode peak keys reach the plane, as inert entries"
+    );
+    let flex: BTreeMap<String, f64> = catalog
+        .mode_rates(DEEPSEEK, Some("apikey"), "flex")
+        .into_iter()
+        .map(|(key, rate)| {
+            let striatum_core::BillingRate::Priced { rate } = rate else {
+                panic!("{key}: {rate:?}");
+            };
+            (key, rate)
+        })
+        .collect();
+    assert_eq!(
+        flex,
+        BTreeMap::from([
+            ("rate.input".into(), 0.05),
+            ("rate.input.above_context.128000".into(), 0.6),
+            ("rate.output".into(), 0.2),
+            ("rate.output.above_context.128000".into(), 2.4),
+        ])
+    );
+    for (tier, input_tokens, input, output) in [
+        (None, 1_000, 0.15, 0.6),
+        (None, 200_000, 0.45, 1.8),
+        (Some("flex"), 1_000, 0.05, 0.2),
+        (Some("flex"), 200_000, 0.6, 2.4),
+    ] {
+        let price = deepseek_price(&plane, tier, input_tokens);
+        assert_eq!(
+            (price.input, price.output),
+            (input, output),
+            "{tier:?} at {input_tokens} input tokens"
+        );
+    }
 }

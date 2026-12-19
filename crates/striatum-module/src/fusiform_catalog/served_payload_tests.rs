@@ -5,7 +5,10 @@ use super::super::{
 use serde::Deserialize;
 use serde_json::{json, value::RawValue, Value};
 use sha2::{Digest, Sha256};
-use std::{collections::BTreeMap, sync::Arc};
+use std::{
+    collections::{BTreeMap, BTreeSet, HashSet},
+    sync::Arc,
+};
 use striatum_core::BillingRate;
 
 #[path = "ordinary_catalog_rates_tests.rs"]
@@ -16,6 +19,7 @@ const ANTIGRAVITY_GOLDEN: &[u8] = include_bytes!("../../fixtures/served-payloads
 const STORE_ONLY_GOLDEN: &[u8] = include_bytes!("../../fixtures/served-payloads-c478bb11.json");
 const GEMINI_LIVE_GOLDEN: &[u8] = include_bytes!("../../fixtures/served-payloads-a09bc6cf.json");
 const STANDBY_GOLDEN: &[u8] = include_bytes!("../../fixtures/served-payloads-813d6a59.json");
+const TIME_WINDOW_GOLDEN: &[u8] = include_bytes!("../../fixtures/served-payloads-62368b98.json");
 
 #[derive(Deserialize)]
 struct Case<'a> {
@@ -99,6 +103,22 @@ fn check(request: &Value, response: &[u8], error: bool) -> Result<(), String> {
         "catalog.status" => {
             assert!(!error);
             decode_catalog_status(response).map_err(|err| err.to_string())?;
+        }
+        "plan.prices" => {
+            assert!(!error);
+            let prices: Value = serde_json::from_slice(response).map_err(|err| err.to_string())?;
+            let rows = prices["prices"]
+                .as_array()
+                .ok_or("plan.prices reply has no price rows")?;
+            let providers: HashSet<String> = rows
+                .iter()
+                .filter_map(|row| row["provider_id"].as_str().map(str::to_owned))
+                .collect();
+            let mut credentials = crate::broca_credentials::BrocaCredentials::default();
+            credentials.publish_plan_prices(&prices);
+            if credentials.subscription_plan_providers() != Some(providers) {
+                return Err("published plan prices lost a plan provider".into());
+            }
         }
         "quality.grades" => {
             assert!(!error);
@@ -278,6 +298,267 @@ fn standby_rate_golden_reader_matrix() {
         ]
         .into()
     );
+}
+
+#[test]
+fn time_window_golden_reader_matrix() {
+    assert_eq!(
+        format!("{:x}", Sha256::digest(TIME_WINDOW_GOLDEN)),
+        "ec73d1e922520f4570c2495880a30218aff108b43b209df4b0adbf806c4bfcbc"
+    );
+    assert_eq!(
+        check_golden(
+            TIME_WINDOW_GOLDEN,
+            &[
+                "catalog.get",
+                "catalog.status",
+                "plan.prices",
+                "quality.grades"
+            ]
+        ),
+        [
+            ("catalog.get".to_owned(), 167),
+            ("catalog.status".to_owned(), 5),
+            ("plan.prices".to_owned(), 11),
+            ("quality.grades".to_owned(), 2)
+        ]
+        .into()
+    );
+}
+
+/// Removes what the peak-hour capture added to replies that already existed:
+/// the `rate.<role>.window.<name>` prices, the `time_windows` schedules and the
+/// fact family named in `catalog.status`.
+fn without_time_windows(value: &mut Value) {
+    match value {
+        Value::Object(map) => {
+            map.retain(|key, _| {
+                key != "time_windows" && !(key.starts_with("rate.") && key.contains(".window."))
+            });
+            map.values_mut().for_each(without_time_windows);
+        }
+        Value::Array(items) => {
+            items.retain(|item| item.as_str() != Some("rate.<role>.window.<name>"));
+            items.iter_mut().for_each(without_time_windows);
+        }
+        _ => {}
+    }
+}
+
+#[test]
+fn time_window_golden_changes_prior_cases_only_by_peak_hour_additions() {
+    let before: BTreeMap<String, Value> = serde_json::from_slice(STANDBY_GOLDEN).unwrap();
+    let after: BTreeMap<String, Value> = serde_json::from_slice(TIME_WINDOW_GOLDEN).unwrap();
+    let added: Vec<&str> = after
+        .keys()
+        .filter(|name| !before.contains_key(*name))
+        .map(String::as_str)
+        .collect();
+    assert_eq!(
+        added,
+        [
+            "catalog.get — time windows: DeepSeek before its first schedule",
+            "catalog.get — time windows: DeepSeek on Saturday 2026-09-05 02:00Z, every-day schedule",
+            "catalog.get — time windows: DeepSeek on Saturday 2026-09-12 02:00Z, weekday schedule",
+            "catalog.get — time windows: DeepSeek peak rates and both schedules",
+            "catalog.get — time windows: Ollama Cloud scoped to its DeepSeek rows",
+            "catalog.history — time windows: DeepSeek peak input rate from its first schedule",
+        ]
+    );
+    let mut changed = Vec::new();
+    for (name, old) in &before {
+        let mut new = after[name].clone();
+        if new != *old {
+            changed.push(name.as_str());
+        }
+        without_time_windows(&mut new);
+        assert_eq!(new, *old, "{name}");
+    }
+    assert_eq!(
+        changed,
+        [
+            "apikey deepseek — cache-write fill",
+            "catalog.status",
+            "catalog.status — first release pending",
+            "catalog.status — older reader skipped curation",
+            "catalog.status — previous models.dev database archived",
+            "catalog.status — signed store release",
+        ]
+    );
+
+    // Routing reads every earlier catalog reply, including the DeepSeek plane
+    // that gained peak prices, exactly as it read the earlier capture.
+    let before: BTreeMap<String, Case<'_>> = serde_json::from_slice(STANDBY_GOLDEN).unwrap();
+    let after: BTreeMap<String, Case<'_>> = serde_json::from_slice(TIME_WINDOW_GOLDEN).unwrap();
+    let mut compared = 0;
+    for (name, old_case) in &before {
+        let earlier = old_case.exchanges(name);
+        for ((request, old), (_, new)) in earlier.into_iter().zip(after[name].exchanges(name)) {
+            let (old, new) = (old.get().as_bytes(), new.get().as_bytes());
+            match request["name"].as_str().unwrap() {
+                "catalog.get" if request["arguments"]["auth_method"].is_string() => {
+                    assert_eq!(
+                        decode_plane_get(old).unwrap(),
+                        decode_plane_get(new).unwrap(),
+                        "{name}"
+                    );
+                }
+                "catalog.get" => assert_eq!(
+                    catalog_snapshot(request, old).unwrap(),
+                    catalog_snapshot(request, new).unwrap(),
+                    "{name}"
+                ),
+                "catalog.status" => assert_eq!(
+                    decode_catalog_status(old).unwrap().catalog_version,
+                    decode_catalog_status(new).unwrap().catalog_version,
+                    "{name}"
+                ),
+                _ => continue,
+            }
+            compared += 1;
+        }
+    }
+    assert_eq!(compared, 167);
+}
+
+/// The base (off-peak) rates of each row in the peak-hour cases. Routing
+/// prices these and keeps every `rate.<role>.window.peak` price out of the
+/// basket, so a peak price can never stand in for a base, band or mode rate.
+const TIME_WINDOW_BASE_RATES: [(&str, &[(&str, f64)]); 3] = [
+    (
+        "deepseek/deepseek-flash",
+        &[
+            ("rate.input", 0.15),
+            ("rate.cache_read", 0.003),
+            ("rate.output", 0.6),
+            ("rate.reasoning", 0.6),
+        ],
+    ),
+    (
+        "ollama-cloud/deepseek-v4.1-flash",
+        &[
+            ("rate.input", 0.15),
+            ("rate.cache_read", 0.003),
+            ("rate.output", 0.6),
+        ],
+    ),
+    (
+        "ollama-cloud/kimi-k3",
+        &[
+            ("rate.input", 3.0),
+            ("rate.cache_read", 0.3),
+            ("rate.output", 15.0),
+        ],
+    ),
+];
+
+#[test]
+fn time_window_cases_read_base_rates_and_keep_peak_rates_out_of_the_basket() {
+    let cases: BTreeMap<String, Case<'_>> = serde_json::from_slice(TIME_WINDOW_GOLDEN).unwrap();
+    let mut base_read = 0;
+    let mut peak_ignored = 0;
+    // Case, its schedule count, and per row the number of peak prices served.
+    for (name, schedules, rows) in [
+        (
+            "catalog.get — time windows: DeepSeek before its first schedule",
+            0,
+            &[("deepseek/deepseek-flash", 0)][..],
+        ),
+        (
+            "catalog.get — time windows: DeepSeek on Saturday 2026-09-05 02:00Z, every-day schedule",
+            1,
+            &[("deepseek/deepseek-flash", 4)],
+        ),
+        (
+            "catalog.get — time windows: DeepSeek on Saturday 2026-09-12 02:00Z, weekday schedule",
+            2,
+            &[("deepseek/deepseek-flash", 4)],
+        ),
+        (
+            "catalog.get — time windows: DeepSeek peak rates and both schedules",
+            2,
+            &[("deepseek/deepseek-flash", 4)],
+        ),
+        (
+            "catalog.get — time windows: Ollama Cloud scoped to its DeepSeek rows",
+            1,
+            &[
+                ("ollama-cloud/deepseek-v4.1-flash", 3),
+                ("ollama-cloud/kimi-k3", 0),
+            ],
+        ),
+    ] {
+        let [(request, reply)] = cases[name].exchanges(name)[..] else {
+            panic!("{name}: expected one exchange");
+        };
+        let reply = reply.get().as_bytes();
+        check(request, reply, false).unwrap();
+        let mut payload: Value = serde_json::from_slice(reply).unwrap();
+        assert_eq!(
+            payload
+                .get("time_windows")
+                .map_or(0, |windows| windows.as_array().unwrap().len()),
+            schedules,
+            "{name}"
+        );
+
+        // The cases ask for rate facts only, which routing retains unapplied,
+        // so each row gets the presence a full read carries.
+        let models = payload["models"].as_object_mut().unwrap();
+        assert_eq!(models.len(), rows.len(), "{name}");
+        for row in models.values_mut() {
+            row["existence"] = json!("present");
+        }
+        let mut stripped = payload.clone();
+        without_time_windows(&mut stripped);
+        let (payload, stripped) = (
+            serde_json::to_vec(&payload).unwrap(),
+            serde_json::to_vec(&stripped).unwrap(),
+        );
+        let with = decode_catalog_get(&payload).unwrap();
+        let without = decode_catalog_get(&stripped).unwrap();
+        assert!(with.retained.is_empty(), "{name}: no unreadable rows");
+        assert_eq!(with.facts, without.facts, "{name}");
+        assert_eq!(with.rates, without.rates, "{name}: peak prices changed the basket");
+        assert_eq!(
+            PlaneCatalog::default().with_test_catalog(&payload),
+            PlaneCatalog::default().with_test_catalog(&stripped),
+            "{name}"
+        );
+
+        for (route, peak) in rows {
+            let (_, base) = TIME_WINDOW_BASE_RATES
+                .iter()
+                .find(|(known, _)| known == route)
+                .unwrap();
+            let expected: BTreeMap<String, BillingRate> = base
+                .iter()
+                .map(|(key, rate)| ((*key).to_owned(), BillingRate::Priced { rate: *rate }))
+                .collect();
+            assert_eq!(with.rates[*route].rates, expected, "{name}: {route}");
+            assert_eq!(with.input_price(route), Some(base[0].1), "{name}: {route}");
+            let fact = with.model(route).unwrap();
+            assert_eq!(fact.input_rate, Some(base[0].1), "{name}: {route}");
+            base_read += base.len();
+
+            // A peak price stays visible only as rate metadata, beside its base.
+            let media = with.media_rates(route).unwrap();
+            let peaks: BTreeSet<&str> = media
+                .keys()
+                .filter(|key| key.ends_with(".window.peak"))
+                .map(String::as_str)
+                .collect();
+            assert_eq!(peaks.len(), *peak, "{name}: {route}");
+            for key in peaks {
+                let base_key = key.strip_suffix(".window.peak").unwrap();
+                assert!(expected.contains_key(base_key), "{name}: {key}");
+                assert_eq!(media[key].state.as_deref(), Some("priced"), "{name}: {key}");
+                assert_eq!(media[key].unit_price, None, "{name}: {key} is per token");
+                peak_ignored += 1;
+            }
+        }
+    }
+    assert_eq!((base_read, peak_ignored), (22, 15));
 }
 
 #[test]
