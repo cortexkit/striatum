@@ -335,6 +335,27 @@ session's price while inference is paused) and refreshes the models.dev seed.
 is carried as media rate metadata and leaves the call engine pick, which
 routing doesn't price, unchanged.
 
+## Fusiform peak-hour prices
+
+| Imported path | Source | SHA-256 |
+| --- | --- | --- |
+| `served-payloads-62368b98.json` | Fusiform `62368b98` (protocol 0.107.0), supplied `served-payloads.json` golden | `ec73d1e922520f4570c2495880a30218aff108b43b209df4b0adbf806c4bfcbc` |
+
+The capture adds `rate.<role>.window.peak` prices beside the base rates on the
+DeepSeek and Ollama Cloud DeepSeek rows, a top-level `time_windows` list of
+peak-hour schedules on `catalog.get` and `catalog.history`, the
+`rate.<role>.window.<name>` fact family in `catalog.status`, and the
+`time windows: …` cases. `time_window_golden_reader_matrix` reads every
+routing method in it, and
+`time_window_golden_changes_prior_cases_only_by_peak_hour_additions` checks
+that every earlier case differs from `served-payloads-813d6a59.json` only by
+those additions and decodes identically.
+`time_window_cases_read_base_rates_and_keep_peak_rates_out_of_the_basket`,
+`peak_hour_rates_stay_out_of_stored_facts_and_quoted_prices` and
+`peak_hour_rates_never_stand_in_for_band_or_mode_rates` check that routing
+prices the base (off-peak) rates and never reads a peak price as a base, band
+or mode rate.
+
 ## Voice and Media GPT-Live call engine
 
 `colliculus-gpt-live-4fc120ee/` copies the declaration bytes Voice and Media
