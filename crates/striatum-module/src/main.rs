@@ -55,6 +55,7 @@ pub(crate) use logging::{
 mod memory_measurements;
 mod operator_commands;
 mod panel_policy;
+mod plan_coverage;
 mod project_settings;
 mod quota_bus;
 mod quota_cache;

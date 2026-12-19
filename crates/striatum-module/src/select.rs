@@ -1343,8 +1343,20 @@ async fn handle_select_panel(
         &catalog_targets,
         false,
     );
-    let subscription_keys: HashSet<String> =
+    let mut subscription_keys: HashSet<String> =
         resolved_policy.subscription_keys.into_iter().collect();
+    if let Ok(credentials) = broca_credentials.lock() {
+        let key_plan_covered = crate::plan_coverage::key_plan_covered_routes(
+            &credentials,
+            &prepared.facts,
+            &catalog_targets,
+        );
+        crate::plan_coverage::extend_subscription_keys(
+            &mut subscription_keys,
+            &operator_config.compiled_routing_policy().subscription,
+            &key_plan_covered,
+        );
+    }
     let (availability_substrate, available_models) = panel_availability(
         params.substrate.as_deref(),
         resolved_policy.available_models.into_iter().collect(),

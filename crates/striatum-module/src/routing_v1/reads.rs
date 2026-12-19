@@ -37,6 +37,10 @@ pub(super) fn consumer_models(
     );
     let subscriptions: std::collections::HashSet<_> =
         resolved.subscription_keys.into_iter().collect();
+    let key_plan_covered = {
+        let credentials = deps.broca_credentials.lock().map_err(store_refusal)?;
+        crate::plan_coverage::key_plan_covered_routes(&credentials, &facts, &aliases)
+    };
     // Inventory is model-level, like the available-models list: sibling variants
     // contribute their best score without producing duplicate model rows.
     let mut models = std::collections::BTreeMap::new();
@@ -52,21 +56,34 @@ pub(super) fn consumer_models(
         &request.consumer,
     );
     for ((provider, model), fact) in models {
+        let model_key = format!("{provider}/{model}");
+        let key_covered = key_plan_covered.contains(&striatum_core::fact_to_route(fact).route_key);
         let mut entry = ConsumerModel::new(
             &provider,
             &model,
             !config.route_allowed_on_plane(
                 &request.consumer,
-                &format!("{provider}/{model}"),
+                &model_key,
                 false,
                 fact.billing_plane.as_ref(),
+                key_covered,
             ),
         );
         entry.elo = fact.scores.elo.is_finite().then_some(fact.scores.elo);
         entry.eq = fact.scores.eq.is_finite().then_some(fact.scores.eq);
         // This read describes standing subscription coverage, not whether an
-        // account has quota right now.
-        entry.billing = Some(if subscriptions.contains(&format!("{provider}/{model}")) {
+        // account has quota right now. The settings decide first; an API key's
+        // own cost setting covers a model the settings don't mark.
+        let covered = subscriptions.contains(&model_key)
+            || (key_covered
+                && crate::plan_coverage::route_plan_covered(
+                    config
+                        .compiled_routing_policy()
+                        .subscription
+                        .override_for(&model_key),
+                    true,
+                ));
+        entry.billing = Some(if covered {
             consumer_models::Billing::Subscription
         } else {
             consumer_models::Billing::PerToken

@@ -223,7 +223,13 @@ async fn absent_settings_enrolls_verified_runners_with_safe_billing_and_quality_
             // The spend fence is billing-plane based even without enrollment:
             // subscriptions stay automatic, metered routes need a pin.
             assert_eq!(
-                config.route_allowed_on_plane(consumer, &route, false, fact.billing_plane.as_ref()),
+                config.route_allowed_on_plane(
+                    consumer,
+                    &route,
+                    false,
+                    fact.billing_plane.as_ref(),
+                    false
+                ),
                 fact.provider_id == "anthropic",
                 "{consumer} / {route}"
             );
@@ -231,7 +237,8 @@ async fn absent_settings_enrolls_verified_runners_with_safe_billing_and_quality_
                 consumer,
                 &route,
                 true,
-                fact.billing_plane.as_ref()
+                fact.billing_plane.as_ref(),
+                false
             ));
         }
     }

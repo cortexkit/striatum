@@ -385,7 +385,7 @@ pub struct EntityPolicy {
     /// Require an explicitly named model only for these consumers and their dotted subgroups.
     #[schemars(title = "Consumers that must name a model")]
     pub pin_only_for: Option<Vec<String>>,
-    /// Treat this provider or model as a flat-rate subscription. Omit to use the account's billing information.
+    /// Set true for a flat-rate subscription or false for pay-per-use, overriding each key's own cost setting.
     #[schemars(title = "Treat as a flat-rate subscription")]
     pub subscription: Option<bool>,
 }

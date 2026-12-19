@@ -1,0 +1,120 @@
+use std::collections::{BTreeMap, HashSet};
+
+use cortexkit_claustrum_client::{ChargeBasis, ListedCredential};
+use striatum_core::provider_model_spec::CompiledSpecs;
+
+use super::*;
+
+fn row(id: &str, method: &str, charge_basis: ChargeBasis) -> ListedCredential {
+    ListedCredential {
+        id: id.into(),
+        state: "active".into(),
+        categories: vec!["llm-provider".into()],
+        provider_ids: vec!["fixture-provider".into()],
+        credential_type: if method == "oauth" { "oauth" } else { "apikey" }.into(),
+        auth_method: Some(method.into()),
+        charge_basis,
+        ..Default::default()
+    }
+}
+
+fn specs(entries: &[&str]) -> CompiledSpecs {
+    CompiledSpecs::compile(
+        &entries
+            .iter()
+            .map(|entry| entry.to_string())
+            .collect::<Vec<_>>(),
+    )
+}
+
+#[test]
+fn an_unmarked_api_key_takes_its_class_from_its_cost_setting() {
+    let key = "fixture-provider/model";
+    let none = specs(&[]);
+    for (basis, covered) in [
+        (ChargeBasis::SubscriptionIncluded, true),
+        (ChargeBasis::MeteredApi, false),
+        (ChargeBasis::Unknown, false),
+    ] {
+        assert_eq!(
+            row_plan_covered(&none, key, &row("key", "apikey", basis)),
+            covered,
+            "{basis:?}"
+        );
+    }
+    // A gateway bills the upstream API's metered rates whatever its row says,
+    // and a sign-in stays plan-covered whatever its row says.
+    assert!(!row_plan_covered(
+        &none,
+        key,
+        &row("gateway", "gateway", ChargeBasis::SubscriptionIncluded)
+    ));
+    assert!(row_plan_covered(
+        &none,
+        key,
+        &row("login", "oauth", ChargeBasis::MeteredApi)
+    ));
+}
+
+#[test]
+fn a_subscription_mark_overrides_the_keys_cost_setting() {
+    let key = "fixture-provider/model";
+    let included = row("key", "apikey", ChargeBasis::SubscriptionIncluded);
+    let metered = row("key", "apikey", ChargeBasis::MeteredApi);
+    assert!(!row_plan_covered(
+        &specs(&["-fixture-provider"]),
+        key,
+        &included
+    ));
+    assert!(!row_plan_covered(
+        &specs(&["-fixture-provider/model"]),
+        key,
+        &included
+    ));
+    assert!(row_plan_covered(
+        &specs(&["fixture-provider"]),
+        key,
+        &metered
+    ));
+    assert!(row_plan_covered(
+        &specs(&["-fixture-provider", "fixture-provider/model"]),
+        key,
+        &metered
+    ));
+    assert!(route_plan_covered(None, true));
+    assert!(!route_plan_covered(None, false));
+    assert!(!route_plan_covered(Some(false), true));
+    assert!(route_plan_covered(Some(true), false));
+}
+
+#[test]
+fn whole_route_coverage_follows_the_serving_keys_and_the_marks() {
+    let fact = crate::tests::fact("fixture-provider", "model");
+    let borrowed = crate::tests::fact("fixture-alias", "model");
+    let mut credentials = crate::broca_credentials::BrocaCredentials::default();
+    let mut alias_key = row("alias-key", "apikey", ChargeBasis::SubscriptionIncluded);
+    alias_key.provider_ids = vec!["fixture-alias".into()];
+    credentials.apply_listing(
+        &cortexkit_claustrum_client::ScopedCredentialListing {
+            view: "plan-coverage".into(),
+            credentials: vec![
+                row("key", "apikey", ChargeBasis::SubscriptionIncluded),
+                alias_key,
+            ],
+            ..Default::default()
+        },
+        crate::now_ms(),
+    );
+    let targets = BTreeMap::from([("fixture-alias".to_string(), "fixture-provider".to_string())]);
+    let covered = key_plan_covered_routes(&credentials, &[fact, borrowed], &targets);
+    assert_eq!(
+        covered,
+        HashSet::from(["fixture-provider/model".to_string()])
+    );
+
+    let mut keys = HashSet::new();
+    extend_subscription_keys(&mut keys, &specs(&["-fixture-provider"]), &covered);
+    assert!(keys.is_empty());
+    extend_subscription_keys(&mut keys, &specs(&[]), &covered);
+    assert_eq!(keys, covered);
+}

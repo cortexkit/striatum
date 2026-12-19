@@ -1751,3 +1751,6 @@ async fn golden_login_policy_narrows_picks_panels_picker_and_account_admission()
     );
     println!("golden-derived fixture before/after/restored: {measurements:#?}");
 }
+
+#[path = "head_choices_charge_basis_tests.rs"]
+mod charge_basis_tests;

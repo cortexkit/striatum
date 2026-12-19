@@ -37,6 +37,7 @@ impl SweepEvidence {
         consumer: &str,
         facts: &[ModelFact],
         keyless: &HashSet<String>,
+        key_plan_covered: &HashSet<String>,
     ) {
         for route in &mut self.scoring.adequate {
             if keyless.contains(&route.route) {
@@ -65,7 +66,7 @@ impl SweepEvidence {
         let source = |key| {
             let (index, plane) = *by_route.get(key)?;
             operator
-                .exclusion_setting(consumer, key, plane)
+                .exclusion_setting(consumer, key, plane, key_plan_covered.contains(key))
                 .map(|setting| (index, setting))
         };
         for rejected in &self.scoring.excluded {

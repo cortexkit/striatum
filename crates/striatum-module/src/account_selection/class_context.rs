@@ -615,7 +615,7 @@ pub(crate) fn resolve_class<'a>(
         })
         .collect();
     let covered = |row: &&cortexkit_claustrum_client::ListedCredential| {
-        !borrowed && specs.resolve(&key, row.credential_type == "oauth")
+        !borrowed && crate::plan_coverage::row_plan_covered(specs, &key, row)
     };
     let has_subscription = serving.iter().any(covered);
     let can_fallback = metered_fallback
@@ -2449,7 +2449,7 @@ impl ClassContext {
         let key = format!("{}/{}", fact.provider_id, fact.model_id);
         let covered = |row: &cortexkit_claustrum_client::ListedCredential| {
             !self.targets.contains_key(&fact.provider_id)
-                && specs.resolve(&key, row.credential_type == "oauth")
+                && crate::plan_coverage::row_plan_covered(specs, &key, row)
         };
         let rows = self
             .credentials
