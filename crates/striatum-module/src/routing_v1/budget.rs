@@ -9,7 +9,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
-use cortexkit_role_budget::{Kind, SpendLimitReached, Verdict, VerdictRequest};
+use cortexkit_role_budget::{CardPolicy, Kind, SpendLimitReached, Verdict, VerdictRequest};
 use cortexkit_role_routing::account::BudgetHold;
 use cortexkit_role_routing::account_continue::ContinueHold;
 use cortexkit_role_routing::errors::{Refusal, RefusalCode};
@@ -411,12 +411,17 @@ impl Budget {
         }
     }
 
+    /// `card` is sent on a new verdict request as is. `Some(CardPolicy::Never)`
+    /// asks the Spending Tracker to refuse at the limit instead of opening an
+    /// approval card; every other request sends `None`, leaving its verdict
+    /// body unchanged.
     pub(crate) async fn admit<R: AllocationReply>(
         &self,
         surface: Surface,
         original: Key,
         caller: &Caller,
         store: &striatum_store::SqliteRouteStateStore,
+        card: Option<CardPolicy>,
         allocate: impl Fn(Pass) -> R,
     ) -> R {
         let continuation = surface == Surface::Continuation;
@@ -520,6 +525,7 @@ impl Budget {
             request.hold_id = continuation
                 .then(|| existing_hold.as_ref().map(|run| run.hold.hold_id.clone()))
                 .flatten();
+            request.card = card;
             (request, estimate)
         };
 

@@ -213,6 +213,7 @@ fn apply_levels(schema: &mut Value, defs: &mut Map<String, Value>) {
         ("min_best_effort_adequacy", "expert"),
         ("consecutive_terminal_failure_threshold", "expert"),
         ("pin_origin_callers", "expert"),
+        ("purchased_credit_for", "expert"),
         ("quota_model_pools", "expert"),
         ("subscription_multipliers", "expert"),
         ("consumer_priorities", "expert"),
@@ -545,6 +546,10 @@ fn map_entry(owner: &str, field: &str) -> (&'static str, &'static str) {
             PROVIDER,
             "Positive number to divide this provider's estimated subscription cost by.",
         ),
+        ("", "purchased_credit_for") => (
+            PROVIDER,
+            "Tasks whose pinned runs may spend this provider's bought API credit.",
+        ),
         ("ConsumerPolicy", "projects") => (r"^.+$", "Model preference in this project."),
         ("ConsumerPolicy", "service_tiers") => (NAME, "Service speed for this provider or model."),
         ("ModelLimits", "" | "*") => (LIMIT_KEY, "Token limits for this provider or model."),
@@ -565,6 +570,9 @@ fn item_description(owner: &str, field: &str) -> &'static str {
     match (owner, field) {
         ("", "pin_origin_callers") => "Full identity of one trusted caller.",
         ("", "head_agents") => "Name of one agent allowed to use reserved quota.",
+        // The items of a root map's entries: today only `purchased_credit_for`
+        // has list-valued entries.
+        ("", "*") => "One task name, matched exactly; its dotted subgroups are not included.",
         ("", "quota_model_pools") => {
             "One additional quota pool and the model prefix it applies to."
         }

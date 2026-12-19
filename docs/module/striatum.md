@@ -805,6 +805,10 @@ Service speed to request for this provider: `standard`, `fast` or `ultrafast`. O
 
 Divide the estimated cost of using this provider's subscription by this number, greater than 0. Used when the Spending Tracker has no current measured value for the plan. Takes precedence over `/subscription_multipliers`.
 
+### `/purchased_credit_for`
+
+Tasks whose pinned runs may spend a provider's bought API credit, as a map from provider ID to a list of task (consumer) names, for example `{"deepseek": ["magic-context.dream.lab"]}`. Without it, routing never spends a balance you bought on a provider's API key: only granted balances and subscriptions count, so a key whose granted balance is used up is blocked even while bought credit remains. A listed task's request that names a model of that provider may then use the bought balance, as long as the provider reports a positive amount and hasn't closed it. Names match exactly; a task's dotted subgroups are not included. Requests that don't name the provider's model, and all other tasks, are unaffected. Quota limits, billing refusals from the provider, concurrency limits and your Spending Tracker limits still apply, and the run counts as pay-per-use spending. This setting only applies on this computer and is never shared with your other computers. Default: empty.
+
 ### `/quota_model_pools`
 
 Additional quota pools that apply only to models whose names start with a given prefix, for plans that give some models their own quota. A list of entries with the fields below. Default: empty.

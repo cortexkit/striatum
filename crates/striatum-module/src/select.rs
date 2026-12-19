@@ -285,6 +285,7 @@ pub(super) fn merge_live_quota_overlay(
     windows: &[ProviderUsage],
     facts: &[ModelFact],
     config: &config_overrides::LiveConfig,
+    purchased_credit_provider: Option<&str>,
 ) {
     striatum_core::quota::merge_quota_overlay_with_weekly_reserve(
         snapshot,
@@ -292,6 +293,7 @@ pub(super) fn merge_live_quota_overlay(
         facts,
         config.quota_model_pools_ref(),
         |provider| config.allocator_policy_ref(provider).reserve_seven_day,
+        purchased_credit_provider,
     );
 }
 
@@ -350,7 +352,7 @@ pub(super) fn prepare_selection_inputs_for_sweep(
         .as_ref()
         .and_then(|_| stale_quota_age_ms(quota_refreshed_at_ms, now as u64));
     if let Some(windows) = quota_windows.as_ref().filter(|_| stale_age_ms.is_none()) {
-        merge_live_quota_overlay(&mut snapshot, windows, &facts, config);
+        merge_live_quota_overlay(&mut snapshot, windows, &facts, config, None);
     }
     subscription_economics::overlay(&mut snapshot, &facts, now as i64, pricing);
     let quota_signal_json = quota_signal_json(
@@ -783,7 +785,7 @@ pub(super) async fn handle_legacy_request(
                 (Some(budget), Some(id)) => {
                     let key = (principal.to_owned(), id.to_owned());
                     budget
-                        .admit(Surface::CallerBearing, key, caller, store, |pass| {
+                        .admit(Surface::CallerBearing, key, caller, store, None, |pass| {
                             answer(Some(pass))
                         })
                         .await

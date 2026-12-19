@@ -9,6 +9,7 @@ mod budget_request_vectors_tests;
 mod caller_bearing_tests;
 mod owner_reply_fixtures_tests;
 mod pricing_tests;
+mod purchased_credit_tests;
 mod transport_tests;
 mod withdrawal_tests;
 

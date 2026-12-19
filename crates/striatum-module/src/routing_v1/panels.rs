@@ -793,7 +793,7 @@ async fn candidates(
         Some(&shared.project_views),
     )
     .await?;
-    let mut prepared = shared.prepare_for_sweep(deps, dry.map(|dry| dry.accounts))?;
+    let mut prepared = shared.prepare_for_sweep(deps, dry.map(|dry| dry.accounts), None)?;
     let aliases = &shared.catalog_targets;
     let consumers = super::consumers::effective(&config);
     let mut policy =
