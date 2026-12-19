@@ -114,7 +114,7 @@ pub(crate) fn stage_new_bindings(
             continue;
         };
         // An error-only reply is not evidence of which login Insula read.
-        if entry.has_error() || !entry.has_usable_windows() {
+        if entry.has_error() || !(entry.has_usable_windows() || entry.has_unmetered_pools()) {
             continue;
         }
         let mut rows = listing

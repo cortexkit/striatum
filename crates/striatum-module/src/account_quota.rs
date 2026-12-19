@@ -406,6 +406,15 @@ impl AccountEntry {
         self.error.is_some() || self.error_class.is_some()
     }
 
+    /// Whether the entry names pools the provider does not measure. Such an
+    /// entry has no window yet is a serving reading: it says which pools are
+    /// billed per request, which routing must not lose.
+    pub(crate) fn has_unmetered_pools(&self) -> bool {
+        self.usage
+            .as_ref()
+            .is_some_and(striatum_core::accounts::unmetered::usage_names_unmetered_pools)
+    }
+
     pub(super) fn understood_stale(&self) -> bool {
         self.stale
             .as_ref()
@@ -420,10 +429,11 @@ fn keep_last_good(previous: &StoredReading, incoming: &AccountEntry, now_ms: i64
     if previous.tombstoned_at_ms.is_some()
         || old.has_error()
         || !old.understood_stale()
-        || !old.has_usable_windows()
+        || !(old.has_usable_windows() || old.has_unmetered_pools())
         || !(0..LAST_GOOD_MAX_AGE_MS).contains(&now_ms.saturating_sub(fetched))
         || !incoming.has_error()
         || incoming.has_usable_windows()
+        || incoming.has_unmetered_pools()
     {
         return None;
     }

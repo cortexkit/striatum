@@ -2002,6 +2002,17 @@ impl ClassContext {
                             .is_some_and(
                                 striatum_core::accounts::unmetered::usage_names_unmetered_pools,
                             )
+                        // A sign-in whose latest reading is an error has
+                        // unknown quota, not none: dropping that reading would
+                        // place it at the neutral weight of an account never
+                        // read, which could spend on a pool billed per request.
+                        // API keys are left out; their spending has its own
+                        // checks and their rows carry no plan quota.
+                        || (row.credential_type == "oauth"
+                            && reading
+                                .decoded
+                                .as_ref()
+                                .is_some_and(|entry| entry.has_error()))
                 })
                 .and_then(|reading| {
                     quota_reading_from_entry(

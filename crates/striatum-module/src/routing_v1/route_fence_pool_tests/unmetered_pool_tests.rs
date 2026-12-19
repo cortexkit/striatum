@@ -45,6 +45,21 @@ const WALL_RESET: i64 = 1_797_718_500_000;
 /// Apply `sample` as Usage Limits' reply fetched at `fetched_at`, and make
 /// it the readings the routing ops read.
 fn replay(sample: &str, fetched_at: i64) -> crate::account_quota::SharedAccountQuota {
+    let quota = Arc::new(std::sync::Mutex::new(
+        crate::account_quota::AccountQuotaState::default(),
+    ));
+    replay_onto(&quota, sample, fetched_at, fetched_at);
+    quota
+}
+
+/// Apply `sample` over the readings already in `quota`, as a reply fetched
+/// at `fetched_at` and received at `received_at`, and publish the result.
+fn replay_onto(
+    quota: &crate::account_quota::SharedAccountQuota,
+    sample: &str,
+    fetched_at: i64,
+    received_at: i64,
+) {
     let mut body = sample.to_owned();
     for (token, replacement) in [
         ("\"member@example.com\"", MEMBER_ACCOUNT.to_owned()),
@@ -58,17 +73,25 @@ fn replay(sample: &str, fetched_at: i64) -> crate::account_quota::SharedAccountQ
     ] {
         body = body.replace(token, &json!(replacement).to_string());
     }
-    let mut state = crate::account_quota::AccountQuotaState::default();
     crate::account_quota::apply_provider_reply(
-        &mut state,
+        &mut quota.lock().unwrap(),
         "antigravity",
         body.as_bytes(),
-        fetched_at,
+        received_at,
     )
     .unwrap();
-    let quota = Arc::new(std::sync::Mutex::new(state));
-    publish_readings(&quota);
-    quota
+    publish_readings(quota);
+}
+
+/// The unmetered sample with the Workspace row replaced by a Usage Limits
+/// error of `class`: no usage, as an error row carries none.
+fn workspace_error(class: &str) -> String {
+    let mut sample: Value = serde_json::from_str(UNMETERED_SAMPLE).unwrap();
+    let member = &mut sample["result"][0];
+    assert_eq!(member["account"], "member@example.com");
+    member["usage"] = Value::Null;
+    member["errorClass"] = json!(class);
+    sample.to_string()
 }
 
 async fn setup_runner() -> (Arc<Harness>, Route) {
@@ -404,5 +427,84 @@ async fn a_row_without_windows_or_unmetered_pools_is_still_no_reading() {
         let note = recorded.account_note(MEMBER_ACCOUNT).unwrap();
         assert_eq!(note.exclusions, [ExclusionReason::QuotaMissing], "{note:?}");
         assert_eq!(note.weight, Some(1.0), "{note:?}");
+    }
+}
+
+/// Rule: a short Usage Limits outage keeps the last unmetered reading, so
+/// routing still knows which pool is billed per request: Gemini is admitted
+/// and Claude refused, as before the error.
+#[tokio::test]
+async fn a_transient_error_keeps_the_last_unmetered_reading() {
+    let _clock = crate::InjectedClock::set(T0 as u64);
+    let (harness, runner) = setup_runner().await;
+    let quota = replay(UNMETERED_SAMPLE, SAMPLE_FETCHED_AT);
+    let failed_at = SAMPLE_FETCHED_AT + 10 * 60_000;
+    let _failed = crate::InjectedClock::set(failed_at as u64);
+    replay_onto(
+        &quota,
+        &workspace_error("upstream_failed"),
+        failed_at,
+        failed_at,
+    );
+
+    let gemini = account_for(&runner, GEMINI_MODEL, "gemini", "gemini", ONLY_MEMBER).await;
+    assert_admitted_to(&gemini, MEMBER_ACCOUNT);
+    let recorded = decision(&harness, &gemini.1["result"]["reason"]["decision_id"]);
+    assert_eq!(
+        recorded.admission().unwrap().quota_observed_at_ms,
+        Some(SAMPLE_FETCHED_AT),
+        "the kept reading, not the error, decided"
+    );
+    let claude = account_for(&runner, CLAUDE, "claude", "claude", ONLY_MEMBER).await;
+    assert_pay_as_you_go_refusal(&harness, &claude, "claude", "auth_required", "3p");
+}
+
+/// Rule: an errored reading on a signed-in account is unknown quota, never
+/// the neutral weight of an account with no reading: a fresh error, or one
+/// arriving after the last good reading is too old to keep, refuses both
+/// Gemini and Claude.
+#[tokio::test]
+async fn an_errored_workspace_reading_refuses_cold_work_as_quota_unknown() {
+    let _clock = crate::InjectedClock::set(T0 as u64);
+    let (harness, runner) = setup_runner().await;
+    let assert_unknown = |reply: &(FrameType, Value), admission: &str, class: &str| {
+        let (kind, body) = reply;
+        assert_eq!(*kind, FrameType::Error, "{body}");
+        assert_eq!(body["code"], "account_quota_unknown", "{body}");
+        let recorded = decision_for(&harness, admission);
+        let note = recorded.account_note(MEMBER_ACCOUNT).unwrap();
+        assert!(
+            note.exclusions.contains(&ExclusionReason::EntryErrorClass {
+                error_class: class.into(),
+            }),
+            "{note:?}"
+        );
+        assert_eq!(note.weight, None, "{note:?}");
+    };
+
+    // Usage Limits reports this login as undecodable before it publishes
+    // unmetered pools: there is no earlier reading to keep.
+    replay(&workspace_error("decode_failed"), SAMPLE_FETCHED_AT);
+    for model in [GEMINI_MODEL, CLAUDE] {
+        let admission = format!("decode-{model}");
+        let reply = account_for(&runner, model, &admission, &admission, ONLY_MEMBER).await;
+        assert_unknown(&reply, &admission, "decode_failed");
+    }
+
+    // A good unmetered reading, then an outage longer than routing keeps
+    // last-good readings for.
+    let quota = replay(UNMETERED_SAMPLE, SAMPLE_FETCHED_AT);
+    let failed_at = SAMPLE_FETCHED_AT + 31 * 60_000;
+    let _failed = crate::InjectedClock::set(failed_at as u64);
+    replay_onto(
+        &quota,
+        &workspace_error("upstream_failed"),
+        failed_at,
+        failed_at,
+    );
+    for model in [GEMINI_MODEL, CLAUDE] {
+        let admission = format!("outage-{model}");
+        let reply = account_for(&runner, model, &admission, &admission, ONLY_MEMBER).await;
+        assert_unknown(&reply, &admission, "upstream_failed");
     }
 }
