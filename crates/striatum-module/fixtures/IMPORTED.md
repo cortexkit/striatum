@@ -332,8 +332,18 @@ The capture adds `rate.standby.per_second` on `openai/gpt-live-1.2` (a live
 session's price while inference is paused) and refreshes the models.dev seed.
 `standby_rate_golden_reader_matrix` reads every routing method in it, and
 `gpt_live_standby_rate_stays_out_of_routing_prices` checks that the new key
-is carried as media rate metadata without changing the audio rate routing
-prices realtime engines by.
+is carried as media rate metadata and leaves the call engine pick, which
+routing doesn't price, unchanged.
+
+## Voice and Media GPT-Live call engine
+
+`colliculus-gpt-live-4fc120ee/` copies the declaration bytes Voice and Media
+generated from its manifest code at `4fc120ee4ef56900e669da0f775d808b39456fe7`
+(GPT-Live branch), byte for byte, with its `PROVENANCE.txt` and `SHA256SUMS`
+(sha256 `c14de20c49d186a97fbf73813961f2f4ca53a8c0173b100c8a996e9a2e9de92f`).
+`gpt_live_call_model_ladders_pick_their_engine_on_the_api_key` places
+`colliculus.voice_front_token` under both call models through real media
+selection.
 
 ## Fusiform media wave 1
 

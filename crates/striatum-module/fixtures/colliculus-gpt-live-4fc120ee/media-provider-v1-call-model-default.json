@@ -1,0 +1,25 @@
+{
+  "call_silence_timeout_s": 60,
+  "engines": [
+    {
+      "formats": [
+        "audio/L16;rate=24000;channels=1"
+      ],
+      "kind": "realtime",
+      "latency_class": "realtime",
+      "local": false,
+      "model": "gpt-live-1.2",
+      "provider": "openai-platform"
+    }
+  ],
+  "groups": [
+    "jobs",
+    "usage_feed",
+    "bias_packs",
+    "stream_transcribe",
+    "realtime",
+    "voice-front/v1"
+  ],
+  "jobs_survive_restart": true,
+  "token_max_ttl_ms": 60000
+}
