@@ -18,8 +18,9 @@ use crate::DEFAULT_MODULE_ID;
 #[path = "doctor_tests.rs"]
 mod tests;
 
-// The CortexKit daemon captures routing's stderr in run/logs, outside routing's
-// data folder. The manifest's logs/*.log glob only sees logs written there by routing.
+// Routing logs to stderr, which the CortexKit daemon captures as
+// run/logs/striatum.stderr.log. The manifest names that capture file so
+// `ck doctor` reads routing's log lines from it.
 const MANIFEST: &str = include_str!("../doctor-manifest.json");
 
 pub(super) fn run(args: &[impl AsRef<OsStr>]) -> ExitCode {

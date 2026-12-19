@@ -902,7 +902,7 @@ Routing adds no commands to `ck`. Its program, `ck-striatum`, is in CortexKit's 
 
 `ck doctor` checks routing's settings file and whether `store.db` or `history.db` was upgraded by a newer routing build; `ck upgrade` installs the newest release in that case. Run `ck-striatum --check-config` to see why a settings file was rejected. `ck doctor --full` also checks both databases for damage; use Backup & Restore in the Alfonso Desktop app to recover a damaged file.
 
-The version and integrity checks need routing stopped. If either database is in use, `ck doctor` reports which one it skipped. Checks are read-only and offer no automatic fixes. Routing writes logs to stderr today, which the daemon captures outside routing's data folder; the report's `logs/*.log` pattern has no matches until routing writes its own log files there.
+The version and integrity checks need routing stopped. If either database is in use, `ck doctor` reports which one it skipped. Checks are read-only and offer no automatic fixes. Routing writes logs to stderr, which the daemon captures in `run/logs/striatum.stderr.log`; `ck doctor` reads that file for routing's log lines.
 
 ### Live health
 
