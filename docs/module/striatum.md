@@ -200,7 +200,7 @@ The desktop app's account picker gets these IDs from routing's read-only query `
 
 ### `/accounts/ordered`
 
-For the ordered strategy, whether your preferred account order is tried from the first account or from the last. Unlisted accounts come last, in ascending account ID order. By default, routing starts with the first account.
+For the ordered strategy, whether your preferred account order is tried from the first account (`main-first`, the default) or from the last (`fallback-first`). Unlisted accounts come last, in ascending account ID order.
 
 ### `/accounts/paid_credits`
 
@@ -214,12 +214,12 @@ Prefer accounts with at least this percentage of quota remaining, from 0 to 100.
 
 How routing chooses which of your accounts serves each conversation:
 
-- **Keep conversations on their account:** Keep each conversation on its account, and start new conversations on the account with the most headroom.
-- **Keep conversations, spread new ones:** Keep each conversation on its account, and start new ones on the account with the fewest runs in progress.
-- **Spread every run:** Put each run on the account with the fewest runs in progress, without keeping conversations on an account.
-- **Fixed order:** Always try accounts in the order set by `/accounts/order` and `/accounts/ordered`, and never wait for a blocked account.
+- **Keep conversations on their account** (`sticky`): Keep each conversation on its account, and start new conversations on the account with the most headroom.
+- **Keep conversations, spread new ones** (`hybrid`): Keep each conversation on its account, and start new ones on the account with the fewest runs in progress.
+- **Spread every run** (`round_robin`): Put each run on the account with the fewest runs in progress, without keeping conversations on an account.
+- **Fixed order** (`ordered`): Always try accounts in the order set by `/accounts/order` and `/accounts/ordered`, and never wait for a blocked account.
 
-By default, routing keeps conversations on their account.
+By default, routing keeps conversations on their account (`sticky`).
 
 ### `/accounts/unknown_reset_retry`
 
@@ -247,7 +247,7 @@ Limits by account, keyed `provider/account ID`. Each entry has `limit` and optio
 
 ### `/concurrency/accounts/limit`
 
-Maximum simultaneous requests on this account: a whole number of at least 1, or no limit. Required in each entry.
+Maximum simultaneous requests on this account: a whole number of at least 1, or no limit (`"none"`). Required in each entry.
 
 ### `/concurrency/accounts/scope`
 
@@ -263,7 +263,7 @@ Limits by model, keyed `provider/model`. Each entry has `limit`. A model limit a
 
 ### `/concurrency/models/limit`
 
-Maximum simultaneous requests on this model: a whole number of at least 1, or no limit. Required in each entry.
+Maximum simultaneous requests on this model: a whole number of at least 1, or no limit (`"none"`). Required in each entry.
 
 ### `/concurrency/plans`
 
@@ -271,7 +271,7 @@ Limits by subscription plan, keyed `provider/plan`. Each entry has `limit` and o
 
 ### `/concurrency/plans/limit`
 
-Maximum simultaneous requests on each account with this plan: a whole number of at least 1, or no limit. Required in each entry.
+Maximum simultaneous requests on each account with this plan: a whole number of at least 1, or no limit (`"none"`). Required in each entry.
 
 ### `/concurrency/plans/scope`
 
@@ -283,7 +283,7 @@ Limits by provider, keyed by provider ID. Each entry has `limit` and optional `s
 
 ### `/concurrency/providers/limit`
 
-Maximum simultaneous requests on each of this provider's accounts: a whole number of at least 1, or no limit. Required in each entry.
+Maximum simultaneous requests on each of this provider's accounts: a whole number of at least 1, or no limit (`"none"`). Required in each entry.
 
 ### `/concurrency/providers/scope`
 
@@ -379,7 +379,7 @@ The routes this runner may use, as `provider`, `provider/model` or `provider/mod
 
 ### `/consumers/runners/tool_capabilities`
 
-Tools this runner can provide, named by capability tags. Only your own settings file may set this. Default: empty.
+Tools this runner can provide, named by capability tags such as `code.read/v1`. Only your own settings file may set this. Default: empty.
 
 ### `/consumers/runners/via_vault`
 
@@ -863,7 +863,7 @@ The routes this runner may use, as `provider`, `provider/model` or `provider/mod
 
 ### `/runners/tool_capabilities`
 
-Tools this runner can provide, named by capability tags. Default: empty.
+Tools this runner can provide, named by capability tags such as `code.read/v1`. Default: empty.
 
 ### `/runners/via_vault`
 
