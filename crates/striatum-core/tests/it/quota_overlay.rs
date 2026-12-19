@@ -1144,3 +1144,200 @@ fn purchased_credit_lifts_only_the_named_providers_empty_grant_wall() {
     assert!(walled(bought(0), Some("example-key")), "empty bought pool");
     assert!(walled(closed, Some("example-key")), "closed bought pool");
 }
+
+#[test]
+fn unmetered_included_pool_prevents_exhausted_sibling_from_walling_selection() {
+    use striatum_core::quota::merge_quota_overlay;
+    let facts = [
+        fact("google", "antigravity-gemini-4-carbon", 1.0),
+        fact("google", "antigravity-claude-sonnet-5-5", 1.0),
+    ];
+    let gemini_cap = make_capacity_key("google", "antigravity-gemini-4-carbon");
+    let claude_cap = make_capacity_key("google", "antigravity-claude-sonnet-5-5");
+
+    let unmetered_workspace = usage_from_json(serde_json::json!({
+        "provider": "antigravity",
+        "apiProvider": "google",
+        "account": "workspace@example.com",
+        "credentialRef": "antigravity:google:workspace",
+        "usage": {
+            "unmeteredPools": [
+                {"id": "gemini", "charge": "included", "modelScope": "subset"},
+                {"id": "3p", "charge": "pay_as_you_go", "modelScope": "subset"}
+            ]
+        }
+    }));
+    assert!(
+        unmetered_workspace.is_healthy(),
+        "a reading naming unmetered pools without an error is a usable signal"
+    );
+
+    let errored_unmetered = usage_from_json(serde_json::json!({
+        "provider": "antigravity",
+        "apiProvider": "google",
+        "account": "workspace@example.com",
+        "error": "upstream timeout",
+        "usage": {
+            "unmeteredPools": [{"id": "gemini", "charge": "included"}]
+        }
+    }));
+    assert!(
+        !errored_unmetered.is_healthy(),
+        "an errored reading must stay unhealthy even if unmeteredPools is attached"
+    );
+
+    let exhausted_personal = usage_from_json(serde_json::json!({
+        "provider": "antigravity",
+        "apiProvider": "google",
+        "account": "personal@example.com",
+        "credentialRef": "antigravity:google:personal",
+        "usage": {
+            "extraRateWindows": [{
+                "id": "gemini-weekly",
+                "title": "Gemini Models weekly",
+                "window": {
+                    "usedPercent": 99.97,
+                    "windowKind": "weekly",
+                    "windowMinutes": 10080,
+                    "resetsAt": "2026-04-20T00:00:00Z"
+                }
+            }]
+        }
+    }));
+
+    // 2026-04-19T00:00:00Z — one day before the weekly reset below.
+    let now = 1_776_556_800_000.0;
+    let mut snap = ModelRouteStateSnapshot {
+        now,
+        ..Default::default()
+    };
+    merge_quota_overlay(
+        &mut snap,
+        &[exhausted_personal, unmetered_workspace],
+        &facts,
+        &model_pools(),
+    );
+
+    let gemini_state = snap
+        .by_capacity
+        .get(&gemini_cap)
+        .cloned()
+        .unwrap_or_default();
+    assert_eq!(
+        gemini_state.quota_exhausted_until, None,
+        "an included unmetered Gemini sibling must keep Gemini routes unwalled"
+    );
+    assert_eq!(
+        gemini_state.quota_pressure, None,
+        "when only the unmetered sibling is unwalled, selection must not inherit the walled sibling's exhaustion pressure"
+    );
+
+    let claude_state = snap
+        .by_capacity
+        .get(&claude_cap)
+        .cloned()
+        .unwrap_or_default();
+    assert!(
+        claude_state.quota_exhausted_until.is_some(),
+        "a pay_as_you_go 3p pool with no healthy sibling must wall 3p routes at selection"
+    );
+}
+
+#[test]
+fn unmetered_pool_preserves_healthy_measured_sibling_pressure_and_walls_unknown_charge() {
+    use striatum_core::quota::merge_quota_overlay;
+    let facts = [
+        fact("google", "antigravity-gemini-4-carbon", 1.0),
+        fact("google", "antigravity-claude-sonnet-5-5", 1.0),
+    ];
+    let gemini_cap = make_capacity_key("google", "antigravity-gemini-4-carbon");
+    let claude_cap = make_capacity_key("google", "antigravity-claude-sonnet-5-5");
+
+    let unmetered_workspace = usage_from_json(serde_json::json!({
+        "provider": "antigravity",
+        "apiProvider": "google",
+        "account": "workspace@example.com",
+        "usage": {
+            "unmeteredPools": [
+                {"id": "gemini", "charge": "included"},
+                {"id": "3p", "charge": "pay_as_you_go"}
+            ]
+        }
+    }));
+    let healthy_personal = usage_from_json(serde_json::json!({
+        "provider": "antigravity",
+        "apiProvider": "google",
+        "account": "personal@example.com",
+        "usage": {
+            "extraRateWindows": [
+                {
+                    "id": "gemini-weekly",
+                    "title": "Gemini Models weekly",
+                    "window": {
+                        "usedPercent": 90.0,
+                        "windowKind": "weekly",
+                        "windowMinutes": 10080,
+                        "resetsAt": "2026-04-20T00:00:00Z"
+                    }
+                },
+                {
+                    "id": "3p-weekly",
+                    "title": "Third-Party Models weekly",
+                    "window": {
+                        "usedPercent": 20.0,
+                        "windowKind": "weekly",
+                        "windowMinutes": 10080,
+                        "resetsAt": "2026-04-20T00:00:00Z"
+                    }
+                }
+            ]
+        }
+    }));
+
+    // 2026-04-19T00:00:00Z — one day before the weekly reset above (6 of 7 days
+    // elapsed, so 90% used projects >100% burn and yields positive pressure).
+    let now = 1_776_556_800_000.0;
+    let mut snap = ModelRouteStateSnapshot {
+        now,
+        ..Default::default()
+    };
+    merge_quota_overlay(
+        &mut snap,
+        &[healthy_personal, unmetered_workspace],
+        &facts,
+        &model_pools(),
+    );
+    let gemini_state = snap.by_capacity.get(&gemini_cap).unwrap();
+    assert_eq!(gemini_state.quota_exhausted_until, None);
+    assert!(
+        gemini_state.quota_pressure.is_some_and(|p| p > 0.0),
+        "an unmetered included sibling must not undercut a healthy measured sibling's pressure"
+    );
+    let claude_state = snap.by_capacity.get(&claude_cap).unwrap();
+    assert_eq!(
+        claude_state.quota_exhausted_until, None,
+        "a pay_as_you_go unmetered sibling must not wall a healthy measured sibling"
+    );
+
+    // An unknown charge value must fail closed like pay_as_you_go.
+    let unknown_charge = usage_from_json(serde_json::json!({
+        "provider": "antigravity",
+        "apiProvider": "google",
+        "account": "unknown@example.com",
+        "usage": {
+            "unmeteredPools": [{"id": "gemini", "charge": "future_kind"}]
+        }
+    }));
+    let mut unknown_snap = ModelRouteStateSnapshot {
+        now: NOW,
+        ..Default::default()
+    };
+    merge_quota_overlay(&mut unknown_snap, &[unknown_charge], &facts, &model_pools());
+    assert!(
+        unknown_snap
+            .by_capacity
+            .get(&gemini_cap)
+            .is_some_and(|s| s.quota_exhausted_until.is_some()),
+        "an unknown unmetered charge must wall the pool at selection"
+    );
+}

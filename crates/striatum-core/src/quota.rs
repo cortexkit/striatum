@@ -347,12 +347,15 @@ impl ProviderUsage {
         self.account.as_deref().or(self.credential_ref.as_deref())
     }
 
-    /// True when this entry carries a usable quota signal (rate windows or reported
-    /// spend pools), not a silent-degrade error or an otherwise empty payload.
+    /// True when this entry carries a usable quota signal (rate windows, unmetered
+    /// pools, or reported spend pools), not a silent-degrade error or an otherwise
+    /// empty payload.
     pub fn is_healthy(&self) -> bool {
         self.error.is_none()
-            && (self.usage.as_ref().is_some_and(Usage::has_usable_windows)
-                || !self.spend.is_empty())
+            && (self.usage.as_ref().is_some_and(|usage| {
+                usage.has_usable_windows()
+                    || crate::accounts::unmetered::usage_names_unmetered_pools(usage)
+            }) || !self.spend.is_empty())
     }
 }
 
@@ -881,6 +884,67 @@ fn merge_quota_overlay_by_window(
             );
         }
 
+        // Unmetered pools (e.g. a Google Workspace Antigravity login whose plan
+        // includes Gemini without reporting usage numbers, while billing 3p
+        // models pay-as-you-go). An included pool contributes an unwalled,
+        // pressure-neutral account so an exhausted sibling cannot wall the
+        // route at model selection; any pay-as-you-go or unknown charge walls
+        // this account for its pool so selection avoids the route when no
+        // healthy sibling exists.
+        if let Some(unmetered) = entry
+            .usage
+            .as_ref()
+            .and_then(|usage| usage.unmetered_pools.as_deref())
+            .filter(|pools| !pools.is_empty())
+        {
+            let mut included_caps = Vec::new();
+            let mut payg_caps = Vec::new();
+            for cap in provider_caps {
+                let mut matched = false;
+                let mut any_payg = false;
+                for pool in unmetered {
+                    if crate::quota_extract::antigravity_capacity_draws_on_pool(
+                        cap,
+                        &pool.id,
+                        model_pools,
+                    ) {
+                        matched = true;
+                        if !pool.included() {
+                            any_payg = true;
+                            break;
+                        }
+                    }
+                }
+                if matched {
+                    if any_payg {
+                        payg_caps.push(cap.clone());
+                    } else {
+                        included_caps.push(cap.clone());
+                    }
+                }
+            }
+            if !included_caps.is_empty() {
+                record_capacity_signal(
+                    &mut signals,
+                    &account_key,
+                    &included_caps,
+                    None,
+                    None,
+                    None,
+                );
+            }
+            if !payg_caps.is_empty() {
+                record_capacity_signal(
+                    &mut signals,
+                    &account_key,
+                    &payg_caps,
+                    None,
+                    None,
+                    Some(now_ms + NO_RESET_REPROBE_HORIZON_MS),
+                );
+            }
+        }
+
         // Bought credit pays for this request once the granted or subscription
         // balance is used up, so an empty pool of those kinds is no wall while
         // an open purchased pool remains. Only an explicitly allowed request
@@ -953,24 +1017,6 @@ fn merge_quota_overlay_by_window(
     }
 
     for (cap, accounts) in accounts_by_capacity {
-        let min_pressure = accounts
-            .iter()
-            .filter_map(|signal| signal.pressure)
-            .min_by(f64::total_cmp);
-        let serving_count = min_pressure.map_or(accounts.len(), |minimum| {
-            accounts
-                .iter()
-                .filter(|signal| signal.pressure == Some(minimum))
-                .count()
-        });
-        let pressure = min_pressure.map(|minimum| {
-            let model = accounts
-                .iter()
-                .find(|signal| signal.pressure == Some(minimum))
-                .and_then(|signal| signal.window_model)
-                .unwrap_or(PaceWindowModel::UtilizationFallback);
-            (minimum, model)
-        });
         let earliest_wall = accounts
             .iter()
             .filter_map(|signal| signal.exhausted_until)
@@ -979,8 +1025,40 @@ fn merge_quota_overlay_by_window(
             .iter()
             .all(|signal| signal.exhausted_until.is_some());
 
+        // When at least one account is unwalled, compute serving pressure and
+        // abundance from the unwalled accounts only: a walled sibling's
+        // exhaustion pressure must not penalize an unwalled unmetered account
+        // that carries no pressure reading of its own.
+        let active: Vec<CapacitySignal> = if all_walled {
+            accounts
+        } else {
+            accounts
+                .into_iter()
+                .filter(|signal| signal.exhausted_until.is_none())
+                .collect()
+        };
+
+        let min_pressure = active
+            .iter()
+            .filter_map(|signal| signal.pressure)
+            .min_by(f64::total_cmp);
+        let serving_count = min_pressure.map_or(active.len(), |minimum| {
+            active
+                .iter()
+                .filter(|signal| signal.pressure == Some(minimum))
+                .count()
+        });
+        let pressure = min_pressure.map(|minimum| {
+            let model = active
+                .iter()
+                .find(|signal| signal.pressure == Some(minimum))
+                .and_then(|signal| signal.window_model)
+                .unwrap_or(PaceWindowModel::UtilizationFallback);
+            (minimum, model)
+        });
+
         let mut abundance: Option<(f64, String)> = None;
-        for signal in accounts
+        for signal in active
             .into_iter()
             .filter(|signal| min_pressure.is_none() || signal.pressure == min_pressure)
         {
