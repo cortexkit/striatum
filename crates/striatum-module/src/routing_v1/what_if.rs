@@ -242,12 +242,16 @@ pub(super) async fn what_if_with_profile_lookup(
             .with_pricing_patch(&pricing)
             .map_err(|error| Refusal::invalid_request("pricing_patch", error))?,
     );
-    if !super::consumers::effective(&operator).knows(&params.consumer) {
+    let registry = super::consumers::effective(&operator);
+    if !registry.knows(&params.consumer) {
         return Err(Refusal::invalid_request(
             "consumer",
             "consumer is not registered",
         ));
     }
+    // Settings screens label the previewed task with its declared title.
+    let title = registry.title(&params.consumer).map(str::to_owned);
+    drop(registry);
     let panels = params
         .panel
         .map(|panel| panel_requests(panel, &params.consumer, params.runner.as_deref(), &operator))
@@ -366,6 +370,9 @@ pub(super) async fn what_if_with_profile_lookup(
     }
     let mut result = json!({"consumer": params.consumer, "results": results, "snapshot_ms": snapshot_ms,
             "anchor_version": live.scoring_anchor_version(), "concurrency":concurrency.report()});
+    if let Some(title) = title {
+        result["title"] = json!(title);
+    }
     if !panels.is_empty() {
         let dry = super::panels::DryRun {
             live_config: live.clone(),

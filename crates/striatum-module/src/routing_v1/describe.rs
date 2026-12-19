@@ -18,6 +18,7 @@ pub(super) const CAPABILITIES: &[&str] = &[
     SELECT_HARNESS_CAPABILITIES,
     cortexkit_role_routing::capabilities::CONSUMER_DECLARATIONS,
     cortexkit_role_routing::capabilities::CONSUMER_PRIORITY,
+    cortexkit_role_routing::capabilities::CONSUMER_TITLES,
     SELECT_WORKLOAD,
     cortexkit_role_routing::capabilities::SELECT_KIND,
     cortexkit_role_routing::capabilities::SELECT_MEDIA,
@@ -140,14 +141,19 @@ pub(super) fn describe(deps: &Deps<'_>) -> Result<Value, Refusal> {
     let consumers = registry
         .names()
         .into_iter()
-        .map(|id| ConsumerEntry {
+        .map(|id| {
             // The contract flag describes a restriction, not whether a route
             // happens to have prices. Only explicit consumer policy sets it.
-            priced_only: config
+            let priced_only = config
                 .consumer_policy(&id, &Default::default(), &registry.policies)
                 .pay_per_token
-                .unwrap_or(false),
-            id,
+                .unwrap_or(false);
+            let title = registry.title(&id).map(str::to_owned);
+            let entry = ConsumerEntry::new(id, priced_only);
+            match title {
+                Some(title) => entry.with_title(title),
+                None => entry,
+            }
         })
         .collect();
     // A `detail: true` select is answered with the selection's explanation

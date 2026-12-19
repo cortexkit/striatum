@@ -118,6 +118,12 @@ Only consumer `runners`, `service_tier`, and `service_tiers` may vary by project
   its `targetAgent` as the consumer name. Classes do not change allocation or
   stored replies while enforcement is off. In particular, an interactive
   consumer never turns an unscoped account call into a head call.
+- Routing advertises `consumer_titles` and keeps the optional `title` a module
+  declares for a consumer, after the role crate's own check (one line of 1 to
+  60 characters). A title belongs to the exact name that declared it: a
+  dotted child without its own title has none, as does a name only settings
+  list. `role.describe` consumer entries and `route.what_if` replies carry it;
+  it never affects ownership, defaults or selection.
 - `routing select call` emits one informational JSON line per `select` call,
   including refused calls, with `surface` (`route.select` for legacy or
   `routing/v1`), `consumer` (legacy `targetAgent`, null if absent), `class` and

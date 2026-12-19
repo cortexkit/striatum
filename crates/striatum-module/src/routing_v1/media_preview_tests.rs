@@ -483,3 +483,32 @@ async fn media_preview_excluded_contains_only_removed_route_identities() {
         assert_eq!(select(&live, &params).await["engine"]["model"], "shared");
     }).await;
 }
+
+#[tokio::test]
+async fn media_preview_names_the_consumer_by_its_own_declared_title() {
+    super::super::super::describe::with_candidate_capabilities(
+        &["select_kind", "select_media"],
+        async {
+            let h = setup(vec![engine("ok", false)]);
+            super::super::super::consumers::replace_catalog(&json!([
+                {"module_id":"colliculus","nonce_verified":true,"role_declarations":{
+                    "media-provider/v1":{"engines":[engine("ok", false)]},
+                    "routing/v1":{"consumers":[
+                        {"name":"colliculus","title":"Voice messages"},
+                        {"name":"colliculus.voice_message"}
+                    ]}
+                }}
+            ]));
+            let op = operator(&h).await;
+            let answer = preview(&op, &request()).await;
+            assert_eq!(answer["title"], "Voice messages", "{answer}");
+            let mut params = request();
+            params["consumer"] = json!("colliculus.voice_message");
+            let answer = preview(&op, &params).await;
+            assert_eq!(answer["consumer"], "colliculus.voice_message", "{answer}");
+            // A child never takes its parent's title.
+            assert!(answer.get("title").is_none(), "{answer}");
+        },
+    )
+    .await;
+}

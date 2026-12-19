@@ -157,9 +157,12 @@ pub(super) fn what_if(params: &Value, caller: &Caller, deps: &Deps<'_>) -> Resul
         }
         results.push(view.evidence);
     }
-    Ok(
-        json!({"consumer": request.consumer, "results":results, "snapshot_ms":snapshot_ms,
+    let mut result = json!({"consumer": request.consumer, "results":results, "snapshot_ms":snapshot_ms,
         "anchor_version":live.scoring_anchor_version(), "concurrency":concurrency.report(),
-        "elapsed_ms":started.elapsed().as_secs_f64()*1000.0}),
-    )
+        "elapsed_ms":started.elapsed().as_secs_f64()*1000.0});
+    // Like the model sweep, name the previewed task by its declared title.
+    if let Some(title) = consumers.title(&request.consumer) {
+        result["title"] = json!(title);
+    }
+    Ok(result)
 }
