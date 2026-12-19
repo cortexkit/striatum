@@ -19,6 +19,7 @@ use crate::broca_credentials::BrocaCredentials;
 
 mod allocator_tests;
 mod thalamus_pool_wall_tests;
+mod unmetered_pool_tests;
 
 const NOW: i64 = 1_794_828_400_000;
 const CARBON: &str = "antigravity-gemini-4-carbon";

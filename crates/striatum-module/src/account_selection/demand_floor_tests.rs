@@ -30,6 +30,7 @@ fn reading(observed_at_ms: i64, used: f64) -> QuotaReading {
         general_windows: Some(vec![five_hour, seven_day]),
         scoped: ScopedList::Missing,
         pool_windows: None,
+        unmetered_pools: Vec::new(),
     }
 }
 

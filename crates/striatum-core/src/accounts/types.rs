@@ -155,6 +155,10 @@ pub struct QuotaReading {
     /// from these. `None` means the reading's general windows are all there is.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pool_windows: Option<Vec<super::pools::PoolWindowReading>>,
+    /// Pools the reading names without measuring them. They give no window,
+    /// percentage or reset; see `super::unmetered`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unmetered_pools: Vec<super::unmetered::UnmeteredPoolReading>,
 }
 
 impl QuotaReading {

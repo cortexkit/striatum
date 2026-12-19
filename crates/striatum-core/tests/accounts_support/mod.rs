@@ -42,6 +42,7 @@ pub fn reading(five_used: f64, seven_used: f64) -> QuotaReading {
         general_windows: None,
         scoped: ScopedList::Missing,
         pool_windows: None,
+        unmetered_pools: Vec::new(),
     }
 }
 

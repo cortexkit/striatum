@@ -499,9 +499,22 @@ impl<'a> Allocator<'a> {
 
     fn hard_filters(&self, view: &AccountView, only_credential: Option<&str>) -> Hard {
         let mut reasons = Vec::new();
-        let reaches = view.model_reach.reaches(&self.model);
+        let mut reaches = view.model_reach.reaches(&self.model);
         if !reaches {
             reasons.push(ExclusionReason::UnsupportedModel);
+        }
+        // A pay-as-you-go pool the provider does not meter would spend money
+        // with no check, so for this model the account is as unreachable as
+        // one that cannot serve it: no placement, affinity or override uses it.
+        if let Some(pool) = super::unmetered::pay_as_you_go_pool(
+            view.quota.as_ref(),
+            &self.model,
+            &self.policy.model_pools,
+        ) {
+            reaches = false;
+            reasons.push(ExclusionReason::UnmeteredPayAsYouGo {
+                pool: pool.to_string(),
+            });
         }
         let listed: Vec<&CredentialRecord> = view
             .credentials
@@ -786,6 +799,9 @@ impl<'a> Allocator<'a> {
                 for reason in &hard.reasons {
                     let invalidation = match reason {
                         ExclusionReason::UnsupportedModel => InvalidationReason::UnsupportedModel,
+                        ExclusionReason::UnmeteredPayAsYouGo { pool } => {
+                            InvalidationReason::UnmeteredPayAsYouGo { pool: pool.clone() }
+                        }
                         ExclusionReason::NotInRunnerCandidates => {
                             InvalidationReason::NotInRunnerCandidates
                         }

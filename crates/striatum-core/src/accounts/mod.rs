@@ -22,6 +22,7 @@ pub mod evidence;
 pub mod policy;
 pub mod pools;
 pub mod types;
+pub mod unmetered;
 
 #[cfg(test)]
 mod policy_tests;
@@ -46,3 +47,4 @@ pub use types::{
     QuotaWindow, ResetTime, Roster, RunnerCandidates, ScopeIdMapping, ScopedList, ScopedWindow,
     StaleDisclosure,
 };
+pub use unmetered::{UnmeteredCharge, UnmeteredPoolReading};

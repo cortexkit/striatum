@@ -562,6 +562,7 @@ mod tests {
                     })
                     .collect(),
             ),
+            unmetered_pools: Vec::new(),
         }
     }
 

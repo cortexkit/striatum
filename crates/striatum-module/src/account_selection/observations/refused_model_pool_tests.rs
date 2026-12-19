@@ -23,6 +23,7 @@ fn pooled(observed_at: EpochMs, pools: &[&str]) -> QuotaReading {
                 })
                 .collect(),
         ),
+        unmetered_pools: Vec::new(),
     }
 }
 

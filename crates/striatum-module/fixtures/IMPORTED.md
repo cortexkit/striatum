@@ -768,3 +768,21 @@ another seat. The files matched the folder's `SHA256SUMS` before import.
 | `claustrum-chatgpt-person-identity-v1/samples.json` | Credentials (`claustrum`) | `c6d99aa4` | `crates/credentials-module/tests/fixtures/chatgpt-person-identity-v1/samples.json` | `adbdec403dccac08213e41254184da9ec735850745bf18970b0e9daa4a17071c` |
 | `claustrum-chatgpt-person-identity-v1/README.md` | Credentials (`claustrum`) | `c6d99aa4` | `crates/credentials-module/tests/fixtures/chatgpt-person-identity-v1/README.md` | `eed92c2e12bb560dbf35336824a80f57eaff4027efd88758a86348ebb6f1f330` |
 | `claustrum-chatgpt-person-identity-v1/SHA256SUMS` | Credentials (`claustrum`) | `c6d99aa4` | `crates/credentials-module/tests/fixtures/chatgpt-person-identity-v1/SHA256SUMS` | `fa928ed7581b60d4f75cb40a151a7f2dc91a283e37184ddce231ca53fa70dd68` |
+
+## Usage Limits unmetered pools
+
+`insula-unmetered-pools-v1/` copies Usage Limits' (`insula`) staged contract
+reference `shared-insula-unmetered-v1` byte for byte, handed to routing on
+19 Dec 2026: two synthetic `usage.get` replies carrying `usage.unmeteredPools`
+(one with an `included` Gemini pool and a `pay_as_you_go` third-party pool
+beside a second account's 42% Gemini weekly window, one with an unknown
+`charge`), the design note that defines the member, and the folder's
+`SHA256SUMS`. The files matched `SHA256SUMS` before import. The ids are
+synthetic.
+
+| Imported path | SHA-256 |
+| --- | --- |
+| `insula-unmetered-pools-v1/usage-get-unmetered.json` | `9532d1065af56ffba2d61f7c1b81da4914dc888200d25caebd8f69182e947d0d` |
+| `insula-unmetered-pools-v1/usage-get-unknown-charge.json` | `4f93164c5714ac1c521f8c6978ee50e5cdaaa5e84c856990bea0695551cef07b` |
+| `insula-unmetered-pools-v1/DESIGN.md` | `073710756a521f29ca547a8e84d9b10bab6c3a6ab8e806e1f6ae33609029de80` |
+| `insula-unmetered-pools-v1/SHA256SUMS` | `60367f4bb085e78280db975196dd0726b927b51036d54ea3971611bc0efeea72` |
