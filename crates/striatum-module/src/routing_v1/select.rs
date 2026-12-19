@@ -1720,6 +1720,7 @@ async fn select_at_tier_attempt(
         }
     }
     let subscription_keys = candidates.subscription_keys;
+    let key_plan_covered = candidates.key_plan_covered;
 
     // V1 keeps account walls out of scoring so pinned and ladder requests can
     // still inspect holds. Its ledger must nevertheless record the same timed
@@ -1891,6 +1892,7 @@ async fn select_at_tier_attempt(
         operator_exclude: &operator_policy.exclude,
         consumer_exclude: &consumer_exclude,
         subscription_keys: &subscription_keys,
+        key_plan_covered: &key_plan_covered,
         rejections: &rejections,
         runtime_unavailable: &runtime_unavailable,
         recovery_available: &recovery_available,
@@ -1922,7 +1924,13 @@ async fn select_at_tier_attempt(
         let mut evidence = view.evidence.lock().unwrap();
         let scoring = Some(&mut evidence.scoring);
         let _ = selection.score_candidates_evaluated(&usable, false, None, None, scoring);
-        evidence.annotate(&operator_config, &consumer, &facts, &keyless_routes);
+        evidence.annotate(
+            &operator_config,
+            &consumer,
+            &facts,
+            &keyless_routes,
+            &key_plan_covered,
+        );
     }
 
     let project_pin = &inputs.project_pin;
@@ -2865,6 +2873,7 @@ struct Selection<'a> {
     operator_exclude: &'a [String],
     consumer_exclude: &'a [String],
     subscription_keys: &'a HashSet<String>,
+    key_plan_covered: &'a HashSet<String>,
     /// Route-local refusals, by route key.
     rejections: &'a HashMap<String, String>,
     runtime_unavailable: &'a HashSet<String>,
@@ -3444,6 +3453,7 @@ impl<'a> Selection<'a> {
             operator_exclude: self.operator_exclude,
             required_capabilities: self.required_capabilities,
             subscription_keys: self.subscription_keys,
+            key_plan_covered: self.key_plan_covered,
             priced_per_token: self.priced_per_token,
             min_band: self.min_band,
             prefer_prompt_cache: self.prefer_prompt_cache,

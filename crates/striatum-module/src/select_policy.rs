@@ -20,6 +20,8 @@ pub(crate) struct SelectionPass<'a> {
     pub exclude: &'a [String],
     pub operator_exclude: &'a [String],
     pub subscription_keys: &'a std::collections::HashSet<String>,
+    /// Routes an API key serves whose vault cost setting makes it plan-covered.
+    pub key_plan_covered: &'a std::collections::HashSet<String>,
     pub priced_per_token: bool,
     pub classifier: bool,
     pub config: &'a RoutingConfig,
@@ -78,6 +80,7 @@ impl<'a> SelectionPass<'a> {
                 self.consumer,
                 self.facts,
                 pinned,
+                self.key_plan_covered,
             ));
         }
         SelectModelRouteInput {
@@ -142,6 +145,9 @@ pub(crate) enum CandidateSource<'a> {
 pub(crate) struct Candidates {
     pub available: std::collections::HashSet<String>,
     pub subscription_keys: std::collections::HashSet<String>,
+    /// Routes an API key serves whose vault cost setting makes it plan-covered
+    /// (see [`crate::plan_coverage`]); the built-in pin-only rule reads it.
+    pub key_plan_covered: std::collections::HashSet<String>,
     pub rejected: HashMap<String, String>,
 }
 
@@ -286,6 +292,7 @@ pub(crate) fn prepare_candidates(
     let policy = policy.compiled_policy();
     let specs = &policy.subscription;
     let mut subscription_keys = std::collections::HashSet::new();
+    let mut key_plan_covered = std::collections::HashSet::new();
     let filters;
     match source {
         CandidateSource::Vault {
@@ -346,6 +353,15 @@ pub(crate) fn prepare_candidates(
                         .entry(route.route_key.clone())
                         .or_default()
                         .statically_routable = Some(false);
+                }
+                // Matches the account class: a borrowing provider's keys are
+                // never plan-covered.
+                if !catalog_targets.contains_key(&fact.provider_id)
+                    && serving
+                        .iter()
+                        .any(|row| crate::plan_coverage::key_plan_covered(row))
+                {
+                    key_plan_covered.insert(route.route_key.clone());
                 }
                 let resolved = classes.map_or_else(
                     || {
@@ -450,6 +466,7 @@ pub(crate) fn prepare_candidates(
     Candidates {
         available,
         subscription_keys,
+        key_plan_covered,
         rejected,
     }
 }

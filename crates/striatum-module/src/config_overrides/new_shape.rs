@@ -93,8 +93,10 @@ struct ExclusionMemoEntry {
     settings: Arc<CompiledPolicy>,
     consumer: String,
     pinned: bool,
-    // Only entity-policy inputs belong here, never account or availability data.
-    routes: Vec<(String, bool)>,
+    // Only entity-policy inputs belong here, never account or availability
+    // data. Each route carries whether its billing plane is pay-per-use and
+    // whether an API key serving it is plan-covered by its cost setting.
+    routes: Vec<(String, bool, bool)>,
     exclusions: Vec<String>,
 }
 
@@ -105,13 +107,17 @@ impl SelectionPolicyMemo {
         consumer: &str,
         facts: &[ModelFact],
         pinned: bool,
+        key_plan_covered: &std::collections::HashSet<String>,
     ) -> Vec<String> {
         let routes: Vec<_> = facts
             .iter()
             .map(|fact| {
+                let route = striatum_core::fact_to_route(fact).route_key;
+                let covered = key_plan_covered.contains(&route);
                 (
-                    striatum_core::fact_to_route(fact).route_key,
+                    route,
                     default_pin_only(fact.billing_plane.as_ref()),
+                    covered,
                 )
             })
             .collect();
@@ -124,7 +130,7 @@ impl SelectionPolicyMemo {
         }) {
             return entry.exclusions.clone();
         }
-        let exclusions = config.selection_exclusions(consumer, facts, pinned);
+        let exclusions = config.selection_exclusions(consumer, facts, pinned, key_plan_covered);
         entries.push(ExclusionMemoEntry {
             settings: config.compiled.clone(),
             consumer: consumer.into(),
@@ -186,6 +192,7 @@ async fn panel_policy_memo_matches_uncached_verdicts() {
                                 &route,
                                 pinned,
                                 default_pin_only(fact.billing_plane.as_ref()),
+                                false,
                                 PinOnlyScope::ProviderAndModel,
                             )
                             .is_some()
@@ -193,12 +200,15 @@ async fn panel_policy_memo_matches_uncached_verdicts() {
                     })
                     .collect();
                 assert_eq!(
-                    memo.exclusions(config, consumer, facts, pinned),
+                    memo.exclusions(config, consumer, facts, pinned, &Default::default()),
                     expected,
                     "{consumer} pinned={pinned}"
                 );
                 let entries = memo.0.lock().unwrap().len();
-                assert_eq!(memo.exclusions(config, consumer, facts, pinned), expected);
+                assert_eq!(
+                    memo.exclusions(config, consumer, facts, pinned, &Default::default()),
+                    expected
+                );
                 assert_eq!(
                     memo.0.lock().unwrap().len(),
                     entries,
@@ -206,14 +216,16 @@ async fn panel_policy_memo_matches_uncached_verdicts() {
                 );
                 for fact in facts {
                     let route = striatum_core::fact_to_route(fact).route_key;
-                    for metered in [false, true] {
+                    for (metered, covered) in [(false, false), (true, false), (true, true)] {
                         for scope in [PinOnlyScope::ProviderAndModel, PinOnlyScope::Model] {
                             assert_eq!(
-                                config.entity_refusal(consumer, &route, pinned, metered, scope),
-                                config
-                                    .config
-                                    .uncached_refusal(consumer, &route, pinned, metered, scope),
-                                "{consumer} {route} pinned={pinned} metered={metered}"
+                                config.entity_refusal(
+                                    consumer, &route, pinned, metered, covered, scope
+                                ),
+                                config.config.uncached_refusal(
+                                    consumer, &route, pinned, metered, covered, scope
+                                ),
+                                "{consumer} {route} pinned={pinned} metered={metered} covered={covered}"
                             );
                         }
                     }
@@ -549,6 +561,7 @@ impl LiveConfig {
             route,
             pinned,
             false,
+            false,
             PinOnlyScope::ProviderAndModel,
         )
         .map(|refusal| {
@@ -557,17 +570,21 @@ impl LiveConfig {
         })
     }
 
+    /// `key_plan_covered`: an API key serving `route` is plan-covered by its
+    /// vault cost setting (see [`crate::plan_coverage`]).
     pub(crate) fn exclusion_setting(
         &self,
         consumer: &str,
         route: &str,
         plane: Option<&striatum_core::billing::BillingPlane>,
+        key_plan_covered: bool,
     ) -> Option<String> {
         self.entity_refusal(
             consumer,
             route,
             false,
             default_pin_only(plane),
+            key_plan_covered,
             PinOnlyScope::ProviderAndModel,
         )
         .map(|refusal| refusal.source.setting())
@@ -586,6 +603,7 @@ impl LiveConfig {
         self.entity_refusal(
             consumer,
             route,
+            false,
             false,
             false,
             PinOnlyScope::ProviderAndModel,
@@ -638,6 +656,7 @@ impl LiveConfig {
             route,
             pinned,
             false,
+            false,
             PinOnlyScope::ProviderAndModel,
         )
         .is_none()
@@ -652,6 +671,7 @@ impl LiveConfig {
                 route,
                 true,
                 false,
+                false,
                 PinOnlyScope::ProviderAndModel,
                 self.compiled.entities.matching(route),
             )
@@ -662,12 +682,14 @@ impl LiveConfig {
     /// rules must not disable automatic media choice. Model pin-only rules still
     /// bind; the built-in rule requiring metered chat routes to be pinned does not.
     pub(crate) fn media_route_allowed(&self, consumer: &str, route: &str, pinned: bool) -> bool {
-        self.entity_refusal(consumer, route, pinned, false, PinOnlyScope::Model)
+        self.entity_refusal(consumer, route, pinned, false, false, PinOnlyScope::Model)
             .is_none()
     }
 
     /// Metered billing needs an explicit pin unless the operator opts the
-    /// provider or route into automatic selection. Quota-backed API plans are
+    /// provider or route into automatic selection, or an API key serving the
+    /// route is plan-covered by its vault cost setting (`key_plan_covered`)
+    /// and no subscription setting says otherwise. Quota-backed API plans are
     /// subscriptions; an unknown API price is not permission to spend.
     pub(crate) fn route_allowed_on_plane(
         &self,
@@ -675,11 +697,21 @@ impl LiveConfig {
         route: &str,
         pinned: bool,
         plane: Option<&striatum_core::billing::BillingPlane>,
+        key_plan_covered: bool,
     ) -> bool {
-        let metered = default_pin_only(plane);
-        self.route_allowed_with_default(consumer, route, pinned, metered)
+        self.entity_refusal(
+            consumer,
+            route,
+            pinned,
+            default_pin_only(plane),
+            key_plan_covered,
+            PinOnlyScope::ProviderAndModel,
+        )
+        .is_none()
     }
 
+    /// `metered` already holds the route's resolved class: true only for a
+    /// pay-per-use route, whatever made it so.
     pub(crate) fn route_allowed_with_default(
         &self,
         consumer: &str,
@@ -692,6 +724,7 @@ impl LiveConfig {
             route,
             pinned,
             metered,
+            false,
             PinOnlyScope::ProviderAndModel,
         )
         .is_none()
@@ -703,6 +736,7 @@ impl LiveConfig {
         route: &'a str,
         pinned: bool,
         default_pin_only: bool,
+        key_plan_covered: bool,
         scope: PinOnlyScope,
     ) -> Option<EntityRefusal<'a>> {
         self.config.refusal_with_models(
@@ -710,16 +744,20 @@ impl LiveConfig {
             route,
             pinned,
             default_pin_only,
+            key_plan_covered,
             scope,
             self.compiled.entities.matching(route),
         )
     }
 
+    /// `key_plan_covered` names the routes an API key serves that its vault
+    /// cost setting makes plan-covered.
     pub(crate) fn selection_exclusions(
         &self,
         consumer: &str,
         facts: &[ModelFact],
         pinned: bool,
+        key_plan_covered: &std::collections::HashSet<String>,
     ) -> Vec<String> {
         facts
             .iter()
@@ -730,6 +768,7 @@ impl LiveConfig {
                     &route,
                     pinned,
                     fact.billing_plane.as_ref(),
+                    key_plan_covered.contains(&route),
                 ))
                 .then_some(route)
             })
@@ -807,6 +846,7 @@ impl RoutingConfigFile {
             route,
             pinned,
             false,
+            false,
             PinOnlyScope::ProviderAndModel,
             index.matching(route),
         )
@@ -820,6 +860,7 @@ impl RoutingConfigFile {
         route: &'a str,
         pinned: bool,
         default_pin_only: bool,
+        key_plan_covered: bool,
         pin_only_scope: PinOnlyScope,
     ) -> Option<EntityRefusal<'a>> {
         // Preserve the original full-map scan as an independent matching oracle.
@@ -835,6 +876,7 @@ impl RoutingConfigFile {
             route,
             pinned,
             default_pin_only,
+            key_plan_covered,
             pin_only_scope,
             models
                 .into_iter()
@@ -848,6 +890,7 @@ impl RoutingConfigFile {
         route: &'a str,
         pinned: bool,
         default_pin_only: bool,
+        key_plan_covered: bool,
         pin_only_scope: PinOnlyScope,
         models: impl Iterator<Item = (&'a str, &'rules EntityPolicy)>,
     ) -> Option<EntityRefusal<'a>> {
@@ -887,10 +930,14 @@ impl RoutingConfigFile {
                 pin_only_for = Some((model_source("pin_only_for"), names));
             }
         }
-        // Flat-rate plans can use API-key authentication. An explicit
-        // subscription mark overrides the billing-derived default, but never
-        // an operator's separate pin-only rule.
-        if pin_only.is_none() && default_pin_only && subscription != Some(true) {
+        // Flat-rate plans can use API-key authentication. A subscription mark
+        // in the settings decides the class; without one, an API key whose
+        // vault cost setting says a subscription includes it is plan-covered.
+        // Neither overrides an operator's separate pin-only rule.
+        if pin_only.is_none()
+            && default_pin_only
+            && !crate::plan_coverage::route_plan_covered(subscription, key_plan_covered)
+        {
             pin_only = Some((RuleSource::BuiltIn, true));
         }
         if let Some((source, names)) = only_for {

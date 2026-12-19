@@ -332,6 +332,10 @@ Allow this provider to use a pay-per-token account when its subscription account
 
 This provider's weekly quota reserve, from 0 to 100 percent. Omit it to use `accounts.weekly_reserve_percent`. This is separate from the provider's `keep_free_percent` for operator-facing sessions.
 
+## providers.*.subscription
+
+Whether this provider's API keys count as a flat-rate subscription (`true`) or as pay-per-use (`false`). Either value overrides each key's own cost setting in the vault, which you set in Desktop's Sign-ins & keys or with `ck auth set-charge-basis`. Omit it, the usual choice, to let each key's cost setting decide: a key whose usage a subscription includes is chosen automatically, is listed with subscription billing and skips the Spending Tracker check, and a metered key or one whose cost is unknown stays pay-per-use, which by default a request must name to use. A model's own `subscription` value takes precedence over the provider's.
+
 ## purchased_credit_for
 
 Tasks whose pinned runs may spend a provider's bought API credit, as a map from provider ID to a list of consumer names, for example `{"deepseek": ["magic-context.dream.lab"]}`. Routing otherwise spends only granted or subscription balances. A listed consumer's request that pins a route of that provider may use the provider's bought balance while it holds a positive amount the provider hasn't closed. Names match exactly; dotted children are not included. Requests that don't pin the provider, and every other consumer, are unaffected. Quota windows, provider billing refusals, concurrency limits and the Spending Tracker check still apply, and the run is priced as pay-per-use. This permission belongs to this computer's accounts, so it is never taken from a fleet value. Default: empty.

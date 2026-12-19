@@ -242,10 +242,11 @@ impl ServingIndex {
                     ServingRow {
                         index,
                         covered: !targets.contains_key(&fact.provider_id)
-                            && config
-                                .compiled_routing_policy()
-                                .subscription
-                                .resolve(&key, row.credential_type == "oauth"),
+                            && crate::plan_coverage::row_plan_covered(
+                                &config.compiled_routing_policy().subscription,
+                                &key,
+                                row,
+                            ),
                         metered: striatum_core::billing::is_api_metered_auth_method(method),
                     }
                 })

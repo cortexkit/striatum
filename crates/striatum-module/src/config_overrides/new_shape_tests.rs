@@ -621,26 +621,32 @@ fn metered_defaults_follow_billing_planes_and_explicit_entity_overrides() {
         for document in [json!({}), json!({"consumers":{"sidekick":{"iq":50}}})] {
             let config = config(document);
             for consumer in ["mason", "head", "codemode", "flow", "new.consumer"] {
-                assert!(!config.route_allowed_on_plane(consumer, route, false, Some(&plane)));
-                assert!(config.route_allowed_on_plane(consumer, route, true, Some(&plane)));
+                assert!(!config.route_allowed_on_plane(
+                    consumer,
+                    route,
+                    false,
+                    Some(&plane),
+                    false
+                ));
+                assert!(config.route_allowed_on_plane(consumer, route, true, Some(&plane), false));
             }
         }
     }
     // Missing rate evidence cannot silently opt an API key into spending.
     plane.rates.clear();
-    assert!(!config(json!({})).route_allowed_on_plane("head", route, false, Some(&plane)));
+    assert!(!config(json!({})).route_allowed_on_plane("head", route, false, Some(&plane), false));
     for document in [
         json!({"providers":{"new-provider":{"pin_only":false}}}),
         json!({"providers":{"new-provider":{"pin_only":true}},"models":{"new-provider/model":{"pin_only":false}}}),
     ] {
-        assert!(config(document).route_allowed_on_plane("head", route, false, Some(&plane)));
+        assert!(config(document).route_allowed_on_plane("head", route, false, Some(&plane), false));
     }
     let restricted = config(
         json!({"providers":{"new-provider":{"pin_only":false}}, "models":{"new-provider/model":{"pin_only":true,"not_for":["mason"]}}}),
     );
-    assert!(!restricted.route_allowed_on_plane("head", route, false, Some(&plane)));
-    assert!(restricted.route_allowed_on_plane("head", route, true, Some(&plane)));
-    assert!(!restricted.route_allowed_on_plane("mason", route, true, Some(&plane)));
+    assert!(!restricted.route_allowed_on_plane("head", route, false, Some(&plane), false));
+    assert!(restricted.route_allowed_on_plane("head", route, true, Some(&plane), false));
+    assert!(!restricted.route_allowed_on_plane("mason", route, true, Some(&plane), false));
     for (method, kind) in [
         ("oauth", "quota_proxy"),
         ("chatgpt", "quota_proxy"),
@@ -648,7 +654,13 @@ fn metered_defaults_follow_billing_planes_and_explicit_entity_overrides() {
     ] {
         plane.auth_method = method.into();
         plane.kind = kind.into();
-        assert!(config(json!({})).route_allowed_on_plane("codemode", route, false, Some(&plane)));
+        assert!(config(json!({})).route_allowed_on_plane(
+            "codemode",
+            route,
+            false,
+            Some(&plane),
+            false
+        ));
     }
 }
 
@@ -720,14 +732,63 @@ fn explicit_subscription_marks_keep_kimi_review_and_grok_automatic() {
     ] {
         plane.provider_id = route.split('/').next().unwrap().into();
         assert!(
-            plans.route_allowed_on_plane(consumer, route, false, Some(&plane)),
+            plans.route_allowed_on_plane(consumer, route, false, Some(&plane), false),
             "{consumer}: {route}"
         );
     }
-    assert!(!plans.route_allowed_on_plane("head", "xai/metered", false, Some(&plane)));
-    assert!(!plans.route_allowed_on_plane("head", "xai/manual", false, Some(&plane)));
+    assert!(!plans.route_allowed_on_plane("head", "xai/metered", false, Some(&plane), false));
+    assert!(!plans.route_allowed_on_plane("head", "xai/manual", false, Some(&plane), false));
     let parent_false = config(json!({"providers":{"xai":{"subscription":false}}}));
-    assert!(!parent_false.route_allowed_on_plane("head", "xai/grok-4.7", false, Some(&plane)));
+    assert!(!parent_false.route_allowed_on_plane(
+        "head",
+        "xai/grok-4.7",
+        false,
+        Some(&plane),
+        false
+    ));
+}
+
+/// Without a subscription mark, an API key's own cost setting decides whether
+/// its metered route needs a pin. A mark either way overrides the key, and an
+/// operator's pin-only rule still binds a plan-covered key.
+#[test]
+fn a_keys_cost_setting_decides_the_metered_default_unless_a_subscription_mark_does() {
+    use striatum_core::billing::BillingPlane;
+    let route = "new-provider/model";
+    let plane = BillingPlane {
+        provider_id: "new-provider".into(),
+        auth_method: "apikey".into(),
+        kind: "upstream".into(),
+        selection_reason: "test".into(),
+        rates: BTreeMap::new(),
+    };
+    let allowed = |document, key_plan_covered| {
+        config(document).route_allowed_on_plane(
+            "head",
+            route,
+            false,
+            Some(&plane),
+            key_plan_covered,
+        )
+    };
+    assert!(allowed(json!({}), true));
+    assert!(!allowed(json!({}), false));
+    assert!(!allowed(
+        json!({"providers":{"new-provider":{"subscription":false}}}),
+        true
+    ));
+    assert!(!allowed(
+        json!({"models":{"new-provider/model":{"subscription":false}}}),
+        true
+    ));
+    assert!(allowed(
+        json!({"providers":{"new-provider":{"subscription":true}}}),
+        false
+    ));
+    assert!(!allowed(
+        json!({"providers":{"new-provider":{"pin_only":true}}}),
+        true
+    ));
 }
 #[test]
 fn banked_reset_pricing_is_provider_scoped_and_defaults_to_emergency() {

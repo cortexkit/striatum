@@ -1030,6 +1030,10 @@ async fn candidates(
             class_consumer
         };
     let group = config.consumer_exclusions(group_consumer);
+    let key_plan_covered = {
+        let credentials = deps.broca_credentials.lock().map_err(store_refusal)?;
+        crate::plan_coverage::key_plan_covered_routes(&credentials, &facts, aliases)
+    };
     let mut operator_exclude = crate::panel_policy::operator_exclusions(
         &facts,
         &config.operator_policy_ref().exclude,
@@ -1039,11 +1043,14 @@ async fn candidates(
         facts
             .iter()
             .filter(|f| {
+                let route = fact_to_route(f).route_key;
+                let key_covered = key_plan_covered.contains(&route);
                 !config.route_allowed_on_plane(
                     &request.consumer,
-                    &fact_to_route(f).route_key,
+                    &route,
                     false,
                     f.billing_plane.as_ref(),
+                    key_covered,
                 )
             })
             .map(|f| fact_to_route(f).route_key),
@@ -1059,7 +1066,12 @@ async fn candidates(
         &aliases,
         true,
     );
-    let subscription: HashSet<_> = resolved.subscription_keys.into_iter().collect();
+    let mut subscription: HashSet<_> = resolved.subscription_keys.into_iter().collect();
+    crate::plan_coverage::extend_subscription_keys(
+        &mut subscription,
+        &config.compiled_routing_policy().subscription,
+        &key_plan_covered,
+    );
     let context = scoring::PanelSelectionContext {
         seed: request.seed.clone().unwrap_or_default(),
         pins: scoring::PanelPins {
