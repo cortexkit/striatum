@@ -28,11 +28,19 @@ fn nanos(dollars: f64) -> u64 {
 }
 
 impl Budget {
+    /// `now_ms` is the admission instant. A provider that charges a multiple
+    /// of its base rates during peak hours is held at that multiple: the
+    /// catalog rates and a linked selection's price are both base prices.
     pub(super) fn estimate(
         &self,
         proposal: &Proposal,
         store: &striatum_store::SqliteRouteStateStore,
+        now_ms: u64,
     ) -> Estimate {
+        let multiplier = proposal
+            .time_windows
+            .multiplier_at(i64::try_from(now_ms).unwrap_or(i64::MAX))
+            .unwrap_or(1.0);
         if let Some(price) = proposal
             .select_id
             .as_ref()
@@ -44,7 +52,7 @@ impl Budget {
         {
             return Estimate {
                 rule: "linked_select_price",
-                nanos: nanos(price),
+                nanos: nanos(price * multiplier),
             };
         }
 
@@ -103,7 +111,7 @@ impl Budget {
                 (_, _, Some(_)) => "fallback_catalog_rate",
                 _ => "unpriced_minimum",
             },
-            nanos: nanos(cost / 1_000_000.0),
+            nanos: nanos(cost * multiplier / 1_000_000.0),
         }
     }
 }

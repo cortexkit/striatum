@@ -28,6 +28,7 @@ use std::{
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use striatum_core::time_windows::{active_multiplier, decode_time_windows, TimeWindowSchedule};
 use striatum_core::{BillingPlane, BillingRate, RouteStateStore as _};
 use striatum_store::{FusiformCatalogCursor, FusiformFactUpdate, SqliteRouteStateStore};
 
@@ -57,6 +58,8 @@ mod speed_twins;
 #[cfg(test)]
 #[path = "fusiform_catalog/catalog_tests.rs"]
 mod tests;
+#[cfg(test)]
+mod time_windows_tests;
 
 #[cfg(test)]
 use consumer::decode_catalog_status;
@@ -114,6 +117,8 @@ struct CatalogGetReply {
     login_methods: Vec<CatalogCuratedModel>,
     #[serde(default)]
     quality_scores: Option<QualityScores>,
+    #[serde(default)]
+    time_windows: Option<Value>,
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
@@ -292,6 +297,8 @@ pub(crate) struct CatalogSnapshot {
     /// snapshot leaves their stored rows and cached base rates as they were:
     /// an entry this consumer cannot read is not evidence the model is gone.
     retained: BTreeSet<(String, String)>,
+    /// Every time-of-day price schedule the whole-catalog read served.
+    time_windows: Vec<TimeWindowSchedule>,
 }
 
 impl CatalogSnapshot {
@@ -520,6 +527,7 @@ struct PlanePage {
     wire_apis: BTreeMap<String, String>,
     wire_api_models: BTreeSet<String>,
     billing_rules: Vec<BillingRule>,
+    time_windows: Vec<TimeWindowSchedule>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -606,6 +614,7 @@ fn decode_plane_get(bytes: &[u8]) -> Result<PlaneReply, FusiformCatalogError> {
                 .unwrap_or_else(|| json!([])),
         )
         .map_err(FusiformCatalogError::Json)?,
+        time_windows: decode_time_windows(value.get("time_windows")),
     }))
 }
 
@@ -626,6 +635,42 @@ fn base_rates_after(
     base
 }
 
+/// Schedules grouped by the provider each one names.
+fn schedules_by_provider(
+    schedules: &[TimeWindowSchedule],
+) -> BTreeMap<String, Arc<Vec<TimeWindowSchedule>>> {
+    let mut grouped: BTreeMap<String, Vec<TimeWindowSchedule>> = BTreeMap::new();
+    for schedule in schedules {
+        grouped
+            .entry(schedule.provider.clone())
+            .or_default()
+            .push(schedule.clone());
+    }
+    grouped
+        .into_iter()
+        .map(|(provider, schedules)| (provider, Arc::new(schedules)))
+        .collect()
+}
+
+/// The time-of-day price schedules that may cover one catalog route, with the
+/// catalog provider and model they are evaluated for. An aliased provider's
+/// route carries its target provider here, because the schedules are served
+/// under the provider whose rates it borrows.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub(crate) struct RouteTimeWindows {
+    provider: String,
+    model: String,
+    schedules: Arc<Vec<TimeWindowSchedule>>,
+}
+
+impl RouteTimeWindows {
+    /// The multiplier on the route's base rates at `at_ms`; `None` when no
+    /// schedule is active then and the base rates apply unchanged.
+    pub(crate) fn multiplier_at(&self, at_ms: i64) -> Option<f64> {
+        active_multiplier(self.schedules.iter(), &self.provider, &self.model, at_ms)
+    }
+}
+
 /// Published atomically by the catalog poller, read without I/O by selection.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub(crate) struct PlaneCatalog {
@@ -633,9 +678,43 @@ pub(crate) struct PlaneCatalog {
     base: BTreeMap<String, Arc<ModelRates>>,
     pages: BTreeMap<(String, String), PlaneReply>,
     retry_at: BTreeMap<(String, String), tokio::time::Instant>,
+    /// Time-of-day price schedules by the provider they name. A whole-catalog
+    /// read replaces the map; a billing-plane read replaces only its own
+    /// provider's entry, so refreshing one plane never drops another
+    /// provider's schedules.
+    time_windows: BTreeMap<String, Arc<Vec<TimeWindowSchedule>>>,
 }
 
 impl PlaneCatalog {
+    /// Replace every provider's schedules with those of a whole-catalog read.
+    fn replace_time_windows(&mut self, snapshot: &CatalogSnapshot) {
+        self.time_windows = schedules_by_provider(&snapshot.time_windows);
+    }
+
+    /// Replace `provider`'s schedules with those its billing-plane page served.
+    /// A page speaks only for its own provider; an empty answer clears it.
+    fn replace_provider_time_windows(&mut self, provider: &str, page: &PlanePage) {
+        match schedules_by_provider(&page.time_windows).remove(provider) {
+            Some(schedules) => {
+                self.time_windows.insert(provider.to_owned(), schedules);
+            }
+            None => {
+                self.time_windows.remove(provider);
+            }
+        }
+    }
+
+    /// The schedules that may cover `catalog_key` (`provider/model`, already
+    /// resolved to the catalog provider for an aliased route).
+    pub(crate) fn time_windows_for(&self, catalog_key: &str) -> RouteTimeWindows {
+        let (provider, model) = catalog_key.split_once('/').unwrap_or((catalog_key, ""));
+        RouteTimeWindows {
+            provider: provider.to_owned(),
+            model: model.to_owned(),
+            schedules: self.time_windows.get(provider).cloned().unwrap_or_default(),
+        }
+    }
+
     pub(crate) fn token_limits(
         &self,
         plane: &(String, String),
@@ -729,7 +808,9 @@ impl PlaneCatalog {
 
     #[cfg(test)]
     pub(crate) fn with_test_catalog(mut self, bytes: &[u8]) -> Self {
-        self.base = decode_catalog_get(bytes).unwrap().rates.clone();
+        let snapshot = decode_catalog_get(bytes).unwrap();
+        self.base = snapshot.rates.clone();
+        self.replace_time_windows(&snapshot);
         self
     }
 
@@ -758,6 +839,7 @@ impl PlaneCatalog {
         let PlaneReply::Served(page) = decode_plane_get(bytes).unwrap() else {
             panic!("expected a served billing plane");
         };
+        self.replace_provider_time_windows(&page.plane.provider_id.clone(), &page);
         self.pages.insert(
             (
                 page.plane.provider_id.clone(),
@@ -802,6 +884,7 @@ impl PlaneCatalog {
                             }),
                         )]),
                         billing_rules: vec![],
+                        time_windows: vec![],
                         token_limits: BTreeMap::new(),
                         wire_apis: BTreeMap::new(),
                         wire_api_models: BTreeSet::new(),
@@ -1079,7 +1162,9 @@ fn decode_catalog_get_legacy(bytes: &[u8]) -> Result<CatalogSnapshot, FusiformCa
     }
     report_unreadable_entries_once(reply.catalog_version, &unreadable);
     speed_twins::validate_bases(&mut facts);
+    let time_windows = decode_time_windows(reply.time_windows.as_ref());
     Ok(CatalogSnapshot {
+        time_windows,
         cursor: FusiformCatalogCursor {
             catalog_version: reply.catalog_version,
             resolved_at_ms: reply.resolved_at_ms,

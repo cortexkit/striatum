@@ -82,6 +82,8 @@ pub(super) struct CatalogPage {
     curated: Vec<CatalogCuratedModel>,
     login_methods: Vec<CatalogCuratedModel>,
     quality_scores: Option<QualityScores>,
+    /// Time-of-day price schedules served beside the models, decoded per page.
+    time_windows: Vec<striatum_core::time_windows::TimeWindowSchedule>,
 }
 
 // These disclosures are validated on every page, but routing does not use them.
@@ -236,6 +238,13 @@ impl CatalogPage {
         let curated = optional(&fields, "curated")?;
         let login_methods = optional(&fields, "login_methods")?;
         let quality_scores = optional(&fields, "quality_scores")?;
+        // A malformed schedule is dropped on its own; it never fails the read.
+        let time_windows = striatum_core::time_windows::decode_time_windows(
+            fields
+                .get("time_windows")
+                .and_then(|raw| serde_json::from_str::<Value>(raw.get()).ok())
+                .as_ref(),
+        );
         let models = field(&fields, "models")?;
         Ok(Self {
             source,
@@ -246,6 +255,7 @@ impl CatalogPage {
             curated,
             login_methods,
             quality_scores,
+            time_windows,
         })
     }
 
@@ -276,6 +286,12 @@ impl CatalogPage {
         self.models.0.append(&mut page.models.0);
         self.curated.append(&mut page.curated);
         self.login_methods.append(&mut page.login_methods);
+        // Pages may repeat the same schedules; keep one copy of each.
+        for schedule in page.time_windows {
+            if !self.time_windows.contains(&schedule) {
+                self.time_windows.push(schedule);
+            }
+        }
         self.next_page_token = page.next_page_token;
         Ok(())
     }
@@ -320,6 +336,7 @@ impl CatalogPage {
             grades: BTreeMap::new(),
             decommissioned: BTreeMap::new(),
             retained: BTreeSet::new(),
+            time_windows: self.time_windows,
         };
         let has_person_grades = snapshot
             .quality_scores

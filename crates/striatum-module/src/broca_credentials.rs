@@ -674,6 +674,21 @@ impl CredentialData {
         ));
     }
 
+    /// The time-of-day price schedules that may cover `fact`'s route, looked
+    /// up under the same catalog key [`Self::price_for_method`] prices it by,
+    /// so an aliased provider uses its target provider's schedules.
+    pub(crate) fn time_windows_for(
+        &self,
+        fact: &ModelFact,
+    ) -> crate::fusiform_catalog::RouteTimeWindows {
+        let key = format!("{}/{}", fact.provider_id, fact.model_id);
+        self.billing_catalog
+            .time_windows_for(&striatum_core::score_alias::catalog_key(
+                &self.priced_targets,
+                &key,
+            ))
+    }
+
     /// The vault listing of one credential, reduced to the fields that could
     /// change whether a provider entitles it: the provider ids it is mapped to,
     /// its plan tier and its state. `Unknown` until routing has read a listing.
