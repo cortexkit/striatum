@@ -692,8 +692,13 @@ impl PlaneCatalog {
     }
 
     /// Replace `provider`'s schedules with those its billing-plane page served.
-    /// A page speaks only for its own provider; an empty answer clears it.
+    /// `quota_proxy` planes omit time-band prices and must not clear the
+    /// schedules carried by the provider's whole-catalog or metered plane.
+    /// A metered page speaks only for its own provider; an empty answer clears it.
     fn replace_provider_time_windows(&mut self, provider: &str, page: &PlanePage) {
+        if page.plane.kind == "quota_proxy" {
+            return;
+        }
         match schedules_by_provider(&page.time_windows).remove(provider) {
             Some(schedules) => {
                 self.time_windows.insert(provider.to_owned(), schedules);

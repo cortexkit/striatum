@@ -106,6 +106,24 @@ fn plane_read_replaces_only_its_own_providers_schedules() {
 }
 
 #[test]
+fn quota_proxy_plane_never_erases_provider_time_windows() {
+    let quota_proxy = serde_json::to_vec(&json!({
+        "catalog_version": 1, "resolved_at_ms": 0, "source": "fixture",
+        "plane": {"provider_id": "deepseek", "auth_method": "oauth", "kind": "quota_proxy"},
+        "models": {}
+    }))
+    .unwrap();
+    let catalog = PlaneCatalog::default()
+        .with_test_catalog(&whole_catalog(json!(windows(DEEPSEEK))))
+        .with_test_plane(&quota_proxy);
+    assert_eq!(
+        deepseek_peak(&catalog),
+        Some(2.0),
+        "a subscription quota_proxy plane omits time_windows and must not clear them"
+    );
+}
+
+#[test]
 fn malformed_schedules_never_fail_the_catalog_read() {
     let mut served = windows(DEEPSEEK);
     served.insert(0, json!({"provider": "deepseek", "window": "peak"}));
