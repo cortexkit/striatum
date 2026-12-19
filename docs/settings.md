@@ -4,7 +4,7 @@ Routing controls how requests select models and accounts, how many requests run 
 
 ## accounts
 
-Default account selection and spending rules, unless a provider overrides them.
+These rules apply unless you set different ones for a provider.
 
 ## accounts.floors
 
@@ -24,7 +24,7 @@ Preferred account order, listed by account ID.
 
 ## accounts.ordered
 
-For ordered selection, try main accounts first (`main-first`) or fallback accounts first (`fallback-first`).
+For the ordered strategy, whether your preferred account order is tried from the first account or from the last.
 
 ## accounts.paid_credits
 
@@ -36,7 +36,7 @@ Prefer accounts with at least this percentage of quota remaining, from 0 to 100.
 
 ## accounts.strategy
 
-How to choose among available accounts: `sticky`, `round_robin`, `hybrid`, or `ordered`.
+How routing chooses which of your accounts serves each conversation.
 
 ## accounts.unknown_reset_retry
 

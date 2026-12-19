@@ -337,7 +337,7 @@ pub struct RunnerPolicy {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(title = "Allowed routes")]
     pub routes: Option<Vec<String>>,
-    /// Tools this runner can provide, named by capability tags such as `code.read/v1`.
+    /// Tools this runner can provide, named by capability tags.
     #[serde(default)]
     #[schemars(title = "Available tool capabilities")]
     pub tool_capabilities: Vec<String>,
@@ -438,13 +438,13 @@ pub struct ProviderAccountsPolicy {
 #[derive(Debug, Clone, Default, Deserialize, Serialize, JsonSchema)]
 #[serde(default, deny_unknown_fields)]
 pub struct DefaultAccountsPolicy {
-    /// How to choose among available accounts: `sticky`, `round_robin`, `hybrid`, or `ordered`.
-    #[schemars(title = "Account selection strategy")]
+    /// How routing chooses which of your accounts serves each conversation.
+    #[schemars(title = "Account selection")]
     pub strategy: Option<String>,
     /// Preferred account order, listed by account ID.
     #[schemars(title = "Preferred account order")]
     pub order: Option<Vec<String>>,
-    /// For ordered selection, try main accounts first (`main-first`) or fallback accounts first (`fallback-first`).
+    /// For the ordered strategy, whether your preferred account order is tried from the first account or from the last.
     #[schemars(title = "Main or fallback accounts first")]
     pub ordered: Option<String>,
     /// Prefer accounts with at least this percentage of quota remaining, from 0 to 100.

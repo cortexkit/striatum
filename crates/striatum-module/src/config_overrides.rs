@@ -1567,7 +1567,7 @@ struct RoutingConfigFile {
         default = "settings_schema::retention_defaults"
     )]
     retention: RetentionSection,
-    /// Default account selection and spending rules, unless a provider overrides them.
+    /// These rules apply unless you set different ones for a provider.
     #[serde(default)]
     #[schemars(
         title = "Default account settings",

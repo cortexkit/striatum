@@ -51,7 +51,7 @@ impl CapLimit {
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct CapOverride {
-    /// Maximum simultaneous requests, as a whole number of at least 1, or `none` to remove the cap.
+    /// Maximum simultaneous requests, as a whole number of at least 1, or no limit.
     #[schemars(title = "Maximum simultaneous requests")]
     pub(crate) limit: CapLimit,
     /// Count requests per account, or separately for each model on the account. Omit to inherit the less specific setting.
@@ -63,7 +63,7 @@ pub(crate) struct CapOverride {
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct ModelCapOverride {
-    /// Maximum simultaneous requests on this model, as a whole number of at least 1, or `none` to remove the cap.
+    /// Maximum simultaneous requests on this model, as a whole number of at least 1, or no limit.
     #[schemars(title = "Maximum simultaneous requests")]
     pub(crate) limit: CapLimit,
 }

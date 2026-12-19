@@ -136,7 +136,7 @@
       "additionalProperties": false,
       "properties": {
         "limit": {
-          "description": "Maximum simultaneous requests, as a whole number of at least 1, or `none` to remove the cap.",
+          "description": "Maximum simultaneous requests, as a whole number of at least 1, or no limit.",
           "minimum": 1,
           "pattern": "^none$",
           "title": "Maximum simultaneous requests",
@@ -616,7 +616,7 @@
         },
         "tool_capabilities": {
           "default": [],
-          "description": "Tools this runner can provide, named by capability tags such as `code.read/v1`.",
+          "description": "Tools this runner can provide, named by capability tags.",
           "items": {
             "description": "One tool capability tag.",
             "type": "string",
@@ -727,7 +727,7 @@
         },
         "ordered": {
           "default": "main-first",
-          "description": "For ordered selection, try main accounts first (`main-first`) or fallback accounts first (`fallback-first`).",
+          "description": "For the ordered strategy, whether your preferred account order is tried from the first account or from the last.",
           "oneOf": [
             {
               "const": "main-first",
@@ -772,7 +772,7 @@
         },
         "strategy": {
           "default": "sticky",
-          "description": "How to choose among available accounts: `sticky`, `round_robin`, `hybrid`, or `ordered`.",
+          "description": "How routing chooses which of your accounts serves each conversation.",
           "oneOf": [
             {
               "const": "sticky",
@@ -795,7 +795,7 @@
               "title": "Fixed order"
             }
           ],
-          "title": "Account selection strategy",
+          "title": "Account selection",
           "type": "string",
           "x-ck-apply": "live",
           "x-ck-layers": [
@@ -837,7 +837,7 @@
       "additionalProperties": false,
       "properties": {
         "limit": {
-          "description": "Maximum simultaneous requests on this model, as a whole number of at least 1, or `none` to remove the cap.",
+          "description": "Maximum simultaneous requests on this model, as a whole number of at least 1, or no limit.",
           "minimum": 1,
           "pattern": "^none$",
           "title": "Maximum simultaneous requests",
@@ -1476,7 +1476,7 @@
           "x-ck-required": false
         },
         "ordered": {
-          "description": "For ordered selection, try main accounts first (`main-first`) or fallback accounts first (`fallback-first`). Leave unset to use the default account setting.",
+          "description": "For the ordered strategy, whether your preferred account order is tried from the first account or from the last. Leave unset to use the default account setting.",
           "oneOf": [
             {
               "const": "main-first",
@@ -1521,7 +1521,7 @@
           "x-ck-required": false
         },
         "strategy": {
-          "description": "How to choose among available accounts: `sticky`, `round_robin`, `hybrid`, or `ordered`. Leave unset to use the default account setting.",
+          "description": "How routing chooses which of your accounts serves each conversation. Leave unset to use the default account setting.",
           "oneOf": [
             {
               "const": "sticky",
@@ -1544,7 +1544,7 @@
               "title": "Fixed order"
             }
           ],
-          "title": "Account selection strategy",
+          "title": "Account selection",
           "type": "string",
           "x-ck-apply": "live",
           "x-ck-inherits": "/accounts/strategy",
@@ -1909,7 +1909,7 @@
         },
         "tool_capabilities": {
           "default": [],
-          "description": "Tools this runner can provide, named by capability tags such as `code.read/v1`.",
+          "description": "Tools this runner can provide, named by capability tags.",
           "items": {
             "description": "One tool capability tag.",
             "type": "string",
@@ -2029,7 +2029,7 @@
         "unknown_reset_retry": "900s",
         "weekly_reserve_percent": 1.0
       },
-      "description": "Default account selection and spending rules, unless a provider overrides them.",
+      "description": "These rules apply unless you set different ones for a provider.",
       "title": "Default account settings",
       "x-ck-apply": "live",
       "x-ck-fleet": true,
