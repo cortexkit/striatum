@@ -771,19 +771,16 @@ another seat. The files matched the folder's `SHA256SUMS` before import.
 
 ## Usage Limits unmetered pools
 
-`insula-unmetered-pools-v1/` copies byte for byte the contract reference
-folder `shared-insula-unmetered-v1` that Usage Limits (`insula`) published
-for its readers and the maintainers staged in routing's checkout on
-19 Dec 2026: two synthetic `usage.get` replies carrying `usage.unmeteredPools`
-(one with an `included` Gemini pool and a `pay_as_you_go` third-party pool
-beside a second account's 42% Gemini weekly window, one with an unknown
-`charge`), the design note that defines the member, and the folder's
-`SHA256SUMS`. The files matched `SHA256SUMS` before import. The ids are
+`insula-unmetered-pools-v1/` copies the two synthetic `usage.get` replies byte
+for byte from Usage Limits' (`insula`) `shared-insula-unmetered-v1` reader-check
+set (19 Dec 2026): one carrying an `included` Gemini pool and a `pay_as_you_go`
+third-party pool beside a second account's 42% Gemini weekly window, and one
+carrying an unknown `charge`. Both files matched the source `SHA256SUMS` before
+import (manifest SHA-256
+`60367f4bb085e78280db975196dd0726b927b51036d54ea3971611bc0efeea72`). The ids are
 synthetic.
 
 | Imported path | SHA-256 |
 | --- | --- |
 | `insula-unmetered-pools-v1/usage-get-unmetered.json` | `9532d1065af56ffba2d61f7c1b81da4914dc888200d25caebd8f69182e947d0d` |
 | `insula-unmetered-pools-v1/usage-get-unknown-charge.json` | `4f93164c5714ac1c521f8c6978ee50e5cdaaa5e84c856990bea0695551cef07b` |
-| `insula-unmetered-pools-v1/DESIGN.md` | `073710756a521f29ca547a8e84d9b10bab6c3a6ab8e806e1f6ae33609029de80` |
-| `insula-unmetered-pools-v1/SHA256SUMS` | `60367f4bb085e78280db975196dd0726b927b51036d54ea3971611bc0efeea72` |
