@@ -1334,6 +1334,9 @@ pub(super) fn budget_checked(
                 params
                     .request_input_tokens
                     .unwrap_or_else(|| params.initial_input_bytes.div_ceil(4)),
+                (*route)
+                    .map(|(classes, fact)| classes.credentials.time_windows_for(fact))
+                    .unwrap_or_default(),
             )
         },
     )?;

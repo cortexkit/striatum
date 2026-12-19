@@ -40,6 +40,7 @@ pub mod seat_routing;
 pub mod slot_saturation;
 pub mod subscription;
 pub mod task_profile;
+pub mod time_windows;
 pub mod usage_facts;
 
 pub use billing::{BillingPlane, BillingRate};

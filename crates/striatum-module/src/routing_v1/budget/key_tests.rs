@@ -34,11 +34,23 @@ fn a_paid_subscription_probe_needs_a_spending_verdict() {
         "reason":{"decision_id":"fixture-decision","code":"credential_fence_probe"}
     });
     assert!(pass
-        .check(&result, "fixture", None, |_| true, || (None, 42))
+        .check(
+            &result,
+            "fixture",
+            None,
+            |_| true,
+            || (None, 42, Default::default())
+        )
         .is_ok());
     pass.note_paid_credits(true);
     assert!(matches!(
-        pass.check(&result, "fixture", None, |_| true, || (None, 42)),
+        pass.check(
+            &result,
+            "fixture",
+            None,
+            |_| true,
+            || (None, 42, Default::default())
+        ),
         Err(AdmissionError::Budget)
     ));
     assert_eq!(

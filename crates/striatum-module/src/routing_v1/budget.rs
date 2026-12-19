@@ -20,6 +20,7 @@ use striatum_core::ModelFact;
 use super::accounts::AdmissionError;
 use super::Caller;
 use crate::account_selection::OpReply;
+use crate::fusiform_catalog::RouteTimeWindows;
 use crate::route_transport::AttributedAgent;
 
 pub(crate) type Key = (String, String);
@@ -138,6 +139,8 @@ struct Proposal {
     select_id: Option<String>,
     fact: Option<ModelFact>,
     input_tokens: u64,
+    /// Peak-hour schedules for the route, evaluated at the admission instant.
+    time_windows: RouteTimeWindows,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -267,7 +270,7 @@ impl Pass {
         fingerprint: &str,
         select_id: Option<&str>,
         subscription_covers: impl FnOnce(&str) -> bool,
-        price_inputs: impl FnOnce() -> (Option<ModelFact>, u64),
+        price_inputs: impl FnOnce() -> (Option<ModelFact>, u64, RouteTimeWindows),
     ) -> Result<(), AdmissionError> {
         // A replay didn't run the allocator, and its standing answer needs
         // neither another verdict nor a new ledger entry.
@@ -295,7 +298,7 @@ impl Pass {
                 {
                     return Ok(());
                 }
-                let (fact, input_tokens) = price_inputs();
+                let (fact, input_tokens, time_windows) = price_inputs();
                 if fact.as_ref().is_some_and(estimate::is_explicitly_free) {
                     return Ok(());
                 }
@@ -308,6 +311,7 @@ impl Pass {
                     select_id: select_id.map(str::to_owned),
                     fact,
                     input_tokens,
+                    time_windows,
                 });
                 Err(AdmissionError::Budget)
             }
@@ -487,7 +491,7 @@ impl Budget {
             }
             (prior.request, prior.estimate)
         } else {
-            let estimate = self.estimate(&proposal, store);
+            let estimate = self.estimate(&proposal, store, now);
             // Budget matches priced spend to the original run id. Under
             // budget/v1's repeat rule, a no-hold allow is checked again, but
             // an allow that placed a hold (even if we timed out) replays it.

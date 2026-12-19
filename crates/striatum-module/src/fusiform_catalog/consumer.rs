@@ -318,6 +318,9 @@ impl CatalogWire for FusiformCatalogConsumer {
             version_changed = cache.version != Some(snapshot.cursor.catalog_version);
             cache.version = Some(snapshot.cursor.catalog_version);
             cache.base = base_rates_after(std::mem::take(&mut cache.base), snapshot);
+            // The whole-catalog read speaks for every provider's schedules;
+            // the plane pages fetched below then refresh their own provider's.
+            cache.replace_time_windows(snapshot);
         }
         cache.pages.retain(|key, _| keys.contains(key));
         cache.retry_at.retain(|key, _| keys.contains(key));
@@ -364,6 +367,9 @@ impl CatalogWire for FusiformCatalogConsumer {
                 }
             } else {
                 cache.retry_at.remove(&key);
+            }
+            if let PlaneReply::Served(page) = &page {
+                cache.replace_provider_time_windows(provider_id, page);
             }
             cache.pages.insert(key, page);
         }
