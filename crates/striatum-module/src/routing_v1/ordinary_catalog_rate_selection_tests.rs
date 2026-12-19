@@ -1,6 +1,6 @@
 use super::{advertised_media, key, media_credentials, reserved, select, Harness};
 use crate::fusiform_catalog::{decode_catalog_get, media_batch2_tests::Capture, PlaneCatalog};
-use serde_json::json;
+use serde_json::{json, Value};
 
 const BEFORE: &[u8] =
     include_bytes!("../../fixtures/fusiform-74103148/served-payloads.parent.json");
@@ -170,6 +170,90 @@ async fn gpt_live_standby_rate_stays_out_of_routing_prices() {
             answers.push(answer);
         }
         assert_eq!(answers[0], answers[1], "selection changed for {route}");
+    })
+    .await;
+}
+
+const GPT_LIVE_DECLARATIONS: [(&str, &[u8], &[u8]); 2] = [
+    (
+        GPT_LIVE,
+        include_bytes!(
+            "../../fixtures/colliculus-gpt-live-4fc120ee/routing-v1-call-model-gpt-live.json"
+        ),
+        include_bytes!(
+            "../../fixtures/colliculus-gpt-live-4fc120ee/media-provider-v1-call-model-gpt-live.json"
+        ),
+    ),
+    (
+        REALTIME,
+        include_bytes!(
+            "../../fixtures/colliculus-gpt-live-4fc120ee/routing-v1-call-model-default.json"
+        ),
+        include_bytes!(
+            "../../fixtures/colliculus-gpt-live-4fc120ee/media-provider-v1-call-model-default.json"
+        ),
+    ),
+];
+
+/// Voice and Media's GPT-Live declarations, under each call model, place the
+/// call token on that model's engine through the OpenAI API key.
+#[tokio::test]
+async fn gpt_live_call_model_ladders_pick_their_engine_on_the_api_key() {
+    advertised_media(async {
+        let _clock = crate::InjectedClock::set(super::samples::NOW as u64);
+        // Both call models' catalog rows, as full reads carry them: GPT-Live
+        // from the standby golden (a rate-only case, so presence and type are
+        // added) and GPT-Realtime-2.1 from its audio rates case.
+        let mut live: Value = serde_json::from_slice(
+            Capture::read(STANDBY_GOLDEN)
+                .reply("catalog.get \u{2014} GPT-Live-1.2 sourced standby rate"),
+        )
+        .unwrap();
+        let realtime: Value = serde_json::from_slice(
+            Capture::read(AFTER).reply("catalog.get \u{2014} GPT-Realtime-2.1 audio rates"),
+        )
+        .unwrap();
+        let live_route = format!("openai/{GPT_LIVE}");
+        let row = live["models"][&live_route].as_object_mut().unwrap();
+        row.insert("existence".into(), json!("present"));
+        row.insert("model.type".into(), json!("realtime"));
+        let realtime_route = format!("openai/{REALTIME}");
+        live["models"][&realtime_route] = realtime["models"][&realtime_route].clone();
+        let catalog = serde_json::to_vec(&live).unwrap();
+
+        for (expected, routing, media) in GPT_LIVE_DECLARATIONS {
+            let harness = Harness::new("gpt-live-call-model");
+            let mut media: Value = serde_json::from_slice(media).unwrap();
+            // The recorded media slot holds only the new GPT-Live engine; the
+            // live slot also declares today's call engine under the same key.
+            media["engines"].as_array_mut().unwrap().push(json!({
+                "kind":"realtime","provider":"openai-platform","model":REALTIME,"local":false,
+                "formats":["audio/L16;rate=24000;channels=1"],"latency_class":"realtime"}));
+            crate::routing_v1::consumers::replace_catalog(&json!([
+                {"module_id":"colliculus","nonce_verified":true,"role_declarations":{
+                    "routing/v1": serde_json::from_slice::<Value>(routing).unwrap(),
+                    "media-provider/v1": media,
+                }}
+            ]));
+            let mut credential = key("fixture-openai-platform");
+            credential.provider_ids = vec!["openai-platform".into()];
+            credential.serves = vec!["openai".into()];
+            credential.fusiform_provider_id = Some("openai".into());
+            harness.set_credentials(media_credentials(vec![credential]));
+            harness.credentials().lock().unwrap().catalog_snapshot =
+                Some(decode_catalog_get(&catalog).unwrap());
+
+            let voice = harness.bind(reserved("callosum"), None).await;
+            let answer = select(
+                &voice,
+                &json!({"consumer":VOICE,"kind":"realtime","privacy":"remote_allowed",
+                    "requirements":{}}),
+            )
+            .await;
+            assert_eq!(answer["engine"]["provider"], "openai-platform", "{answer}");
+            assert_eq!(answer["engine"]["model"], expected, "{answer}");
+            assert!(answer.get("price").is_none(), "{answer}");
+        }
     })
     .await;
 }

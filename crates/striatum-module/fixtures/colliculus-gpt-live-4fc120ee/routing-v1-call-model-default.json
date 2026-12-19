@@ -1,0 +1,63 @@
+{
+  "consumers": [
+    {
+      "iq": 75,
+      "kind": "transcribe",
+      "name": "colliculus.voice_message",
+      "selectors": [
+        "callosum",
+        "operator_app:alfonso-desktop"
+      ]
+    },
+    {
+      "kind": "image",
+      "name": "colliculus.agent.image",
+      "selectors": [
+        "colliculus"
+      ]
+    },
+    {
+      "kind": "video",
+      "name": "colliculus.agent.video",
+      "selectors": [
+        "colliculus"
+      ]
+    },
+    {
+      "kind": "synthesize",
+      "name": "colliculus.agent.speech",
+      "selectors": [
+        "colliculus"
+      ]
+    },
+    {
+      "kind": "transcribe",
+      "name": "colliculus.agent.transcription",
+      "selectors": [
+        "colliculus"
+      ]
+    },
+    {
+      "kind": "realtime",
+      "ladder": [
+        "openai-platform/gpt-live-transcribe",
+        "openai/gpt-live-transcribe"
+      ],
+      "name": "colliculus.dictation_token",
+      "selectors": [
+        "callosum"
+      ]
+    },
+    {
+      "kind": "realtime",
+      "ladder": [
+        "openai-platform/gpt-realtime-2.1",
+        "openai/gpt-realtime-2.1"
+      ],
+      "name": "colliculus.voice_front_token",
+      "selectors": [
+        "callosum"
+      ]
+    }
+  ]
+}

@@ -1,0 +1,3 @@
+Generated from Voice and Media's real manifest code at gpt-live branch 4fc120ee4ef56900e669da0f775d808b39456fe7 (not yet on main or live).
+routing-v1-call-model-*.json: role_declarations["routing/v1"] with call_model openai/gpt-live-1.2 and with the default openai/gpt-realtime-2.1.
+media-provider-v1-*.json: role_declarations["media-provider/v1"] over an invented catalog holding only the GPT-Live engine, declared under the account provider openai-platform as on live computers.
