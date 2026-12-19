@@ -168,6 +168,19 @@ impl SpendPool {
             .is_some_and(SpendBalance::is_non_positive)
     }
 
+    /// A bought-credit pool (`purchased`) with a stated positive balance that
+    /// the producer has not closed. Routing spends it only for a request the
+    /// operator explicitly allowed to (see `purchased_credit_provider` on
+    /// [`merge_quota_overlay_with_weekly_reserve`]).
+    pub fn holds_open_purchased_credit(&self) -> bool {
+        self.funding == "purchased"
+            && self.producer_allows_spend()
+            && self
+                .remaining
+                .as_ref()
+                .is_some_and(|balance| !balance.is_non_positive())
+    }
+
     fn can_inform_pacing(&self) -> bool {
         self.remaining.is_some() && self.producer_allows_spend() && self.has_supported_funding()
     }
@@ -489,12 +502,20 @@ pub fn merge_quota_overlay(
 
 /// Apply the provider allocator's reserve to weekly account quota walls only.
 /// Short windows and extra per-model windows keep the normal hard-block threshold.
+///
+/// `purchased_credit_provider` names the one provider whose bought credit this
+/// request may spend, when the operator allowed it (a listed consumer pinning
+/// that provider's route). For that provider only, an account whose granted
+/// or subscription pools are empty is not walled by them while it still holds
+/// open purchased credit. Every other wall is unchanged. The snapshot is the
+/// request's own copy, so other requests keep the ordinary walls.
 pub fn merge_quota_overlay_with_weekly_reserve(
     snapshot: &mut ModelRouteStateSnapshot,
     windows: &[ProviderUsage],
     facts: &[ModelFact],
     model_pools: &[ModelPool],
     weekly_reserve_percent: impl Fn(&str) -> f64,
+    purchased_credit_provider: Option<&str>,
 ) {
     let week_ms = f64::from(crate::accounts::GeneralWindow::SevenDay.window_minutes()) * 60_000.0;
     merge_quota_overlay_by_window(
@@ -516,6 +537,7 @@ pub fn merge_quota_overlay_with_weekly_reserve(
             }
         },
         model_pools,
+        purchased_credit_provider,
     );
 }
 
@@ -701,6 +723,7 @@ pub fn merge_quota_overlay_with(
         pace_config,
         |_, _| hard_block_threshold,
         model_pools,
+        None,
     );
 }
 
@@ -712,6 +735,7 @@ fn merge_quota_overlay_by_window(
     pace_config: &PaceConfig,
     hard_block_threshold: impl Fn(&str, &ExtractedWindow) -> f64,
     model_pools: &[ModelPool],
+    purchased_credit_provider: Option<&str>,
 ) {
     // provider_id -> its capacity keys present in the catalog (for window scoping +
     // the antigravity per-model title match).
@@ -824,8 +848,21 @@ fn merge_quota_overlay_by_window(
             );
         }
 
+        // Bought credit pays for this request once the granted or subscription
+        // balance is used up, so an empty pool of those kinds is no wall while
+        // an open purchased pool remains. Only an explicitly allowed request
+        // gets this; when the purchased pool is empty or closed the account
+        // walls exactly as it would without the allowance.
+        let purchased_credit_pays = purchased_credit_provider == Some(join.provider_id)
+            && entry
+                .spend
+                .iter()
+                .any(SpendPool::holds_open_purchased_credit);
         for pool in &entry.spend {
             if !pool.has_supported_funding() {
+                continue;
+            }
+            if purchased_credit_pays && pool.is_known_empty() {
                 continue;
             }
             // A derived remainder is a ceiling rather than an authoritative account
@@ -1098,6 +1135,7 @@ mod tests {
                 &[fact(provider, model, 1.0)],
                 &[],
                 |_| 0.0,
+                None,
             );
             let capacity = &snapshot.by_capacity[&format!("{provider}/{model}")];
             assert_eq!(

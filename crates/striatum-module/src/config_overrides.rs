@@ -1102,6 +1102,16 @@ impl LiveConfig {
         self.compiled.metered_fallback.contains(provider)
     }
 
+    /// Whether `consumer`'s pinned runs may spend `provider`'s purchased API
+    /// credit. Names match exactly: a dotted child of a listed consumer is not
+    /// covered, because this permission spends money.
+    pub(crate) fn purchased_credit_for(&self, provider: &str, consumer: &str) -> bool {
+        self.config
+            .purchased_credit_for
+            .get(provider)
+            .is_some_and(|consumers| consumers.iter().any(|name| name == consumer))
+    }
+
     /// The `routing/v1` consumer ids, in id order.
     pub fn v1_consumers(&self) -> Vec<String> {
         self.config
@@ -1549,6 +1559,10 @@ struct RoutingConfigFile {
     #[serde(default)]
     #[schemars(title = "Agents allowed to use reserved quota")]
     head_agents: Vec<String>,
+    /// Tasks whose pinned runs may spend a provider's bought API credit, by provider ID.
+    #[serde(default)]
+    #[schemars(title = "Tasks allowed to spend bought API credit")]
+    purchased_credit_for: BTreeMap<String, Vec<String>>,
     /// Additional quota pools that apply only to models with a matching name prefix.
     #[serde(default)]
     #[schemars(title = "Additional model quota pools")]
@@ -1592,6 +1606,7 @@ impl Default for RoutingConfigFile {
             runners: Default::default(),
             pin_origin_callers: default_pin_origin_callers(),
             head_agents: Default::default(),
+            purchased_credit_for: Default::default(),
             quota_model_pools: Default::default(),
             catalog: Default::default(),
             retention: Default::default(),

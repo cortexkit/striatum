@@ -430,7 +430,7 @@ fn schema_pins_field_metadata_and_omission() {
         });
     }
     let groups = [
-        ("Root", "/consumer_priorities/* /consumers/* /head_agents/* /models/* /pin_origin_callers/* /providers/* /quota_model_pools/* /runners/* /subscription_multipliers/*"),
+        ("Root", "/consumer_priorities/* /consumers/* /head_agents/* /models/* /pin_origin_callers/* /providers/* /purchased_credit_for/* /purchased_credit_for/*/* /quota_model_pools/* /runners/* /subscription_multipliers/*"),
         ("AlfonsoModelLimitRule", "/context_tokens /output_tokens /workloads/*"),
         ("AlfonsoTokenLimits", "/context_tokens /output_tokens"),
         ("AccountPoolFloor", "/model /pool /window_minutes"),

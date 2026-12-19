@@ -1089,3 +1089,58 @@ fn model_pools() -> Vec<striatum_core::quota_extract::ModelPool> {
     .unwrap();
     serde_json::from_value(defaults["quota_model_pools"].clone()).unwrap()
 }
+
+/// Bought credit lifts a wall made only by an empty granted pool, and only for
+/// the provider the request names. An empty or closed bought pool walls as
+/// before, and so does every request that names no provider.
+#[test]
+fn purchased_credit_lifts_only_the_named_providers_empty_grant_wall() {
+    use striatum_core::quota::merge_quota_overlay_with_weekly_reserve;
+    let facts = [fact("example-key", "model-a", 1.0)];
+    let capacity = make_capacity_key("example-key", "model-a");
+    let walled = |purchased: serde_json::Value, provider: Option<&str>| {
+        let entry = usage_from_json(serde_json::json!({
+            "provider":"test-source", "apiProvider":"example-key", "spend":[
+                {"id":"granted","label":"Granted","funding":"granted","basis":"reported",
+                 "remaining":{"minor":0,"exponent":2,"unit":"USD"}},
+                purchased
+            ]
+        }));
+        let mut snap = ModelRouteStateSnapshot {
+            now: NOW,
+            ..Default::default()
+        };
+        merge_quota_overlay_with_weekly_reserve(
+            &mut snap,
+            &[entry],
+            &facts,
+            &[],
+            |_| 0.0,
+            provider,
+        );
+        snap.by_capacity
+            .get(&capacity)
+            .is_some_and(|state| state.quota_exhausted_until.is_some())
+    };
+    let bought = |minor: i64| {
+        serde_json::json!({"id":"purchased","label":"Purchased","funding":"purchased",
+            "basis":"reported","remaining":{"minor":minor,"exponent":2,"unit":"USD"}})
+    };
+    let mut closed = bought(1_300);
+    closed["spendable"] = serde_json::json!(false);
+
+    assert!(
+        walled(bought(1_300), None),
+        "no allowance: walled as before"
+    );
+    assert!(
+        walled(bought(1_300), Some("other-key")),
+        "another provider's allowance"
+    );
+    assert!(
+        !walled(bought(1_300), Some("example-key")),
+        "allowed and funded"
+    );
+    assert!(walled(bought(0), Some("example-key")), "empty bought pool");
+    assert!(walled(closed, Some("example-key")), "closed bought pool");
+}

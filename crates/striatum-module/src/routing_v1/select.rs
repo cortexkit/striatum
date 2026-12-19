@@ -700,6 +700,7 @@ impl RequestInputs {
         &self,
         deps: &Deps<'_>,
         sweep: Option<&crate::account_selection::Sweep>,
+        purchased_credit_provider: Option<&str>,
     ) -> Result<crate::PreparedSelectionInputs, Refusal> {
         let now = now_ms() as f64;
         // Read after the previous seat's admission, before this seat reserves
@@ -737,6 +738,7 @@ impl RequestInputs {
                 &windows,
                 &self.facts,
                 &self.live_config,
+                purchased_credit_provider,
             );
         }
         crate::subscription_economics::overlay(
@@ -1031,13 +1033,26 @@ async fn prepare_selection(
         &shared.catalog_targets,
     )?;
     let priced_per_token = select_policy::priced_per_token(&consumer_policy, legacy_consumer);
+    // Bought API credit is spent only for a consumer the operator listed for
+    // the provider of the route this request pins; never for an unpinned one.
+    let purchased_credit_provider = [&request.pin, &slot_pin, &project_pin]
+        .into_iter()
+        .flatten()
+        .next()
+        .and_then(|pin| pin.split_once('/'))
+        .map(|(provider, _)| provider)
+        .filter(|provider| operator_config.purchased_credit_for(provider, &consumer));
     let crate::PreparedSelectionInputs {
         catalog_snapshot,
         now,
         mut facts,
         snapshot,
         quota_signal_json,
-    } = shared.prepare_for_sweep(deps, evaluation.map(|view| view.accounts))?;
+    } = shared.prepare_for_sweep(
+        deps,
+        evaluation.map(|view| view.accounts),
+        purchased_credit_provider,
+    )?;
     let catalog_targets = &shared.catalog_targets;
     let sources = SelectionPolicySources {
         live_config: &live_config,

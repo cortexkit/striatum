@@ -332,6 +332,10 @@ Allow this provider to use a pay-per-token account when its subscription account
 
 This provider's weekly quota reserve, from 0 to 100 percent. Omit it to use `accounts.weekly_reserve_percent`. This is separate from the provider's `keep_free_percent` for operator-facing sessions.
 
+## purchased_credit_for
+
+Tasks whose pinned runs may spend a provider's bought API credit, as a map from provider ID to a list of consumer names, for example `{"deepseek": ["magic-context.dream.lab"]}`. Routing otherwise spends only granted or subscription balances. A listed consumer's request that pins a route of that provider may use the provider's bought balance while it holds a positive amount the provider hasn't closed. Names match exactly; dotted children are not included. Requests that don't pin the provider, and every other consumer, are unaffected. Quota windows, provider billing refusals, concurrency limits and the Spending Tracker check still apply, and the run is priced as pay-per-use. This permission belongs to this computer's accounts, so it is never taken from a fleet value. Default: empty.
+
 ## quota_model_pools
 
 Additional quota pools that apply only to models with a matching name prefix.

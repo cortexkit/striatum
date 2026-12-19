@@ -665,9 +665,9 @@ dependencies = [
 
 [[package]]
 name = "cortexkit-role-budget"
-version = "0.1.6"
+version = "0.1.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6260d5623dd86803bf84679dc6cced0a8e322c9a919f65b60135ef35958921ef"
+checksum = "546bcf32868ff48741c5703d7a6b121b4e634f5f099d90fc350b4723a8be1bfb"
 dependencies = [
  "serde",
  "serde_json",

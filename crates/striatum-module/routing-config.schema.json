@@ -2297,6 +2297,38 @@
       ],
       "x-ck-level": "advanced"
     },
+    "purchased_credit_for": {
+      "default": {},
+      "description": "Tasks whose pinned runs may spend a provider's bought API credit, by provider ID.",
+      "patternProperties": {
+        "^[^/\\s]+$": {
+          "description": "Tasks whose pinned runs may spend this provider's bought API credit.",
+          "items": {
+            "description": "One task name, matched exactly; its dotted subgroups are not included.",
+            "type": "string",
+            "x-ck-apply": "live",
+            "x-ck-layers": [
+              "user"
+            ],
+            "x-ck-required": false
+          },
+          "type": "array",
+          "x-ck-apply": "live",
+          "x-ck-layers": [
+            "user"
+          ],
+          "x-ck-required": false
+        }
+      },
+      "title": "Tasks allowed to spend bought API credit",
+      "type": "object",
+      "unevaluatedProperties": false,
+      "x-ck-apply": "live",
+      "x-ck-layers": [
+        "user"
+      ],
+      "x-ck-level": "expert"
+    },
     "quota_model_pools": {
       "default": [],
       "description": "Additional quota pools that apply only to models with a matching name prefix.",

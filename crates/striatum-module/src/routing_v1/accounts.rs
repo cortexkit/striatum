@@ -307,20 +307,47 @@ pub(super) async fn account_for_with_budget(
                 super::budget::Surface::RoutingV1
             };
             return budget
-                .admit(surface, original, caller, deps.store, |pass| {
-                    account_for_pass(
-                        params,
-                        caller,
-                        deps,
-                        Some(pass),
-                        &limits,
-                        selection.as_ref(),
-                    )
-                })
+                .admit(
+                    surface,
+                    original,
+                    caller,
+                    deps.store,
+                    purchased_credit_card(deps, selection.as_ref()),
+                    |pass| {
+                        account_for_pass(
+                            params,
+                            caller,
+                            deps,
+                            Some(pass),
+                            &limits,
+                            selection.as_ref(),
+                        )
+                    },
+                )
                 .await;
         }
     }
     account_for_pass(params, caller, deps, None, &limits, selection.as_ref())
+}
+
+/// A run admitted through the operator's `purchased_credit_for` allowance
+/// spends bought API credit under a hard cap: the Spending Tracker refuses at
+/// the limit instead of opening an approval card. Every other admission sends
+/// no card policy, so its verdict request is unchanged.
+///
+/// The pin is not checked again here. route.select applies the allowance only
+/// to a listed consumer's request that pins this provider's route, and the
+/// stored selection doesn't record whether it was pinned. A verdict is asked
+/// only for a pay-per-use login (see `Pass::check`), so this covers exactly
+/// the listed consumer's paid runs on that provider.
+fn purchased_credit_card(
+    deps: &Deps<'_>,
+    selection: Option<&V1Decision>,
+) -> Option<cortexkit_role_budget::CardPolicy> {
+    let selection = selection?;
+    super::operator_config(deps)
+        .purchased_credit_for(&selection.provider, &selection.consumer)
+        .then_some(cortexkit_role_budget::CardPolicy::Never)
 }
 
 fn limits_selection(
