@@ -162,7 +162,7 @@ Each heading below is the setting's key. Where a key passes through a name you c
 
 ### `/accounts`
 
-Default account selection and spending rules for every provider. A provider can override any of them under `/providers/accounts`.
+These rules apply unless you set different ones for a provider.
 
 ### `/accounts/floors`
 
@@ -194,13 +194,13 @@ Longest time a request may wait for an account, written like `3600s`, `60m` or `
 
 ### `/accounts/order`
 
-Preferred account order, as a list of account IDs. Used by the `ordered` strategy and to break ties. Default: empty.
+Preferred account order, as a list of account IDs. Used by fixed-order selection and to break ties. Default: empty.
 
 The desktop app's account picker gets these IDs from routing's read-only query `route.account_choices`, which lists, for each provider, every account routing would rank: sign-ins, API keys and company gateway logins. Each account appears once under its ID, with the email, organization name and plan the Credential Vault lists for each login behind it, and `condition` (such as `needs_reauth`) when the vault marks that login unusable. Two logins under one ID, such as two seats in one business workspace, share one position. It never returns a credential ID, key, token or quota figure. Only you can call it, from this computer (not from an agent's session) or from a paired app; a paired phone can't.
 
 ### `/accounts/ordered`
 
-For the `ordered` strategy: `main-first` tries accounts in `/accounts/order` order; `fallback-first` reverses the listed accounts. In either mode, unlisted accounts come last, in ascending account ID order. Default: `main-first`.
+For the ordered strategy, whether your preferred account order is tried from the first account or from the last. Unlisted accounts come last, in ascending account ID order. By default, routing starts with the first account.
 
 ### `/accounts/paid_credits`
 
@@ -212,14 +212,14 @@ Prefer accounts with at least this percentage of quota remaining, from 0 to 100.
 
 ### `/accounts/strategy`
 
-How to choose among available accounts:
+How routing chooses which of your accounts serves each conversation:
 
-- `sticky` keeps each conversation on its account, and puts new conversations on the account with the most headroom.
-- `hybrid` keeps each conversation on its account, and puts new conversations on the account with the fewest runs in progress.
-- `round_robin` puts each run on the account with the fewest runs in progress, without keeping conversations on an account.
-- `ordered` always tries accounts in the order set by `/accounts/order` and `/accounts/ordered`, and never waits for a blocked account.
+- **Keep conversations on their account:** Keep each conversation on its account, and start new conversations on the account with the most headroom.
+- **Keep conversations, spread new ones:** Keep each conversation on its account, and start new ones on the account with the fewest runs in progress.
+- **Spread every run:** Put each run on the account with the fewest runs in progress, without keeping conversations on an account.
+- **Fixed order:** Always try accounts in the order set by `/accounts/order` and `/accounts/ordered`, and never wait for a blocked account.
 
-Default: `sticky`.
+By default, routing keeps conversations on their account.
 
 ### `/accounts/unknown_reset_retry`
 
@@ -247,7 +247,7 @@ Limits by account, keyed `provider/account ID`. Each entry has `limit` and optio
 
 ### `/concurrency/accounts/limit`
 
-Maximum simultaneous requests on this account: a whole number of at least 1, or `"none"` to remove the cap. Required in each entry.
+Maximum simultaneous requests on this account: a whole number of at least 1, or no limit. Required in each entry.
 
 ### `/concurrency/accounts/scope`
 
@@ -263,7 +263,7 @@ Limits by model, keyed `provider/model`. Each entry has `limit`. A model limit a
 
 ### `/concurrency/models/limit`
 
-Maximum simultaneous requests on this model: a whole number of at least 1, or `"none"` to remove the cap. Required in each entry.
+Maximum simultaneous requests on this model: a whole number of at least 1, or no limit. Required in each entry.
 
 ### `/concurrency/plans`
 
@@ -271,7 +271,7 @@ Limits by subscription plan, keyed `provider/plan`. Each entry has `limit` and o
 
 ### `/concurrency/plans/limit`
 
-Maximum simultaneous requests on each account with this plan: a whole number of at least 1, or `"none"` to remove the cap. Required in each entry.
+Maximum simultaneous requests on each account with this plan: a whole number of at least 1, or no limit. Required in each entry.
 
 ### `/concurrency/plans/scope`
 
@@ -283,7 +283,7 @@ Limits by provider, keyed by provider ID. Each entry has `limit` and optional `s
 
 ### `/concurrency/providers/limit`
 
-Maximum simultaneous requests on each of this provider's accounts: a whole number of at least 1, or `"none"` to remove the cap. Required in each entry.
+Maximum simultaneous requests on each of this provider's accounts: a whole number of at least 1, or no limit. Required in each entry.
 
 ### `/concurrency/providers/scope`
 
@@ -379,7 +379,7 @@ The routes this runner may use, as `provider`, `provider/model` or `provider/mod
 
 ### `/consumers/runners/tool_capabilities`
 
-Tools this runner can provide, named by capability tags such as `code.read/v1`. Only your own settings file may set this. Default: empty.
+Tools this runner can provide, named by capability tags. Only your own settings file may set this. Default: empty.
 
 ### `/consumers/runners/via_vault`
 
@@ -739,7 +739,7 @@ This provider's preferred account order, as a list of account IDs. Omit it to us
 
 ### `/providers/accounts/ordered`
 
-`main-first` or `fallback-first`, as for `/accounts/ordered`. Omit it to use the `/accounts` value.
+For fixed-order selection, whether routing tries this provider's preferred accounts from the first or the last, as for `/accounts/ordered`. Omit it to use the `/accounts` value.
 
 ### `/providers/accounts/paid_credits`
 
@@ -751,7 +751,7 @@ Prefer this provider's accounts with at least this percentage of quota remaining
 
 ### `/providers/accounts/strategy`
 
-`sticky`, `round_robin`, `hybrid` or `ordered`, as described under `/accounts/strategy`. Omit it to use the `/accounts` value.
+How routing chooses which of this provider's accounts serves each conversation, as described under `/accounts/strategy`. Omit it to use the `/accounts` value.
 
 ### `/providers/accounts/unknown_reset_retry`
 
@@ -863,7 +863,7 @@ The routes this runner may use, as `provider`, `provider/model` or `provider/mod
 
 ### `/runners/tool_capabilities`
 
-Tools this runner can provide, named by capability tags such as `code.read/v1`. Default: empty.
+Tools this runner can provide, named by capability tags. Default: empty.
 
 ### `/runners/via_vault`
 
