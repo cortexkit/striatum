@@ -76,6 +76,39 @@ pub struct Usage {
     pub tertiary: Option<RateWindow>,
     #[serde(default)]
     pub extra_rate_windows: Option<Vec<ExtraWindow>>,
+    /// Pools the provider names for this account but reports no usage for.
+    /// A reading may carry these and no windows at all; such a reading is
+    /// still a serving reading, not a failed one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unmetered_pools: Option<Vec<UnmeteredPool>>,
+}
+
+/// A quota pool the provider does not measure. Its id follows the pooled
+/// window naming without the period suffix (`gemini`, not `gemini-weekly`).
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UnmeteredPool {
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    /// How a request on this pool is paid for. Usage Limits extends this
+    /// vocabulary, so it stays a String: a value routing does not know still
+    /// decodes, and [`UnmeteredPool::included`] reads it as pay-as-you-go.
+    pub charge: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_scope: Option<String>,
+}
+
+/// The `charge` of a pool the account's plan covers, with usage unreported.
+pub const UNMETERED_CHARGE_INCLUDED: &str = "included";
+
+impl UnmeteredPool {
+    /// Whether the plan covers this pool. Every other charge, including one
+    /// this build has never seen, may cost money per request, so it counts as
+    /// pay-as-you-go: the side that never spends without a check.
+    pub fn included(&self) -> bool {
+        self.charge == UNMETERED_CHARGE_INCLUDED
+    }
 }
 
 /// A fixed-precision balance used by a spend pool. `minor` carries the signed

@@ -369,6 +369,22 @@ pub fn evaluate_quota(
         eval.reserve
             .push(ExclusionReason::ScopeExhausted { family });
     }
+    // A reading with no window for this model, whose model draws only on
+    // plan-covered pools the provider does not meter, is used exactly like
+    // an account with no reading: quota unknown, neutral weight, no window
+    // weights. Any other unknown reason (age, error, stale class) or a
+    // reserve reason still keeps it out.
+    if required.is_empty()
+        && eval.reserve.is_empty()
+        && eval
+            .unknown
+            .iter()
+            .all(|reason| matches!(reason, ExclusionReason::QuotaMissing))
+        && super::unmetered::covered_by_included_pool(reading, model, &policy.model_pools)
+    {
+        eval.weight = Some(1.0);
+        return eval;
+    }
     if !eval.unknown.is_empty() {
         return eval;
     }

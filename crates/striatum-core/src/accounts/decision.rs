@@ -71,6 +71,12 @@ pub enum ExclusionTier {
 pub enum ExclusionReason {
     PolicyFloor,
     UnsupportedModel,
+    /// The requested model draws on a pool of this account that the provider
+    /// bills per request without reporting usage. Routing has no spending
+    /// check for it, so the account cannot serve this model at all.
+    UnmeteredPayAsYouGo {
+        pool: String,
+    },
     NotInRunnerCandidates,
     /// Every runner-listed record is refused for this principal.
     PrincipalExcluded {
@@ -138,7 +144,7 @@ impl ExclusionReason {
     pub fn tier(&self) -> ExclusionTier {
         use ExclusionReason::*;
         match self {
-            UnsupportedModel => ExclusionTier::Reach,
+            UnsupportedModel | UnmeteredPayAsYouGo { .. } => ExclusionTier::Reach,
             NotInRunnerCandidates => ExclusionTier::Candidacy,
             PrincipalExcluded { .. } => ExclusionTier::Principal,
             ReauthRequired => ExclusionTier::Reauth,
@@ -223,6 +229,10 @@ pub enum InvalidationReason {
     /// The credential id now belongs to a different account.
     CredentialRebound,
     UnsupportedModel,
+    /// The model draws on a pay-as-you-go unmetered pool of the account.
+    UnmeteredPayAsYouGo {
+        pool: String,
+    },
     NotInRunnerCandidates,
     PrincipalExcluded,
     ReauthRequired,

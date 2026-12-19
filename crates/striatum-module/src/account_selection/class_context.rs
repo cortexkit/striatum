@@ -1951,6 +1951,11 @@ impl ClassContext {
                             &model_pools,
                         )
                         .is_empty()
+                            || striatum_core::accounts::unmetered::usage_draws_on_unmetered_pool(
+                                usage,
+                                &capacity,
+                                &model_pools,
+                            )
                     })
                     .map(|_| fact.model_id.clone())
                     .into_iter()
@@ -1985,7 +1990,19 @@ impl ClassContext {
                                 && self.indexed_origin_due(origin, &account_id, &fact.model_id)
                         })
                 })
-                .filter(|reading| index.quota_signal.contains(&reading.reading.account_id))
+                .filter(|reading| {
+                    index.quota_signal.contains(&reading.reading.account_id)
+                        // A reading that names unmetered pools has no window,
+                        // so it is no quota signal; the allocator still reads
+                        // it to learn which pools are billed per request.
+                        || reading
+                            .decoded
+                            .as_ref()
+                            .and_then(|entry| entry.usage.as_ref())
+                            .is_some_and(
+                                striatum_core::accounts::unmetered::usage_names_unmetered_pools,
+                            )
+                })
                 .and_then(|reading| {
                     quota_reading_from_entry(
                         reading.decoded.as_ref()?,

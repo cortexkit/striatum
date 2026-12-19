@@ -328,6 +328,7 @@ fn weekly(used: f64) -> QuotaReading {
         general_windows: Some(vec![window]),
         scoped: ScopedList::Missing,
         pool_windows: None,
+        unmetered_pools: Vec::new(),
     }
 }
 
@@ -469,6 +470,7 @@ fn reading(used: f64, pool: &str) -> QuotaReading {
             window_minutes: 300,
             used_percent: used,
         }]),
+        unmetered_pools: Vec::new(),
     }
 }
 

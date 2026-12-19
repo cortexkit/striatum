@@ -459,5 +459,7 @@ use observations::*;
 mod demand_floor_tests;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod unmetered_override_tests;
 
 pub(crate) use class_context::{ClassContext, ProbeBinding};

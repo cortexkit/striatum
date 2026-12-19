@@ -3410,6 +3410,7 @@ fn demand_reads_each_roster_account_only_from_the_admissions_that_can_count() {
             general_windows: None,
             scoped: ScopedList::Missing,
             pool_windows: None,
+            unmetered_pools: Vec::new(),
         }),
     };
     let roster = Roster {

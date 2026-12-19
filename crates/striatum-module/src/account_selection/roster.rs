@@ -176,6 +176,14 @@ pub(super) fn quota_reading_from_entry(
                 })
                 .collect(),
         ),
+        // Every unmetered pool of the whole reading: the allocator decides
+        // which of them the requested model draws on.
+        unmetered_pools: usage
+            .and_then(|usage| usage.unmetered_pools.as_ref())
+            .into_iter()
+            .flatten()
+            .map(striatum_core::accounts::UnmeteredPoolReading::from_usage)
+            .collect(),
     })
 }
 
@@ -386,6 +394,13 @@ pub(super) fn allocator_roster_for_model(
                             model_pools,
                         )
                         .is_empty()
+                            || capacity_key.as_deref().is_some_and(|key| {
+                                striatum_core::accounts::unmetered::usage_draws_on_unmetered_pool(
+                                    usage,
+                                    key,
+                                    model_pools,
+                                )
+                            })
                     });
                     ModelReach::Only(if reaches {
                         vec![model.unwrap().to_string()]

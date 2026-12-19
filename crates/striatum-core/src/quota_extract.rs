@@ -702,6 +702,7 @@ mod tests {
                 primary: Some(win(40.0, "2026-01-01T00:00:00Z", Some(300))),
                 secondary: Some(win(10.0, "2026-01-08T00:00:00Z", Some(10080))),
                 tertiary: None,
+                unmetered_pools: None,
                 extra_rate_windows: None,
             }),
             spend: Vec::new(),
@@ -741,6 +742,7 @@ mod tests {
                 }),
                 secondary: None,
                 tertiary: None,
+                unmetered_pools: None,
                 extra_rate_windows: None,
             }),
             spend: Vec::new(),
@@ -783,6 +785,7 @@ mod tests {
                 }),
                 secondary: None,
                 tertiary: None,
+                unmetered_pools: None,
                 extra_rate_windows: None,
             }),
             spend: Vec::new(),
@@ -812,6 +815,7 @@ mod tests {
                 primary: Some(win(40.0, "not-a-timestamp", Some(300))),
                 secondary: None,
                 tertiary: None,
+                unmetered_pools: None,
                 extra_rate_windows: None,
             }),
             spend: Vec::new(),
@@ -863,6 +867,7 @@ mod tests {
                 primary: Some(win(100.0, "2026-01-01T00:00:00Z", None)),
                 secondary: None,
                 tertiary: None,
+                unmetered_pools: None,
                 extra_rate_windows: Some(vec![
                     ExtraWindow {
                         title: Some("Gemini 3.5 Flash (High)".into()),
@@ -940,6 +945,7 @@ mod tests {
                 primary: None,
                 secondary: None,
                 tertiary: None,
+                unmetered_pools: None,
                 extra_rate_windows: Some(vec![
                     ExtraWindow {
                         title: Some("Claude and GPT models".into()),
@@ -1006,6 +1012,7 @@ mod tests {
                 primary: None,
                 secondary: None,
                 tertiary: None,
+                unmetered_pools: None,
                 extra_rate_windows: Some(vec![
                     ExtraWindow {
                         title: Some("gemini-2.5-flash".into()),
@@ -1062,6 +1069,7 @@ mod tests {
                 primary: None,
                 secondary: None,
                 tertiary: None,
+                unmetered_pools: None,
                 extra_rate_windows: Some(vec![
                     ExtraWindow {
                         title: Some("Claude and GPT models Five Hour Limit".into()),
@@ -1253,6 +1261,7 @@ mod tests {
             primary: None,
             secondary: None,
             tertiary: None,
+            unmetered_pools: None,
             extra_rate_windows: Some(windows),
         };
         let entry = ProviderUsage {
@@ -1362,6 +1371,7 @@ mod tests {
             primary: None,
             secondary: None,
             tertiary: None,
+            unmetered_pools: None,
             extra_rate_windows: Some(vec![
                 window("gemini-5h", 10.0),
                 window("gemini-weekly", 20.0),
@@ -1427,6 +1437,7 @@ mod tests {
                 primary: Some(win(100.0, "2026-01-01T00:00:00Z", Some(300))),
                 secondary: None,
                 tertiary: None,
+                unmetered_pools: None,
                 extra_rate_windows: Some(Vec::new()),
             }),
             spend: Vec::new(),
@@ -1463,6 +1474,7 @@ mod tests {
                 primary: Some(win(100.0, "2026-01-01T00:00:00Z", Some(300))),
                 secondary: None,
                 tertiary: None,
+                unmetered_pools: None,
                 extra_rate_windows: Some(vec![
                     pool("gemini-5h", 10.0),
                     pool("gemini-weekly", 20.0),
