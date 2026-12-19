@@ -145,7 +145,11 @@ by the operator route's bound scope still applies, just as it does to `route.sel
 
 The management response's `result` contains `consumer`, `results`, `anchor_version`, `snapshot_ms`,
 `elapsed_ms` and `concurrency`, plus `head_choices` when requested and `panels`
-when `panel` is supplied. The public picker shape is unchanged; in what-if,
+when `panel` is supplied. When the consumer's own declaration carries a
+`title`, the result also has `title` beside `consumer`; it is left out for a
+consumer without its own title, including a dotted child of a titled parent
+and a name only settings list. Media previews (`kind`) do the same. The
+public picker shape is unchanged; in what-if,
 each head model adds the diagnostic fields `effort_source`, `variant` and
 `grade` to that shape. Each `results` row contains:
 

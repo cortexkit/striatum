@@ -20,6 +20,9 @@ pub(super) mod kind;
 #[derive(Clone, Default)]
 pub(crate) struct Catalog {
     modules: BTreeMap<String, BTreeMap<String, DemandDefaults>>,
+    // Each module's declared consumer titles, keyed like `modules`. A title
+    // belongs to the exact name that declared it; children never inherit it.
+    titles: BTreeMap<String, BTreeMap<String, String>>,
     engines: BTreeMap<String, cortexkit_role_routing::EngineDeclarations>,
     search: BTreeMap<String, cortexkit_role_routing::SearchDeclarations>,
     agent_hosts: BTreeSet<String>,
@@ -224,6 +227,7 @@ pub(crate) struct Registry {
     owners: BTreeMap<String, BTreeSet<String>>,
     pub policies: BTreeMap<String, ConsumerPolicy>,
     defaults: BTreeMap<String, DemandDefaults>,
+    titles: BTreeMap<String, String>,
     priorities: BTreeMap<String, cortexkit_role_routing::declarations::ConsumerPriority>,
 }
 
@@ -305,15 +309,27 @@ impl Catalog {
             };
             match declared::parse(slot) {
                 Ok(declarations) => {
+                    let honored: Vec<_> = declarations
+                        .consumers
+                        .into_iter()
+                        .filter(|declaration| {
+                            declared::honor(module, declaration, &mut catalog.issues)
+                        })
+                        .filter(|declaration| !crate::config_policy::is_slot(&declaration.name))
+                        .collect();
+                    catalog.titles.insert(
+                        module.to_owned(),
+                        honored
+                            .iter()
+                            .filter_map(|declaration| {
+                                Some((declaration.name.clone(), declaration.title.clone()?))
+                            })
+                            .collect(),
+                    );
                     catalog.modules.insert(
                         module.to_owned(),
-                        declarations
-                            .consumers
+                        honored
                             .into_iter()
-                            .filter(|declaration| {
-                                declared::honor(module, declaration, &mut catalog.issues)
-                            })
-                            .filter(|declaration| !crate::config_policy::is_slot(&declaration.name))
                             .map(|declaration| (declaration.name, declaration.defaults))
                             .collect(),
                     );
@@ -352,6 +368,7 @@ impl Catalog {
             owners: BTreeMap::new(),
             policies: BTreeMap::new(),
             defaults: BTreeMap::new(),
+            titles: BTreeMap::new(),
             priorities: config.consumer_priorities(),
         };
         for name in config.v1_consumers() {
@@ -375,6 +392,9 @@ impl Catalog {
                     },
                 );
                 registry.defaults.insert(name.clone(), defaults.clone());
+                if let Some(title) = self.titles.get(module).and_then(|titles| titles.get(name)) {
+                    registry.titles.insert(name.clone(), title.clone());
+                }
             }
         }
         for (name, owner) in config.consumer_owners() {
@@ -411,6 +431,9 @@ impl Catalog {
             .retain(|name, _| registry.owners[name].len() == 1);
         registry
             .defaults
+            .retain(|name, _| registry.owners[name].len() == 1);
+        registry
+            .titles
             .retain(|name, _| registry.owners[name].len() == 1);
         registry
     }
@@ -467,6 +490,13 @@ impl Registry {
 
     pub(crate) fn knows(&self, consumer: &str) -> bool {
         self.owners_for(consumer).is_some()
+    }
+
+    /// The title `consumer` itself declared, if any. Exact names only: a
+    /// dotted child or a name only settings list has no title of its own, and
+    /// titles never pass from a parent to its children.
+    pub(crate) fn title(&self, consumer: &str) -> Option<&str> {
+        self.titles.get(consumer).map(String::as_str)
     }
 
     pub(crate) fn names(&self) -> Vec<String> {

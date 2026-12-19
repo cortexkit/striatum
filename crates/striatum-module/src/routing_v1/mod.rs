@@ -35,6 +35,8 @@ pub(crate) mod budget;
 pub(crate) mod classifier;
 #[cfg(test)]
 mod classifier_tests;
+#[cfg(test)]
+mod consumer_titles_tests;
 pub(crate) mod consumers;
 pub(crate) mod describe;
 pub(crate) mod effort_preview;
