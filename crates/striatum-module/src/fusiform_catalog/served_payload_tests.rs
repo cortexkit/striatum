@@ -397,11 +397,15 @@ fn time_window_golden_changes_prior_cases_only_by_peak_hour_additions() {
             let (old, new) = (old.get().as_bytes(), new.get().as_bytes());
             match request["name"].as_str().unwrap() {
                 "catalog.get" if request["arguments"]["auth_method"].is_string() => {
-                    assert_eq!(
-                        decode_plane_get(old).unwrap(),
-                        decode_plane_get(new).unwrap(),
-                        "{name}"
-                    );
+                    let old_reply = decode_plane_get(old).unwrap();
+                    let mut new_reply = decode_plane_get(new).unwrap();
+                    if name == "apikey deepseek \u{2014} cache-write fill" {
+                        if let PlaneReply::Served(page) = &mut new_reply {
+                            assert_eq!(page.time_windows.len(), 2, "{name}");
+                            page.time_windows.clear();
+                        }
+                    }
+                    assert_eq!(old_reply, new_reply, "{name}");
                 }
                 "catalog.get" => assert_eq!(
                     catalog_snapshot(request, old).unwrap(),
@@ -520,8 +524,20 @@ fn time_window_cases_read_base_rates_and_keep_peak_rates_out_of_the_basket() {
         assert!(with.retained.is_empty(), "{name}: no unreadable rows");
         assert_eq!(with.facts, without.facts, "{name}");
         assert_eq!(with.rates, without.rates, "{name}: peak prices changed the basket");
+        assert_eq!(with.time_windows.len(), schedules, "{name}");
+        let mut with_catalog = PlaneCatalog::default().with_test_catalog(&payload);
         assert_eq!(
-            PlaneCatalog::default().with_test_catalog(&payload),
+            with_catalog
+                .time_windows
+                .values()
+                .map(|entries| entries.len())
+                .sum::<usize>(),
+            schedules,
+            "{name}"
+        );
+        with_catalog.time_windows.clear();
+        assert_eq!(
+            with_catalog,
             PlaneCatalog::default().with_test_catalog(&stripped),
             "{name}"
         );
