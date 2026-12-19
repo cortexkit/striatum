@@ -771,8 +771,9 @@ another seat. The files matched the folder's `SHA256SUMS` before import.
 
 ## Usage Limits unmetered pools
 
-`insula-unmetered-pools-v1/` copies Usage Limits' (`insula`) staged contract
-reference `shared-insula-unmetered-v1` byte for byte, handed to routing on
+`insula-unmetered-pools-v1/` copies byte for byte the contract reference
+folder `shared-insula-unmetered-v1` that Usage Limits (`insula`) published
+for its readers and the maintainers staged in routing's checkout on
 19 Dec 2026: two synthetic `usage.get` replies carrying `usage.unmeteredPools`
 (one with an `included` Gemini pool and a `pay_as_you_go` third-party pool
 beside a second account's 42% Gemini weekly window, one with an unknown
