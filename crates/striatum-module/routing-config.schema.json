@@ -1001,7 +1001,7 @@
           "x-ck-required": false
         },
         "subscription": {
-          "description": "Treat this provider or model as a flat-rate subscription. Omit to use the account's billing information.",
+          "description": "Set true for a flat-rate subscription or false for pay-per-use, overriding each key's own cost setting.",
           "title": "Treat as a flat-rate subscription",
           "type": "boolean",
           "x-ck-apply": "live",
@@ -1734,7 +1734,7 @@
           "x-ck-required": false
         },
         "subscription": {
-          "description": "Treat this provider or model as a flat-rate subscription. Omit to use the account's billing information.",
+          "description": "Set true for a flat-rate subscription or false for pay-per-use, overriding each key's own cost setting.",
           "title": "Treat as a flat-rate subscription",
           "type": "boolean",
           "x-ck-apply": "live",
