@@ -2300,7 +2300,7 @@ async fn incremental_event_keeps_restored_siblings_and_account_metadata() {
     publish(&bus, &mut source, &sample).await;
     let mut state = SequenceState {
         epoch: Some("epoch-z".into()),
-        sequences: HashMap::from([(("codex".into(), Some("work".into())), 1)]),
+        sequences: HashMap::from([(("codex".into(), Some("work".into()), None), 1)]),
         ..Default::default()
     };
     let mut cursor = Cursor::new(&bus, &live).await;
