@@ -14,6 +14,71 @@ const SEAT_A: &str = "chatgpt:openai:seat-a";
 const SEAT_B: &str = "chatgpt:openai:seat-b";
 const NOW: i64 = 1_797_606_010_000;
 
+fn seat_event(person: &str, key: &str) -> (Message, Vec<u8>) {
+    let body = json!({"provider":"codex", "account":"workspace", "epoch":"test",
+                      "seq":1, "personId":person});
+    let digest = ContentDigest::of_bytes(&serde_json::to_vec(&body).unwrap());
+    let message = Message {
+        subject: SUBJECT.into(),
+        id: key.into(),
+        digest,
+        headers: Headers::from([
+            ("kind".into(), "quota_sampled".into()),
+            ("provider".into(), "codex".into()),
+            ("account".into(), "workspace".into()),
+            ("person".into(), person.into()),
+            ("epoch".into(), "test".into()),
+            ("seq".into(), "1".into()),
+        ]),
+    };
+    let envelope = json!({"result":{"event_name":"quota_sampled", "event_key":key,
+        "digest":digest.to_string(), "body":body}});
+    (message, serde_json::to_vec(&envelope).unwrap())
+}
+
+#[test]
+fn seat_event_keys_and_sequence_numbers_are_person_specific() {
+    // SHA-256 of {"account":"workspace","epoch":"test","person":"first","provider":"codex","seq":1}
+    // and the same identity with "second". The sample body uses personId instead.
+    let first = "30569b9735f0fda2ccdb0bc0946ed09b737bd9c8b322674c6baaea476616a259";
+    let second = "76787218e36d5b15c166b4b060bdf843ceedbccb5b3b9904879f4f2298777321";
+    let mut state = SequenceState::default();
+    for (name, id) in [("first", first), ("second", second)] {
+        let (message, bytes) = seat_event(name, id);
+        let (sample, _) = verify(&message, &bytes).unwrap();
+        assert!(!state.stale(&sample));
+        state.commit(sample);
+        assert!(state.stale(&verify(&message, &bytes).unwrap().0));
+    }
+    let (message, bytes) = seat_event("second", first);
+    assert_eq!(
+        verify(&message, &bytes).err().as_deref(),
+        Some("quota sample event key mismatch")
+    );
+    let (mut message, bytes) = seat_event("first", first);
+    for hint in [None, Some("second")] {
+        message.headers.remove("person");
+        if let Some(hint) = hint {
+            message.headers.insert("person".into(), hint.into());
+        }
+        assert_eq!(
+            verify(&message, &bytes).err().as_deref(),
+            Some("quota sample header/body mismatch")
+        );
+    }
+}
+
+#[test]
+fn first_person_notice_is_not_hidden_by_a_workspace_snapshot() {
+    let (_scratch, live) = fixture();
+    live.store(&snapshot_body(&body("epoch", 500, 33)), false)
+        .unwrap();
+    let mut event: Value = serde_json::from_str(&body("epoch", 1, 34)).unwrap();
+    assert!(live.covered_by_snapshot(&event, false).unwrap());
+    event["personId"] = json!(PERSON_A);
+    assert!(!live.covered_by_snapshot(&event, false).unwrap());
+}
+
 fn vault_row(credential: &str, person: Option<&str>) -> Value {
     let mut row = json!({
         "id": credential, "type": "oauth", "auth_method": "chatgpt", "state": "active",

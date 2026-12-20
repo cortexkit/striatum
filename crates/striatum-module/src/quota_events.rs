@@ -103,6 +103,7 @@ struct InventoryCoverage {
 
 struct InventoryReading {
     entry: crate::ProviderUsage,
+    person: Option<String>,
     watermark: Option<(String, u64)>,
 }
 
@@ -194,6 +195,7 @@ impl LiveQuota {
                         reading_key(entry),
                         InventoryReading {
                             entry: entry.clone(),
+                            person: raw["personId"].as_str().map(str::to_owned),
                             watermark: sample_watermark(raw)
                                 .map(|(epoch, seq)| (epoch.to_owned(), seq)),
                         },
@@ -342,12 +344,15 @@ impl LiveQuota {
             // Committing its sequence also fences older notices for that account.
             return Ok(after_recovery && baseline.complete.contains(&key.0));
         };
-        let same_epoch = previous
+        // Even a single seat starts a new sequence when the vault first
+        // supplies a person ID, without changing its workspace or epoch.
+        let same_sequence = previous
             .watermark
             .as_ref()
+            .filter(|_| previous.person.as_deref() == body["personId"].as_str())
             .zip(sample_watermark(body))
             .filter(|((epoch, _), (incoming, _))| epoch == incoming);
-        if let Some(((_, watermark), (_, seq))) = same_epoch {
+        if let Some(((_, watermark), (_, seq))) = same_sequence {
             if seq <= *watermark {
                 return Ok(true);
             }
@@ -370,7 +375,7 @@ impl LiveQuota {
         // When notices are missing, read Insula's current inventory after
         // receiving the notice. That account reading supersedes the notice
         // unless the inventory has a lower sequence in the same epoch.
-        Ok(snapshot_is_later || (after_recovery && same_epoch.is_none() && entry.is_some()))
+        Ok(snapshot_is_later || (after_recovery && same_sequence.is_none() && entry.is_some()))
     }
 
     fn sample_body(&self, mut body: Value) -> Result<Vec<u8>, String> {
@@ -579,11 +584,24 @@ struct EventResult {
 struct SampleIdentity {
     provider: String,
     account: Option<String>,
+    #[serde(rename = "personId")]
+    person: Option<String>,
     epoch: String,
     seq: u64,
 }
 
-type AccountKey = (String, Option<String>);
+type AccountKey = (String, Option<String>, Option<String>);
+
+impl SampleIdentity {
+    fn account_key(&self) -> AccountKey {
+        (
+            self.provider.clone(),
+            self.account.clone(),
+            self.person.clone(),
+        )
+    }
+}
+
 #[derive(Default)]
 struct SequenceState {
     epoch: Option<String>,
@@ -645,7 +663,7 @@ impl SequenceState {
             || (self.epoch.as_deref() == Some(&sample.epoch)
                 && self
                     .sequences
-                    .get(&(sample.provider.clone(), sample.account.clone()))
+                    .get(&sample.account_key())
                     .is_some_and(|seq| sample.seq <= *seq))
     }
     fn needs_snapshot(&self, sample: &SampleIdentity) -> bool {
@@ -653,7 +671,7 @@ impl SequenceState {
             || sample.seq
                 > self
                     .sequences
-                    .get(&(sample.provider.clone(), sample.account.clone()))
+                    .get(&sample.account_key())
                     .copied()
                     .unwrap_or(0)
                     .saturating_add(1)
@@ -666,7 +684,7 @@ impl SequenceState {
             self.sequences.clear();
         }
         self.sequences
-            .insert((sample.provider, sample.account), sample.seq);
+            .insert((sample.provider, sample.account, sample.person), sample.seq);
     }
 }
 
@@ -689,6 +707,7 @@ fn verify(message: &Message, bytes: &[u8]) -> Result<(SampleIdentity, Value), St
         || hints.get("kind").map(String::as_str) != Some("quota_sampled")
         || hints.get("provider") != Some(&identity.provider)
         || hints.get("account") != identity.account.as_ref()
+        || hints.get("person") != identity.person.as_ref()
         || hints.get("epoch") != Some(&identity.epoch)
         || hints.get("seq") != Some(&identity.seq.to_string())
     {
@@ -701,6 +720,9 @@ fn verify(message: &Message, bytes: &[u8]) -> Result<(SampleIdentity, Value), St
     ]);
     if let Some(account) = &identity.account {
         key.insert("account", json!(account));
+    }
+    if let Some(person) = &identity.person {
+        key.insert("person", json!(person));
     }
     // Identity keys have a canonical sorted order independent of JSON map features.
     let key =
