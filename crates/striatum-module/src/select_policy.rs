@@ -69,6 +69,7 @@ impl<'a> SelectionPass<'a> {
         // The grouped global view is materialized from pin_only rules. For an
         // operator ladder, read provider/model rules directly with pin admission
         // so exclusions other than pin_only and pin_only_for still apply.
+        // Callers build the view for this consumer, so automatic_for is applied.
         let mut operator_exclude_keys = if pinned {
             Vec::new()
         } else {

@@ -57,6 +57,7 @@ impl ConcurrencyAvailability {
             earliest_reset: earliest.as_ref().map(|(reset, _)| *reset as f64),
             earliest_reset_route: earliest.map(|(_, route)| route),
             adequate_blockers: Default::default(),
+            quality_scale: None,
         }
     }
 }

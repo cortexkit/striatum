@@ -1034,11 +1034,9 @@ async fn candidates(
         let credentials = deps.broca_credentials.lock().map_err(store_refusal)?;
         crate::plan_coverage::key_plan_covered_routes(&credentials, &facts, aliases)
     };
-    let mut operator_exclude = crate::panel_policy::operator_exclusions(
-        &facts,
-        &config.operator_policy_ref().exclude,
-        &group,
-    );
+    let operator_policy = config.routing_policy_for(&request.consumer);
+    let mut operator_exclude =
+        crate::panel_policy::operator_exclusions(&facts, &operator_policy.input.exclude, &group);
     operator_exclude.extend(
         facts
             .iter()
@@ -1060,7 +1058,7 @@ async fn candidates(
     let available: Vec<_> = facts.iter().map(|f| fact_to_route(f).route_key).collect();
     let resolved = striatum_core::launch_policy::resolve_compiled_routing_policy(
         available.iter().cloned(),
-        config.compiled_routing_policy(),
+        &operator_policy,
         &Default::default(),
         &crate::provider_auth_types(None),
         &aliases,
@@ -1069,7 +1067,7 @@ async fn candidates(
     let mut subscription: HashSet<_> = resolved.subscription_keys.into_iter().collect();
     crate::plan_coverage::extend_subscription_keys(
         &mut subscription,
-        &config.compiled_routing_policy().subscription,
+        &operator_policy.subscription,
         &key_plan_covered,
     );
     let context = scoring::PanelSelectionContext {

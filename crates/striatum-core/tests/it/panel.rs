@@ -14,6 +14,7 @@ use striatum_core::{
 mod named_only;
 mod policy_pipeline;
 mod policy_records;
+mod quality_scale_tests;
 mod shortfall_diagnostics;
 
 fn fact(model: &str, elo: f64, family: Option<&str>) -> ModelFact {

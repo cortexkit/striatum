@@ -430,7 +430,7 @@ fn schema_pins_field_metadata_and_omission() {
         });
     }
     let groups = [
-        ("Root", "/consumer_priorities/* /consumers/* /head_agents/* /models/* /pin_origin_callers/* /providers/* /purchased_credit_for/* /purchased_credit_for/*/* /quota_model_pools/* /runners/* /subscription_multipliers/*"),
+        ("Root", "/consumer_priorities/* /consumers/* /head_agents/* /models/* /pin_origin_callers/* /providers/* /purchased_credit_for/* /purchased_credit_for/*/* /quality_at_100 /quota_model_pools/* /runners/* /subscription_multipliers/*"),
         ("AlfonsoModelLimitRule", "/context_tokens /output_tokens /workloads/*"),
         ("AlfonsoTokenLimits", "/context_tokens /output_tokens"),
         ("AccountPoolFloor", "/model /pool /window_minutes"),
@@ -439,7 +439,7 @@ fn schema_pins_field_metadata_and_omission() {
         ("ConsumerPolicy", "/below_bar /context_tokens /eq /iq /ladder /ladder/* /max_output_tokens /mode /owner /pay_per_token /pin /projects/* /runner /runners /runners/* /service_tier /service_tiers /service_tiers/* /tool_capabilities /tool_capabilities/* /workload"),
         ("ConsumerRunnerPolicy", "/harness /routes /routes/* /tool_capabilities/*"),
         ("DefaultAccountsPolicy", "/floors/* /hold_when_reset_within /order/* /soft_quota_remaining_percent"),
-        ("ModelFactOverride", "/cost_per_mtok_out /elo /eq /not_for /not_for/* /only_for /only_for/* /output_tokens_per_second /pin_only /pin_only_for /pin_only_for/* /service_tier /speed_multiplier /subscription /subscription_multiplier /vision"),
+        ("ModelFactOverride", "/automatic_for /automatic_for/* /cost_per_mtok_out /elo /eq /not_for /not_for/* /only_for /only_for/* /output_tokens_per_second /pin_only /pin_only_for /pin_only_for/* /service_tier /speed_multiplier /subscription /subscription_multiplier /vision"),
         ("ModelLimits", "/* /alfonsos/* /alfonsos/*/*"),
         ("ModelLimitRule", "/context_tokens /output_tokens /workloads/*"),
         ("TokenLimits", "/context_tokens /output_tokens"),
@@ -447,7 +447,7 @@ fn schema_pins_field_metadata_and_omission() {
         ("PanelPolicies", "/audit /design_review /diagnose /evaluate /explain /lab /spec"),
         ("PanelPolicy", "/extra_by /floor"),
         ("ProviderAccountsPolicy", "/floors /floors/* /hold_when_reset_within /max_hold /order /order/* /ordered /paid_credits /soft_quota_remaining_percent /strategy /unknown_reset_retry /weekly_reserve_percent"),
-        ("ProviderPolicy", "/models /models/* /not_for /not_for/* /only_for /only_for/* /pin_only /pin_only_for /pin_only_for/* /service_tier /subscription /subscription_multiplier"),
+        ("ProviderPolicy", "/automatic_for /automatic_for/* /models /models/* /not_for /not_for/* /only_for /only_for/* /pin_only /pin_only_for /pin_only_for/* /service_tier /subscription /subscription_multiplier"),
         ("RunnerPolicy", "/harness /routes /routes/* /tool_capabilities/*"),
         ("SynthesizerPin", "/variant"),
     ];
@@ -535,6 +535,7 @@ fn routing_settings_schema_declares_exact_fleet_settings() {
             "/overqualification",
             "/panels",
             "/providers",
+            "/quality_at_100",
             "/quota_model_pools",
             "/subscription_multipliers",
         ]
@@ -754,6 +755,7 @@ fn settings_levels_pin_routing_display_tiers() {
         ("catalog", "expert"),
         ("catalog.poll_ms", "expert"),
         ("demand_exponent", "expert"),
+        ("quality_at_100", "advanced"),
         ("overqualification", "expert"),
         ("min_best_effort_adequacy", "expert"),
         ("consecutive_terminal_failure_threshold", "expert"),

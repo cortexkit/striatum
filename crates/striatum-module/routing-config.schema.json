@@ -864,6 +864,25 @@
       "additionalProperties": false,
       "description": "Customize catalog details and routing rules for one model; omitted fields keep their usual values.",
       "properties": {
+        "automatic_for": {
+          "description": "Choose this provider or model automatically for these consumers and their dotted subgroups even though it otherwise requires an explicitly named model.",
+          "items": {
+            "description": "One consumer name, including its dotted subgroups.",
+            "type": "string",
+            "x-ck-apply": "live",
+            "x-ck-layers": [
+              "user"
+            ],
+            "x-ck-required": false
+          },
+          "title": "Consumers that may choose automatically",
+          "type": "array",
+          "x-ck-apply": "live",
+          "x-ck-layers": [
+            "user"
+          ],
+          "x-ck-required": false
+        },
         "cost_per_mtok_out": {
           "description": "Override cost in US dollars per million output tokens, from 0 upward.",
           "minimum": 0,
@@ -1600,6 +1619,25 @@
             "user"
           ]
         },
+        "automatic_for": {
+          "description": "Choose this provider or model automatically for these consumers and their dotted subgroups even though it otherwise requires an explicitly named model.",
+          "items": {
+            "description": "One consumer name, including its dotted subgroups.",
+            "type": "string",
+            "x-ck-apply": "live",
+            "x-ck-layers": [
+              "user"
+            ],
+            "x-ck-required": false
+          },
+          "title": "Consumers that may choose automatically",
+          "type": "array",
+          "x-ck-apply": "live",
+          "x-ck-layers": [
+            "user"
+          ],
+          "x-ck-required": false
+        },
         "banked_resets": {
           "default": "emergency",
           "description": "Count saved quota resets only near exhaustion (`emergency`) or count all unexpired resets (`capacity`).",
@@ -2330,6 +2368,19 @@
         "user"
       ],
       "x-ck-level": "expert"
+    },
+    "quality_at_100": {
+      "description": "Set the quality score that counts as difficulty 100, or leave it unset to follow the strongest model a request may use.",
+      "exclusiveMinimum": 0,
+      "title": "Quality score for difficulty 100",
+      "type": "number",
+      "x-ck-apply": "live",
+      "x-ck-fleet": true,
+      "x-ck-layers": [
+        "user"
+      ],
+      "x-ck-level": "advanced",
+      "x-ck-required": false
     },
     "quota_model_pools": {
       "default": [],

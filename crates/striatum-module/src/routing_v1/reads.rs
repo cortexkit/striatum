@@ -30,7 +30,7 @@ pub(super) fn consumer_models(
         facts
             .iter()
             .map(|fact| striatum_core::fact_to_route(fact).route_key),
-        &config.operator_policy(),
+        &config.routing_policy_for(&request.consumer).input,
         &Default::default(),
         &crate::provider_auth_types(None),
         &aliases,

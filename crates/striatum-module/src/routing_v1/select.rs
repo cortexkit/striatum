@@ -1780,6 +1780,8 @@ async fn select_at_tier_attempt(
     let mut exclude: Vec<String> = request.exclude.clone().unwrap_or_default();
     exclude.extend(request.exclude_providers.clone().unwrap_or_default());
     let consumer_exclude = operator_config.consumer_exclusions(&consumer);
+    let consumer_routing_policy = operator_config.routing_policy_for(&consumer);
+    let operator_exclude = &consumer_routing_policy.input.exclude;
     let slots = request.concurrency_slots.as_ref().map(|slots| {
         ConcurrencySlots::new(slots.iter().map(|slot| ConcurrencySlotState {
             key: slot.key.clone(),
@@ -1792,7 +1794,7 @@ async fn select_at_tier_attempt(
         use striatum_core::provider_model_spec::{ExclusionPolicy, ExclusionSpecs};
 
         let exclusions = ExclusionSpecs::parse(ExclusionPolicy {
-            operator: &operator_policy.exclude,
+            operator: operator_exclude,
             caller: &exclude,
         })
         .with_operator_group(&consumer_exclude);
@@ -1891,7 +1893,7 @@ async fn select_at_tier_attempt(
         facts: &facts,
         snapshot: &snapshot,
         exclude: &exclude,
-        operator_exclude: &operator_policy.exclude,
+        operator_exclude,
         consumer_exclude: &consumer_exclude,
         subscription_keys: &subscription_keys,
         key_plan_covered: &key_plan_covered,
@@ -4736,6 +4738,7 @@ mod tests {
     fn known_recoveries_time_quota_and_quality_refusals() {
         let refusal = |reason, reset| NoRouteError {
             adequate_blockers: Default::default(),
+            quality_scale: None,
             candidates: Vec::new(),
             reason,
             message: "m".into(),
@@ -4784,6 +4787,7 @@ mod tests {
             earliest_reset: None,
             earliest_reset_route: None,
             adequate_blockers: Default::default(),
+            quality_scale: None,
         };
         error
             .rejected
