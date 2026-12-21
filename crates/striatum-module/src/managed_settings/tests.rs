@@ -3,6 +3,7 @@ use cortexkit_test_support::ScratchDir;
 use serde_json::json;
 use subc_client_rs::config::{ConfigLayer, ConfigLayerSnapshot};
 
+mod fleet_layer_tests;
 mod preferences_changed_tests;
 mod startup_hold_tests;
 

@@ -331,13 +331,16 @@ fn assert_settings_source(logs: &str, expected: &str) {
 macro_rules! vector {
     ($name:literal) => {
         serde_json::from_str::<Value>(include_str!(concat!(
-            "../fixtures/config_gate/",
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/config_gate/",
             $name,
             ".json"
         )))
         .unwrap()
     };
 }
+
+mod fleet_layer_tests;
 
 #[tokio::test]
 async fn capable_daemon_gets_a_declaration_without_a_startup_flag() {

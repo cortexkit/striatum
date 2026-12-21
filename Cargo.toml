@@ -20,7 +20,7 @@ strip = false
 
 [workspace.dependencies]
 cortexkit-claustrum-client = "=0.23.0"
-subc-protocol = "=0.40.0"
+subc-protocol = "=0.40.1"
 subc-transport = "=0.20.0"
 subc-client-rs = "=0.50.2"
 subc-os = "=0.1.62"
