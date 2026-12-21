@@ -73,6 +73,8 @@ pub(crate) mod runners;
 mod search_tests;
 mod select;
 #[cfg(test)]
+mod service_level_samples_tests;
+#[cfg(test)]
 mod service_tier_tests;
 #[cfg(test)]
 mod settings_consumer_samples_tests;

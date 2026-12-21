@@ -17,7 +17,17 @@ pub(crate) const VARIANTS: [&str; 3] = [
     "accounts/fireworks/routers/missing-spot",
 ];
 
-const SAMPLES: &str = include_str!("../../fixtures/service-levels-58f75bc4.json");
+pub(crate) const SAMPLES: &str = include_str!("../../fixtures/service-levels-58f75bc4.json");
+
+/// A metered login uses the imported list rates when the catalog has no login-specific prices.
+pub(crate) fn metered_catalog(
+    snapshot: &CatalogSnapshot,
+    facts: &[striatum_core::ModelFact],
+) -> PlaneCatalog {
+    let mut catalog = PlaneCatalog::ordinary_test_catalog(facts);
+    catalog.base = snapshot.rates.clone();
+    catalog
+}
 
 /// All five sample replies as one catalog, with `edit` applied to each row.
 pub(crate) fn every_row(edit: impl Fn(&mut Value)) -> Arc<CatalogSnapshot> {
