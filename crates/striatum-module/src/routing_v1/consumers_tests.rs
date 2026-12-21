@@ -803,6 +803,37 @@ const SETTINGS_LADDER: [&str; 3] = [
 ];
 const LADDER_NOW: u64 = 1_800_000_000_000;
 
+#[tokio::test]
+async fn declared_ladder_may_use_a_pin_only_route_only_through_automatic_for() {
+    super::describe::with_candidate_capabilities(&["consumer_declarations"], async {
+        let h = harness();
+        consumers::replace_catalog(&json!([{
+            "module_id":"magic-context", "nonce_verified":true,
+            "role_declarations":{"routing/v1":{"consumers":[
+                {"name":"magic-context.summary", "iq":0, "ladder":[
+                    "example-provider/model-a", "example-provider/model-b"
+                ]}
+            ]}}
+        }]));
+        let owner = h.bind(reserved("magic-context"), None).await;
+        let request = json!({"consumer":"magic-context.summary", "requirements":{}});
+        for (names, model) in [
+            (json!([]), "model-b"),
+            (json!(["magic-context.dream"]), "model-b"),
+            (json!(["magic-context"]), "model-a"),
+        ] {
+            h.edit_config(|config| {
+                config["models"]["example-provider/model-a"] =
+                    json!({"pin_only":true, "automatic_for":names});
+            });
+            let reply = owner.call("route.select", &request).await;
+            assert_eq!(reply.0, FrameType::Response, "{names}: {}", reply.1);
+            assert_eq!(reply.1["result"]["route"]["model"], model, "{names}");
+        }
+    })
+    .await;
+}
+
 fn settings_ladder_harness() -> Arc<Harness> {
     let h = harness();
     h.edit_config(|config| {

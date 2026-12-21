@@ -332,6 +332,10 @@ Allow this provider to use a pay-per-token account when its subscription account
 
 This provider's weekly quota reserve, from 0 to 100 percent. Omit it to use `accounts.weekly_reserve_percent`. This is separate from the provider's `keep_free_percent` for operator-facing sessions.
 
+## providers.*.automatic_for
+
+Consumers that may choose this provider's models automatically although `pin_only`, or the built-in rule for pay-per-use billing, otherwise requires a request to name them. Names include their dotted children. Every other consumer, including one installed later, still has to name the model. It never overrides `only_for`, `not_for`, `pin_only_for` or the provider's `models` list. A model's own `automatic_for` replaces this list, and a model's own `pin_only: true` is not lifted by it.
+
 ## providers.*.subscription
 
 Whether this provider's API keys count as a flat-rate subscription (`true`) or as pay-per-use (`false`). Either value overrides each key's own cost setting in the vault, which you set in Desktop's Sign-ins & keys or with `ck auth set-charge-basis`. Omit it, the usual choice, to let each key's cost setting decide: a key whose usage a subscription includes is chosen automatically, is listed with subscription billing and skips the Spending Tracker check, and a metered key or one whose cost is unknown stays pay-per-use, which by default a request must name to use. A model's own `subscription` value takes precedence over the provider's.
@@ -339,6 +343,10 @@ Whether this provider's API keys count as a flat-rate subscription (`true`) or a
 ## purchased_credit_for
 
 Tasks whose pinned runs may spend a provider's bought API credit, as a map from provider ID to a list of consumer names, for example `{"deepseek": ["magic-context.dream.lab"]}`. Routing otherwise spends only granted or subscription balances. A listed consumer's request that pins a route of that provider may use the provider's bought balance while it holds a positive amount the provider hasn't closed. Names match exactly; dotted children are not included. Requests that don't pin the provider, and every other consumer, are unaffected. Quota windows, provider billing refusals, concurrency limits and the Spending Tracker check still apply, and the run is priced as pay-per-use. This permission belongs to this computer's accounts, so it is never taken from a fleet value. Default: empty.
+
+## quality_at_100
+
+The quality score that counts as difficulty 100. Use a number greater than 0. Leave it unset to follow the strongest model a request may use; every difficulty then gets harder when a stronger model arrives. A value above the strongest model has no effect. The collaboration (EQ) target always follows the strongest model.
 
 ## quota_model_pools
 

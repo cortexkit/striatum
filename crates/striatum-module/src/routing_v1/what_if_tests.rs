@@ -21,6 +21,9 @@ mod effort;
 #[path = "operator_cli_tests.rs"]
 mod operator_cli;
 
+#[path = "what_if_settings_fields_tests.rs"]
+mod settings_fields;
+
 pub(super) fn seed_open_offer(
     harness: &Harness,
     provider: &str,
