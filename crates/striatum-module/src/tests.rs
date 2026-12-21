@@ -89,6 +89,7 @@ pub(super) fn fact(provider: &str, model: &str) -> ModelFact {
         model_type: None,
         model_kind: None,
         mode_of: None,
+        named_only: false,
     }
 }
 

@@ -348,8 +348,9 @@ pub(crate) fn choices_for_harness_with_effort_detail(
         }
         // A model entry can expose several routes; one automatic route is
         // enough for the entry not to be pin-only on this runner.
-        let pin_only =
-            !allowed(None, false) && !variants.iter().any(|variant| allowed(Some(variant), false));
+        let pin_only = fact.named_only
+            || !allowed(None, false)
+                && !variants.iter().any(|variant| allowed(Some(variant), false));
         let billing = (!keyless).then_some(if subscription {
             Billing::Subscription
         } else {

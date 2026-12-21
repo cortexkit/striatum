@@ -2824,6 +2824,7 @@ fn apply_overrides<S: RouteStateStore>(
                 model_type: None,
                 model_kind: None,
                 mode_of: None,
+                named_only: false,
             });
         // Score provenance does not distinguish config from route.model_upsert.
         // Preserving absent score fields avoids erasing an upsert placement on restart;
@@ -2946,6 +2947,7 @@ mod tests {
             model_type: None,
             model_kind: None,
             mode_of: None,
+            named_only: false,
         };
         let ov = ModelFactOverride {
             vision: Some(true),

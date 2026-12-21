@@ -1,7 +1,7 @@
 use std::{collections::BTreeMap, sync::Arc};
 
 use serde::Deserialize;
-use serde_json::value::RawValue;
+use serde_json::{value::RawValue, Value};
 use striatum_core::BillingRate;
 
 use super::{decode::CatalogPage, CatalogSnapshot, PlaneCatalog};
@@ -10,6 +10,35 @@ pub(crate) const PROVIDER: &str = "fireworks-ai";
 pub(crate) const BASE: &str = "accounts/fireworks/models/deepseek-v4p1-flash-1214";
 pub(crate) const SPOT: &str = "accounts/fireworks/routers/deepseek-v4p1-flash-1214-spot";
 
+/// Rows the catalog marks with `model.variant_of`: two with a base, one without.
+pub(crate) const VARIANTS: [&str; 3] = [
+    "accounts/fireworks/routers/deepseek-v4p1-flash-1214-flex-spot",
+    "accounts/fireworks/routers/deepseek-v4p1-flash-1214-us-spot",
+    "accounts/fireworks/routers/missing-spot",
+];
+
+const SAMPLES: &str = include_str!("../../fixtures/service-levels-58f75bc4.json");
+
+/// All five sample replies as one catalog, with `edit` applied to each row.
+pub(crate) fn every_row(edit: impl Fn(&mut Value)) -> Arc<CatalogSnapshot> {
+    let cases: BTreeMap<String, Value> = serde_json::from_str(SAMPLES).unwrap();
+    assert_eq!(cases.len(), 5);
+    let mut pages = cases.into_values().map(|mut case| {
+        let reply = &mut case["response"];
+        reply["models"]
+            .as_object_mut()
+            .unwrap()
+            .values_mut()
+            .for_each(&edit);
+        CatalogPage::read(reply.to_string().as_bytes(), true).unwrap()
+    });
+    let mut catalog = pages.next().unwrap();
+    for page in pages {
+        catalog.append(page).unwrap();
+    }
+    catalog.finish().unwrap()
+}
+
 pub(crate) fn snapshot() -> Arc<CatalogSnapshot> {
     #[derive(Deserialize)]
     struct Case<'a> {
@@ -17,8 +46,7 @@ pub(crate) fn snapshot() -> Arc<CatalogSnapshot> {
         response: &'a RawValue,
     }
 
-    let cases: BTreeMap<String, Case<'_>> =
-        serde_json::from_str(include_str!("../../fixtures/fireworks-1221.json")).unwrap();
+    let cases: BTreeMap<String, Case<'_>> = serde_json::from_str(SAMPLES).unwrap();
     let page =
         |label: &str| CatalogPage::read(cases[label].response.get().as_bytes(), true).unwrap();
     // Validate the twin against the base after both replies have been read.

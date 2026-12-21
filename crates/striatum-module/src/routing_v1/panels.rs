@@ -1131,6 +1131,7 @@ async fn candidates(
                     choice.apply_scores(fact);
                     if choice.minimum_unverified.is_some()
                         && fact.score_provenance != striatum_core::ScoreProvenance::Unscored
+                        && !fact.named_only
                         && !operator_exclude.contains(&route.route_key)
                     {
                         catalog

@@ -541,6 +541,16 @@ pub(crate) fn explain_dotted_exclusions(
         Err(error) => &mut error.rejected,
     };
     for rejection in rejected {
+        if rejection.is_named_only() {
+            // A settings rule that refuses even a pin is the stronger cause:
+            // naming the model would not help while that rule stands.
+            if let Some(detail) =
+                config.route_policy_refusal_with_pin(consumer, &rejection.route_key, true)
+            {
+                rejection.detail = Some(detail);
+            }
+            continue;
+        }
         if rejection.reason == "excluded_by_operator" || rejection.reason == "not_available" {
             if let Some(detail) = config.dotted_rule_refusal(consumer, &rejection.route_key) {
                 rejection.detail = Some(detail);

@@ -147,6 +147,7 @@ pub(super) fn merge_model_upsert(
                 model_type: None,
                 model_kind: None,
                 mode_of: None,
+                named_only: false,
             }
         }
     };

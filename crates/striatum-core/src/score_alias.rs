@@ -133,6 +133,7 @@ pub fn append_alias_rows(facts: &mut Vec<ModelFact>, aliases: &BTreeMap<String, 
                     fact.model_type.clone(),
                     fact.model_kind.clone(),
                     fact.mode_of.clone(),
+                    fact.named_only,
                 ));
             }
             let owned = facts.iter().any(|existing| {
@@ -152,10 +153,11 @@ pub fn append_alias_rows(facts: &mut Vec<ModelFact>, aliases: &BTreeMap<String, 
             borrowed.push(row);
         }
     }
-    for (index, model_type, model_kind, mode_of) in classifications {
+    for (index, model_type, model_kind, mode_of, named_only) in classifications {
         facts[index].model_type = model_type;
         facts[index].model_kind = model_kind;
         facts[index].mode_of = mode_of;
+        facts[index].named_only = named_only;
     }
     facts.extend(borrowed);
 }
@@ -215,23 +217,28 @@ mod tests {
             .clone();
         source.model_type = Some("image".into());
         source.model_kind = Some("extraction".into());
+        source.named_only = true;
         let mut owned = source.clone();
         owned.provider_id = "anthropic-platform".into();
         owned.variant = Some("high".into());
         owned.model_type = None;
         owned.model_kind = None;
+        owned.named_only = false;
         owned.scores.elo = 1234.0;
         let mut facts = vec![source, owned];
         append_alias_rows(&mut facts, &aliases());
         assert_eq!(facts.len(), 3);
         assert_eq!(facts[1].model_type.as_deref(), Some("image"));
         assert_eq!(facts[1].model_kind.as_deref(), Some("extraction"));
+        assert!(facts.iter().all(|fact| fact.named_only));
         assert_eq!(facts[1].scores.elo, 1234.0);
         facts[0].model_type = None;
         facts[0].model_kind = None;
+        facts[0].named_only = false;
         append_alias_rows(&mut facts, &aliases());
         assert_eq!(facts[1].model_type, None);
         assert_eq!(facts[1].model_kind, None);
+        assert!(!facts[1].named_only);
     }
 
     #[test]

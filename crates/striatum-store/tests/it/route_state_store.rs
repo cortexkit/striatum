@@ -105,6 +105,7 @@ pub(super) fn fact(provider: &str, model: &str) -> ModelFact {
         model_type: None,
         model_kind: None,
         mode_of: None,
+        named_only: false,
     }
 }
 
@@ -3063,6 +3064,7 @@ fn fusiform_precedence_updates_unscored_facts_and_preserves_same_field_overrides
         model_type: None,
         model_kind: None,
         mode_of: None,
+        named_only: false,
         lineage: None,
     };
     store
@@ -3176,6 +3178,7 @@ fn fusiform_catalog_keys_on_provider_and_model_never_bare_model_id() {
         model_type: None,
         model_kind: None,
         mode_of: None,
+        named_only: false,
         lineage: None,
     };
     store
@@ -3230,6 +3233,7 @@ fn catalog_service_level_twins_survive_store_reopen() {
         model_type: None,
         model_kind: None,
         mode_of: None,
+        named_only: false,
         lineage: None,
     };
     let modes = ["priority", "flex", "spot"];
@@ -3299,6 +3303,7 @@ fn fusiform_first_sight_rows_are_minted_only_under_operator_known_providers() {
         model_type: None,
         model_kind: None,
         mode_of: None,
+        named_only: false,
         lineage: None,
     };
     store
@@ -3368,6 +3373,7 @@ fn withdrawn_model_leaves_the_routable_set_and_is_never_minted_on_first_sight() 
         model_type: None,
         model_kind: None,
         mode_of: None,
+        named_only: false,
         lineage: None,
     };
     let routable_before = store.get_facts().unwrap().len();
@@ -3456,6 +3462,7 @@ fn fusiform_apply_treats_a_pair_minted_earlier_in_the_batch_as_stored() {
         model_type: None,
         model_kind: None,
         mode_of: None,
+        named_only: false,
         lineage: None,
     };
     let before = store.get_catalog_facts().unwrap().len();
@@ -4389,6 +4396,7 @@ fn complete_catalog_sync_stamps_missing_rows_and_prunes_unpicked_absence() {
         model_type: None,
         model_kind: None,
         mode_of: None,
+        named_only: false,
         lineage: None,
     };
     store
@@ -4605,6 +4613,7 @@ fn new_routes_inherit_the_provider_wall_cause_through_the_insert_trigger() {
                 model_type: None,
                 model_kind: None,
                 mode_of: None,
+                named_only: false,
                 lineage: None,
             }],
             FusiformCatalogCursor {
@@ -4670,6 +4679,7 @@ fn migration_83_preserves_unknown_classification_and_catalog_refreshes_all_varia
         model_type: model_type.map(str::to_owned),
         model_kind: model_kind.map(str::to_owned),
         mode_of: None,
+        named_only: false,
     };
     let cursor = FusiformCatalogCursor {
         catalog_version: 1,
