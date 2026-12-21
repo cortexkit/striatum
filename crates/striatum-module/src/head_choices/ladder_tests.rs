@@ -19,6 +19,10 @@ struct Fixture {
 
 impl Fixture {
     fn new(rows: Value, listing: Vec<ListedCredential>) -> Self {
+        Self::from_catalog(rows, listing, true)
+    }
+
+    fn from_catalog(rows: Value, listing: Vec<ListedCredential>, seed_scores: bool) -> Self {
         let scratch = ScratchDir::new("ladder-choices");
         let store = SqliteRouteStateStore::open(&dev_descriptor(
             "ladder-choices",
@@ -33,13 +37,21 @@ impl Fixture {
         )
         .unwrap();
         let (updates, cursor) = snapshot.parts();
-        for update in updates {
-            let fact = crate::tests::fact(&update.provider_id, &update.model_id);
+        if seed_scores {
+            for update in updates {
+                let fact = crate::tests::fact(&update.provider_id, &update.model_id);
+                store
+                    .upsert_fact(&fact, striatum_core::FactSource::Override)
+                    .unwrap();
+            }
+            store.apply_fusiform_catalog(updates, cursor).unwrap();
+        } else {
+            // First-sight catalog imports do not have an operator's score override.
+            let providers = updates.iter().map(|row| row.provider_id.clone()).collect();
             store
-                .upsert_fact(&fact, striatum_core::FactSource::Override)
+                .apply_fusiform_catalog_for_providers(updates, cursor, &providers)
                 .unwrap();
         }
-        store.apply_fusiform_catalog(updates, cursor).unwrap();
         let mut credentials = BrocaCredentials::default();
         credentials.catalog_snapshot = Some(snapshot);
         credentials.apply_listing(
@@ -286,12 +298,26 @@ fn conflicting_reachable_billing_omits_the_whole_model() {
 #[test]
 fn decision_models_are_only_offered_to_the_dedicated_classifier_consumer() {
     let model = format!("{METERED}/decision");
-    let mut fixture = Fixture::new(
-        json!({(model.clone()):{
-            "existence":"present", "model.kind":"decision", "capability.tool_call":false
-        }}),
+    let mut fixture = Fixture::from_catalog(
+        json!({
+            (model.clone()):{
+                "existence":"present", "model.kind":"decision", "capability.tool_call":false
+            },
+            (format!("{METERED}/unscored-chat")):chat(&[]),
+        }),
         vec![credential(METERED, "apikey")],
+        false,
     );
+    let facts = fixture.store.get_facts().unwrap();
+    assert_eq!(facts.len(), 2);
+    assert!(facts
+        .iter()
+        .all(|fact| fact.score_provenance == striatum_core::ScoreProvenance::Unscored));
+    let chat = facts
+        .iter()
+        .find(|fact| fact.model_id == "unscored-chat")
+        .unwrap();
+    assert!(!pickable_fact(chat, true));
     fixture.serves(
         VAULT_RUNNER,
         true,
