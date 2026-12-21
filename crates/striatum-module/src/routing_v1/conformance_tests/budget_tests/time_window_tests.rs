@@ -16,7 +16,7 @@ const GOLDEN: &str =
 const BOTH_SCHEDULES: &str = "catalog.get — time windows: DeepSeek peak rates and both schedules";
 
 /// Monday 2026-09-14 02:00Z, inside the weekday 01:00-04:00 UTC peak.
-const WEEKDAY_PEAK: u64 = 1_789_351_200_000;
+pub(super) const WEEKDAY_PEAK: u64 = 1_789_351_200_000;
 /// Monday 2026-09-14 05:00Z, between the two peaks.
 const WEEKDAY_OFF_PEAK: u64 = 1_789_362_000_000;
 /// Thursday 2026-10-01 02:00Z: peak hours, but National Day in China.
@@ -31,7 +31,7 @@ const BASE_LINKED_NANOS: u64 = 3_000_000;
 
 /// A served whole-catalog reply carrying only the DeepSeek schedules,
 /// re-keyed to `provider`.
-fn schedules_reply(provider: &str) -> Vec<u8> {
+pub(super) fn schedules_reply(provider: &str) -> Vec<u8> {
     let golden: Value = serde_json::from_str(GOLDEN).unwrap();
     let mut windows = golden["cases"][BOTH_SCHEDULES]["time_windows"].clone();
     let entries = windows.as_array_mut().unwrap();

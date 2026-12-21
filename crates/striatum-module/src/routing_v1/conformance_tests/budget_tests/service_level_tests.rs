@@ -1,0 +1,305 @@
+use super::time_window_tests::{schedules_reply, WEEKDAY_PEAK};
+use super::*;
+use crate::fusiform_catalog::PlaneCatalog;
+use crate::routing_v1::budget::{Budget, Surface};
+use cortexkit_role_routing::errors::{Refusal, RefusalCode};
+use cortexkit_role_routing::service_tier::ServiceTier;
+use serde_json::Map;
+
+const WIRE: &str = "openai.responses";
+
+fn price(units: u64) -> Value {
+    json!({"state":"priced","currency":"USD","units":units,"exponent":0})
+}
+
+fn rates(tier: &str, input: u64, output: u64) -> Map<String, Value> {
+    let suffix = if tier == "standard" {
+        String::new()
+    } else {
+        format!(".mode.{tier}")
+    };
+    [
+        (format!("rate.input{suffix}"), price(input)),
+        (format!("rate.output{suffix}"), price(output)),
+    ]
+    .into_iter()
+    .collect()
+}
+
+async fn tier_setup(
+    served: Map<String, Value>,
+    ordinary: Map<String, Value>,
+    peak: bool,
+) -> (KitSubject, Route) {
+    let (subject, runner) = setup(true, true).await;
+    subject
+        .configure_service_tiers(&BTreeMap::from([(
+            "account-1".into(),
+            vec![ServiceTier::Fast, ServiceTier::Ultrafast],
+        )]))
+        .await
+        .unwrap();
+    let harness = subject.harness();
+    let catalog = fixture::continue_catalog();
+    let (rank, model) = catalog
+        .models
+        .iter()
+        .enumerate()
+        .find(|(_, model)| model.route_key() == fixture::HOLD_FIRST)
+        .unwrap();
+    let mut fact = catalog_fact(model, rank);
+    fact.max_output_tokens = Some(64);
+    harness
+        .store()
+        .upsert_fact(&fact, FactSource::Override)
+        .unwrap();
+    let shared = harness.credentials();
+    let mut credentials = shared.lock().unwrap();
+    credentials
+        .wire_apis
+        .insert(fixture::HOLD_FIRST.into(), WIRE.into());
+    credentials.runner_service_tiers.insert(
+        fixture::RUNNER_ONE.into(),
+        super::super::super::runners::service_tiers_from_describe(&json!({
+            "capabilities":["service_tier"], "service_tiers":{
+                (WIRE):{"levels":["fast","ultrafast"],"served":"reported"}
+            }
+        }))
+        .unwrap(),
+    );
+    publish_fixture_models(&mut credentials, fixture::RUNNER_ONE, &[fact.clone()], true);
+    let mut catalog: Value = if peak {
+        serde_json::from_slice(&schedules_reply(&fact.provider_id)).unwrap()
+    } else {
+        json!({"catalog_version":1,"resolved_at_ms":0,"models":{}})
+    };
+    catalog["models"][fixture::HOLD_FIRST] = Value::Object(ordinary);
+    catalog["models"][fixture::HOLD_FIRST]["existence"] = json!("present");
+    let plane = json!({
+        "plane":{"provider_id":fact.provider_id,"auth_method":"apikey","kind":"upstream"},
+        "models":{(fixture::HOLD_FIRST):served},
+        "time_windows":catalog["time_windows"].as_array().cloned().unwrap_or_default(),
+    });
+    let billing = PlaneCatalog::ordinary_test_catalog(&[fact])
+        .with_test_catalog(&serde_json::to_vec(&catalog).unwrap())
+        .with_test_plane(&serde_json::to_vec(&plane).unwrap())
+        .with_wire_apis(&credentials.wire_apis);
+    credentials.publish_billing_catalog(billing);
+    (subject, runner)
+}
+
+async fn discounted_selection(harness: &Arc<Harness>) -> String {
+    let caller = harness.bind(reserved(fixture::CONSUMER), None).await;
+    let (frame, reply) = caller
+        .call(
+            "route.select",
+            &json!({"consumer":fixture::SUMMARY,"requirements":{"iq":50},
+                "task_ref":"discounted", "pin":fixture::HOLD_FIRST}),
+        )
+        .await;
+    assert_eq!(frame, FrameType::Response, "{reply}");
+    let original = reply["result"]["decision_id"].as_str().unwrap();
+    let mut decision = harness.store().v1_decision(original).unwrap().unwrap();
+    decision.decision_id = format!("priced-{original}");
+    let mut answer = reply["result"].clone();
+    answer["decision_id"] = json!(decision.decision_id);
+    // The linked task price reflects the discount, not the pre-report reserve.
+    answer["price"] = json!({"basis":"metered",
+        "rates_per_mtok":{"input":2,"output":4},"estimated_task_usd":0.002});
+    crate::account_writer::v1_record_selection(
+        harness.store(),
+        &decision,
+        Some(&answer.to_string()),
+    )
+    .unwrap();
+    decision.decision_id
+}
+
+// Test reserved prices directly through budget admission for levels that the
+// current routing contract cannot put on a public account request yet.
+async fn synthetic_admit(
+    harness: &Harness,
+    tier: &str,
+    select_id: Option<&str>,
+) -> Result<Value, Refusal> {
+    let shared = harness.credentials();
+    let budget = Budget::for_connection(&shared).unwrap();
+    let mut fact = harness
+        .store()
+        .get_facts()
+        .unwrap()
+        .into_iter()
+        .find(|fact| format!("{}/{}", fact.provider_id, fact.model_id) == fixture::HOLD_FIRST)
+        .unwrap();
+    let catalog = {
+        let credentials = shared.lock().unwrap();
+        credentials.price_for_method(&mut fact, "apikey", &Default::default());
+        credentials.billing_catalog.clone()
+    };
+    let caller = crate::routing_v1::Caller::for_event(fixture::RUNNER_ONE);
+    budget
+        .admit(
+            Surface::RoutingV1,
+            (caller.principal.clone(), tier.to_owned()),
+            &caller,
+            harness.store(),
+            None,
+            |pass| {
+                let result = json!({
+                    "reason":{"decision_id":pass.decision_id()},
+                    "account":{"account_id":"account-1","credential_id":"credential-1","method":"apikey"},
+                    "service_tier_chosen":tier,
+                });
+                pass.check(&result, "same-input", select_id, |_| false, || {
+                    (Some(fact.clone()), 1024, Default::default(), Some(&catalog))
+                })
+                .map_err(|_| Refusal::new(RefusalCode::parse("account_selection_unavailable"), "Fixture rolled back."))?;
+                Ok(json!({"budget_hold":pass.hold()}))
+            },
+        )
+        .await
+}
+
+async fn assert_admitted_at(
+    runner: &Route,
+    owner: &Provider,
+    params: &Value,
+    tier: &str,
+    nanos: u64,
+) {
+    let (frame, reply) = runner.call("route.account_for", params).await;
+    assert_eq!(frame, FrameType::Response, "{reply}");
+    assert_eq!(reply["result"]["service_tier_chosen"], tier, "{reply}");
+    assert_eq!(reply["result"]["budget_hold"]["hold_id"], HOLD, "{reply}");
+    let calls = owner.calls.lock().unwrap();
+    assert_eq!(calls.last().unwrap()["method"], "budget.verdict");
+    assert_eq!(
+        calls.last().unwrap()["params"]["est_cost_nanos"],
+        nanos,
+        "{tier}"
+    );
+}
+
+#[tokio::test]
+async fn discounted_service_levels_hold_standard_even_with_a_linked_task_price() {
+    let mut served = rates("standard", 4, 8);
+    served.extend(rates("flex", 2, 8));
+    served.extend(rates("spot", 2, 4));
+    let (subject, _) = tier_setup(served, Map::new(), false).await;
+    let harness = subject.harness();
+    let selection = discounted_selection(&harness).await;
+    let owner = Provider::register(&harness, running_owner(), vec![Some(allow()); 2]).await;
+    for tier in ["flex", "spot"] {
+        let reply = synthetic_admit(&harness, tier, Some(&selection))
+            .await
+            .unwrap();
+        assert_eq!(reply["budget_hold"]["hold_id"], HOLD);
+        // 1,024 input tokens at $4/M + 64 output tokens at $8/M.
+        assert_eq!(
+            owner.calls.lock().unwrap().last().unwrap()["params"]["est_cost_nanos"],
+            4_608_000,
+            "{tier}"
+        );
+    }
+    assert_eq!(owner.calls.lock().unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn premium_service_levels_hold_the_chosen_published_rates() {
+    let mut served = rates("standard", 4, 8);
+    served.extend(rates("fast", 6, 12));
+    served.extend(rates("priority", 5, 10));
+    // When the credential's billing plane has no Ultrafast rates, use the ordinary catalog quote.
+    let (subject, runner) = tier_setup(served, rates("ultrafast", 10, 20), false).await;
+    let owner =
+        Provider::register(&subject.harness(), running_owner(), vec![Some(allow()); 3]).await;
+    for (tier, nanos) in [("fast", 6_912_000), ("ultrafast", 11_520_000)] {
+        let mut params = request(tier);
+        params["service_tier"] = json!(tier);
+        assert_admitted_at(&runner, &owner, &params, tier, nanos).await;
+    }
+    let reply = synthetic_admit(&subject.harness(), "priority", None)
+        .await
+        .unwrap();
+    assert_eq!(reply["budget_hold"]["hold_id"], HOLD);
+    let calls = owner.calls.lock().unwrap();
+    assert_eq!(calls.len(), 3);
+    assert_eq!(calls[2]["params"]["est_cost_nanos"], 5_760_000);
+}
+
+#[tokio::test]
+async fn long_context_service_level_hold_keeps_the_peak_multiplier() {
+    let _clock = crate::InjectedClock::set(WEEKDAY_PEAK);
+    let mut served = rates("standard", 4, 8);
+    served.extend(rates("ultrafast", 10, 20));
+    served.insert(
+        "rate.input.above_context.1024.mode.ultrafast".into(),
+        price(16),
+    );
+    served.insert(
+        "rate.output.above_context.1024.mode.ultrafast".into(),
+        price(24),
+    );
+    let (subject, runner) = tier_setup(served, Map::new(), true).await;
+    let owner =
+        Provider::register(&subject.harness(), running_owner(), vec![Some(allow()); 2]).await;
+    for (tokens, nanos) in [(1024, 23_040_000), (1025, 35_872_000)] {
+        let mut params = request(&format!("long-context-{tokens}"));
+        params["service_tier"] = json!("ultrafast");
+        params["request_input_tokens"] = json!(tokens);
+        assert_admitted_at(&runner, &owner, &params, "ultrafast", nanos).await;
+    }
+    assert_eq!(owner.calls.lock().unwrap().len(), 2);
+}
+
+async fn assert_missing_quote(
+    served: Map<String, Value>,
+    ordinary: Map<String, Value>,
+    chosen: &str,
+    missing: &str,
+) {
+    let (subject, runner) = tier_setup(served, ordinary, false).await;
+    let owner = Provider::register(&subject.harness(), running_owner(), vec![Some(allow())]).await;
+    let id = format!("missing-{missing}-quote");
+    let mut params = request(&id);
+    params["service_tier"] = json!(chosen);
+    let (frame, reply) = runner.call("route.account_for", &params).await;
+    assert_eq!(frame, FrameType::Error, "{reply}");
+    assert_eq!(reply["code"], "account_selection_unavailable", "{reply}");
+    assert_eq!(reply["detail"]["service_tier"], missing, "{reply}");
+    assert!(owner.calls.lock().unwrap().is_empty());
+    no_admission(&subject, &id);
+}
+
+#[tokio::test]
+async fn partial_served_level_quote_cannot_borrow_ordinary_catalog_rates() {
+    let mut served = rates("standard", 4, 8);
+    served.insert("rate.input.mode.fast".into(), price(6));
+    assert_missing_quote(served, rates("fast", 6, 12), "fast", "fast").await;
+}
+
+#[tokio::test]
+async fn a_discounted_level_needs_a_complete_standard_reserve_quote() {
+    let mut served = rates("spot", 2, 4);
+    served.insert("rate.input".into(), price(4));
+    let (subject, _) = tier_setup(served, Map::new(), false).await;
+    let harness = subject.harness();
+    let owner = Provider::register(&harness, running_owner(), vec![Some(allow())]).await;
+    let refusal = synthetic_admit(&harness, "spot", None).await.unwrap_err();
+    assert_eq!(refusal.code.as_str(), "account_selection_unavailable");
+    assert_eq!(refusal.detail["service_tier"], "standard");
+    assert!(owner.calls.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_chosen_level_without_its_own_quote_does_not_hold_standard() {
+    let (subject, _) = tier_setup(rates("standard", 4, 8), Map::new(), false).await;
+    let harness = subject.harness();
+    let owner = Provider::register(&harness, running_owner(), vec![Some(allow())]).await;
+    for tier in ["flex", "future-tier"] {
+        let refusal = synthetic_admit(&harness, tier, None).await.unwrap_err();
+        assert_eq!(refusal.code.as_str(), "account_selection_unavailable");
+        assert_eq!(refusal.detail["service_tier"], tier);
+    }
+    assert!(owner.calls.lock().unwrap().is_empty());
+}
