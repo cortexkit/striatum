@@ -805,3 +805,33 @@ synthetic.
 | --- | --- |
 | `insula-unmetered-pools-v1/usage-get-unmetered.json` | `9532d1065af56ffba2d61f7c1b81da4914dc888200d25caebd8f69182e947d0d` |
 | `insula-unmetered-pools-v1/usage-get-unknown-charge.json` | `4f93164c5714ac1c521f8c6978ee50e5cdaaa5e84c856990bea0695551cef07b` |
+
+## Token-relay exact model lists and exclusions
+
+`thalamus-pi-exact-serves-1221-v1/` copies `pi.reply.json`,
+`harness-less.reply.json`, and `SHA256SUMS` byte for byte from the supplied
+`shared-thalamus-readers/pi-exact-serves-1221-v1/`. The recordings replace the
+Pi harness's all-Anthropic declaration with exact model ids. Both originals and
+imported copies matched the source manifest; the manifest's SHA-256 is
+`e61f3c04ba1faf64d790c356a41200129e3dab2df70df26773c1ff792cb00f50`.
+
+| Imported path | SHA-256 |
+| --- | --- |
+| `thalamus-pi-exact-serves-1221-v1/pi.reply.json` | `5c32b70587e6116758e8835c55c2c6c5df4ad59d083d1754f43e6cb40d374d5a` |
+| `thalamus-pi-exact-serves-1221-v1/harness-less.reply.json` | `88b12f581124d9bebfce64db702562bdfd76f4cbf77da8ce2e67107cae56b8f6` |
+| `thalamus-pi-exact-serves-1221-v1/SHA256SUMS` | `e61f3c04ba1faf64d790c356a41200129e3dab2df70df26773c1ff792cb00f50` |
+
+`thalamus-claude-except-serves-1221-v1/` copies the reply, provenance README,
+and manifest byte for byte from the supplied
+`.cortexkit/internal-docs/contract-ref/claude-except-serves-1221-v1/`. The
+sample is based on the harness-less exact-list reply. Its two hand-written
+`claude-code` rows match the runner's own unit test: both providers serve all
+models except `claude-opus-5-6` and `claude-sonnet-5-6`. The gateway name is
+synthetic. Both artifacts matched the source manifest; the manifest's SHA-256
+is `dab9f3e0b42685bc82d795433ffcf12e7b5c1a17c6d213ef54884f2e1960c940`.
+
+| Imported path | SHA-256 |
+| --- | --- |
+| `thalamus-claude-except-serves-1221-v1/harness-less.reply.json` | `5479869a497433e29b0f31bc0ceb39e99ac5cf608ae41312305f57a64a7b73b2` |
+| `thalamus-claude-except-serves-1221-v1/README.md` | `7769aecb07d056571afef7f6df4a0dd0ba42c690defe950104ab62d91d682a8e` |
+| `thalamus-claude-except-serves-1221-v1/SHA256SUMS` | `dab9f3e0b42685bc82d795433ffcf12e7b5c1a17c6d213ef54884f2e1960c940` |
