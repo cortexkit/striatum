@@ -230,6 +230,24 @@ async fn only_the_broca_classifier_consumer_tree_uses_the_classifiers_listing() 
 }
 
 #[tokio::test]
+async fn automatic_for_opens_a_pin_only_decision_model_to_the_classifier() {
+    let harness = rig(|_| {}, |_| {});
+    let route = harness.bind(reserved("broca"), None).await;
+    for provider in ["cloudflare-workers-ai", "typesafe"] {
+        harness.edit_config(|config| config["providers"][provider]["pin_only"] = json!(true));
+    }
+    refused(&route, json!({"iq":0})).await;
+    harness.edit_config(|config| {
+        config["models"][CLEF] = json!({"automatic_for":["broca.classifierish"]});
+    });
+    refused(&route, json!({"iq":0})).await;
+    harness.edit_config(|config| {
+        config["models"][CLEF] = json!({"automatic_for":[CONSUMER]});
+    });
+    assert_eq!(route_key(&selected(&route, json!({"iq":0})).await), CLEF);
+}
+
+#[tokio::test]
 async fn slashed_model_settings_enable_clef_only_for_classifier() {
     let harness = rig(|_| {}, |_| {});
     let other_consumer = "broca.classifierish";

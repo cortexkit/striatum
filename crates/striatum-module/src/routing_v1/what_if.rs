@@ -359,6 +359,9 @@ pub(super) async fn what_if_with_profile_lookup(
         excluded.extend(effort_diagnostics.exclusions());
         let mut row = json!({"iq": iq, "bar": evidence.scoring.bar, "top_routable": evidence.scoring.top_routable,
             "adequate": evidence.scoring.adequate, "pick": null, "excluded": excluded});
+        if let Some(scale) = evidence.scoring.quality_scale {
+            row["quality_scale"] = json!(scale);
+        }
         row["minimum_unverified_count"] = json!(minimum_unverified_count);
         match result {
             Ok(pick) => row["pick"] = pick,
