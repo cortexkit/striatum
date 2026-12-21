@@ -19,9 +19,9 @@ use std::time::Duration;
 
 use serde_json::Value;
 use subc_client_rs::config::{
-    ApplyKind, ConfigDeclareRequest, ConfigReviewRefusal, ConfigReviewReply, ConfigReviewRequest,
-    ConfigStatus, ConfigView, FieldChange, Layer, LayerValue, RecordedValue, Schema,
-    ValidationContext,
+    ApplyKind, ConfigDeclareRequest, ConfigLayerSnapshot, ConfigReviewRefusal, ConfigReviewReply,
+    ConfigReviewRequest, ConfigStatus, ConfigView, FieldChange, Layer, LayerValue, RecordedValue,
+    Schema, ValidationContext,
 };
 use tokio::{io::AsyncRead, sync::mpsc, time::Instant};
 
@@ -55,6 +55,11 @@ fn parse_layer_document(document: &str) -> Result<Value, String> {
     serde_json::from_str(&json).map_err(|error| error.to_string())
 }
 
+fn is_global_fleet_snapshot(snapshot: &ConfigLayerSnapshot) -> bool {
+    snapshot.path.is_none() && snapshot.project_id.is_none() && snapshot.workspace_id.is_none()
+}
+
+/// Validate the local file offline, without a fleet snapshot from the daemon.
 pub(super) fn validate_user_file(module_id: &str, document: Option<&str>) -> Result<(), String> {
     let user_layer = document
         .map(parse_layer_document)
@@ -109,15 +114,21 @@ impl Settings {
             )
             || view.layers.iter().any(|layer| {
                 layer.module_id != self.module_id
-                    || layer.layer.known_layer() != Some(Layer::User)
-                    || layer.project_id.is_some()
-                    || layer.workspace_id.is_some()
+                    || match layer.layer.known_layer() {
+                        Some(Layer::Fleet) => !is_global_fleet_snapshot(layer),
+                        Some(Layer::User) | None => {
+                            layer.project_id.is_some() || layer.workspace_id.is_some()
+                        }
+                        _ => true,
+                    }
             })
         {
             return Err(vec![
                 "config.get returned an invalid global routing settings view".into(),
             ]);
         }
+        // The daemon already merged the view, including any layers routing
+        // doesn't recognize. Don't re-merge the snapshots for delivery.
         config_overrides::apply_managed(&self.path, &view.effective).map_err(|error| vec![error])
     }
 
@@ -140,61 +151,83 @@ fn review_layers(
 ) -> Result<Vec<FieldChange>, ConfigReviewRefusal> {
     let mut layers = Vec::new();
     let mut raw_user = None;
+    let mut raw_fleet = Vec::new();
     let project = request
         .layers
         .iter()
         .find_map(|layer| layer.project_id.clone());
-    let invalid_document = |reason: String| {
-        let mut refusal =
-            ConfigReviewRefusal::new("value_invalid", vec![String::new()], vec![reason]);
+    let refuse = |code, paths, reason| {
+        let mut refusal = ConfigReviewRefusal::new(code, paths, vec![reason]);
         refusal.project_id.clone_from(&project);
         refusal
     };
+    let invalid_document = |reason| refuse("value_invalid", vec![String::new()], reason);
+    let unsupported_layer = |snapshot: &ConfigLayerSnapshot| {
+        // Omitting a layer would make the candidate tuple and its field
+        // changes incomplete. A refusal prevents the daemon approving it.
+        refuse(
+            "layer_forbidden",
+            vec![String::new()],
+            format!(
+                "routing is too old to review settings layer {:?}",
+                snapshot.layer.as_str()
+            ),
+        )
+    };
+    if let Some(snapshot) = request
+        .base
+        .iter()
+        .flat_map(|view| &view.layers)
+        .find(|snapshot| snapshot.layer.known_layer().is_none())
+    {
+        return Err(unsupported_layer(snapshot));
+    }
     for snapshot in request.layers {
-        let layer = snapshot
-            .layer
-            .known_layer()
-            .filter(|layer| {
-                let scope = snapshot.project_id.as_deref();
-                snapshot.module_id == module_id
-                    && scope == project.as_deref()
+        let layer = snapshot.layer.known_layer();
+        let scope = snapshot.project_id.as_deref();
+        let scope_ok = match layer {
+            Some(Layer::Fleet) => is_global_fleet_snapshot(&snapshot),
+            _ => {
+                scope == project.as_deref()
                     && match layer {
-                        Layer::User => snapshot.workspace_id.is_none(),
-                        Layer::Workspace => scope.is_some() && snapshot.workspace_id.is_some(),
-                        Layer::Project => scope.is_some(),
+                        Some(Layer::User) => snapshot.workspace_id.is_none(),
+                        Some(Layer::Workspace) => {
+                            scope.is_some() && snapshot.workspace_id.is_some()
+                        }
+                        Some(Layer::Project) => scope.is_some(),
+                        None => true,
                         _ => false,
                     }
-            })
-            .ok_or_else(|| {
-                let mut refusal = ConfigReviewRefusal::new(
-                    "layer_forbidden",
-                    vec![String::new()],
-                    vec!["routing settings snapshots disagree on module or project scope".into()],
-                );
-                refusal.project_id.clone_from(&project);
-                refusal
-            })?;
+            }
+        };
+        if snapshot.module_id != module_id || !scope_ok {
+            return Err(refuse(
+                "layer_forbidden",
+                vec![String::new()],
+                "routing settings snapshots disagree on module, project, or layer scope".into(),
+            ));
+        }
+        let layer = layer.ok_or_else(|| unsupported_layer(&snapshot))?;
         if let Some(bytes) = snapshot.bytes {
             let document =
                 String::from_utf8(bytes).map_err(|error| invalid_document(error.to_string()))?;
-            let value = parse_layer_document(&document).map_err(invalid_document)?;
+            let value = if layer == Layer::Fleet {
+                serde_json::from_str(&document)
+                    .map_err(|error| invalid_document(error.to_string()))?
+            } else {
+                parse_layer_document(&document).map_err(invalid_document)?
+            };
             layers.push(LayerValue::new(layer, value));
-            if layer == Layer::User {
-                raw_user = Some(document);
+            match layer {
+                Layer::User => raw_user = Some(document),
+                Layer::Fleet => raw_fleet.push(document),
+                _ => {}
             }
         }
     }
     let tuple = schema
         .review_tuple(&layers, &ValidationContext::new(module_id, project.clone()))
-        .map_err(|error| {
-            let mut refusal = ConfigReviewRefusal::new(
-                "value_invalid",
-                vec![error.path.clone()],
-                vec![error.to_string()],
-            );
-            refusal.project_id.clone_from(&project);
-            refusal
-        })?;
+        .map_err(|error| refuse("value_invalid", vec![error.path.clone()], error.to_string()))?;
     let old = request.base.as_ref();
     // Use the SDK's field boundaries, including arrays that are replaced as a
     // unit. Include old source paths so removed fields can also be reported.
@@ -226,40 +259,40 @@ fn review_layers(
             Some(field)
         })
         .collect();
-    // Runtime restrictions and enrollment are evaluated against the global
-    // configuration. A project list cannot change the user layer's runner
-    // enrollment, which is applied per request, but its own entries must
-    // still be well formed.
-    if project.is_some() {
-        crate::project_settings::validate_scoped_runner_lists(&tuple.effective, &tuple.sources)
-            .map_err(|(path, reason)| {
-                let mut refusal =
-                    ConfigReviewRefusal::new("value_invalid", vec![path], vec![reason]);
-                refusal.project_id.clone_from(&project);
-                refusal
-            })?;
-        return Ok(fields);
-    }
-    let effective = serde_json::to_string(&tuple.effective)
-        .map_err(|error| invalid_document(error.to_string()))?;
-    // Test both forms: the original text can contain repeated keys that do
-    // not survive decoding into the merge tuple, and the merged defaults can
-    // interact with fields the operator supplied.
-    for document in raw_user.as_deref().into_iter().chain([effective.as_str()]) {
+    let validate_document = |document: &str, is_source: fn(Layer) -> bool| {
         config_overrides::validate_review_document(document).map_err(|(mut paths, reason)| {
             if paths.is_empty() {
                 paths.extend(
                     fields
                         .iter()
-                        .filter(|field| {
-                            field.new_source == Layer::User || field.old_source == Layer::User
-                        })
+                        .filter(|field| is_source(field.new_source) || is_source(field.old_source))
                         .map(|field| field.path.clone()),
                 );
             }
-            ConfigReviewRefusal::new("value_invalid", paths, vec![reason])
-        })?;
+            refuse("value_invalid", paths, reason)
+        })
+    };
+    // Validate the original text so repeated keys cannot disappear in the
+    // merge. Fleet values are global, even during review of a project tuple.
+    for document in &raw_fleet {
+        validate_document(document, |layer| layer == Layer::Fleet)?;
     }
+    // A project list cannot change global runner enrollment, but its own
+    // entries must still be well formed.
+    if project.is_some() {
+        crate::project_settings::validate_scoped_runner_lists(&tuple.effective, &tuple.sources)
+            .map_err(|(path, reason)| refuse("value_invalid", vec![path], reason))?;
+        return Ok(fields);
+    }
+    let effective = serde_json::to_string(&tuple.effective)
+        .map_err(|error| invalid_document(error.to_string()))?;
+    if let Some(document) = &raw_user {
+        validate_document(document, |layer| layer == Layer::User)?;
+    }
+    // Merged defaults can interact with fields the operator supplied.
+    validate_document(&effective, |layer| {
+        matches!(layer, Layer::Fleet | Layer::User)
+    })?;
     Ok(fields)
 }
 

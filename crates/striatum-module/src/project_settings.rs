@@ -43,7 +43,7 @@ impl Overrides {
         let global_consumers = consumer_map(global).ok_or_else(fail)?;
         let mut result = Self::default();
         result.applied = Self::has_scoped_layer(view);
-        // Compare user-only settings without copying the document or treating a
+        // Compare global-only settings without copying the document or treating a
         // removed runner item as a change to the user's enrollment policy.
         result.ignored_policy = effective.iter().any(|(key, value)| {
             !matches!(key.as_str(), "consumers" | "model_limits") && global.get(key) != Some(value)
@@ -52,7 +52,7 @@ impl Overrides {
         });
         if scoped_source(&view.sources, "/model_limits/alfonsos", true) {
             return Err(vec![
-                "model_limits.alfonsos is only allowed in user settings".into(),
+                "model_limits.alfonsos is only allowed in global settings".into(),
             ]);
         }
         result.ignored_policy |= effective
@@ -83,16 +83,18 @@ impl Overrides {
         let mut projected = BTreeMap::new();
         for (name, entry) in consumers.into_iter().flatten() {
             let entry = entry.as_object().ok_or_else(fail)?;
-            let user = global_consumers
+            let global_entry = global_consumers
                 .and_then(|entries| entries.get(name))
                 .and_then(Value::as_object);
-            if user.is_none() {
+            let pointer = format!("/consumers/{}", pointer_token(name));
+            if global_entry.is_none() && scoped_source(&view.sources, &pointer, true) {
                 result.names.insert(name.clone());
             }
             result.ignored_policy |= entry.iter().any(|(key, value)| {
-                !scoped_field(key) && user.and_then(|entry| entry.get(key)) != Some(value)
-            }) || user.is_some_and(|user| {
-                user.keys()
+                !scoped_field(key) && global_entry.and_then(|entry| entry.get(key)) != Some(value)
+            }) || global_entry.is_some_and(|entry_before| {
+                entry_before
+                    .keys()
                     .any(|key| !scoped_field(key) && !entry.contains_key(key))
             });
             let mut fields = Map::new();
@@ -100,10 +102,10 @@ impl Overrides {
                 let Some(value) = entry.get(key) else {
                     continue;
                 };
-                let pointer = format!("/consumers/{}/{key}", pointer_token(name));
+                let pointer = format!("{pointer}/{key}");
                 // Keep only what a workspace or project layer set. A value the
-                // view inherited from the user layer must keep following
-                // routing's own user settings, which may change later without
+                // view inherited from a global layer must keep following
+                // routing's global settings, which may change later without
                 // this project's view being fetched again.
                 let value = if key == "service_tiers" {
                     let tiers = value.as_object().ok_or_else(fail)?;
@@ -182,8 +184,8 @@ fn pointer_token(key: &str) -> String {
 }
 
 /// Check the runner lists a workspace or project layer sets with the same
-/// rules as a user runner list, naming the offending list. Enrollment is not
-/// checked here: it belongs to the user layer and is applied per request.
+/// rules as a global runner list, naming the offending list. Enrollment is not
+/// checked here: it belongs to the global settings and is applied per request.
 pub(crate) fn validate_scoped_runner_lists(
     effective: &Value,
     sources: &BTreeMap<String, Layer>,
