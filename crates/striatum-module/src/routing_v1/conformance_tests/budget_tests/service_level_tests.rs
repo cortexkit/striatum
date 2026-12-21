@@ -252,30 +252,26 @@ async fn long_context_service_level_hold_keeps_the_peak_multiplier() {
     assert_eq!(owner.calls.lock().unwrap().len(), 2);
 }
 
-async fn assert_missing_quote(
-    served: Map<String, Value>,
-    ordinary: Map<String, Value>,
-    chosen: &str,
-    missing: &str,
-) {
-    let (subject, runner) = tier_setup(served, ordinary, false).await;
-    let owner = Provider::register(&subject.harness(), running_owner(), vec![Some(allow())]).await;
-    let id = format!("missing-{missing}-quote");
-    let mut params = request(&id);
-    params["service_tier"] = json!(chosen);
-    let (frame, reply) = runner.call("route.account_for", &params).await;
-    assert_eq!(frame, FrameType::Error, "{reply}");
-    assert_eq!(reply["code"], "account_selection_unavailable", "{reply}");
-    assert_eq!(reply["detail"]["service_tier"], missing, "{reply}");
-    assert!(owner.calls.lock().unwrap().is_empty());
-    no_admission(&subject, &id);
-}
-
+/// The account's own prices quote only Fast input, while the ordinary catalog
+/// quotes both. The account isn't offered Fast, so the run is chosen and held at
+/// Standard, never at the ordinary catalog's Fast rates.
 #[tokio::test]
 async fn partial_served_level_quote_cannot_borrow_ordinary_catalog_rates() {
     let mut served = rates("standard", 4, 8);
     served.insert("rate.input.mode.fast".into(), price(6));
-    assert_missing_quote(served, rates("fast", 6, 12), "fast", "fast").await;
+    let (subject, runner) = tier_setup(served, rates("fast", 6, 12), false).await;
+    let harness = subject.harness();
+    let owner = Provider::register(&harness, running_owner(), vec![Some(allow())]).await;
+    let mut params = request("partial-fast-quote");
+    params["service_tier"] = json!("fast");
+    // 1,024 input tokens at $4/M + 64 output tokens at $8/M.
+    assert_admitted_at(&runner, &owner, &params, "standard", 4_608_000).await;
+
+    // The budget keeps its own check for a level chosen without a full quote.
+    let refusal = synthetic_admit(&harness, "fast", None).await.unwrap_err();
+    assert_eq!(refusal.code.as_str(), "account_selection_unavailable");
+    assert_eq!(refusal.detail["service_tier"], "fast");
+    assert_eq!(owner.calls.lock().unwrap().len(), 1);
 }
 
 #[tokio::test]
