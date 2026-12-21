@@ -134,10 +134,17 @@ fn picker_facts(
 }
 
 fn pickable_fact(fact: &ModelFact, classifier: bool) -> bool {
+    // Choosing an exact decision model for a classifier does not require the
+    // quality scores used to rank chat models.
+    let classifier_decision = classifier
+        && fact.model_kind.as_deref().is_some_and(|kind| {
+            striatum_core::model_facts::CLASSIFIER_SERVING_KINDS.contains(&kind)
+        });
     striatum_core::model_facts::llm_classification_rejection(fact, classifier).is_none()
         && !fact.decommissioned
         && !fact.is_deprecated_upstream()
-        && fact.score_provenance != striatum_core::ScoreProvenance::Unscored
+        && (classifier_decision
+            || fact.score_provenance != striatum_core::ScoreProvenance::Unscored)
         && (classifier || fact.supports_tool_use == Some(true))
 }
 

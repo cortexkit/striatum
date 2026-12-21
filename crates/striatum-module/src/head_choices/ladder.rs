@@ -100,10 +100,15 @@ pub(crate) fn ladder_choices(
                 .is_none_or(|name| name == &runner.module)
         })
         .collect();
+    // Selection inherits login rules for a borrowed alias, but the alias is
+    // not a catalog provider that a credential's `serves` can imply.
+    let mut providers: broca_credentials::AuthCatalog = serving_catalog.facts.iter().collect();
+    providers.providers.clone_from(&serving_catalog.providers);
+    providers.inherit_aliases(&aliases);
     let accounts = PickerAccounts {
         credentials,
         config,
-        providers: facts.iter().collect(),
+        providers,
     };
     let priced_per_token = policy.pay_per_token == Some(true);
     let mut models = Vec::new();
