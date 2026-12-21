@@ -107,6 +107,7 @@ fn ingest(store: &SqliteRouteStateStore, catalog: &[FusiformFactUpdate]) {
             FusiformCatalogCursor {
                 catalog_version: 7,
                 resolved_at_ms: 700,
+                trust_id: None,
             },
             &providers,
         )

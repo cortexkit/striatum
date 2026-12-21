@@ -335,7 +335,7 @@ const MIGRATION_068: &str = include_str!("../migrations/068_account_demand_by_ac
 const MIGRATION_069: &str = include_str!("../migrations/069_task_workload.sql");
 const MIGRATION_071: &str = include_str!("../migrations/071_service_tiers.sql");
 
-fn route_state_migrations() -> [Migration; 107] {
+fn route_state_migrations() -> [Migration; 108] {
     [
         Migration {
             version: 1,
@@ -762,6 +762,10 @@ fn route_state_migrations() -> [Migration; 107] {
             version: 108,
             statements: include_str!("../migrations/108_model_retired_block.sql"),
         },
+        Migration {
+            version: 110,
+            statements: include_str!("../migrations/110_catalog_trust.sql"),
+        },
     ]
 }
 
@@ -979,6 +983,37 @@ impl SqliteRouteStateStore {
         // its own WAL on the next commit instead, using journal_size_limit.
         conn.query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |_| Ok(()))
             .map_err(err)
+    }
+
+    /// Today's catalog write needs these columns even on a store a test opened
+    /// at an older schema.
+    #[cfg(any(test, feature = "test-support"))]
+    const LATER_CATALOG_COLUMNS: [(&'static str, &'static str); 2] =
+        [("trust_id", "TEXT"), ("trust_withdrawn", "INTEGER")];
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn add_later_catalog_columns_for_test(&self) {
+        for (column, kind) in Self::LATER_CATALOG_COLUMNS {
+            self.with_writer_for_test(|conn| {
+                conn.execute_batch(&format!(
+                    "ALTER TABLE fusiform_catalog_cursor ADD COLUMN {column} {kind}"
+                ))
+            })
+            .unwrap();
+        }
+    }
+
+    /// Restore the older schema, so that an upgrade adds the columns itself.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn drop_later_catalog_columns_for_test(&self) {
+        for (column, _) in Self::LATER_CATALOG_COLUMNS {
+            self.with_writer_for_test(|conn| {
+                conn.execute_batch(&format!(
+                    "ALTER TABLE fusiform_catalog_cursor DROP COLUMN {column}"
+                ))
+            })
+            .unwrap();
+        }
     }
 
     #[cfg(any(test, feature = "test-support"))]

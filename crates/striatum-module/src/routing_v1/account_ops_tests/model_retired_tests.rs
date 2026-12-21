@@ -579,6 +579,7 @@ async fn model_retired_clears_when_the_catalog_takes_over_deprecated_or_absent_r
                     striatum_store::FusiformCatalogCursor {
                         catalog_version: version,
                         resolved_at_ms: NOW as i64,
+                        trust_id: None,
                     },
                 )
                 .unwrap()

@@ -412,6 +412,7 @@ fn configure_pool_keys(
             FusiformCatalogCursor {
                 catalog_version: 1,
                 resolved_at_ms: 1,
+                trust_id: None,
             },
         )
         .unwrap();

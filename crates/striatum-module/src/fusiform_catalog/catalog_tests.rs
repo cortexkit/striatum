@@ -68,7 +68,7 @@ fn captured_neon_alias_context_reaches_the_model_store() {
     store
         .apply_fusiform_catalog_for_providers(
             &snapshot.facts,
-            snapshot.cursor,
+            snapshot.cursor.clone(),
             &["google".into()].into(),
         )
         .unwrap();
@@ -590,7 +590,7 @@ fn stored_muse_facts(rig: &Rig) -> Vec<striatum_core::ModelFact> {
     let snapshot = decode_catalog_get(&serde_json::to_vec(&muse_reply()).unwrap()).unwrap();
     assert_eq!(snapshot.facts[0].auth_methods, Some(vec!["oauth".into()]));
     store
-        .apply_fusiform_catalog(&snapshot.facts, snapshot.cursor)
+        .apply_fusiform_catalog(&snapshot.facts, snapshot.cursor.clone())
         .unwrap();
     drop(store);
     rig.store()
@@ -688,7 +688,7 @@ async fn new_vault_mapping_wakes_catalog_and_ingests_prices_and_auth_at_unchange
     );
     assert_eq!(
         store.fusiform_catalog_cursor().unwrap(),
-        Some(snapshot.cursor)
+        Some(snapshot.cursor.clone())
     );
 }
 
@@ -841,7 +841,7 @@ fn curated_auth_methods_refresh_all_variants_and_fingerprint() {
     let apply = |reply: &Value| {
         let snapshot = decode_catalog_get(&serde_json::to_vec(reply).unwrap()).unwrap();
         store
-            .apply_fusiform_catalog(&snapshot.facts, snapshot.cursor)
+            .apply_fusiform_catalog(&snapshot.facts, snapshot.cursor.clone())
             .unwrap();
     };
     apply(&reply);
@@ -1536,7 +1536,7 @@ async fn refusals_decode_without_failing_poll_and_version_change_refreshes_plane
     Arc::make_mut(&mut snapshot).cursor.catalog_version = 1;
     client.refresh_planes(Some(&snapshot)).await.unwrap(); // both refusals retried
     store
-        .apply_fusiform_catalog(&snapshot.facts, snapshot.cursor)
+        .apply_fusiform_catalog(&snapshot.facts, snapshot.cursor.clone())
         .unwrap();
     let health = Arc::new(Mutex::new(CatalogReachHealth::new(100)));
     assert_eq!(
@@ -1696,7 +1696,7 @@ fn unpublished_unpriced_and_refused_rates_remain_absent_and_zero_is_served() {
     store
         .apply_fusiform_catalog_for_providers(
             &snapshot.facts,
-            snapshot.cursor,
+            snapshot.cursor.clone(),
             &["anthropic".into()].into(),
         )
         .unwrap();
@@ -1818,7 +1818,7 @@ fn fixture_catalog_rates_reach_the_model_fact_used_by_selection_cost() {
     store
         .apply_fusiform_catalog_for_providers(
             &snapshot.facts,
-            snapshot.cursor,
+            snapshot.cursor.clone(),
             &["anthropic".into()].into(),
         )
         .unwrap();
@@ -1842,7 +1842,7 @@ fn bootstrap_creates_unscored_pair_with_payload_vision_without_defaulting_unknow
     store
         .apply_fusiform_catalog_for_providers(
             &current.facts,
-            current.cursor,
+            current.cursor.clone(),
             &["anthropic".into()].into(),
         )
         .unwrap();
@@ -1874,7 +1874,7 @@ fn bootstrap_creates_unscored_pair_with_payload_vision_without_defaulting_unknow
         .upsert_fact(&placeholder, striatum_core::FactSource::Seed)
         .unwrap();
     store
-        .apply_fusiform_catalog(&unknown.facts, unknown.cursor)
+        .apply_fusiform_catalog(&unknown.facts, unknown.cursor.clone())
         .unwrap();
     let unknown_row = store
         .get_catalog_facts()
@@ -1918,12 +1918,15 @@ async fn cursor_unchanged_skips_get_and_advance_issues_exactly_one_get() {
     let store = Arc::new(rig.store());
     let initial = decode_catalog_get(&get_reply("catalog.get — one model, current")).unwrap();
     store
-        .apply_fusiform_catalog(&initial.facts, initial.cursor)
+        .apply_fusiform_catalog(&initial.facts, initial.cursor.clone())
         .unwrap();
     let health = Arc::new(Mutex::new(CatalogReachHealth::new(600_000)));
 
     let mut unchanged = FakeWire {
-        status: CatalogStatusReply { catalog_version: 0 },
+        status: CatalogStatusReply {
+            catalog_version: 0,
+            trust: None,
+        },
         snapshot: initial.clone(),
         get_calls: 0,
         closed: false,
@@ -1938,7 +1941,10 @@ async fn cursor_unchanged_skips_get_and_advance_issues_exactly_one_get() {
     let mut advanced_snapshot = initial;
     Arc::make_mut(&mut advanced_snapshot).cursor.catalog_version = 1;
     let mut advanced = FakeWire {
-        status: CatalogStatusReply { catalog_version: 1 },
+        status: CatalogStatusReply {
+            catalog_version: 1,
+            trust: None,
+        },
         snapshot: advanced_snapshot,
         get_calls: 0,
         closed: false,
@@ -1970,7 +1976,10 @@ async fn health_reach_flips_on_first_successful_catalog_get() {
         "never-reached"
     );
     let mut wire = FakeWire {
-        status: CatalogStatusReply { catalog_version: 0 },
+        status: CatalogStatusReply {
+            catalog_version: 0,
+            trust: None,
+        },
         snapshot,
         get_calls: 0,
         closed: false,
@@ -2000,7 +2009,10 @@ async fn catalog_sync_lists_unserved_overrides_and_reports_each_route_once() {
     let initial = decode_catalog_get(&get_reply("catalog.get — one model, current")).unwrap();
     let health = Arc::new(Mutex::new(CatalogReachHealth::new(600_000)));
     let mut bootstrap = FakeWire {
-        status: CatalogStatusReply { catalog_version: 0 },
+        status: CatalogStatusReply {
+            catalog_version: 0,
+            trust: None,
+        },
         snapshot: initial.clone(),
         get_calls: 0,
         closed: false,
@@ -2028,6 +2040,7 @@ async fn catalog_sync_lists_unserved_overrides_and_reports_each_route_once() {
     let mut poll = FakeWire {
         status: CatalogStatusReply {
             catalog_version: next_version,
+            trust: None,
         },
         snapshot: advanced,
         get_calls: 0,
@@ -2094,6 +2107,7 @@ fn catalog_release_matches_the_narrow_decision_index() {
         105,
     )
     .unwrap();
+    before.add_later_catalog_columns_for_test();
     let after = after_rig.store();
 
     let snapshot = |released| {
@@ -2324,7 +2338,10 @@ async fn unreadable_entry_keeps_its_stored_row_while_an_omitted_route_is_withdra
     };
     let health = Arc::new(Mutex::new(CatalogReachHealth::new(600_000)));
     let mut bootstrap = FakeWire {
-        status: CatalogStatusReply { catalog_version: 1 },
+        status: CatalogStatusReply {
+            catalog_version: 1,
+            trust: None,
+        },
         snapshot: isolation_catalog(
             1,
             json!({
@@ -2346,7 +2363,10 @@ async fn unreadable_entry_keeps_its_stored_row_while_an_omitted_route_is_withdra
     // Version 2 serves `kept` with an existence value this consumer cannot
     // read and no longer serves `gone` at all.
     let mut poll = FakeWire {
-        status: CatalogStatusReply { catalog_version: 2 },
+        status: CatalogStatusReply {
+            catalog_version: 2,
+            trust: None,
+        },
         snapshot: isolation_catalog(
             2,
             json!({

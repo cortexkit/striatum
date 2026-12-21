@@ -39,6 +39,7 @@ clear_failure_backoff
 apply_fusiform_catalog
 apply_fusiform_catalog_for_providers
 apply_fusiform_catalog_snapshot_for_providers
+set_fusiform_catalog_withdrawn
 observe_unscored_reachable_models
 upsert_fact
 prune_unserved_unpicked_facts

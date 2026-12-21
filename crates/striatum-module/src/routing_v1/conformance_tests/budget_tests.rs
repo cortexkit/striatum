@@ -7,6 +7,7 @@ use tokio::net::{TcpListener, TcpStream};
 
 mod budget_request_vectors_tests;
 mod caller_bearing_tests;
+mod catalog_trust_tests;
 mod charge_basis_tests;
 mod owner_reply_fixtures_tests;
 mod pricing_tests;

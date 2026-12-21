@@ -277,6 +277,37 @@ pub(super) async fn handle_frame(
                             )
                             .await;
                         }
+                        // Both request surfaces choose from the same catalog, so
+                        // its trust is checked once, before either handler and
+                        // before any runner is asked about the request.
+                        if let Err(refusal) =
+                            catalog_trust::check(op, &parsed["params"], &broca_credentials).await
+                        {
+                            let refusal = ErrorBody {
+                                code: refusal.code.as_str().to_owned(),
+                                message: refusal.message,
+                                detail: Some(serde_json::Value::Object(refusal.detail)),
+                            };
+                            if op == account_selection::ACCOUNT_FOR_OP {
+                                account_refusal_log::emit(
+                                    op,
+                                    &caller.principal,
+                                    &parsed["params"],
+                                    &refusal.code,
+                                    "catalog_trust",
+                                    "",
+                                );
+                            }
+                            return send_route_error_body(
+                                &reply,
+                                ver,
+                                channel,
+                                route_epoch,
+                                corr,
+                                refusal,
+                            )
+                            .await;
+                        }
                         let deps = routing_v1::Deps {
                             quota_cache: &quota_cache,
                             store: &store,
@@ -574,15 +605,29 @@ pub(super) async fn handle_control_request_with_readiness(
         ModuleControlRequest::HealthCheck {} => {
             // Unknown Broca reachability and stale quota snapshots can coexist.
             // Unmapped credential IDs remain in metrics without affecting status.
-            let (mut report, pricing_ready) = broca_credentials
+            let (mut report, pricing_ready, trust) = broca_credentials
                 .lock()
                 .map(|credentials| {
                     (
                         credentials.health_report(now_ms()),
                         credentials.billing_catalog.is_loaded(),
+                        Some((
+                            Arc::clone(&credentials.catalog_trust),
+                            credentials.loaded_trust(),
+                        )),
                     )
                 })
-                .unwrap_or_else(|_| (BrocaCredentials::default().health_report(now_ms()), false));
+                .unwrap_or_else(|_| {
+                    (
+                        BrocaCredentials::default().health_report(now_ms()),
+                        false,
+                        None,
+                    )
+                });
+            let (trust, trust_detail) = match trust {
+                Some((trust, loaded)) => trust.blocking(move |trust| trust.health(&loaded)).await,
+                None => (json!({ "state": "unchecked" }), None),
+            };
             let broca_metrics = report.metrics.take();
             let (quota_degraded, quota_detail, quota_metrics) = match quota_cache.lock() {
                 Ok(cache) => {
@@ -606,6 +651,7 @@ pub(super) async fn handle_control_request_with_readiness(
                         "routing pricing not ready: awaiting first billing-plane load".to_string()
                     }),
                 ),
+                (true, trust_detail.map(str::to_owned)),
                 (quota_degraded, quota_detail),
                 (true, not_ready.map(str::to_owned)),
             ] {
@@ -618,13 +664,17 @@ pub(super) async fn handle_control_request_with_readiness(
                     None => detail,
                 });
             }
+            let mut catalog = catalog_health
+                .lock()
+                .map(|health| health.snapshot(now_ms()))
+                .unwrap_or_else(
+                    |_| json!({ "reach": "never-reached", "lastError": "health lock poisoned" }),
+                );
+            catalog["trust"] = trust;
             report.metrics = Some(json!({
                 "pricingReady": pricing_ready,
                 "brocaReachability": broca_metrics,
-                "fusiformCatalog": catalog_health
-                    .lock()
-                    .map(|health| health.snapshot(now_ms()))
-                    .unwrap_or_else(|_| json!({ "reach": "never-reached", "lastError": "health lock poisoned" })),
+                "fusiformCatalog": catalog,
                 "quota": quota_metrics,
                 "consumerDeclarations": routing_v1::consumers::health(),
             }));

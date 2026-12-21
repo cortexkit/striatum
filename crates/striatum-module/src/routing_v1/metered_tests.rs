@@ -107,6 +107,7 @@ fn harness_of(route_keys: &[&str], plan_prices: Value) -> Arc<Harness> {
                 FusiformCatalogCursor {
                     catalog_version: 1,
                     resolved_at_ms: 1,
+                    trust_id: None,
                 },
             )
             .unwrap();

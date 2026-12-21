@@ -150,6 +150,7 @@ mod tests {
                 FusiformCatalogCursor {
                     catalog_version: 42,
                     resolved_at_ms: 123,
+                    trust_id: None,
                 },
                 &HashSet::new(),
                 &HashSet::new(),

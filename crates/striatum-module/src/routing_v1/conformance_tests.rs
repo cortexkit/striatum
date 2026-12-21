@@ -55,6 +55,7 @@ mod broca_complete_tests;
 mod budget_tests;
 #[path = "conformance_tests/case_shards/tests.rs"]
 pub(super) mod case_shards;
+mod catalog_trust_tests;
 pub(super) mod continuation_tests;
 mod first_release_pending_tests;
 #[path = "media_conformance.rs"]

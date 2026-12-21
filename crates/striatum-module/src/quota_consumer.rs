@@ -30,6 +30,11 @@ pub enum QuotaConsumerError {
     Message(String),
     Transport(String),
     Route(String),
+    /// The module answered with an error frame that names a code.
+    Refused {
+        message: String,
+        code: String,
+    },
     ModuleAbsent(String),
     Json(serde_json::Error),
 }
@@ -39,7 +44,9 @@ impl std::fmt::Display for QuotaConsumerError {
         match self {
             Self::Message(m) => write!(f, "{m}"),
             Self::Transport(m) => write!(f, "{m}"),
-            Self::Route(m) | Self::ModuleAbsent(m) => write!(f, "{m}"),
+            Self::Route(m) | Self::ModuleAbsent(m) | Self::Refused { message: m, .. } => {
+                write!(f, "{m}")
+            }
             Self::Json(e) => write!(f, "json: {e}"),
         }
     }
@@ -116,7 +123,9 @@ impl QuotaConsumer {
     pub(crate) fn should_reconnect(error: &QuotaConsumerError) -> bool {
         matches!(
             error,
-            QuotaConsumerError::Transport(_) | QuotaConsumerError::Route(_)
+            QuotaConsumerError::Transport(_)
+                | QuotaConsumerError::Route(_)
+                | QuotaConsumerError::Refused { .. }
         )
     }
 
@@ -360,10 +369,17 @@ impl QuotaConsumer {
                 .or_else(|| body.get("op"))
                 .and_then(serde_json::Value::as_str)
                 .unwrap_or("operation");
-            return Err(route_error(format!(
+            let message = format!(
                 "{operation} failed: {}",
                 String::from_utf8_lossy(&reply.body)
-            )));
+            );
+            let code = serde_json::from_slice::<serde_json::Value>(&reply.body)
+                .ok()
+                .and_then(|body| body["code"].as_str().map(str::to_owned));
+            return Err(match code {
+                Some(code) => QuotaConsumerError::Refused { message, code },
+                None => route_error(message),
+            });
         }
         Ok(reply.body)
     }

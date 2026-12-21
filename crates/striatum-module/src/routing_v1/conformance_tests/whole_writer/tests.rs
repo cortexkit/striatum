@@ -735,8 +735,10 @@ async fn generated_request_groups_compare_all_state_after_every_real_step() {
         // both the charged and uncharged worlds, adding 24 * 2 comparisons
         // to the original count of 6,547. The separate rate-limit reopening
         // case adds another 55 comparisons. Each seed also compares the three
-        // steps that admit, report and clear a model retirement.
-        assert_eq!((seeds, groups, states), (6, 264, 6_668));
+        // steps that admit, report and clear a model retirement. The catalogue
+        // group runs 14 times and each time also stores or clears the mark that
+        // the model catalog was withdrawn, adding 14 comparisons.
+        assert_eq!((seeds, groups, states), (6, 264, 6_682));
         println!("compared {states} whole states across {seeds} seeds and {groups} generated request groups");
         return;
     };

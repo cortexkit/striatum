@@ -136,6 +136,16 @@ pub(crate) fn apply_fusiform_catalog_snapshot_for_providers(
     store.apply_fusiform_catalog_snapshot_for_providers(facts, cursor, mapped_providers, retained)
 }
 
+pub(crate) fn set_fusiform_catalog_withdrawn(
+    store: &SqliteRouteStateStore,
+    withdrawn: bool,
+) -> RouteStateResult<()> {
+    #[cfg(test)]
+    let _writer_entry =
+        striatum_store::writer_entry_trace::enter("module_adapter::set_fusiform_catalog_withdrawn");
+    store.set_fusiform_catalog_withdrawn(withdrawn)
+}
+
 pub(crate) fn observe_unscored_reachable_models(
     store: &SqliteRouteStateStore,
     models: &[&str],

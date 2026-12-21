@@ -52,6 +52,7 @@ impl World {
                 FusiformCatalogCursor {
                     catalog_version: version,
                     resolved_at_ms: now,
+                    trust_id: None,
                 },
             )
         });
@@ -64,6 +65,7 @@ impl World {
                 FusiformCatalogCursor {
                     catalog_version: version + 1,
                     resolved_at_ms: now,
+                    trust_id: None,
                 },
                 &providers,
             )
@@ -107,6 +109,7 @@ impl World {
                 FusiformCatalogCursor {
                     catalog_version: version + 2,
                     resolved_at_ms: now,
+                    trust_id: None,
                 },
                 &mapped,
                 &retained,
@@ -117,6 +120,9 @@ impl World {
                 now
             );
             Ok(())
+        });
+        self.adapter("catalogue/withdrawal mark", |store| {
+            writer::set_fusiform_catalog_withdrawn(store, nonce % 2 == 0)
         });
         let roster = PersistedVaultRoster {
             view: format!("whole-writer-{nonce}"),

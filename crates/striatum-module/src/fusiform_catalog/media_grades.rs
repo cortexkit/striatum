@@ -49,6 +49,8 @@ pub(crate) fn inherit_calls<F: std::future::Future>(
 #[derive(serde::Deserialize)]
 struct Reply {
     grades: Vec<Row>,
+    #[serde(default)]
+    trust_id: Option<String>,
 }
 
 #[derive(serde::Deserialize)]
@@ -77,7 +79,10 @@ fn decode(bytes: &[u8]) -> Result<LocalGrades, FusiformCatalogError> {
     }
     let reply: Reply = serde_json::from_value(super::unwrap_tool_result(bytes)?)
         .map_err(FusiformCatalogError::Json)?;
-    let mut result = LocalGrades::default();
+    let mut result = LocalGrades {
+        trust_id: reply.trust_id,
+        ..Default::default()
+    };
     for row in reply.grades {
         if !is_person_grade_source(&row.graded_by)
             || !KINDS.contains(&row.kind.as_str())
@@ -125,18 +130,27 @@ pub(super) async fn refresh_snapshot<C: CatalogWire>(
 ) -> Result<Arc<CatalogSnapshot>, FusiformCatalogError> {
     let mut snapshot = client.catalog_get().await?;
     let previous = client.credentials().and_then(|credentials| {
-        credentials
-            .lock()
-            .ok()?
-            .catalog_snapshot
-            .as_ref()
-            .map(|snapshot| {
+        let credentials = credentials.lock().ok()?;
+        let trust = Arc::clone(&credentials.catalog_trust);
+        Some((trust, credentials.catalog_snapshot.clone()?))
+    });
+    let previous = match previous {
+        Some((trust, previous)) => {
+            let ids = [&previous, &snapshot].map(|catalog| catalog.trust_id().map(str::to_owned));
+            // Grades are kept when a read fails, but not from a catalog whose
+            // trust has changed since.
+            let changed = trust
+                .blocking(move |trust| trust.changed(ids[0].as_deref(), ids[1].as_deref()))
+                .await;
+            (!changed).then(|| {
                 (
-                    snapshot.cursor.catalog_version,
-                    snapshot.local_grades.clone(),
+                    previous.cursor.catalog_version,
+                    previous.local_grades.clone(),
                 )
             })
-    });
+        }
+        None => None,
+    };
     let unsupported_this_version = previous.as_ref().is_some_and(|(version, grades)| {
         *version == snapshot.cursor.catalog_version && grades.unsupported_prefix
     });
@@ -144,7 +158,7 @@ pub(super) async fn refresh_snapshot<C: CatalogWire>(
     let grades = if unsupported_this_version {
         previous
     } else {
-        refresh(client, previous).await
+        refresh(client, previous, snapshot.trust_id()).await?
     };
     // Publish catalog rows and caller-local grades together so selection never
     // has to fetch grades or combine separately updated caches.
@@ -152,8 +166,17 @@ pub(super) async fn refresh_snapshot<C: CatalogWire>(
     Ok(snapshot)
 }
 
-async fn refresh<C: CatalogWire>(client: &mut C, mut previous: LocalGrades) -> LocalGrades {
-    match client.local_grades().await {
+async fn refresh<C: CatalogWire>(
+    client: &mut C,
+    mut previous: LocalGrades,
+    trust_id: Option<&str>,
+) -> Result<LocalGrades, FusiformCatalogError> {
+    Ok(match client.local_grades().await {
+        // A refusal of the prefix carries no id, and no grades to mix in.
+        Ok(grades) if !grades.unsupported_prefix && grades.trust_id.as_deref() != trust_id => {
+            return Err(super::mixed_trust());
+        }
+        Err(reason) if reason.is_withdrawn() => return Err(reason),
         Ok(grades) => {
             if grades.unsupported_prefix {
                 UNSUPPORTED_WARNING.call_once(|| eprintln!("[striatum] Fusiform quality.grades does not accept prefix; caller-local grades are unknown"));
@@ -166,7 +189,7 @@ async fn refresh<C: CatalogWire>(client: &mut C, mut previous: LocalGrades) -> L
             previous.retry_at = Some(Instant::now() + RETRY_AFTER);
             previous
         }
-    }
+    })
 }
 
 pub(super) async fn retry_if_due<C: CatalogWire>(
@@ -191,7 +214,7 @@ pub(super) async fn retry_if_due<C: CatalogWire>(
     let Some(snapshot) = snapshot else {
         return Ok(());
     };
-    let grades = refresh(client, snapshot.local_grades.clone()).await;
+    let grades = refresh(client, snapshot.local_grades.clone(), snapshot.trust_id()).await?;
     let mut updated = (*snapshot).clone();
     updated.local_grades = grades;
     let mut credentials = credentials
@@ -212,6 +235,7 @@ pub(super) async fn retry_if_due<C: CatalogWire>(
 pub(super) struct LocalGrades {
     values: BTreeMap<String, MediaGrade>,
     unsupported_prefix: bool,
+    trust_id: Option<String>,
     pub(super) retry_at: Option<Instant>,
 }
 

@@ -160,6 +160,7 @@ async fn paged_three_pages_apply_together_with_retired_models_and_auth_policies(
         Some(FusiformCatalogCursor {
             catalog_version: 7,
             resolved_at_ms: 700,
+            trust_id: None,
         })
     );
     let cached = credentials
@@ -258,7 +259,8 @@ async fn paged_catalog_changed_discards_partial_pages_and_restarts_from_page_one
             snapshot.cursor,
             FusiformCatalogCursor {
                 catalog_version: 2,
-                resolved_at_ms: 200
+                resolved_at_ms: 200,
+                trust_id: None,
             }
         );
         assert_eq!(
@@ -290,7 +292,7 @@ async fn paged_restart_limit_preserves_the_previous_store_and_cached_snapshot() 
         .unwrap();
     let initial = decode_catalog_get(&serde_json::to_vec(&paged_payload(0, 10, "alpha", None)).unwrap()).unwrap();
     store
-        .apply_fusiform_catalog(&initial.facts, initial.cursor)
+        .apply_fusiform_catalog(&initial.facts, initial.cursor.clone())
         .unwrap();
     let credentials = Arc::new(Mutex::new(
         crate::broca_credentials::BrocaCredentials::default(),
@@ -326,7 +328,7 @@ async fn paged_restart_limit_preserves_the_previous_store_and_cached_snapshot() 
     paged_finish(peer, 8).await;
     assert_eq!(
         store.fusiform_catalog_cursor().unwrap(),
-        Some(initial.cursor)
+        Some(initial.cursor.clone())
     );
     let row = store
         .get_catalog_facts()

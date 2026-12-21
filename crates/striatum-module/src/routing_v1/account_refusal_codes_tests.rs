@@ -47,6 +47,7 @@ fn restore_loaded_catalog(harness: &Harness) {
             striatum_store::FusiformCatalogCursor {
                 catalog_version: 0,
                 resolved_at_ms: NOW as i64,
+                trust_id: None,
             },
         )
         .unwrap();

@@ -101,6 +101,7 @@ fn harness(specs: &[(&str, bool, bool, u64)]) -> Arc<Harness> {
             FusiformCatalogCursor {
                 catalog_version: 1,
                 resolved_at_ms: 1,
+                trust_id: None,
             },
         )
         .unwrap();

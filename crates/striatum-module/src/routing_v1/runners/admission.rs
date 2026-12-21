@@ -227,12 +227,11 @@ async fn refresh_account_inputs(credentials: &crate::SharedBrocaCredentials) {
                         if let Some(prices) = crate::subscription_economics::fetch_plan_prices(
                             &path,
                             path.parent().unwrap_or(Path::new(".")),
+                            &credentials,
                         )
                         .await
                         {
-                            if let Ok(mut credentials) = credentials.lock() {
-                                credentials.publish_plan_prices(&prices);
-                            }
+                            crate::catalog_trust::publish_plan_prices(&credentials, &prices).await;
                         }
                     }
                 };

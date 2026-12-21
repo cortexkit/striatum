@@ -69,6 +69,9 @@ pub(super) fn status(bytes: &[u8]) -> Result<CatalogStatusReply, FusiformCatalog
     let (_, fields) = payload(bytes)?;
     Ok(CatalogStatusReply {
         catalog_version: field(&fields, "catalog_version")?,
+        trust: fields
+            .get("trust")
+            .map(|raw| crate::catalog_trust::Trust::decode(raw.get().as_bytes())),
     })
 }
 
@@ -77,6 +80,7 @@ pub(super) struct CatalogPage {
     source: Option<String>,
     catalog_version: i64,
     resolved_at_ms: i64,
+    pub(super) trust_id: Option<String>,
     models: ModelRows,
     pub(super) next_page_token: Option<String>,
     curated: Vec<CatalogCuratedModel>,
@@ -235,6 +239,7 @@ impl CatalogPage {
         };
         let catalog_version = field(&fields, "catalog_version")?;
         let resolved_at_ms = field(&fields, "resolved_at_ms")?;
+        let trust_id = optional(&fields, "trust_id")?;
         let curated = optional(&fields, "curated")?;
         let login_methods = optional(&fields, "login_methods")?;
         let quality_scores = optional(&fields, "quality_scores")?;
@@ -250,6 +255,7 @@ impl CatalogPage {
             source,
             catalog_version,
             resolved_at_ms,
+            trust_id,
             models,
             next_page_token,
             curated,
@@ -318,6 +324,7 @@ impl CatalogPage {
             cursor: FusiformCatalogCursor {
                 catalog_version: self.catalog_version,
                 resolved_at_ms: self.resolved_at_ms,
+                trust_id: self.trust_id,
             },
             facts: Vec::with_capacity(self.models.0.len()),
             model_index: std::collections::HashMap::with_capacity(self.models.0.len()),

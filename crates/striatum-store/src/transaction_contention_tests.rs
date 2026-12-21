@@ -287,9 +287,11 @@ fn incremental_fusiform_catalog_waits_for_the_writer() {
     let cursor = FusiformCatalogCursor {
         catalog_version: 123,
         resolved_at_ms: now_ms(),
+        trust_id: None,
     };
+    let applied = cursor.clone();
     let store = assert_writer_waits(store, &scratch.path().join("store.db"), move |store| {
-        store.apply_fusiform_catalog(&[], cursor)
+        store.apply_fusiform_catalog(&[], applied)
     });
     assert_eq!(store.fusiform_catalog_cursor().unwrap(), Some(cursor));
 }

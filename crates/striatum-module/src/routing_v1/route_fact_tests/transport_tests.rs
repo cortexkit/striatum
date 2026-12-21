@@ -10,6 +10,7 @@ async fn fact_catalog_new_versions_coalesce_and_old_versions_do_not_refresh() {
             striatum_store::FusiformCatalogCursor {
                 catalog_version: 5,
                 resolved_at_ms: NOW as i64,
+                trust_id: None,
             },
         )
         .unwrap();
