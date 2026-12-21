@@ -1,0 +1,86 @@
+{
+  "reply": {
+    "result": {
+      "models": [
+        {
+          "billing": "per_token",
+          "choices": [
+            {
+              "value": "example-provider/model-a"
+            },
+            {
+              "value": "example-provider/model-a:high",
+              "variant": "high"
+            },
+            {
+              "value": "example-provider/model-a:none",
+              "variant": "none"
+            }
+          ],
+          "model": "model-a",
+          "provider": "example-provider"
+        },
+        {
+          "billing": "per_token",
+          "choices": [
+            {
+              "value": "example-provider/model-b"
+            },
+            {
+              "value": "example-provider/model-b:high",
+              "variant": "high"
+            },
+            {
+              "value": "example-provider/model-b:none",
+              "variant": "none"
+            }
+          ],
+          "model": "model-b",
+          "provider": "example-provider"
+        },
+        {
+          "billing": "subscription",
+          "choices": [
+            {
+              "value": "example-subscription/model-c"
+            },
+            {
+              "value": "example-subscription/model-c:high",
+              "variant": "high"
+            },
+            {
+              "value": "example-subscription/model-c:none",
+              "variant": "none"
+            }
+          ],
+          "model": "model-c",
+          "provider": "example-subscription"
+        },
+        {
+          "billing": "subscription",
+          "choices": [
+            {
+              "value": "example-subscription/model-d"
+            },
+            {
+              "value": "example-subscription/model-d:high",
+              "variant": "high"
+            },
+            {
+              "value": "example-subscription/model-d:none",
+              "variant": "none"
+            }
+          ],
+          "model": "model-d",
+          "provider": "example-subscription"
+        }
+      ]
+    }
+  },
+  "request": {
+    "method": "route.ladder_choices",
+    "params": {
+      "consumer": "example_summary"
+    }
+  }
+}
