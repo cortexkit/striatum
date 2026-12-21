@@ -805,3 +805,13 @@ synthetic.
 | --- | --- |
 | `insula-unmetered-pools-v1/usage-get-unmetered.json` | `9532d1065af56ffba2d61f7c1b81da4914dc888200d25caebd8f69182e947d0d` |
 | `insula-unmetered-pools-v1/usage-get-unknown-charge.json` | `4f93164c5714ac1c521f8c6978ee50e5cdaaa5e84c856990bea0695551cef07b` |
+
+## Fusiform Fireworks service-level twins
+
+`fireworks-1221.json` copies the supplied two-case `catalog.get` capture from
+Fusiform commit `eb345ed5` byte for byte. It records the DeepSeek Flash 1214
+base model, with the rates for each mode, and its standalone Spot twin.
+
+| Imported path | SHA-256 |
+| --- | --- |
+| `fireworks-1221.json` | `37470b88877755cff8a30a49437e33f132417aa598f4a56b106f300c7dab3e08` |

@@ -3203,6 +3203,71 @@ fn fusiform_catalog_keys_on_provider_and_model_never_bare_model_id() {
 }
 
 #[test]
+fn catalog_service_level_twins_survive_store_reopen() {
+    use striatum_core::model_facts::{SpeedTwin, SpeedTwinMode};
+
+    let rig = Rig::new("catalog-service-level-twins");
+    let base = FusiformFactUpdate {
+        provider_id: "fixture-provider".into(),
+        model_id: "nested/models/base".into(),
+        present: true,
+        auth_methods: None,
+        login_methods_documented: false,
+        context_window: None,
+        max_output_tokens: None,
+        cost_tier: None,
+        cost_per_mtok_out: None,
+        input_rate: None,
+        cache_read_rate: None,
+        cache_write_rate: None,
+        reasoning_rate: None,
+        supports_vision: None,
+        supports_tool_use: None,
+        reasoning_efforts: None,
+        catalog_efforts: None,
+        canonical_id: None,
+        upstream_status: None,
+        model_type: None,
+        model_kind: None,
+        mode_of: None,
+        lineage: None,
+    };
+    let modes = ["priority", "flex", "spot"];
+    let updates: Vec<_> = std::iter::once(base.clone())
+        .chain(modes.map(|mode| FusiformFactUpdate {
+            model_id: format!("nested/routers/base-{mode}"),
+            mode_of: Some(SpeedTwin {
+                mode: SpeedTwinMode::parse(mode).expect("catalog twin mode"),
+                model_id: base.model_id.clone(),
+            }),
+            ..base.clone()
+        }))
+        .collect();
+    rig.open()
+        .apply_fusiform_catalog_for_providers(
+            &updates,
+            FusiformCatalogCursor {
+                catalog_version: 1,
+                resolved_at_ms: 100,
+            },
+            &[base.provider_id.clone()].into(),
+        )
+        .unwrap();
+
+    let rows = rig.open().get_catalog_facts().unwrap();
+    for mode in modes {
+        let model = format!("nested/routers/base-{mode}");
+        let twin = rows
+            .iter()
+            .find(|row| row.fact.provider_id == base.provider_id && row.fact.model_id == model)
+            .and_then(|row| row.fact.mode_of.as_ref())
+            .expect("stored service-level twin");
+        assert_eq!(twin.model_id, base.model_id);
+        assert_eq!(twin.mode.as_str(), mode);
+    }
+}
+
+#[test]
 fn fusiform_first_sight_rows_are_minted_only_under_operator_known_providers() {
     // Live catalog: ~7,500 models across ~200 providers. A first-sight row exists
     // only under a provider that already has any fact row; the rest are not stored.

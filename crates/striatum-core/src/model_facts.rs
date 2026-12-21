@@ -310,6 +310,9 @@ impl FamilySource {
 pub enum SpeedTwinMode {
     Fast,
     Ultrafast,
+    Priority,
+    Flex,
+    Spot,
 }
 
 impl SpeedTwinMode {
@@ -317,6 +320,9 @@ impl SpeedTwinMode {
         match mode {
             "fast" => Some(Self::Fast),
             "ultrafast" => Some(Self::Ultrafast),
+            "priority" => Some(Self::Priority),
+            "flex" => Some(Self::Flex),
+            "spot" => Some(Self::Spot),
             _ => None,
         }
     }
@@ -325,6 +331,9 @@ impl SpeedTwinMode {
         match self {
             Self::Fast => "fast",
             Self::Ultrafast => "ultrafast",
+            Self::Priority => "priority",
+            Self::Flex => "flex",
+            Self::Spot => "spot",
         }
     }
 }

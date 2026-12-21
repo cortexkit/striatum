@@ -44,6 +44,8 @@ mod decode;
 mod document_budget_tests;
 pub(crate) mod efforts;
 #[cfg(test)]
+pub(crate) mod fireworks_service_levels_tests;
+#[cfg(test)]
 pub(crate) mod media_batch2_tests;
 mod media_grades;
 #[cfg(test)]
