@@ -342,3 +342,84 @@ fn decision_models_are_only_offered_to_the_dedicated_classifier_consumer() {
         }]})
     );
 }
+
+#[test]
+fn borrowed_alias_requires_the_same_credential_membership_as_selection() {
+    use cortexkit_claustrum_client::{ChargeBasis, ListedCredentialCondition};
+
+    const ALIAS: &str = "fixture-alias";
+    for explicit_mapping in [false, true] {
+        let established = ListedCredential {
+            serves: vec![METERED.into()],
+            condition: Some(ListedCredentialCondition {
+                reason: "needs_reauth".into(),
+                since_ms: now_ms(),
+            }),
+            ..credential(ALIAS, "apikey")
+        };
+        let usable = ListedCredential {
+            id: "second-key".into(),
+            provider_ids: explicit_mapping.then(|| ALIAS.into()).into_iter().collect(),
+            charge_basis: ChargeBasis::SubscriptionIncluded,
+            ..credential(ALIAS, "apikey")
+        };
+        let mut fixture = Fixture::new(
+            json!({(format!("{METERED}/chat")):chat(&[])}),
+            vec![established, usable],
+        );
+        fixture.serves(
+            VAULT_RUNNER,
+            true,
+            json!([{"provider":ALIAS,"models":"all"}]),
+        );
+        let config = fixture.config(json!({
+            "runners":[{"module":VAULT_RUNNER}],
+            "providers":{(ALIAS):{"subscription":true}}
+        }));
+
+        let catalog = fixture.store.get_selection_catalog().unwrap();
+        assert!(!catalog.providers.contains(ALIAS));
+        let (facts, _) = picker_facts(&catalog.facts, &fixture.credentials);
+        let fact = facts.iter().find(|fact| fact.provider_id == ALIAS).unwrap();
+        let credentials = Arc::new(Mutex::new(fixture.credentials.clone()));
+        let production = account_selection::class_context::ClassContext::read_with_catalog(
+            &fixture.store,
+            &credentials,
+            Arc::clone(&config),
+            None,
+            catalog.facts.clone(),
+            &catalog,
+            now_ms() as i64,
+        )
+        .unwrap();
+        let class = production.class(fact, false);
+        assert!(!class.subscription);
+        let usable_ids: Vec<_> = class
+            .rows
+            .iter()
+            .filter(|row| row.condition.is_none())
+            .map(|row| row.id.as_str())
+            .collect();
+        assert_eq!(
+            usable_ids,
+            if explicit_mapping {
+                vec!["second-key"]
+            } else {
+                vec![]
+            }
+        );
+
+        let choices = fixture.choices(&config, TASK);
+        if explicit_mapping {
+            assert_eq!(
+                choices,
+                json!({"models":[{
+                    "provider":ALIAS, "model":"chat", "billing":"per_token",
+                    "choices":[{"value":format!("{ALIAS}/chat")}]
+                }]})
+            );
+        } else {
+            assert_eq!(choices, json!({"models":[]}));
+        }
+    }
+}
