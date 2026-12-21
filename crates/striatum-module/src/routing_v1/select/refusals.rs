@@ -140,10 +140,9 @@ pub(super) fn refused_pin_reason(refusal: &Refusal) -> String {
         .map_or_else(|| refusal.code.as_str().to_owned(), str::to_owned)
 }
 
-/// The scorer's failure as a v1 `no_route`. Retry timing is independent of the
-/// reason: even a quality refusal can have an adequate route behind a timed block.
-pub(super) fn no_route_refusal(no_route: &NoRouteError, now: f64) -> Refusal {
-    let reason = match no_route.reason {
+/// Why a scorer failure leaves a request without a route, in the contract's terms.
+pub(super) fn no_route_reason(no_route: &NoRouteError) -> NoRouteReason {
+    match no_route.reason {
         RouteFailureReason::ConcurrencyFull => NoRouteReason::ConcurrencyFull,
         RouteFailureReason::NoAvailableModel
             if no_route
@@ -160,7 +159,13 @@ pub(super) fn no_route_refusal(no_route: &NoRouteError, now: f64) -> Refusal {
         RouteFailureReason::NoAdequateRoute
         | RouteFailureReason::AllRoutesInadequate
         | RouteFailureReason::InvalidRequirements => NoRouteReason::AllInadequate,
-    };
+    }
+}
+
+/// The scorer's failure as a v1 `no_route`. Retry timing is independent of the
+/// reason: even a quality refusal can have an adequate route behind a timed block.
+pub(super) fn no_route_refusal(no_route: &NoRouteError, now: f64) -> Refusal {
+    let reason = no_route_reason(no_route);
     let mut reset = no_route
         .earliest_reset
         .filter(|reset| *reset > now)

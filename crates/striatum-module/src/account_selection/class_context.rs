@@ -5,7 +5,7 @@ use super::*;
 
 mod credit_expiry;
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct LoginConditions {
     reasons: BTreeSet<String>,
     credential_ids: BTreeSet<String>,

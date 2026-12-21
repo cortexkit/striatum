@@ -280,6 +280,8 @@ pub(super) async fn what_if_with_profile_lookup(
     // Retain repairs in a private account-state copy for the whole sweep.
     // Never publish preview classification or healing into the live state.
     let accounts = crate::account_selection::Sweep::capture(deps.store).map_err(store_refusal)?;
+    #[cfg(test)]
+    let captured = accounts.fork();
     let mut inputs =
         select::RequestInputs::read_with_config(&deps, live.clone(), operator.clone())?;
     inputs.efforts.workloads = params.workloads.unwrap_or_default();
@@ -313,6 +315,7 @@ pub(super) async fn what_if_with_profile_lookup(
             eq: params.eq,
             evidence: Mutex::new(Default::default()),
             effort_diagnostics: Mutex::new(Default::default()),
+            task: None,
         };
         let result = select::evaluate(&request, caller, &deps, &view, profile_lookup).await;
         let evidence = view.evidence.into_inner().unwrap();
@@ -369,6 +372,28 @@ pub(super) async fn what_if_with_profile_lookup(
         results.push(row);
         accounts.after_evaluation(deps.routing_config_path, false, results.len());
     }
+    // The settings page promises these picks from the task preview, so every
+    // sweep a test runs also checks that the two agree.
+    #[cfg(test)]
+    super::task_preview_tests::assert_agrees(
+        super::task_preview::TaskRequest {
+            consumer: &params.consumer,
+            live: live.clone(),
+            operator: operator.clone(),
+            accounts: &captured,
+            inputs: &inputs,
+            runner: params.runner.as_deref(),
+            points: &[],
+            out_of_quota: &Default::default(),
+            cost_at: None,
+        },
+        params.eq,
+        &results,
+        caller,
+        &deps,
+        profile_lookup,
+    )
+    .await;
     let mut result = json!({"consumer": params.consumer, "results": results, "snapshot_ms": snapshot_ms,
             "anchor_version": live.scoring_anchor_version(), "concurrency":concurrency.report()});
     if let Some(title) = title {

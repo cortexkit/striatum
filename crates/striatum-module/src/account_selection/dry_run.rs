@@ -32,6 +32,93 @@ impl Sweep {
         })
     }
 
+    /// Another private copy at this copy's present state.
+    pub(crate) fn fork(&self) -> Self {
+        Self {
+            initial: self.initial.clone(),
+            state: Mutex::new(self.state.lock().unwrap().clone()),
+            #[cfg(test)]
+            oracle: self.oracle.clone(),
+        }
+    }
+
+    /// Block every account that could serve one of `providers` now, with the
+    /// record a confirmed usage limit leaves. An account that is already blocked
+    /// keeps its own record and reset, so a provider that is really out of
+    /// quota is judged as it is. The assumed limits name no reset, because
+    /// nothing reported one.
+    pub(crate) fn exhaust(
+        &self,
+        store: &SqliteRouteStateStore,
+        credentials: &crate::broca_credentials::SharedBrocaCredentials,
+        config: &Arc<crate::config_overrides::LiveConfig>,
+        catalog: &striatum_store::CatalogFactsSnapshot,
+        providers: &BTreeSet<String>,
+    ) -> Result<(), String> {
+        let now = crate::account_selection::now_ms();
+        let context = ClassContext::read_for_sweep(
+            store,
+            credentials,
+            config.clone(),
+            crate::ACCOUNT_QUOTA.get(),
+            catalog.facts.to_vec(),
+            catalog,
+            now,
+            Some(self),
+        )?;
+        let mut accounts = BTreeSet::new();
+        for fact in &context.facts {
+            if !providers.contains(&fact.provider_id) {
+                continue;
+            }
+            for priced in [false, true] {
+                accounts.extend(
+                    context
+                        .select_eligible_accounts(&fact.provider_id, &fact.model_id, priced)
+                        .into_iter()
+                        .map(|account| (fact.provider_id.clone(), account)),
+                );
+            }
+        }
+        for (provider, account_id) in accounts {
+            let fence = Fence {
+                account_id: account_id.clone(),
+                pool: None,
+                recovery_set: Vec::new(),
+                observed_at_ms: now,
+                reset: ResetTime::Missing,
+                retry_hint_ms: None,
+                source: striatum_core::accounts::ConfirmationSource::BrocaAccountLimit,
+            };
+            let evidence = striatum_store::AccountFenceRow {
+                fence_id: serde_json::json!(["assumed-exhaustion", provider, account_id])
+                    .to_string(),
+                provider,
+                account_id,
+                scope_json: "null".into(),
+                fence_json: serde_json::to_string(&fence).map_err(|error| error.to_string())?,
+                source: "assumed".into(),
+                observed_at: now,
+                principal: "routing".into(),
+                admission_id: None,
+                observation_id: None,
+                created_at: now,
+                cleared_at: None,
+                cleared_reason: None,
+            };
+            self.repair(
+                DryRunRepair::InsertFence(striatum_store::AccountPoolFenceRow {
+                    evidence,
+                    pool_key: None,
+                    recovery_set: Vec::new(),
+                }),
+                now,
+            )
+            .map_err(|error| error.to_string())?;
+        }
+        Ok(())
+    }
+
     pub(crate) fn published(&self) -> Published<'_> {
         #[cfg(test)]
         if let Some(oracle) = &self.oracle {
@@ -309,6 +396,12 @@ impl Sweep {
             .unwrap()
             .push((path.to_owned(), Box::new(hook)));
         HookGuard(path.to_owned())
+    }
+
+    /// Whether a test changes state between the evaluations of its sweeps.
+    #[cfg(test)]
+    pub(crate) fn hooked(path: &std::path::Path) -> bool {
+        HOOKS.lock().unwrap().iter().any(|(key, _)| key == path)
     }
 
     pub(crate) fn after_evaluation(&self, path: &std::path::Path, panel: bool, point: usize) {

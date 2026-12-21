@@ -197,10 +197,6 @@ impl<'a> RoutePreview<'a> {
         &self.rejected
     }
 
-    pub fn rejected_mut(&mut self) -> &mut Vec<RejectedRoute> {
-        &mut self.rejected
-    }
-
     /// Hold the profiles a lookup returned for one iq. Lookups that return the
     /// same profiles, as within one iq bucket, share a set and its prices.
     pub fn hold_profiles(

@@ -32,7 +32,7 @@ pub(crate) struct SelectionPass<'a> {
     pub policy_memo: &'a crate::config_overrides::SelectionPolicyMemo,
 }
 
-impl<'a> SelectionPass<'a> {
+impl SelectionPass<'_> {
     pub fn routing_config(&self) -> RoutingConfig {
         let policy = self.operator_config.consumer_policy(
             if self.consumer.is_empty() {
@@ -54,7 +54,7 @@ impl<'a> SelectionPass<'a> {
         &self,
         available: &std::collections::HashSet<String>,
         snapshot: striatum_core::ModelRouteStateSnapshot,
-    ) -> SelectModelRouteInput<'a> {
+    ) -> SelectModelRouteInput<'static> {
         self.input_with_policy(available, snapshot, false)
     }
 
@@ -63,7 +63,7 @@ impl<'a> SelectionPass<'a> {
         available: &std::collections::HashSet<String>,
         snapshot: striatum_core::ModelRouteStateSnapshot,
         pinned: bool,
-    ) -> SelectModelRouteInput<'a> {
+    ) -> SelectModelRouteInput<'static> {
         let subscription_keys = self.subscription_keys.clone();
         let priced_per_token = self.priced_per_token;
         // The grouped global view is materialized from pin_only rules. For an
