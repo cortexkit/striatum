@@ -439,6 +439,7 @@ mod dry_run;
 pub(crate) use dry_run::Sweep;
 
 pub(crate) mod class_context;
+pub(crate) mod pool_block;
 use class_context::*;
 pub(crate) mod roster;
 use roster::*;

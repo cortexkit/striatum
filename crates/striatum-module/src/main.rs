@@ -960,6 +960,11 @@ pub(crate) fn served_operations() -> Vec<ManagementOperation> {
         },
         // Operations exclusive to the routing/v1 surface.
         ManagementOperation {
+            name: cortexkit_role_routing::ops::ROUTE_POOL_BLOCK.to_string(),
+            kind: ManagementOperationKind::Query,
+            description: Some("Check whether all accounts for a model have confirmed quota blocks".into()),
+        },
+        ManagementOperation {
             name: cortexkit_role_routing::ops::ROUTE_CONSUMER_MODELS.to_string(),
             kind: ManagementOperationKind::Query,
             description: Some("Stored model judgments for an admitted consumer".to_string()),
@@ -1132,6 +1137,7 @@ pub(crate) fn manifest(module_id: &str) -> ModuleManifest {
                 subc_protocol::scope::SCOPE_WORKDIR_CAPABILITY.to_string(),
                 subc_protocol::scope::FLOW_SCOPES_CAPABILITY.to_string(),
                 subc_protocol::peer::OPERATOR_APP_CAPABILITY.to_string(),
+                subc_protocol::peer::CALLER_ATTESTATION_CAPABILITY.to_string(),
                 subc_protocol::scope::SCOPE_ON_BEHALF_OF_CAPABILITY.to_string(),
                 subc_protocol::scope::WORKER_RUNS_CAPABILITY.to_string(),
                 subc_protocol::scope::AGENT_RUN_SCOPES_CAPABILITY.to_string(),

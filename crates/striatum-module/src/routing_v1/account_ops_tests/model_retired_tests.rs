@@ -569,6 +569,7 @@ async fn model_retired_clears_when_the_catalog_takes_over_deprecated_or_absent_r
             model_type: None,
             model_kind: None,
             mode_of: None,
+            named_only: false,
             lineage: None,
         };
         let apply = |update, version| {

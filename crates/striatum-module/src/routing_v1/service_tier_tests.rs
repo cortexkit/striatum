@@ -25,7 +25,9 @@ const NOW: u64 = 1_800_000_000_000;
 const MODEL: &str = "gpt-6.1-sol";
 const RUNNER: &str = "tier-runner";
 
+mod metered_level_tests;
 mod observation_tests;
+mod provider_level_tests;
 
 fn served() -> Value {
     serde_json::from_str(include_str!(
@@ -1163,6 +1165,7 @@ async fn service_tier_live_broca_without_fast_records_runner_fallback() {
         .runner_service_tiers
         .get_mut(RUNNER)
         .unwrap()
+        .legacy
         .get_mut("openai.chatgpt_responses")
         .unwrap()
         .levels

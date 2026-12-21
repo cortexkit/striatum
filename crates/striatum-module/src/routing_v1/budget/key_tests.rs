@@ -1,4 +1,4 @@
-use super::{continuation_budget_key, AdmissionError, Pass, Phase};
+use super::{continuation_budget_key, AdmissionError, Estimate, Pass, Phase};
 use serde_json::json;
 use std::sync::Arc;
 
@@ -39,7 +39,7 @@ fn a_paid_subscription_probe_needs_a_spending_verdict() {
             "fixture",
             None,
             |_| true,
-            || (None, 42, Default::default())
+            || (None, 42, Default::default(), None)
         )
         .is_ok());
     pass.note_paid_credits(true);
@@ -49,7 +49,7 @@ fn a_paid_subscription_probe_needs_a_spending_verdict() {
             "fixture",
             None,
             |_| true,
-            || (None, 42, Default::default())
+            || (None, 42, Default::default(), None)
         ),
         Err(AdmissionError::Budget)
     ));
@@ -57,4 +57,53 @@ fn a_paid_subscription_probe_needs_a_spending_verdict() {
         output.lock().unwrap().as_ref().unwrap().credential_id,
         "fixture-credential"
     );
+}
+
+#[test]
+fn a_changed_chosen_tier_cannot_commit_the_original_verdict() {
+    let output = Arc::default();
+    let pass = Pass {
+        decision_id: "fixture-decision".into(),
+        phase: Phase::Propose {
+            output: Arc::clone(&output),
+            admission_body: Arc::default(),
+            standing: None,
+            paid_credits: Arc::default(),
+        },
+    };
+    let mut result = json!({
+        "account":{"account_id":"fixture-account","credential_id":"fixture-credential","method":"apikey"},
+        "reason":{"decision_id":"fixture-decision"},
+        "service_tier_chosen":"fast"
+    });
+    assert!(matches!(
+        pass.check(
+            &result,
+            "same-input",
+            None,
+            |_| false,
+            || (None, 42, Default::default(), None)
+        ),
+        Err(AdmissionError::Budget)
+    ));
+    let proposal = output.lock().unwrap().take().unwrap();
+    let commit = Pass {
+        decision_id: pass.decision_id,
+        phase: Phase::Commit {
+            proposal,
+            hold: None,
+            estimate: Estimate {
+                rule: "fixture",
+                nanos: 1,
+            },
+            changed: Arc::default(),
+        },
+    };
+    let check = |result: &serde_json::Value| {
+        commit.check(result, "same-input", None, |_| false, || unreachable!())
+    };
+    assert!(check(&result).is_ok());
+    result["service_tier_chosen"] = json!("ultrafast");
+    assert!(matches!(check(&result), Err(AdmissionError::Budget)));
+    assert!(commit.rolled_back());
 }

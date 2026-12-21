@@ -1064,7 +1064,7 @@ pub(super) fn prepare_and_admit(
         ));
     }
     let keep_route_fenced = parsed.fork_of.is_none();
-    let (mut roster, route_fenced, class, selection, bound_tier) =
+    let (mut roster, mut route_fenced, class, selection, bound_tier) =
         match prepare_roster(&parsed, ctx, keep_route_fenced) {
             Ok(prepared) => prepared,
             Err(reply) => return Err(reply),
@@ -1108,7 +1108,15 @@ pub(super) fn prepare_and_admit(
         }
         Some(bound.tier)
     } else {
-        match prepare_service_tier(&mut parsed, ctx, &mut roster, class, None, &route_fenced) {
+        match prepare_service_tier(
+            &mut parsed,
+            ctx,
+            &mut roster,
+            class,
+            None,
+            &mut route_fenced,
+            false,
+        ) {
             Ok(tier) => tier,
             Err(reply) => return Err(reply),
         }
@@ -1337,6 +1345,7 @@ pub(super) fn budget_checked(
                 (*route)
                     .map(|(classes, fact)| classes.credentials.time_windows_for(fact))
                     .unwrap_or_default(),
+                (*route).map(|(classes, _)| &classes.credentials.billing_catalog),
             )
         },
     )?;

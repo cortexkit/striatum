@@ -49,6 +49,10 @@ pub type RouteTaskProfiles = HashMap<String, TaskProfile>;
 /// attempt skipped it". Both the producer and every consumer that maps rejection
 /// reasons use these constants, so renaming one cannot silently split the mapping.
 pub const REASON_EXCLUDED_BY_OPERATOR: &str = "excluded_by_operator";
+/// Rejection detail for a model the catalog marks with `model.variant_of`.
+/// It shares the reason code of settings that require a pin, but no setting
+/// causes it and none can lift it.
+pub const NAMED_ONLY_DETAIL: &str = "the catalog marks this model as an interruptible or regional variant, so it runs only when named";
 /// A route the CALLER excluded for this attempt: the route that just failed on a
 /// reroute, or a consult's `exclude_route_keys`.
 pub const REASON_EXCLUDED: &str = "excluded";
@@ -345,6 +349,14 @@ pub struct RejectedRoute {
     /// The refused credentials behind a `credential_unentitled` rejection.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub credential_ids: Vec<String>,
+}
+
+impl RejectedRoute {
+    /// Whether the catalog's variant mark, not a setting, refused this route.
+    pub fn is_named_only(&self) -> bool {
+        self.reason == REASON_EXCLUDED_BY_OPERATOR
+            && self.detail.as_deref() == Some(NAMED_ONLY_DETAIL)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, serde::Serialize)]
@@ -1052,6 +1064,17 @@ pub fn admit_routes_with_score_policy(
                 route_key: route.route_key,
                 reason: "unscored_awaiting_placement".to_string(),
                 detail: None,
+                credential_ids: Vec::new(),
+            });
+            continue;
+        }
+        // Refuse before the quality bar is computed: a model that can't be
+        // picked must not raise the bar for the models that can.
+        if fact.named_only && !config.admit_named_only {
+            rejected.push(RejectedRoute {
+                route_key: route.route_key,
+                reason: REASON_EXCLUDED_BY_OPERATOR.to_string(),
+                detail: Some(NAMED_ONLY_DETAIL.into()),
                 credential_ids: Vec::new(),
             });
             continue;
@@ -3826,6 +3849,7 @@ mod abundance_tests {
             model_type: None,
             model_kind: None,
             mode_of: None,
+            named_only: false,
         }
     }
 

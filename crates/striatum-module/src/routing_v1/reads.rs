@@ -61,13 +61,14 @@ pub(super) fn consumer_models(
         let mut entry = ConsumerModel::new(
             &provider,
             &model,
-            !config.route_allowed_on_plane(
-                &request.consumer,
-                &model_key,
-                false,
-                fact.billing_plane.as_ref(),
-                key_covered,
-            ),
+            fact.named_only
+                || !config.route_allowed_on_plane(
+                    &request.consumer,
+                    &model_key,
+                    false,
+                    fact.billing_plane.as_ref(),
+                    key_covered,
+                ),
         );
         entry.elo = fact.scores.elo.is_finite().then_some(fact.scores.elo);
         entry.eq = fact.scores.eq.is_finite().then_some(fact.scores.eq);

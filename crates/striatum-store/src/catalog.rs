@@ -92,13 +92,15 @@ struct CatalogFingerprintRow {
     model_kind: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     mode_of: Option<SpeedTwin>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    named_only: bool,
 }
 
 /// BLAKE3 over every routing-read `model_facts` column: route/capacity identity,
 /// provider/model/variant, family, Elo/EQ/speed, context and output limits, price
 /// data, vision/tool capability flags, allowed login methods, published
 /// reasoning efforts, canonical model identity (it decides which score a route
-/// borrows), upstream status, model type, specialist kind, speed twins, prompt defaults,
+/// borrows), upstream status, model type, specialist kind, speed twins, variant marks, prompt defaults,
 /// confidence, speed multiplier, and exclusion, plus Fusiform operator grades.
 /// Adding a routing-read column
 /// without extending this row is the defect this hash exists to catch. Query ordering—not insertion ordering—is the
@@ -120,7 +122,7 @@ fn calculate_catalog_fingerprint(connection: &Connection) -> rusqlite::Result<St
                 supports_vision, supports_tool_use, prompt_defaults_json, confidence,
                 speed_multiplier, excluded, fusiform_present, auth_methods_json,
                 reasoning_efforts_json, canonical_id, upstream_status, model_type, model_kind,
-                login_methods_documented, mode_of_mode, mode_of_model_id
+                login_methods_documented, mode_of_mode, mode_of_model_id, named_only
          FROM model_facts
          ORDER BY route_key",
     )?;
@@ -159,6 +161,7 @@ fn calculate_catalog_fingerprint(connection: &Connection) -> rusqlite::Result<St
             model_type: row.get(26)?,
             model_kind: row.get(27)?,
             mode_of: row_mode_of(row)?,
+            named_only: row.get("named_only")?,
         })
     })?;
     let rows = rows.collect::<rusqlite::Result<Vec<_>>>()?;
@@ -413,6 +416,7 @@ pub(super) fn row_to_fact(row: &Row<'_>) -> rusqlite::Result<ModelFact> {
         model_type: row.get("model_type")?,
         model_kind: row.get("model_kind")?,
         mode_of: row_mode_of(row)?,
+        named_only: row.get("named_only")?,
     })
 }
 
@@ -1293,7 +1297,7 @@ impl crate::AccountTx<'_> {
                                cost_per_mtok_out_source, supports_vision_source,
                                supports_tool_use_source, auth_methods_json,
                                reasoning_efforts_json, canonical_id, upstream_status, model_type, model_kind,
-                               login_methods_documented, mode_of_mode, mode_of_model_id
+                               login_methods_documented, mode_of_mode, mode_of_model_id, named_only
                              ) VALUES (
                                ?1, ?1, ?2, ?3, NULL, NULL, ?4, ?5, ?6, ?7,
                                ?8, ?9, ?10, ?11, ?12, ?13, ?14, NULL, 'unknown',
@@ -1301,7 +1305,7 @@ impl crate::AccountTx<'_> {
                                 NULL, 0, 'unscored', ?15,
                                'fusiform', ?16, ?17,
                                'fusiform', 'fusiform', 'fusiform', 'fusiform',
-                                'fusiform', 'fusiform', ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26
+                                'fusiform', 'fusiform', ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27
                              )",
                             params![
                                 route_key,
@@ -1330,6 +1334,7 @@ impl crate::AccountTx<'_> {
                                 fact.login_methods_documented,
                                 mode_of_mode,
                                 mode_of_model_id,
+                                fact.named_only,
                             ],
                         )?;
                         stored_models
@@ -1380,7 +1385,7 @@ impl crate::AccountTx<'_> {
                                auth_methods_json = ?16, reasoning_efforts_json = ?17,
                                canonical_id = ?18, upstream_status = ?19,
                                model_type = ?20, model_kind = ?21, login_methods_documented = ?22,
-                               mode_of_mode = ?23, mode_of_model_id = ?24
+                               mode_of_mode = ?23, mode_of_model_id = ?24, named_only = ?25
                              WHERE provider_id = ?14 AND model_id = ?15",
                             params![
                                 fact.context_window,
@@ -1407,6 +1412,7 @@ impl crate::AccountTx<'_> {
                                 fact.login_methods_documented,
                                 mode_of_mode,
                                 mode_of_model_id,
+                                fact.named_only,
                             ],
                         )?;
                     }
@@ -1476,13 +1482,13 @@ impl crate::AccountTx<'_> {
                  ).optional()?;
                  let family = lineage.as_ref().unwrap_or(&fact.family);
                  let classification = tx.query_row(
-                     "SELECT model_type, model_kind, mode_of_mode, mode_of_model_id FROM model_facts
+                     "SELECT model_type, model_kind, mode_of_mode, mode_of_model_id, named_only FROM model_facts
                       WHERE provider_id = ?1 AND model_id = ?2 ORDER BY route_key LIMIT 1",
                      params![fact.provider_id, fact.model_id],
-                     |row| Ok((row.get::<_, Option<String>>(0)?, row.get::<_, Option<String>>(1)?, row_mode_of(row)?)),
+                     |row| Ok((row.get::<_, Option<String>>(0)?, row.get::<_, Option<String>>(1)?, row_mode_of(row)?, row.get::<_, bool>(4)?)),
                  ).optional()?;
-                 let (model_type, model_kind, mode_of) = classification.unwrap_or_else(||
-                     (fact.model_type.clone(), fact.model_kind.clone(), fact.mode_of.clone()));
+                 let (model_type, model_kind, mode_of, named_only) = classification.unwrap_or_else(||
+                     (fact.model_type.clone(), fact.model_kind.clone(), fact.mode_of.clone(), fact.named_only));
                  let (mode_of_mode, mode_of_model_id) = mode_of_columns(mode_of.as_ref());
                  // Catalog identity, classifications and login restrictions belong
                  // to the served model. Score edits and new reasoning variants
@@ -1494,7 +1500,7 @@ impl crate::AccountTx<'_> {
                          input_rate, cache_read_rate, cache_write_rate, reasoning_rate,
                          supports_vision, supports_tool_use, prompt_defaults_json, confidence, notes, speed_multiplier,
                            source, updated_at, auth_methods_json, login_methods_documented,
-                          canonical_id, upstream_status, model_type, model_kind, mode_of_mode, mode_of_model_id
+                          canonical_id, upstream_status, model_type, model_kind, mode_of_mode, mode_of_model_id, named_only
                           ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,
                            (SELECT auth_methods_json FROM model_facts
                             WHERE provider_id = ?3 AND model_id = ?4 ORDER BY route_key LIMIT 1),
@@ -1504,7 +1510,7 @@ impl crate::AccountTx<'_> {
                             WHERE provider_id = ?3 AND model_id = ?4 ORDER BY route_key LIMIT 1),
                             (SELECT upstream_status FROM model_facts
                              WHERE provider_id = ?3 AND model_id = ?4 ORDER BY route_key LIMIT 1),
-                             ?25, ?26, ?27, ?28)
+                             ?25, ?26, ?27, ?28, ?29)
                       ON CONFLICT(route_key) DO UPDATE SET
                        capacity_key=excluded.capacity_key, provider_id=excluded.provider_id,
                        model_id=excluded.model_id, variant=excluded.variant, family=excluded.family,
@@ -1552,6 +1558,7 @@ impl crate::AccountTx<'_> {
                         model_kind,
                         mode_of_mode,
                         mode_of_model_id,
+                        named_only,
                     ],
                 )?;
                 // A fresh INSERT fires the model_facts insert trigger, which creates
@@ -1688,6 +1695,7 @@ mod tests {
                     model_type: None,
                     model_kind: None,
                     mode_of: None,
+                    named_only: false,
                     lineage: None,
                 }],
                 FusiformCatalogCursor {

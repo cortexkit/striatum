@@ -835,3 +835,15 @@ is `dab9f3e0b42685bc82d795433ffcf12e7b5c1a17c6d213ef54884f2e1960c940`.
 | `thalamus-claude-except-serves-1221-v1/harness-less.reply.json` | `5479869a497433e29b0f31bc0ceb39e99ac5cf608ae41312305f57a64a7b73b2` |
 | `thalamus-claude-except-serves-1221-v1/README.md` | `7769aecb07d056571afef7f6df4a0dd0ba42c690defe950104ab62d91d682a8e` |
 | `thalamus-claude-except-serves-1221-v1/SHA256SUMS` | `dab9f3e0b42685bc82d795433ffcf12e7b5c1a17c6d213ef54884f2e1960c940` |
+
+## Fusiform Fireworks service-level twins
+
+`service-levels-58f75bc4.json` copies the supplied five-case `catalog.get`
+capture from Fusiform commit `58f75bc4` byte for byte. Two cases record the
+DeepSeek Flash 1214 base model, with the rates for each mode, and its standalone
+Spot twin. The other three record ids marked with `model.variant_of`: one sold
+as both Flex and Spot, one US-only Spot, and one Spot id without a base.
+
+| Imported path | SHA-256 |
+| --- | --- |
+| `service-levels-58f75bc4.json` | `5edfdf1819a5100b897e1d34e4a76f10ed7945658ad45d72066072ed15c2fc32` |

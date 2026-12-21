@@ -1,7 +1,11 @@
 use std::collections::BTreeMap;
 
 use cortexkit_role_routing::{errors::Refusal, select::SelectRequest, service_tier::ServiceTier};
-use striatum_core::model_facts::{ModelFact, SpeedTwinMode};
+use striatum_core::model_facts::ModelFact;
+
+#[cfg(test)]
+#[path = "speed_twin_pin_tests.rs"]
+mod tests;
 
 pub(super) fn resolve(
     request: &mut SelectRequest,
@@ -26,10 +30,13 @@ pub(super) fn resolve(
     }) else {
         return Ok(None);
     };
-    let tier = match twin.mode {
-        SpeedTwinMode::Fast => ServiceTier::Fast,
-        SpeedTwinMode::Ultrafast => ServiceTier::Ultrafast,
-    };
+    let mode = twin.mode.as_str();
+    let tier = ServiceTier::parse(mode).ok_or_else(|| {
+        Refusal::invalid_request(
+            "service_tier",
+            format!("pin {pin:?} implies unsupported service_tier {mode:?}"),
+        )
+    })?;
     if let Some(explicit) = request.service_tier.filter(|explicit| *explicit != tier) {
         return Err(Refusal::invalid_request(
             "service_tier",

@@ -73,6 +73,7 @@ fn served(route: &str, canonical_id: Option<&str>) -> FusiformFactUpdate {
         model_type: None,
         model_kind: None,
         mode_of: None,
+        named_only: false,
         lineage: None,
     }
 }

@@ -1,0 +1,1 @@
+{"method":"route.account_for","params":{"admission_id":"spot-call","conversation_key":"spot-call","model":"accounts/fireworks/models/deepseek-v4p1-flash-1214","provider":"fireworks-ai","service_tier":"spot"}}

@@ -335,7 +335,7 @@ const MIGRATION_068: &str = include_str!("../migrations/068_account_demand_by_ac
 const MIGRATION_069: &str = include_str!("../migrations/069_task_workload.sql");
 const MIGRATION_071: &str = include_str!("../migrations/071_service_tiers.sql");
 
-fn route_state_migrations() -> [Migration; 107] {
+fn route_state_migrations() -> [Migration; 108] {
     [
         Migration {
             version: 1,
@@ -762,6 +762,10 @@ fn route_state_migrations() -> [Migration; 107] {
             version: 108,
             statements: include_str!("../migrations/108_model_retired_block.sql"),
         },
+        Migration {
+            version: 109,
+            statements: include_str!("../migrations/109_model_named_only.sql"),
+        },
     ]
 }
 
@@ -772,6 +776,16 @@ fn migrate_route_state(store: &SqliteStore, migrations: &[Migration]) -> RouteSt
             .with_conn_mut(|conn| block_storage::install_migration_function(conn))
             .map_err(err)?;
     }
+    #[cfg(any(test, feature = "test-support"))]
+    store
+        .with_conn(|conn| {
+            named_only_shim::drop_column_before_upgrade(
+                conn,
+                history::version(conn, ROUTE_STATE_NAMESPACE)?,
+                migrations.last().map_or(0, |migration| migration.version),
+            )
+        })
+        .map_err(err)?;
     // Migration 58 rebuilds account_pin while admissions reference it. SQLite
     // ignores foreign_keys changes inside a transaction, so suspend enforcement
     // around the shared runner and restore it before this store can serve.
@@ -944,6 +958,8 @@ mod close_diagnostics;
 pub use close_diagnostics::StoreCloseProgress;
 mod connection_store;
 #[cfg(any(test, feature = "test-support"))]
+mod named_only_shim;
+#[cfg(any(test, feature = "test-support"))]
 mod reader_authorizer;
 pub use account_writer::{AccountCommandError, AccountCommandKind, AccountReply, STATE_DIVERGED};
 mod account_state;
@@ -1052,7 +1068,14 @@ impl SqliteRouteStateStore {
             .into_iter()
             .filter(|migration| migration.version <= version)
             .collect();
-        Self::open_with_migrations(descriptor, &migrations)
+        let store = Self::open_with_migrations(descriptor, &migrations)?;
+        // Current code needs a column this schema doesn't have yet. The shim
+        // adds it here, and drops it when the store is upgraded.
+        store
+            .store
+            .with_conn(|conn| named_only_shim::add_column(conn, version))
+            .map_err(err)?;
+        Ok(store)
     }
 
     /// The single-writer fence epoch for this open (for diagnostics / future
