@@ -41,6 +41,8 @@ pub(crate) mod consumers;
 pub(crate) mod describe;
 pub(crate) mod effort_preview;
 #[cfg(test)]
+mod ladder_choices_tests;
+#[cfg(test)]
 pub(crate) use describe::inherit_capabilities;
 mod engines;
 #[cfg(test)]
@@ -654,6 +656,7 @@ async fn answer_inner(
         ops::ROUTE_ACCOUNT_STATUS => reads::account_status(params, caller, deps),
         ops::ROUTE_HEAD_CHOICES => reads::head_choices(params, deps),
         crate::ROUTE_ACCOUNT_CHOICES_OP => account_choices::list(params, caller, deps),
+        crate::ROUTE_LADDER_CHOICES_OP => reads::ladder_choices(params, caller, deps),
         ops::ROUTE_CONSUMER_MODELS => reads::consumer_models(params, caller, deps),
         ops::ROUTE_MEDIA_CHOICES => media_choices::list(params, caller, deps),
         other => Err(Refusal::new(
