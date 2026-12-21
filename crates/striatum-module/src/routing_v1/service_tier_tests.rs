@@ -25,6 +25,7 @@ const NOW: u64 = 1_800_000_000_000;
 const MODEL: &str = "gpt-6.1-sol";
 const RUNNER: &str = "tier-runner";
 
+mod metered_level_tests;
 mod observation_tests;
 mod provider_level_tests;
 

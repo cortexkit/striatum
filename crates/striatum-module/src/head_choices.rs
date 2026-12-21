@@ -304,8 +304,10 @@ pub(crate) fn choices_for_harness_with_effort_detail(
         if alias && keyless {
             continue;
         }
-        let subscription = if keyless {
-            false
+        // The accounts the picker describes, and whether they are plan-covered,
+        // so levels are offered on the same account class selection uses.
+        let (subscription, class_rows) = if keyless {
+            (false, Vec::new())
         } else {
             // Check non-gateway aliases against their own subscription policy:
             // borrowing model facts must not make a plan-covered key look metered.
@@ -323,7 +325,7 @@ pub(crate) fn choices_for_harness_with_effort_detail(
             {
                 continue;
             }
-            class.subscription
+            (class.subscription, class.rows)
         };
         let allowed = |variant: Option<&str>, pinned: bool| {
             let route = striatum_core::make_route_key(provider, model, variant);
@@ -355,37 +357,25 @@ pub(crate) fn choices_for_harness_with_effort_detail(
         } else {
             Billing::PayPerToken
         });
-        let mut service_tiers = vec!["standard".into()];
-        for tier in ["fast", "ultrafast"] {
-            if reachable_credentials.iter().any(|row| {
+        let mut service_tiers = vec!["standard".to_string()];
+        for level in cortexkit_role_routing::service_tier::ServiceTier::ALL
+            .iter()
+            .filter(|level| !level.is_standard())
+        {
+            let tier = level.as_str();
+            if class_rows.iter().any(|row| {
                 row.condition.is_none()
-                    && service_tiers::model_offers_for_credential(
+                    && service_tiers::level_charge(
                         credentials,
                         fact,
                         row,
-                        tier,
-                        now_ms,
-                    )
-                    && broca_credentials::credential_serves_fact(
-                        row,
-                        fact,
-                        &accounts.providers,
-                        credentials,
-                    )
-                    && fact
-                        .billing_plane
-                        .as_ref()
-                        .is_none_or(|plane| row.auth_method.as_deref() == Some(&plane.auth_method))
-                    && service_tiers::runner_supports(credentials, runner, fact, row, tier)
-                    && service_tiers::plan_rate(
-                        &credentials.plan_prices,
-                        row,
-                        (provider, model),
+                        subscription,
                         tier,
                         false,
                         now_ms,
                     )
-                    .is_some()
+                    .is_ok()
+                    && service_tiers::runner_supports(credentials, runner, fact, row, tier)
             }) {
                 service_tiers.push(tier.into());
             }

@@ -897,23 +897,20 @@ impl ClassContext {
         if !registry.runs(&runner.policy, &route.route_key, &route.capacity_key) {
             return BTreeSet::new();
         }
-        self.class(fact, priced)
+        let class = self.class(fact, priced);
+        let covered = class.subscription;
+        class
             .rows
             .into_iter()
             .filter(|row| {
-                crate::service_tiers::model_offers_for_credential(
-                    &self.credentials,
-                    fact,
-                    row,
-                    tier,
-                    self.now_ms.max(0) as u64,
-                ) && crate::service_tiers::runner_supports(
-                    &self.credentials,
-                    runner,
-                    fact,
-                    row,
-                    tier,
-                ) && self.tier_plan_rate(fact, row, tier).is_some()
+                self.tier_charge(fact, row, covered, tier).is_ok()
+                    && crate::service_tiers::runner_supports(
+                        &self.credentials,
+                        runner,
+                        fact,
+                        row,
+                        tier,
+                    )
             })
             .map(|row| row.id.clone())
             .collect()
@@ -952,11 +949,13 @@ impl ClassContext {
                 };
                 rejections.push(reject(check, None));
             } else {
+                let covered = class.subscription;
                 for row in class.rows {
-                    if !crate::service_tiers::model_offers_for_credential(
+                    if !crate::service_tiers::level_offered(
                         &self.credentials,
                         fact,
                         row,
+                        covered,
                         tier,
                         self.now_ms.max(0) as u64,
                     ) {
@@ -984,8 +983,8 @@ impl ClassContext {
                         rejections.push(reject("runner", Some(row)));
                         continue;
                     }
-                    if let Some(rate) = self.tier_plan_rate(fact, row, tier) {
-                        candidates.push((row.id.clone(), rate));
+                    if let Ok(charge) = self.tier_charge(fact, row, covered, tier) {
+                        candidates.push((row.id.clone(), charge.draw()));
                     } else {
                         rejections.push(reject("plan", Some(row)));
                     }
@@ -1004,10 +1003,17 @@ impl ClassContext {
                 .map(|(id, _)| id)
                 .collect();
             if let Some(rate) = lowest {
+                // Flex and Spot are estimated at Standard until the provider
+                // reports the level it served; eligibility above already
+                // required the requested level's own price.
+                let priced_at = cortexkit_role_routing::service_tier::ServiceTier::parse(tier)
+                    .map_or(tier, |level| {
+                        crate::service_tiers::unreported_price_level(level).as_str()
+                    });
                 crate::service_tiers::price_fact(
                     &self.credentials,
                     fact,
-                    tier,
+                    priced_at,
                     class.subscription,
                     rate,
                 );
@@ -1018,12 +1024,15 @@ impl ClassContext {
         rejections
     }
 
-    fn tier_plan_rate(
+    /// What `row` pays for `tier` under the route's account class, reading
+    /// whether the account is drawing credits from its latest quota reading.
+    fn tier_charge(
         &self,
         fact: &striatum_core::ModelFact,
         row: &cortexkit_claustrum_client::ListedCredential,
+        covered: bool,
         tier: &str,
-    ) -> Option<f64> {
+    ) -> Result<crate::service_tiers::LevelCharge, crate::service_tiers::LevelGap> {
         let account = self.account_id(row);
         let credits = self
             .quota
@@ -1033,10 +1042,11 @@ impl ClassContext {
             .filter(|reading| reading.account_id == account && reading.tombstoned_at_ms.is_none())
             .max_by_key(|reading| reading.received_at_ms)
             .is_some_and(|reading| crate::service_tiers::drawing_credits(&reading.entry));
-        crate::service_tiers::plan_rate(
-            &self.credentials.plan_prices,
+        crate::service_tiers::level_charge(
+            &self.credentials,
+            fact,
             row,
-            (&fact.provider_id, &fact.model_id),
+            covered,
             tier,
             credits,
             self.now_ms.max(0) as u64,
