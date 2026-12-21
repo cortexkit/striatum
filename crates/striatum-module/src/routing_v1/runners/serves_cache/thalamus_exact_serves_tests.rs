@@ -58,20 +58,39 @@ fn catalog_rows() -> Value {
         .collect::<Vec<_>>())
 }
 
-fn read_describe(credentials: &mut BrocaCredentials, module: &str, reply: &Value) {
+fn connected_describe_cache(credentials: &mut BrocaCredentials) -> DescribeCache {
     let mut cache = DescribeCache::default();
     let connected = cache.catalog(&catalog_rows(), &[], credentials, NOW as i64);
-    assert!(connected.contains(module), "{module}: {connected:?}");
+    assert_eq!(connected, [MODULE.into(), OTHER_MODULE.into()].into());
+    cache
+}
+
+fn read_describe(
+    cache: &mut DescribeCache,
+    credentials: &mut BrocaCredentials,
+    module: &str,
+    reply: &Value,
+) {
+    crate::take_operator_warnings();
     assert!(
         cache.reply(module, Some(reply), credentials, NOW as i64),
         "{module}: describe reply refused"
     );
+    let warnings = crate::take_operator_warnings();
+    // A changed view is announced even when the reply decodes cleanly.
+    let view_event = format!("runner service-tier view changed: module={module:?} cause=");
+    assert!(
+        warnings
+            .iter()
+            .all(|warning| warning.starts_with(&view_event)),
+        "{warnings:?}"
+    );
 }
 
-fn replace_describe(harness: &Harness, module: &str, bytes: &[u8]) {
+fn replace_describe(cache: &mut DescribeCache, harness: &Harness, bytes: &[u8]) {
     let reply = serde_json::from_slice(bytes).unwrap();
     let shared = harness.credentials();
-    read_describe(&mut shared.lock().unwrap(), module, &reply);
+    read_describe(cache, &mut shared.lock().unwrap(), MODULE, &reply);
 }
 
 fn listing() -> ScopedCredentialListing {
@@ -105,7 +124,7 @@ fn all_anthropic_reply(harnesses: &[&str]) -> Value {
     }})
 }
 
-fn rig_value(reply: &Value) -> Arc<Harness> {
+fn rig_value(reply: &Value) -> (Arc<Harness>, DescribeCache) {
     let harness = Harness::new("thalamus-exact-serves");
     harness.edit_config(|config| {
         *config = json!({
@@ -159,18 +178,20 @@ fn rig_value(reply: &Value) -> Arc<Harness> {
             .with_test_catalog(&catalog_bytes)
             .with_wire_apis(&credentials.wire_apis),
     );
-    read_describe(&mut credentials, MODULE, reply);
+    let mut cache = connected_describe_cache(&mut credentials);
+    read_describe(&mut cache, &mut credentials, MODULE, reply);
     read_describe(
+        &mut cache,
         &mut credentials,
         OTHER_MODULE,
         &all_anthropic_reply(&["claude-code"]),
     );
     credentials.refresh_serving_methods(&Default::default(), &facts, NOW as i64, &[]);
     harness.set_credentials(credentials);
-    harness
+    (harness, cache)
 }
 
-fn rig(reply: &[u8]) -> Arc<Harness> {
+fn rig(reply: &[u8]) -> (Arc<Harness>, DescribeCache) {
     rig_value(&serde_json::from_slice(reply).unwrap())
 }
 
@@ -321,24 +342,21 @@ fn assert_describe_contract(old_bytes: &[u8], new_bytes: &[u8], bound: bool) {
         assert_eq!(new["result"][field], old["result"][field], "{field}");
     }
 
+    let mut previous = BrocaCredentials::default();
+    let mut previous_cache = connected_describe_cache(&mut previous);
+    read_describe(&mut previous_cache, &mut previous, MODULE, &old);
     let mut credentials = BrocaCredentials::default();
-    crate::take_operator_warnings();
-    read_describe(&mut credentials, MODULE, &new);
-    let warnings = crate::take_operator_warnings();
-    assert!(
-        warnings.iter().all(
-            |warning| !warning.contains("refused") && !warning.contains("invalid capabilities")
-        ),
-        "{warnings:?}"
-    );
-    assert!(credentials.runner_service_tiers.contains_key(MODULE));
+    let mut cache = connected_describe_cache(&mut credentials);
+    read_describe(&mut cache, &mut credentials, MODULE, &new);
     assert_eq!(
-        decoded_lists(&credentials),
-        new["result"]["serves"]["harnesses"]
+        credentials.runner_service_tiers[MODULE],
+        previous.runner_service_tiers[MODULE]
     );
-    assert_eq!(decoded_lists(&credentials)["pi"], expected_pi_serves());
-    assert_eq!(decoded_lists(&credentials)["claude-code"], json!([]));
-    assert_eq!(decoded_lists(&credentials)["opencode2"], json!([]));
+    let lists = decoded_lists(&credentials);
+    assert_eq!(lists, new["result"]["serves"]["harnesses"]);
+    assert_eq!(lists["pi"], expected_pi_serves());
+    assert_eq!(lists["claude-code"], json!([]));
+    assert_eq!(lists["opencode2"], json!([]));
 }
 
 #[test]
@@ -367,15 +385,8 @@ fn claude_except_decodes_both_all_model_rows_and_their_exclusions() {
     );
     let reply: Value = serde_json::from_slice(CLAUDE_EXCEPT).unwrap();
     let mut credentials = BrocaCredentials::default();
-    crate::take_operator_warnings();
-    read_describe(&mut credentials, MODULE, &reply);
-    let warnings = crate::take_operator_warnings();
-    assert!(
-        warnings.iter().all(
-            |warning| !warning.contains("refused") && !warning.contains("invalid capabilities")
-        ),
-        "{warnings:?}"
-    );
+    let mut cache = connected_describe_cache(&mut credentials);
+    read_describe(&mut cache, &mut credentials, MODULE, &reply);
     let lists = decoded_lists(&credentials);
     assert_eq!(lists, reply["result"]["serves"]["harnesses"]);
     assert_eq!(
@@ -391,7 +402,7 @@ fn claude_except_decodes_both_all_model_rows_and_their_exclusions() {
 async fn exact_lists_offer_and_place_a_listed_model_but_not_the_5_6_ids() {
     for bytes in [EXACT_BOUND, EXACT_HARNESS_LESS] {
         let _clock = crate::InjectedClock::set(NOW);
-        let harness = rig(bytes);
+        let (harness, _) = rig(bytes);
         let pi = head_choices(&harness, MODULE, "pi").await;
         for model in [OPUS, FABLE, HAIKU] {
             assert!(pi.contains(&format!("anthropic/{model}")), "{pi:?}");
@@ -432,13 +443,13 @@ async fn replacement_refuses_the_old_runner_pin_but_keeps_the_model_on_another_r
         (OLD_HARNESS_LESS, EXACT_HARNESS_LESS),
     ] {
         let _clock = crate::InjectedClock::set(NOW);
-        let harness = rig(old);
+        let (harness, mut cache) = rig(old);
         let caller = harness.bind(reserved("prefrontal"), None).await;
         let request = select_request(OPUS_56, MODULE, "pi");
         let saved = caller.call("route.select", &request).await;
         assert_selected_model(&saved, OPUS_56, MODULE, "pi");
 
-        replace_describe(&harness, MODULE, new);
+        replace_describe(&mut cache, &harness, new);
         let refused = caller.call("route.select", &request).await;
         assert_pin_not_served(&refused, OPUS_56);
 
@@ -446,13 +457,17 @@ async fn replacement_refuses_the_old_runner_pin_but_keeps_the_model_on_another_r
             .call("route.select", &unrestricted_select_request(OPUS_56))
             .await;
         assert_selected_model(&elsewhere, OPUS_56, OTHER_MODULE, "claude-code");
+        assert!(
+            response(&elsewhere).get("detail").is_none(),
+            "{elsewhere:?}"
+        );
     }
 }
 
 #[tokio::test]
 async fn claude_except_keeps_every_unexcluded_choice_and_refuses_both_excluded_pins() {
     let _clock = crate::InjectedClock::set(NOW);
-    let harness = rig_value(&all_anthropic_reply(&["pi", "claude-code"]));
+    let (harness, mut cache) = rig_value(&all_anthropic_reply(&["pi", "claude-code"]));
     let before = head_choices(&harness, MODULE, "claude-code").await;
     let expected: BTreeSet<_> = [OPUS, FABLE, HAIKU]
         .into_iter()
@@ -466,10 +481,24 @@ async fn claude_except_keeps_every_unexcluded_choice_and_refuses_both_excluded_p
             .collect()
     );
 
-    replace_describe(&harness, MODULE, CLAUDE_EXCEPT);
+    let caller = harness.bind(reserved("prefrontal"), None).await;
+    for model in [OPUS_56, SONNET_56] {
+        let saved = caller
+            .call(
+                "route.select",
+                &select_request(model, MODULE, "claude-code"),
+            )
+            .await;
+        assert_selected_model(&saved, model, MODULE, "claude-code");
+    }
+
+    replace_describe(&mut cache, &harness, CLAUDE_EXCEPT);
     let after = head_choices(&harness, MODULE, "claude-code").await;
     assert_eq!(after, expected);
-    let caller = harness.bind(reserved("prefrontal"), None).await;
+    let selected = caller
+        .call("route.select", &select_request(OPUS, MODULE, "claude-code"))
+        .await;
+    assert_selected_model(&selected, OPUS, MODULE, "claude-code");
     for model in [OPUS_56, SONNET_56] {
         let refused = caller
             .call(
@@ -493,15 +522,31 @@ fn admission_request(admission: &str, conversation: &str) -> Value {
     })
 }
 
-fn assert_account_decision_model(harness: &Harness, answer: &Value, continuing: bool) {
-    let id = if continuing {
-        answer["decision_id"].as_str().unwrap()
-    } else {
-        answer["reason"]["decision_id"].as_str().unwrap()
-    };
+fn assert_account_decision_model(harness: &Harness, id: &Value) {
+    let id = id
+        .as_str()
+        .expect("the reply must name an account decision");
     let decision = harness.store().account_decision(id).unwrap().unwrap();
     assert_eq!(decision.provider, "anthropic");
     assert_eq!(decision.model, OPUS_56);
+}
+
+fn assert_account_reservation(harness: &Harness, answer: &Value, admission: &str, reason: &str) {
+    assert_eq!(
+        answer["admission"],
+        json!({"id":admission,"state":"reserved"}),
+        "{answer}"
+    );
+    assert_eq!(answer["reason"]["code"], reason, "{answer}");
+    assert_eq!(answer["account"]["provider"], "anthropic", "{answer}");
+    let credential = answer["account"]["credential_id"].as_str().unwrap();
+    assert!([CLAUDE, CLAUDE_SPARE].contains(&credential), "{answer}");
+    assert_eq!(
+        answer["account"]["account_id"],
+        format!("fixture-{credential}"),
+        "{answer}"
+    );
+    assert_account_decision_model(harness, &answer["reason"]["decision_id"]);
 }
 
 async fn start_admission(runner: &Route, admission: &str) {
@@ -539,7 +584,7 @@ async fn account_answers_after_replacement_keep_the_admitted_model() {
         (OLD_HARNESS_LESS, EXACT_HARNESS_LESS),
     ] {
         let _clock = crate::InjectedClock::set(NOW);
-        let harness = rig(old);
+        let (harness, mut cache) = rig(old);
         let runner = harness.bind(reserved(MODULE), None).await;
         let caller = harness.bind(reserved("prefrontal"), None).await;
         let selected = caller
@@ -553,7 +598,9 @@ async fn account_answers_after_replacement_keep_the_admitted_model() {
         assert_eq!(admitted["reason"]["decision_id"], selected["decision_id"]);
         start_admission(&runner, "before-replacement").await;
 
-        replace_describe(&harness, MODULE, new);
+        replace_describe(&mut cache, &harness, new);
+        let pi = head_choices(&harness, MODULE, "pi").await;
+        assert!(!pi.contains(&format!("anthropic/{OPUS_56}")), "{pi:?}");
         let existing = runner
             .call(
                 "route.account_for",
@@ -561,10 +608,14 @@ async fn account_answers_after_replacement_keep_the_admitted_model() {
             )
             .await;
         let existing_result = response(&existing);
-        assert_account_decision_model(&harness, &existing_result, false);
+        assert_account_reservation(&harness, &existing_result, "after-existing", "sticky_hit");
         assert_eq!(
             existing_result["account"], admitted["account"],
             "the existing conversation keeps its account: {existing_result}"
+        );
+        assert_eq!(
+            existing_result["pin"]["id"], admitted["pin"]["id"],
+            "{existing_result}"
         );
 
         let fresh = runner
@@ -574,7 +625,11 @@ async fn account_answers_after_replacement_keep_the_admitted_model() {
             )
             .await;
         let fresh_result = response(&fresh);
-        assert_account_decision_model(&harness, &fresh_result, false);
+        assert_account_reservation(&harness, &fresh_result, "after-new", "cold_scored");
+        assert_ne!(
+            fresh_result["pin"]["id"], admitted["pin"]["id"],
+            "{fresh_result}"
+        );
 
         let continued = runner
             .call(
@@ -584,10 +639,23 @@ async fn account_answers_after_replacement_keep_the_admitted_model() {
             .await;
         let continued_result = response(&continued);
         assert_eq!(continued_result["kind"], "offer", "{continued_result}");
-        assert_account_decision_model(&harness, &continued_result, true);
-        assert_ne!(
-            continued_result["credential_id"], admitted["account"]["credential_id"],
-            "the continuation moves to the spare login, not another model: {continued_result}"
+        assert_account_decision_model(&harness, &continued_result["decision_id"]);
+        let spare = [CLAUDE, CLAUDE_SPARE]
+            .into_iter()
+            .find(|&credential| admitted["account"]["credential_id"] != credential)
+            .unwrap();
+        assert_eq!(
+            continued_result["credential_id"], spare,
+            "{continued_result}"
+        );
+        assert_eq!(
+            continued_result["account"],
+            format!("fixture-{spare}"),
+            "{continued_result}"
+        );
+        assert!(
+            continued_result["valid_until_ms"].as_u64().unwrap() > NOW,
+            "{continued_result}"
         );
     }
 }
