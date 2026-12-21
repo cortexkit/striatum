@@ -464,6 +464,10 @@ fn schema_pins_field_metadata_and_omission() {
     assert_eq!(actual, expected);
     let defs = &schema["$defs"];
     let pin = &defs["ConsumerPolicy"]["properties"]["pin"];
+    let ladder = &defs["ConsumerPolicy"]["properties"]["ladder"];
+    assert_eq!(ladder["x-ck-ordered"], true);
+    assert_eq!(ladder["items"]["x-ck-kind"], "model_ref");
+    assert_eq!(ladder["items"]["type"], "string");
     assert_eq!(pin["$ref"], "#/$defs/SynthesizerPin");
     assert!(pin.get("x-ck-kind").is_none());
     assert!(pin.get("default").is_none());

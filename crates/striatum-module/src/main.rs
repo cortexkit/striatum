@@ -206,6 +206,7 @@ const ROUTE_HEAD_CHOICES_OP: &str = "route.head_choices";
 /// The accounts routing ranks for each provider, named by the ids
 /// `accounts.order` takes, for the desktop's account order picker.
 const ROUTE_ACCOUNT_CHOICES_OP: &str = "route.account_choices";
+const ROUTE_LADDER_CHOICES_OP: &str = "route.ladder_choices";
 /// Live catalog write: add a model or adjust its scores/metadata without a
 /// store migration or module deploy. Merge semantics against the stored fact;
 /// writes land as FactSource::Override so a re-seed never reverts them.
@@ -722,6 +723,7 @@ pub(crate) fn handles(method: &str) -> bool {
             | ROUTE_CATALOG_TARGETS_OP
             | ROUTE_HEAD_CHOICES_OP
             | ROUTE_ACCOUNT_CHOICES_OP
+            | ROUTE_LADDER_CHOICES_OP
             | ROUTE_MODEL_UPSERT_OP
             | ROUTE_LIST_UNSCORED_OP
             | ROUTE_LIST_CANONICAL_GAPS_OP
@@ -810,6 +812,11 @@ pub(crate) fn served_operations() -> Vec<ManagementOperation> {
             name: ROUTE_HEAD_CHOICES_OP.to_string(),
             kind: ManagementOperationKind::Query,
             description: None,
+        },
+        ManagementOperation {
+            name: ROUTE_LADDER_CHOICES_OP.to_string(),
+            kind: ManagementOperationKind::Query,
+            description: Some("List model and effort choices for a task's preference order".into()),
         },
         ManagementOperation {
             name: ROUTE_ACCOUNT_CHOICES_OP.to_string(),

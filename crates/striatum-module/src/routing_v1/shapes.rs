@@ -107,6 +107,7 @@ pub(super) fn census_shape(method: &str, params: &Value) -> &'static str {
         | ops::ROUTE_CONSUMER_MODELS
         | ops::ROUTE_MEDIA_CHOICES
         | ops::ROLE_DESCRIBE
+        | crate::ROUTE_LADDER_CHOICES_OP
         | crate::ROUTE_ACCOUNT_CHOICES_OP => (false, true),
         _ => return "legacy",
     };
@@ -128,6 +129,7 @@ pub(super) fn claims(method: &str, params: &Value) -> bool {
         | ops::ROUTE_BUDGET_QUOTE
         | ops::ROUTE_ACCOUNT_STATUS
         | ops::ROUTE_HEAD_CHOICES
+        | crate::ROUTE_LADDER_CHOICES_OP
         | crate::ROUTE_ACCOUNT_CHOICES_OP => true,
         ops::ROUTE_CONSUMER_MODELS | ops::ROUTE_MEDIA_CHOICES => true,
         ops::ROUTE_SELECT => true,

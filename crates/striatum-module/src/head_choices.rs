@@ -1,5 +1,9 @@
 use super::*;
+use cortexkit_claustrum_client::ListedCredential;
 use striatum_store::PublishedEfforts;
+
+mod ladder;
+pub(crate) use ladder::ladder_choices;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -22,7 +26,7 @@ struct ModelChoice {
     service_tiers: Vec<String>,
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 enum Billing {
     Subscription,
@@ -106,6 +110,118 @@ fn store_error(_: impl fmt::Display) -> ErrorBody {
     )
 }
 
+fn ready_catalog(
+    credentials: &BrocaCredentials,
+) -> Result<&fusiform_catalog::CatalogSnapshot, ErrorBody> {
+    if credentials.listing_version().is_none() {
+        return Err(not_ready());
+    }
+    credentials
+        .catalog_snapshot
+        .as_deref()
+        .ok_or_else(not_ready)
+}
+
+fn picker_facts(
+    facts: &[ModelFact],
+    credentials: &BrocaCredentials,
+) -> (Vec<ModelFact>, BTreeMap<String, String>) {
+    let mut facts = facts.to_vec();
+    credentials.catalog_retirements.overlay(&mut facts);
+    let aliases = credentials.catalog_targets(&facts);
+    striatum_core::score_alias::append_alias_rows(&mut facts, &aliases);
+    (facts, aliases)
+}
+
+fn pickable_fact(fact: &ModelFact, classifier: bool) -> bool {
+    // Choosing an exact decision model for a classifier does not require the
+    // quality scores used to rank chat models.
+    let classifier_decision = classifier
+        && fact.model_kind.as_deref().is_some_and(|kind| {
+            striatum_core::model_facts::CLASSIFIER_SERVING_KINDS.contains(&kind)
+        });
+    striatum_core::model_facts::llm_classification_rejection(fact, classifier).is_none()
+        && !fact.decommissioned
+        && !fact.is_deprecated_upstream()
+        && (classifier_decision
+            || fact.score_provenance != striatum_core::ScoreProvenance::Unscored)
+        && (classifier || fact.supports_tool_use == Some(true))
+}
+
+fn group_models(facts: &[ModelFact]) -> BTreeMap<(&str, &str), Vec<&ModelFact>> {
+    let mut grouped: BTreeMap<_, Vec<_>> = BTreeMap::new();
+    for fact in facts {
+        grouped
+            .entry((fact.provider_id.as_str(), fact.model_id.as_str()))
+            .or_default()
+            .push(fact);
+    }
+    grouped
+}
+
+fn supported_variants(published: Option<&PublishedEfforts>, rows: &[&ModelFact]) -> Vec<String> {
+    match published {
+        Some(PublishedEfforts::Published(values)) => values.clone(),
+        _ => rows.iter().filter_map(|row| row.variant.clone()).collect(),
+    }
+}
+
+struct PickerAccounts<'a> {
+    credentials: &'a BrocaCredentials,
+    config: &'a config_overrides::LiveConfig,
+    providers: broca_credentials::AuthCatalog,
+}
+
+impl PickerAccounts<'_> {
+    fn reachable_credentials(
+        &self,
+        runner: &routing_v1::runners::EffectiveRunner,
+        fact: &ModelFact,
+    ) -> Vec<ListedCredential> {
+        self.credentials
+            .listed_credentials()
+            .iter()
+            .filter(|row| {
+                broca_credentials::credential_serves_fact(
+                    row,
+                    fact,
+                    &self.providers,
+                    self.credentials,
+                ) && routing_v1::runners::can_offer_account(
+                    &runner.policy.module,
+                    runner.follows_account_choice,
+                    row,
+                ) && fact
+                    .billing_plane
+                    .as_ref()
+                    .is_none_or(|plane| row.auth_method.as_deref() == Some(&plane.auth_method))
+            })
+            .cloned()
+            .collect()
+    }
+
+    fn class<'r>(
+        &self,
+        rows: &'r [ListedCredential],
+        fact: &ModelFact,
+        borrowed: bool,
+        priced_per_token: bool,
+    ) -> account_selection::class_context::RouteClass<'r> {
+        // A picker describes coverage, not whether an account has quota now.
+        account_selection::class_context::resolve_class(
+            rows,
+            fact,
+            &self.providers,
+            self.credentials,
+            &self.config.compiled_routing_policy().subscription,
+            borrowed,
+            priced_per_token,
+            false,
+            |_| true,
+        )
+    }
+}
+
 pub(crate) fn choices_for_harness(
     store: &SqliteRouteStateStore,
     config: &config_overrides::LiveConfig,
@@ -124,13 +240,7 @@ pub(crate) fn choices_for_harness_with_effort_detail(
     harness: Option<&str>,
     effort_detail: bool,
 ) -> Result<serde_json::Value, ErrorBody> {
-    if credentials.listing_version().is_none() {
-        return Err(not_ready());
-    }
-    let snapshot = credentials
-        .catalog_snapshot
-        .as_ref()
-        .ok_or_else(not_ready)?;
+    let snapshot = ready_catalog(credentials)?;
     let (catalog_version, _) = snapshot.provider_index();
     let catalog_version = catalog_version.to_string();
     let serving_catalog = store.get_selection_catalog().map_err(store_error)?;
@@ -138,10 +248,7 @@ pub(crate) fn choices_for_harness_with_effort_detail(
         models: serving_catalog.efforts.clone(),
         workloads: Default::default(),
     };
-    let mut facts = serving_catalog.facts.clone();
-    credentials.catalog_retirements.overlay(&mut facts);
-    let aliases = credentials.catalog_targets(&facts);
-    striatum_core::score_alias::append_alias_rows(&mut facts, &aliases);
+    let (mut facts, aliases) = picker_facts(&serving_catalog.facts, credentials);
     facts.retain(|fact| fact.mode_of.is_none());
     config.apply(&mut facts);
     let now_ms = now_ms();
@@ -169,49 +276,25 @@ pub(crate) fn choices_for_harness_with_effort_detail(
         );
     };
     let reasoning = serving_catalog.reasoning.as_deref().ok_or_else(not_ready)?;
-    let providers = facts.iter().collect();
-    let subscription_specs = &config.compiled_routing_policy().subscription;
-    let mut grouped: BTreeMap<(&str, &str), Vec<&ModelFact>> = BTreeMap::new();
-    for fact in &facts {
-        grouped
-            .entry((&fact.provider_id, &fact.model_id))
-            .or_default()
-            .push(fact);
-    }
+    let accounts = PickerAccounts {
+        credentials,
+        config,
+        providers: facts.iter().collect(),
+    };
     let mut models = Vec::new();
-    for ((provider, model), mut rows) in grouped {
+    for ((provider, model), mut rows) in group_models(&facts) {
         // Match pin resolution's preference for the unqualified fact row.
         rows.sort_by(|a, b| a.variant.cmp(&b.variant));
         let fact = rows[0];
-        if striatum_core::model_facts::llm_classification_rejection(fact, false).is_some()
-            || fact.decommissioned
-            || fact.is_deprecated_upstream()
-            || fact.score_provenance == striatum_core::ScoreProvenance::Unscored
-            || fact.supports_tool_use != Some(true)
-        {
+        if !pickable_fact(fact, false) {
             continue;
         }
         let capacity = format!("{provider}/{model}");
         let keyless = runner.has_keyless_model(&capacity);
-        let reachable_credentials: Vec<_> = if keyless {
+        let reachable_credentials = if keyless {
             Vec::new()
         } else {
-            credentials
-                .listed_credentials()
-                .iter()
-                .filter(|row| {
-                    broca_credentials::credential_serves_fact(row, fact, &providers, credentials)
-                        && routing_v1::runners::can_offer_account(
-                            &runner.policy.module,
-                            runner.follows_account_choice,
-                            row,
-                        )
-                        && fact.billing_plane.as_ref().is_none_or(|plane| {
-                            row.auth_method.as_deref() == Some(&plane.auth_method)
-                        })
-                })
-                .cloned()
-                .collect()
+            accounts.reachable_credentials(runner, fact)
         };
         let alias = aliases.contains_key(provider);
         let gateway_alias = alias
@@ -224,21 +307,9 @@ pub(crate) fn choices_for_harness_with_effort_detail(
         let subscription = if keyless {
             false
         } else {
-            // A picker pin can use any covered account, regardless of temporary
-            // quota or refusal fences; use account selection's coverage rule.
             // Check non-gateway aliases against their own subscription policy:
             // borrowing model facts must not make a plan-covered key look metered.
-            let class = account_selection::class_context::resolve_class(
-                &reachable_credentials,
-                fact,
-                &providers,
-                credentials,
-                subscription_specs,
-                gateway_alias,
-                false,
-                false,
-                |_| true,
-            );
+            let class = accounts.class(&reachable_credentials, fact, gateway_alias, false);
             if class.rows.iter().all(|row| row.condition.is_some()) && !class.rows.is_empty() {
                 continue;
             }
@@ -260,10 +331,7 @@ pub(crate) fn choices_for_harness_with_effort_detail(
                 && registry.runs(module, &route, &capacity)
         };
         let published = variant_policy::published(reasoning, &aliases, provider, model);
-        let mut variants = match published {
-            Some(PublishedEfforts::Published(values)) => values.clone(),
-            _ => rows.iter().filter_map(|row| row.variant.clone()).collect(),
-        };
+        let mut variants = supported_variants(published, &rows);
         let catalog_choice =
             efforts.head_default(fact, &aliases, |variant| allowed(Some(variant), true));
         let default_variant = catalog_choice.variant.clone();
@@ -298,7 +366,12 @@ pub(crate) fn choices_for_harness_with_effort_detail(
                         tier,
                         now_ms,
                     )
-                    && broca_credentials::credential_serves_fact(row, fact, &providers, credentials)
+                    && broca_credentials::credential_serves_fact(
+                        row,
+                        fact,
+                        &accounts.providers,
+                        credentials,
+                    )
                     && fact
                         .billing_plane
                         .as_ref()

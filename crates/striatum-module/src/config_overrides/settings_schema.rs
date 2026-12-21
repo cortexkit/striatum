@@ -375,6 +375,10 @@ fn reshape(node: &mut Value, scalars: &Map<String, Value>, owner: &str, field: &
     if let Some(item) = node.get_mut("items") {
         reshape(item, scalars, owner, "*");
         annotate(item, Some(item_description(owner, field)), false);
+        if (owner, field) == ("ConsumerPolicy", "ladder") {
+            item["x-ck-kind"] = json!("model_ref");
+            node.insert("x-ck-ordered".into(), json!(true));
+        }
     }
     let required = node.get("required").cloned().unwrap_or_default();
     if let Some(Value::Object(fields)) = node.get_mut("properties") {
@@ -587,9 +591,7 @@ fn item_description(owner: &str, field: &str) -> &'static str {
         ("ProviderPolicy" | "ModelFactOverride", "only_for" | "not_for" | "pin_only_for") => {
             "One consumer name, including its dotted subgroups."
         }
-        ("ConsumerPolicy", "ladder") => {
-            "One model preference, as provider/model or provider/model:variant."
-        }
+        ("ConsumerPolicy", "ladder") => "Choose a model and optionally set its reasoning effort.",
         ("RunnerPolicy", "routes") => {
             "One route or group of routes, as provider, provider/model, or provider/model/variant."
         }

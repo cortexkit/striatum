@@ -553,7 +553,7 @@ pub struct ConsumerPolicy {
     /// When no model meets the quality target, decline the request (`refuse`) or try the best available model (`best_effort`).
     #[schemars(title = "When no model meets the quality target")]
     pub below_bar: Option<BelowBarPolicy>,
-    /// Ordered model preferences, written as provider/model or provider/model:variant.
+    /// Routing tries these models from top to bottom and uses the first available one.
     #[schemars(title = "Model preference order")]
     pub ladder: Option<Vec<String>>,
     /// Internal provenance: only an operator-written ladder admits pin-only routes.

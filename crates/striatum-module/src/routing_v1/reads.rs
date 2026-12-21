@@ -193,6 +193,49 @@ pub(super) fn explain(params: &Value, caller: &Caller, deps: &Deps<'_>) -> Resul
     Ok(answer)
 }
 
+/// A local settings edit names the task being configured, not the caller's own task.
+/// This grants no authority to make a selection on that task's behalf.
+pub(super) fn ladder_choices(
+    params: &Value,
+    caller: &Caller,
+    deps: &Deps<'_>,
+) -> Result<Value, Refusal> {
+    if caller.principal != "direct"
+        || !caller
+            .binding
+            .is_some_and(|(channel, epoch)| crate::head_choices::operator_route(channel, epoch))
+    {
+        return Err(provider_refusal(
+            "not_permitted",
+            "Only a local settings client can list model preferences.",
+        ));
+    }
+    refuse_unknown_members(params, &["consumer"])?;
+    let request = cortexkit_role_routing::consumer_models::parse_consumer_models_request(params)?;
+    let config = super::operator_config(deps);
+    let registry = super::consumers::effective(&config);
+    if !registry.knows(&request.consumer) {
+        return Err(Refusal::invalid_request(
+            "consumer",
+            "consumer is not registered",
+        ));
+    }
+    let policy = config.consumer_policy(&request.consumer, &Default::default(), &registry.policies);
+    let credentials = deps
+        .broca_credentials
+        .lock()
+        .map_err(store_refusal)?
+        .clone();
+    crate::head_choices::ladder_choices(
+        deps.store,
+        &config,
+        &credentials,
+        &request.consumer,
+        &policy,
+    )
+    .map_err(choice_error)
+}
+
 pub(super) fn head_choices(params: &Value, deps: &Deps<'_>) -> Result<Value, Refusal> {
     head_choices_with_config(params, deps, &super::operator_config(deps), false)
 }
@@ -214,13 +257,15 @@ pub(super) fn head_choices_with_config(
         request.harness.as_deref(),
         effort_detail,
     )
-    .map_err(|error| {
-        let mut refusal = provider_refusal(&error.code, error.message);
-        if let Some(Value::Object(detail)) = error.detail {
-            refusal.detail = detail;
-        }
-        refusal
-    })
+    .map_err(choice_error)
+}
+
+fn choice_error(error: crate::ErrorBody) -> Refusal {
+    let mut refusal = provider_refusal(&error.code, error.message);
+    if let Some(Value::Object(detail)) = error.detail {
+        refusal.detail = detail;
+    }
+    refusal
 }
 
 /// The old status request is identical to the public request. Keep its warming
