@@ -810,6 +810,11 @@ fn select_panel_admitted_inner(
             caller: &input.exclude_route_keys,
         },
     };
+    // A roster pin also names its model, so it may use a catalog-marked variant.
+    let config = &RoutingConfig {
+        admit_named_only: input.selection == PanelSelection::Roster,
+        ..*config
+    };
     // Panel selection has no adequacy fallback. The zero requirements are only an
     // unused scoring input to the shared hard-admission implementation.
     let admission = admit_routes_with_availability(

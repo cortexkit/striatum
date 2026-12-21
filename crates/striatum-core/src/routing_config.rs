@@ -115,6 +115,11 @@ pub struct RoutingConfig {
     pub overqualification: OverqualificationConfig,
     /// Whether automatic selection may use a route below the adequacy floor.
     pub allow_best_effort: bool,
+    /// Whether this attempt serves a choice that names its models, such as a
+    /// pin. Only then may admission use a model the catalog marks as an
+    /// interruptible or regional variant. Off by default, so an automatic
+    /// choice can't pick one by accident.
+    pub admit_named_only: bool,
 }
 
 impl Default for RoutingConfig {
@@ -127,6 +132,7 @@ pub const DEFAULT_ROUTING_CONFIG: RoutingConfig = RoutingConfig {
     demand_exponent: DEFAULT_DEMAND_EXPONENT,
     overqualification: DEFAULT_OVERQUALIFICATION,
     allow_best_effort: true,
+    admit_named_only: false,
 };
 
 /// The default configuration with the over-qualification term switched off, for
@@ -138,6 +144,7 @@ pub const DEFAULT_ROUTING_CONFIG: RoutingConfig = RoutingConfig {
 pub(crate) const ROUTING_CONFIG_WITHOUT_OVERQUALIFICATION: RoutingConfig = RoutingConfig {
     demand_exponent: DEFAULT_DEMAND_EXPONENT,
     allow_best_effort: true,
+    admit_named_only: false,
     overqualification: OverqualificationConfig {
         mode: OverqualificationMode::Additive,
         threshold: DEFAULT_OVERQUALIFICATION_THRESHOLD,

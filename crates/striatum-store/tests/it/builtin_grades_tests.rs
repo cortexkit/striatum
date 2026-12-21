@@ -38,6 +38,7 @@ fn catalog_fact(key: &str) -> FusiformFactUpdate {
         model_type: None,
         model_kind: None,
         mode_of: None,
+        named_only: false,
     }
 }
 

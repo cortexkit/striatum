@@ -40,6 +40,8 @@ pub struct FusiformFactUpdate {
     pub model_type: Option<String>,
     pub model_kind: Option<String>,
     pub mode_of: Option<striatum_core::model_facts::SpeedTwin>,
+    /// The catalog carries `model.variant_of` for this model.
+    pub named_only: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]

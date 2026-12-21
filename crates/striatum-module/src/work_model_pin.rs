@@ -222,6 +222,12 @@ pub(crate) fn select_with_availability(
     // refusal. Per-attempt caller exclusions, availability, credentials,
     // capability and quota walls still apply.
     input.operator_exclude_keys.clear();
+    // The same goes for the catalog's variant mark: it only blocks choices
+    // nobody made by name.
+    let config = &RoutingConfig {
+        admit_named_only: true,
+        ..*config
+    };
     let admission = admit_routes_with_score_policy(
         &input.facts,
         input.runtime_snapshot.as_ref(),

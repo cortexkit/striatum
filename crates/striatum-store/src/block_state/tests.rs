@@ -2538,6 +2538,7 @@ fn fact(provider: &str, model: &str) -> striatum_core::model_facts::ModelFact {
         model_type: None,
         model_kind: None,
         mode_of: None,
+        named_only: false,
     }
 }
 
@@ -2918,6 +2919,7 @@ fn every_production_block_writer_writes_inside_an_account_command() {
                 model_type: None,
                 model_kind: None,
                 mode_of: None,
+                named_only: false,
                 lineage: None,
             }],
             crate::FusiformCatalogCursor {

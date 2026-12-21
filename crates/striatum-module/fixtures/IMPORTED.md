@@ -808,10 +808,12 @@ synthetic.
 
 ## Fusiform Fireworks service-level twins
 
-`fireworks-1221.json` copies the supplied two-case `catalog.get` capture from
-Fusiform commit `eb345ed5` byte for byte. It records the DeepSeek Flash 1214
-base model, with the rates for each mode, and its standalone Spot twin.
+`service-levels-58f75bc4.json` copies the supplied five-case `catalog.get`
+capture from Fusiform commit `58f75bc4` byte for byte. Two cases record the
+DeepSeek Flash 1214 base model, with the rates for each mode, and its standalone
+Spot twin. The other three record ids marked with `model.variant_of`: one sold
+as both Flex and Spot, one US-only Spot, and one Spot id without a base.
 
 | Imported path | SHA-256 |
 | --- | --- |
-| `fireworks-1221.json` | `37470b88877755cff8a30a49437e33f132417aa598f4a56b106f300c7dab3e08` |
+| `service-levels-58f75bc4.json` | `5edfdf1819a5100b897e1d34e4a76f10ed7945658ad45d72066072ed15c2fc32` |

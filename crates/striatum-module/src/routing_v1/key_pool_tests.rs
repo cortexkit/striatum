@@ -402,6 +402,7 @@ fn configure_pool_keys(
             model_type: None,
             model_kind: None,
             mode_of: None,
+            named_only: false,
             lineage: fact.family.clone(),
         })
         .collect();

@@ -928,3 +928,37 @@ fn selection_requests_and_refusals_match_published_routing_vectors() {
         assert_eq!(refusal.code.as_str(), "invalid_requirements");
     }
 }
+
+#[tokio::test]
+async fn decision_models_marked_as_variants_run_only_when_named() {
+    let harness = rig(
+        |catalog| {
+            decision_grades(catalog);
+            // Clef holds the best grade, so it would also set the quality bar.
+            for model in [CLEF, FLASH] {
+                catalog["models"][model]["model.variant_of"] =
+                    json!({"model_id":null, "levels":["spot"], "region":null});
+            }
+        },
+        |_| {},
+    );
+    let route = harness.bind(reserved("broca"), None).await;
+    for iq in [0, 100] {
+        assert_eq!(
+            route_key(&selected(&route, json!({"iq":iq})).await),
+            JEV,
+            "iq={iq}"
+        );
+    }
+    let mut pinned = request(json!({"iq":0}));
+    pinned["pin"] = json!(CLEF);
+    assert_eq!(
+        route_key(&result(route.call("route.select", &pinned).await)),
+        CLEF
+    );
+    harness.edit_config(|config| {
+        config["consumers"][CONSUMER]["mode"] = json!("ladder");
+        config["consumers"][CONSUMER]["ladder"] = json!([CLEF]);
+    });
+    assert_eq!(route_key(&selected(&route, json!({"iq":0})).await), CLEF);
+}
