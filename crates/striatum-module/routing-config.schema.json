@@ -348,11 +348,12 @@
           "x-ck-required": false
         },
         "ladder": {
-          "description": "Ordered model preferences, written as provider/model or provider/model:variant.",
+          "description": "Routing tries these models from top to bottom and uses the first available one.",
           "items": {
-            "description": "One model preference, as provider/model or provider/model:variant.",
+            "description": "Choose a model and optionally set its reasoning effort.",
             "type": "string",
             "x-ck-apply": "live",
+            "x-ck-kind": "model_ref",
             "x-ck-layers": [
               "user"
             ],
@@ -364,6 +365,7 @@
           "x-ck-layers": [
             "user"
           ],
+          "x-ck-ordered": true,
           "x-ck-required": false
         },
         "max_output_tokens": {
