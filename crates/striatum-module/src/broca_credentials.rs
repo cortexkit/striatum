@@ -285,7 +285,7 @@ pub struct CredentialData {
         BTreeMap<String, crate::routing_v1::runners::enrollment::Identity>,
     pub(crate) runner_catalog_wake: Arc<tokio::sync::Notify>,
     pub(crate) runner_service_tiers:
-        BTreeMap<String, cortexkit_role_llm_runner::service_tier::ServiceTiers>,
+        BTreeMap<String, crate::routing_v1::runners::RunnerServiceTiers>,
     pub(crate) runner_routed_accounts: BTreeMap<String, Vec<String>>,
     pub(crate) runner_serves: BTreeMap<String, crate::routing_v1::runners::RunnerServes>,
     pub(crate) runner_describe_connected: BTreeSet<String>,

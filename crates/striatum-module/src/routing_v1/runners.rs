@@ -1021,9 +1021,15 @@ pub(crate) fn declarations_from_catalog(
         .collect()
 }
 
-pub(crate) fn service_tiers_from_describe(
-    value: &serde_json::Value,
-) -> Option<cortexkit_role_llm_runner::service_tier::ServiceTiers> {
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct RunnerServiceTiers {
+    pub(crate) legacy: cortexkit_role_llm_runner::service_tier::ServiceTiers,
+    pub(crate) by_provider: Option<cortexkit_role_llm_runner::service_tier::ProviderServiceTiers>,
+}
+
+pub(crate) fn service_tiers_from_describe(value: &serde_json::Value) -> Option<RunnerServiceTiers> {
+    use cortexkit_role_llm_runner::service_tier as contract;
+
     let value = value.get("result").unwrap_or(value);
     if !value
         .get("capabilities")?
@@ -1033,9 +1039,20 @@ pub(crate) fn service_tiers_from_describe(
     {
         return None;
     }
-    let tiers = serde_json::from_value(value.get("service_tiers")?.clone()).ok()?;
-    cortexkit_role_llm_runner::service_tier::check_service_tiers(&tiers).ok()?;
-    Some(tiers)
+    let legacy = serde_json::from_value(value.get("service_tiers")?.clone()).ok()?;
+    contract::check_service_tiers(&legacy).ok()?;
+    let by_provider = match value.get("service_tiers_by_provider") {
+        None => None,
+        Some(raw) => {
+            let tiers = serde_json::from_value(raw.clone()).ok()?;
+            contract::check_service_tiers_by_provider(&tiers).ok()?;
+            Some(tiers)
+        }
+    };
+    Some(RunnerServiceTiers {
+        legacy,
+        by_provider,
+    })
 }
 
 pub(crate) fn routed_accounts_from_describe(value: &serde_json::Value) -> Option<Vec<String>> {

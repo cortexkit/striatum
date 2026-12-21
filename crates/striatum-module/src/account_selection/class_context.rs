@@ -821,7 +821,7 @@ impl ClassContext {
     }
     pub(crate) fn apply_configured_service_tiers(
         &mut self,
-        facts: &mut [striatum_core::ModelFact],
+        facts: &mut Vec<striatum_core::ModelFact>,
         resolve: impl Fn(
             &striatum_core::ModelFact,
         ) -> Option<cortexkit_role_routing::service_tier::ServiceTier>,
@@ -829,31 +829,28 @@ impl ClassContext {
         registry: &crate::routing_v1::runners::Registry,
         priced: bool,
     ) -> BTreeMap<String, cortexkit_role_routing::service_tier::ServiceTier> {
-        use cortexkit_role_routing::service_tier::ServiceTier;
+        use cortexkit_role_routing::service_tier::fallback;
         let mut chosen = BTreeMap::new();
         let mut accounts = BTreeMap::new();
-        for fact in facts {
+        facts.retain_mut(|fact| {
             self.tier_accounts = None;
             let key = format!("{}/{}", fact.provider_id, fact.model_id);
             let requested = resolve(fact);
-            let standard_accounts = self
-                .class(fact, priced)
-                .rows
-                .iter()
-                .map(|row| row.id.clone())
-                .collect();
-            accounts.insert(key.clone(), standard_accounts);
-            let Some(requested) = requested else { continue };
-            for tier in ServiceTier::ALL
-                .iter()
-                .rev()
-                .copied()
-                .filter(|tier| *tier <= requested)
-            {
+            for tier in fallback(requested.unwrap_or_default()) {
                 self.tier_accounts = None;
                 if tier.is_standard() {
-                    chosen.insert(key.clone(), tier);
-                    break;
+                    accounts.insert(
+                        key.clone(),
+                        self.class(fact, priced)
+                            .rows
+                            .iter()
+                            .map(|row| row.id.clone())
+                            .collect(),
+                    );
+                    if requested.is_some() {
+                        chosen.insert(key, tier);
+                    }
+                    return true;
                 }
                 self.apply_service_tier(
                     std::slice::from_mut(fact),
@@ -866,13 +863,60 @@ impl ClassContext {
                 let eligible = self.service_tier_accounts(&fact.provider_id, &fact.model_id);
                 if !eligible.is_empty() {
                     accounts.insert(key.clone(), eligible);
-                    chosen.insert(key.clone(), tier);
-                    break;
+                    chosen.insert(key, tier);
+                    return true;
                 }
             }
-        }
+            // Drop this route rather than leaving its account list empty:
+            // panel scoring can consider keyless routes without that list.
+            false
+        });
         self.tier_accounts = (!accounts.is_empty()).then_some(accounts);
         chosen
+    }
+
+    // Admission filters for the level before asking the allocator about
+    // current availability, so a supported account can still yield a hold.
+    pub(super) fn accounts_supporting_tier(
+        &self,
+        fact: &striatum_core::ModelFact,
+        tier: &str,
+        runner: &str,
+        priced: bool,
+    ) -> BTreeSet<String> {
+        let registry = crate::routing_v1::runners::Registry::build(
+            self.config.as_ref(),
+            &self.credentials,
+            &self.facts,
+            self.now_ms.max(0) as u64,
+        );
+        let Some(runner) = registry.get(runner) else {
+            return BTreeSet::new();
+        };
+        let route = striatum_core::fact_to_route(fact);
+        if !registry.runs(&runner.policy, &route.route_key, &route.capacity_key) {
+            return BTreeSet::new();
+        }
+        self.class(fact, priced)
+            .rows
+            .into_iter()
+            .filter(|row| {
+                crate::service_tiers::model_offers_for_credential(
+                    &self.credentials,
+                    fact,
+                    row,
+                    tier,
+                    self.now_ms.max(0) as u64,
+                ) && crate::service_tiers::runner_supports(
+                    &self.credentials,
+                    runner,
+                    fact,
+                    row,
+                    tier,
+                ) && self.tier_plan_rate(fact, row, tier).is_some()
+            })
+            .map(|row| row.id.clone())
+            .collect()
     }
 
     pub(crate) fn apply_service_tier(
@@ -940,27 +984,7 @@ impl ClassContext {
                         rejections.push(reject("runner", Some(row)));
                         continue;
                     }
-                    let account = self.account_id(row);
-                    let credits = self
-                        .quota
-                        .readings
-                        .readings
-                        .values()
-                        .filter(|reading| {
-                            reading.account_id == account && reading.tombstoned_at_ms.is_none()
-                        })
-                        .max_by_key(|reading| reading.received_at_ms)
-                        .is_some_and(|reading| {
-                            crate::service_tiers::drawing_credits(&reading.entry)
-                        });
-                    if let Some(rate) = crate::service_tiers::plan_rate(
-                        &self.credentials.plan_prices,
-                        row,
-                        (&fact.provider_id, &fact.model_id),
-                        tier,
-                        credits,
-                        self.now_ms.max(0) as u64,
-                    ) {
+                    if let Some(rate) = self.tier_plan_rate(fact, row, tier) {
                         candidates.push((row.id.clone(), rate));
                     } else {
                         rejections.push(reject("plan", Some(row)));
@@ -992,6 +1016,31 @@ impl ClassContext {
         }
         self.tier_accounts = Some(allowed);
         rejections
+    }
+
+    fn tier_plan_rate(
+        &self,
+        fact: &striatum_core::ModelFact,
+        row: &cortexkit_claustrum_client::ListedCredential,
+        tier: &str,
+    ) -> Option<f64> {
+        let account = self.account_id(row);
+        let credits = self
+            .quota
+            .readings
+            .readings
+            .values()
+            .filter(|reading| reading.account_id == account && reading.tombstoned_at_ms.is_none())
+            .max_by_key(|reading| reading.received_at_ms)
+            .is_some_and(|reading| crate::service_tiers::drawing_credits(&reading.entry));
+        crate::service_tiers::plan_rate(
+            &self.credentials.plan_prices,
+            row,
+            (&fact.provider_id, &fact.model_id),
+            tier,
+            credits,
+            self.now_ms.max(0) as u64,
+        )
     }
 
     pub(crate) fn service_tier_accounts(&self, provider: &str, model: &str) -> Vec<String> {

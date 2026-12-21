@@ -200,7 +200,12 @@ pub(crate) fn runner_supports(
     credentials
         .runner_service_tiers
         .get(&runner.policy.module)
-        .and_then(|map| map.get(wire))
+        .and_then(|tiers| match &tiers.by_provider {
+            // A gateway can borrow catalog prices and a wire family, but not
+            // the runner's permission for the catalog provider.
+            Some(providers) => providers.get(&fact.provider_id)?.get(wire),
+            None => tiers.legacy.get(wire),
+        })
         .is_some_and(|support| support.levels.iter().any(|level| level.as_str() == tier))
 }
 

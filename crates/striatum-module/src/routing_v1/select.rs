@@ -447,7 +447,7 @@ async fn select_with_tier_fallback(
     inputs: &mut SelectionInputs,
     evaluation: Option<&Evaluation<'_>>,
 ) -> Result<Value, Refusal> {
-    use cortexkit_role_routing::service_tier::ServiceTier;
+    use cortexkit_role_routing::service_tier::{fallback, ServiceTier};
     let mut trace = TierTrace {
         project_settings,
         ..Default::default()
@@ -485,7 +485,9 @@ async fn select_with_tier_fallback(
             .decision_service_tier(&previous.decision_id)
             .map_err(store_refusal)?
         {
-            if let Some(tier) = ServiceTier::parse(&tier).filter(|tier| *tier <= requested) {
+            if let Some(tier) = ServiceTier::parse(&tier)
+                .filter(|tier| fallback(requested).any(|level| level == *tier))
+            {
                 let credential = deps
                     .store
                     .decision_provider_identity(&previous.decision_id)
@@ -516,12 +518,7 @@ async fn select_with_tier_fallback(
         }
     }
     let mut last = None;
-    for tier in ServiceTier::ALL
-        .iter()
-        .rev()
-        .copied()
-        .filter(|tier| *tier <= requested)
-    {
+    for tier in fallback(requested) {
         match select_at_tier(
             params,
             caller,

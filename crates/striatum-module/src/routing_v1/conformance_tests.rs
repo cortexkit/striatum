@@ -818,29 +818,22 @@ pub(super) fn publish_runner_serves(
     list: &Value,
 ) {
     let mut answer = json!({"capabilities": ["serves"], "serves": list});
-    for (capability, payload) in [
-        (
-            "service_tier",
-            credentials
-                .runner_service_tiers
-                .get(module)
-                .map(|tiers| ("service_tiers", json!(tiers))),
-        ),
-        (
-            "routed_accounts",
-            credentials
-                .runner_routed_accounts
-                .get(module)
-                .map(|methods| ("routed_accounts", json!(methods))),
-        ),
-    ] {
-        if let Some((member, payload)) = payload {
-            answer["capabilities"]
-                .as_array_mut()
-                .unwrap()
-                .push(json!(capability));
-            answer[member] = payload;
+    if let Some(tiers) = credentials.runner_service_tiers.get(module) {
+        answer["capabilities"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!("service_tier"));
+        answer["service_tiers"] = json!(tiers.legacy);
+        if let Some(providers) = &tiers.by_provider {
+            answer["service_tiers_by_provider"] = json!(providers);
         }
+    }
+    if let Some(methods) = credentials.runner_routed_accounts.get(module) {
+        answer["capabilities"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!("routed_accounts"));
+        answer["routed_accounts"] = json!(methods);
     }
     assert!(super::runners::DescribeCache::default().reply(
         module,
