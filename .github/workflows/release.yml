@@ -128,6 +128,16 @@ jobs:
         with:
           python-version: '3.12'
 
+      - name: Locate dumpbin for the Windows archive check
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $arch = $env:RUNNER_ARCH.ToLowerInvariant()
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $tool = & $vswhere -latest -products '*' -find "VC\Tools\MSVC\*\bin\Host$arch\$arch\dumpbin.exe" | Select-Object -First 1
+          if (!$tool) { throw "MSVC dumpbin not found for $arch" }
+          Split-Path $tool | Out-File $env:GITHUB_PATH -Append -Encoding utf8
+
       - name: Install Linux release toolchain
         if: runner.os == 'Linux'
         env:

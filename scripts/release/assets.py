@@ -9,6 +9,7 @@ import re
 import shutil
 import stat
 import subprocess
+import sys
 import tempfile
 from zipfile import ZIP_DEFLATED, BadZipFile, ZipFile
 
@@ -92,6 +93,9 @@ def verify_target(args):
         with archive.open(member) as source, executable.open("xb") as destination:
             shutil.copyfileobj(source, destination)
         executable.chmod(0o755)
+        if args.target.startswith("windows-"):
+            checker = Path(__file__).with_name("check_windows_imports.py")
+            subprocess.run([sys.executable, str(checker), str(executable)], check=True)
         if args.target.startswith("linux-"):
             check_glibc(executable, label=f"{path.name}:{member.filename}")
         manifest = json.loads(probe(executable, "--print-manifest"))["manifest"]
