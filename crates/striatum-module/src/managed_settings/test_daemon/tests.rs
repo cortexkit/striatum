@@ -96,6 +96,16 @@ impl Daemon {
         user: Value,
         advertise: Advertise,
     ) -> (Self, Connection) {
+        Self::connect_reporting(module_id, path, user, advertise, Default::default()).await
+    }
+
+    pub(crate) async fn connect_reporting(
+        module_id: &str,
+        path: &Path,
+        user: Value,
+        advertise: Advertise,
+        wake: crate::preferences_changed::Wake,
+    ) -> (Self, Connection) {
         let (tx, mut rx) = mpsc::channel(16);
         let (hints, mut pushes) = mpsc::unbounded_channel();
         let state = Arc::new(Mutex::new(State {
@@ -111,6 +121,7 @@ impl Daemon {
             PROTOCOL_VERSION,
             &tx,
             matches!(advertise, Advertise::Hello),
+            wake,
         )
         .unwrap();
         let (ready_tx, ready) = tokio::sync::oneshot::channel();

@@ -171,8 +171,12 @@ fn register(path: &Path, wire: &Arc<Wire>) {
 impl Slot {
     async fn load(&self, wire: &Wire, project: &str, refresh: bool) -> Option<Arc<Overrides>> {
         let mut cache = self.view.lock().await;
-        let view = self.load_locked(&mut cache, wire, project, refresh).await;
+        let (view, changed) = self.load_locked(&mut cache, wire, project, refresh).await;
         self.last_good.lock().unwrap().clone_from(&cache.last_good);
+        drop(cache);
+        if changed {
+            wire.wake.changed();
+        }
         view
     }
 
@@ -182,22 +186,28 @@ impl Slot {
         wire: &Wire,
         project: &str,
         refresh: bool,
-    ) -> Option<Arc<Overrides>> {
+    ) -> (Option<Arc<Overrides>>, bool) {
         if !refresh {
             match &cache.retry {
-                None if cache.last_good.is_some() => return cache.last_good.clone(),
+                None if cache.last_good.is_some() => return (cache.last_good.clone(), false),
                 Some(retry) if retry.after > Instant::now() => {
-                    return if retry.use_user_view {
+                    let view = if retry.use_user_view {
                         Some(Arc::default())
                     } else {
                         cache.last_good.clone()
                     };
+                    return (view, false);
                 }
                 _ => {}
             }
         }
+        let mut changed = false;
         match fetch(wire, project).await {
             Ok(Delivery::Applied(view)) => {
+                changed = cache
+                    .last_good
+                    .as_ref()
+                    .is_some_and(|previous| !previous.same_routing_preferences(&view));
                 cache.last_good = Some(Arc::new(view));
                 cache.retry = None;
             }
@@ -218,19 +228,19 @@ impl Slot {
                         "unknown_project: using user routing settings"
                     );
                 }
-                return Some(Arc::default());
+                return (Some(Arc::default()), false);
             }
             Err(reason) => {
                 // A failed fetch does not withdraw the last delivered view.
                 cache.retry = Some(Retry::later(false));
                 self.warn_unavailable(project, &reason);
-                return cache.last_good.clone();
+                return (cache.last_good.clone(), false);
             }
         }
         if let Some(view) = &cache.last_good {
             self.warn_about_view(project, view);
         }
-        cache.last_good.clone()
+        (cache.last_good.clone(), changed)
     }
 
     fn warn_unavailable(&self, project_id: &str, reason: &str) {

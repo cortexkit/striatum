@@ -210,6 +210,21 @@ impl LiveConfig {
         serde_json::to_value(&self.config).unwrap()
     }
 
+    fn same_routing_preferences(&self, other: &Self) -> bool {
+        // Compare parsed settings, not the delivery revision or file bytes.
+        // The serialized settings omit the internal, effective cost divisors.
+        let preferences = |active: &Self| {
+            let mut value = serde_json::to_value(&active.config).expect("parsed routing settings");
+            let fields = value.as_object_mut().expect("routing settings object");
+            fields.remove("catalog");
+            fields.remove("retention");
+            value
+        };
+        self.config.model_routing.subscription_multipliers
+            == other.config.model_routing.subscription_multipliers
+            && preferences(self) == preferences(other)
+    }
+
     pub(crate) fn consumer_priorities(
         &self,
     ) -> BTreeMap<String, cortexkit_role_routing::declarations::ConsumerPriority> {
@@ -743,25 +758,28 @@ fn publish_live_config(config: LiveConfig) -> Arc<LiveConfig> {
     Arc::new(config)
 }
 
-pub(super) fn apply_managed(path: &Path, effective: &serde_json::Value) -> Result<(), String> {
+pub(super) fn apply_managed(path: &Path, effective: &serde_json::Value) -> Result<bool, String> {
     let document = serde_json::to_string(effective).map_err(|error| error.to_string())?;
     let next = build_live_config(path, Some(document))?;
     let mut caches = live_configs().lock().unwrap();
     if caches.get(path).is_some_and(|cache| {
         cache.managed && cache.active.document.as_ref() == next.document.as_ref()
     }) {
-        return Ok(());
+        return Ok(false);
     }
-    caches.insert(
+    let active = publish_live_config(next);
+    let previous = caches.insert(
         path.to_path_buf(),
         LiveConfigCache {
             managed: true,
             stamp: None,
             pending: None,
-            active: publish_live_config(next),
+            active: Arc::clone(&active),
         },
     );
-    Ok(())
+    drop(caches);
+    Ok(previous
+        .is_some_and(|cache| cache.managed && !cache.active.same_routing_preferences(&active)))
 }
 
 fn live_config_at(path: &Path, now: Instant) -> Result<Arc<LiveConfig>, String> {
@@ -1322,9 +1340,19 @@ impl LiveConfig {
     }
 }
 
+fn file_preferences_changed(path: &Path, previous: &LiveConfig, active: &Arc<LiveConfig>) -> bool {
+    let active_file = live_configs()
+        .lock()
+        .unwrap()
+        .get(path)
+        .is_some_and(|cache| !cache.managed && Arc::ptr_eq(&cache.active, active));
+    active_file && !previous.same_routing_preferences(active)
+}
+
 pub async fn config_refresh_loop(
     path: PathBuf,
     credentials: crate::broca_credentials::SharedBrocaCredentials,
+    wake: crate::preferences_changed::Wake,
 ) {
     let mut active = live_config(&path);
     if let Ok(mut credentials) = credentials.lock() {
@@ -1338,12 +1366,16 @@ pub async fn config_refresh_loop(
             let next = live_config(&path);
             if !Arc::ptr_eq(&active, &next) {
                 eprintln!("[striatum] routing-config-reloaded: {}", path.display());
+                let changed = file_preferences_changed(&path, &active, &next);
                 active = next;
                 if let Ok(mut credentials) = credentials.lock() {
                     credentials
                         .concurrency_caps
                         .publish_settings(active.concurrency_caps());
                     credentials.catalog_wake.notify_one();
+                }
+                if changed {
+                    wake.changed();
                 }
             }
         });
@@ -1353,6 +1385,50 @@ pub async fn config_refresh_loop(
 #[cfg(test)]
 mod live_snapshot_tests {
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn file_preferences_wake_only_after_effective_reload() {
+        let scratch = cortexkit_test_support::ScratchDir::new("file-preferences-wake");
+        let path = scratch.join("routing.jsonc");
+        let write = |document| {
+            std::fs::write(&path, document).unwrap();
+            let now = Instant::now();
+            live_config_at(&path, now).unwrap();
+            live_config_at(&path, now + RELOAD_DEBOUNCE).unwrap()
+        };
+        write(r#"{"consumers":{"example.worker":{"service_tier":"standard"}}}"#);
+        let (wake, mut changes) = crate::preferences_changed::Wake::for_test();
+        let task = tokio::spawn(config_refresh_loop(path.clone(), Default::default(), wake));
+        tokio::task::yield_now().await;
+        let poll = || async {
+            tokio::time::advance(CONFIG_POLL_INTERVAL + Duration::from_millis(1)).await;
+            tokio::task::yield_now().await;
+        };
+        poll().await;
+        assert!(!changes.has_changed().unwrap(), "initial file load");
+        write(r#"{"consumers":{"example.worker":{"service_tier":"not-a-tier"}}}"#);
+        poll().await;
+        assert!(!changes.has_changed().unwrap(), "invalid file reload");
+        write(r#"{ /* reformat */ "consumers": {"example.worker": {"service_tier": "standard"}}}"#);
+        poll().await;
+        assert!(!changes.has_changed().unwrap(), "equivalent file reload");
+
+        let fast = write(r#"{"consumers":{"example.worker":{"service_tier":"fast"}}}"#);
+        assert!(
+            !changes.has_changed().unwrap(),
+            "file read alone does not wake"
+        );
+        poll().await;
+        assert!(changes.has_changed().unwrap(), "effective file reload");
+        assert!(Arc::ptr_eq(&fast, &live_config(&path)));
+        changes.borrow_and_update();
+        poll().await;
+        assert!(
+            !changes.has_changed().unwrap(),
+            "same snapshot on the next poll"
+        );
+        task.abort();
+    }
 
     /// Runs at the start of every file stamp, so a test can hold one
     /// reader inside its file read and hash.

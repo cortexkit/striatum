@@ -141,11 +141,12 @@ async fn unreachable_bus_at_start_polls_insula_after_the_first_dial() {
         assert!(!fact_stream_advertised(&live).await);
         reply(&mut insula, &poll, json!({"result": []})).await;
     };
+    let (_wake, _publisher, bus_slot) = crate::preferences_changed::channel();
     tokio::select! {
         result = timeout(Duration::from_secs(30), verify) => {
             result.expect("startup outage fixture did not finish");
         }
-        () = delivery_loop(path, &live, scratch.path().to_owned(), catalog_handler(&live)) => {
+        () = delivery_loop(path, &live, scratch.path().to_owned(), catalog_handler(&live), bus_slot) => {
             panic!("quota delivery loop stopped during startup");
         }
     }

@@ -56,6 +56,7 @@ mod memory_measurements;
 mod operator_commands;
 mod panel_policy;
 mod plan_coverage;
+mod preferences_changed;
 mod project_settings;
 mod quota_bus;
 mod quota_cache;
@@ -486,6 +487,7 @@ where
         *guard = restore_quota_cache(store.as_ref());
     }
     logging::startup_phase("reasoning catalog attached and quota cache restored");
+    let (wake, publisher, bus_slot) = preferences_changed::channel();
     let mut settings = if daemon_has_config_gate {
         Some(managed_settings::Session::start(
             &config.module_id,
@@ -496,6 +498,7 @@ where
             ack.subc_capabilities
                 .iter()
                 .any(|capability| capability == managed_settings::PROJECTS_CAPABILITY),
+            wake.clone(),
         )?)
     } else {
         None
@@ -521,7 +524,16 @@ where
         broca_credentials,
         override_path,
         operator_config_path,
-    } = background::start(config, store, &quota_cache, &catalog_health).await?;
+    } = background::start(
+        config,
+        store,
+        &quota_cache,
+        &catalog_health,
+        wake,
+        publisher,
+        bus_slot,
+    )
+    .await?;
     logging::startup_phase("background startup finished");
 
     let min_band: SharedMinBand = Arc::new(std::sync::Mutex::new(

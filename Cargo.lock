@@ -2320,6 +2320,7 @@ dependencies = [
  "cortexkit-store-types",
  "cortexkit-test-support",
  "dhat",
+ "getrandom 0.4.3",
  "rusqlite",
  "schemars",
  "serde",

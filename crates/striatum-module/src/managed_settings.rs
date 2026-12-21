@@ -101,7 +101,7 @@ impl Settings {
         }
     }
 
-    fn config_apply(&self, view: &ConfigView) -> Result<(), Vec<String>> {
+    fn config_apply(&self, view: &ConfigView) -> Result<bool, Vec<String>> {
         if view.project_id.is_some()
             || !matches!(
                 view.status,

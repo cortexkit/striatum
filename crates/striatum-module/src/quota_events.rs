@@ -1010,6 +1010,7 @@ pub(super) async fn run(
     accounts: account_quota::SharedAccountQuota,
     store: SharedStore,
     handler: crate::route_facts::Handler,
+    bus_slot: crate::preferences_changed::BusSlot,
 ) {
     let live = LiveQuota {
         cache,
@@ -1024,7 +1025,7 @@ pub(super) async fn run(
     // usage.get reply. Neither side cancels an in-flight delivery at each tick.
     tokio::select! {
         _ = flush_snapshot_loop(Arc::clone(&live.cache), Arc::clone(&live.store), SNAPSHOT_FLUSH_INTERVAL) => {},
-        _ = delivery_loop(connection_file, &live, project_root, handler) => {},
+        _ = delivery_loop(connection_file, &live, project_root, handler, bus_slot) => {},
     }
 }
 
@@ -1033,6 +1034,7 @@ async fn delivery_loop(
     live: &LiveQuota,
     project_root: PathBuf,
     handler: crate::route_facts::Handler,
+    bus_slot: crate::preferences_changed::BusSlot,
 ) {
     let mut source = Insula::new(connection_file.clone(), project_root);
     let mut state = SequenceState::default();
@@ -1053,7 +1055,12 @@ async fn delivery_loop(
                     Instant::now(),
                     striatum_store::job_timing::run(
                         "quota_feed_attach",
-                        quota_bus::attach(&connection_file, handler.clone(), &mut connection),
+                        quota_bus::attach(
+                            &connection_file,
+                            handler.clone(),
+                            &mut connection,
+                            &bus_slot,
+                        ),
                     ),
                 )
                 .await

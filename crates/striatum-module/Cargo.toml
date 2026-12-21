@@ -28,6 +28,7 @@ cortexkit-bus-naming = { workspace = true }
 cortexkit-bus-nats = { workspace = true }
 cortexkit-bus-trait = { workspace = true }
 cortexkit-doctor = { version = "=0.6.0", default-features = false }
+getrandom = "=0.4.3"
 # The routing/v1 role contract: wire shapes and validators for the v1 ops.
 cortexkit-role-routing = { workspace = true }
 cortexkit-role-budget = { workspace = true }

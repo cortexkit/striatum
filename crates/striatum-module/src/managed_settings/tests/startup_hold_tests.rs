@@ -25,6 +25,7 @@ impl Daemon {
             crate::PROTOCOL_VERSION,
             &writer,
             true,
+            Default::default(),
         )
         .unwrap();
         let waiting = tokio::spawn(async move {

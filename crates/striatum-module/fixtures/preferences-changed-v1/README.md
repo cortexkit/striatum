@@ -1,0 +1,1 @@
+`live-hint.json` records a synthetic `event.striatum.preferences_changed.v1` publication. The `body` string represents the exact UTF-8 bytes on the wire, without a trailing newline. The revision is the event ID; there is no event envelope or separate ID header. The `live` subject has no durable consumer or history.

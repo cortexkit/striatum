@@ -18,6 +18,10 @@ pub(crate) struct Overrides {
 }
 
 impl Overrides {
+    pub(crate) fn same_routing_preferences(&self, other: &Self) -> bool {
+        self.consumers == other.consumers && self.model_limits == other.model_limits
+    }
+
     pub(crate) fn has_scoped_layer(view: &ConfigView) -> bool {
         view.sources
             .values()

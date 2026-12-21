@@ -154,6 +154,9 @@ pub(super) async fn start(
     store: &SharedStore,
     quota_cache: &SharedQuotaCache,
     catalog_health: &SharedCatalogHealth,
+    wake: crate::preferences_changed::Wake,
+    publisher: crate::preferences_changed::Publisher,
+    bus_slot: crate::preferences_changed::BusSlot,
 ) -> Result<BackgroundState, ModuleError> {
     // Restore quota identities, the full credential listing and catalog readiness
     // before requests run. Store reads belong on the blocking pool, not Tokio workers.
@@ -175,6 +178,7 @@ pub(super) async fn start(
     // on their own timer. Each retention pass re-reads how long every table keeps its
     // rows from the routing file's `retention` block.
     let mut loops = BackgroundLoops::default();
+    loops.spawn("routing preferences publisher", publisher.run());
     loops.spawn(
         "account maintenance",
         account_tick_loop(Arc::clone(store), ACCOUNT_TICK_PERIOD),
@@ -210,6 +214,7 @@ pub(super) async fn start(
                 credentials: Arc::clone(&broca_credentials),
                 config_path: config.config_path.clone(),
             },
+            bus_slot,
         ),
     );
     loops.spawn(
@@ -274,6 +279,7 @@ pub(super) async fn start(
         config_overrides::config_refresh_loop(
             override_path.clone(),
             Arc::clone(&broca_credentials),
+            wake,
         ),
     );
 

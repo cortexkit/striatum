@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, num::NonZeroU64};
 use subc_protocol::config::Layer;
 
-#[derive(Debug, Default, Clone, Deserialize, Serialize, JsonSchema)]
+#[derive(Debug, Default, Clone, PartialEq, Deserialize, Serialize, JsonSchema)]
 pub(crate) struct ModelLimits {
     /// Apply these rules first to calls attributed to the named Alfonso.
     #[serde(default)]
@@ -17,7 +17,7 @@ pub(crate) struct ModelLimits {
     rules: BTreeMap<String, ModelLimitRule>,
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct ModelLimitRule {
     /// Cap the total context window in tokens without raising the catalog window.
@@ -34,7 +34,7 @@ struct ModelLimitRule {
     layers: LeafLayers,
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct TokenLimits {
     /// Cap the total context window in tokens for this workload.
@@ -47,7 +47,7 @@ struct TokenLimits {
     layers: LeafLayers,
 }
 
-#[derive(Debug, Default, Clone, Copy)]
+#[derive(Debug, Default, Clone, Copy, PartialEq)]
 struct LeafLayers {
     context: Option<ScopedLayer>,
     output: Option<ScopedLayer>,

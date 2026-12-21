@@ -53,6 +53,7 @@ impl Session {
         negotiated_ver: u8,
         writer: &mpsc::Sender<Frame>,
         projects_advertised: bool,
+        wake: crate::preferences_changed::Wake,
     ) -> Result<Self, ModuleError> {
         let settings = Settings {
             module_id: module_id.into(),
@@ -67,6 +68,7 @@ impl Session {
             next_corr: AtomicU64::new(crate::HELLO_CORR + 1),
             projects: Projects::default(),
             changed: Notify::new(),
+            wake,
         });
         let (ready_tx, ready) = oneshot::channel();
         let mut driver = Driver {
@@ -209,6 +211,7 @@ pub(super) struct Wire {
     next_corr: AtomicU64,
     pub(super) projects: Projects,
     changed: Notify,
+    pub(super) wake: crate::preferences_changed::Wake,
 }
 
 impl Wire {
@@ -362,6 +365,7 @@ impl Driver {
                 return;
             }
         };
+        let live_refresh = self.has_view;
         if let Some(pending) = reply.pending {
             let Some(attempt) = pending.attempt.filter(|_| {
                 pending.status == ConfigStatus::Pending && pending.project_id.is_none()
@@ -373,13 +377,15 @@ impl Driver {
                 // Recover the approved view first so a rejected pending generation
                 // cannot leave routing without settings it could already run on.
                 if let Some(active) = reply.active {
-                    if active.status != ConfigStatus::Active || self.apply(active).await.is_err() {
+                    if active.status != ConfigStatus::Active
+                        || self.apply(active, false).await.is_err()
+                    {
                         tracing::warn!("could not recover the active routing settings view");
                         return;
                     }
                 }
             }
-            self.apply_and_report(pending, attempt).await;
+            self.apply_and_report(pending, attempt, live_refresh).await;
         } else if let Some(active) = reply.active {
             if active.project_id.is_some()
                 || !matches!(
@@ -393,8 +399,8 @@ impl Driver {
             } else if let Some(attempt) = active.attempt.filter(|_| active.status.is_active()) {
                 // A changed declaration can receive the old approved view with
                 // a connection-local delivery attempt of its own.
-                self.apply_and_report(active, attempt).await;
-            } else if let Err(reasons) = self.apply(active).await {
+                self.apply_and_report(active, attempt, live_refresh).await;
+            } else if let Err(reasons) = self.apply(active, live_refresh).await {
                 tracing::warn!(?reasons, "routing settings view was rejected");
             }
         } else {
@@ -402,22 +408,25 @@ impl Driver {
         }
     }
 
-    async fn apply_and_report(&mut self, view: ConfigView, attempt: u64) {
-        let result = self.apply(view.clone()).await;
+    async fn apply_and_report(&mut self, view: ConfigView, attempt: u64, live_refresh: bool) {
+        let result = self.apply(view.clone(), live_refresh).await;
         self.report = Some(applied_request(&view, attempt, &result));
         self.send_report().await;
     }
 
-    async fn apply(&mut self, view: ConfigView) -> Result<(), Vec<String>> {
+    async fn apply(&mut self, view: ConfigView, live_refresh: bool) -> Result<(), Vec<String>> {
         let settings = Arc::clone(&self.wire.settings);
         let view = Arc::new(view);
         let delivered = Arc::clone(&view);
-        crate::shutdown::spawn_blocking(move || settings.config_apply(&delivered))
+        let changed = crate::shutdown::spawn_blocking(move || settings.config_apply(&delivered))
             .await
             .map_err(|error| vec![format!("config.apply: {error}")])??;
         self.wire
             .projects
             .set_global(&self.wire, &self.wire.settings.path, view);
+        if live_refresh && changed {
+            self.wire.wake.changed();
+        }
         self.has_view = true;
         self.finish_wait(Ok(()));
         Ok(())

@@ -33,6 +33,7 @@ impl Drop for AttachedBus {
 pub(super) struct ConnectedBus {
     client: Arc<BusClient>,
     multiplier_task: tokio::task::JoinHandle<()>,
+    _preferences: crate::preferences_changed::Binding,
 }
 
 impl Drop for ConnectedBus {
@@ -45,6 +46,7 @@ pub(super) async fn attach(
     path: &Path,
     handler: Handler,
     connection: &mut Option<ConnectedBus>,
+    bus_slot: &crate::preferences_changed::BusSlot,
 ) -> Result<AttachedBus, String> {
     tokio::time::timeout(Duration::from_secs(15), async {
         if connection
@@ -57,7 +59,7 @@ pub(super) async fn attach(
             }
         }
         if connection.is_none() {
-            *connection = Some(connect(path).await?);
+            *connection = Some(connect(path, bus_slot).await?);
         }
         attach_inner(Arc::clone(&connection.as_ref().unwrap().client), handler).await
     })
@@ -65,7 +67,10 @@ pub(super) async fn attach(
     .map_err(|_| "bus attach timeout".to_owned())?
 }
 
-async fn connect(path: &Path) -> Result<ConnectedBus, String> {
+async fn connect(
+    path: &Path,
+    bus_slot: &crate::preferences_changed::BusSlot,
+) -> Result<ConnectedBus, String> {
     let consumer = SubcConsumer::connect(path, ConsumerOptions::default())
         .await
         .map_err(|e| e.to_string())?;
@@ -82,6 +87,7 @@ async fn connect(path: &Path) -> Result<ConnectedBus, String> {
         async move { multiplier::watch(&client).await }
     });
     Ok(ConnectedBus {
+        _preferences: bus_slot.bind(Arc::clone(&client)),
         client,
         multiplier_task,
     })
