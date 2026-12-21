@@ -2101,6 +2101,18 @@ impl RoutingSubject for KitSubject {
     }
 
     async fn route(&self, stamp: &RouteStamp) -> Result<KitRoute, String> {
+        // The kit names Agent Coordination directly. Its route stamp has no
+        // claim field, so supply the daemon's own-connection stamp at bind.
+        if stamp.principal == "reserved:prefrontal"
+            && stamp.scope.is_none()
+            && stamp.project_id.is_none()
+        {
+            let harness = self.harness();
+            return Ok(KitRoute {
+                route: super::pool_block_tests::bound(&harness, "own", false).await,
+                profiles: harness.selection_profiles.clone(),
+            });
+        }
         if stamp.principal == "reserved:prefrontal-core" {
             // The routing conformance suite sends pin_origin checks from
             // reserved:prefrontal-core instead of its usual example-consumer.
@@ -2348,6 +2360,9 @@ async fn routing_v1_conformance_kit_matches_served_checks() {
         "continue_account_decision_chain",
         "account_head_turn_runner",
         "account_head_turn_non_runner",
+        "pool_block_empty_roster_no_proof",
+        "pool_block_invalid_params_refused",
+        "pool_block_unbound_callers_refused",
         "fork_of_parent_account",
         "fork_of_blocked_parent",
         "fork_of_unknown_retry",

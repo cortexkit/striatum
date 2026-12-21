@@ -65,7 +65,7 @@ async fn request(
     route_principals()
         .lock()
         .unwrap()
-        .insert(channel, (7, principal.into()));
+        .insert(channel, crate::route_transport::test_principal(7, principal.into()));
     let frame = Frame::build(
         FrameType::Request,
         Flags::new(false, Priority::Interactive, false),

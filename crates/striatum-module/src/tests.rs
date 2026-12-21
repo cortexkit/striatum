@@ -277,10 +277,10 @@ pub(super) fn authorize_legacy_policy_fixture(params: &serde_json::Value, config
             "module_id": owner, "nonce_verified": true,
             "role_declarations": {"routing/v1": {"consumers": [{"name": target}]}}
         }]));
-        route_principals()
-            .lock()
-            .unwrap()
-            .insert(7, (1, format!("reserved:{owner}")));
+        route_principals().lock().unwrap().insert(
+            7,
+            crate::route_transport::test_principal(1, format!("reserved:{owner}")),
+        );
     }
 }
 
