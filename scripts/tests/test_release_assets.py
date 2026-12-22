@@ -1,15 +1,19 @@
-"""Exercise the Linux release commands with GNU readelf output fixtures."""
+"""Exercise release packaging, Linux glibc checks and notice workflow wiring."""
 
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 import tempfile
 import unittest
+from zipfile import ZipFile
 
 
 ASSETS = Path(__file__).resolve().parents[1] / "release" / "assets.py"
+WORKFLOW = ASSETS.parents[2] / ".github" / "workflows" / "release.yml"
+NOTICES = "THIRD-PARTY-NOTICES.md"
 VERSION = "1.2.3"
 REVISION = "a" * 40
 VERSION_INFO = """
@@ -78,6 +82,7 @@ class ReleaseGlibcTests(unittest.TestCase):
 
     def test_rejects_a_zip_containing_glibc_2_29_even_if_the_source_is_compatible(self):
         self.fixture("2.29")
+        (self.root / NOTICES).write_text("Fixture notices\n", encoding="utf-8")
         result = self.invoke("pack", self.root, self.archives, "linux-arm64")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.fixture("2.28")
@@ -86,3 +91,94 @@ class ReleaseGlibcTests(unittest.TestCase):
         self.assertEqual(result.returncode, 1, result.stdout)
         self.assertIn("ck-striatum-linux-arm64.zip:ck-striatum: requires GLIBC_2.29", result.stderr)
         self.assertFalse((self.archives / "ck-striatum-linux-arm64.zip.sha256").exists())
+
+    def test_pack_refuses_to_make_a_zip_without_notices(self):
+        self.fixture("2.28")
+        result = self.invoke("pack", self.root, self.archives, "linux-arm64")
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertIn(NOTICES, result.stderr)
+        self.assertFalse((self.archives / "ck-striatum-linux-arm64.zip").exists())
+
+    def test_verify_target_refuses_a_zip_without_notices(self):
+        self.fixture("2.28")
+        self.archives.mkdir()
+        path = self.archives / "ck-striatum-linux-arm64.zip"
+        with ZipFile(path, "x") as archive:
+            archive.write(self.binary, arcname=self.binary.name)
+
+        result = self.invoke("verify-target", self.archives, "linux-arm64", VERSION, REVISION)
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertIn(NOTICES, result.stderr)
+        self.assertFalse(path.with_suffix(".zip.sha256").exists())
+
+    def test_notice_mtime_and_mode_do_not_change_packaged_bytes(self):
+        self.fixture("2.28")
+        source = self.root / NOTICES
+        content = b"Fixture notices\n"
+        source.write_bytes(content)
+        source.chmod(0o600)
+        result = self.invoke("pack", self.root, self.archives, "linux-arm64")
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+        source.chmod(0o755)
+        os.utime(source, (946684800, 946684800))
+        rebuilt = self.root / "rebuilt"
+        result = self.invoke("pack", self.root, rebuilt, "linux-arm64")
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+        path = self.archives / "ck-striatum-linux-arm64.zip"
+        self.assertEqual(path.read_bytes(), (rebuilt / path.name).read_bytes())
+        with ZipFile(path) as archive:
+            self.assertEqual(archive.namelist(), [self.binary.name, NOTICES])
+            self.assertEqual(archive.read(NOTICES), content)
+            self.assertEqual(archive.getinfo(NOTICES).external_attr >> 16, 0o100644)
+
+
+class ReleaseWorkflowTests(unittest.TestCase):
+    def test_all_release_targets_generate_and_check_notices_before_upload(self):
+        workflow = WORKFLOW.read_text(encoding="utf-8")
+        build_job = re.search(r"^  build:\n((?: +[^\n]*\n|\n)+)", workflow, re.M)
+        if build_job is None:
+            self.fail("release workflow has no build job")
+        build = build_job[1]
+        matrix = dict(re.findall(r"^          - target: (\S+)\n"
+                                 r"            runner: \S+\n"
+                                 r"            rust_target: (\S+)$", build, re.M))
+        self.assertEqual(matrix, {
+            "darwin-arm64": "aarch64-apple-darwin",
+            "linux-x64": "x86_64-unknown-linux-gnu",
+            "linux-arm64": "aarch64-unknown-linux-gnu",
+            "windows-x64": "x86_64-pc-windows-msvc",
+            "windows-arm64": "aarch64-pc-windows-msvc",
+        })
+
+        steps = re.split(r"^      - ", build.split("    steps:\n", 1)[1], flags=re.M)[1:]
+        action = "uses: cortexkit/commons/.github/actions/third-party-notices@"
+        notice_steps = [(index, step) for index, step in enumerate(steps) if action in step]
+        self.assertEqual(len(notice_steps), 2)
+        (generate_index, generate), (check_index, check) = notice_steps
+        pins = []
+        for step, mode in ((generate, "generate"), (check, "check")):
+            with self.subTest(mode=mode):
+                pin = re.findall(r"^        " + re.escape(action) + r"([0-9a-f]{40})$", step, re.M)
+                self.assertEqual(len(pin), 1)
+                pins.extend(pin)
+                self.assertNotRegex(step, r"(?m)^        (if|continue-on-error):")
+                self.assertIn(f"          mode: {mode}\n", step)
+                self.assertIn("          manifest-paths: crates/striatum-module/Cargo.toml\n", step)
+                self.assertIn("          target: ${{ matrix.rust_target }}\n", step)
+                self.assertIn("          program-name: ck-striatum\n", step)
+                self.assertNotRegex(step, r"(?m)^          (features|no-default-features):")
+        self.assertEqual(len(set(pins)), 1, "generate and check must pin the same commit")
+        self.assertIn(f"          output: ${{{{ env.RELEASE_DIR }}}}/{NOTICES}\n", generate)
+        self.assertIn("          archive: target/release-assets/ck-striatum-${{ matrix.target }}.zip\n", check)
+
+        def step_index(marker):
+            return next(index for index, step in enumerate(steps) if marker in step)
+
+        self.assertLess(step_index('scripts/release-build.sh "$RUST_TARGET"'), generate_index)
+        for pack in ("macos-sign-notarize.sh", "scripts/release/assets.py pack"):
+            with self.subTest(pack=pack):
+                self.assertLess(generate_index, step_index(pack))
+                self.assertLess(step_index(pack), check_index)
+        self.assertLess(check_index, step_index("uses: actions/upload-artifact@"))

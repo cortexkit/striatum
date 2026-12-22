@@ -131,6 +131,7 @@ published from a commit whose test suite passed natively on all five targets.
 Linux release binaries are built with `cargo zigbuild` targeting glibc 2.28.
 The release checks both the built binary and the copy in the ZIP for glibc
 requirements newer than 2.28.
+Each ZIP includes `THIRD-PARTY-NOTICES.md` at its root with the bundled dependencies' license texts.
 
 Download the ZIP and its `.zip.sha256` sidecar to the same directory, then verify
 the ZIP before extracting it. For example:
