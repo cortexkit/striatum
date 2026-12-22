@@ -1125,10 +1125,11 @@ pub(crate) async fn refresh_loop(
     let mut attestations = CatalogAttestations::default();
     let mut cache = DescribeCache::with_supply(supply_wake);
     let mut classifiers = super::classifier::DescribeCache::default();
-    let (wake, budget) = {
+    let (wake, logins, budget) = {
         let credentials = credentials.lock().expect("credentials lock");
         (
             credentials.runner_catalog_wake.clone(),
+            credentials.runner_logins_wake.clone(),
             credentials.spending_tracker.clone(),
         )
     };
@@ -1153,6 +1154,7 @@ pub(crate) async fn refresh_loop(
                     attestations: &mut attestations,
                     cache: &mut cache,
                     classifiers: &mut classifiers,
+                    targets: BTreeSet::new(),
                     retries: BTreeMap::new(),
                 };
                 loop {
@@ -1166,6 +1168,7 @@ pub(crate) async fn refresh_loop(
                             &mut changes,
                             revision,
                             &wake,
+                            &logins,
                             &mut deadline,
                             discovery.next_retry(),
                         )
@@ -1176,6 +1179,7 @@ pub(crate) async fn refresh_loop(
                                 break;
                             }
                             Refresh::Backstop => break,
+                            Refresh::Logins => discovery.follow_new_logins(),
                             Refresh::Describe => {
                                 if !discovery.retry_describes().await {
                                     return;
@@ -1216,6 +1220,9 @@ const WATCH_BACKSTOP: std::time::Duration =
 const WATCH_FALLBACK: std::time::Duration = std::time::Duration::from_secs(30);
 const WATCH_RETRY_MIN: std::time::Duration = std::time::Duration::from_secs(1);
 const WATCH_RETRY_MAX: std::time::Duration = std::time::Duration::from_secs(30);
+/// The longest wait between two questions after the vault's list changed. With
+/// doubled waits from the shortest one on, a runner is asked for half a minute.
+const LOGINS_RETRY_MAX: std::time::Duration = std::time::Duration::from_secs(16);
 
 #[derive(Clone, Copy, Default)]
 struct CatalogWatchState {
@@ -1262,6 +1269,7 @@ enum Refresh {
     Catalog,
     /// Nothing changed, but the last answers get old.
     Backstop,
+    Logins,
     Describe,
     Reconnect,
 }
@@ -1270,6 +1278,7 @@ async fn wait_for_catalog_refresh(
     changes: &mut tokio::sync::watch::Receiver<CatalogWatchState>,
     revision: u64,
     wake: &tokio::sync::Notify,
+    logins: &tokio::sync::Notify,
     deadline: &mut tokio::time::Instant,
     retry: Option<tokio::time::Instant>,
 ) -> Refresh {
@@ -1289,6 +1298,7 @@ async fn wait_for_catalog_refresh(
         tokio::select! {
             _ = tokio::time::sleep_until(*deadline) => return Refresh::Backstop,
             _ = wake.notified() => return Refresh::Catalog,
+            _ = logins.notified() => return Refresh::Logins,
             _ = async { tokio::time::sleep_until(retry.unwrap()).await }, if retry.is_some() => return Refresh::Describe,
             result = changes.changed() => if result.is_err() { return Refresh::Reconnect; },
         }
@@ -1307,12 +1317,47 @@ struct DescribeRetry {
     cause: RetryCause,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+impl DescribeRetry {
+    fn soon(cause: RetryCause) -> Self {
+        Self::with_delay(cause, WATCH_RETRY_MIN)
+    }
+
+    fn with_delay(cause: RetryCause, delay: std::time::Duration) -> Self {
+        Self {
+            due: tokio::time::Instant::now() + delay,
+            delay,
+            cause,
+        }
+    }
+
+    /// The retry after an answer that gives a reason for one, or `None`.
+    fn after(previous: Option<&Self>, cause: Option<RetryCause>) -> Option<Self> {
+        // A good answer doesn't end the questions about new logins: those go
+        // on until the longest delay is reached.
+        let cause = cause.or_else(|| {
+            previous
+                .filter(|retry| {
+                    retry.cause == RetryCause::LoginsChanged && retry.delay < LOGINS_RETRY_MAX
+                })
+                .map(|retry| retry.cause)
+        })?;
+        Some(match previous.filter(|retry| retry.cause == cause) {
+            Some(retry) => Self::with_delay(cause, (retry.delay * 2).min(cause.longest_delay())),
+            None => Self::soon(cause),
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum RetryCause {
     /// The answer is missing or can't be used.
     Failed,
     /// The answer is good, but the runner hasn't read all its lists yet.
     ListsNotReady,
+    /// The answer is good, but the vault's list changed a moment ago, and the
+    /// runner may still answer from the old one. Nothing tells routing when a
+    /// runner has taken in a change.
+    LoginsChanged,
 }
 
 impl RetryCause {
@@ -1322,6 +1367,7 @@ impl RetryCause {
         match self {
             Self::Failed => WATCH_RETRY_MAX,
             Self::ListsNotReady => WATCH_BACKSTOP,
+            Self::LoginsChanged => LOGINS_RETRY_MAX,
         }
     }
 }
@@ -1335,6 +1381,8 @@ struct Discovery<'a> {
     attestations: &'a mut CatalogAttestations,
     cache: &'a mut DescribeCache,
     classifiers: &'a mut super::classifier::DescribeCache,
+    /// Everything the last pass asked.
+    targets: BTreeSet<DescribeTarget>,
     retries: BTreeMap<DescribeTarget, DescribeRetry>,
 }
 
@@ -1389,9 +1437,10 @@ impl Discovery<'_> {
             })
             .unwrap_or_default();
         self.retries.retain(|target, _| targets.contains(target));
+        self.targets.clone_from(&targets);
         for target in targets {
             if self.retries.get(&target).is_none_or(|retry| {
-                retry.cause == RetryCause::ListsNotReady || retry.due <= tokio::time::Instant::now()
+                retry.cause != RetryCause::Failed || retry.due <= tokio::time::Instant::now()
             }) {
                 if !self.describe(target, &policies).await {
                     return false;
@@ -1407,6 +1456,23 @@ impl Discovery<'_> {
     fn expect_new_lists(&mut self) {
         self.retries
             .retain(|_, retry| retry.cause != RetryCause::ListsNotReady);
+    }
+
+    /// Ask every runner again soon. One that is failing already has its retry,
+    /// and its next good answer comes after this change anyway.
+    fn follow_new_logins(&mut self) {
+        for target in &self.targets {
+            if self
+                .retries
+                .get(target)
+                .is_none_or(|retry| retry.cause != RetryCause::Failed)
+            {
+                self.retries.insert(
+                    target.clone(),
+                    DescribeRetry::soon(RetryCause::LoginsChanged),
+                );
+            }
+        }
     }
 
     fn next_retry(&self) -> Option<tokio::time::Instant> {
@@ -1502,27 +1568,13 @@ impl Discovery<'_> {
                     })
             }
         };
-        let Some(cause) = retry else {
-            self.retries.remove(&target);
-            return true;
-        };
         // Only a catalog exchange failure replaces the shared consumer. A
-        // describe miss retries just that endpoint without extending its TTL.
-        let delay = self
-            .retries
-            .get(&target)
-            .filter(|retry| retry.cause == cause)
-            .map_or(WATCH_RETRY_MIN, |retry| {
-                (retry.delay * 2).min(cause.longest_delay())
-            });
-        self.retries.insert(
-            target,
-            DescribeRetry {
-                due: tokio::time::Instant::now() + delay,
-                delay,
-                cause,
-            },
-        );
+        // describe miss retries just that endpoint, and the age of its last
+        // good answer keeps counting.
+        match DescribeRetry::after(self.retries.get(&target), retry) {
+            Some(retry) => self.retries.insert(target, retry),
+            None => self.retries.remove(&target),
+        };
         true
     }
 }

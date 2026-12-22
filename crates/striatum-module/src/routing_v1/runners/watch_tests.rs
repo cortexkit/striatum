@@ -254,6 +254,14 @@ impl Rig {
     ) -> Self {
         let harness = Harness::new(label);
         install_catalog(&harness, &fixture::catalog());
+        // Installing the logins is no change for the tests that count questions.
+        let logins = harness
+            .credentials()
+            .lock()
+            .unwrap()
+            .runner_logins_wake
+            .clone();
+        let _ = tokio::time::timeout(Duration::ZERO, logins.notified()).await;
         harness.edit_config(|config| {
             config["runners"] = json!([]);
             config["consumers"] = json!({"watch-test":{"owner":"test-owner"}});
@@ -708,6 +716,69 @@ async fn a_harness_whose_list_is_not_ready_is_asked_again_within_seconds() {
     let answered = describes();
     tokio::time::sleep(Duration::from_millis(2_500)).await;
     assert_eq!(describes(), answered, "a complete answer needs no retry");
+}
+
+/// A runner serves a provider only once it has a login for it, and it can take
+/// a moment to notice a new one.
+#[tokio::test]
+async fn a_new_login_makes_the_runners_new_models_known_within_seconds() {
+    let mut before = runner_describe();
+    before["result"]["serves"]["harnesses"]["fixture"] = json!([]);
+    let rig = Rig::with_supply("watch-new-login", Default::default(), Some(before)).await;
+    let credentials = rig.harness.credentials();
+    let describes = || rig.state.describes.load(Ordering::SeqCst);
+    let passes = rig.state.lists.load(Ordering::SeqCst);
+    let first = describes();
+    assert_eq!(rig.select().await.0, FrameType::Error);
+    let listing = |view: &str| cortexkit_claustrum_client::ScopedCredentialListing {
+        view: view.into(),
+        credentials: credentials.lock().unwrap().listed_credentials().to_vec(),
+        ..Default::default()
+    };
+    let change = listing("another-view");
+    let now = crate::now_ms();
+    assert!(credentials.lock().unwrap().apply_listing(&change, now));
+    until(
+        || describes() > first,
+        Duration::from_secs(3),
+        "the runner was not asked after the vault's list changed",
+    )
+    .await;
+    // Its first answer was still the old one.
+    assert_eq!(rig.select().await.0, FrameType::Error);
+    *rig.state.describe_override.lock().unwrap() = None;
+    until(
+        || {
+            credentials.lock().unwrap().runner_serves[fixture::RUNNER_ONE]
+                .lists(crate::now_ms() as i64)
+                .any(|(_, entries)| !entries.is_empty())
+        },
+        Duration::from_secs(5),
+        "the runner's new list was not read",
+    )
+    .await;
+    assert_eq!(rig.select().await.0, FrameType::Response);
+    assert_eq!(rig.state.lists.load(Ordering::SeqCst), passes);
+}
+
+#[tokio::test(start_paused = true)]
+async fn questions_about_new_logins_end_after_half_a_minute() {
+    use super::{DescribeRetry, RetryCause};
+    let changed = RetryCause::LoginsChanged;
+    let mut retry = Some(DescribeRetry::soon(changed));
+    let mut waits = Vec::new();
+    while let Some(current) = retry {
+        waits.push(current.delay.as_secs());
+        retry = DescribeRetry::after(Some(&current), None);
+    }
+    assert_eq!(waits, [1, 2, 4, 8, 16]);
+
+    let current = DescribeRetry::soon(changed);
+    for cause in [RetryCause::Failed, RetryCause::ListsNotReady] {
+        let next = DescribeRetry::after(Some(&current), Some(cause)).unwrap();
+        assert_eq!((next.cause, next.delay.as_secs()), (cause, 1));
+        assert!(DescribeRetry::after(Some(&next), None).is_none());
+    }
 }
 
 #[tokio::test]

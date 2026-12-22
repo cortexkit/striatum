@@ -342,6 +342,9 @@ pub struct CredentialData {
     pub(crate) catalog_enrolled_runners:
         BTreeMap<String, crate::routing_v1::runners::enrollment::Identity>,
     pub(crate) runner_catalog_wake: Arc<tokio::sync::Notify>,
+    /// Wakes the reader of the runners' lists when the vault's list changed,
+    /// because a runner serves only providers it has a login for.
+    pub(crate) runner_logins_wake: Arc<tokio::sync::Notify>,
     pub(crate) runner_service_tiers:
         BTreeMap<String, crate::routing_v1::runners::RunnerServiceTiers>,
     pub(crate) runner_routed_accounts: BTreeMap<String, Vec<String>>,
@@ -1064,6 +1067,7 @@ impl CredentialData {
         // The normal poll can load prices for a new sign-in method or import
         // a newly reachable provider without refetching the whole catalog.
         self.catalog_rebind_wake.notify_one();
+        self.runner_logins_wake.notify_one();
         true
     }
 
