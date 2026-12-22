@@ -1,5 +1,4 @@
 use super::*;
-use std::path::Path;
 
 macro_rules! sample {
     ($name:literal) => {
@@ -22,9 +21,10 @@ pub(crate) const UPGRADED: &str = "173606f05a72c4ea3aa76781a68c4c19";
 impl CatalogTrust {
     /// Read trust from `data`, a test's own CortexKit data folder.
     pub(crate) fn in_test_folder(data: &Path) -> Arc<Self> {
-        let folder = data.join(PRODUCER);
-        std::fs::create_dir_all(&folder).unwrap();
-        Arc::new(Self::in_module_folder(folder))
+        let trust = Self::in_data_folder(data);
+        let folder = trust.path.as_ref().unwrap().parent().unwrap();
+        std::fs::create_dir_all(folder).unwrap();
+        Arc::new(trust)
     }
 
     /// Write the record, or remove it, and drop the reading calls may reuse.
@@ -72,14 +72,18 @@ const PENDING: &str = "1b6edc0665cce82dbdc4b0525845eec9";
 
 #[test]
 fn a_pending_release_means_read_again_even_under_the_loaded_id() {
-    let pending = Trust::decode(sample!("first-release-pending-file"));
-    assert_eq!(pending.id(), Some(PENDING));
-    assert_eq!(pending.permits(Some(PENDING)), Permit::Refresh);
+    let pending = decode(sample!("first-release-pending-file"));
+    assert!(matches!(&pending, Trust::Read(record) if record.id == PENDING));
+    assert_eq!(pending.permits(Some(PENDING)), CatalogUse::Refresh);
     assert!(status_differs(Some(&pending), &loaded(Some(PENDING))));
     assert!(!status_withdrawn(Some(&pending)));
-    let verified = Trust::decode(sample!("verified-file"));
+    let verified = decode(sample!("verified-file"));
     assert!(!status_differs(Some(&verified), &loaded(Some(VERIFIED))));
     assert!(status_differs(Some(&verified), &loaded(None)));
+}
+
+fn decode(sample: &[u8]) -> Trust {
+    Trust::decode(std::str::from_utf8(sample).unwrap())
 }
 
 fn loaded(id: Option<&str>) -> Loaded {
@@ -159,7 +163,7 @@ fn recorded_files_read_through_the_file_reader() {
 
 #[test]
 fn every_loaded_part_must_belong_to_the_current_catalog() {
-    let finding = Finding::Recorded(Trust::decode(sample!("verified-file")));
+    let finding = Finding::Recorded(decode(sample!("verified-file")));
     let part = |id: &str| Some(id.to_owned());
     assert_eq!(
         verdict(&finding, &Loaded(vec![part(VERIFIED), part(VERIFIED)])),
@@ -189,6 +193,7 @@ fn a_record_that_cannot_be_understood_is_unknown() {
         base.replace("trust/v1", "trust/v2"),
         base.replace("\"verified\"", "\"paused\""),
         base.replace(VERIFIED, ""),
+        base.replace(VERIFIED, &VERIFIED.to_uppercase()),
         base.replace("\"since_ms\"", "\"since\""),
         large,
     ] {
@@ -201,13 +206,16 @@ fn a_record_that_cannot_be_understood_is_unknown() {
         );
     }
     trust.put_directory();
-    assert_eq!(trust.read().unwrap().state(), State::Unknown);
+    assert_eq!(trust.read(), Some(Trust::Unknown));
     // Members this reader doesn't know are additions, not a new format.
     trust.put(Some(
         base.replace("{\"format\"", "{\"added\":1,\"format\"")
             .as_bytes(),
     ));
-    assert_eq!(trust.read().unwrap().state(), State::Verified);
+    assert!(matches!(
+        trust.read(),
+        Some(Trust::Read(record)) if record.state == State::Verified
+    ));
 }
 
 #[tokio::test(start_paused = true)]
@@ -230,14 +238,14 @@ async fn a_reading_is_reused_for_at_most_one_second() {
 fn confirming_a_refresh_reads_the_file_again() {
     let scratch = cortexkit_test_support::ScratchDir::new("catalog-trust-confirm");
     let trust = CatalogTrust::in_test_folder(scratch.path());
-    assert_eq!(trust.confirm(None), Permit::Current);
+    assert_eq!(trust.confirm(None), CatalogUse::Current);
     let path = trust.path.clone().unwrap();
     std::fs::write(&path, sample!("verified-file")).unwrap();
-    assert_eq!(trust.confirm(Some(VERIFIED)), Permit::Current);
+    assert_eq!(trust.confirm(Some(VERIFIED)), CatalogUse::Current);
     std::fs::write(&path, sample!("recovered-file")).unwrap();
-    assert_eq!(trust.confirm(Some(VERIFIED)), Permit::Refresh);
+    assert_eq!(trust.confirm(Some(VERIFIED)), CatalogUse::Refresh);
     std::fs::write(&path, sample!("withdrawn-file")).unwrap();
-    assert_eq!(trust.confirm(Some(VERIFIED)), Permit::Withdrawn);
+    assert_eq!(trust.confirm(Some(VERIFIED)), CatalogUse::Withdrawn);
     std::fs::remove_file(&path).unwrap();
-    assert_eq!(trust.confirm(None), Permit::Withdrawn);
+    assert_eq!(trust.confirm(None), CatalogUse::Withdrawn);
 }

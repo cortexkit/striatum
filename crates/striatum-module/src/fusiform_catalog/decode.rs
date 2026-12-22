@@ -71,7 +71,7 @@ pub(super) fn status(bytes: &[u8]) -> Result<CatalogStatusReply, FusiformCatalog
         catalog_version: field(&fields, "catalog_version")?,
         trust: fields
             .get("trust")
-            .map(|raw| crate::catalog_trust::Trust::decode(raw.get().as_bytes())),
+            .map(|raw| crate::catalog_trust::Trust::decode(raw.get())),
     })
 }
 

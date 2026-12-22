@@ -8,7 +8,7 @@
 //! does not stop routing.
 
 use std::{
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{Arc, Mutex},
     time::Duration,
 };
@@ -17,22 +17,19 @@ use cortexkit_role_routing::{
     errors::{Refusal, RefusalCode},
     ops,
 };
+use fusiform_protocol::{
+    catalog_trust_path, read_catalog_trust, CatalogTrust as Record, CatalogTrustState as State,
+    CatalogUse, CODE_CATALOG_WITHDRAWN,
+};
 use serde_json::{json, Value};
 use tokio::time::Instant;
 
 use crate::{BrocaCredentials, SharedBrocaCredentials};
 
-use file::{read_catalog_trust, State};
-pub(crate) use file::{Permit, Trust};
-
-mod file;
 #[cfg(test)]
 #[path = "catalog_trust/tests.rs"]
 pub(crate) mod tests;
 
-const PRODUCER: &str = "fusiform";
-const FILE: &str = "catalog-trust.json";
-pub(crate) const CODE: &str = "catalog_withdrawn";
 const MESSAGE: &str = "The model list on this computer is no longer trusted, so routing chose nothing. New requests work again when Model Catalog has a verified list.";
 /// How long one reading may answer later calls.
 const REUSE: Duration = Duration::from_secs(1);
@@ -41,6 +38,38 @@ const REUSE: Duration = Duration::from_secs(1);
 const ASK_WAIT: Duration = Duration::from_secs(1);
 /// The connection attempt itself, which outlives the calls waiting for it.
 const ASK_LIMIT: Duration = Duration::from_secs(5);
+
+/// A trust record that exists, in the file or in a status reply.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Trust {
+    Read(Record),
+    /// It can't be read or understood, so it authorizes nothing. Only a record
+    /// that is missing altogether leads to asking for a status.
+    Unknown,
+}
+
+impl Trust {
+    /// Read the file at `path`; `None` when there is none.
+    fn read(path: &Path) -> Option<Self> {
+        match read_catalog_trust(path) {
+            Ok(record) => Some(Self::Read(record)),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Err(_) => Some(Self::Unknown),
+        }
+    }
+
+    /// Decode the `trust` member of a status reply.
+    pub(crate) fn decode(member: &str) -> Self {
+        serde_json::from_str(member).map_or(Self::Unknown, Self::Read)
+    }
+
+    fn permits(&self, held_id: Option<&str>) -> CatalogUse {
+        match self {
+            Self::Read(record) => record.permits(held_id),
+            Self::Unknown => CatalogUse::Withdrawn,
+        }
+    }
+}
 
 /// What is known about the catalog's trust at one moment.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -74,11 +103,11 @@ fn verdict(finding: &Finding, loaded: &Loaded) -> Result<(), Refused> {
         Finding::Older => return Ok(()),
         Finding::Unanswered => return Err(Refused::Unchecked),
         Finding::StillWithdrawn => return Err(Refused::Withdrawn),
-        Finding::Recorded(trust) => trust,
+        Finding::Recorded(Trust::Unknown) => return Err(Refused::Unknown),
+        Finding::Recorded(Trust::Read(record)) => record,
     };
-    match trust.state() {
+    match trust.state {
         State::Withdrawn => return Err(Refused::Withdrawn),
-        State::Unknown => return Err(Refused::Unknown),
         // With nothing loaded there is nothing to refuse: each operation
         // already says itself that it is waiting for a first catalog.
         State::FirstReleasePending if loaded.0.is_empty() => return Ok(()),
@@ -87,9 +116,9 @@ fn verdict(finding: &Finding, loaded: &Loaded) -> Result<(), Refused> {
     }
     for id in &loaded.0 {
         match trust.permits(id.as_deref()) {
-            Permit::Current => {}
-            Permit::Refresh => return Err(Refused::Changed),
-            Permit::Withdrawn => return Err(Refused::Withdrawn),
+            CatalogUse::Current => {}
+            CatalogUse::Refresh => return Err(Refused::Changed),
+            CatalogUse::Withdrawn => return Err(Refused::Withdrawn),
         }
     }
     Ok(())
@@ -131,7 +160,9 @@ pub(crate) struct CatalogTrust {
 impl Default for CatalogTrust {
     fn default() -> Self {
         #[cfg(not(test))]
-        return Self::in_module_folder(cortexkit_store_types::module_data_dir(PRODUCER).into());
+        return Self::in_data_folder(
+            &Path::new(&cortexkit_store_types::resolve_data_home()).join("cortexkit"),
+        );
         // Tests never read the person's data folder. One that installs no
         // folder behaves like a computer with an older Model Catalog.
         #[cfg(test)]
@@ -148,9 +179,10 @@ impl Default for CatalogTrust {
 }
 
 impl CatalogTrust {
-    fn in_module_folder(folder: PathBuf) -> Self {
+    /// `data` is the CortexKit data folder, which every module shares.
+    fn in_data_folder(data: &Path) -> Self {
         Self {
-            path: Some(folder.join(FILE)),
+            path: Some(catalog_trust_path(data)),
             known: Default::default(),
             asking: Default::default(),
             #[cfg(test)]
@@ -186,7 +218,7 @@ impl CatalogTrust {
             .lock()
             .unwrap()
             .insert(std::thread::current().id());
-        let trust = read_catalog_trust(path)?;
+        let trust = Trust::read(path)?;
         let mut known = self.known();
         known.older = false;
         remember(&mut known, started, Finding::Recorded(trust.clone()));
@@ -324,11 +356,11 @@ impl CatalogTrust {
 
     /// Whether data just read under `id` may still be published. This reads the
     /// file again: a refresh can take long enough for trust to change.
-    pub(crate) fn confirm(&self, id: Option<&str>) -> Permit {
+    pub(crate) fn confirm(&self, id: Option<&str>) -> CatalogUse {
         match self.read() {
             Some(trust) => trust.permits(id),
-            None if self.known().withdrawn => Permit::Withdrawn,
-            None => Permit::Current,
+            None if self.known().withdrawn => CatalogUse::Withdrawn,
+            None => CatalogUse::Current,
         }
     }
 
@@ -339,7 +371,7 @@ impl CatalogTrust {
             && !(previous.is_none()
                 && self
                     .read()
-                    .is_some_and(|trust| trust.permits(None) == Permit::Current))
+                    .is_some_and(|trust| trust.permits(None) == CatalogUse::Current))
     }
 
     /// Ask for a refresh at most once per reading. Every refused call would
@@ -372,8 +404,8 @@ impl CatalogTrust {
             Some(Finding::Older) => "not_recorded",
             Some(Finding::Unanswered) => "unavailable",
             Some(Finding::StillWithdrawn) => "withdrawn",
-            Some(Finding::Recorded(trust)) => match trust.state() {
-                State::Unknown => "unknown",
+            Some(Finding::Recorded(Trust::Unknown)) => "unknown",
+            Some(Finding::Recorded(Trust::Read(record))) => match record.state {
                 State::Verified => "verified",
                 State::Withdrawn => "withdrawn",
                 State::FirstReleasePending => "first_release_pending",
@@ -401,11 +433,11 @@ fn remember(known: &mut Known, at: Instant, finding: Finding) {
         .as_ref()
         .is_none_or(|(recent, _)| *recent <= at)
     {
-        if let Finding::Recorded(trust) = &finding {
-            let withdrawn = match trust.state() {
+        if let Finding::Recorded(Trust::Read(record)) = &finding {
+            let withdrawn = match record.state {
                 State::Verified => false,
                 State::Withdrawn => true,
-                State::FirstReleasePending | State::Unknown => known.withdrawn,
+                State::FirstReleasePending => known.withdrawn,
             };
             known.unannounced |= known.withdrawn != withdrawn;
             known.withdrawn = withdrawn;
@@ -483,7 +515,7 @@ fn not_ready(message: &str) -> Refusal {
 fn refusal(refused: Refused, method: &str, params: &Value) -> Refusal {
     let withdrawn = |state| {
         Refusal::with(
-            RefusalCode::parse(CODE),
+            RefusalCode::parse(CODE_CATALOG_WITHDRAWN),
             MESSAGE,
             &json!({ "state": state }),
         )
@@ -509,23 +541,24 @@ fn refusal(refused: Refused, method: &str, params: &Value) -> Refusal {
 /// Whether a refresh should replace what is loaded because Model Catalog's
 /// status names another catalog, even when its version number is unchanged.
 pub(crate) fn status_differs(status: Option<&Trust>, loaded: &Loaded) -> bool {
-    status.is_some_and(|trust| {
-        loaded.0.iter().any(|held| {
-            // A pending release is never the loaded catalog, whatever its id.
-            trust.state() == State::FirstReleasePending || held.as_deref() != trust.id()
-        })
+    let Some(Trust::Read(record)) = status else {
+        return false;
+    };
+    loaded.0.iter().any(|held| {
+        // A pending release is never the loaded catalog, whatever its id.
+        record.state == State::FirstReleasePending || held.as_ref() != Some(&record.id)
     })
 }
 
 /// Whether a status says the catalog can't be read, so asking is pointless.
 pub(crate) fn status_withdrawn(status: Option<&Trust>) -> bool {
-    status.is_some_and(|trust| trust.permits(trust.id()) == Permit::Withdrawn)
+    status.is_some_and(|trust| trust.permits(None) == CatalogUse::Withdrawn)
 }
 
 /// Take a refusal of any Model Catalog call: one that says the catalog is
 /// withdrawn counts like the record saying so.
 pub(crate) async fn note_refusal(credentials: &SharedBrocaCredentials, code: &str) {
-    if code == CODE {
+    if code == CODE_CATALOG_WITHDRAWN {
         let trust = Arc::clone(&lock(credentials).catalog_trust);
         trust.blocking(CatalogTrust::note_withdrawn).await;
     }
@@ -551,7 +584,7 @@ pub(crate) async fn publish_plan_prices(credentials: &SharedBrocaCredentials, pr
     let confirmed = trust
         .blocking(move |trust| trust.confirm(held.as_deref()))
         .await
-        == Permit::Current;
+        == CatalogUse::Current;
     let Ok(mut credentials) = credentials.lock() else {
         return;
     };

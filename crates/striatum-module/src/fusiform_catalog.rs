@@ -101,7 +101,7 @@ impl fmt::Display for FusiformCatalogError {
 impl std::error::Error for FusiformCatalogError {}
 
 /// Model Catalog's refusal code while its catalog is withdrawn.
-const WITHDRAWN: &str = crate::catalog_trust::CODE;
+const WITHDRAWN: &str = fusiform_protocol::CODE_CATALOG_WITHDRAWN;
 
 impl FusiformCatalogError {
     fn is_withdrawn(&self) -> bool {
@@ -122,11 +122,11 @@ fn confirm(
     trust: &crate::catalog_trust::CatalogTrust,
     id: Option<&str>,
 ) -> Result<(), FusiformCatalogError> {
-    use crate::catalog_trust::Permit;
+    use fusiform_protocol::CatalogUse;
     match trust.confirm(id) {
-        Permit::Current => Ok(()),
-        Permit::Refresh => Err(error("the catalog's trust changed while it was being read")),
-        Permit::Withdrawn => Err(withdrawn()),
+        CatalogUse::Current => Ok(()),
+        CatalogUse::Refresh => Err(error("the catalog's trust changed while it was being read")),
+        CatalogUse::Withdrawn => Err(withdrawn()),
     }
 }
 
