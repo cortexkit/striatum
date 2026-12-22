@@ -8,8 +8,8 @@ use serde_json::Value;
 
 /// Whether the catalog marks this model as a variant.
 ///
-/// The fact's presence is the whole rule. Its members only describe the
-/// variant, so an unknown base, level or future member never lifts the mark.
+/// That `model.variant_of` is present is the whole rule. Its members only
+/// describe the variant, so an unknown base, level or future member never lifts the mark.
 /// A malformed value also marks the row: refusing one automatic pick is safer
 /// than starting a run that can stop mid-reply or leave its region.
 pub(super) fn decode(provider: &str, model: &str, entry: &Value) -> bool {

@@ -104,7 +104,8 @@ async fn a_refused_decision_records_the_scale_its_bar_was_drawn_on() {
         }
         config["models"]["example-provider/model-b"]["elo"] = json!(2300);
     });
-    // The one strong route left is walled, so the weak one is below the bar.
+    // The one strong route left is out of quota but still sets the bar, so the
+    // weak one is below it.
     harness
         .store()
         .update_route_state(

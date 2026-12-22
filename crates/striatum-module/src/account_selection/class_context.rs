@@ -867,8 +867,9 @@ impl ClassContext {
                     return true;
                 }
             }
-            // Drop this route rather than leaving its account list empty:
-            // panel scoring can consider keyless routes without that list.
+            // Drop this route rather than leaving its account list empty: a
+            // review panel also considers routes that need no account and so
+            // have no list, and could then seat this one.
             false
         });
         self.tier_accounts = (!accounts.is_empty()).then_some(accounts);
