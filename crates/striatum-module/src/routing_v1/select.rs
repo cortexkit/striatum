@@ -1170,6 +1170,17 @@ async fn prepare_selection(
     let registry = credentials
         .map(|credentials| {
             if classifier {
+                if evaluation.is_some() {
+                    return super::runners::Registry::classifier_for_preview(
+                        &consumers,
+                        &consumer,
+                        operator_config,
+                        &consumer_policy,
+                        &credentials,
+                        &facts,
+                        now as u64,
+                    );
+                }
                 return caller
                     .attested_module()
                     .filter(|_| caller.binding_is_current())
@@ -1597,10 +1608,12 @@ async fn select_at_tier_attempt(
         .filter(|fact| {
             !classifier
                 || deps.broca_credentials.lock().is_ok_and(|credentials| {
-                    caller.attested_module().is_some_and(|module| {
+                    // Classifier placements all belong to one module. Check
+                    // the same listing that supplied the prepared runners.
+                    runners.first().is_some_and(|runner| {
                         super::classifier::meets_capabilities(
                             &credentials,
-                            module,
+                            &runner.module,
                             fact,
                             requirements,
                             now as i64,

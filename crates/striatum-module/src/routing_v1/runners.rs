@@ -349,6 +349,24 @@ impl Registry {
             .any(|runner| !runner.keyless_models.is_empty())
     }
 
+    /// A preview has no selecting module, so only the task's registered owner
+    /// can supply its decision models. This does not grant selection authority.
+    pub(crate) fn classifier_for_preview(
+        consumers: &super::consumers::Registry,
+        consumer: &str,
+        config: &crate::config_overrides::LiveConfig,
+        policy: &crate::config_policy::ConsumerPolicy,
+        credentials: &BrocaCredentials,
+        facts: &[ModelFact],
+        now_ms: u64,
+    ) -> Self {
+        consumers
+            .owner(consumer)
+            .map_or_else(Self::default, |owner| {
+                Self::classifier_for_consumer(owner, config, policy, credentials, facts, now_ms)
+            })
+    }
+
     pub(crate) fn classifier_for_consumer(
         module: &str,
         config: &crate::config_overrides::LiveConfig,
@@ -358,9 +376,10 @@ impl Registry {
         now_ms: u64,
     ) -> Self {
         let mut registry = Self::classifier(module, credentials, facts, now_ms);
-        // Classifier selects may run only on the module the daemon verified as
-        // the caller. Settings may narrow that runner, never replace it.
-        // The old scalar spelling keeps its existing caller-bound behavior.
+        // Settings may narrow the caller's (or preview owner's) runner, never
+        // replace it with a different module.
+        // Selection and ladder choices check the legacy single-module setting
+        // after building the registry.
         if consumer.runners.is_none() || consumer.runner.is_some() {
             return registry;
         }

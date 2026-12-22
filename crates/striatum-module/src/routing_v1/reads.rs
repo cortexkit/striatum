@@ -226,7 +226,6 @@ pub(super) fn ladder_choices(
             "consumer is not registered",
         ));
     }
-    let policy = config.consumer_policy(&request.consumer, &Default::default(), &registry.policies);
     let credentials = deps
         .broca_credentials
         .lock()
@@ -237,7 +236,7 @@ pub(super) fn ladder_choices(
         &config,
         &credentials,
         &request.consumer,
-        &policy,
+        &registry,
     )
     .map_err(choice_error)
 }

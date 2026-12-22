@@ -327,6 +327,127 @@ fn decision_grades(catalog: &mut Value) {
     catalog["models"][CLEF]["quality.grade.decision"] = json!(100);
 }
 
+const CLASSIFIER_CHILD: &str = "broca.classifier.basal.flow";
+
+async fn classifier_preview(operator: &Route, consumer: &str, iqs: &[u8]) -> Value {
+    result(
+        operator
+            .call("route.what_if", &json!({"consumer":consumer, "iqs":iqs}))
+            .await,
+    )
+}
+
+async fn classifier_choices(operator: &Route, consumer: &str) -> Value {
+    result(
+        operator
+            .call("route.ladder_choices", &json!({"consumer":consumer}))
+            .await,
+    )["models"]
+        .clone()
+}
+
+async fn assert_previews_match_broca(harness: &Arc<Harness>) {
+    let operator = harness.bind(json!({"kind":"direct"}), None).await;
+    let broca = harness.bind(reserved("broca"), None).await;
+    let outsider = harness.bind(reserved("example-selector"), None).await;
+    for consumer in [CONSUMER, CLASSIFIER_CHILD] {
+        let mut picks = Vec::new();
+        for (iq, model) in [(0, FLASH), (40, JEV), (80, CLEF)] {
+            let params = json!({"consumer":consumer,"requirements":{"iq":iq}});
+            let answer = result(broca.call("route.select", &params).await);
+            assert_eq!(route_key(&answer), model, "{consumer} at iq {iq}");
+            assert_eq!(answer["runner"]["module"], "broca");
+            picks.push(model);
+        }
+        let (frame, reply) = outsider
+            .call(
+                "route.select",
+                &json!({"consumer":consumer,"requirements":{"iq":40}}),
+            )
+            .await;
+        assert_eq!(frame, FrameType::Error, "{consumer}: {reply}");
+        assert_eq!(reply["code"], "consumer_not_owned", "{consumer}: {reply}");
+
+        let choices = classifier_choices(&operator, consumer).await;
+        for model in &picks {
+            assert!(
+                choices
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|row| row["choices"][0]["value"] == *model),
+                "{consumer}: {choices}"
+            );
+        }
+        let preview = classifier_preview(&operator, consumer, &[0, 40, 80]).await;
+        let rows = preview["results"].as_array().unwrap();
+        let previewed: Vec<_> = rows
+            .iter()
+            .map(|row| row["pick"]["route"].as_str())
+            .collect();
+        assert_eq!(
+            previewed,
+            picks.into_iter().map(Some).collect::<Vec<_>>(),
+            "{consumer}: {rows:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn direct_classifier_preview_uses_settings_owner() {
+    assert_previews_match_broca(&rig(decision_grades, |_| {})).await;
+}
+
+#[tokio::test]
+async fn direct_classifier_preview_uses_declared_owner_without_settings() {
+    let harness = rig(decision_grades, |_| {});
+    harness.edit_config(|config| {
+        assert!(config["consumers"]
+            .as_object_mut()
+            .unwrap()
+            .remove(CONSUMER)
+            .is_some());
+    });
+    super::consumers::replace_catalog(&json!([{
+        "module_id":"broca", "nonce_verified":true,
+        "role_declarations":{"routing/v1":{"consumers":[{"name":CONSUMER}]}}
+    }]));
+    assert_previews_match_broca(&harness).await;
+}
+
+async fn assert_no_classifier_runner(operator: &Route) {
+    let preview = classifier_preview(operator, CLASSIFIER_CHILD, &[40]).await;
+    let row = &preview["results"][0];
+    assert_eq!(row["pick"], Value::Null, "{row}");
+    assert_eq!(row["refusal"]["code"], "no_route", "{row}");
+    assert_eq!(
+        row["refusal"]["detail"]["reason"], "no_available_model",
+        "{row}"
+    );
+    assert_eq!(
+        classifier_choices(operator, CLASSIFIER_CHILD).await,
+        json!([])
+    );
+}
+
+#[tokio::test]
+async fn direct_classifier_preview_does_not_guess_an_unregistered_owner() {
+    let harness = rig(decision_grades, |_| {});
+    harness.edit_config(|config| config["consumers"][CONSUMER] = json!({}));
+    let operator = harness.bind(json!({"kind":"direct"}), None).await;
+    assert_no_classifier_runner(&operator).await;
+}
+
+#[tokio::test]
+async fn direct_classifier_preview_refuses_when_its_owner_has_no_listing() {
+    let harness = rig(decision_grades, |_| {});
+    let operator = harness.bind(json!({"kind":"direct"}), None).await;
+    for owner in ["example-offline-module", "chat-runner"] {
+        harness.edit_config(|config| config["consumers"][CONSUMER]["owner"] = json!(owner));
+        assert_no_classifier_runner(&operator).await;
+    }
+}
+
 // Captured from Broca's classifier routed path, 24 Nov.
 #[tokio::test]
 async fn broca_classifier_routed_select_body() {

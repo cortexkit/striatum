@@ -15,7 +15,7 @@ use crate::broca_credentials::BrocaCredentials;
 const LAST_GOOD_MS: i64 = 5 * 60_000;
 pub(crate) const DESCRIBE_REQUEST: &[u8] = br#"{"method":"role.describe","params":{}}"#;
 
-pub(super) fn matches_consumer(consumer: &str) -> bool {
+pub(crate) fn matches_consumer(consumer: &str) -> bool {
     crate::config_policy::consumer_matches("broca.classifier", consumer)
 }
 
