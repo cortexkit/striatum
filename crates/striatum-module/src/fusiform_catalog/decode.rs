@@ -144,6 +144,7 @@ struct ModelRow {
     kind: Option<String>,
     wire_api: bool,
     wire_family: Option<String>,
+    name: Option<String>,
 }
 
 impl ModelRow {
@@ -206,6 +207,7 @@ impl ModelRow {
                         .map(str::to_owned)
                 })
                 .flatten(),
+            name: readable.then(|| model_name(entry)).flatten(),
             wire_api: readable && row_serves_wire_api(entry),
             wire_family: readable
                 .then(|| {
@@ -339,6 +341,7 @@ impl CatalogPage {
             media_rates: BTreeMap::new(),
             media_choice_facts: BTreeMap::new(),
             video_facts: BTreeMap::new(),
+            names: BTreeMap::new(),
             quality_scores: self.quality_scores,
             grades: BTreeMap::new(),
             decommissioned: BTreeMap::new(),
@@ -389,6 +392,9 @@ impl CatalogPage {
                     }
                     if let Some(kind) = row.kind {
                         snapshot.model_kinds.insert(key.clone(), kind);
+                    }
+                    if let Some(name) = row.name {
+                        snapshot.names.insert(key.clone(), name);
                     }
                     if row.wire_api {
                         snapshot.wire_api_models.insert(key.clone());

@@ -159,7 +159,10 @@ fn group_models(facts: &[ModelFact]) -> BTreeMap<(&str, &str), Vec<&ModelFact>> 
     grouped
 }
 
-fn supported_variants(published: Option<&PublishedEfforts>, rows: &[&ModelFact]) -> Vec<String> {
+pub(crate) fn supported_variants(
+    published: Option<&PublishedEfforts>,
+    rows: &[&ModelFact],
+) -> Vec<String> {
     match published {
         Some(PublishedEfforts::Published(values)) => values.clone(),
         _ => rows.iter().filter_map(|row| row.variant.clone()).collect(),

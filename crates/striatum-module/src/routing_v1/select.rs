@@ -57,6 +57,7 @@ pub(super) mod preview;
 mod price_answer;
 #[cfg(test)]
 mod price_answer_tests;
+mod priced_routes;
 mod refusals;
 mod speed_twin_pin;
 mod tier_catalog;

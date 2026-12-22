@@ -13,6 +13,10 @@ use subc_protocol::ErrorBody;
 
 mod changes;
 mod draft;
+#[allow(
+    dead_code,
+    reason = "only the `changes` member of route.settings_page reads it, which isn't served yet"
+)]
 mod effects;
 mod rules;
 mod saved;
@@ -20,10 +24,12 @@ mod settings;
 
 pub(crate) use changes::Change;
 pub(crate) use draft::{Draft, Edit};
-pub(crate) use effects::Changes;
 pub(crate) use rules::{Cell, CellState, Target};
-pub(crate) use saved::{held, hold, Saved};
-pub(crate) use settings::{Choice, Locked, Setting, Source, View};
+pub(crate) use saved::{held, hold};
+pub(crate) use settings::{panel_classes, Choice, Locked, Setting, Source, View};
+
+#[cfg(test)]
+use saved::Saved;
 
 #[cfg(test)]
 mod changes_tests;
@@ -32,7 +38,7 @@ mod draft_tests;
 #[cfg(test)]
 mod property_tests;
 #[cfg(test)]
-mod test_support_tests;
+pub(crate) mod test_support_tests;
 
 /// The settings a draft was made from. `digest` is null when this computer has
 /// no user settings file.

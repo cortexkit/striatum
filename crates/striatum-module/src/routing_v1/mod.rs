@@ -80,6 +80,7 @@ mod service_level_samples_tests;
 mod service_tier_tests;
 #[cfg(test)]
 mod settings_consumer_samples_tests;
+mod settings_page;
 #[cfg(test)]
 mod settings_samples_tests;
 mod shapes;
@@ -607,7 +608,10 @@ pub(crate) fn record_call(
     store: &striatum_store::SqliteRouteStateStore,
 ) -> Result<(), ModuleError> {
     if let Some(method) = request.get("method").and_then(Value::as_str) {
-        if matches!(method, crate::ROUTE_WHAT_IF_OP | ops::ROUTE_POOL_BLOCK) {
+        if matches!(
+            method,
+            crate::ROUTE_WHAT_IF_OP | crate::ROUTE_SETTINGS_PAGE_OP | ops::ROUTE_POOL_BLOCK
+        ) {
             return Ok(());
         }
         let params = request.get("params").unwrap_or(&Value::Null);
@@ -684,6 +688,7 @@ async fn answer_inner(
         ops::ROUTE_HEAD_CHOICES => reads::head_choices(params, deps),
         crate::ROUTE_ACCOUNT_CHOICES_OP => account_choices::list(params, caller, deps),
         crate::ROUTE_LADDER_CHOICES_OP => reads::ladder_choices(params, caller, deps),
+        crate::ROUTE_SETTINGS_PAGE_OP => settings_page::serve(params, caller, deps).await,
         ops::ROUTE_CONSUMER_MODELS => reads::consumer_models(params, caller, deps),
         ops::ROUTE_MEDIA_CHOICES => media_choices::list(params, caller, deps),
         other => Err(Refusal::new(

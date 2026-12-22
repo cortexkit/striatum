@@ -221,6 +221,10 @@ impl Harness {
         &self.store
     }
 
+    pub(super) fn quota_cache_for_test(&self) -> &crate::SharedQuotaCache {
+        &self.quota_cache
+    }
+
     pub(super) fn set_quota_cache_for_test(&self, cache: crate::QuotaCache) {
         *self.quota_cache.lock().unwrap() = cache;
     }
@@ -546,6 +550,10 @@ impl Route {
             lookup,
         )
         .await
+    }
+
+    pub(super) fn caller_for_test(&self) -> super::Caller {
+        super::Caller::for_route(self.channel, self.epoch)
     }
 
     /// Preview a task under the live settings, capturing accounts and inputs as

@@ -90,9 +90,36 @@ pub(super) fn list(params: &Value, caller: &Caller, deps: &Deps<'_>) -> Result<V
         refusal.detail.insert("retry_after_ms".into(), json!(1000));
         return Err(refusal);
     }
+    let mut grouped = grouped(&credentials, &quota);
+    if let Some(wanted) = wanted {
+        grouped.retain(|provider, _| provider == wanted);
+    }
+    let providers: Vec<_> = grouped
+        .into_iter()
+        .map(|(provider, accounts)| ProviderChoices {
+            provider,
+            accounts: accounts
+                .into_iter()
+                .map(|(account_id, rows)| AccountChoice {
+                    account_id,
+                    kind: kind(rows[0]),
+                    sign_ins: rows.into_iter().map(sign_in).collect(),
+                })
+                .collect(),
+        })
+        .collect();
+    Ok(json!({ "providers": providers }))
+}
+
+/// The vault's logins by provider and by the account ids routing ranks, each
+/// list with at least one login and in the order of the credential ids.
+pub(super) fn grouped<'a>(
+    credentials: &'a crate::broca_credentials::BrocaCredentials,
+    quota: &crate::account_quota::AccountQuotaState,
+) -> BTreeMap<String, BTreeMap<String, Vec<&'a ListedCredential>>> {
     // The same credential-to-account join account selection ranks by, so each
     // id here is one `accounts.order` can name.
-    let account_ids = credentials.quota_account_ids(&quota);
+    let account_ids = credentials.quota_account_ids(quota);
     let mut grouped: BTreeMap<String, BTreeMap<String, Vec<&ListedCredential>>> = BTreeMap::new();
     for row in credentials
         .listed_credentials()
@@ -102,9 +129,6 @@ pub(super) fn list(params: &Value, caller: &Caller, deps: &Deps<'_>) -> Result<V
         let account_id = crate::credential_fences::credential_account_id(&account_ids, &row.id)
             .unwrap_or_else(|| row.id.clone());
         for provider in credentials.listed_providers(row) {
-            if wanted.is_some_and(|wanted| wanted != provider) {
-                continue;
-            }
             grouped
                 .entry(provider)
                 .or_default()
@@ -113,26 +137,12 @@ pub(super) fn list(params: &Value, caller: &Caller, deps: &Deps<'_>) -> Result<V
                 .push(row);
         }
     }
-    let providers: Vec<_> = grouped
-        .into_iter()
-        .map(|(provider, accounts)| ProviderChoices {
-            provider,
-            accounts: accounts
-                .into_iter()
-                .map(|(account_id, mut rows)| {
-                    rows.sort_by(|left, right| left.id.cmp(&right.id));
-                    // A vault row naming one provider twice still counts once.
-                    rows.dedup_by(|left, right| left.id == right.id);
-                    AccountChoice {
-                        account_id,
-                        kind: kind(rows[0]),
-                        sign_ins: rows.into_iter().map(sign_in).collect(),
-                    }
-                })
-                .collect(),
-        })
-        .collect();
-    Ok(json!({ "providers": providers }))
+    for rows in grouped.values_mut().flat_map(BTreeMap::values_mut) {
+        rows.sort_by(|left, right| left.id.cmp(&right.id));
+        // A vault row naming one provider twice still counts once.
+        rows.dedup_by(|left, right| left.id == right.id);
+    }
+    grouped
 }
 
 /// The credentials account selection considers at all: active language-model
@@ -151,7 +161,7 @@ fn ranked(row: &ListedCredential) -> bool {
 /// credential type is the same distinction, as routing's key handling reads it.
 /// Seats sharing an account share a kind, so the first row's kind names the
 /// account.
-fn kind(row: &ListedCredential) -> &'static str {
+pub(super) fn kind(row: &ListedCredential) -> &'static str {
     match row.auth_method.as_deref().unwrap_or(&row.credential_type) {
         "apikey" => "api_key",
         "gateway" => "gateway",

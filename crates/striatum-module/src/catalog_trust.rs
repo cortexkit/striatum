@@ -26,6 +26,9 @@ use tokio::time::Instant;
 
 use crate::{BrocaCredentials, SharedBrocaCredentials};
 
+mod page_state;
+pub(crate) use page_state::{page_state, PageState};
+
 #[cfg(test)]
 #[path = "catalog_trust/tests.rs"]
 pub(crate) mod tests;

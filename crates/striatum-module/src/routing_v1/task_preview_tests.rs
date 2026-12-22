@@ -193,7 +193,7 @@ fn consumers(harness: &Harness) -> Vec<String> {
 
 /// Spread grades and prices so that demand decides, with some models ungraded
 /// and some without a price.
-fn vary(harness: &Harness) {
+pub(super) fn vary(harness: &Harness) {
     for (at, mut fact) in harness.store().get_facts().unwrap().into_iter().enumerate() {
         fact.scores.elo = 1_200.0 + ((at * 131) % 900) as f64;
         fact.scores.eq = 1_100.0 + ((at * 257) % 900) as f64;
@@ -349,7 +349,7 @@ async fn consumer_policies_agree_over_the_demand_grid() {
 }
 
 /// Block every account of a provider the way a confirmed usage limit does.
-fn exhaust(harness: &Harness, provider: &str, now: i64) {
+pub(super) fn exhaust(harness: &Harness, provider: &str, now: i64) {
     use striatum_core::accounts::{ConfirmationSource, Fence, ResetTime};
     let accounts: BTreeSet<String> = harness
         .credentials()
