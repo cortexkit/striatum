@@ -224,9 +224,13 @@ impl SqliteRouteStateStore {
     /// Fill the same cache as the page, without building a reply. A store
     /// without a decision ledger has nothing to warm.
     pub fn warm_recorded_demands(&self, now_ms: i64) -> RouteStateResult<()> {
-        self.demand_counts().refresh(self, day(now_ms), true, || {
-            self.recorded_demand_reads_stopped()
-        })
+        let today = day(now_ms);
+        let mut counts = self.demand_counts();
+        counts.refresh(self, today, true, || self.recorded_demand_reads_stopped())?;
+        // Without a page nothing else drops the days that fell out of the window.
+        let kept_from = today - i64::from(RECORDED_DEMAND_DAYS) + 1;
+        counts.days = counts.days.split_off(&kept_from);
+        Ok(())
     }
 
     fn demand_counts(&self) -> std::sync::MutexGuard<'_, DemandCounts> {

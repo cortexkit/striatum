@@ -543,10 +543,6 @@ where
     )
     .await?;
     logging::startup_phase("background startup finished");
-    loops.spawn_once(
-        "recorded demand warmup",
-        routing_v1::warm_recorded_demands_after_delay(Arc::clone(store)),
-    );
 
     let min_band: SharedMinBand = Arc::new(std::sync::Mutex::new(
         config_overrides::live_config(&override_path).min_band(),

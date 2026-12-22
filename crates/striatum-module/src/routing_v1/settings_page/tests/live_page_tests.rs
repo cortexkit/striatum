@@ -323,35 +323,34 @@ async fn ready_accounts_show_headroom_without_hiding_usage_for_other_states() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn demand_warmup_reads_once_after_the_delay_and_does_not_gate_opening() {
-    use std::time::Duration;
-    use tokio::time::advance;
+async fn recorded_counts_stay_current_without_an_open_page() {
+    use tokio::time::{sleep, Duration};
 
     let (harness, owner) = opened(|_| {}).await;
     assert_eq!(select(&owner, 12, 0, json!({})).await, FrameType::Response);
     let store = harness.store();
-    let warmup = tokio::spawn(jobs::warm_recorded_demands_after_delay(Arc::clone(store)));
-    tokio::task::yield_now().await;
-    advance(Duration::from_secs(59)).await;
+    let warm = tokio::spawn(jobs::keep_recorded_demands_warm(Arc::clone(store)));
+    sleep(Duration::from_secs(59)).await;
     assert_eq!(store.recorded_demand_rows_read_for_test(), 0);
-    assert!(!warmup.is_finished());
-    advance(Duration::from_secs(1)).await;
-    warmup.await.unwrap();
+    sleep(Duration::from_secs(2)).await;
     assert_eq!(store.recorded_demand_rows_read_for_test(), 1);
+
+    // The next round reads a later request, so the page has nothing to read.
     assert_eq!(select(&owner, 24, 0, json!({})).await, FrameType::Response);
-    advance(Duration::from_secs(120)).await;
-    assert_eq!(store.recorded_demand_rows_read_for_test(), 1);
+    sleep(Duration::from_secs(5 * 60)).await;
+    assert_eq!(store.recorded_demand_rows_read_for_test(), 2);
     assert_eq!(task(&page(&harness).await, SUMMARY)["jobs"]["total"], 2);
     assert_eq!(store.recorded_demand_rows_read_for_test(), 2);
+    assert!(!warm.is_finished());
 
+    // A page opened before the first round reads by itself, and only once.
     let (early, owner) = opened(|_| {}).await;
     assert_eq!(select(&owner, 36, 0, json!({})).await, FrameType::Response);
     let store = early.store();
-    let warmup = tokio::spawn(jobs::warm_recorded_demands_after_delay(Arc::clone(store)));
+    let warm = tokio::spawn(jobs::keep_recorded_demands_warm(Arc::clone(store)));
     assert_eq!(task(&page(&early).await, SUMMARY)["jobs"]["total"], 1);
-    assert!(!warmup.is_finished());
     assert_eq!(store.recorded_demand_rows_read_for_test(), 1);
-    advance(Duration::from_secs(60)).await;
-    warmup.await.unwrap();
+    sleep(Duration::from_secs(61)).await;
     assert_eq!(store.recorded_demand_rows_read_for_test(), 1);
+    assert!(!warm.is_finished());
 }
