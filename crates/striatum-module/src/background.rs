@@ -29,6 +29,7 @@ use crate::{
 #[derive(Default)]
 pub(super) struct BackgroundLoops {
     tasks: tokio::task::JoinSet<()>,
+    finite: tokio::task::JoinSet<()>,
     names: HashMap<tokio::task::Id, &'static str>,
     retention_stop: crate::retention::RetentionStop,
 }
@@ -38,12 +39,26 @@ impl BackgroundLoops {
     /// for a task already polling to finish its publication and acknowledgement.
     pub(super) async fn shutdown(mut self) {
         self.retention_stop.request();
+        self.finite.abort_all();
         self.tasks.abort_all();
+        while self.finite.join_next().await.is_some() {}
         while self.tasks.join_next().await.is_some() {}
     }
 
     pub(super) fn retention_stop(&self) -> crate::retention::RetentionStop {
         self.retention_stop.clone()
+    }
+
+    /// A best-effort job that may finish without stopping the serving loop.
+    pub(super) fn spawn_once(
+        &mut self,
+        name: &'static str,
+        task: impl std::future::Future<Output = ()> + Send + 'static,
+    ) {
+        self.finite.spawn(async move {
+            let _active = crate::shutdown::ActiveWork::task(name);
+            task.await;
+        });
     }
 
     pub(super) fn spawn<F>(&mut self, name: &'static str, task: F)

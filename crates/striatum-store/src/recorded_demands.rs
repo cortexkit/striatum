@@ -3,10 +3,11 @@
 //! The settings page replays these demands against edited settings on every
 //! click. The decision ledger holds over a hundred thousand rows with large
 //! score payloads, so the counts stay in memory: the first call reads the
-//! window through the creation-time index, and later calls read only the rows
-//! added since.
+//! window through the creation-time index, one UTC day at a time so shutdown
+//! can stop between queries. Later calls read only the rows added since.
 
 use std::collections::{BTreeMap, HashMap};
+use std::sync::atomic::Ordering;
 
 use rusqlite::{params, Connection};
 use striatum_core::RouteStateResult;
@@ -76,9 +77,9 @@ macro_rules! demand_rows {
     };
 }
 
-/// The whole window, up to the newest row seen before it.
+/// A day in the initial read window, up to the newest row seen before the read began.
 const WINDOW_SQL: &str = demand_rows!(
-    "INDEXED BY model_route_decisions_created_at_idx WHERE created_at >= ?1 AND rowid <= ?2"
+    "INDEXED BY model_route_decisions_created_at_idx WHERE created_at BETWEEN ?1 AND ?4 AND rowid <= ?2"
 );
 
 /// Rows added since the last read, in the table's own order.
@@ -93,37 +94,71 @@ fn whole(value: f64) -> u8 {
 }
 
 impl DemandCounts {
-    fn refresh(&mut self, conn: &Connection, first_day: i64) -> rusqlite::Result<()> {
-        let newest: Option<i64> =
-            conn.query_row("SELECT MAX(rowid) FROM model_route_decisions", [], |row| {
-                row.get(0)
-            })?;
-        let newest = newest.unwrap_or(0);
+    fn refresh(
+        &mut self,
+        store: &SqliteRouteStateStore,
+        today: i64,
+        only_if_present: bool,
+        mut stopped: impl FnMut() -> bool,
+    ) -> RouteStateResult<()> {
+        let stopping = || err("recorded demand reads stopped");
+        if stopped() {
+            return Err(stopping());
+        }
+        let newest = store
+            .store
+            .with_read(|conn| {
+                if only_if_present
+                    && !crate::block_state::model_retirement::table_exists(
+                        conn,
+                        "model_route_decisions",
+                    )?
+                {
+                    return Ok(None);
+                }
+                let newest: Option<i64> =
+                    conn.query_row("SELECT MAX(rowid) FROM model_route_decisions", [], |row| {
+                        row.get(0)
+                    })?;
+                Ok(Some(newest.unwrap_or(0)))
+            })
+            .map_err(err)?;
+        let Some(newest) = newest else { return Ok(()) };
         // A ledger that shrank below the cursor is another ledger.
         let known = self.last_row.filter(|last| *last <= newest);
         if known == Some(newest) {
             return Ok(());
         }
-        let (sql, from) = match known {
-            Some(last) => (NEWER_SQL, last),
-            None => (WINDOW_SQL, first_day * DAY_MS),
-        };
         // Collected apart, so a read that fails halfway counts nothing twice.
+        let first_day = today - i64::from(RECORDED_DEMAND_DAYS) + 1;
         let mut found: Vec<(i64, Demand)> = Vec::new();
-        let mut read = 0_u64;
-        let mut statement = conn.prepare(sql)?;
-        let mut rows = statement.query(params![from, newest, NAMED_MODEL_EXPLANATION])?;
-        while let Some(row) = rows.next()? {
-            read += 1;
-            let created: i64 = row.get(1)?;
-            let Some(iq) = row.get::<_, Option<f64>>(2)? else {
-                continue;
-            };
-            let eq: Option<f64> = row.get(3)?;
-            found.push((
-                day(created),
-                (row.get(4)?, whole(iq), whole(eq.unwrap_or(0.0))),
-            ));
+        let mut read = 0;
+        let mut query = |sql, from, through| {
+            if stopped() {
+                return Err(stopping());
+            }
+            read += store
+                .store
+                .with_read(|conn| read_demands(conn, sql, from, newest, through, &mut found))
+                .map_err(err)?;
+            Ok(())
+        };
+        if let Some(last) = known {
+            query(NEWER_SQL, last, None)?;
+        } else if newest != 0 {
+            for at in first_day..=today {
+                // Include rows dated ahead of the current clock so advancing
+                // the rowid cursor cannot lose them when the clock catches up.
+                let through = if at == today {
+                    i64::MAX
+                } else {
+                    (at + 1) * DAY_MS - 1
+                };
+                query(WINDOW_SQL, at.saturating_mul(DAY_MS), Some(through))?;
+            }
+        }
+        if stopped() {
+            return Err(stopping());
         }
         if known.is_none() {
             self.days.clear();
@@ -144,7 +179,63 @@ impl DemandCounts {
     }
 }
 
+fn read_demands(
+    conn: &Connection,
+    sql: &str,
+    from: i64,
+    newest: i64,
+    through: Option<i64>,
+    found: &mut Vec<(i64, Demand)>,
+) -> rusqlite::Result<u64> {
+    let mut statement = conn.prepare(sql)?;
+    let mut rows = match through {
+        Some(through) => {
+            statement.query(params![from, newest, NAMED_MODEL_EXPLANATION, through])?
+        }
+        None => statement.query(params![from, newest, NAMED_MODEL_EXPLANATION])?,
+    };
+    let mut read = 0;
+    while let Some(row) = rows.next()? {
+        read += 1;
+        let created: i64 = row.get(1)?;
+        let Some(iq) = row.get::<_, Option<f64>>(2)? else {
+            continue;
+        };
+        let eq: Option<f64> = row.get(3)?;
+        found.push((
+            day(created),
+            (row.get(4)?, whole(iq), whole(eq.unwrap_or(0.0))),
+        ));
+    }
+    Ok(read)
+}
+
 impl SqliteRouteStateStore {
+    /// Cancel demand reads between queries when the serving connection closes.
+    pub fn stop_recorded_demand_reads(&self) {
+        self.recorded_demand_reads_stopped
+            .store(true, Ordering::Release);
+    }
+
+    pub fn recorded_demand_reads_stopped(&self) -> bool {
+        self.recorded_demand_reads_stopped.load(Ordering::Acquire)
+    }
+
+    /// Fill the same cache as the page, without building a reply. A store
+    /// without a decision ledger has nothing to warm.
+    pub fn warm_recorded_demands(&self, now_ms: i64) -> RouteStateResult<()> {
+        self.demand_counts().refresh(self, day(now_ms), true, || {
+            self.recorded_demand_reads_stopped()
+        })
+    }
+
+    fn demand_counts(&self) -> std::sync::MutexGuard<'_, DemandCounts> {
+        // Held across the read, so a warmup and a page never both scan the ledger.
+        self.recorded_demands
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
     /// The demands recorded today and on the `days - 1` UTC days before, at most
     /// [`RECORDED_DEMAND_DAYS`] days in all, for requests in which routing chose
     /// the model.
@@ -159,15 +250,9 @@ impl SqliteRouteStateStore {
     ) -> RouteStateResult<Vec<RecordedDemand>> {
         let today = day(now_ms);
         let first_day = |days: u32| today - i64::from(days.min(RECORDED_DEMAND_DAYS)) + 1;
-        // Held across the read, so that two pages opened together read once.
-        let mut counts = self
-            .recorded_demands
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut counts = self.demand_counts();
         let kept_from = first_day(RECORDED_DEMAND_DAYS);
-        self.store
-            .with_read(|conn| counts.refresh(conn, kept_from))
-            .map_err(err)?;
+        counts.refresh(self, today, false, || self.recorded_demand_reads_stopped())?;
         counts.days = counts.days.split_off(&kept_from);
         let mut total: BTreeMap<&Demand, u64> = BTreeMap::new();
         for (demand, requests) in counts

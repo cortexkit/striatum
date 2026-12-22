@@ -60,6 +60,8 @@ pub(crate) struct Base {
 pub(crate) struct Billing {
     pub plane: Option<BillingPlane>,
     pub key_plan_covered: bool,
+    /// The live settings page classifies plans across their runnable models.
+    pub plan_class: Option<striatum_core::billing::RouteBilling>,
 }
 
 /// What the settings can't tell about the tasks, models and plans on the page.

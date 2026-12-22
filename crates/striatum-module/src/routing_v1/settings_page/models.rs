@@ -111,6 +111,7 @@ impl Model {
                 .as_ref()
                 .and_then(|fact| fact.billing_plane.clone()),
             key_plan_covered: self.key_plan_covered,
+            plan_class: None,
         }
     }
 }
@@ -186,6 +187,10 @@ impl Known {
                 },
             );
         }
+        let plan_billing = grouped
+            .iter()
+            .map(|(provider, logins)| (provider.clone(), plan_class(provider, logins, &models)))
+            .collect::<BTreeMap<_, _>>();
         let named = named(config, tasks, &models, &facts);
         models.retain(|id, model| named.contains(id) || model.listed(decisions));
         for id in named {
@@ -223,11 +228,9 @@ impl Known {
                 .collect();
             model.variants = crate::head_choices::supported_variants(published, &rows);
         }
-        let mut plan_billing = BTreeMap::new();
         let mut plans = BTreeMap::new();
         for (provider, logins) in grouped {
-            let (billing, subject) = plan_class(&provider, &logins, &models);
-            plan_billing.insert(provider.clone(), subject);
+            let billing = plan_billing[&provider].0;
             let accounts = logins
                 .into_iter()
                 .map(|(id, logins)| Account {
@@ -261,7 +264,13 @@ impl Known {
                 .iter()
                 .map(|(id, model)| (id.clone(), model.billing()))
                 .collect(),
-            plans: plan_billing,
+            plans: plan_billing
+                .into_iter()
+                .map(|(provider, (class, mut billing))| {
+                    billing.plan_class = Some(class);
+                    (provider, billing)
+                })
+                .collect(),
         };
         Ok(Self {
             subjects,
@@ -343,9 +352,9 @@ fn named(
     named
 }
 
-/// How a plan is billed. Its models can differ, for example when a key serves
-/// what the subscription leaves out. Such a plan counts as the subscription: a
-/// model that costs money keeps its own billing.
+/// A subscription takes precedence, then metered use, then free use. Include
+/// decision models even if no installed task uses them or they can't run chat.
+/// Individual models keep their own billing.
 fn plan_class(
     provider: &str,
     logins: &BTreeMap<String, Vec<&cortexkit_claustrum_client::ListedCredential>>,
@@ -353,15 +362,15 @@ fn plan_class(
 ) -> (RouteBilling, Billing) {
     let rank = |billing: RouteBilling| match billing {
         RouteBilling::Subscription => 0,
-        RouteBilling::Free => 1,
-        RouteBilling::PayPerToken => 2,
+        RouteBilling::PayPerToken => 1,
+        RouteBilling::Free => 2,
     };
     let start = format!("{provider}/");
     let typical = models
         .range(start.clone()..)
         .take_while(|(id, _)| id.starts_with(&start))
         .map(|(_, model)| model)
-        .filter(|model| matches!(model.fixed(false), None | Some(Fixed::NoScore)))
+        .filter(|model| model.listed(true))
         .min_by_key(|model| rank(model.billing));
     if let Some(model) = typical {
         return (model.billing, model.billing());

@@ -56,6 +56,7 @@ pub(super) fn paid() -> Billing {
             rates: BTreeMap::new(),
         }),
         key_plan_covered: false,
+        plan_class: None,
     }
 }
 

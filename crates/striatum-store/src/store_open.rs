@@ -175,6 +175,7 @@ impl SqliteRouteStateStore {
             selection_catalog: Mutex::new(None),
             catalog_facts: Mutex::new(None),
             recorded_demands: Default::default(),
+            recorded_demand_reads_stopped: Default::default(),
             catalog_cache_identity: AtomicU64::new(next_catalog_cache_identity()),
             #[cfg(any(test, feature = "test-support"))]
             account_write_transactions: std::sync::Arc::new(AtomicU64::new(0)),

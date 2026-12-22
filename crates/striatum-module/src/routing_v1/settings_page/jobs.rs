@@ -1,7 +1,27 @@
-//! The recorded demands of the last days, by the task that asked.
+//! The last days' recorded demands, read on the blocking pool. A delayed
+//! warmup fills the same store cache that an early page can fill on demand.
 
 use super::*;
 use striatum_store::{RecordedDemand, RECORDED_DEMAND_DAYS};
+
+const WARMUP_DELAY: std::time::Duration = std::time::Duration::from_secs(60);
+
+pub(crate) async fn warm_recorded_demands_after_delay(store: crate::SharedStore) {
+    tokio::time::sleep(WARMUP_DELAY).await;
+    let warming = Arc::clone(&store);
+    let read = crate::stage_timing::spawn_job_blocking(move || {
+        warming.warm_recorded_demands(crate::now_ms() as i64)
+    })
+    .await;
+    if store.recorded_demand_reads_stopped() {
+        return;
+    }
+    match read {
+        Ok(Ok(())) => {}
+        Ok(Err(error)) => tracing::warn!(%error, "could not warm recorded request counts"),
+        Err(error) => tracing::warn!(%error, "warming recorded request counts stopped"),
+    }
+}
 
 pub(super) struct Jobs {
     /// How many days are counted: never more than routing keeps.
@@ -24,6 +44,9 @@ pub(super) async fn read_at(deps: &Deps<'_>, now: u64) -> Option<Jobs> {
     let read =
         crate::stage_timing::spawn_job_blocking(move || store.recorded_demands(now as i64, days))
             .await;
+    if deps.store.recorded_demand_reads_stopped() {
+        return None;
+    }
     match read {
         Ok(Ok(demands)) => Some(Jobs { days, demands }),
         Ok(Err(error)) => {
