@@ -185,18 +185,16 @@ async fn read_session(
             // actual reader errors still end this session and unbind it.
             let next = reader.next();
             tokio::pin!(next);
-            loop {
-                tokio::select! {
-                    biased;
-                    changed = changes.changed() => {
-                        unbound(handler, "event reader credential rebind");
-                        changed.map_err(|_| "bus credential maintenance stopped".to_owned())?;
-                        // End the old pull before checking a replacement binding. The SDK
-                        // also watches this revision and rebinds its own next pull.
-                        break None;
-                    }
-                    result = &mut next => { break Some(result.map_err(|e| e.to_string())?); }
+            tokio::select! {
+                biased;
+                changed = changes.changed() => {
+                    unbound(handler, "event reader credential rebind");
+                    changed.map_err(|_| "bus credential maintenance stopped".to_owned())?;
+                    // End the old pull before checking a replacement binding. The SDK
+                    // also watches this revision and rebinds its own next pull.
+                    None
                 }
+                result = &mut next => Some(result.map_err(|e| e.to_string())?),
             }
         };
         match item {
