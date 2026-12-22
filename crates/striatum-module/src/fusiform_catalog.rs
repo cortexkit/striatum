@@ -1336,6 +1336,10 @@ fn decode_model_entry(
         "absent" => false,
         other => return Err(format!("unknown existence value {other:?}")),
     };
+    // Nobody can call an announced model yet, so routing treats its row like an
+    // absent one: no pick, no pin, no list. Its rates are still decoded below.
+    let present = present
+        && model.status.as_deref() != Some(striatum_core::model_facts::UPSTREAM_STATUS_ANNOUNCED);
     let model_rates = entry_rates(served_key, entry)?;
     let supports_vision = model
         .input_modalities

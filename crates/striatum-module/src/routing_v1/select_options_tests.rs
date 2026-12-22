@@ -38,6 +38,10 @@ fn apply_retirement_catalog(harness: &Harness, version: u64, existence: Option<&
             }})
         },
     );
+    apply_catalog(harness, version, models);
+}
+
+fn apply_catalog(harness: &Harness, version: u64, models: Value) {
     let snapshot = crate::fusiform_catalog::decode_catalog_get(
         &serde_json::to_vec(&json!({
             "catalog_version": version, "resolved_at_ms": version,
@@ -117,6 +121,59 @@ async fn catalog_retirement_disables_overridden_route_in_head_choices_selection_
         pin.1["detail"],
         json!({"pin":MODEL_B,"reason":"decommissioned"})
     );
+}
+
+#[tokio::test]
+async fn announced_model_is_offered_only_when_its_api_opens() {
+    let (harness, route) = configured().await;
+    let operator = harness.bind(json!({"kind":"direct"}), None).await;
+    place_override(&operator, MODEL_B).await;
+    let row = |status: Option<&str>| {
+        let mut row = json!({
+            "existence": "present", "capability.tool_call": true,
+            "limit.context": 200000, "limit.output": 32000,
+            "rate.output": {"state":"priced","currency":"USD","units":2,"exponent":0}
+        });
+        if let Some(status) = status {
+            row["model.status"] = json!(status);
+        }
+        row
+    };
+    let stored = |key: &str| {
+        let facts = harness.store().get_facts().unwrap();
+        facts
+            .into_iter()
+            .find(|fact| format!("{}/{}", fact.provider_id, fact.model_id) == key)
+    };
+    // The second row was never served before, as when a maker announces a model.
+    let unseen = "example-provider/model-soon";
+    apply_catalog(
+        &harness,
+        91,
+        json!({(MODEL_B): row(Some("announced")), (unseen): row(Some("announced"))}),
+    );
+
+    assert!(stored(unseen).is_none());
+    assert!(!head_choices_include(&harness, MODEL_B).await);
+    assert_ne!(route_key(&answered(&route, json!({})).await), MODEL_B);
+    for pin in [MODEL_B, unseen] {
+        let refused = route
+            .call("route.select", &select_body(json!({"pin":pin})))
+            .await;
+        assert_eq!(refused.0, FrameType::Error, "{pin}: {}", refused.1);
+    }
+
+    // Another status, or none, is an ordinary model.
+    for (version, status) in [(92, None), (93, Some("beta"))] {
+        apply_catalog(
+            &harness,
+            version,
+            json!({(MODEL_B): row(status), (unseen): row(status)}),
+        );
+        assert!(stored(unseen).is_some(), "{status:?}");
+        assert!(head_choices_include(&harness, MODEL_B).await, "{status:?}");
+        assert_eq!(route_key(&answered(&route, json!({})).await), MODEL_B);
+    }
 }
 
 #[tokio::test]

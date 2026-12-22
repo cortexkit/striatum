@@ -494,6 +494,10 @@ pub fn llm_classification_rejection(fact: &ModelFact, classifier: bool) -> Optio
 /// The `model.status` value that withdraws a route from routing.
 pub const UPSTREAM_STATUS_DEPRECATED: &str = "deprecated";
 
+/// The `model.status` value of a model whose maker has published its price but
+/// not opened its API. A plan can already serve it and be valued by that price.
+pub const UPSTREAM_STATUS_ANNOUNCED: &str = "announced";
+
 /// The five-counter complete-case token profile for a workload class.
 /// Computed over the trailing 7-day window (now - 7d, now] on rows where
 /// all five counters are non-NULL.
