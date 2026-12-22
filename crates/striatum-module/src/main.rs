@@ -79,6 +79,12 @@ mod select_concurrency;
 mod select_policy;
 mod service_tiers;
 mod serving_index;
+#[allow(
+    dead_code,
+    unused_imports,
+    reason = "the route.settings_page operation that calls it is not registered yet"
+)]
+mod settings_page;
 mod shutdown;
 #[cfg(test)]
 mod slow_route_select_timing_tests;

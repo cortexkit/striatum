@@ -1,0 +1,200 @@
+//! What a draft changes compared with the saved settings.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use serde::Serialize;
+use serde_json::Value;
+
+use super::draft::{difference, is_page_field, keys, path, Draft};
+use super::rules::{shown, state, CellState, Target, LISTS};
+use super::{below, Names, Subjects};
+
+/// The parts of the reply's `changes` that follow from the settings alone.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub(crate) struct Changes {
+    /// Every cell whose state differs, whichever edit caused it.
+    pub rules: Vec<RuleEffect>,
+    /// Settings the page doesn't show itself.
+    pub other: Vec<OtherEffect>,
+    pub warnings: Vec<Warning>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub(crate) struct RuleEffect {
+    /// Always `rule`, the kind of change that sets a cell.
+    pub kind: &'static str,
+    pub target: Target,
+    pub task: String,
+    pub before: CellState,
+    pub after: CellState,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub(crate) struct OtherEffect {
+    pub path: String,
+    /// The value that applied before, or null when nothing sets one.
+    pub before: Value,
+    pub after: Value,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(tag = "code", rename_all = "snake_case")]
+pub(crate) enum Warning {
+    /// A rule for a whole group was replaced by rules for its known tasks, so
+    /// a task installed later isn't covered.
+    RuleSplit { target: Target, task: String },
+}
+
+impl Draft {
+    /// The effects of the whole draft, not of the last change.
+    pub(crate) fn changes(&self, subjects: &Subjects) -> Changes {
+        let saved = Draft::unedited(&self.saved);
+        Changes {
+            rules: rules(&saved, self, subjects),
+            other: other(&saved, self),
+            warnings: splits(&saved, self),
+        }
+    }
+}
+
+fn rules(saved: &Draft, draft: &Draft, subjects: &Subjects) -> Vec<RuleEffect> {
+    let names = Names::known(subjects, &[saved, draft]);
+    let mut targets: BTreeSet<Target> = subjects
+        .plans
+        .keys()
+        .map(|plan| Target::Plan(plan.clone()))
+        .chain(subjects.models.keys().cloned().map(Target::Model))
+        .collect();
+    for config in [saved.config(), draft.config()] {
+        targets.extend(config.provider_keys().cloned().map(Target::Plan));
+        targets.extend(config.model_keys().cloned().map(Target::Model));
+    }
+    let mut effects = Vec::new();
+    for target in &targets {
+        let billing = subjects.billing(target.key());
+        for task in &names.tasks {
+            let read = |draft: &Draft| shown(task, state(draft.config(), target, task, billing));
+            let (before, after) = (read(saved), read(draft));
+            if before != after {
+                effects.push(RuleEffect {
+                    kind: "rule",
+                    target: target.clone(),
+                    task: task.clone(),
+                    before,
+                    after,
+                });
+            }
+        }
+    }
+    effects
+}
+
+fn other(saved: &Draft, draft: &Draft) -> Vec<OtherEffect> {
+    let mut paths = Vec::new();
+    for (pointer, _) in difference(&saved.user, &draft.user, &BTreeMap::new()) {
+        let mut at = keys(&pointer).expect("the pointer was just built");
+        // A removed entry is one edit; list the settings it held.
+        let removed = draft.user.pointer(&pointer).is_none();
+        settings_in(
+            &mut at,
+            saved.user.pointer(&pointer).filter(|_| removed),
+            &mut paths,
+        );
+    }
+    paths
+        .into_iter()
+        .filter_map(|at| {
+            let pointer = path(&at);
+            let read = |draft: &Draft| value_at(draft, &at, &pointer);
+            let (before, after) = (read(saved), read(draft));
+            // The seat count of a panel class can't be written without the
+            // class's other fields, which then repeat the built-in values.
+            (at[0] != "panels" || before != after).then_some(OtherEffect {
+                path: pointer,
+                before,
+                after,
+            })
+        })
+        .collect()
+}
+
+/// Collect the paths of the settings under `at` that the page doesn't change.
+fn settings_in(at: &mut Vec<String>, removed: Option<&Value>, paths: &mut Vec<Vec<String>>) {
+    if is_page_field(at) {
+        return;
+    }
+    match removed {
+        Some(Value::Object(members)) if !members.is_empty() => {
+            for (name, member) in members {
+                at.push(name.clone());
+                settings_in(at, Some(member), paths);
+                at.pop();
+            }
+        }
+        _ => paths.push(at.clone()),
+    }
+}
+
+/// The value that applies at a path, with built-in values filled in.
+fn value_at(draft: &Draft, at: &[String], pointer: &str) -> Value {
+    if let [map, class, field] = at {
+        if map == "panels" {
+            if let Some(value) = super::settings::panel_field(draft, class, field) {
+                return value;
+            }
+        }
+    }
+    draft
+        .effective
+        .pointer(pointer)
+        .cloned()
+        .unwrap_or(Value::Null)
+}
+
+fn splits(saved: &Draft, draft: &Draft) -> Vec<Warning> {
+    let config = draft.config();
+    let mut warnings = Vec::new();
+    for target in config
+        .provider_keys()
+        .cloned()
+        .map(Target::Plan)
+        .chain(config.model_keys().cloned().map(Target::Model))
+    {
+        let own = config.rules_at(target.key());
+        for list in LISTS {
+            let Some(names) = own.and_then(|rules| list.of(rules)) else {
+                continue;
+            };
+            // The names came from the saved list that applied here: the
+            // target's own, or the one of the nearest broader entry.
+            let mut key = target.key();
+            let before = loop {
+                let rules = saved.config().rules_at(key);
+                if let Some(names) = rules.and_then(|rules| list.of(rules)) {
+                    break names.clone();
+                }
+                match key.rsplit_once('/') {
+                    Some((parent, _)) => key = parent,
+                    None => break Vec::new(),
+                }
+            };
+            for group in &before {
+                let replaced = !names
+                    .iter()
+                    .any(|name| crate::config_policy::consumer_matches(name, group))
+                    && names
+                        .iter()
+                        .any(|name| below(name, group) && !before.contains(name));
+                let warning = Warning::RuleSplit {
+                    target: target.clone(),
+                    task: group.clone(),
+                };
+                if replaced && !warnings.contains(&warning) {
+                    warnings.push(warning);
+                }
+            }
+        }
+    }
+    warnings.sort_by_key(|Warning::RuleSplit { target, task }| (target.clone(), task.clone()));
+    warnings
+}

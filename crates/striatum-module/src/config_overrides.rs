@@ -47,7 +47,7 @@ mod new_shape;
 mod settings_schema;
 pub(crate) mod settings_shape;
 pub(crate) use model_limits::ModelLimits;
-pub(crate) use new_shape::SelectionPolicyMemo;
+pub(crate) use new_shape::{default_pin_only, SelectionPolicyMemo};
 #[cfg(test)]
 mod automatic_for_tests;
 #[cfg(test)]
@@ -741,6 +741,14 @@ pub(super) fn validate_review_document(document: &str) -> Result<(), (Vec<String
     parse_config_with_paths(document, |_| {}, |reported| paths = reported)
         .map(|_| ())
         .map_err(|error| (paths, error))
+}
+
+/// Compile merged settings for a look at their effect. The result is never
+/// published, so parser warnings about it aren't reported to the operator.
+pub(crate) fn compile_unpublished(effective: &serde_json::Value) -> Result<LiveConfig, String> {
+    let document = serde_json::to_string(effective).map_err(|error| error.to_string())?;
+    let config = parse_config_with_reporter(&document, |_| {})?;
+    Ok(LiveConfig::new(config, Some(document)))
 }
 
 fn build_live_config(path: &Path, document: Option<String>) -> Result<LiveConfig, String> {

@@ -418,9 +418,14 @@ impl Driver {
         let settings = Arc::clone(&self.wire.settings);
         let view = Arc::new(view);
         let delivered = Arc::clone(&view);
-        let changed = crate::shutdown::spawn_blocking(move || settings.config_apply(&delivered))
-            .await
-            .map_err(|error| vec![format!("config.apply: {error}")])??;
+        let changed = crate::shutdown::spawn_blocking(move || {
+            let changed = settings.config_apply(&delivered)?;
+            // Only an applied view may become the base of a settings draft.
+            crate::settings_page::hold(&settings.path, &settings.module_id, &delivered);
+            Ok::<_, Vec<String>>(changed)
+        })
+        .await
+        .map_err(|error| vec![format!("config.apply: {error}")])??;
         self.wire
             .projects
             .set_global(&self.wire, &self.wire.settings.path, view);

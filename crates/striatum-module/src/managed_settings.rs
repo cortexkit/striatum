@@ -42,7 +42,7 @@ struct Settings {
     path: PathBuf,
 }
 
-fn emitted_schema() -> &'static Value {
+pub(super) fn emitted_schema() -> &'static Value {
     static SCHEMA: OnceLock<Value> = OnceLock::new();
     SCHEMA.get_or_init(|| {
         serde_json::from_str(&config_overrides::routing_config_schema())
@@ -50,7 +50,7 @@ fn emitted_schema() -> &'static Value {
     })
 }
 
-fn parse_layer_document(document: &str) -> Result<Value, String> {
+pub(super) fn parse_layer_document(document: &str) -> Result<Value, String> {
     let json = subc_jsonc::jsonc_to_json(document)?;
     serde_json::from_str(&json).map_err(|error| error.to_string())
 }
@@ -144,7 +144,7 @@ fn review(schema: &Schema, module_id: &str, request: ConfigReviewRequest) -> Con
     }
 }
 
-fn review_layers(
+pub(super) fn review_layers(
     schema: &Schema,
     module_id: &str,
     request: ConfigReviewRequest,
