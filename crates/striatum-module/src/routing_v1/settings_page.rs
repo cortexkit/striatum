@@ -24,7 +24,7 @@ mod plans;
 mod tasks;
 
 #[cfg(all(test, any(target_os = "linux", target_os = "macos", windows)))]
-mod tests;
+pub(super) mod tests;
 
 #[derive(Serialize)]
 struct Page<'a> {

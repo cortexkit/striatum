@@ -33,7 +33,7 @@ fn step(at: usize) -> u8 {
     (at * 5) as u8
 }
 
-struct Request {
+pub(super) struct Request {
     task: String,
     iq: u8,
     eq: u8,
@@ -42,7 +42,7 @@ struct Request {
 }
 
 impl Request {
-    fn parse(params: &Value) -> Result<Self, Refusal> {
+    pub(super) fn parse(params: &Value) -> Result<Self, Refusal> {
         refuse_unknown_members(params, MEMBERS)?;
         let task = params["task"]
             .as_str()
@@ -124,7 +124,7 @@ impl Request {
 
 /// The reply without `base` and `catalog`, which every reply repeats.
 #[derive(Default, Serialize)]
-struct Reply {
+pub(super) struct Reply {
     applies: Applies,
     pick: Option<Pick>,
     refused: Option<Refused>,
@@ -231,11 +231,15 @@ pub(super) async fn simulate(
     let request = Request::parse(params)?;
     let draft = open_draft(params, deps.routing_config_path, true)?;
     request.check_task(draft.config())?;
+    let _turn = super::settings_page::turn().await;
     let mut catalog = page_catalog(deps.broca_credentials).await;
     let answer = if catalog.state == PageState::Ready {
         check_listing(deps)?;
+        let accounts = Sweep::capture(deps.store)
+            .map_err(store_refusal)?
+            .sharing_answers();
         // Keep the preview's large future off the dispatcher's stack.
-        Box::pin(Simulation::new(&request, draft.config(), caller, deps)?.run()).await?
+        Box::pin(Simulation::new(&request, draft.config(), accounts, caller, deps)?.run()).await?
     } else {
         None
     };
@@ -281,7 +285,7 @@ fn check_listing(deps: &Deps<'_>) -> Result<(), Refusal> {
 }
 
 /// One request against one capture of the catalog and account state.
-struct Simulation<'a> {
+pub(super) struct Simulation<'a> {
     request: &'a Request,
     config: &'a Arc<LiveConfig>,
     caller: &'a Caller,
@@ -291,9 +295,10 @@ struct Simulation<'a> {
 }
 
 impl<'a> Simulation<'a> {
-    fn new(
+    pub(super) fn new(
         request: &'a Request,
         config: &'a Arc<LiveConfig>,
+        accounts: Sweep,
         caller: &'a Caller,
         deps: &'a Deps<'a>,
     ) -> Result<Self, Refusal> {
@@ -302,9 +307,7 @@ impl<'a> Simulation<'a> {
             config,
             caller,
             deps,
-            accounts: Sweep::capture(deps.store)
-                .map_err(store_refusal)?
-                .sharing_answers(),
+            accounts,
             inputs: select::RequestInputs::read_with_config(
                 deps,
                 Arc::clone(config),
@@ -314,7 +317,7 @@ impl<'a> Simulation<'a> {
     }
 
     /// The answer, or `None` when selection still waits for its first prices.
-    async fn run(self) -> Result<Option<Reply>, Refusal> {
+    pub(super) async fn run(self) -> Result<Option<Reply>, Refusal> {
         match &self.request.class {
             Some(class) => self.panel(class).await,
             None => self.job().await,

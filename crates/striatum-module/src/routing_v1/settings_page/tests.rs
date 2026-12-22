@@ -11,6 +11,7 @@ use super::super::dispatch_tests::{configured, configured_with};
 use super::super::task_preview_tests::{exhaust, vary};
 use super::super::what_if_tests::rows;
 use super::*;
+use crate::settings_page::held;
 use crate::settings_page::test_support_tests::{set_edit, view, MODULE};
 
 const OP: &str = "route.settings_page";
@@ -923,15 +924,8 @@ async fn evaluated(
     found
 }
 
-/// Tasks that differ in how they pay and at which speed they run, on the
-/// production-size fixture, under the saved and under edited settings.
-#[tokio::test]
-async fn sharing_account_answers_changes_no_page() {
-    use super::super::request_cpu_bench::FIXTURE_NOW;
-    let _clock = crate::InjectedClock::set(FIXTURE_NOW);
-    let fixture = super::super::task_preview_tests::varied_production();
-    let harness = &fixture.harness;
-    let metered = "cpu-provider-2";
+/// Tasks that differ in how they pay and at which speed they run.
+pub(in crate::routing_v1) fn differing_tasks(harness: &Harness) {
     harness.edit_config(|config| {
         config["consumers"]["tasks.metered"] = owned();
         config["consumers"]["tasks.metered"]["pay_per_token"] = json!(true);
@@ -941,8 +935,19 @@ async fn sharing_account_answers_changes_no_page() {
         config["consumers"]["tasks.list"]["mode"] = json!("ladder");
         config["consumers"]["tasks.list"]["ladder"] =
             json!(["cpu-provider-1/model-3", "cpu-provider-0/model-1"]);
-        config["providers"][metered]["pin_only"] = json!(false);
+        config["consumers"]["prefrontal.athena"] = owned();
+        config["providers"]["cpu-provider-2"]["pin_only"] = json!(false);
     });
+}
+
+/// The production-size fixture, under the saved and under edited settings.
+#[tokio::test]
+async fn sharing_account_answers_changes_no_page() {
+    use super::super::request_cpu_bench::FIXTURE_NOW;
+    let _clock = crate::InjectedClock::set(FIXTURE_NOW);
+    let fixture = super::super::task_preview_tests::varied_production();
+    let harness = &fixture.harness;
+    differing_tasks(harness);
     hold(harness);
     let path = harness.config_path_for_test();
     let credentials = harness.credentials();
@@ -985,7 +990,7 @@ async fn sharing_account_answers_changes_no_page() {
 }
 
 #[tokio::test]
-async fn a_second_page_waits_for_the_first() {
+async fn a_second_evaluation_waits_for_the_first() {
     let (harness, _) = opened(|_| {}).await;
     let route = direct(&harness).await;
     let turn = super::turn().await;
@@ -999,6 +1004,14 @@ async fn a_second_page_waits_for_the_first() {
         .call("route.ladder_choices", &json!({"consumer": SUMMARY}))
         .await;
     assert!(summary["result"]["models"].is_array(), "{summary}");
+    let base = held(&harness.config_path_for_test()).unwrap();
+    let base = Draft::unedited(&base).base().clone();
+    let job = json!({"base": base, "edits": [], "task": SUMMARY, "iq": 40, "eq": 20});
+    let other = direct(&harness).await;
+    let mut simulation = std::pin::pin!(other.call("route.settings_simulate", &job));
+    let early = tokio::time::timeout(std::time::Duration::from_millis(300), &mut simulation).await;
+    assert!(early.is_err(), "the simulation didn't wait");
     drop(turn);
     assert_eq!(waiting.await.0, FrameType::Response);
+    assert_eq!(simulation.await.0, FrameType::Response);
 }
