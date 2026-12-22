@@ -19,6 +19,8 @@ env:
   # settings with safety-level marks, and 0.25.12 is the lowest number the first
   # public core that accepts them can have.
   STRIATUM_REQUIRES_CORE: '0.25.12'
+  # Where the attached module page is published.
+  STRIATUM_DOCS_URL: https://docs.cortexkit.io/striatum/
 
 jobs:
   verify:
@@ -282,10 +284,23 @@ jobs:
           python3 scripts/release/assets.py assemble built-assets release-assets "$RELEASE_REVISION" \
             --page docs/module/striatum.md "${flags[@]}"
 
+      - name: Write the release's title and text
+        env:
+          RELEASE_VERSION: ${{ needs.verify.outputs.version }}
+        run: |
+          python3 scripts/release/release_text.py release-assets --module Striatum \
+            --version "$RELEASE_VERSION" --docs "$STRIATUM_DOCS_URL" --output release-text
+
       - uses: actions/upload-artifact@v4
         with:
           name: release-assets
           path: release-assets/
+          if-no-files-found: error
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-text
+          path: release-text/
           if-no-files-found: error
 
   publish:
@@ -302,6 +317,11 @@ jobs:
           name: release-assets
           path: release-assets
 
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-text
+          path: release-text
+
       - name: Upload to a draft, verify remote bytes, then publish
         shell: bash
         env:
@@ -310,7 +330,7 @@ jobs:
           GH_REPO: ${{ github.repository }}
         run: |
           gh release create "$GITHUB_REF_NAME" release-assets/* --draft --verify-tag \
-            --title "Striatum $GITHUB_REF_NAME" --generate-notes
+            --title "$(cat release-text/title.txt)" --notes-file release-text/text.md
           gh release download "$GITHUB_REF_NAME" --pattern '*' --dir draft-assets
           diff -r release-assets draft-assets
           tag_revision=$(gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_REF_NAME" --jq .sha)
