@@ -54,7 +54,7 @@ impl ClassContext {
         }) {
             return None;
         }
-        let reset = pool_recovery_reset(
+        let quota_reset = pool_recovery_reset(
             &blocked,
             roster.roster.as_ref(),
             self.fences.get(provider).map_or(&[], Vec::as_slice),
@@ -62,7 +62,10 @@ impl ClassContext {
             model,
             self.now_ms,
         );
-        let reset = reset.into_iter().chain(fenced.values().copied()).min();
+        let reset = quota_reset
+            .into_iter()
+            .chain(fenced.values().copied())
+            .min();
         // The allocator recovery above comes only from typed quota exclusions.
         // A route or credential origin at that recovery may instead be non-quota.
         let mut block = self.account_block_at(
@@ -72,6 +75,7 @@ impl ClassContext {
             reset,
             striatum_core::blocks::LifetimeClass::Quota,
         );
+        block.quota_reset_at_ms = quota_reset;
         if fenced.values().any(|at| Some(*at) == reset) {
             block.limit_window =
                 limit_window::earliest(fenced.iter().filter(|(_, at)| Some(**at) == reset).map(
@@ -248,6 +252,7 @@ impl ClassContext {
         use striatum_core::blocks::LifetimeClass;
         let mut block = AccountBlock {
             reset_at_ms,
+            quota_reset_at_ms: None,
             limit_window: None,
             lifetime: fallback,
             credential_code: None,

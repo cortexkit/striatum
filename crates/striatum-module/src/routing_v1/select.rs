@@ -2817,8 +2817,27 @@ impl<'a> Selection<'a> {
                 ) {
                     return error;
                 }
-                let recoveries = self.account_recoveries(pinned, recovery_key);
+                let mut recoveries = self.account_recoveries(pinned, recovery_key);
                 name_account_blocks(&mut error.rejected, &recoveries);
+                for row in &error.rejected {
+                    if !refusals::is_quota_blocker(&row.reason) {
+                        continue;
+                    }
+                    let Some(block) = recoveries.get_mut(&row.route_key) else {
+                        continue;
+                    };
+                    if let (Some(slot), Some(reset)) = (
+                        error.adequate_blockers.get_mut(&row.route_key),
+                        block.quota_reset_at_ms,
+                    ) {
+                        *slot = Some(reset as f64);
+                    }
+                    if block.quota_reset_at_ms.is_some() || row.reason == "subscription_reserve" {
+                        // A credential recheck doesn't restore the keep-free share.
+                        block.reset_at_ms = block.quota_reset_at_ms;
+                    }
+                }
+                recoveries.retain(|_, block| block.reset_at_ms.is_some());
                 let (input, rejections, resets) =
                     self.recovery_input(pinned, explicit_variant, recovery_key, &recoveries);
                 (error.earliest_reset, error.earliest_reset_route) =
@@ -2884,35 +2903,72 @@ impl<'a> Selection<'a> {
         // the whole class context, so it is built at most once per
         // refusal, and only when a route needs it.
         let recovery_view = std::cell::OnceCell::new();
+        let head = self.sources.operator_config.is_head_agent(self.consumer);
         self.facts
             .iter()
             .filter_map(|fact| {
-                let key = fact_to_route(fact).route_key;
-                if self.keyless_routes.contains(&key)
-                    || !self.recovery_available.contains(&key)
+                let route = fact_to_route(fact);
+                let key = &route.route_key;
+                if self.keyless_routes.contains(key)
+                    || !self.recovery_available.contains(key)
                     || recovery_key
                         .is_some_and(|only| key != only && !key.starts_with(&format!("{only}/")))
                     || !self
                         .sources
                         .operator_config
-                        .route_allowed(self.consumer, &key, pinned)
+                        .route_allowed(self.consumer, key, pinned)
                 {
                     return None;
                 }
-                let block = self
-                    .classes
-                    .and_then(|classes| {
+                let keep_free = if self.preview.is_some()
+                    || head
+                    || (pinned && recovery_key == Some(route.capacity_key.as_str()))
+                    || !select_policy::subscription_covered(
+                        self.priced_per_token,
+                        self.subscription_keys,
+                        &route,
+                    ) {
+                    0.0
+                } else {
+                    self.snapshot
+                        .by_capacity
+                        .get(&route.capacity_key)
+                        .and_then(|state| state.subscription_pool.as_ref())
+                        .filter(|pool| !pool.available(pool.keep_free_percent, head))
+                        .map_or(0.0, |pool| pool.keep_free_percent)
+                };
+                let probe = |keep_free| {
+                    self.classes.and_then(|classes| {
                         recovery_view
-                            .get_or_init(|| classes.recovery_view(0.0))
+                            .get_or_init(|| classes.recovery_view())
                             .account_recovery(
                                 &fact.provider_id,
                                 &fact.model_id,
                                 self.priced_per_token,
+                                keep_free,
                             )
                     })
-                    .or_else(|| self.account_blocks.get(&key).cloned())?;
-                block.reset_at_ms?;
-                Some((key, block))
+                };
+                let mut block = probe(0.0).or_else(|| self.account_blocks.get(key).cloned());
+                if keep_free > 0.0 {
+                    // A reset cannot release quota when settings reserve all of it.
+                    let reserve = (keep_free < 100.0).then(|| probe(keep_free)).flatten();
+                    if let Some(block) = &mut block {
+                        // The model's margin changes its quota clock, not the
+                        // allocator's classification of an existing block.
+                        block.quota_reset_at_ms = reserve.and_then(|block| block.quota_reset_at_ms);
+                    } else if let Some(mut reserve) = reserve {
+                        // The allocator would admit this route without the margin.
+                        // Only the provider's quota reset can end the reserve hold.
+                        reserve.reset_at_ms = reserve.quota_reset_at_ms;
+                        reserve.lifetime = striatum_core::blocks::LifetimeClass::Quota;
+                        reserve.credential_code = None;
+                        block = Some(reserve);
+                    }
+                }
+                let block = block?;
+                block.reset_at_ms.or(block.quota_reset_at_ms)?;
+                Some((route.route_key, block))
             })
             .collect()
     }
@@ -3737,7 +3793,8 @@ impl ProfileShortlist {
 fn name_account_blocks(rows: &mut [RejectedRoute], recoveries: &HashMap<String, AccountBlock>) {
     for rejected in rows {
         if let Some(block) = recoveries.get(&rejected.route_key) {
-            if block.lifetime == striatum_core::blocks::LifetimeClass::NonQuota
+            if block.reset_at_ms.is_some()
+                && block.lifetime == striatum_core::blocks::LifetimeClass::NonQuota
                 && matches!(
                     rejected.reason.as_str(),
                     "no_eligible_account"
@@ -3806,6 +3863,7 @@ fn clone_scoring_snapshot(snapshot: &ModelRouteStateSnapshot) -> ModelRouteState
 
 #[cfg(test)]
 mod tests {
+    mod account_reset_tests;
     mod quota_retry_tests;
     use super::super::{
         conformance_tests::{install_catalog, reserved, Harness},
