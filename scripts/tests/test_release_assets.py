@@ -166,7 +166,10 @@ class ReleaseWorkflowTests(unittest.TestCase):
                 self.assertNotRegex(step, r"(?m)^        (if|continue-on-error):")
                 self.assertIn(f"          mode: {mode}\n", step)
                 self.assertIn("          manifest-paths: crates/striatum-module/Cargo.toml\n", step)
-                self.assertIn("          target: ${{ matrix.rust_target }}\n", step)
+                # scripts/release-build.sh links Linux programs with Zig for glibc 2.28. The notices
+                # must name what Zig adds, and that depends on both values.
+                self.assertIn("          target: ${{ matrix.rust_target }}${{ runner.os == 'Linux' && '.2.28' || '' }}\n", step)
+                self.assertIn("          linker: ${{ runner.os == 'Linux' && 'zig' || '' }}\n", step)
                 self.assertIn("          program-name: ck-striatum\n", step)
                 self.assertNotRegex(step, r"(?m)^          (features|no-default-features):")
         self.assertEqual(len(set(pins)), 1, "generate and check must pin the same commit")

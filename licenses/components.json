@@ -1,1 +1,9 @@
-[]
+[
+  {
+    "name": "CodexBar (weekly usage pace)",
+    "version": "f77a72864551",
+    "license": "MIT",
+    "source": "https://github.com/steipete/CodexBar/blob/f77a728645519eeec470c70047203ac1eaaf3678/Sources/CodexBarCore/UsagePace.swift",
+    "text_file": "codexbar.txt"
+  }
+]

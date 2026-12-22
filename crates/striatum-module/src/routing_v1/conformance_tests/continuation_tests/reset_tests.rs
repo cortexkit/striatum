@@ -5,40 +5,40 @@ mod resetless_probe_tests;
 const NOW: u64 = 1_796_747_556_459;
 const OWN_RESET: u64 = 1_796_788_800_000;
 const MAIN_RESET: u64 = 1_796_824_800_000;
-const OLD_ICLOUD_REPORT: u64 = 1_796_245_003_000;
-const OLD_ICLOUD_RESET: u64 = 1_796_666_400_000;
+const OLD_LIMIT_REPORT: u64 = 1_796_245_003_000;
+const OLD_LIMIT_RESET: u64 = 1_796_666_400_000;
 const PROVIDER: &str = "anthropic";
 const MODEL: &str = "claude-haiku-5-5";
 const CONVERSATION: &str = "head-conversation";
-const OWN: &str = "oauth:anthropic:grace2";
-const ICLOUD: &str = "oauth:anthropic:carol";
+const OWN: &str = "oauth:anthropic:own";
+const RECOVERED: &str = "oauth:anthropic:recovered";
 const ACCOUNTS: [(&str, &str, usize, Option<u64>); 6] = [
-    ("grace2", OWN, 22, None),
+    ("own", OWN, 22, None),
     ("main", "oauth:anthropic", 2, Some(MAIN_RESET)),
     (
-        "bob",
-        "oauth:anthropic:bob",
+        "second",
+        "oauth:anthropic:second",
         4,
         Some(1_797_012_000_000),
     ),
+    ("third", "oauth:anthropic:third", 3, Some(1_796_936_400_000)),
     (
-        "alice",
-        "oauth:anthropic:alice",
+        "fourth",
+        "oauth:anthropic:fourth",
         3,
         Some(1_796_936_400_000),
     ),
-    ("erin", "oauth:anthropic:erin", 3, Some(1_796_936_400_000)),
-    ("icloud", ICLOUD, 2, None),
+    ("recovered", RECOVERED, 2, None),
 ];
 
 fn candidate(account: &str, credential: &str) -> Value {
     json!({"account_id":account,"credential_id":credential})
 }
 
-async fn observe_history(runner: &Route, icloud_reset: Option<u64>) {
+async fn observe_history(runner: &Route, recovered_reset: Option<u64>) {
     for (account, credential, reports, reset) in ACCOUNTS {
-        let reset = if credential == ICLOUD {
-            icloud_reset
+        let reset = if credential == RECOVERED {
+            recovered_reset
         } else {
             reset
         };
@@ -71,8 +71,8 @@ async fn observe_history(runner: &Route, icloud_reset: Option<u64>) {
             if kind == "account_limit_exhausted" {
                 let reset = reset.unwrap();
                 body["limit_window"] = json!("seven_day");
-                body["observed_at_ms"] = json!(if reset == OLD_ICLOUD_RESET {
-                    OLD_ICLOUD_REPORT
+                body["observed_at_ms"] = json!(if reset == OLD_LIMIT_RESET {
+                    OLD_LIMIT_REPORT
                 } else {
                     NOW
                 });
@@ -115,7 +115,7 @@ fn haiku_catalog<'a>(accounts: impl Iterator<Item = (&'a str, &'a str)>) -> Cata
     catalog
 }
 
-async fn weekly_pause(icloud_reset: Option<u64>, own_reset: u64) -> (KitSubject, Route, Value) {
+async fn weekly_pause(recovered_reset: Option<u64>, own_reset: u64) -> (KitSubject, Route, Value) {
     let subject = KitSubject {
         observe_blocks: Mutex::new(false),
         media: Mutex::new(Default::default()),
@@ -129,7 +129,7 @@ async fn weekly_pause(icloud_reset: Option<u64>, own_reset: u64) -> (KitSubject,
     let harness = subject.harness();
     install_catalog_with(&harness, &catalog, Harness::install_facts, false);
     let runner = harness.bind(reserved("broca"), None).await;
-    observe_history(&runner, icloud_reset).await;
+    observe_history(&runner, recovered_reset).await;
 
     let candidates: Vec<_> = ACCOUNTS
         .iter()
@@ -160,7 +160,7 @@ async fn weekly_pause(icloud_reset: Option<u64>, own_reset: u64) -> (KitSubject,
     );
     let request = json!({"mode":"continue","head_turn":true,"run_id":"run","admission_id":"run",
         "conversation_key":CONVERSATION,"previous_decision_id":admitted["reason"]["decision_id"],
-        "selection_id":"selection","exhausted":{"credential_id":OWN,"account":"grace2",
+        "selection_id":"selection","exhausted":{"credential_id":OWN,"account":"own",
         "limit_window":"seven_day","observed_at_ms":NOW,"resets_at_ms":own_reset,
         "retry_after_s":(own_reset - NOW)/1000}});
     (subject, runner, request)
@@ -214,12 +214,12 @@ async fn weekly_hold_still_uses_another_accounts_reset_when_earlier() {
 }
 
 #[tokio::test]
-async fn weekly_continuation_can_offer_icloud_without_a_quota_reading_when_listed_by_runner() {
+async fn weekly_continuation_can_offer_a_login_without_a_quota_reading_when_listed_by_runner() {
     let _clock = crate::InjectedClock::set(NOW);
     let (_subject, runner, request) = weekly_pause(None, OWN_RESET).await;
     let answer = result(runner.call("route.account_for", &request).await);
     assert_eq!(answer["kind"], "offer", "{answer}");
-    assert_eq!(answer["credential_id"], ICLOUD, "{answer}");
+    assert_eq!(answer["credential_id"], RECOVERED, "{answer}");
 }
 
 #[tokio::test]
@@ -281,10 +281,10 @@ async fn weekly_continuation_offers_one_of_four_active_haiku_logins_without_read
 }
 
 #[tokio::test]
-async fn weekly_continuation_offers_icloud_after_its_own_fence_reset() {
+async fn weekly_continuation_offers_a_login_after_its_own_fence_reset() {
     let _clock = crate::InjectedClock::set(NOW);
-    let (_subject, runner, request) = weekly_pause(Some(OLD_ICLOUD_RESET), OWN_RESET).await;
+    let (_subject, runner, request) = weekly_pause(Some(OLD_LIMIT_RESET), OWN_RESET).await;
     let answer = result(runner.call("route.account_for", &request).await);
     assert_eq!(answer["kind"], "offer", "{answer}");
-    assert_eq!(answer["credential_id"], ICLOUD, "{answer}");
+    assert_eq!(answer["credential_id"], RECOVERED, "{answer}");
 }
