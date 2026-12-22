@@ -12,6 +12,7 @@ mod charge_basis_tests;
 mod owner_reply_fixtures_tests;
 mod pricing_tests;
 mod purchased_credit_tests;
+mod service_level_tests;
 mod time_window_tests;
 mod transport_tests;
 mod withdrawal_tests;

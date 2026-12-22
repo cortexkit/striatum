@@ -16,6 +16,7 @@
 
 use cortexkit_role_routing::errors::{Refusal, RefusalCode};
 use cortexkit_role_routing::report::{Outcome, ReportAnswer, ReportRequest};
+use cortexkit_role_routing::service_tier::ServiceTier;
 use serde_json::Value;
 use striatum_core::{RouteOutcome, RouteStateStore};
 use striatum_store::V1Recorded;
@@ -509,76 +510,116 @@ fn prepare_usage(
     else {
         return Ok(None);
     };
-    let cost = usage
-        .service_tier_served
-        .as_deref()
-        .or(usage.service_tier_applied.as_deref())
-        .and_then(|tier| {
-            let identity = deps
-                .store
-                .decision_provider_identity(&decision.decision_id)
-                .ok()
-                .flatten();
-            let credential = identity
-                .as_ref()
-                .and_then(|identity| identity.credential_id.as_deref())
-                .or(reported_credential)?;
-            // Pricing also reads the store and account quota. Keep only owned
-            // credential data here, never a guard across those other locks.
-            let credentials = deps.broca_credentials.lock().ok()?.snapshot();
-            #[cfg(test)]
-            crate::account_quota::after_join_snapshot_for_test();
-            let row = credentials
-                .listed_credentials()
+    let cost = report_level(usage).and_then(|(level, reported)| {
+        let identity = deps
+            .store
+            .decision_provider_identity(&decision.decision_id)
+            .ok()
+            .flatten();
+        let credential = identity
+            .as_ref()
+            .and_then(|identity| identity.credential_id.as_deref())
+            .or(reported_credential)?;
+        // Pricing also reads the store and account quota. Keep only owned
+        // credential data here, never a guard across those other locks.
+        let credentials = deps.broca_credentials.lock().ok()?.snapshot();
+        #[cfg(test)]
+        crate::account_quota::after_join_snapshot_for_test();
+        let row = credentials
+            .listed_credentials()
+            .iter()
+            .find(|row| row.id == credential)?;
+        count_catalog_read();
+        let target = credentials.catalog_target(&decision.provider);
+        let facts = deps.store.get_facts().ok()?;
+        let stored = |provider: &str| {
+            facts
                 .iter()
-                .find(|row| row.id == credential)?;
-            count_catalog_read();
-            let mut fact = deps.store.get_facts().ok()?.into_iter().find(|fact| {
-                fact.provider_id == decision.provider && fact.model_id == decision.model
-            })?;
-            credentials.price_for_method(
-                &mut fact,
-                row.auth_method.as_deref()?,
-                &Default::default(),
-            );
-            let credits = accounts
-                .and_then(|state| state.lock().ok())
-                .and_then(|state| {
-                    state
-                        .readings
-                        .readings
-                        .values()
-                        .filter(|reading| {
-                            reading.account_id == row.account_id.as_deref().unwrap_or(&row.id)
-                                && reading.tombstoned_at_ms.is_none()
-                        })
-                        .max_by_key(|reading| reading.received_at_ms)
-                        .map(|reading| crate::service_tiers::drawing_credits(&reading.entry))
-                })
-                .unwrap_or(false);
-            let rate = crate::service_tiers::plan_rate(
-                &credentials.plan_prices,
+                .find(|fact| fact.provider_id == provider && fact.model_id == decision.model)
+        };
+        // A provider borrowing another's catalog rows has none stored under
+        // its own name; price its route from the borrowed row.
+        let mut fact = stored(&decision.provider)
+            .or_else(|| target.and_then(stored))?
+            .clone();
+        fact.provider_id.clone_from(&decision.provider);
+        credentials.price_for_method(&mut fact, row.auth_method.as_deref()?, &Default::default());
+        // Plan coverage is read as account selection reads it: a key the
+        // settings or its vault cost setting mark as plan-covered is priced
+        // by its plan, and a borrowing provider's logins bill metered rates.
+        let config = super::operator_config(deps);
+        let covered = target.is_none()
+            && crate::plan_coverage::row_plan_covered(
+                &config.compiled_routing_policy().subscription,
+                &format!("{}/{}", decision.provider, decision.model),
                 row,
-                (&fact.provider_id, &fact.model_id),
-                tier,
+            );
+        let credits = accounts
+            .and_then(|state| state.lock().ok())
+            .and_then(|state| {
+                state
+                    .readings
+                    .readings
+                    .values()
+                    .filter(|reading| {
+                        reading.account_id == row.account_id.as_deref().unwrap_or(&row.id)
+                            && reading.tombstoned_at_ms.is_none()
+                    })
+                    .max_by_key(|reading| reading.received_at_ms)
+                    .map(|reading| crate::service_tiers::drawing_credits(&reading.entry))
+            })
+            .unwrap_or(false);
+        let price = |level: ServiceTier| {
+            crate::service_tiers::level_price(
+                &credentials,
+                &fact,
+                row,
+                covered,
+                level.as_str(),
                 credits,
                 now,
-            )?;
-            crate::service_tiers::price_fact(
-                &credentials,
-                &mut fact,
-                tier,
-                row.auth_method.as_deref() != Some("apikey"),
-                rate,
-            );
-            crate::service_tiers::usage_cost(&fact, usage)
-        });
+            )
+        };
+        // The requested level must have its own price even when the estimate
+        // uses another level's rates: Standard never stands in for an unpriced level.
+        let mut charge = price(level)?;
+        let priced_at = if reported {
+            level
+        } else {
+            crate::service_tiers::unreported_price_level(level)
+        };
+        if priced_at != level {
+            charge = price(priced_at)?;
+        }
+        crate::service_tiers::price_fact(
+            &credentials,
+            &mut fact,
+            priced_at.as_str(),
+            covered,
+            charge.draw(),
+        );
+        crate::service_tiers::usage_cost(&fact, usage)
+    });
     Ok(Some(striatum_store::V1ReportUsage {
         observation,
         tier_applied: usage.service_tier_applied.clone(),
         tier_served: usage.service_tier_served.clone(),
         cost,
     }))
+}
+
+/// The level that prices a report, and whether the provider reported it. A
+/// reported level wins over the requested one; an unrecognised reported level
+/// stays unpriced rather than falling back to the requested level.
+fn report_level(usage: &cortexkit_role_routing::report::Usage) -> Option<(ServiceTier, bool)> {
+    match usage.service_tier_served.as_deref() {
+        Some(served) => ServiceTier::parse(served).map(|level| (level, true)),
+        None => usage
+            .service_tier_applied
+            .as_deref()
+            .and_then(ServiceTier::parse)
+            .map(|level| (level, false)),
+    }
 }
 
 /// A timed failure is still only an error. Confirmed exhaustion belongs to

@@ -36,6 +36,8 @@ pub(crate) mod classifier;
 #[cfg(test)]
 mod classifier_tests;
 #[cfg(test)]
+mod consumer_descriptions_tests;
+#[cfg(test)]
 mod consumer_titles_tests;
 pub(crate) mod consumers;
 pub(crate) mod describe;
@@ -73,6 +75,8 @@ pub(crate) mod runners;
 mod search_tests;
 mod select;
 #[cfg(test)]
+mod service_level_samples_tests;
+#[cfg(test)]
 mod service_tier_tests;
 #[cfg(test)]
 mod settings_consumer_samples_tests;
@@ -81,6 +85,11 @@ mod settings_samples_tests;
 mod shapes;
 #[cfg(test)]
 mod subscription_incident_tests;
+mod task_preview;
+#[cfg(test)]
+mod task_preview_settings_tests;
+#[cfg(test)]
+mod task_preview_tests;
 mod what_if;
 #[cfg(test)]
 mod what_if_tests;
@@ -132,6 +141,8 @@ mod key_pool_tests;
 mod limit_window_tests;
 #[cfg(test)]
 mod metered_tests;
+#[cfg(test)]
+mod named_only_tests;
 #[cfg(test)]
 mod order_tests;
 #[cfg(test)]

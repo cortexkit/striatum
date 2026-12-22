@@ -382,6 +382,10 @@ pub struct EntityPolicy {
     /// Require an explicitly named model instead of choosing it automatically. Omit to follow the provider or billing policy.
     #[schemars(title = "Require an explicitly named model")]
     pub pin_only: Option<bool>,
+    /// Choose this provider or model automatically for these consumers and their dotted subgroups even though it otherwise requires an explicitly named model.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(title = "Consumers that may choose automatically")]
+    pub automatic_for: Option<Vec<String>>,
     /// Require an explicitly named model only for these consumers and their dotted subgroups.
     #[schemars(title = "Consumers that must name a model")]
     pub pin_only_for: Option<Vec<String>>,

@@ -17,7 +17,9 @@ use crate::model_router::{
 };
 use crate::package_ceiling::seat_package_ceiling;
 use crate::provider_model_spec::ExclusionPolicy;
-use crate::routing_config::{demand_bar, RoutingConfig, DEFAULT_ROUTING_CONFIG};
+use crate::routing_config::{
+    demand_bar, QualityScaleRecord, RoutingConfig, DEFAULT_ROUTING_CONFIG,
+};
 use crate::subscription::free_before_reset::FreeResetKey;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -376,7 +378,7 @@ pub struct SiblingCollapse {
     pub collapsed_route_keys: Vec<String>,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PanelPolicy {
     pub selection: String,
@@ -400,6 +402,10 @@ pub struct PanelPolicy {
     pub replacements: Vec<PackageSeatReplacement>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub funnel: Option<PanelCandidateFunnel>,
+    /// The scale the class floor was drawn on; recorded only when
+    /// `quality_at_100` is set.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub quality_scale: Option<QualityScaleRecord>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -810,6 +816,11 @@ fn select_panel_admitted_inner(
             caller: &input.exclude_route_keys,
         },
     };
+    // A roster pin also names its model, so it may use a catalog-marked variant.
+    let config = &RoutingConfig {
+        admit_named_only: input.selection == PanelSelection::Roster,
+        ..*config
+    };
     // Panel selection has no adequacy fallback. The zero requirements are only an
     // unused scoring input to the shared hard-admission implementation.
     let admission = admit_routes_with_availability(
@@ -823,7 +834,7 @@ fn select_panel_admitted_inner(
         config,
         availability_rejections,
     );
-    let top_routable_elo = admission.top_routable.elo;
+    let quality_scale = admission.quality_scale;
     // Shared admission is first-match. Subtract each disjoint gate population
     // in that same order, rather than calling all rejected catalog rows outages.
     let rejected_count = |reasons: &[&str]| {
@@ -972,7 +983,7 @@ fn select_panel_admitted_inner(
     let iq_bar = class_policy
         .floor
         .filter(|_| automatic)
-        .map(|floor| demand_bar(top_routable_elo, f64::from(floor), config.demand_exponent));
+        .map(|floor| demand_bar(quality_scale.elo, f64::from(floor), config.demand_exponent));
     let mut candidates = Vec::new();
     let mut largest_package_ceiling = None;
     let mut package_limits = Vec::new();
@@ -1414,6 +1425,7 @@ fn select_panel_admitted_inner(
             })
             .collect(),
         sibling_collapses,
+        quality_scale: QualityScaleRecord::for_config(quality_scale, config),
     });
 
     let eligible_keys: HashSet<_> = eligible

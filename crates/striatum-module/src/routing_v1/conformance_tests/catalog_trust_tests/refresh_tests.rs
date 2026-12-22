@@ -99,6 +99,46 @@ async fn recovery_refreshes_even_when_the_catalog_version_did_not_move() {
 }
 
 #[tokio::test]
+async fn variant_marks_follow_the_catalog_id_they_were_read_under() {
+    let world = World::loaded("catalog-trust-variant-marks").await;
+    let marked = || {
+        let stored = world.harness.store().get_facts().unwrap();
+        let credentials = world.harness.credentials();
+        let guard = credentials.lock().unwrap();
+        let snapshot = guard.catalog_snapshot.as_ref().unwrap();
+        let loaded = snapshot
+            .named_only_ids()
+            .any(|(provider, model)| format!("{provider}/{model}") == KEY);
+        let stored = stored.iter().any(|fact| {
+            fact.named_only && format!("{}/{}", fact.provider_id, fact.model_id) == KEY
+        });
+        (stored, loaded)
+    };
+    assert_eq!(marked(), (false, false));
+
+    // The new catalog marks the model without a new version number, and one of
+    // its pages still belongs to the old catalog.
+    world.producer.set(|served| {
+        served.calls.clear();
+        served.id = Some(RECOVERED.into());
+        served.models[KEY]["model.variant_of"] =
+            json!({"model_id":null,"levels":["spot"],"region":null});
+        served.parts.insert("page 2", Some(VERIFIED.into()));
+    });
+    world.trust.put(Some(sample!("recovered-file")));
+    assert_not_ready(&select(&world.harness).await);
+    eventually("a dropped refresh", || world.producer.count("page 2") >= 2).await;
+    assert_eq!(marked(), (false, false));
+
+    world.producer.set(|served| served.parts.clear());
+    eventually("the marked catalog", || {
+        all_loaded(&world.harness, RECOVERED)
+    })
+    .await;
+    assert_eq!(marked(), (true, true));
+}
+
+#[tokio::test]
 async fn a_withdrawal_is_not_an_outage_to_the_refresh_loop() {
     // Both ways the loop can learn of it: a status, and a refused read.
     for by_status in [true, false] {

@@ -1,0 +1,617 @@
+//! The ordered choice of one route: pins, the continuing model, an operator's
+//! ladder, then the automatic order, and what a failed choice is refused with.
+//!
+//! Live selections, `route.what_if` and the task preview all decide here, so a
+//! preview cannot rank or refuse by rules of its own.
+
+use super::*;
+
+type Choice = (
+    Result<
+        (SelectedModelRoute, select_policy::OrderBasis),
+        select_policy::OrderFailure<Refusal, NoRouteError>,
+    >,
+    Option<String>,
+    Option<String>,
+    Option<PinOutcome>,
+    Option<String>,
+    bool,
+);
+
+/// The route a selection settled on, before its effort and runner are resolved.
+pub(super) struct Decided {
+    pub selected: SelectedModelRoute,
+    pub basis: Basis,
+    pub explicit_variant: Option<String>,
+    pub request_pin: Option<String>,
+    pub pin_reason: Option<String>,
+    pub pin_outcome: Option<PinOutcome>,
+}
+
+/// Why no route was chosen. The scorer's failures stay unformatted, because
+/// writing one out names every rejected route and a preview of many demands
+/// reads only the code and reason.
+pub(super) enum Undecided {
+    Refused(Refusal),
+    Score(ScoreRefusal, NoRouteError),
+}
+
+pub(super) enum ScoreRefusal {
+    HarnessUnavailable,
+    LoginConditions(account_selection::class_context::LoginConditions),
+    AccountsBlocked,
+    NoRoute,
+}
+
+impl Undecided {
+    /// The code and `detail.reason` that [`Selection::refusal`] answers with.
+    pub(super) fn code_and_reason(&self) -> (String, Option<String>) {
+        let no_route = |reason: NoRouteReason| {
+            (
+                RefusalCode::NoRoute.as_str().to_owned(),
+                Some(reason.as_str().to_owned()),
+            )
+        };
+        match self {
+            Self::Refused(refusal) => refusal_code_and_reason(refusal),
+            Self::Score(ScoreRefusal::HarnessUnavailable, _) => {
+                no_route(NoRouteReason::HarnessUnavailable)
+            }
+            Self::Score(ScoreRefusal::LoginConditions(_), _) => {
+                (RefusalCode::AuthRequired.as_str().to_owned(), None)
+            }
+            Self::Score(ScoreRefusal::AccountsBlocked, _) => no_route(accounts_blocked()),
+            Self::Score(ScoreRefusal::NoRoute, error) => no_route(no_route_reason(error)),
+        }
+    }
+}
+
+pub(super) fn refusal_code_and_reason(refusal: &Refusal) -> (String, Option<String>) {
+    (
+        refusal.code.as_str().to_owned(),
+        refusal
+            .detail
+            .get("reason")
+            .and_then(Value::as_str)
+            .map(str::to_owned),
+    )
+}
+
+fn accounts_blocked() -> NoRouteReason {
+    NoRouteReason::parse("accounts_blocked")
+}
+
+/// One entry of a consumer's ladder, resolved against the catalog.
+pub(super) struct LadderStep {
+    pub route_key: String,
+    pub variant: Option<String>,
+    /// The entry's routes that a runner can reach and an account can serve.
+    pub routes: HashSet<String>,
+}
+
+impl Selection<'_> {
+    pub(super) fn laddered(&self) -> bool {
+        self.consumer_policy.mode == Some(crate::config_policy::ConsumerMode::Ladder)
+    }
+
+    pub(super) fn ladder_step(&self, entry: &str) -> Option<LadderStep> {
+        let route = work_model_pin::parse_pin(entry, self.facts)?;
+        let operator = self.consumer_policy.operator_ladder();
+        let route_key = if operator {
+            format!("{}/{}", route.provider, route.model)
+        } else {
+            route.route_key()
+        };
+        Some(LadderStep {
+            routes: select_policy::routes_matching(self.available, &route_key),
+            variant: operator.then_some(route.variant).flatten(),
+            route_key,
+        })
+    }
+
+    /// Request (or consumer settings) pin, then project pin, then the continuing
+    /// model, then the mode.
+    /// A pin does not fall through unless the request asks for it with
+    /// `pin_fallback: "route"`: then a pin that cannot be served is dropped
+    /// before the order runs, and the order runs as for an unpinned request.
+    /// The continuing model falls through once it is no longer allowed. Older
+    /// request bodies that name a `targetAgent` never reach this path.
+    fn choose(&self) -> Result<Choice, Refusal> {
+        let request = self.request;
+        let consumer_policy = self.consumer_policy;
+        let facts = self.facts;
+        let (usable, available) = (self.usable, self.available);
+        let (project_pin, continuing) = (self.project_pin, self.continuing.as_deref());
+        let classifier = self.classifier_order.is_some();
+        let request_pin_exempt = self.consumer_pinned
+            || (request.pin.is_none() && request.pin_slot.is_some())
+            || request.pin_origin == Some(PinOrigin::User)
+            || request_pin_is_keep_free_exempt(request.pin.as_deref(), consumer_policy, facts);
+        let mut request_pin = request
+            .pin
+            .clone()
+            .or_else(|| self.slot_pin.map(str::to_owned));
+        let mut pin_reason = None;
+        if request.pin_slot.is_some() && request_pin.is_none() {
+            if request.pin_fallback == Some(PinFallback::Route) {
+                pin_reason = Some("unknown_slot".into());
+            } else {
+                return Err(Refusal::pin_unavailable(
+                    request.pin_slot.as_deref().unwrap(),
+                    PinUnavailableReason::parse("unknown_slot"),
+                    None,
+                ));
+            }
+        }
+        if request.pin_fallback == Some(PinFallback::Route) {
+            if let Some(Err(refusal)) = request_pin
+                .as_deref()
+                .map(|pin| self.pin(pin, available, request_pin_exempt))
+            {
+                // Explicit fallback authorizes another route, including when
+                // the pin's eligible accounts have no concurrency capacity.
+                pin_reason = Some(refused_pin_reason(&refusal));
+                request_pin = None;
+            }
+        }
+        let mut ladder_variant = None;
+        let ladder_choice = if request_pin.is_none()
+            && !classifier
+            && project_pin.is_none()
+            && continuing.is_none()
+            && consumer_policy.mode == Some(crate::config_policy::ConsumerMode::Ladder)
+        {
+            let mut result = None;
+            let mut fallback_hold = None;
+            let mut ledger_rejected = Vec::new();
+            for entry in consumer_policy.ladder.iter().flatten() {
+                let Some(step) = self.ladder_step(entry) else {
+                    continue;
+                };
+                let variant = step.variant;
+                let scored = self.score_ladder(
+                    &step.routes,
+                    consumer_policy,
+                    variant.as_deref(),
+                    Some(&step.route_key),
+                );
+                if let Err(error) = &scored {
+                    ledger_rejected.extend(
+                        error
+                            .rejected
+                            .iter()
+                            .filter(|r| r.reason == "concurrency_full")
+                            .cloned(),
+                    );
+                }
+                if let Ok(mut selected) = scored {
+                    selected.rejected.extend(ledger_rejected.clone());
+                    self.check_ladder_variant(&selected, variant.as_deref())?;
+                    match self.account_check(&selected) {
+                        Ok(()) => {
+                            ladder_variant = variant;
+                            result = Some(Ok((selected, select_policy::OrderBasis::Mode)));
+                            break;
+                        }
+                        Err(refusal) if refusal.code.as_str() == "account_hold" => {
+                            if self.hold_ok {
+                                ladder_variant = variant;
+                                result = Some(Ok((selected, select_policy::OrderBasis::Mode)));
+                                break;
+                            }
+                            if fallback_hold.as_ref().is_none_or(
+                                |(_, previous, _): &(
+                                    SelectedModelRoute,
+                                    Refusal,
+                                    Option<String>,
+                                )| {
+                                    previous.detail.get("reset_at_ms").and_then(Value::as_i64)
+                                        > refusal.detail.get("reset_at_ms").and_then(Value::as_i64)
+                                },
+                            ) {
+                                fallback_hold = Some((selected, refusal, variant));
+                            }
+                        }
+                        Err(_) => {}
+                    }
+                }
+            }
+            result.or_else(|| {
+                fallback_hold.map(|(selected, _, variant)| {
+                    ladder_variant = variant;
+                    Ok((selected, select_policy::OrderBasis::Mode))
+                })
+            })
+        } else {
+            None
+        };
+        let mut ordered = ladder_choice.unwrap_or_else(|| {
+            select_policy::select_ordered(
+                usable,
+                request_pin.as_deref(),
+                project_pin,
+                continuing,
+                |pin| self.pin(pin, available, request_pin.is_none() || request_pin_exempt),
+                |only| self.score(only),
+                || {
+                    if classifier {
+                        return self.score(usable);
+                    }
+                    select_policy::select_in_order(
+                        usable,
+                        consumer_policy,
+                        facts,
+                        |only, variant, key| {
+                            let result = self.score_ladder(only, consumer_policy, variant, key);
+                            if result.is_ok() {
+                                ladder_variant = variant.map(str::to_owned);
+                            }
+                            result
+                        },
+                    )
+                },
+            )
+        });
+        // The contract reserves pin_outcome for a pin carried by the request,
+        // not a settings pin promoted internally for admission.
+        let pin_outcome = (!self.consumer_pinned)
+            .then(|| request.pin.as_ref().or(request.pin_slot.as_ref()))
+            .flatten()
+            .map(|_| {
+                if pin_reason.is_some() {
+                    PinOutcome::FellBack
+                } else {
+                    PinOutcome::Pinned
+                }
+            });
+        // `prefer` ranks within the automatic order only: a pin, the continuing
+        // model and an operator ladder each decide before it. A listed route is
+        // answered only when it alone would be an adequate answer to this same
+        // request, so the preference never admits a route the request would not
+        // otherwise get.
+        let mut preferred = false;
+        let laddered =
+            classifier || consumer_policy.mode == Some(crate::config_policy::ConsumerMode::Ladder);
+        if let (Ok((normal, select_policy::OrderBasis::Mode)), Some(prefer), false) =
+            (&ordered, &request.prefer, laddered)
+        {
+            if let Some(listed) = self.preferred(usable, prefer, normal) {
+                ordered = Ok((listed, select_policy::OrderBasis::Mode));
+                preferred = true;
+            }
+        }
+        Ok((
+            ordered,
+            request_pin,
+            pin_reason,
+            pin_outcome,
+            ladder_variant,
+            preferred,
+        ))
+    }
+
+    /// Choose a route for this selection's demand. `provenance` is present for a
+    /// live selection, whose refusals are recorded, and absent for a preview.
+    pub(super) fn decide(
+        &self,
+        provenance: Option<&DecisionProvenance>,
+    ) -> Result<Decided, Undecided> {
+        let operator_config = self.sources.operator_config;
+        self.use_concurrency
+            .set(!self.concurrency.full_routes.is_empty());
+        let mut choice = self.choose().map_err(Undecided::Refused)?;
+        let concurrency_failure = match &choice.0 {
+            Err(select_policy::OrderFailure::Score(error)) => {
+                error.reason == RouteFailureReason::ConcurrencyFull
+            }
+            Err(select_policy::OrderFailure::Pin(error)) => {
+                error.detail.get("reason").and_then(Value::as_str) == Some("concurrency_full")
+            }
+            _ => false,
+        };
+        if (concurrency_failure && crate::select_concurrency::head(operator_config, self.consumer))
+            || (!self
+                .sources
+                .live_config
+                .concurrency_caps()
+                .enforcement_enabled
+                && self.use_concurrency.get())
+        {
+            if concurrency_failure
+                && provenance.is_some()
+                && !crate::select_concurrency::head(operator_config, self.consumer)
+            {
+                if let Err(select_policy::OrderFailure::Score(error)) = &choice.0 {
+                    crate::select_concurrency::record(
+                        "routing/v1",
+                        self.consumer,
+                        operator_config,
+                        error,
+                    );
+                } else {
+                    let routes = match &choice.0 {
+                        Err(select_policy::OrderFailure::Pin(refusal)) => {
+                            concurrency_rejected_routes(refusal)
+                        }
+                        _ => Vec::new(),
+                    };
+                    crate::select_concurrency::record(
+                        "routing/v1",
+                        self.consumer,
+                        operator_config,
+                        &self.concurrency.refusal(&routes),
+                    );
+                }
+            }
+            self.use_concurrency.set(false);
+            choice = self.choose().map_err(Undecided::Refused)?;
+        }
+        let (ordered, request_pin, pin_reason, pin_outcome, ladder_variant, preferred) = choice;
+        let (selected, basis, explicit_variant) = match ordered {
+            Ok((selected, order)) => {
+                let explicit = match order {
+                    select_policy::OrderBasis::RequestPin => request_pin
+                        .as_deref()
+                        .and_then(|pin| work_model_pin::parse_pin(pin, self.facts))
+                        .and_then(|pin| pin.variant),
+                    select_policy::OrderBasis::ProjectPin => self
+                        .project_pin
+                        .and_then(|pin| work_model_pin::parse_pin(pin, self.facts))
+                        .and_then(|pin| pin.variant),
+                    select_policy::OrderBasis::Mode => ladder_variant,
+                    select_policy::OrderBasis::Continuing => None,
+                };
+                let basis = match order {
+                    select_policy::OrderBasis::RequestPin if self.consumer_pinned => {
+                        Basis::ConsumerPin
+                    }
+                    select_policy::OrderBasis::RequestPin => Basis::RequestPin,
+                    select_policy::OrderBasis::ProjectPin => Basis::ProjectPin,
+                    select_policy::OrderBasis::Continuing => Basis::Affinity,
+                    select_policy::OrderBasis::Mode if preferred => Basis::Preferred,
+                    select_policy::OrderBasis::Mode => Basis::Automatic,
+                };
+                (selected, basis, explicit)
+            }
+            Err(select_policy::OrderFailure::Pin(refusal)) => {
+                if refusal.detail.get("reason").and_then(Value::as_str) == Some("concurrency_full")
+                {
+                    if let Some(provenance) = provenance {
+                        let routes = concurrency_rejected_routes(&refusal);
+                        let error = self.concurrency.refusal(&routes);
+                        let request = self.request;
+                        if (request.pin.is_none() && request.pin_slot.is_none())
+                            || request.pin_fallback == Some(PinFallback::Route)
+                        {
+                            self.record_refusal(&error, provenance);
+                        }
+                        crate::select_concurrency::record(
+                            "routing/v1",
+                            self.consumer,
+                            operator_config,
+                            &error,
+                        );
+                    }
+                }
+                return Err(Undecided::Refused(refusal));
+            }
+            Err(select_policy::OrderFailure::Score(mut no_route)) => {
+                if self.requested_harness_emptied_routes() {
+                    return Err(Undecided::Score(ScoreRefusal::HarnessUnavailable, no_route));
+                }
+                price_answer::record_rejections(&mut no_route.rejected, self.unpriceable);
+                if let Some(provenance) = provenance {
+                    self.record_refusal(&no_route, provenance);
+                    crate::select_concurrency::record(
+                        "routing/v1",
+                        self.consumer,
+                        operator_config,
+                        &no_route,
+                    );
+                }
+                return Err(Undecided::Score(self.refusal_cause(&no_route), no_route));
+            }
+        };
+        Ok(Decided {
+            selected,
+            basis,
+            explicit_variant,
+            request_pin,
+            pin_reason,
+            pin_outcome,
+        })
+    }
+
+    fn refusal_cause(&self, no_route: &NoRouteError) -> ScoreRefusal {
+        if let Some(conditions) = self.login_conditions(no_route) {
+            return ScoreRefusal::LoginConditions(conditions);
+        }
+        if self.account_block_refused(no_route) {
+            return ScoreRefusal::AccountsBlocked;
+        }
+        ScoreRefusal::NoRoute
+    }
+
+    /// The conditions to resolve, when every route waits for one on its login.
+    fn login_conditions(
+        &self,
+        no_route: &NoRouteError,
+    ) -> Option<account_selection::class_context::LoginConditions> {
+        let find = || {
+            let classes = self.classes.filter(|_| !self.available.is_empty())?;
+            let mut conditions = account_selection::class_context::LoginConditions::default();
+            let all_marked = self.available.iter().all(|key| {
+                no_route
+                    .rejected
+                    .iter()
+                    .any(|row| row.route_key == *key && row.reason == "login_condition")
+                    && self
+                        .facts
+                        .iter()
+                        .find(|fact| {
+                            striatum_core::make_route_key(
+                                &fact.provider_id,
+                                &fact.model_id,
+                                fact.variant.as_deref(),
+                            ) == *key
+                        })
+                        .and_then(|fact| {
+                            classes.login_condition_detail(
+                                &fact.provider_id,
+                                &fact.model_id,
+                                self.priced_per_token,
+                            )
+                        })
+                        .is_some_and(|detail| {
+                            conditions.extend(detail);
+                            true
+                        })
+            });
+            all_marked.then_some(conditions)
+        };
+        // Login conditions reject routes before any demand is applied, so one
+        // answer holds for every demand of a preview.
+        match self.preview {
+            Some(preview) => preview.login_conditions(find),
+            None => find(),
+        }
+    }
+
+    /// Account preflight is separate from model scoring. Only name an account
+    /// block when an otherwise adequate, policy-allowed model would have been
+    /// selected without that block. One such route is enough, and each check
+    /// scores the catalog again, so stop at the first: checking every walled
+    /// route cost seconds per refusal.
+    fn account_block_refused(&self, no_route: &NoRouteError) -> bool {
+        // The route whose recovery the refusal names, when what blocks it is not
+        // quota, is named without checking that it would be selected.
+        let named_non_quota = !matches!(
+            no_route.reason,
+            RouteFailureReason::NoAdequateRoute | RouteFailureReason::AllRoutesInadequate
+        ) && no_route.earliest_reset_route.as_ref().is_some_and(|key| {
+            self.account_blocks.get(key).is_some_and(|block| {
+                block.lifetime == striatum_core::blocks::LifetimeClass::NonQuota
+            }) && self.ladder_names(key)
+        });
+        if named_non_quota {
+            #[cfg(test)]
+            self.count_account_block_check();
+            return true;
+        }
+        if let Some(preview) = self.preview.filter(|_| !self.laddered()) {
+            return preview.any_blocked_serves(self);
+        }
+        self.account_blocks.keys().any(|key| {
+            #[cfg(test)]
+            self.count_account_block_check();
+            self.ladder_names(key) && self.available.contains(key) && {
+                let consumer_policy = self.consumer_policy;
+                let variant = consumer_policy
+                    .operator_ladder()
+                    .then(|| {
+                        consumer_policy.ladder.iter().flatten().find_map(|entry| {
+                            let route = work_model_pin::parse_pin(entry, self.facts)?;
+                            (format!("{}/{}", route.provider, route.model) == *key)
+                                .then_some(route.variant)
+                                .flatten()
+                        })
+                    })
+                    .flatten();
+                self.score_ladder(
+                    &HashSet::from([key.clone()]),
+                    consumer_policy,
+                    variant.as_deref(),
+                    Some(key),
+                )
+                .is_ok()
+            }
+        })
+    }
+
+    /// Whether a ladder consumer lists this route. Every other consumer may use
+    /// any route.
+    fn ladder_names(&self, key: &str) -> bool {
+        !self.laddered()
+            || self.consumer_policy.ladder.iter().flatten().any(|entry| {
+                work_model_pin::parse_pin(entry, self.facts)
+                    .is_some_and(|route| route.route_key() == *key)
+            })
+    }
+
+    #[cfg(test)]
+    fn count_account_block_check(&self) {
+        *ACCOUNT_BLOCK_CHECKS
+            .lock()
+            .unwrap()
+            .entry(self.sources.operator_config_path.to_path_buf())
+            .or_default() += 1;
+    }
+
+    /// Write out the refusal of a failed [`Selection::decide`].
+    pub(super) fn refusal(&self, failure: Undecided) -> Refusal {
+        let (cause, no_route) = match failure {
+            Undecided::Refused(refusal) => return refusal,
+            Undecided::Score(cause, no_route) => (cause, no_route),
+        };
+        match cause {
+            ScoreRefusal::HarnessUnavailable => self.runner_diagnostics.attach(
+                Refusal::no_route(NoRouteReason::HarnessUnavailable, None),
+                self.request,
+                self.registry,
+                "harness_routes",
+            ),
+            ScoreRefusal::LoginConditions(conditions) => Refusal::with(
+                RefusalCode::AuthRequired,
+                "The vault lists provider conditions that require action on the available logins.",
+                &conditions.detail(),
+            ),
+            ScoreRefusal::AccountsBlocked => {
+                let reset = no_route.earliest_reset.map(|reset| reset as u64);
+                let quota = no_route
+                    .earliest_reset_route
+                    .as_ref()
+                    .and_then(|key| self.account_blocks.get(key))
+                    .is_some_and(|block| {
+                        block.lifetime == striatum_core::blocks::LifetimeClass::Quota
+                    });
+                let mut refusal = Refusal::no_route(
+                    accounts_blocked(),
+                    if quota {
+                        super::super::quota_retry_hint(reset, self.now as u64)
+                    } else {
+                        reset
+                    },
+                );
+                if no_route.earliest_reset.is_some() {
+                    refusal.message =
+                        format!("{}: {}", refusal.message, no_route.refusal_message());
+                }
+                account_selection::limit_window::attach(refusal, self.refused_window(&no_route))
+            }
+            ScoreRefusal::NoRoute => account_selection::limit_window::attach(
+                no_route_refusal(&no_route, self.now),
+                self.refused_window(&no_route),
+            ),
+        }
+    }
+
+    fn refused_window(&self, no_route: &NoRouteError) -> Option<&'static str> {
+        if let Some(key) = &no_route.earliest_reset_route {
+            self.account_blocks.get(key).and_then(|block| {
+                (block.reset_at_ms.map(|at| at as f64) == no_route.earliest_reset)
+                    .then_some(block.limit_window)
+                    .flatten()
+            })
+        } else if no_route.earliest_reset.is_none() {
+            account_selection::limit_window::earliest(no_route.rejected.iter().filter_map(|row| {
+                let block = self.account_blocks.get(&row.route_key)?;
+                block
+                    .reset_at_ms
+                    .is_none()
+                    .then_some((None, block.limit_window))
+            }))
+        } else {
+            None
+        }
+    }
+}

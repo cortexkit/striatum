@@ -295,6 +295,26 @@ async fn without_a_file_the_recorded_statuses_answer_with_the_same_rules() {
 }
 
 #[tokio::test]
+async fn a_status_whose_record_cannot_be_decoded_is_not_an_older_model_catalog() {
+    let mut bad_id: Value = serde_json::from_slice(&verified(VERIFIED, 0)).unwrap();
+    bad_id["id"] = json!(VERIFIED.to_uppercase());
+    for trust in [bad_id, json!({"state":"verified"}), json!("verified")] {
+        let ready = Ready::new(None).await;
+        let producer = Producer::start(&ready.harness, None).await;
+        let status = json!({"catalog_version":VERSION,"trust":trust});
+        producer.set(|served| {
+            served.raw.insert(
+                "status",
+                (FrameType::Response, serde_json::to_vec(&status).unwrap()),
+            );
+        });
+        for (_, reply) in ready.choose("undecodable").await {
+            assert_withdrawn(&reply, "unknown");
+        }
+    }
+}
+
+#[tokio::test]
 async fn an_older_model_catalog_stays_older_until_a_file_appears() {
     let ready = Ready::new(None).await;
     let producer = Producer::start(&ready.harness, None).await;

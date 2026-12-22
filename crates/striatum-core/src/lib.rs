@@ -31,6 +31,7 @@ pub mod quota;
 pub mod quota_extract;
 pub mod quota_pace;
 pub mod quota_poll;
+pub mod route_preview;
 pub mod route_scoring;
 pub mod route_state_store;
 pub mod routing_config;
@@ -110,11 +111,12 @@ pub use route_state_store::{
     OBSERVED_SPEED_WINDOW_MS, USAGE_MIN_DURATION_MS, USAGE_MIN_OUTPUT_TOKENS,
 };
 pub use routing_config::{
-    demand_bar, demand_for_score, fit_ratio, OverqualificationConfig, RoutingConfig,
-    TopRoutableScores, ADEQUACY_FLOOR, ANCHOR_VERSION, BASKET_REFERENCE_COST_PER_MESSAGE,
-    COST_REFERENCE_PER_MTOK, DEFAULT_DEMAND_EXPONENT, DEFAULT_OVERQUALIFICATION,
-    DEFAULT_ROUTING_CONFIG, MIN_BEST_EFFORT_ADEQUACY, OBJECTIVE_WEIGHT_QUOTA,
-    RELATIVE_SHORTLIST_DELTA, UNKNOWN_FACT_CONFIDENCE_PENALTY, UNKNOWN_MODEL_SCORES,
+    demand_bar, demand_for_score, fit_ratio, OverqualificationConfig, QualityScale,
+    QualityScaleRecord, RoutingConfig, TopRoutableScores, ADEQUACY_FLOOR, ANCHOR_VERSION,
+    BASKET_REFERENCE_COST_PER_MESSAGE, COST_REFERENCE_PER_MTOK, DEFAULT_DEMAND_EXPONENT,
+    DEFAULT_OVERQUALIFICATION, DEFAULT_ROUTING_CONFIG, MIN_BEST_EFFORT_ADEQUACY,
+    OBJECTIVE_WEIGHT_QUOTA, RELATIVE_SHORTLIST_DELTA, UNKNOWN_FACT_CONFIDENCE_PENALTY,
+    UNKNOWN_MODEL_SCORES,
 };
 pub use seat_routing::{
     incumbent_grand_families, select_seat_route, select_seat_route_with_config,

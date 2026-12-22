@@ -1166,6 +1166,7 @@ mod tests {
             model_type: None,
             model_kind: None,
             mode_of: None,
+            named_only: false,
         }
     }
 

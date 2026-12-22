@@ -1,0 +1,1 @@
+{"method":"route.select","params":{"consumer":"mason","pin":"fireworks-ai/accounts/fireworks/models/deepseek-v4p1-flash-1214","requirements":{"iq":30},"service_tier":"spot"}}

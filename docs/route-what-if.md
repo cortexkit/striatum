@@ -51,7 +51,8 @@ As if Opus were not pin-only for the `mason` consumer:
 ```
 
 The empty array replaces that model's `pin_only_for` array for this call. It does
-not clear a separate `pin_only: true`, `not_for`, provider exclusion or account-level quota, cooldown or credential restriction. If the live model uses `pin_only: true`, also patch `"pin_only": false`.
+not clear a separate `pin_only: true`, `not_for`, provider exclusion or account-level quota, cooldown or credential restriction. If the live model uses `pin_only: true`, also patch `"pin_only": false`, or
+patch `"automatic_for": ["mason"]` to keep it pin-only for every other consumer.
 
 As if the worker runner published a proposed `routing/v1` runner slot, including
 the head picker under that declaration:
@@ -96,7 +97,7 @@ doesn't place any models.
 * `eq`: optional finite demand in 0–100. If absent, normal consumer defaults apply.
 * `runner`: optional `"broca"`; omission uses the normal eligible runner set.
 * `policy_patch.models`: optional map from provider/model keys to any combination
-  of `pin_only_for`, `pin_only`, `not_for`, `only_for`. Arrays replace arrays;
+  of `pin_only_for`, `pin_only`, `automatic_for`, `not_for`, `only_for`. Arrays replace arrays;
   `false` replaces `true`; omitted fields retain live settings. Other policy
   fields, price/grade edits and unknown request members are rejected.
 * `runner_declarations`: optional map from module names to complete `routing/v1`
@@ -174,6 +175,13 @@ each head model adds the diagnostic fields `effort_source`, `variant` and
   ]
 }
 ```
+
+`top_routable` holds the strongest scores among the routes the request may use.
+Normally `bar` is drawn from them. When the `quality_at_100` setting is set, a row
+also has `quality_scale`, for example `{"elo": 1800, "eq": 1700}`: the scores that
+demand 100 stood for in this row, which `bar` is drawn from instead. Its `elo` is
+the setting or the strongest score, whichever is lower; its `eq` is always the
+strongest score. Without the setting the field is absent.
 
 `anchor_version` identifies the evaluation's scoring formula: `5` for additive
 (including the default) and `7` for cost-scaled, whether selected by persistent

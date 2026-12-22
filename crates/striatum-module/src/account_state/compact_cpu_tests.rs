@@ -54,8 +54,8 @@ fn seed(store: &SqliteRouteStateStore, rows: &AdmissionGroupRows, now: i64) {
                 row.model,row.account_id,row.credential_id,row.decision_id,row.committed_at])?;
             admission.execute(params![row.principal,row.admission_id,row.request_fingerprint,
                 row.request_mode,row.decision_id,row.conversation_hash,row.provider,row.model,
-                row.account_id,row.credential_id,row.pin_id,row.pin_generation,row.state,row.charged,
-                row.request_bytes,row.request_bytes_estimated,row.committed_at,row.admission_valid_until,
+                row.account_id,row.credential_id,row.pin_id,row.pin_generation as i64,row.state,row.charged,
+                row.request_bytes as i64,row.request_bytes_estimated,row.committed_at,row.admission_valid_until,
                 row.lease_valid_until,row.reply_json,row.run_id,row.started_at,row.started_late,
                 row.released_at,row.finished_at,row.last_observed_at])?;
         }
@@ -68,8 +68,8 @@ fn seed(store: &SqliteRouteStateStore, rows: &AdmissionGroupRows, now: i64) {
             pin.execute(params![row.pin_id,row.principal,row.pin_id,row.provider,
                 row.affinity_model,row.account_id,row.credential_id,"cpu-seed",row.created_at])?;
             affinity.execute(params![row.principal,row.conversation_hash,row.provider,row.affinity_model,
-                row.pin_id,row.pin_generation,row.account_id,row.credential_id,row.credential_binding_revision,
-                row.policy_version,row.initial_demand_bytes,row.created_at+shift,row.last_used_at+shift,row.expires_at+shift,
+                row.pin_id,row.pin_generation as i64,row.account_id,row.credential_id,row.credential_binding_revision as i64,
+                row.policy_version,row.initial_demand_bytes as i64,row.created_at+shift,row.last_used_at+shift,row.expires_at+shift,
                 row.lease_valid_until.map(|at| at+shift)])?;
         }
         conn.execute_batch("COMMIT")

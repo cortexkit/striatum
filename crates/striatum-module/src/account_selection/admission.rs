@@ -1064,7 +1064,7 @@ pub(super) fn prepare_and_admit(
         ));
     }
     let keep_route_fenced = parsed.fork_of.is_none();
-    let (mut roster, route_fenced, class, selection, bound_tier) =
+    let (mut roster, mut route_fenced, class, selection, bound_tier) =
         match prepare_roster(&parsed, ctx, keep_route_fenced) {
             Ok(prepared) => prepared,
             Err(reply) => return Err(reply),
@@ -1108,7 +1108,15 @@ pub(super) fn prepare_and_admit(
         }
         Some(bound.tier)
     } else {
-        match prepare_service_tier(&mut parsed, ctx, &mut roster, class, None, &route_fenced) {
+        match prepare_service_tier(
+            &mut parsed,
+            ctx,
+            &mut roster,
+            class,
+            None,
+            &mut route_fenced,
+            false,
+        ) {
             Ok(tier) => tier,
             Err(reply) => return Err(reply),
         }
@@ -1337,6 +1345,7 @@ pub(super) fn budget_checked(
                 (*route)
                     .map(|(classes, fact)| classes.credentials.time_windows_for(fact))
                     .unwrap_or_default(),
+                (*route).map(|(classes, _)| &classes.credentials.billing_catalog),
             )
         },
     )?;
@@ -1535,7 +1544,7 @@ pub(crate) fn preflight_model_for_class(
     model: &str,
     priced_per_token: bool,
 ) -> Result<(), (String, String)> {
-    preflight_model_for_class_with_reset(ctx, provider, model, priced_per_token)
+    preflight_model_for_class_with_reset(ctx, provider, model, priced_per_token, None)
         .map_err(|refusal| (refusal.code, refusal.message))
 }
 pub(crate) struct PreflightRefusal {
@@ -1545,11 +1554,15 @@ pub(crate) struct PreflightRefusal {
 }
 
 /// Keep dated account evidence separate from the legacy diagnostic message.
+///
+/// `private` replaces the published account state for a preview that assumes
+/// limits nobody reported.
 pub(crate) fn preflight_model_for_class_with_reset(
     ctx: &Ctx<'_>,
     provider: &str,
     model: &str,
     priced_per_token: bool,
+    private: Option<&std::sync::Arc<crate::account_state::AccountState>>,
 ) -> Result<(), PreflightRefusal> {
     if !ctx.flags.enabled {
         return Ok(());
@@ -1587,7 +1600,9 @@ pub(crate) fn preflight_model_for_class_with_reset(
         });
     // Demand comes from the published account state; a private projection
     // has none and reads SQL.
-    let state = if ctx.store.is_private_account_copy() {
+    let state = if let Some(private) = private {
+        Some(private.clone())
+    } else if ctx.store.is_private_account_copy() {
         None
     } else {
         Some(

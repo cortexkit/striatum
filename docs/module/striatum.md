@@ -48,6 +48,16 @@ Common tasks, written as settings file entries:
 }
 ```
 
+To allow it for some callers only, name them in `automatic_for` instead. Every other caller, including one installed later, still has to name the model:
+
+```jsonc
+{
+  "models": {
+    "example-provider/example-model": { "automatic_for": ["example.consumer"] }
+  }
+}
+```
+
 **Keep a provider or model away from some callers.** Callers are identified by consumer names, which are dotted (a rule for `example` also covers `example.child`). Use `not_for` to block names, or `only_for` to allow only the names listed:
 
 ```jsonc
@@ -132,7 +142,7 @@ The features are the same on macOS, Linux and Windows. Only file locations diffe
 
 - Subscription quota is used automatically.
 - Credit balances on a subscription account are used automatically only when every usable subscription account for that provider has used up its quota, or is held back by routing's reserve. Turn this off with `/accounts/paid_credits`.
-- Pay-per-use billing (an API key or a gateway billed per token) is used only when a caller names the model, or when you allow it: `pin_only: false` or `subscription: true` on the provider or model, or `providers.<id>.accounts.metered_fallback` set to `true` for that provider. Speech engines and classification requests are exceptions; see the known limits below. Set per-sign-in spending limits on the Spending page.
+- Pay-per-use billing (an API key or a gateway billed per token) is used only when a caller names the model, or when you allow it: `pin_only: false` or `subscription: true` on the provider or model, `automatic_for` naming the caller on the provider or model, or `providers.<id>.accounts.metered_fallback` set to `true` for that provider. Speech engines and classification requests are exceptions; see the known limits below. Set per-sign-in spending limits on the Spending page.
 
 **What it stores.** Routing keeps two SQLite files in its data folder (see [Features](#features) for the folder on each platform):
 
@@ -403,7 +413,7 @@ Name of the kind of work this consumer does, used with the Model Catalog's per-w
 
 ### `/demand_exponent`
 
-How quickly the reasoning quality target rises as a request asks for more. The target is the strongest available model's score times (demand ÷ 100) raised to this power. A number greater than 0. Default: `0.35`.
+How quickly the reasoning quality target rises as a request asks for more. The target is the strongest available model's score, or `/quality_at_100` when that is lower, times (demand ÷ 100) raised to this power. A number greater than 0. Default: `0.35`.
 
 ### `/head_agents`
 
@@ -444,6 +454,10 @@ User-level limits keyed by the ID of the Alfonso agent on whose behalf the reque
 ### `/models`
 
 Overrides by model, keyed `provider/model` or `provider/model/variant`. A field set here replaces the value from the Model Catalog; remove it and the catalog's value applies again. Every field is optional. Default: empty.
+
+### `/models/automatic_for`
+
+Consumers, with their dotted names, that may choose this model automatically although `pin_only` (on the model or its provider) or the billing rule for pay-per-use models otherwise requires naming it. All other consumers still have to name it. It never overrides `only_for`, `not_for`, `pin_only_for` or the provider's `models` list. Omit it to inherit the provider's list.
 
 ### `/models/cost_per_mtok_out`
 
@@ -761,6 +775,10 @@ How long to wait before trying one of this provider's accounts again when its re
 
 This provider's weekly quota reserve, from 0 to 100 percent. Omit it to use `/accounts/weekly_reserve_percent`. Unlike `/providers/keep_free_percent`, this reserve applies to all requests.
 
+### `/providers/automatic_for`
+
+Consumers, with their dotted names, that may choose this provider's models automatically although `pin_only` or the billing rule for pay-per-use providers otherwise requires naming them. All other consumers still have to name a model. It never overrides `only_for`, `not_for`, `pin_only_for` or `/providers/models`, and it doesn't lift a `pin_only: true` set on a model.
+
 ### `/providers/banked_resets`
 
 How saved quota resets (offered by some plans to refill a weekly window) affect pricing. `emergency` counts one only when an account is nearly out of weekly quota; `capacity` counts every unexpired saved reset as an extra weekly window. This changes how routing prices the provider, not when an account can serve: an account at its limit still waits until you apply the reset. Default: `emergency`.
@@ -808,6 +826,10 @@ Divide the estimated cost of using this provider's subscription by this number, 
 ### `/purchased_credit_for`
 
 Tasks whose pinned runs may spend a provider's bought API credit, as a map from provider ID to a list of task (consumer) names, for example `{"deepseek": ["magic-context.dream.lab"]}`. Without it, routing never spends a balance you bought on a provider's API key: only granted balances and subscriptions count, so a key whose granted balance is used up is blocked even while bought credit remains. A listed task's request that names a model of that provider may then use the bought balance, as long as the provider reports a positive amount and hasn't closed it. Names match exactly; a task's dotted subgroups are not included. Requests that don't name the provider's model, and all other tasks, are unaffected. Quota limits, billing refusals from the provider, concurrency limits and your Spending Tracker limits still apply, and the run counts as pay-per-use spending. This setting only applies on this computer and is never shared with your other computers. Default: empty.
+
+### `/quality_at_100`
+
+The quality score that counts as difficulty 100. A number greater than 0. Omit it to follow the strongest model a request may use: every difficulty then gets harder when a stronger model arrives. A value above the strongest model has no effect, so a request at 100 can always run. The collaboration (EQ) target always follows the strongest model.
 
 ### `/quota_model_pools`
 
@@ -923,7 +945,7 @@ The health details also show whether the Model Catalog has been reached, how man
 
 **Common problems.**
 
-- **A pay-per-use model is never chosen.** Models billed per token are used only when named. Set `pin_only: false` on the model or provider, or name the model in the request.
+- **A pay-per-use model is never chosen.** Models billed per token are used only when named. Set `pin_only: false` on the model or provider, list the caller in its `automatic_for`, or name the model in the request.
 - **A new model is never chosen automatically.** Routing chooses a model automatically only once it has a quality score from the Model Catalog or from `/models/elo`. Models the catalog marks as deprecated are refused.
 - **A model or provider is skipped for a while.** After `/consecutive_terminal_failure_threshold` failed sends in a row, routing avoids the route for ten minutes, doubling up to one hour. A successful run resets the count.
 - **A conversation stays on a nearly full account.** This is intended: routing moves a conversation only when the provider refuses the account for a limit, to keep its prompt cache. Use `/accounts/floors` or `/accounts/soft_quota_remaining_percent` to steer new conversations away from accounts earlier.

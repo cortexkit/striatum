@@ -837,3 +837,45 @@ only on a plain `catalog.get`; the paged, login-page, `plan.prices` and
 | `fusiform-catalog-trust-v1/withdrawn-status.json` | `8f3579cb1eef2d4b6883f708b1e704262e40455ecb5a947c5159541ee6978302` |
 | `fusiform-catalog-trust-v1/README.md` | `518f7aecdf1e3578e824487f9951cc58881af565ea28126f94858745ca4b02a9` |
 | `fusiform-catalog-trust-v1/SHA256SUMS` | `94d42ae23b7e3af7b35f51c4fb949b2408d1cb3b4d749f58e2e19c3746591d1c` |
+
+## Token-relay exact model lists and exclusions
+
+`thalamus-pi-exact-serves-1221-v1/` copies `pi.reply.json`,
+`harness-less.reply.json`, and `SHA256SUMS` byte for byte from the supplied
+`shared-thalamus-readers/pi-exact-serves-1221-v1/`. The recordings replace the
+Pi harness's all-Anthropic declaration with exact model ids. Both originals and
+imported copies matched the source manifest; the manifest's SHA-256 is
+`e61f3c04ba1faf64d790c356a41200129e3dab2df70df26773c1ff792cb00f50`.
+
+| Imported path | SHA-256 |
+| --- | --- |
+| `thalamus-pi-exact-serves-1221-v1/pi.reply.json` | `5c32b70587e6116758e8835c55c2c6c5df4ad59d083d1754f43e6cb40d374d5a` |
+| `thalamus-pi-exact-serves-1221-v1/harness-less.reply.json` | `88b12f581124d9bebfce64db702562bdfd76f4cbf77da8ce2e67107cae56b8f6` |
+| `thalamus-pi-exact-serves-1221-v1/SHA256SUMS` | `e61f3c04ba1faf64d790c356a41200129e3dab2df70df26773c1ff792cb00f50` |
+
+`thalamus-claude-except-serves-1221-v1/` copies the reply, provenance README,
+and manifest byte for byte from the supplied
+`.cortexkit/internal-docs/contract-ref/claude-except-serves-1221-v1/`. The
+sample is based on the harness-less exact-list reply. Its two hand-written
+`claude-code` rows match the runner's own unit test: both providers serve all
+models except `claude-opus-5-6` and `claude-sonnet-5-6`. The gateway name is
+synthetic. Both artifacts matched the source manifest; the manifest's SHA-256
+is `dab9f3e0b42685bc82d795433ffcf12e7b5c1a17c6d213ef54884f2e1960c940`.
+
+| Imported path | SHA-256 |
+| --- | --- |
+| `thalamus-claude-except-serves-1221-v1/harness-less.reply.json` | `5479869a497433e29b0f31bc0ceb39e99ac5cf608ae41312305f57a64a7b73b2` |
+| `thalamus-claude-except-serves-1221-v1/README.md` | `7769aecb07d056571afef7f6df4a0dd0ba42c690defe950104ab62d91d682a8e` |
+| `thalamus-claude-except-serves-1221-v1/SHA256SUMS` | `dab9f3e0b42685bc82d795433ffcf12e7b5c1a17c6d213ef54884f2e1960c940` |
+
+## Fusiform Fireworks service-level twins
+
+`service-levels-58f75bc4.json` copies the supplied five-case `catalog.get`
+capture from Fusiform commit `58f75bc4` byte for byte. Two cases record the
+DeepSeek Flash 1214 base model, with the rates for each mode, and its standalone
+Spot twin. The other three record ids marked with `model.variant_of`: one sold
+as both Flex and Spot, one US-only Spot, and one Spot id without a base.
+
+| Imported path | SHA-256 |
+| --- | --- |
+| `service-levels-58f75bc4.json` | `5edfdf1819a5100b897e1d34e4a76f10ed7945658ad45d72066072ed15c2fc32` |

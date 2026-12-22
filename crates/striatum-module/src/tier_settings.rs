@@ -151,7 +151,7 @@ pub(crate) struct MatchedTiers<'a> {
     pub(crate) name: &'a str,
     pub(crate) tier: Option<Tier>,
     /// Route tiers the request's project settings set (from its workspace or
-    /// project settings file); they take precedence over the user settings
+    /// project settings file); they take precedence over the global settings
     /// routes in `user`.
     pub(crate) scoped: Option<&'a BTreeMap<String, Tier>>,
     pub(crate) user: Option<&'a BTreeMap<String, Tier>>,

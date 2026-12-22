@@ -1,3 +1,6 @@
+[target.'cfg(all(target_os = "windows", target_env = "msvc"))']
+rustflags = ["-C", "target-feature=+crt-static"]
+
 # Sign macOS test executables before launch, including nextest's test discovery.
 [target.aarch64-apple-darwin]
 runner = ".cargo/sign-test-binary.sh"

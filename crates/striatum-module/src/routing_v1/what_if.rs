@@ -250,8 +250,9 @@ pub(super) async fn what_if_with_profile_lookup(
             "consumer is not registered",
         ));
     }
-    // Settings screens label the previewed task with its declared title.
+    // Settings screens show the previewed task's own display text.
     let title = registry.title(&params.consumer).map(str::to_owned);
+    let description = registry.description(&params.consumer).map(str::to_owned);
     drop(registry);
     let panels = params
         .panel
@@ -280,6 +281,8 @@ pub(super) async fn what_if_with_profile_lookup(
     // Retain repairs in a private account-state copy for the whole sweep.
     // Never publish preview classification or healing into the live state.
     let accounts = crate::account_selection::Sweep::capture(deps.store).map_err(store_refusal)?;
+    #[cfg(test)]
+    let captured = accounts.fork();
     let mut inputs =
         select::RequestInputs::read_with_config(&deps, live.clone(), operator.clone())?;
     inputs.efforts.workloads = params.workloads.unwrap_or_default();
@@ -313,6 +316,7 @@ pub(super) async fn what_if_with_profile_lookup(
             eq: params.eq,
             evidence: Mutex::new(Default::default()),
             effort_diagnostics: Mutex::new(Default::default()),
+            task: None,
         };
         let result = select::evaluate(&request, caller, &deps, &view, profile_lookup).await;
         let evidence = view.evidence.into_inner().unwrap();
@@ -334,15 +338,23 @@ pub(super) async fn what_if_with_profile_lookup(
             .excluded
             .into_iter()
             .map(|rejected| {
+                // No setting causes or lifts the catalog's variant mark. Only a
+                // rule that also refuses pins is worth naming instead of it.
+                let named_only = rejected.is_named_only();
                 let refusal = operator.route_policy_refusal_with_pin_and_setting(
                     &params.consumer,
                     &rejected.route_key,
-                    pinned_ladder,
+                    pinned_ladder || named_only,
                 );
                 let reason = refusal
                     .as_ref()
                     .map(|(detail, _)| detail.clone())
-                    .unwrap_or(rejected.reason);
+                    .unwrap_or_else(|| {
+                        rejected
+                            .detail
+                            .filter(|_| named_only)
+                            .unwrap_or(rejected.reason)
+                    });
                 // Preserve the wire reason, including its legacy prose, and
                 // expose the operator rule independently for clients. When the
                 // prose comes from a settings rule, the setting names that
@@ -350,7 +362,11 @@ pub(super) async fn what_if_with_profile_lookup(
                 let mut entry = json!({"route": rejected.route_key, "reason": reason});
                 if let Some((_, setting)) = refusal {
                     entry["setting"] = json!(setting);
-                } else if let Some(setting) = evidence.settings.get(&rejected.route_key) {
+                } else if let Some(setting) = evidence
+                    .settings
+                    .get(&rejected.route_key)
+                    .filter(|_| !named_only)
+                {
                     entry["setting"] = json!(setting);
                 }
                 entry
@@ -359,6 +375,9 @@ pub(super) async fn what_if_with_profile_lookup(
         excluded.extend(effort_diagnostics.exclusions());
         let mut row = json!({"iq": iq, "bar": evidence.scoring.bar, "top_routable": evidence.scoring.top_routable,
             "adequate": evidence.scoring.adequate, "pick": null, "excluded": excluded});
+        if let Some(scale) = evidence.scoring.quality_scale {
+            row["quality_scale"] = json!(scale);
+        }
         row["minimum_unverified_count"] = json!(minimum_unverified_count);
         match result {
             Ok(pick) => row["pick"] = pick,
@@ -369,10 +388,35 @@ pub(super) async fn what_if_with_profile_lookup(
         results.push(row);
         accounts.after_evaluation(deps.routing_config_path, false, results.len());
     }
+    // The settings page promises these picks from the task preview, so every
+    // sweep a test runs also checks that the two agree.
+    #[cfg(test)]
+    super::task_preview_tests::assert_agrees(
+        super::task_preview::TaskRequest {
+            consumer: &params.consumer,
+            live: live.clone(),
+            operator: operator.clone(),
+            accounts: &captured,
+            inputs: &inputs,
+            runner: params.runner.as_deref(),
+            points: &[],
+            out_of_quota: &Default::default(),
+            cost_at: None,
+        },
+        params.eq,
+        &results,
+        caller,
+        &deps,
+        profile_lookup,
+    )
+    .await;
     let mut result = json!({"consumer": params.consumer, "results": results, "snapshot_ms": snapshot_ms,
             "anchor_version": live.scoring_anchor_version(), "concurrency":concurrency.report()});
     if let Some(title) = title {
         result["title"] = json!(title);
+    }
+    if let Some(description) = description {
+        result["description"] = json!(description);
     }
     if !panels.is_empty() {
         let dry = super::panels::DryRun {

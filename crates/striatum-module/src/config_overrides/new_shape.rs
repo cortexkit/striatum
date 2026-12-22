@@ -56,6 +56,50 @@ impl<'a> EntityRefusal<'a> {
     }
 }
 
+/// Whether a route may only be named, resolved from the broadest level that has
+/// settings for it to the most specific. `automatic_for` lifts a pin-only rule
+/// set at its own level or a broader one. A more specific `pin_only: true` is
+/// an answer to the broader list, so that list cannot lift it.
+#[derive(Default)]
+struct PinOnlyRule<'a, 'rules> {
+    // Each value is kept with the level that set it, counted from the provider.
+    pin_only: Option<(usize, RuleSource<'a>, bool)>,
+    automatic_for: Option<(usize, &'rules [String])>,
+}
+
+impl<'a, 'rules> PinOnlyRule<'a, 'rules> {
+    fn apply(&mut self, level: usize, source: RuleSource<'a>, rules: &'rules EntityPolicy) {
+        if let Some(value) = rules.pin_only {
+            self.pin_only = Some((level, source, value));
+        }
+        if let Some(names) = &rules.automatic_for {
+            self.automatic_for = Some((level, names));
+        }
+    }
+
+    /// Pay-per-use routes need naming unless the settings decide otherwise.
+    /// This rule is broader than every setting, so any `automatic_for` lifts it.
+    fn apply_built_in(&mut self) {
+        self.pin_only.get_or_insert((0, RuleSource::BuiltIn, true));
+    }
+
+    /// The rule that keeps `consumer` from choosing the route automatically.
+    /// Without a consumer no list can apply, so the route stays pin-only.
+    fn binding(&self, consumer: Option<&str>) -> Option<RuleSource<'a>> {
+        let (level, source, true) = self.pin_only? else {
+            return None;
+        };
+        let lifted = self
+            .automatic_for
+            .filter(|(automatic_level, _)| *automatic_level >= level)
+            .zip(consumer)
+            .is_some_and(|((_, names), consumer)| {
+                names.iter().any(|name| consumer_matches(name, consumer))
+            });
+        (!lifted).then_some(source)
+    }
+}
+
 /// Exact slash-delimited model prefixes, owned by one validated settings snapshot.
 #[derive(Debug)]
 pub(super) struct EntityPolicyIndex(BTreeMap<String, EntityPolicy>);
@@ -237,14 +281,24 @@ async fn panel_policy_memo_matches_uncached_verdicts() {
     fixture.edit_config(|config| {
         config["providers"]["cpu-provider-0"] = serde_json::json!({
             "only_for":["mc", "mason"], "not_for":["mc"], "pin_only":true,
-            "models":["model-0", "model-1"]
+            "automatic_for":["mason"], "models":["model-0", "model-1"]
         });
+        // Both levels of both fields: a provider list over a pin-only model,
+        // a model list over a pin-only provider, and a list with no pin_only,
+        // which matters only for metered routes.
+        config["providers"]["cpu-provider-1"] = serde_json::json!({
+            "pin_only":true, "automatic_for":["mc.dream", "mason"]
+        });
+        config["models"]["cpu-provider-1/model-0"] = serde_json::json!({"pin_only":true});
+        config["models"]["cpu-provider-1/model-1"] = serde_json::json!({"automatic_for":[]});
+        config["providers"]["cpu-provider-2"] = serde_json::json!({"automatic_for":["mason"]});
         config["models"]["cpu-provider-0/model-0"] = serde_json::json!({
             "only_for":["mc.dream"], "not_for":[], "pin_only":false,
             "subscription":false, "pin_only_for":["mc.dream"]
         });
         config["models"]["cpu-provider-0/model-0/nested"] = serde_json::json!({
-            "only_for":["mason"], "not_for":["mason.review"], "pin_only_for":[], "subscription":true
+            "only_for":["mason"], "not_for":["mason.review"], "pin_only_for":[], "subscription":true,
+            "automatic_for":["mason"]
         });
     });
     let reloaded = fixture.operator_config();
@@ -320,11 +374,20 @@ impl RoutingConfigFile {
             )
             .collect();
         for (key, rules) in &entities {
-            for name in rules.only_for.iter().chain(rules.not_for.iter()).flatten() {
+            for name in rules
+                .only_for
+                .iter()
+                .chain(rules.not_for.iter())
+                .chain(rules.automatic_for.iter())
+                .flatten()
+            {
                 if name.split('.').any(str::is_empty) || name.chars().any(char::is_whitespace) {
                     return Err(format!("{key}: invalid consumer pattern {name:?}"));
                 }
             }
+            // This list has no consumer, so a route some tasks may choose
+            // automatically is still pin-only here. Selection for a known
+            // consumer reads `LiveConfig::routing_policy_for` instead.
             if let Some(value) = rules.pin_only {
                 global.push(if value {
                     key.to_string()
@@ -521,6 +584,9 @@ impl LiveConfig {
             if let Some(value) = patch.pin_only {
                 rules.pin_only = Some(value);
             }
+            if let Some(value) = &patch.automatic_for {
+                rules.automatic_for = Some(value.clone());
+            }
             if let Some(value) = &patch.not_for {
                 rules.not_for = Some(value.clone());
             }
@@ -590,6 +656,25 @@ impl LiveConfig {
         .map(|refusal| refusal.source.setting())
     }
 
+    /// The operator policy as it applies to `consumer`. The shared policy lists
+    /// every pin-only provider and model; this one leaves out those whose
+    /// `automatic_for` names the consumer.
+    pub(crate) fn routing_policy_for(
+        &self,
+        consumer: &str,
+    ) -> std::borrow::Cow<'_, striatum_core::launch_policy::CompiledRoutingPolicy> {
+        let shared = self.compiled_routing_policy();
+        if !self.compiled.has_automatic_for {
+            return std::borrow::Cow::Borrowed(shared);
+        }
+        std::borrow::Cow::Owned(
+            striatum_core::launch_policy::CompiledRoutingPolicy::compile(ModelRoutingPolicyInput {
+                exclude: self.config.pin_only_exclusions(consumer),
+                ..shared.input.clone()
+            }),
+        )
+    }
+
     /// Resolve entity restrictions from this snapshot for the full request name.
     /// Unknown roots have no matching consumer group, just as undotted unknown names do.
     pub fn consumer_exclusions(&self, consumer: &str) -> Vec<String> {
@@ -649,7 +734,8 @@ impl LiveConfig {
     }
 
     /// Explicit pins bypass `pin_only` and `pin_only_for`, but never a
-    /// provider/model `only_for` or `not_for` restriction.
+    /// provider/model `only_for` or `not_for` restriction. Without a pin,
+    /// `automatic_for` lifts `pin_only` for the consumers it names.
     pub fn route_allowed(&self, consumer: &str, route: &str, pinned: bool) -> bool {
         self.entity_refusal(
             consumer,
@@ -777,14 +863,66 @@ impl LiveConfig {
 }
 
 impl RoutingConfigFile {
-    fn consumer_exclusions(&self, consumer: &str) -> Vec<String> {
-        let rules_at = |key: &str| {
-            if key.contains('/') {
-                self.model_routing.models.get(key).map(|model| &model.rules)
-            } else {
-                self.providers.get(key).map(|provider| &provider.rules)
+    pub(super) fn has_automatic_for(&self) -> bool {
+        self.providers
+            .values()
+            .map(|provider| &provider.rules)
+            .chain(self.model_routing.models.values().map(|model| &model.rules))
+            .any(|rules| rules.automatic_for.is_some())
+    }
+
+    /// The pin-only providers and models for one consumer, in the same list
+    /// grammar as the shared pin-only list: a leading `-` lifts a broader entry.
+    fn pin_only_exclusions(&self, consumer: &str) -> Vec<String> {
+        // Resolve each key the way a route under it resolves, provider first and
+        // then every configured model prefix. `inclusive` decides whether the
+        // key's own entry takes part, so the parent state excludes it.
+        let binds = |key: &str, inclusive: bool| {
+            let mut rule = PinOnlyRule::default();
+            let ends = key
+                .match_indices('/')
+                .map(|(end, _)| end)
+                .chain(inclusive.then_some(key.len()));
+            for (level, end) in ends.enumerate() {
+                if let Some(rules) = self.entity_rules(&key[..end]) {
+                    rule.apply(level, RuleSource::Model(key, "pin_only"), rules);
+                }
             }
+            rule.binding(Some(consumer)).is_some()
         };
+        let mut exclusions: Vec<String> = self
+            .providers
+            .iter()
+            .map(|(key, provider)| (key, &provider.rules))
+            .chain(
+                self.model_routing
+                    .models
+                    .iter()
+                    .map(|(key, model)| (key, &model.rules)),
+            )
+            .filter(|(_, rules)| rules.pin_only.is_some() || rules.automatic_for.is_some())
+            .filter_map(|(key, _)| {
+                if binds(key, true) {
+                    Some(key.clone())
+                } else {
+                    binds(key, false).then(|| format!("-{key}"))
+                }
+            })
+            .collect();
+        exclusions.sort_by_key(|key| (key.trim_start_matches('-').split('/').count(), key.clone()));
+        exclusions
+    }
+
+    /// The rules set on exactly `key`, a provider or a model prefix.
+    fn entity_rules(&self, key: &str) -> Option<&EntityPolicy> {
+        if key.contains('/') {
+            self.model_routing.models.get(key).map(|model| &model.rules)
+        } else {
+            self.providers.get(key).map(|provider| &provider.rules)
+        }
+    }
+
+    fn consumer_exclusions(&self, consumer: &str) -> Vec<String> {
         // Resolve `only_for` and `not_for` field by field, provider first and
         // then every configured model prefix shortest first, the same
         // inheritance the per-route refusal uses. `inclusive` decides whether
@@ -795,7 +933,7 @@ impl RoutingConfigFile {
                 .match_indices('/')
                 .map(|(end, _)| end)
                 .chain(inclusive.then_some(key.len()));
-            for rules in ends.filter_map(|end| rules_at(&key[..end])) {
+            for rules in ends.filter_map(|end| self.entity_rules(&key[..end])) {
                 only_for = rules.only_for.as_ref().or(only_for);
                 not_for = rules.not_for.as_ref().or(not_for);
             }
@@ -834,6 +972,8 @@ impl RoutingConfigFile {
     /// bypass `pin_only` and `pin_only_for`, but never a provider/model
     /// `only_for` or `not_for` restriction, nor a provider's `models` list. The most specific
     /// `models` entry that sets a rule replaces the provider's rule.
+    /// `automatic_for` lifts only `pin_only` (see [`PinOnlyRule`]): a consumer
+    /// that `pin_only_for` also names still needs a pin.
     pub(super) fn route_refusal(
         &self,
         consumer: &str,
@@ -905,14 +1045,15 @@ impl RoutingConfigFile {
         let mut not_for = provider_rules
             .and_then(|rules| rules.not_for.as_ref())
             .map(|names| (provider_source("not_for"), names));
-        let mut pin_only = provider_pin_rules
-            .and_then(|rules| rules.pin_only)
-            .map(|value| (provider_source("pin_only"), value));
+        let mut pin_only = PinOnlyRule::default();
+        if let Some(rules) = provider_pin_rules {
+            pin_only.apply(0, provider_source("pin_only"), rules);
+        }
         let mut subscription = provider_rules.and_then(|rules| rules.subscription);
         let mut pin_only_for = provider_pin_rules
             .and_then(|rules| rules.pin_only_for.as_ref())
             .map(|names| (provider_source("pin_only_for"), names));
-        for (key, rules) in models {
+        for (index, (key, rules)) in models.enumerate() {
             let model_source = |field| RuleSource::Model(key, field);
             if let Some(names) = &rules.only_for {
                 only_for = Some((model_source("only_for"), names));
@@ -920,9 +1061,7 @@ impl RoutingConfigFile {
             if let Some(names) = &rules.not_for {
                 not_for = Some((model_source("not_for"), names));
             }
-            if let Some(value) = rules.pin_only {
-                pin_only = Some((model_source("pin_only"), value));
-            }
+            pin_only.apply(index + 1, model_source("pin_only"), rules);
             if let Some(value) = rules.subscription {
                 subscription = Some(value);
             }
@@ -934,11 +1073,10 @@ impl RoutingConfigFile {
         // in the settings decides the class; without one, an API key whose
         // vault cost setting says a subscription includes it is plan-covered.
         // Neither overrides an operator's separate pin-only rule.
-        if pin_only.is_none()
-            && default_pin_only
+        if default_pin_only
             && !crate::plan_coverage::route_plan_covered(subscription, key_plan_covered)
         {
-            pin_only = Some((RuleSource::BuiltIn, true));
+            pin_only.apply_built_in();
         }
         if let Some((source, names)) = only_for {
             let allowed = |consumer| names.iter().any(|name| consumer_matches(name, consumer));
@@ -974,8 +1112,8 @@ impl RoutingConfigFile {
                 ));
             }
         }
-        if let Some((source, true)) = pin_only {
-            if !pinned {
+        if !pinned {
+            if let Some(source) = pin_only.binding(consumer) {
                 return Some(EntityRefusal::new(
                     source,
                     format!("{source} admits the route only when pinned"),

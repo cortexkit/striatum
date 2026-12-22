@@ -32,7 +32,7 @@ pub(crate) struct SelectionPass<'a> {
     pub policy_memo: &'a crate::config_overrides::SelectionPolicyMemo,
 }
 
-impl<'a> SelectionPass<'a> {
+impl SelectionPass<'_> {
     pub fn routing_config(&self) -> RoutingConfig {
         let policy = self.operator_config.consumer_policy(
             if self.consumer.is_empty() {
@@ -54,7 +54,7 @@ impl<'a> SelectionPass<'a> {
         &self,
         available: &std::collections::HashSet<String>,
         snapshot: striatum_core::ModelRouteStateSnapshot,
-    ) -> SelectModelRouteInput<'a> {
+    ) -> SelectModelRouteInput<'static> {
         self.input_with_policy(available, snapshot, false)
     }
 
@@ -63,12 +63,13 @@ impl<'a> SelectionPass<'a> {
         available: &std::collections::HashSet<String>,
         snapshot: striatum_core::ModelRouteStateSnapshot,
         pinned: bool,
-    ) -> SelectModelRouteInput<'a> {
+    ) -> SelectModelRouteInput<'static> {
         let subscription_keys = self.subscription_keys.clone();
         let priced_per_token = self.priced_per_token;
         // The grouped global view is materialized from pin_only rules. For an
         // operator ladder, read provider/model rules directly with pin admission
         // so exclusions other than pin_only and pin_only_for still apply.
+        // Callers build the view for this consumer, so automatic_for is applied.
         let mut operator_exclude_keys = if pinned {
             Vec::new()
         } else {
@@ -541,6 +542,16 @@ pub(crate) fn explain_dotted_exclusions(
         Err(error) => &mut error.rejected,
     };
     for rejection in rejected {
+        if rejection.is_named_only() {
+            // A settings rule that refuses even a pin is the stronger cause:
+            // naming the model would not help while that rule stands.
+            if let Some(detail) =
+                config.route_policy_refusal_with_pin(consumer, &rejection.route_key, true)
+            {
+                rejection.detail = Some(detail);
+            }
+            continue;
+        }
         if rejection.reason == "excluded_by_operator" || rejection.reason == "not_available" {
             if let Some(detail) = config.dotted_rule_refusal(consumer, &rejection.route_key) {
                 rejection.detail = Some(detail);

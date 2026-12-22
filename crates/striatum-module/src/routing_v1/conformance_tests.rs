@@ -548,6 +548,51 @@ impl Route {
         .await
     }
 
+    /// Preview a task under the live settings, capturing accounts and inputs as
+    /// `route.what_if` does.
+    pub(super) async fn task_preview(
+        &self,
+        consumer: &str,
+        points: &[super::task_preview::DemandPoint],
+        out_of_quota: &[&str],
+        cost_at: Option<super::task_preview::DemandPoint>,
+    ) -> super::task_preview::TaskPreview {
+        let config_path = self.harness.config_path.lock().unwrap().clone();
+        let credentials = Arc::clone(&self.harness.broca_credentials.lock().unwrap());
+        let deps = super::Deps {
+            quota_cache: &self.harness.quota_cache,
+            store: &self.harness.store,
+            routing_config_path: &config_path,
+            operator_config_path: &config_path,
+            broca_credentials: &credentials,
+        };
+        let live = crate::config_overrides::live_config(&config_path);
+        let operator = super::operator_config(&deps);
+        super::task_preview::preview(
+            super::task_preview::TaskRequest {
+                consumer,
+                accounts: &crate::account_selection::Sweep::capture(deps.store).unwrap(),
+                inputs: &super::select::RequestInputs::read_with_config(
+                    &deps,
+                    live.clone(),
+                    operator.clone(),
+                )
+                .unwrap(),
+                live,
+                operator,
+                runner: None,
+                points,
+                out_of_quota: &out_of_quota.iter().map(|id| (*id).to_owned()).collect(),
+                cost_at,
+            },
+            &super::Caller::for_route(self.channel, self.epoch),
+            &deps,
+            &super::select::live_profile_lookup,
+        )
+        .await
+        .unwrap()
+    }
+
     /// Exercise the select handler with a fixed refresh snapshot instead of the
     /// process-wide cache, so profile tests cannot change another test's prices.
     pub(super) async fn select_with_profiles(
@@ -727,6 +772,7 @@ pub(super) fn catalog_fact(
         model_type: None,
         model_kind: None,
         mode_of: None,
+        named_only: false,
     }
 }
 
@@ -819,29 +865,22 @@ pub(super) fn publish_runner_serves(
     list: &Value,
 ) {
     let mut answer = json!({"capabilities": ["serves"], "serves": list});
-    for (capability, payload) in [
-        (
-            "service_tier",
-            credentials
-                .runner_service_tiers
-                .get(module)
-                .map(|tiers| ("service_tiers", json!(tiers))),
-        ),
-        (
-            "routed_accounts",
-            credentials
-                .runner_routed_accounts
-                .get(module)
-                .map(|methods| ("routed_accounts", json!(methods))),
-        ),
-    ] {
-        if let Some((member, payload)) = payload {
-            answer["capabilities"]
-                .as_array_mut()
-                .unwrap()
-                .push(json!(capability));
-            answer[member] = payload;
+    if let Some(tiers) = credentials.runner_service_tiers.get(module) {
+        answer["capabilities"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!("service_tier"));
+        answer["service_tiers"] = json!(tiers.legacy);
+        if let Some(providers) = &tiers.by_provider {
+            answer["service_tiers_by_provider"] = json!(providers);
         }
+    }
+    if let Some(methods) = credentials.runner_routed_accounts.get(module) {
+        answer["capabilities"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!("routed_accounts"));
+        answer["routed_accounts"] = json!(methods);
     }
     assert!(super::runners::DescribeCache::default().reply(
         module,

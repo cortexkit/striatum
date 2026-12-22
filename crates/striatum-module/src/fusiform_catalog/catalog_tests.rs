@@ -2107,7 +2107,6 @@ fn catalog_release_matches_the_narrow_decision_index() {
         105,
     )
     .unwrap();
-    before.add_later_catalog_columns_for_test();
     let after = after_rig.store();
 
     let snapshot = |released| {

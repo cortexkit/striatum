@@ -5,6 +5,8 @@
 //! aggregate windows, a report's `five_hour` and
 //! `seven_day`, a header's `5h` and `7d`, and a reading's aggregate window of
 //! 300 or 10080 minutes all key as `(300 | 10080, every model, no name)`.
+//! A report's `monthly` keys the same way with a nominal 30-day length, and
+//! matches a reading's window by its kind or length whatever the window's id.
 //! A recognized scoped reading identifies its pool by family and length, even
 //! if the report labels it differently. Other named pools remain distinct
 //! when their names differ, even at equal length and scope.
@@ -17,8 +19,8 @@ use serde::{Deserialize, Serialize};
 
 use super::eligibility::age_band;
 use super::types::{
-    AllocatorPolicy, EpochMs, Fence, FenceScope, GeneralWindow, ModelFamily, QuotaReading,
-    ScopedList, PRODUCER_SCOPE_IDS,
+    is_month_window, AllocatorPolicy, EpochMs, Fence, FenceScope, GeneralWindow, ModelFamily,
+    QuotaReading, ScopedList, MONTH_WINDOW_MINUTES, PRODUCER_SCOPE_IDS,
 };
 use super::AgeBand;
 
@@ -136,8 +138,9 @@ impl PoolKey {
 
     /// The key an exhaustion report names, or `None` when it names no pool,
     /// which blocks the whole account. `pool` is the report's pool member and
-    /// `limit_window` the window it names: `five_hour` and `seven_day` give a
-    /// length, and any other value is a fallback pool name of unknown length.
+    /// `limit_window` the window it names: `five_hour`, `seven_day` and
+    /// `monthly` give a length, and any other value is a fallback pool name of
+    /// unknown length.
     /// A `pool` matching the admitted family's producer scope ID names the
     /// same unnamed family window as the reading. Other named pools stay
     /// distinct. A report naming nothing routing can key blocks the account.
@@ -149,6 +152,7 @@ impl PoolKey {
         let length = match limit_window {
             Some("five_hour") => Some(GeneralWindow::FiveHour.window_minutes()),
             Some("seven_day") => Some(GeneralWindow::SevenDay.window_minutes()),
+            Some("monthly") => Some(MONTH_WINDOW_MINUTES),
             _ => None,
         };
         let pool = pool.filter(|name| validate_pool_name(name).is_ok());
@@ -224,15 +228,25 @@ impl PoolKey {
                     && reported.scope == self.scope;
                 (scoped
                     || (reported.name.as_ref() == Some(name) && reported.scope.covers(&self.scope)))
-                    && minutes.is_none_or(|m| reported.window_minutes == Some(m))
+                    && (minutes.is_none() || self.same_length(reported))
             }
-            (None, Some(minutes)) => {
+            (None, Some(_)) => {
                 reported.name.is_none()
-                    && reported.window_minutes == Some(minutes)
+                    && self.same_length(reported)
                     && reported.scope.covers(&self.scope)
             }
             (None, None) => reported.scope.overlaps(&self.scope),
         }
+    }
+
+    fn is_month(&self) -> bool {
+        is_month_window(None, self.window_minutes)
+    }
+
+    /// Whether both keys name a window of the same period. Two months are the
+    /// same period even when one has 30 days and the other 31.
+    fn same_length(&self, reported: &PoolKey) -> bool {
+        self.window_minutes == reported.window_minutes || (self.is_month() && reported.is_month())
     }
 }
 
@@ -326,6 +340,62 @@ pub fn reported_windows(reading: &QuotaReading, policy: &AllocatorPolicy) -> Vec
     out
 }
 
+/// Every monthly window `reading` reports, for the account or for one mapped
+/// family. Unlike [`reported_windows`] this includes a month stated without a
+/// length and a separate window whose id routing doesn't know: a report names a
+/// monthly limit by its period alone, so the period is all a window must share.
+fn month_windows(reading: &QuotaReading, policy: &AllocatorPolicy) -> Vec<ReportedWindow> {
+    let month = |scope| PoolKey {
+        window_minutes: Some(MONTH_WINDOW_MINUTES),
+        scope,
+        name: None,
+    };
+    let general = reading
+        .general_windows
+        .iter()
+        .flatten()
+        .filter(|window| {
+            is_month_window(window.window_kind.as_deref(), Some(window.window_minutes))
+        })
+        .map(|window| ReportedWindow {
+            key: month(PoolScope::EveryModel),
+            above_reserve: above(
+                window.used_percent,
+                reserve_for_minutes(MONTH_WINDOW_MINUTES, policy),
+            ),
+        });
+    let scoped = match &reading.scoped {
+        ScopedList::Listed(windows) => windows.as_slice(),
+        ScopedList::Missing => &[],
+    };
+    let scoped = scoped
+        .iter()
+        .filter(|window| is_month_window(None, Some(window.window_minutes)))
+        .map(|window| ReportedWindow {
+            key: month(
+                policy
+                    .family_for_scope(window)
+                    .map_or(PoolScope::EveryModel, PoolScope::Family),
+            ),
+            above_reserve: above(window.used_percent, policy.reserve_scoped),
+        });
+    general.chain(scoped).collect()
+}
+
+/// The windows of `reading` that speak for `key`.
+fn windows_matching(
+    key: &PoolKey,
+    reading: &QuotaReading,
+    policy: &AllocatorPolicy,
+) -> Vec<ReportedWindow> {
+    let mut windows = reported_windows(reading, policy);
+    if key.is_month() {
+        windows.extend(month_windows(reading, policy));
+    }
+    windows.retain(|window| key.matched_by(&window.key));
+    windows
+}
+
 /// A reading recovery may act on: no entry-level error, a usable timestamp,
 /// and younger than the excluded age band (20 minutes by default).
 pub fn fresh_for_recovery(reading: &QuotaReading, now: EpochMs, policy: &AllocatorPolicy) -> bool {
@@ -395,12 +465,9 @@ fn later_fresh_reading<'r>(
 }
 
 /// Whether `reading` reports `key`, with every matching window above reserve.
-fn reports_above(key: &PoolKey, windows: &[ReportedWindow]) -> bool {
-    let mut matching = windows
-        .iter()
-        .filter(|window| key.matched_by(&window.key))
-        .peekable();
-    matching.peek().is_some() && matching.all(|window| window.above_reserve)
+fn reports_above(key: &PoolKey, reading: &QuotaReading, policy: &AllocatorPolicy) -> bool {
+    let matching = windows_matching(key, reading, policy);
+    !matching.is_empty() && matching.iter().all(|window| window.above_reserve)
 }
 
 /// When `fence` stops restricting its account, or `None` while it stands.
@@ -414,19 +481,19 @@ pub fn block_end(
     // Reset dates schedule a trial, not evidence of recovery. Only a later,
     // fresh reading with reserve-aware headroom can retire quota evidence.
     let reading = later_fresh_reading(fence, reading, now, policy)?;
-    let windows = reported_windows(reading, policy);
     let lifted = match &fence.pool {
-        Some(key) => reports_above(key, &windows),
+        Some(key) => reports_above(key, reading, policy),
         // A whole-account block lifts only when the reading reports at least
         // one window, every window it reports is above reserve, and it
         // reports every key of the recovery set; a partial reading never does.
         None => {
+            let windows = reported_windows(reading, policy);
             !windows.is_empty()
                 && windows.iter().all(|window| window.above_reserve)
                 && fence
                     .recovery_set
                     .iter()
-                    .all(|key| reports_above(key, &windows))
+                    .all(|key| reports_above(key, reading, policy))
         }
     };
     lifted.then_some(BlockEnd::Reading)
@@ -443,13 +510,11 @@ pub fn binding_pressure(
     let Some(reading) = reading.filter(|reading| fresh_for_recovery(reading, now, policy)) else {
         return false;
     };
-    reported_windows(reading, policy).iter().any(|window| {
-        !window.above_reserve
-            && fence
-                .pool
-                .as_ref()
-                .is_none_or(|key| key.matched_by(&window.key))
-    })
+    let speaking = match &fence.pool {
+        Some(key) => windows_matching(key, reading, policy),
+        None => reported_windows(reading, policy),
+    };
+    speaking.iter().any(|window| !window.above_reserve)
 }
 
 /// The recovery set of a whole-account block after a later fresh reading
@@ -687,6 +752,11 @@ mod tests {
             PoolKey::for_report(Some("seven_day"), None, opus),
             Some(key(Some(10080), PoolScope::EveryModel, None))
         );
+        assert_eq!(
+            PoolKey::for_report(Some("monthly"), None, opus),
+            Some(key(Some(MONTH_WINDOW_MINUTES), PoolScope::EveryModel, None)),
+            "a monthly limit covers every model of the account"
+        );
         // Any other window name is a pool of unknown length, scoped to the
         // reported model's family; this replaces the old unclassified outcome.
         assert_eq!(
@@ -816,6 +886,57 @@ mod tests {
         // Exhausted in the reading too: it stands.
         let still = reading(NOW - MINUTE, &[(None, 10080, 100.0)]);
         assert_eq!(ends(&seven_day, &still), None);
+    }
+
+    #[test]
+    fn a_monthly_block_reads_only_monthly_windows() {
+        let fence = block(
+            PoolKey::for_report(Some("monthly"), None, ModelFamily::Fable),
+            ResetTime::Missing,
+        );
+        let policy = AllocatorPolicy::default();
+        let scoped = |scope_id: &str, window_minutes, used_percent| ScopedWindow {
+            scope_id: scope_id.into(),
+            window_minutes,
+            used_percent,
+            resets_at: ResetTime::Missing,
+        };
+        // Headroom in shorter windows, the family's own week included, says
+        // nothing about the month.
+        let mut short = reading(NOW, &[(None, 300, 9.0), (None, 10_080, 3.0)]);
+        short.scoped = ScopedList::Listed(vec![scoped("Fable", 10_080, 5.0)]);
+        assert_eq!(ends(&fence, &short), None);
+        assert!(!binding_pressure(&fence, Some(&short), NOW, &policy));
+        // A window routing has no name for speaks for the month by its length.
+        for (minutes, used, end) in [
+            (40_320, 40.0, Some(BlockEnd::Reading)),
+            (44_640, 40.0, Some(BlockEnd::Reading)),
+            (44_640, 100.0, None),
+            (20_160, 40.0, None),
+        ] {
+            let mut month = short.clone();
+            month.scoped = ScopedList::Listed(vec![scoped("plan-month", minutes, used)]);
+            assert_eq!(ends(&fence, &month), end, "{minutes} at {used}");
+            assert_eq!(
+                binding_pressure(&fence, Some(&month), NOW, &policy),
+                used == 100.0
+            );
+        }
+        // One full month is enough to keep the block.
+        let mut two = short.clone();
+        two.scoped = ScopedList::Listed(vec![
+            scoped("plan-month", 43_200, 40.0),
+            scoped("extra-month", 43_200, 100.0),
+        ]);
+        assert_eq!(ends(&fence, &two), None);
+        // A month with headroom never speaks for the week.
+        let week = block(
+            PoolKey::for_report(Some("seven_day"), None, ModelFamily::Fable),
+            ResetTime::Missing,
+        );
+        let mut only_month = reading(NOW, &[(None, 300, 9.0)]);
+        only_month.scoped = ScopedList::Listed(vec![scoped("plan-month", 43_200, 40.0)]);
+        assert_eq!(ends(&week, &only_month), None);
     }
 
     #[test]

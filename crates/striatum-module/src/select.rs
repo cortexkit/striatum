@@ -1439,8 +1439,14 @@ async fn handle_select_panel(
     } else {
         &groups.athena
     };
-    let operator_exclude_keys =
-        panel_policy::operator_exclusions(&prepared.facts, &operator_policy.exclude, group);
+    let operator_exclude_keys = panel_policy::operator_exclusions(
+        &prepared.facts,
+        &operator_config
+            .routing_policy_for(panel_consumer.id())
+            .input
+            .exclude,
+        group,
+    );
     let policy = panel_policy::class_policy(live_config.panels(), class);
     let canonical_ids = match panel_canonical_ids(store, &prepared.facts, &catalog_targets) {
         Ok(canonical_ids) => canonical_ids,
@@ -1974,8 +1980,13 @@ pub(super) fn decision_input_for(
                 selected_provider_id: None,
                 selected_model_id: None,
                 selected_variant: None,
-                score_json: serde_json::to_string(&json!({"candidates": failure.candidates}))
-                    .unwrap(),
+                score_json: {
+                    let mut score = json!({"candidates": failure.candidates});
+                    if let Some(scale) = &failure.quality_scale {
+                        score["qualityScale"] = json!(scale);
+                    }
+                    score.to_string()
+                },
                 rejected_json: serde_json::to_string(&failure.rejected)
                     .unwrap_or_else(|_| "[]".into()),
                 explanation_json: Some(

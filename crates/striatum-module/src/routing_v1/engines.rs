@@ -404,6 +404,36 @@ fn select_request(
                 .map(|fact| (fact.provider_id.as_str(), fact.model_id.as_str())),
         )
         .collect();
+    let named_only: std::collections::HashSet<_> = catalog
+        .iter()
+        .flat_map(|catalog| catalog.named_only_ids())
+        .chain(
+            inputs
+                .facts
+                .iter()
+                .filter(|fact| fact.named_only)
+                .map(|fact| (fact.provider_id.as_str(), fact.model_id.as_str())),
+        )
+        .collect();
+    let is_named_only = |candidate: &EngineCandidate<EvalScore, FactNumber>| {
+        let model = candidate.engine.model.as_str();
+        named_only.contains(&(candidate.engine.provider.as_str(), model))
+            || named_only.contains(&(catalog_provider(&joined, candidate), model))
+    };
+    // A pin or the person's own ladder names its models. A ladder a module
+    // declares is still an automatic choice.
+    let named = |key: &str| {
+        pin.as_deref().map_or_else(
+            || {
+                policy
+                    .as_ref()
+                    .filter(|policy| policy.operator_ladder())
+                    .and_then(|policy| policy.ladder.as_ref())
+                    .is_some_and(|ladder| ladder.iter().any(|entry| entry == key))
+            },
+            |pin| pin == key,
+        )
+    };
     // Check both the catalog withdrawal and any stored facts for the declared
     // route before ranking. Neither should make the engine change identity.
     candidates.retain(|candidate| {
@@ -431,6 +461,18 @@ fn select_request(
             });
         if !allowed && evaluation.is_some() && candidate.engine.kind == request.kind {
             excluded.insert(format!("{provider}/{model}"), "decommissioned".to_owned());
+        }
+        if allowed && is_named_only(candidate) {
+            let key = format!("{provider}/{model}");
+            if !named(&key) {
+                if evaluation.is_some() && candidate.engine.kind == request.kind {
+                    excluded.insert(
+                        key,
+                        striatum_core::model_router::NAMED_ONLY_DETAIL.to_owned(),
+                    );
+                }
+                return false;
+            }
         }
         allowed
     });
@@ -515,7 +557,10 @@ fn select_request(
         } else {
             config.route_allowed(&request.consumer, &key, true)
         };
+        // The person can name a variant, but its grade must not raise the bar
+        // for the models routing may pick on its own.
         if policy_allowed
+            && !is_named_only(candidate)
             && (search.is_some()
                 || candidate.engine.local
                 || active_media_providers.contains(&candidate.engine.provider))

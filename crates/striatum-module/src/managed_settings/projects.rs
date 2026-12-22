@@ -9,7 +9,10 @@ use subc_protocol::config::{
 };
 use tokio::{sync::Semaphore, time::Instant};
 
-use super::session::{applied_request, Wire};
+use super::{
+    is_global_fleet_snapshot,
+    session::{applied_request, Wire},
+};
 use crate::project_settings::Overrides;
 use subc_client_rs::config::ConfigError;
 
@@ -339,12 +342,13 @@ async fn fetch(wire: &Wire, project: &str) -> Result<Delivery, String> {
     let decode = |view: &ConfigView| {
         if view.layers.iter().any(|layer| {
             let scope_ok = match layer.layer.known_layer() {
+                Some(Layer::Fleet) => is_global_fleet_snapshot(layer),
                 Some(Layer::User) => {
                     layer.project_id.as_deref().is_none_or(|id| id == project)
                         && layer.workspace_id.is_none()
                 }
                 Some(Layer::Project) => layer.project_id.as_deref() == Some(project),
-                Some(Layer::Workspace) => {
+                Some(Layer::Workspace) | None => {
                     layer.project_id.as_deref().is_none_or(|id| id == project)
                 }
                 _ => false,
@@ -357,7 +361,7 @@ async fn fetch(wire: &Wire, project: &str) -> Result<Delivery, String> {
         }
         let overrides = Overrides::read(&global.effective, view)?;
         // Without approved project settings the daemon returns the active
-        // user view, tagged with the requested project ID.
+        // global view, tagged with the requested project ID.
         if view.status.is_active() && view.attempt.is_none() && !Overrides::has_scoped_layer(view) {
             return Ok(Overrides {
                 ignored_policy: overrides.ignored_policy,

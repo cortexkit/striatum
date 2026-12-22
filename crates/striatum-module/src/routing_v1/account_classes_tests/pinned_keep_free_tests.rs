@@ -257,6 +257,13 @@ async fn settings_pins_and_ladders_explain_the_exemption_in_what_if() {
             reply.1["result"]["results"][0]["pick"]["explanation"], EXEMPT,
             "{reply:?}"
         );
+        for consumer in [SETTINGS_CONSUMER, "mason"] {
+            crate::routing_v1::task_preview_tests::agree_over_grid(
+                &harness,
+                json!({"consumer":consumer}),
+            )
+            .await;
+        }
     }
 }
 

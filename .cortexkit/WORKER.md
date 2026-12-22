@@ -6,7 +6,7 @@ Run every command from the worktree root. Run one cargo command at a time, never
 
 ## Building and testing
 
-- **Builds and tests run on remote Linux build servers,** through the `runon` parameter of your bash tool (it names the server and the CPUs and memory the job reserves). Use `runon: "linux,4c"` for `cargo check` and focused tests, and `runon: "linux,8c,16gb"` for the full gate. Add `--locked` to cargo commands.
+- **Builds and tests run on remote Linux build servers,** through the `runon` parameter of your bash tool (it names the server and the CPUs and memory the job reserves). Use `runon: "linux,4c,10gb"` for `cargo check` and focused tests, and `runon: "linux,8c,12gb"` for the full gate, with a timeout of one hour or less. Jobs here use at most about 7.5 GB; asking for 16 GB or more, or for a longer time limit, waits much longer when the servers are busy. Add `--locked` to cargo commands.
 - **Focused tests:** filter by name, for example `cargo nextest run --locked -p striatum-module --bin ck-striatum -E 'test(/account_selection::/)'`. A filtered run that takes more than about 15 minutes means the filter is too broad.
 - **Full gate:** `scripts/rust-test-gate.sh`. It passed when it prints `gate summary: source checks and routing tests passed` and an `N tests run: N passed` line with no failures. Run it on your committed tree when your brief asks for it, and quote both lines in your report.
 - **Remote jobs can't change tracked files.** Run `cargo fmt --all` locally in your worktree, not in a remote job. Regenerate samples and goldens locally, or in a remote job that names each changed file in `return_paths`.

@@ -42,6 +42,7 @@ impl World {
             model_type: None,
             model_kind: None,
             mode_of: None,
+            named_only: false,
             lineage: None,
         };
         let one = update.clone();

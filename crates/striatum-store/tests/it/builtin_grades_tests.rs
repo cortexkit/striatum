@@ -38,6 +38,7 @@ fn catalog_fact(key: &str) -> FusiformFactUpdate {
         model_type: None,
         model_kind: None,
         mode_of: None,
+        named_only: false,
     }
 }
 
@@ -52,11 +53,9 @@ fn cursor(version: i64) -> FusiformCatalogCursor {
 fn version_104_with_catalog() -> Rig {
     let rig = Rig::new("v104-catalog");
     let store = rig.open_before_builtin_grade_removal();
-    store.add_later_catalog_columns_for_test();
     store
         .apply_fusiform_catalog(&[GRADED, UNGRADED, DISCOVERED].map(catalog_fact), cursor(1))
         .unwrap();
-    store.drop_later_catalog_columns_for_test();
     let mut local = fact("custom", "local");
     local.notes = Some("local override stays".into());
     store.upsert_fact(&local, FactSource::Override).unwrap();

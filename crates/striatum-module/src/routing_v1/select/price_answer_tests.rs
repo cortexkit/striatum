@@ -468,6 +468,21 @@ async fn no_price_for_unmeasured_subscription_or_unpriced_antigravity() {
     assert!(unpriced.get("price").is_none());
 }
 
+/// The catalog no longer quotes Fast. A plan still includes it, so the run stays
+/// on Fast without a price. A pay-per-token key needs the quote, so the run is
+/// chosen and priced at Standard ($2 input and $10 output in both catalogs).
+fn assert_level_without_a_quote(method: &str, answer: &Value) {
+    if method == "oauth" {
+        assert_eq!(answer["service_tier_chosen"], "fast", "{answer}");
+        assert!(answer.get("price").is_none(), "{answer}");
+    } else {
+        assert_eq!(answer["service_tier_chosen"], "standard", "{answer}");
+        let rates = &answer["price"]["rates_per_mtok"];
+        assert_eq!(rates["input"].as_f64(), Some(2.0), "{answer}");
+        assert_eq!(rates["output"].as_f64(), Some(10.0), "{answer}");
+    }
+}
+
 #[tokio::test]
 async fn kimi_fast_price_answer_uses_plane_rates_with_existing_subscription_scaling() {
     use cortexkit_claustrum_client::ScopedCredentialListing;
@@ -571,8 +586,7 @@ async fn kimi_fast_price_answer_uses_plane_rates_with_existing_subscription_scal
             .unwrap()
             .publish_billing_catalog(catalog.with_test_plane(&serde_json::to_vec(&page).unwrap()));
         let unpriced = answered(&route, &params).await;
-        assert_eq!(unpriced["service_tier_chosen"], "fast", "{unpriced}");
-        assert!(unpriced.get("price").is_none(), "{unpriced}");
+        assert_level_without_a_quote(method, &unpriced);
     }
 }
 
@@ -614,7 +628,7 @@ async fn nonstandard_tier_uses_catalog_modes_not_quota_draw_and_omits_unknown_mo
         let credentials = h.credentials();
         let mut credentials = credentials.lock().unwrap();
         let facts = h.store().get_facts().unwrap();
-        // The plan still admits fast, but the model no longer quotes mode rates.
+        // The plan still includes Fast, but the model no longer quotes mode rates.
         let payload: Value = serde_json::from_str(include_str!(
             "../../../fixtures/service-tier-v1/fusiform-served-payloads.json"
         ))
@@ -633,7 +647,7 @@ async fn nonstandard_tier_uses_catalog_modes_not_quota_draw_and_omits_unknown_mo
         credentials.publish_billing_catalog(plane_catalog);
         drop(credentials);
         let unknown = answered(&route, &params).await;
-        assert!(unknown.get("price").is_none(), "{unknown}");
+        assert_level_without_a_quote(method, &unknown);
     }
 }
 

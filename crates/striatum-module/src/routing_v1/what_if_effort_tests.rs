@@ -48,6 +48,14 @@ fn profiles() -> Value {
         "runner_declarations":{"broca":broad_runner_slot()}})
 }
 
+/// The task preview must make the same picks over the whole demand grid.
+async fn agree(harness: &std::sync::Arc<Harness>, policy: Value) {
+    let params = json!({"consumer":fixture::SUMMARY, "policy_patch":policy,
+        "workloads":{(fixture::SUMMARY):"code"},
+        "runner_declarations":{"broca":broad_runner_slot()}});
+    crate::routing_v1::task_preview_tests::agree_over_grid(harness, params).await;
+}
+
 fn only(routes: &[&str]) -> Value {
     let rules: serde_json::Map<_, _> = [A, B, C, D]
         .into_iter()
@@ -82,6 +90,7 @@ async fn catalog_effort_minimum_raises_to_lowest_offered_at_or_above_it() {
     assert_eq!(pick["route"], A, "{answer}");
     assert_eq!(pick["variant"], "high", "{answer}");
     assert_eq!(pick["effort_source"], "minimum_raised");
+    agree(&harness, only(&[A])).await;
 }
 
 #[tokio::test]
@@ -102,6 +111,7 @@ async fn catalog_effort_minimum_unreachable_filters_a_published_list() {
         "route":A,"reason":"workload_minimum_unreachable","workload":"code","minimum":"high","offered":["low","medium"]
     })), "{answer}");
     assert_eq!(result["minimum_unverified_count"], 0);
+    agree(&harness, only(&[A, B])).await;
 }
 
 #[tokio::test]
@@ -197,6 +207,7 @@ async fn catalog_effort_workload_exclusion_does_not_block_pins_or_settings_ladde
     let ladder = evaluate(&direct, params).await;
     assert_eq!(ladder["results"][0]["pick"]["variant"], "low", "{ladder}");
     assert_eq!(ladder["results"][0]["pick"]["effort_source"], "pin");
+    agree(&harness, only(&[A, B])).await;
 }
 
 #[tokio::test]

@@ -91,6 +91,7 @@ fn harness(specs: &[(&str, bool, bool, u64)]) -> Arc<Harness> {
             model_type: None,
             model_kind: None,
             mode_of: None,
+            named_only: false,
             lineage: fact.family.clone(),
         })
         .collect();

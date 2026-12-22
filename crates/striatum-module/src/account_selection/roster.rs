@@ -120,12 +120,22 @@ pub(super) fn quota_reading_from_entry(
                             "[striatum] account {account_id}: ignored unattributable extraRateWindows window without an id; general quota windows still apply"
                         ));
                     }
+                    let kind = extra.window_kind.as_deref().or(window.window_kind.as_deref());
+                    let stated = window
+                        .window_minutes
+                        .and_then(|minutes| u32::try_from(minutes).ok());
                     Some(ScopedWindow {
                         scope_id: extra.id.clone().unwrap_or_default(),
-                        window_minutes: window
-                            .window_minutes
-                            .and_then(|minutes| u32::try_from(minutes).ok())
-                            .unwrap_or(0),
+                        // Only the length is kept, so a window the producer
+                        // calls monthly gets a month's length when it states
+                        // none, or one that isn't a month's.
+                        window_minutes: if is_month_window(kind, None)
+                            && !is_month_window(None, stated)
+                        {
+                            MONTH_WINDOW_MINUTES
+                        } else {
+                            stated.unwrap_or(0)
+                        },
                         used_percent: window.used_percent,
                         resets_at: reset_time(window.resets_at.as_deref()),
                     })

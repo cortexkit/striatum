@@ -1,14 +1,15 @@
 //! Quality adequacy scoring for open Elo facts.
 //!
 //! Caller demand remains 0..100. Each quality axis is mapped to an absolute bar
-//! against the strongest statically routable fact for the request, then scored as
-//! a capped score-to-bar ratio. Exceeding a bar gives no bonus.
+//! on the request's quality scale (the strongest statically routable fact, unless
+//! the operator fixed the score that demand 100 stands for), then scored as a
+//! capped score-to-bar ratio. Exceeding a bar gives no bonus.
 
 use std::collections::BTreeMap;
 
 use crate::model_facts::{Confidence, ModelFact, ModelMetric, ModelRequirements};
 use crate::routing_config::{
-    demand_bar, fit_ratio, RoutingConfig, TopRoutableScores, ADEQUACY_FLOOR,
+    demand_bar, fit_ratio, QualityScale, RoutingConfig, ADEQUACY_FLOOR,
     UNKNOWN_FACT_CONFIDENCE_PENALTY,
 };
 
@@ -54,8 +55,21 @@ impl AdequacyScore {
 pub fn score_adequacy(
     fact: &ModelFact,
     requirements: &ModelRequirements,
-    top_routable: TopRoutableScores,
+    scale: QualityScale,
     config: &RoutingConfig,
+) -> AdequacyScore {
+    measure_adequacy(fact, requirements, scale, config, true)
+}
+
+/// [`score_adequacy`], leaving `explanation` empty unless `explain` is set. A
+/// preview scores the same routes for hundreds of demands and never shows the
+/// text, which costs far more than the numbers.
+pub(crate) fn measure_adequacy(
+    fact: &ModelFact,
+    requirements: &ModelRequirements,
+    scale: QualityScale,
+    config: &RoutingConfig,
+    explain: bool,
 ) -> AdequacyScore {
     let mut metrics: BTreeMap<ModelMetric, MetricFit> = BTreeMap::new();
     let mut explanation: Vec<String> = Vec::new();
@@ -68,12 +82,12 @@ pub fn score_adequacy(
             continue;
         }
         let fact_score = fact.scores.get(metric);
-        let top_score = match metric {
-            ModelMetric::Elo => top_routable.elo,
-            ModelMetric::Eq => top_routable.eq,
+        let score_at_100 = match metric {
+            ModelMetric::Elo => scale.elo,
+            ModelMetric::Eq => scale.eq,
             ModelMetric::Speed => unreachable!("speed is not a quality gate"),
         };
-        let target = demand_bar(top_score, requirement, config.demand_exponent);
+        let target = demand_bar(score_at_100, requirement, config.demand_exponent);
         let fit = fit_ratio(fact_score, target);
         numerator += fit * requirement;
         denominator += requirement;
@@ -86,6 +100,9 @@ pub fn score_adequacy(
                 fit,
             },
         );
+        if !explain {
+            continue;
+        }
         let tail = if fit >= 1.0 {
             "clears".to_string()
         } else {
@@ -102,9 +119,9 @@ pub fn score_adequacy(
     }
 
     if denominator == 0.0 {
-        explanation.push(
-            "capability-only: no quality bar (differentiated by cost/speed objective)".to_string(),
-        );
+        explanation.extend(explain.then(|| {
+            "capability-only: no quality bar (differentiated by cost/speed objective)".to_string()
+        }));
         return AdequacyScore {
             adequacy: 1.0,
             raw_adequacy: 1.0,
@@ -118,10 +135,9 @@ pub fn score_adequacy(
     let mut adequacy = raw_adequacy;
     if fact.confidence == Confidence::Unknown {
         adequacy = (adequacy - UNKNOWN_FACT_CONFIDENCE_PENALTY).max(0.0);
-        explanation.push(format!(
-            "unknown-fact penalty −{:.2}",
-            UNKNOWN_FACT_CONFIDENCE_PENALTY
-        ));
+        explanation.extend(
+            explain.then(|| format!("unknown-fact penalty −{UNKNOWN_FACT_CONFIDENCE_PENALTY:.2}")),
+        );
     }
 
     AdequacyScore {

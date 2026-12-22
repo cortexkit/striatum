@@ -643,6 +643,7 @@ pub(super) fn catalog_fact(harness: &Harness, fact: &striatum_core::ModelFact) {
                 model_type: None,
                 model_kind: None,
                 mode_of: None,
+                named_only: false,
                 lineage: None,
             }],
             FusiformCatalogCursor {

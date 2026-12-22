@@ -1,10 +1,13 @@
 use cortexkit_role_routing::select::SelectAnswer;
+use striatum_core::billing::BillingRate;
 use striatum_core::package_ceiling::{
     BROCA_UNKNOWN_OUTPUT_FALLBACK_TOKENS, PACKAGE_OUTPUT_RESERVE_TOKENS,
 };
+use striatum_core::price_rates::{resolve_price_rates, PriceBilling, PriceRateRequest};
 use striatum_core::ModelFact;
 
 use super::{Budget, Estimate, Proposal};
+use crate::fusiform_catalog::PlaneCatalog;
 
 const MAX_NANOS: u64 = (1 << 53) - 1;
 
@@ -21,6 +24,25 @@ pub(super) fn is_explicitly_free(fact: &ModelFact) -> bool {
         && fact.cost_per_m_tok_out.is_none_or(|rate| rate == 0.0)
 }
 
+pub(super) fn attach_mode_rates(fact: &mut ModelFact, catalog: &PlaneCatalog, tier: &str) {
+    let Some(plane) = fact.billing_plane.as_mut().filter(|_| tier != "standard") else {
+        return;
+    };
+    let key = format!("{}/{}", plane.provider_id, fact.model_id);
+    let modes = catalog.mode_rates(&key, Some(&plane.auth_method), tier);
+    let suffix = format!(".mode.{tier}");
+    plane.rates.retain(|key, _| !key.ends_with(&suffix));
+    for (key, mut rate) in modes.iter().map(|(key, rate)| (key, rate.clone())) {
+        // Put aliases to dimensions of the same mode back in its namespace.
+        if let BillingRate::BilledAs { key } = &mut rate {
+            if modes.contains_key(key) {
+                key.push_str(&suffix);
+            }
+        }
+        plane.rates.insert(format!("{key}{suffix}"), rate);
+    }
+}
+
 fn nanos(dollars: f64) -> u64 {
     (dollars * 1_000_000_000.0)
         .ceil()
@@ -31,32 +53,64 @@ impl Budget {
     /// `now_ms` is the admission instant. A provider that charges a multiple
     /// of its base rates during peak hours is held at that multiple: the
     /// catalog rates and a linked selection's price are both base prices.
-    pub(super) fn estimate(
+    pub(super) fn estimate<'a>(
         &self,
-        proposal: &Proposal,
+        proposal: &'a Proposal,
         store: &striatum_store::SqliteRouteStateStore,
         now_ms: u64,
-    ) -> Estimate {
+    ) -> Result<Estimate, &'a str> {
         let multiplier = proposal
             .time_windows
             .multiplier_at(i64::try_from(now_ms).unwrap_or(i64::MAX))
             .unwrap_or(1.0);
-        if let Some(price) = proposal
-            .select_id
-            .as_ref()
-            .and_then(|id| store.v1_selection_json(id).ok().flatten())
-            .and_then(|bytes| serde_json::from_str::<SelectAnswer>(&bytes).ok())
-            .and_then(|answer| answer.price)
-            .and_then(|price| price.estimated_task_usd)
-            .and_then(|cost| cost.as_f64())
-        {
-            return Estimate {
-                rule: "linked_select_price",
-                nanos: nanos(price * multiplier),
-            };
+        let tier = proposal
+            .chosen_tier
+            .as_deref()
+            .filter(|tier| *tier != "standard");
+        if tier.is_none() {
+            if let Some(price) = proposal
+                .select_id
+                .as_ref()
+                .and_then(|id| store.v1_selection_json(id).ok().flatten())
+                .and_then(|bytes| serde_json::from_str::<SelectAnswer>(&bytes).ok())
+                .and_then(|answer| answer.price)
+                .and_then(|price| price.estimated_task_usd)
+                .and_then(|cost| cost.as_f64())
+            {
+                return Ok(Estimate {
+                    rule: "linked_select_price",
+                    nanos: nanos(price * multiplier),
+                });
+            }
         }
 
         let fact = proposal.fact.as_ref();
+        let published = |tier| {
+            let fact = fact.filter(|fact| fact.billing_plane.is_some())?;
+            resolve_price_rates(
+                fact,
+                PriceBilling::default(),
+                PriceRateRequest {
+                    service_tier: Some(tier),
+                    input_tokens: Some(proposal.input_tokens),
+                    ..Default::default()
+                },
+            )
+        };
+        // Flex and Spot need their own quote, but reserve Standard until the
+        // provider confirms the level served. A linked task price may already
+        // include the discount, so base tiered holds on catalog rates.
+        let rates = match tier {
+            Some(tier) => {
+                let chosen = published(tier).ok_or(tier)?;
+                Some(if matches!(tier, "flex" | "spot") {
+                    published("standard").ok_or("standard")?
+                } else {
+                    chosen
+                })
+            }
+            None => None,
+        };
         let (output, rule) = match fact.and_then(|fact| {
             crate::task_profile_refresh::cache()
                 .snapshot()
@@ -78,6 +132,13 @@ impl Budget {
                 (reserve as f64, "catalog_rate_with_output_reserve")
             }
         };
+        if let Some(rates) = rates {
+            let cost = rates.input * proposal.input_tokens as f64 + rates.output * output;
+            return Ok(Estimate {
+                rule,
+                nanos: nanos(cost * multiplier / 1_000_000.0),
+            });
+        }
         let plane = fact.and_then(|fact| fact.billing_plane.as_ref());
         let input_rate = plane.and_then(|plane| plane.rate("rate.input"));
         let output_rate = plane.and_then(|plane| plane.rate("rate.output"));
@@ -105,13 +166,13 @@ impl Budget {
         }
         let cost = input_rate.or(highest_rate).unwrap_or_default() * proposal.input_tokens as f64
             + output_rate.or(highest_rate).unwrap_or_default() * output;
-        Estimate {
+        Ok(Estimate {
             rule: match (input_rate, output_rate, highest_rate) {
                 (Some(_), Some(_), _) => rule,
                 (_, _, Some(_)) => "fallback_catalog_rate",
                 _ => "unpriced_minimum",
             },
             nanos: nanos(cost * multiplier / 1_000_000.0),
-        }
+        })
     }
 }

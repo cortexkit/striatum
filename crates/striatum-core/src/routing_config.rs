@@ -3,7 +3,8 @@
 //! Capability facts use an open Elo scale. A request maps its 0..100 demand
 //! against the strongest route it could receive before transient quota state is
 //! considered, so exclusions and availability define the request's frontier but
-//! quota pressure cannot silently rescale it.
+//! quota pressure cannot silently rescale it. The operator can hold the Elo
+//! axis at a fixed score below that frontier (`quality_at_100`).
 
 use crate::model_facts::ModelScores;
 
@@ -112,9 +113,17 @@ impl OverqualificationConfig {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct RoutingConfig {
     pub demand_exponent: f64,
+    /// The Elo score that difficulty 100 stands for. `None` follows the
+    /// strongest route the request could receive. See [`QualityScale`].
+    pub quality_at_100: Option<f64>,
     pub overqualification: OverqualificationConfig,
     /// Whether automatic selection may use a route below the adequacy floor.
     pub allow_best_effort: bool,
+    /// Whether this attempt serves a choice that names its models, such as a
+    /// pin. Only then may admission use a model the catalog marks as an
+    /// interruptible or regional variant. Off by default, so an automatic
+    /// choice can't pick one by accident.
+    pub admit_named_only: bool,
 }
 
 impl Default for RoutingConfig {
@@ -125,8 +134,10 @@ impl Default for RoutingConfig {
 
 pub const DEFAULT_ROUTING_CONFIG: RoutingConfig = RoutingConfig {
     demand_exponent: DEFAULT_DEMAND_EXPONENT,
+    quality_at_100: None,
     overqualification: DEFAULT_OVERQUALIFICATION,
     allow_best_effort: true,
+    admit_named_only: false,
 };
 
 /// The default configuration with the over-qualification term switched off, for
@@ -137,7 +148,9 @@ pub const DEFAULT_ROUTING_CONFIG: RoutingConfig = RoutingConfig {
 #[cfg(test)]
 pub(crate) const ROUTING_CONFIG_WITHOUT_OVERQUALIFICATION: RoutingConfig = RoutingConfig {
     demand_exponent: DEFAULT_DEMAND_EXPONENT,
+    quality_at_100: None,
     allow_best_effort: true,
+    admit_named_only: false,
     overqualification: OverqualificationConfig {
         mode: OverqualificationMode::Additive,
         threshold: DEFAULT_OVERQUALIFICATION_THRESHOLD,
@@ -148,6 +161,8 @@ pub(crate) const ROUTING_CONFIG_WITHOUT_OVERQUALIFICATION: RoutingConfig = Routi
 
 /// The strongest quality scores among routes that pass request-specific static
 /// admission. Transient quota and cooldown state is deliberately excluded.
+/// This reports a fact about the routes. Bars and surpluses are measured
+/// against [`QualityScale`], which a setting can hold below these scores.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct TopRoutableScores {
     pub elo: f64,
@@ -161,22 +176,73 @@ impl TopRoutableScores {
     }
 }
 
+/// The scores that a demand of 100 stands for on each quality axis. Every bar,
+/// panel floor and over-qualification surplus of one request uses this one
+/// value, so they cannot disagree about how hard a demand is.
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize)]
+pub struct QualityScale {
+    pub elo: f64,
+    pub eq: f64,
+}
+
+impl QualityScale {
+    /// Follow the strongest scores, except that a configured `quality_at_100`
+    /// holds the Elo axis at that score, so a stronger model joining the
+    /// catalog doesn't make every existing demand harder. The setting never
+    /// raises the scale above the strongest route: no route could then clear a
+    /// demand of 100. A value that isn't a positive finite number is ignored,
+    /// because it would lower every bar to nothing.
+    pub fn for_request(strongest: TopRoutableScores, config: &RoutingConfig) -> Self {
+        let elo = config
+            .quality_at_100
+            .filter(|score| score.is_finite() && *score > 0.0)
+            .map_or(strongest.elo, |score| score.min(strongest.elo));
+        Self {
+            elo,
+            eq: strongest.eq,
+        }
+    }
+}
+
+/// The scale and curve behind a decision's bars, stored in its score record
+/// when `quality_at_100` is set. The strongest candidate no longer implies the
+/// scale then, so without this record the bar could not be worked out:
+/// `scale * (demand / 100) ^ demandExponent`.
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QualityScaleRecord {
+    #[serde(flatten)]
+    pub scale: QualityScale,
+    pub demand_exponent: f64,
+}
+
+impl QualityScaleRecord {
+    /// `None` without the setting, which keeps those records unchanged.
+    pub fn for_config(scale: QualityScale, config: &RoutingConfig) -> Option<Self> {
+        config.quality_at_100.map(|_| Self {
+            scale,
+            demand_exponent: config.demand_exponent,
+        })
+    }
+}
+
 /// Convert caller demand into an absolute bar on an open score scale.
-pub fn demand_bar(top_routable_score: f64, demand: f64, demand_exponent: f64) -> f64 {
-    if demand <= 0.0 || top_routable_score <= 0.0 {
+/// `score_at_100` is the axis's value in the request's [`QualityScale`].
+pub fn demand_bar(score_at_100: f64, demand: f64, demand_exponent: f64) -> f64 {
+    if demand <= 0.0 || score_at_100 <= 0.0 {
         return 0.0;
     }
-    top_routable_score * (demand.clamp(0.0, 100.0) / 100.0).powf(demand_exponent)
+    score_at_100 * (demand.clamp(0.0, 100.0) / 100.0).powf(demand_exponent)
 }
 
 /// The inverse of [`demand_bar`]: the demand (0..100) whose bar equals `score`
-/// against the same request frontier. A route at the frontier maps to 100.
-pub fn demand_for_score(top_routable_score: f64, score: f64, demand_exponent: f64) -> f64 {
-    if top_routable_score <= 0.0 || score <= 0.0 || demand_exponent <= 0.0 {
+/// on the same scale. A route at or above `score_at_100` maps to 100.
+pub fn demand_for_score(score_at_100: f64, score: f64, demand_exponent: f64) -> f64 {
+    if score_at_100 <= 0.0 || score <= 0.0 || demand_exponent <= 0.0 {
         return 0.0;
     }
     100.0
-        * (score / top_routable_score)
+        * (score / score_at_100)
             .clamp(0.0, 1.0)
             .powf(1.0 / demand_exponent)
 }
