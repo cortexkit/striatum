@@ -575,6 +575,49 @@ async fn a_plan_out_of_quota_is_shown_and_passed_over() {
 }
 
 #[tokio::test]
+async fn a_key_that_a_subscription_covers_is_a_plan() {
+    let (harness, _) = opened(|_| {}).await;
+    {
+        let credentials = harness.credentials();
+        let mut credentials = credentials.lock().unwrap();
+        let mut rows = credentials.listed_credentials().to_vec();
+        for row in &mut rows {
+            if row.provider_ids.iter().any(|provider| provider == PAID) {
+                assert_eq!(row.auth_method.as_deref(), Some("apikey"));
+                row.charge_basis = cortexkit_claustrum_client::ChargeBasis::SubscriptionIncluded;
+            }
+        }
+        let (_, at) = credentials.listing_version().unwrap();
+        credentials.apply_listing(
+            &cortexkit_claustrum_client::ScopedCredentialListing {
+                view: "covered".into(),
+                credentials: rows,
+                ..Default::default()
+            },
+            at,
+        );
+    }
+    let page = page(&harness).await;
+    let plan = find(&page["plans"], PAID);
+    assert_eq!(plan["billing"], "subscription");
+    assert_eq!(plan["paid_automatic"], Value::Null);
+    // Selection bills the same way.
+    let (_, reply) = direct(&harness)
+        .await
+        .call("route.what_if", &json!({"consumer": SUMMARY, "iqs": [0]}))
+        .await;
+    let billed: Vec<_> = reply["result"]["results"][0]["adequate"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|route| route["route"].as_str().unwrap().starts_with(PAID))
+        .map(|route| &route["billing"])
+        .collect();
+    assert!(!billed.is_empty(), "{reply}");
+    assert!(billed.iter().all(|billing| **billing == plan["billing"]));
+}
+
+#[tokio::test]
 async fn a_cell_says_which_rule_decides_it_and_agrees_with_the_picks() {
     const BUILD: &str = "example_group.build";
     let (harness, _) = opened(|config| {

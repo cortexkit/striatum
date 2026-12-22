@@ -235,9 +235,12 @@ pub(super) async fn simulate(
     let mut catalog = page_catalog(deps.broca_credentials).await;
     let answer = if catalog.state == PageState::Ready {
         check_listing(deps)?;
-        let accounts = Sweep::capture(deps.store)
-            .map_err(store_refusal)?
-            .sharing_answers();
+        let mut accounts = Sweep::capture(deps.store).map_err(store_refusal)?;
+        // The seats of a panel ask the same about each account. The previews of
+        // one job never do, because each assumes other plans to be used up.
+        if request.class.is_some() {
+            accounts = accounts.sharing_answers();
+        }
         // Keep the preview's large future off the dispatcher's stack.
         Box::pin(Simulation::new(&request, draft.config(), accounts, caller, deps)?.run()).await?
     } else {

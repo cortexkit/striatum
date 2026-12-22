@@ -190,11 +190,12 @@ impl AnswerInputs {
     }
 }
 
-/// Lets a test show that a member of the key is needed: a run that leaves it
-/// out gives one context another's answer.
+/// Lets a test show that members of the key are needed: a run that leaves them
+/// out, as a list with commas, gives one context another's answer.
 #[cfg(test)]
 fn left_out(member: &str) -> bool {
-    std::env::var("STRIATUM_SHARED_ANSWERS_WITHOUT").is_ok_and(|name| name == member)
+    std::env::var("STRIATUM_SHARED_ANSWERS_WITHOUT")
+        .is_ok_and(|names| names.split(',').any(|name| name == member))
 }
 #[cfg(not(test))]
 fn left_out(_member: &str) -> bool {
