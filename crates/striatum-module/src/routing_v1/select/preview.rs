@@ -174,7 +174,7 @@ impl Prepared {
 
     /// Whether an automatic selection would have picked some route if account
     /// blocks had not removed it. Most blocked routes differ only in name, so
-    /// one of each kind stands for the rest.
+    /// one route stands for all that would be scored the same.
     pub(super) fn any_blocked_serves(&self, selection: &Selection<'_>) -> bool {
         let scoring = self.automatic(selection);
         let blocked = self.blocked.get_or_init(|| {

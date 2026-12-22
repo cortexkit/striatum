@@ -483,7 +483,7 @@ pub(crate) fn listing_not_ready(params: &serde_json::Value) -> crate::account_se
     )
 }
 
-/// Admission's answer while routing has not loaded one of its own inputs.
+/// The answer to an account request while routing has not loaded one of its own inputs.
 pub(crate) fn not_loaded(
     params: &serde_json::Value,
     message: &str,

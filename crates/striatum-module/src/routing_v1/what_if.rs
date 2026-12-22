@@ -338,8 +338,9 @@ pub(super) async fn what_if_with_profile_lookup(
             .excluded
             .into_iter()
             .map(|rejected| {
-                // No setting causes or lifts the catalog's variant mark. Only a
-                // rule that also refuses pins is worth naming instead of it.
+                // The catalog marked this model as an interruptible or regional
+                // variant, and no setting causes or lifts that. Only a rule
+                // that also refuses pins is worth naming instead of it.
                 let named_only = rejected.is_named_only();
                 let refusal = operator.route_policy_refusal_with_pin_and_setting(
                     &params.consumer,

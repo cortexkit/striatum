@@ -140,7 +140,7 @@ pub(super) fn refused_pin_reason(refusal: &Refusal) -> String {
         .map_or_else(|| refusal.code.as_str().to_owned(), str::to_owned)
 }
 
-/// Why a scorer failure leaves a request without a route, in the contract's terms.
+/// The `routing/v1` reason for a scorer failure that leaves a request without a route.
 pub(super) fn no_route_reason(no_route: &NoRouteError) -> NoRouteReason {
     match no_route.reason {
         RouteFailureReason::ConcurrencyFull => NoRouteReason::ConcurrencyFull,

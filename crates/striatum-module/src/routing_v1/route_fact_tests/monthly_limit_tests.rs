@@ -266,8 +266,8 @@ async fn a_used_up_month_outlives_five_hour_and_weekly_headroom() {
     }
 }
 
-/// The settings page's task preview reads the same block, and assuming the plan
-/// out of quota adds nothing to it.
+/// The settings page's task preview reads the same block. Its picks stay the
+/// same when the plan is assumed to be out of quota as well.
 #[tokio::test]
 async fn a_task_preview_moves_off_a_plan_with_a_used_up_month() {
     use super::super::task_preview::{DemandPoint, Readiness};

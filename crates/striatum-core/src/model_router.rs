@@ -1226,9 +1226,9 @@ pub(crate) fn wall_rejection(
         });
     }
     // A wall rejection names the deadline it was compared against. Without it a
-    // ledger row reading `quota_exhausted` cannot be told apart from a stale stored
-    // wall, a live overlay wall, or a clock in the wrong unit, and the operator's
-    // own quota view showing free capacity has nothing to argue with.
+    // recorded decision reading `quota_exhausted` could come from a stale stored
+    // wall, from a current usage reading, or from a clock in the wrong unit, and
+    // nothing explains why the usage page still shows free capacity.
     if let Some(until) = runtime.cooldown_until.filter(|until| *until > now) {
         return Some(RejectedRoute {
             route_key: route.route_key.clone(),
@@ -3418,10 +3418,11 @@ pub(crate) fn rank_shortlist(
     let mut guarded = None;
     // Fit guard. Cost is compared before adequacy, so once the term pushes a
     // route out of the effectively-free bucket a cheaper route that only just
-    // clears the adequacy floor beats one that fits exactly: an iq 55 / eq 40
-    // mason went from opus (fit 1.00) to a luna whose eq fit is below one. The
-    // term may move a decision only to a route that fits at least as well as
-    // the term-free winner; otherwise the term-free winner stands.
+    // clears the adequacy floor beats one that fits exactly. A job then moved
+    // from a model with full fit to a cheaper one that is weaker on one of its
+    // two demands (iq and eq). The term may move a decision only to a route
+    // that fits at least as well as the term-free winner; otherwise the
+    // term-free winner stands.
     let with_winner = first(&chosen);
     // No candidate fits better than the best fit, so then the guard can't act.
     let could_fit_better = candidates
