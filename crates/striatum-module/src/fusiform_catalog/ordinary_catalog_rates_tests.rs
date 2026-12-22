@@ -8,7 +8,7 @@ const GOLDEN: &[u8] = include_bytes!("../../fixtures/fusiform-74103148/served-pa
 fn ordinary_catalog_rate_golden_decodes_every_catalog_get_exchange() {
     assert_eq!(
         format!("{:x}", Sha256::digest(GOLDEN)),
-        "8a1946a9d273bb6aabb0999894aa4aa4402011d8db42334e04a0502c498de406"
+        "6c528dfd5fc09aab94eadabd443e4cd41b700c4b1640cd0be813d1f3ae05b1a3"
     );
     let cases: BTreeMap<String, Case<'_>> = serde_json::from_slice(GOLDEN).unwrap();
     let mut checked = 0;

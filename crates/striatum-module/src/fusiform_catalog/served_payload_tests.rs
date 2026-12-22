@@ -167,7 +167,7 @@ fn check_golden(golden: &[u8], methods: &[&str]) -> BTreeMap<String, usize> {
 fn producer_served_payloads_reader_matrix() {
     assert_eq!(
         format!("{:x}", Sha256::digest(GOLDEN)),
-        "cdb5589a6d054ff5a0e1887dcaa7f78025f0b96ab0903f7eb0a74d6404eb2ce9"
+        "0b7e517604cd3974395ad1c3cd11cae5aba02dd2fdac46886479cc4f245a9600"
     );
     assert_eq!(
         check_golden(GOLDEN, &["catalog.get", "catalog.status", "quality.grades"]),
@@ -184,7 +184,7 @@ fn producer_served_payloads_reader_matrix() {
 fn antigravity_golden_catalog_get_reader_matrix() {
     assert_eq!(
         format!("{:x}", Sha256::digest(ANTIGRAVITY_GOLDEN)),
-        "e1d000b295b29ed53db4effb134586d0391624eba9ee39891378e0fc316a1ac6"
+        "864f7f7b4875df644cc02e61d15b8dd25ab9c10423cc8812b6488d14d06b97be"
     );
     assert_eq!(
         check_golden(ANTIGRAVITY_GOLDEN, &["catalog.get"]),
@@ -196,7 +196,7 @@ fn antigravity_golden_catalog_get_reader_matrix() {
 fn store_only_golden_reader_matrix() {
     assert_eq!(
         format!("{:x}", Sha256::digest(STORE_ONLY_GOLDEN)),
-        "5a3891ad5d2f881c70739be8ad6c93eb2dd6306f045337e3c5ae990964f0acee"
+        "c13863c1aed7311f774b4aff1a9ac24072ab31fa56a75ac74b529f8fe60236db"
     );
     assert_eq!(
         check_golden(
@@ -216,7 +216,7 @@ fn store_only_golden_reader_matrix() {
 fn context_override_golden_catalog_get_reader_matrix() {
     assert_eq!(
         format!("{:x}", Sha256::digest(CONTEXT_OVERRIDE_GOLDEN)),
-        "8d445d1f77034a7c91507c0724ad00cadea3e7fdba2f6855879e8b0b22079df7"
+        "1d02152e3a81f12eda878df5098dbd332250c004b51a1d03a76b7e47caabde5a"
     );
     assert_eq!(
         check_golden(CONTEXT_OVERRIDE_GOLDEN, &["catalog.get"]),
@@ -229,7 +229,7 @@ fn media_wave_golden_reader_matrix() {
     let golden = super::super::media_wave_tests::GOLDEN;
     assert_eq!(
         format!("{:x}", Sha256::digest(golden)),
-        "76b0174e146d5d07272bfadd1d1921787f24ee39431071885a537bd42fde12dc"
+        "2618f34f16463013a6b3fe61168dbb40d3e01cce781d2209f7e9a8f36add0f42"
     );
     assert_eq!(
         check_golden(golden, &["catalog.get", "catalog.status", "quality.grades"]),
@@ -247,7 +247,7 @@ fn media_batch2_golden_reader_matrix() {
     let golden = super::super::media_batch2_tests::AFTER;
     assert_eq!(
         format!("{:x}", Sha256::digest(golden)),
-        "43d35cc481fd1109c9b8bf8cd0f784fdf1cccf8b7e7bfd8d341e0f6cef3ff405"
+        "e4fce108365b7cb24e0275448d0ff4c7fe1f33a60663e869f5ead024a6b2ac19"
     );
     assert_eq!(
         check_golden(golden, &["catalog.get", "catalog.status", "quality.grades"]),
@@ -264,7 +264,7 @@ fn media_batch2_golden_reader_matrix() {
 fn gemini_live_golden_reader_matrix() {
     assert_eq!(
         format!("{:x}", Sha256::digest(GEMINI_LIVE_GOLDEN)),
-        "d0b68eaa0e319208c1e18e1765a40ac77e96f9d4809e338303d3ccae5bc5c364"
+        "6a6583f11406d9a861aa8154b96e07920e10afc7f59f7a53c335704c0bd2cf1f"
     );
     assert_eq!(
         check_golden(
@@ -284,7 +284,7 @@ fn gemini_live_golden_reader_matrix() {
 fn standby_rate_golden_reader_matrix() {
     assert_eq!(
         format!("{:x}", Sha256::digest(STANDBY_GOLDEN)),
-        "15386edd413c8e05845a53d4f873c09325390f983d41a032e69cbbdd2f99814f"
+        "d02de7013d5c1828823ff7a1bc17b4bfab8eafed6655dd86db35f3976e93c77f"
     );
     assert_eq!(
         check_golden(
@@ -304,7 +304,7 @@ fn standby_rate_golden_reader_matrix() {
 fn time_window_golden_reader_matrix() {
     assert_eq!(
         format!("{:x}", Sha256::digest(TIME_WINDOW_GOLDEN)),
-        "ec73d1e922520f4570c2495880a30218aff108b43b209df4b0adbf806c4bfcbc"
+        "7dd085efe69f1a58c618b02128e025292ad455b09cc8ee88d9b73f093c25bbe0"
     );
     assert_eq!(
         check_golden(

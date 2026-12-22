@@ -5,6 +5,12 @@ producer checkout. Source: the agent runtime's repository at commit
 `3de63a65ddde07b09128808f24d0f8a54da60072`. The root `test-vectors/route-*`
 folders are routing-produced samples; these are frozen consumer inputs.
 
+One kind of text differs from the source: on 22 Dec 2026 the evidence texts of
+`plan.prices` rows were replaced by Fusiform's shorter wording in every copy of
+its samples, with Fusiform's own script. The old wording described measured use
+of real accounts. Values, dates, keys and formatting are unchanged, and the
+checksums here are those of the shortened files.
+
 | Source path | SHA-256 |
 | --- | --- |
 | `test-vectors/select-panel-wire.json` | `9d4e7e7b2ed4df9a762894e1adbe784eba322509ee6163edac3b9c9c3b971326` |
@@ -163,7 +169,7 @@ the approved-values ranking test loads these bytes through the real reader.
 The earlier `served-payloads.json` capture has one explicit consumer fixture
 port: `catalog.get — operator transcription grade` renames `quality.grade` to
 `quality.grade.transcription`, preserving `87.500` and every other byte. The new
-digest is `1ad59d65a4d7306f9462fc5f849c97bdc54cb58d902450f988787d56aa2bf4d1`.
+digest is `f1db41fcacab26fba926e7ddc98822336dd07cde1cda9c01dae29ef192558723`.
 `catalog_fixture_port_changes_only_the_media_grade_key` reverses that rename and
 checks the original capture's digest, proving that no other fields changed.
 
@@ -280,7 +286,7 @@ also exercises a copy of the exhaustion body without the two reset members.
 
 | Imported path | Source | SHA-256 |
 | --- | --- | --- |
-| `served-payloads-710f929f.json` | Fusiform `710f929f`, `crates/fusiform-module/fixtures/served-payloads.json` | `cdb5589a6d054ff5a0e1887dcaa7f78025f0b96ab0903f7eb0a74d6404eb2ce9` |
+| `served-payloads-710f929f.json` | Fusiform `710f929f`, `crates/fusiform-module/fixtures/served-payloads.json` | `0b7e517604cd3974395ad1c3cd11cae5aba02dd2fdac46886479cc4f245a9600` |
 
 ## Fusiform combined context-band and mode rates
 
@@ -304,19 +310,19 @@ the recorded replies are unchanged.
 
 | Imported path | Source | SHA-256 |
 | --- | --- | --- |
-| `served-payloads-dd928ca5.json` | Fusiform commit `dd928ca5`, supplied served-payload golden | `e1d000b295b29ed53db4effb134586d0391624eba9ee39891378e0fc316a1ac6` |
+| `served-payloads-dd928ca5.json` | Fusiform commit `dd928ca5`, supplied served-payload golden | `864f7f7b4875df644cc02e61d15b8dd25ab9c10423cc8812b6488d14d06b97be` |
 
 ## Fusiform store-only reader check
 
 | Imported path | Source | SHA-256 |
 | --- | --- | --- |
-| `served-payloads-c478bb11.json` | Fusiform `c478bb11`, branch `train/store-only`, supplied served-payload golden | `5a3891ad5d2f881c70739be8ad6c93eb2dd6306f045337e3c5ae990964f0acee` |
+| `served-payloads-c478bb11.json` | Fusiform `c478bb11`, branch `train/store-only`, supplied served-payload golden | `c13863c1aed7311f774b4aff1a9ac24072ab31fa56a75ac74b529f8fe60236db` |
 
 ## Fusiform context-window overrides
 
 | Imported path | Source | SHA-256 |
 | --- | --- | --- |
-| `served-payloads-6f4418dc.json` | Fusiform `6f4418dc`, supplied `served-payloads.json` golden | `8d445d1f77034a7c91507c0724ad00cadea3e7fdba2f6855879e8b0b22079df7` |
+| `served-payloads-6f4418dc.json` | Fusiform `6f4418dc`, supplied `served-payloads.json` golden | `1d02152e3a81f12eda878df5098dbd332250c004b51a1d03a76b7e47caabde5a` |
 
 The capture includes the GPT-5.6 Luna ChatGPT context override (872,000) and
 the Antigravity Gemini 4 Neon alias override (524,288), but no 500,000 context
@@ -326,7 +332,7 @@ reply.
 
 | Imported path | Source | SHA-256 |
 | --- | --- | --- |
-| `served-payloads-813d6a59.json` | Fusiform `813d6a59`, `crates/fusiform-module/fixtures/served-payloads.json` | `15386edd413c8e05845a53d4f873c09325390f983d41a032e69cbbdd2f99814f` |
+| `served-payloads-813d6a59.json` | Fusiform `813d6a59`, `crates/fusiform-module/fixtures/served-payloads.json` | `d02de7013d5c1828823ff7a1bc17b4bfab8eafed6655dd86db35f3976e93c77f` |
 
 The capture adds `rate.standby.per_second` on `openai/gpt-live-1.2` (a live
 session's price while inference is paused) and refreshes the models.dev seed.
@@ -339,7 +345,7 @@ routing doesn't price, unchanged.
 
 | Imported path | Source | SHA-256 |
 | --- | --- | --- |
-| `served-payloads-62368b98.json` | Fusiform `62368b98` (protocol 0.107.0), supplied `served-payloads.json` golden | `ec73d1e922520f4570c2495880a30218aff108b43b209df4b0adbf806c4bfcbc` |
+| `served-payloads-62368b98.json` | Fusiform `62368b98` (protocol 0.107.0), supplied `served-payloads.json` golden | `7dd085efe69f1a58c618b02128e025292ad455b09cc8ee88d9b73f093c25bbe0` |
 
 The capture adds `rate.<role>.window.peak` prices beside the base rates on the
 DeepSeek and Ollama Cloud DeepSeek rows, a top-level `time_windows` list of
@@ -382,7 +388,7 @@ than a single catalog snapshot.
 | `fusiform-media-wave1/fal-kling-video-v3-pro-text-to-video.json` | `9a9fe918e90f00277b30f912f473fecc0dc8970561b1170b4f99eea737561713` |
 | `fusiform-media-wave1/fal-minimax-speech-02-hd.json` | `c4b52ffb341ab2a5215bf7588e240c15b13e14ef0b229629e86fcc8cda6c7399` |
 | `fusiform-media-wave1/replicate-wan-2.2-t2v-fast.json` | `d82e18732b31fced18fc15d178566e86fa2b832b4a8a26ddf751519a52611b8b` |
-| `fusiform-media-wave1/served-payloads-d274be5a.json` | `76b0174e146d5d07272bfadd1d1921787f24ee39431071885a537bd42fde12dc` |
+| `fusiform-media-wave1/served-payloads-d274be5a.json` | `2618f34f16463013a6b3fe61168dbb40d3e01cce781d2209f7e9a8f36add0f42` |
 
 ## Fusiform media batch 2
 
@@ -393,7 +399,7 @@ individual replies were verified against `SHA256SUMS`.
 | Imported path | SHA-256 |
 | --- | --- |
 | `fusiform-media-batch2/SHA256SUMS` | `63496bd97eb6ea41598c7d84fa9bf402f960945a10a1664735cb4591fb5a9c05` |
-| `fusiform-media-batch2/served-payloads-c2d5806f.json` | `43d35cc481fd1109c9b8bf8cd0f784fdf1cccf8b7e7bfd8d341e0f6cef3ff405` |
+| `fusiform-media-batch2/served-payloads-c2d5806f.json` | `e4fce108365b7cb24e0275448d0ff4c7fe1f33a60663e869f5ead024a6b2ac19` |
 
 The paired tests compare media selection, service tiers, and the head picker
 using the wave-1 and batch-2 served goldens. In both captures, the GPT-6 Luna
@@ -405,7 +411,7 @@ and vary only `wire.api` on it. The recorded files are not changed.
 
 | Imported path | Source | SHA-256 |
 | --- | --- | --- |
-| `served-payloads-a09bc6cf.json` | Fusiform `a09bc6cf` on master, `crates/fusiform-module/fixtures/served-payloads.json` | `d0b68eaa0e319208c1e18e1765a40ac77e96f9d4809e338303d3ccae5bc5c364` |
+| `served-payloads-a09bc6cf.json` | Fusiform `a09bc6cf` on master, `crates/fusiform-module/fixtures/served-payloads.json` | `6a6583f11406d9a861aa8154b96e07920e10afc7f59f7a53c335704c0bd2cf1f` |
 
 The supplied golden is unchanged. The reader tests compare it with the earlier
 [`c2d5806f` capture](fusiform-media-batch2/served-payloads-c2d5806f.json). The
@@ -418,7 +424,7 @@ Source: `crates/fusiform-module/fixtures/served-payloads.json` in Fusiform.
 
 | Imported path | Source commit | SHA-256 |
 | --- | --- | --- |
-| `fusiform-74103148/served-payloads.json` | `74103148` | `8a1946a9d273bb6aabb0999894aa4aa4402011d8db42334e04a0502c498de406` |
+| `fusiform-74103148/served-payloads.json` | `74103148` | `6c528dfd5fc09aab94eadabd443e4cd41b700c4b1640cd0be813d1f3ae05b1a3` |
 | `fusiform-74103148/served-payloads.parent.json` | `4ee92cb0` (two-case extract) | `a60bb5a2e05beeecc7ae9314e17437f71f155ce3d0c237cc8f2a91cd7ae6872d` |
 
 The full capture is byte-for-byte unchanged. The parent extract keeps the
@@ -675,7 +681,7 @@ supplied from commit `64bce392`. The source SHA-256 was verified as
 The case bytes are unchanged; only the enclosing object and trailing separator
 were adjusted to include just `Pro 200 Sol Ultrafast`, `before model speed tiers`,
 `current model speed tiers`, and `every curated row`. The extract's SHA-256 is
-`5107eef6ae97614c557be8ea65bd99fa55af12584b3bbddcc841f8cc98af0b59`.
+`16f6b7fa22e641340a766142aba31e18218aa58eb1ccc87828da493782255882`.
 
 ## Fusiform plan-names reader check
 
@@ -688,8 +694,8 @@ both members). Source:
 
 | Imported path | SHA-256 |
 | --- | --- |
-| `plan-names-v1/all-providers.json` | `6c31b37a15d7e2bff4be40449ee494f305d7b75d7ece4f474b45bb76c790be88` |
-| `plan-names-v1/anthropic.json` | `c66fbb9d26739f31e773fec6172be4d08a3e7e1bdec3392d47ebcf3f63c7fd4b` |
+| `plan-names-v1/all-providers.json` | `340791dff7bf898670b089fbce7e70601a7ef26ad9b360b9b0e7445d73f3e007` |
+| `plan-names-v1/anthropic.json` | `6167ec2685389604f48da56c7fbe98f29489e32a885d6ebc45cc72bd4fa96f7b` |
 
 ## Fusiform charge-basis reader check
 
@@ -709,10 +715,10 @@ entries' `until_ms`). Source:
 
 | Imported path | SHA-256 |
 | --- | --- |
-| `fusiform-charge-basis-0f7c2103/current.json` | `edf29af799a5f1ed144370bc44ab131d92af6dcd98ce0144731b553ad0137074` |
-| `fusiform-charge-basis-0f7c2103/before-entries.json` | `45ae15e18867db6f2d0e2f3413a3ddea4878654c6a49c46becdf9b247ebd6e1e` |
-| `fusiform-charge-basis-0f7c2103/synthetic-at-transition.json` | `cbd85da02225134017531b32c93a3a01a481604703e342f9c7398a77f988945a` |
-| `fusiform-charge-basis-0f7c2103/synthetic-before-transition.json` | `35bb77f900501aeff7b983c792ebbac06c543f24a767f492c8bb311c0d633594` |
+| `fusiform-charge-basis-0f7c2103/current.json` | `8052a3eba1f43cab1b36e4c745452faf0a07b68418b62f84ecc622c20f2fd8bd` |
+| `fusiform-charge-basis-0f7c2103/before-entries.json` | `7263f6b0d805504184f65ab9e2ec553f48024c4a7f5cfcc196c4073f69eb0cc1` |
+| `fusiform-charge-basis-0f7c2103/synthetic-at-transition.json` | `82e068403d04665cd7013496317d242950eba1206b56a81fb5a754765f40a791` |
+| `fusiform-charge-basis-0f7c2103/synthetic-before-transition.json` | `59962cfa9f662a902d1564432466254063607241a15057f8e91ada5d3b5cfff3` |
 
 ## Fusiform document-budget reader check
 

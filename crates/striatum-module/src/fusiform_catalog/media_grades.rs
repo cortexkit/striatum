@@ -353,10 +353,11 @@ mod tests {
             "\"quality.grade\": 87.500",
         );
         // Reversing the key rename restores every byte, including numeric
-        // spelling, in the original producer capture.
+        // spelling, of the producer's capture with its shortened evidence
+        // texts (see fixtures/IMPORTED.md).
         assert_eq!(
             format!("{:x}", Sha256::digest(original.as_bytes())),
-            "afeac184c2481f67afe3c7dee03b5a96c069cfa86ffd7fb037f9674c5de4aa46"
+            "f0233310c6ab15ee0d6aab66f49064bc7071c43871c18fe5036462ac62266830"
         );
     }
 

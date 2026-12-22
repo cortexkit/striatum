@@ -1739,7 +1739,7 @@ fn producer_real_served_payload_fixture_decodes_and_is_digest_pinned() {
     );
     assert_eq!(
         digest,
-        "1ad59d65a4d7306f9462fc5f849c97bdc54cb58d902450f988787d56aa2bf4d1"
+        "f1db41fcacab26fba926e7ddc98822336dd07cde1cda9c01dae29ef192558723"
     );
     let snapshot = decode_catalog_get(&get_reply("catalog.get — one model, current")).unwrap();
     assert_eq!(snapshot.cursor.catalog_version, 0);

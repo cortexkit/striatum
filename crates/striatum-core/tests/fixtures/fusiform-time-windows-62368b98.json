@@ -1,5 +1,5 @@
 {
-  "source": "Fusiform 62368b98 fixtures/served-payloads.json (sha256 ec73d1e922520f4570c2495880a30218aff108b43b209df4b0adbf806c4bfcbc): the request arguments and top-level time_windows of every 'catalog.get — time windows' case, copied verbatim; null where the reply served no time_windows.",
+  "source": "Fusiform 62368b98 fixtures/served-payloads.json (sha256 7dd085efe69f1a58c618b02128e025292ad455b09cc8ee88d9b73f093c25bbe0): the request arguments and top-level time_windows of every 'catalog.get — time windows' case, copied verbatim; null where the reply served no time_windows.",
   "cases": {
     "catalog.get — time windows: DeepSeek before its first schedule": {
       "request": {
