@@ -186,7 +186,7 @@ impl SelectionPolicyMemo {
     }
 }
 
-fn default_pin_only(plane: Option<&striatum_core::billing::BillingPlane>) -> bool {
+pub(crate) fn default_pin_only(plane: Option<&striatum_core::billing::BillingPlane>) -> bool {
     plane.is_some_and(|plane| {
         striatum_core::billing::is_api_metered_auth_method(&plane.auth_method)
             && plane.kind != "quota_proxy"
@@ -816,6 +816,108 @@ impl LiveConfig {
         .is_none()
     }
 
+    /// [`Self::route_allowed_on_plane`] with only the rules set on `within` and
+    /// on everything broader than it: a provider, or a model key that is the
+    /// route or a slash-delimited prefix of it. An empty `within` leaves only
+    /// the built-in rule, which always sees every `subscription` mark on the
+    /// route because that mark describes billing. A provider's `models` list is
+    /// left out, so a provider id is a valid `route` too: it stands for a model
+    /// without its own rules.
+    pub(crate) fn rules_allow_within(
+        &self,
+        consumer: &str,
+        route: &str,
+        within: &str,
+        pinned: bool,
+        plane: Option<&striatum_core::billing::BillingPlane>,
+        key_plan_covered: bool,
+    ) -> bool {
+        let provider = route.split('/').next().unwrap_or(route);
+        RoutingConfigFile::rules_refusal(
+            self.config
+                .providers
+                .get(provider)
+                .filter(|_| !within.is_empty())
+                .map(|provider| &provider.rules),
+            Some(consumer),
+            route,
+            pinned,
+            self.pin_only_by_default(route, plane, key_plan_covered),
+            false,
+            PinOnlyScope::ProviderAndModel,
+            self.compiled
+                .entities
+                .matching(route)
+                .filter(|(key, _)| key.len() <= within.len()),
+        )
+        .is_none()
+    }
+
+    /// Whether the built-in rule for pay-per-use billing asks requests to name
+    /// `target`, a provider or a route, when no `pin_only` setting decides.
+    pub(crate) fn pin_only_by_default(
+        &self,
+        target: &str,
+        plane: Option<&striatum_core::billing::BillingPlane>,
+        key_plan_covered: bool,
+    ) -> bool {
+        let provider = target.split('/').next().unwrap_or(target);
+        let subscription = self
+            .rules_at(provider)
+            .into_iter()
+            .chain(
+                self.compiled
+                    .entities
+                    .matching(target)
+                    .map(|(_, rules)| rules),
+            )
+            .filter_map(|rules| rules.subscription)
+            .last();
+        default_pin_only(plane)
+            && !crate::plan_coverage::route_plan_covered(subscription, key_plan_covered)
+    }
+
+    /// The rules set on exactly `key`, a provider or a model key.
+    pub(crate) fn rules_at(&self, key: &str) -> Option<&EntityPolicy> {
+        self.config.entity_rules(key)
+    }
+
+    /// The model keys the settings have an entry for, in no particular order.
+    pub(crate) fn model_keys(&self) -> impl Iterator<Item = &String> {
+        self.config.model_routing.models.keys()
+    }
+
+    /// The provider ids the settings have an entry for.
+    pub(crate) fn provider_keys(&self) -> impl Iterator<Item = &String> {
+        self.config.providers.keys()
+    }
+
+    /// The consumers entries of the settings, without the pinned slots.
+    pub(crate) fn consumer_entries(&self) -> impl Iterator<Item = (&String, &ConsumerPolicy)> {
+        self.config
+            .consumers
+            .iter()
+            .filter(|(name, _)| !is_slot(name))
+    }
+
+    /// A copy of these settings with the rules of one provider or model
+    /// replaced, for trying out an edit. It skips validation and is never
+    /// published: whoever keeps the edit validates the edited document.
+    pub(crate) fn with_rules_at(&self, key: &str, rules: EntityPolicy) -> Self {
+        let mut config = self.config.clone();
+        if key.contains('/') {
+            config
+                .model_routing
+                .models
+                .entry(key.into())
+                .or_default()
+                .rules = rules;
+        } else {
+            config.providers.entry(key.into()).or_default().rules = rules;
+        }
+        Self::new(config, None)
+    }
+
     fn entity_refusal<'a>(
         &self,
         consumer: &str,
@@ -1025,7 +1127,7 @@ impl RoutingConfigFile {
     }
 
     fn refusal_with_models<'a, 'rules>(
-        &self,
+        &'rules self,
         consumer: Option<&str>,
         route: &'a str,
         pinned: bool,
@@ -1035,7 +1137,49 @@ impl RoutingConfigFile {
         models: impl Iterator<Item = (&'a str, &'rules EntityPolicy)>,
     ) -> Option<EntityRefusal<'a>> {
         let provider = route.split('/').next().unwrap_or(route);
-        let provider_rules = self.providers.get(provider).map(|policy| &policy.rules);
+        let refusal = Self::rules_refusal(
+            self.providers.get(provider).map(|policy| &policy.rules),
+            consumer,
+            route,
+            pinned,
+            default_pin_only,
+            key_plan_covered,
+            pin_only_scope,
+            models,
+        );
+        if refusal.is_some() {
+            return refusal;
+        }
+        let listed = self.providers.get(provider)?.models.as_ref()?;
+        let served = listed.iter().any(|model| {
+            route
+                .strip_prefix(&format!("{provider}/"))
+                .is_some_and(|tail| tail == model || tail.starts_with(&format!("{model}/")))
+        });
+        (!served).then(|| {
+            let source = RuleSource::Provider(provider, "models");
+            EntityRefusal::new(
+                source,
+                format!("{source} {listed:?} does not list the model"),
+                false,
+            )
+        })
+    }
+
+    /// The refusal the given provider and model rules give on their own,
+    /// leaving out a provider's `models` list.
+    #[allow(clippy::too_many_arguments)]
+    fn rules_refusal<'a, 'rules>(
+        provider_rules: Option<&'rules EntityPolicy>,
+        consumer: Option<&str>,
+        route: &'a str,
+        pinned: bool,
+        default_pin_only: bool,
+        key_plan_covered: bool,
+        pin_only_scope: PinOnlyScope,
+        models: impl Iterator<Item = (&'a str, &'rules EntityPolicy)>,
+    ) -> Option<EntityRefusal<'a>> {
+        let provider = route.split('/').next().unwrap_or(route);
         let provider_pin_rules =
             provider_rules.filter(|_| matches!(pin_only_scope, PinOnlyScope::ProviderAndModel));
         let provider_source = |field| RuleSource::Provider(provider, field);
@@ -1132,20 +1276,7 @@ impl RoutingConfigFile {
                 }
             }
         }
-        let listed = self.providers.get(provider)?.models.as_ref()?;
-        let served = listed.iter().any(|model| {
-            route
-                .strip_prefix(&format!("{provider}/"))
-                .is_some_and(|tail| tail == model || tail.starts_with(&format!("{model}/")))
-        });
-        (!served).then(|| {
-            let source = provider_source("models");
-            EntityRefusal::new(
-                source,
-                format!("{source} {listed:?} does not list the model"),
-                false,
-            )
-        })
+        None
     }
 
     /// Refuse a config that pins a consumer to a route its own rules refuse
