@@ -19,7 +19,7 @@ pub(crate) mod enrollment;
 mod harness_choice;
 mod serves_cache;
 pub(crate) use harness_choice::empty_reachable;
-pub(crate) use harness_choice::TaskRunnerDiagnostics;
+pub(crate) use harness_choice::{TaskNeeds, TaskRunnerDiagnostics};
 mod harness_facts;
 #[cfg(test)]
 mod harness_facts_tests;

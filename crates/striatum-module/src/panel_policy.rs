@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use striatum_core::panel::{
     ClassPanelPolicy, PanelClass, PanelDiversity, PanelExtraOrder, PanelOrder, PanelSpec,
 };
-use striatum_core::{fact_to_route, ExclusionPolicy, ExclusionSpecs, ModelFact};
+use striatum_core::{fact_route_key, ExclusionPolicy, ExclusionSpecs, ModelFact};
 
 /// Decode retired size, IQ-floor and diversity hints without letting them
 /// override the width, quality bar or family rule in the operator's class policy.
@@ -91,7 +91,7 @@ pub(crate) fn operator_exclusions(
     .with_operator_group(group);
     facts
         .iter()
-        .map(|fact| fact_to_route(fact).route_key)
+        .map(|fact| fact_route_key(fact))
         .filter(|key| specs.excludes(key))
         .collect()
 }

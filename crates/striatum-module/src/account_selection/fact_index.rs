@@ -29,7 +29,7 @@ impl ClassContext {
                     .entry(fact.model_id.clone())
                     .or_insert(position);
             }
-            index
+            index.into()
         });
         let position = *index.get(provider)?.get(model)?;
         self.facts.get(position)

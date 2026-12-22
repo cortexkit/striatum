@@ -11,7 +11,9 @@ use striatum_store::DryRunRepair;
 
 pub(crate) struct Sweep {
     pub(crate) initial: Arc<AccountState>,
-    state: Mutex<AccountState>,
+    /// Shared until a repair changes it, so that evaluations which left it as
+    /// it was can be recognised by the pointer.
+    state: Mutex<Arc<AccountState>>,
     /// Account answers that the tasks evaluated on this copy share.
     pub(super) shared: Option<Arc<shared_answers::SharedAnswers>>,
     /// Set once this copy holds limits that nobody reported.
@@ -24,7 +26,7 @@ impl Sweep {
     pub(crate) fn capture(store: &SqliteRouteStateStore) -> RouteStateResult<Self> {
         let initial = crate::account_state::snapshot(store)?;
         Ok(Self {
-            state: Mutex::new((*initial).clone()),
+            state: Mutex::new(Arc::clone(&initial)),
             shared: None,
             initial,
             assumed: AtomicBool::new(false),
@@ -70,6 +72,15 @@ impl Sweep {
         copy
     }
 
+    /// Whether evaluations on this copy see one moment and share their answers.
+    pub(crate) fn shares_answers(&self) -> bool {
+        #[cfg(test)]
+        if self.oracle.is_some() {
+            return false;
+        }
+        self.shared.is_some()
+    }
+
     pub(crate) fn time(&self, fallback: i64) -> i64 {
         self.shared
             .as_ref()
@@ -96,7 +107,16 @@ impl Sweep {
 
     /// This copy's present state.
     pub(crate) fn state(&self) -> Arc<AccountState> {
-        Arc::new(self.state.lock().unwrap().clone())
+        Arc::clone(&self.state.lock().unwrap())
+    }
+
+    /// Replace this copy's state by one that an equal copy reached.
+    pub(crate) fn adopt(&self, state: Arc<AccountState>) {
+        *self.state.lock().unwrap() = state;
+    }
+
+    fn change<T>(&self, change: impl FnOnce(&mut striatum_store::BlockState) -> T) -> T {
+        change(&mut Arc::make_mut(&mut self.state.lock().unwrap()).blocks)
     }
 
     /// Block every account that could serve one of `providers` now, with the
@@ -130,7 +150,7 @@ impl Sweep {
             Some(self),
         )?;
         let mut accounts = BTreeSet::new();
-        for fact in &context.facts {
+        for fact in context.facts.iter() {
             if !providers.contains(&fact.provider_id) {
                 continue;
             }
@@ -188,7 +208,7 @@ impl Sweep {
             return Published::Sql(oracle);
         }
         Published::State {
-            state: Arc::new(self.state.lock().unwrap().clone()),
+            state: self.state(),
             now_ms: self.time(crate::account_selection::now_ms()),
         }
     }
@@ -219,8 +239,7 @@ impl Sweep {
     /// theirs.
     pub(super) fn expire(&self, now: i64) {
         let mut state = self.state.lock().unwrap();
-        let released = std::sync::Arc::new(state.clone()).as_of(now);
-        *state = (*released).clone();
+        *state = Arc::clone(&state).as_of(now);
     }
 
     pub(super) fn listing(
@@ -230,6 +249,7 @@ impl Sweep {
     ) -> Result<Vec<striatum_core::route_state_store::CredentialEntitlementFence>, String> {
         use crate::broca_credentials::ListingLookup;
         let mut state = self.state.lock().unwrap();
+        let state = Arc::make_mut(&mut state);
         let credentials = credentials.lock().map_err(|e| e.to_string())?;
         let mut live = Vec::new();
         let mut changes = Vec::new();
@@ -319,28 +339,16 @@ impl Sweep {
     }
 
     pub(super) fn clear_size(&self, fact: &striatum_store::AccountSizeRefusal) {
-        self.state.lock().unwrap().blocks.dry_run_clear_size(fact);
+        self.change(|blocks| blocks.dry_run_clear_size(fact));
     }
     pub(super) fn clear_routes(&self, provider: &str, credential: &str, at: i64) {
-        self.state
-            .lock()
-            .unwrap()
-            .blocks
-            .dry_run_clear_routes(provider, credential, at);
+        self.change(|blocks| blocks.dry_run_clear_routes(provider, credential, at));
     }
     pub(super) fn clear_route(&self, provider: &str, credential: &str, model: &str, at: i64) {
-        self.state
-            .lock()
-            .unwrap()
-            .blocks
-            .dry_run_clear_route(provider, credential, model, at);
+        self.change(|blocks| blocks.dry_run_clear_route(provider, credential, model, at));
     }
     pub(super) fn reconcile_route(&self, fence: &striatum_store::AccountRouteFence, until: i64) {
-        self.state
-            .lock()
-            .unwrap()
-            .blocks
-            .dry_run_reconcile_route(fence, until);
+        self.change(|blocks| blocks.dry_run_reconcile_route(fence, until));
     }
     pub(super) fn pool_states(
         &self,
@@ -426,11 +434,7 @@ impl BlockReads for Sweep {
         None
     }
     fn repair(&self, repair: DryRunRepair, now: i64) -> RouteStateResult<bool> {
-        self.state
-            .lock()
-            .unwrap()
-            .blocks
-            .dry_run_repair(repair, now)
+        self.change(|blocks| blocks.dry_run_repair(repair, now))
     }
 }
 

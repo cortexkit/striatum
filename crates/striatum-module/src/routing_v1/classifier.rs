@@ -7,7 +7,7 @@ pub(crate) use cortexkit_role_classifier::describe::ModelEntry as ServedModel;
 use cortexkit_role_routing::select::{Modality, Requirements};
 use serde_json::Value;
 use striatum_core::model_facts::CLASSIFIER_SERVING_KINDS;
-use striatum_core::{fact_to_route, ModelFact};
+use striatum_core::{fact_route_key, fact_route_keys, ModelFact};
 
 use crate::account_refusal_log::LogLimiter;
 use crate::broca_credentials::BrocaCredentials;
@@ -333,7 +333,7 @@ pub(super) fn ordered_routes(
             .copied()
             .filter(|fact| eligible_for_bar(fact))
             .filter_map(|fact| {
-                let route = fact_to_route(fact);
+                let route = fact_route_keys(fact);
                 let grade = credentials
                     .catalog_snapshot
                     .as_ref()?
@@ -346,7 +346,7 @@ pub(super) fn ordered_routes(
             let bar = super::engines::grade_bar(top, iq);
             facts.retain(|fact| {
                 grades
-                    .get(&fact_to_route(fact).route_key)
+                    .get(&fact_route_key(fact))
                     .is_some_and(|grade| *grade >= bar)
             });
         }
@@ -355,10 +355,10 @@ pub(super) fn ordered_routes(
         let price = |fact| input_price(credentials, fact).unwrap_or(f64::INFINITY);
         price(a)
             .total_cmp(&price(b))
-            .then_with(|| fact_to_route(a).route_key.cmp(&fact_to_route(b).route_key))
+            .then_with(|| fact_route_key(a).cmp(&fact_route_key(b)))
     });
     let mut automatic = Vec::new();
-    for route in facts.into_iter().map(|fact| fact_to_route(fact).route_key) {
+    for route in facts.into_iter().map(|fact| fact_route_key(fact)) {
         if !ladder.contains(&route) && !automatic.contains(&route) {
             automatic.push(route);
         }

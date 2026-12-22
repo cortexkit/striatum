@@ -20,9 +20,9 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::model_facts::{
-    fact_to_route, BasketDimension, BasketPrice, ClassVector, ModelFact, ModelMetric,
-    ModelRequirements, ModelRoute, ScoreProvenance, CLASSIFIER_SERVING_KINDS,
-    CLASS_VECTOR_SAMPLE_FLOOR,
+    fact_route_key, fact_route_keys, fact_to_route, BasketDimension, BasketPrice, ClassVector,
+    ModelFact, ModelMetric, ModelRequirements, ModelRoute, ScoreProvenance,
+    CLASSIFIER_SERVING_KINDS, CLASS_VECTOR_SAMPLE_FLOOR,
 };
 use crate::provider_model_spec::{ExclusionPolicy, ExclusionSource, ExclusionSpecs};
 use crate::route_scoring::{score_adequacy, AdequacyScore, MetricFit};
@@ -456,7 +456,7 @@ fn candidate_quality_scores(
         .iter()
         .filter(|fact| !fact.decommissioned)
         .map(|fact| {
-            let route_key = fact_to_route(fact).route_key;
+            let route_key = fact_route_key(fact);
             CandidateQualityScore::from_fact(
                 fact,
                 admitted.iter().any(|a| a.route.route_key == route_key),
@@ -3168,7 +3168,7 @@ fn adequate_blockers(
         .facts
         .iter()
         .filter_map(|fact| {
-            let route = fact_to_route(fact);
+            let route = fact_route_keys(fact);
             let reason = reasons.get(route.route_key.as_str())?;
             if fact.decommissioned
                 || fact.is_deprecated_upstream()
@@ -3266,7 +3266,7 @@ pub fn recovery_candidates(
     }
     let mut deadlines = HashMap::new();
     for fact in &input.facts {
-        let route = fact_to_route(fact);
+        let route = fact_route_keys(fact);
         let account_reset = account_resets
             .get(&route.route_key)
             .copied()
@@ -3706,7 +3706,7 @@ mod task_profile_pricing_tests {
         facts
             .iter()
             .zip(profiles)
-            .map(|(fact, profile)| (fact_to_route(fact).route_key, profile))
+            .map(|(fact, profile)| (fact_route_key(fact), profile))
             .collect()
     }
 
@@ -3715,7 +3715,7 @@ mod task_profile_pricing_tests {
             target_agent: "mason".into(),
             target_is_head: false,
             requirements: ModelRequirements { iq: 75.0, eq: 20.0 },
-            available_models: facts.iter().map(|f| fact_to_route(f).route_key).collect(),
+            available_models: facts.iter().map(fact_route_key).collect(),
             facts,
             runtime_snapshot: None,
             exclude_route_keys: Vec::new(),

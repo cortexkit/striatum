@@ -5770,7 +5770,7 @@ async fn s4b_replay(legacy: bool) -> Vec<S4bReplayStep> {
             .reserve_selection_probes(harness.store(), &harness.credentials())
             .unwrap();
         let context = json!({
-            "facts": context.facts, "refusals": format!("{:?}", context.refusals), "fences": context.fences,
+            "facts": *context.facts, "refusals": format!("{:?}", context.refusals), "fences": context.fences,
             "subscription": context.probe("synthetic", "model", false, false, None, "fixed-conversation"),
             "priced": context.probe("synthetic", "model", true, false, None, "fixed-conversation"),
         });

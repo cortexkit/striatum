@@ -42,9 +42,9 @@ pub(crate) struct ClassContext {
     pub(super) account_ids: crate::broca_credentials::CredentialAccounts,
     pub credentials: crate::broca_credentials::BrocaCredentials,
     pub config: std::sync::Arc<crate::config_overrides::LiveConfig>,
-    pub facts: Vec<striatum_core::ModelFact>,
+    pub facts: std::sync::Arc<Vec<striatum_core::ModelFact>>,
     pub refusals: Vec<striatum_core::route_state_store::CredentialEntitlementFence>,
-    pub quota: AccountQuotaState,
+    pub quota: std::sync::Arc<AccountQuotaState>,
     pub(super) quota_module_absent: bool,
     pub fences: BTreeMap<String, Vec<Fence>>,
     pub now_ms: i64,
@@ -138,10 +138,10 @@ pub(super) struct ClassMemoEntry {
 
 #[derive(Default)]
 pub(super) struct RequestIndexes {
-    blocks: std::sync::OnceLock<BlockIndex>,
-    readings: std::sync::OnceLock<ReadingIndex>,
+    blocks: std::sync::OnceLock<std::sync::Arc<BlockIndex>>,
+    readings: std::sync::OnceLock<std::sync::Arc<ReadingIndex>>,
     rechecks: std::sync::OnceLock<RecheckIndex>,
-    pub(super) facts: std::sync::OnceLock<fact_index::FactIndex>,
+    pub(super) facts: std::sync::OnceLock<std::sync::Arc<fact_index::FactIndex>>,
     probe_holds: std::sync::Mutex<std::collections::HashMap<ProbeHoldKey, i64>>,
     /// The shared answers of contexts equal to this one. A clone looks them up
     /// again, because it can be changed.
@@ -179,6 +179,20 @@ impl Clone for RequestIndexes {
     }
 }
 
+impl RequestIndexes {
+    /// A copy for a context equal to this one. The indexes of the rechecks are
+    /// left out, because they know their rows by address.
+    fn for_equal_context(&self) -> Self {
+        Self {
+            blocks: self.blocks.clone(),
+            readings: self.readings.clone(),
+            facts: self.facts.clone(),
+            answers: self.answers.clone(),
+            ..self.clone()
+        }
+    }
+}
+
 #[derive(Default)]
 struct BlockIndex {
     eligibility: BTreeMap<(String, String), Vec<usize>>,
@@ -210,6 +224,23 @@ struct RecheckIndex {
 }
 
 impl ClassContext {
+    /// Build what [`Self::clone_with_indexes`] hands on.
+    pub(crate) fn index_for_equal_contexts(&self) {
+        self.block_index();
+        self.reading_index();
+        self.fact_for("", "");
+        self.group();
+    }
+
+    /// A copy that keeps the indexes and shared answers. Whatever changes one
+    /// of their inputs also takes the index away, as for the original.
+    pub(crate) fn clone_with_indexes(&self) -> Self {
+        Self {
+            indexes: self.indexes.for_equal_context(),
+            ..self.clone()
+        }
+    }
+
     pub(super) fn replace_rechecks(&mut self, rechecks: Vec<striatum_store::FenceRecheck>) {
         self.rechecks = rechecks;
         self.indexes.rechecks.take();
@@ -248,7 +279,7 @@ impl ClassContext {
                     .iter()
                     .map(|f| (f.provider_id.clone(), f.credential_id.clone())),
             );
-            index
+            index.into()
         })
     }
 
@@ -312,7 +343,7 @@ impl ClassContext {
                     })
                     .cloned(),
             );
-            index
+            index.into()
         })
     }
 
@@ -809,9 +840,9 @@ impl ClassContext {
             "scores": {"elo": 0, "eq": 0, "speed": 0}, "confidence": "unknown"
         }))
         .map_err(|error| error.to_string())?;
-        self.facts
-            .retain(|fact| fact.provider_id != provider || fact.model_id != model);
-        self.facts.push(fact);
+        let facts = std::sync::Arc::make_mut(&mut self.facts);
+        facts.retain(|fact| fact.provider_id != provider || fact.model_id != model);
+        facts.push(fact);
         self.indexes.facts.take();
         self.media_route = true;
         Ok(())
@@ -919,7 +950,7 @@ impl ClassContext {
         let Some(runner) = registry.get(runner) else {
             return BTreeSet::new();
         };
-        let route = striatum_core::fact_to_route(fact);
+        let route = striatum_core::fact_route_keys(fact);
         if !registry.runs(&runner.policy, &route.route_key, &route.capacity_key) {
             return BTreeSet::new();
         }
@@ -995,7 +1026,7 @@ impl ClassContext {
                         continue;
                     }
                     if !runners.iter().any(|runner| {
-                        registry.runs(runner, &striatum_core::fact_to_route(fact).route_key, &key)
+                        registry.runs(runner, &striatum_core::fact_route_key(fact), &key)
                             && registry.get(runner).is_some_and(|runner| {
                                 crate::service_tiers::runner_supports(
                                     &self.credentials,
@@ -1302,6 +1333,7 @@ impl ClassContext {
             accounts
                 .and_then(|accounts| accounts.lock().ok().map(|state| state.clone()))
                 .unwrap_or_default()
+                .into()
         };
         let quota = match &shared_answers {
             Some(shared) => shared.quota(read_quota),
@@ -1473,7 +1505,7 @@ impl ClassContext {
             account_ids,
             credentials,
             config,
-            facts,
+            facts: facts.into(),
             refusals,
             quota,
             quota_module_absent: false,
@@ -1569,7 +1601,7 @@ impl ClassContext {
     ) -> Result<(), String> {
         let mut probes = Vec::new();
         for row in self.credentials.listed_credentials() {
-            for fact in &self.facts {
+            for fact in self.facts.iter() {
                 if consider(fact) && self.probe_eligible(&fact.provider_id, &fact.model_id, &row.id)
                 {
                     probes.push((fact.provider_id.clone(), row.id.clone()));
@@ -2681,10 +2713,12 @@ impl ClassContext {
         model: &str,
         priced_per_token: bool,
     ) -> (RosterBuild, BTreeMap<String, i64>) {
-        let (mut roster, fenced) =
-            self.build_route_roster(provider, model, priced_per_token, false);
-        roster.skip_route_fenced(&fenced);
-        (roster, fenced)
+        self.shared_roster(provider, model, priced_per_token, || {
+            let (mut roster, fenced) =
+                self.build_route_roster(provider, model, priced_per_token, false);
+            roster.skip_route_fenced(&fenced);
+            (roster, fenced)
+        })
     }
 
     /// Admission applies the condition gate after the decision's tier, size,
@@ -2876,16 +2910,18 @@ impl ClassContext {
     }
 
     fn route_fence_reset(&self, provider: &str, model: &str, priced: bool) -> Option<i64> {
-        let (roster, fenced) = self.roster_and_fences_for(provider, model, priced);
-        if roster
-            .roster
-            .as_ref()
-            .is_none_or(|roster| roster.accounts.is_empty())
-        {
-            fenced.values().min().copied()
-        } else {
-            None
-        }
+        self.shared_fence_reset(provider, model, priced, || {
+            let (roster, fenced) = self.roster_and_fences_for(provider, model, priced);
+            if roster
+                .roster
+                .as_ref()
+                .is_none_or(|roster| roster.accounts.is_empty())
+            {
+                fenced.values().min().copied()
+            } else {
+                None
+            }
+        })
     }
 
     pub(super) fn method(&self, credential: &str) -> &str {
@@ -3036,12 +3072,14 @@ impl ClassContext {
         model: &str,
         priced: bool,
     ) -> Option<AccountBlock> {
-        self.blocked_account_with_policy(
-            provider,
-            model,
-            priced,
-            self.config.allocator_policy_ref(provider),
-        )
+        self.shared_block(provider, model, priced, || {
+            self.blocked_account_with_policy(
+                provider,
+                model,
+                priced,
+                self.config.allocator_policy_ref(provider),
+            )
+        })
     }
 
     /// One route's recovery in a fresh [`recovery_view::RecoveryView`]. A caller
@@ -3573,6 +3611,16 @@ impl ClassContext {
     }
 
     pub(super) fn allocation_context(
+        &self,
+        provider: &str,
+        model: &str,
+    ) -> striatum_core::accounts::AllocationContext {
+        self.shared_allocation(provider, model, || {
+            self.find_allocation_context(provider, model)
+        })
+    }
+
+    fn find_allocation_context(
         &self,
         provider: &str,
         model: &str,

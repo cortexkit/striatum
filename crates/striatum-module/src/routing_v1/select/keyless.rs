@@ -2,7 +2,7 @@
 
 use std::collections::HashSet;
 
-use striatum_core::{fact_to_route, ModelFact, ModelRouteStateSnapshot};
+use striatum_core::{fact_route_keys, ModelFact, ModelRouteStateSnapshot};
 
 use crate::config_policy::RunnerPolicy;
 use crate::routing_v1::runners::Registry;
@@ -19,7 +19,7 @@ pub(in crate::routing_v1) fn models_without_logins<'a>(
     let mut credentialed = HashSet::new();
     if registry.has_keyless_routes() {
         for fact in facts {
-            let route = fact_to_route(fact);
+            let route = fact_route_keys(fact);
             for policy in policies
                 .iter()
                 .filter(|policy| registry.runs(*policy, &route.route_key, &route.capacity_key))
@@ -53,7 +53,7 @@ pub(in crate::routing_v1) fn routes(
     facts
         .iter()
         .filter_map(|fact| {
-            let route = fact_to_route(fact);
+            let route = fact_route_keys(fact);
             crate::select_policy::choose_runner(
                 policies,
                 preferred,
@@ -78,12 +78,12 @@ pub(in crate::routing_v1) fn clear_account_state(
     }
     let shared: HashSet<_> = facts
         .iter()
-        .map(fact_to_route)
+        .map(fact_route_keys)
         .filter(|route| !routes.contains(&route.route_key))
         .map(|route| route.capacity_key)
         .collect();
     for fact in facts {
-        let route = fact_to_route(fact);
+        let route = fact_route_keys(fact);
         if !routes.contains(&route.route_key) {
             continue;
         }

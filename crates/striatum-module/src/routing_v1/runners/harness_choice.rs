@@ -17,6 +17,22 @@ pub(super) struct Candidate {
     runner: EffectiveRunner,
 }
 
+/// The parts of a task's requirements that choose its runners' harnesses.
+#[derive(PartialEq)]
+pub(crate) struct TaskNeeds {
+    needs: Vec<HarnessCapability>,
+    explicit: Vec<HarnessCapability>,
+}
+
+impl TaskNeeds {
+    pub(crate) fn of(requirements: &Requirements) -> Self {
+        Self {
+            needs: task_needs(requirements),
+            explicit: explicit_needs(requirements).to_vec(),
+        }
+    }
+}
+
 fn task_needs(requirements: &Requirements) -> Vec<HarnessCapability> {
     let mut needs = Vec::new();
     if requirements.tools == Some(ToolsRequirement::None) {
@@ -136,8 +152,7 @@ impl Registry {
                 })
                 .collect(),
         };
-        let needs = task_needs(requirements);
-        let explicit = explicit_needs(requirements);
+        let TaskNeeds { needs, explicit } = &TaskNeeds::of(requirements);
         for (entry, policy) in registry.entries.iter_mut().zip(original) {
             let requested = requested.or(policy.harness.as_deref());
             let declaring = entry

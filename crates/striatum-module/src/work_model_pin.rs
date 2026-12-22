@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, HashMap};
 
 use cortexkit_role_routing::select::RouteRef;
-use striatum_core::model_facts::{fact_to_route, ModelFact, ModelRequirements};
+use striatum_core::model_facts::{fact_route_key, fact_to_route, ModelFact, ModelRequirements};
 use striatum_core::model_router::{
     admit_routes_with_score_policy, evaluate_model_route_with_concurrency, SelectModelRouteInput,
     SelectedModelRoute,
@@ -198,7 +198,7 @@ pub(crate) fn select_with_availability(
             striatum_core::REASON_DEPRECATED_UPSTREAM,
             format!(
                 "{pin}: {} is marked deprecated upstream; the provider no longer serves it",
-                fact_to_route(&fact).route_key
+                fact_route_key(&fact)
             ),
         ));
     }

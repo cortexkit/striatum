@@ -157,7 +157,7 @@ use striatum_core::quota::ProviderUsage;
 use striatum_core::route_state_store::FactSource;
 use striatum_core::routing_config::ANCHOR_VERSION;
 use striatum_core::{
-    derive_provider_key, fact_to_route, make_route_key, resolve_routing_policy,
+    derive_provider_key, fact_route_key, fact_route_keys, make_route_key, resolve_routing_policy,
     AvailabilitySubstrate, CatalogFactField, DecisionInput, ExclusionPolicy, ExclusionSpecs,
     ModelFact, ModelRequirements, ModelRoute, ModelRoutingPolicyInput, PanelSelection,
     RouteOutcome, RouteStateStore, RouteWallClass, SelectPanelInput, SelectedPanel,

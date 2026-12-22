@@ -404,6 +404,22 @@ pub(super) struct PricedSelection {
     pub(super) classes: Option<account_selection::ClassContext>,
 }
 
+impl PricedSelection {
+    /// A copy for another evaluation that starts from the same inputs.
+    pub(super) fn for_equal_evaluation(&self) -> Self {
+        Self {
+            routing_config: self.routing_config.clone(),
+            provenance: self.provenance.clone(),
+            entitlement_fences: self.entitlement_fences.clone(),
+            subscription_plan_providers: self.subscription_plan_providers.clone(),
+            classes: self
+                .classes
+                .as_ref()
+                .map(account_selection::ClassContext::clone_with_indexes),
+        }
+    }
+}
+
 /// Test shorthand for [`price_selection_inputs_with_catalog`]: reads a fresh
 /// catalog snapshot and reserves probes, as a live selection does.
 #[cfg(test)]
@@ -1371,7 +1387,7 @@ async fn handle_select_panel(
     }
     let mut mapped_availability = PanelAvailability::default();
     for fact in &prepared.facts {
-        let route = fact_to_route(fact);
+        let route = fact_route_keys(fact);
         if available_models.contains(&route.route_key)
             || available_models.contains(&route.capacity_key)
         {
@@ -1397,7 +1413,7 @@ async fn handle_select_panel(
             );
             let runners = registry.policies();
             for fact in &prepared.facts {
-                let route = fact_to_route(fact);
+                let route = fact_route_keys(fact);
                 let can_run = runners.iter().any(|runner| {
                     registry.can_run(&runner.module, &route.route_key, &route.capacity_key)
                 });
@@ -1489,7 +1505,7 @@ async fn handle_select_panel(
     let mut choices = HashMap::new();
     let mut workload_exclusions = Vec::new();
     prepared.facts.retain_mut(|fact| {
-        let key = fact_to_route(fact).route_key;
+        let key = fact_route_key(fact);
         match efforts.resolve(fact, &catalog_targets, workload, false, None) {
             Ok(choice) => {
                 choice.apply_scores(fact);
@@ -1673,7 +1689,7 @@ async fn handle_select_panel(
             .iter()
             .filter(|fact| fact.provider_id == provider)
         {
-            let route = fact_to_route(fact);
+            let route = fact_route_keys(fact);
             if (mapped_availability.models.contains(&route.route_key)
                 || mapped_availability.models.contains(&route.capacity_key))
                 && !availability_rejections.contains_key(&route.route_key)
@@ -1692,9 +1708,9 @@ async fn handle_select_panel(
         let fact = prepared
             .facts
             .iter()
-            .find(|fact| fact_to_route(fact).route_key == member.route_key);
+            .find(|fact| fact_route_key(fact) == member.route_key);
         let key = fact
-            .map(|fact| fact_to_route(fact).capacity_key)
+            .map(|fact| fact_route_keys(fact).capacity_key)
             .unwrap_or_else(|| member.route_key.clone());
         if let Some(tier) = tiers.get(&key) {
             member

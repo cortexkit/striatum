@@ -17,7 +17,7 @@ pub(crate) fn blocked_until(ctx: &Ctx<'_>, provider: &str, model: &str) -> Optio
     let model = normalize(model);
     let (provider, model) = (provider.as_str(), model.as_str());
     let mut facts = Vec::new();
-    for fact in &classes.facts {
+    for fact in classes.facts.iter() {
         if fact.provider_id.trim().eq_ignore_ascii_case(provider)
             && fact.model_id.trim().eq_ignore_ascii_case(model)
         {

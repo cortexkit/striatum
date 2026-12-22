@@ -6,7 +6,7 @@ use striatum_core::model_facts::ModelRequirements;
 use striatum_core::model_router::{SelectModelRouteInput, SelectedModelRoute};
 use striatum_core::RoutingConfig;
 
-use striatum_core::model_facts::{fact_to_route, ModelFact};
+use striatum_core::model_facts::{fact_route_key, fact_route_keys, ModelFact};
 
 /// Normalized selection inputs. Wire adapters supply reachability and hard-pin
 /// admission, but share requirements, entity rules, ordering and scoring here.
@@ -95,7 +95,12 @@ impl SelectionPass<'_> {
             operator_exclude_keys,
             required_capabilities: self.required_capabilities,
             is_subscription_route: Some(Box::new(move |route| {
-                subscription_covered(priced_per_token, &subscription_keys, route)
+                subscription_covered(
+                    priced_per_token,
+                    &subscription_keys,
+                    &route.route_key,
+                    &route.capacity_key,
+                )
             })),
             min_best_effort_adequacy: self.min_band,
             prefer_prompt_cache: self.prefer_prompt_cache,
@@ -113,7 +118,7 @@ impl SelectionPass<'_> {
 pub(crate) fn apply_explicit_variant(input: &mut SelectModelRouteInput<'_>, variant: Option<&str>) {
     let Some(variant) = variant else { return };
     for fact in &mut input.facts {
-        let route = fact_to_route(fact);
+        let route = fact_route_keys(fact);
         if input.available_models.contains(&route.route_key)
             || input.available_models.contains(&route.capacity_key)
         {
@@ -316,25 +321,31 @@ pub(crate) fn prepare_candidates(
             catalog_providers
                 .providers
                 .retain(|provider| !catalog_targets.contains_key(provider));
+            // Which providers a login serves doesn't depend on the model.
+            let provider_logins: Vec<_> = rows
+                .iter()
+                .filter(|row| {
+                    row.state == "active"
+                        && row.categories.iter().any(|category| {
+                            matches!(category.as_str(), "llm-provider" | "llm-gateway")
+                        })
+                })
+                .map(|row| {
+                    let providers =
+                        crate::broca_credentials::credential_providers(row, &catalog_providers);
+                    (row, providers)
+                })
+                .collect();
             let mut metered_accounts = std::collections::HashSet::new();
             for fact in facts {
-                let route = fact_to_route(fact);
+                let route = fact_route_keys(fact);
                 if keyless_routes.is_some_and(|routes| routes.contains(&route.route_key)) {
                     continue;
                 }
-                let provider_rows: Vec<_> = rows
+                let provider_rows: Vec<_> = provider_logins
                     .iter()
-                    .filter(|row| {
-                        row.state == "active"
-                            && row.categories.iter().any(|category| {
-                                matches!(category.as_str(), "llm-provider" | "llm-gateway")
-                            })
-                            && crate::broca_credentials::credential_providers(
-                                row,
-                                &catalog_providers,
-                            )
-                            .contains(&fact.provider_id)
-                    })
+                    .filter(|(_, providers)| providers.contains(&fact.provider_id))
+                    .map(|(row, _)| *row)
                     .collect();
                 let serving: Vec<_> = provider_rows
                     .iter()
@@ -455,7 +466,7 @@ pub(crate) fn prepare_candidates(
             striatum_core::model_facts::llm_classification_rejection(fact, classifier)
                 .into_iter()
                 .flat_map(|reason| {
-                    let route = fact_to_route(fact);
+                    let route = fact_route_keys(fact);
                     [
                         (route.route_key, reason.clone()),
                         (route.capacity_key, reason),
@@ -715,11 +726,11 @@ pub(crate) fn choose_runner<'a>(
 pub(crate) fn subscription_covered(
     priced_per_token: bool,
     subscription_keys: &std::collections::HashSet<String>,
-    route: &striatum_core::ModelRoute,
+    route_key: &str,
+    capacity_key: &str,
 ) -> bool {
     !priced_per_token
-        && (subscription_keys.contains(&route.route_key)
-            || subscription_keys.contains(&route.capacity_key))
+        && (subscription_keys.contains(route_key) || subscription_keys.contains(capacity_key))
 }
 
 /// Admission uses these route-local refusals after exclusions and before scoring,
@@ -761,7 +772,7 @@ pub(crate) fn candidate_rejections_priced(
                     && fact.billing_plane.as_ref().is_some_and(|plane| plane.is_api_metered())
                     && metered_accounts.map_or_else(
                         || subscription_plan_providers.is_some_and(|providers| !providers.contains(&fact.provider_id)),
-                        |routes| routes.contains(&fact_to_route(fact).route_key)))
+                        |routes| routes.contains(&fact_route_key(fact))))
             {
                 Some(format!(
                     "consumer {} requires a priced-per-token account, known metered auth methods and a metered billing plane with a known output price",
@@ -770,7 +781,7 @@ pub(crate) fn candidate_rejections_priced(
             } else {
                 None
             };
-            detail.map(|detail| (fact_to_route(fact).route_key, detail))
+            detail.map(|detail| (fact_route_key(fact), detail))
         })
         .collect()
 }

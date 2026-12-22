@@ -317,7 +317,7 @@ fn assert_differential(base: &ClassContext) {
                 .collect();
             c.replace_rechecks(origins);
             for priced in [false, true] {
-                let mut facts = c.facts.clone();
+                let mut facts = c.facts.to_vec();
                 c.credentials.price_facts(&mut facts, c.config.pricing());
                 for fact in &mut facts {
                     let old = old_class(&c, fact, priced);

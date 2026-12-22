@@ -27,9 +27,7 @@ pub(super) fn consumer_models(
         .price_facts(&mut facts, config.pricing());
     config.apply(&mut facts);
     let resolved = crate::resolve_routing_policy_with_catalog_targets(
-        facts
-            .iter()
-            .map(|fact| striatum_core::fact_to_route(fact).route_key),
+        facts.iter().map(|fact| striatum_core::fact_route_key(fact)),
         &config.routing_policy_for(&request.consumer).input,
         &Default::default(),
         &crate::provider_auth_types(None),
@@ -57,7 +55,7 @@ pub(super) fn consumer_models(
     );
     for ((provider, model), fact) in models {
         let model_key = format!("{provider}/{model}");
-        let key_covered = key_plan_covered.contains(&striatum_core::fact_to_route(fact).route_key);
+        let key_covered = key_plan_covered.contains(&striatum_core::fact_route_key(fact));
         let mut entry = ConsumerModel::new(
             &provider,
             &model,
