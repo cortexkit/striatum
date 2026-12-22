@@ -52,8 +52,8 @@ impl Selection<'_> {
             return BTreeSet::new();
         };
         let config = self.sources.operator_config;
-        // Cheap checks first: reading the accounts of a route is not, and most
-        // refusals have no key that waits for an answer.
+        // Most refusals have no key that waits for an answer, so look for one
+        // before the accounts of every route are read, which costs more.
         let waiting = self.waiting_for_answer();
         if waiting.is_empty() {
             return BTreeSet::new();
@@ -119,20 +119,20 @@ impl Selection<'_> {
             .filter(|fact| !fact.named_only)
             .filter_map(|fact| {
                 let key = fact_to_route(fact).route_key;
+                if !self.available.contains(&key)
+                    || ordered
+                        .as_ref()
+                        .is_some_and(|routes| !routes.contains(&key))
+                {
+                    return None;
+                }
                 let billing = Billing {
                     plane: fact.billing_plane.clone(),
                     key_plan_covered: self.key_plan_covered.contains(&key),
                     plan_class: None,
                 };
-                (self.available.contains(&key)
-                    && ordered.as_ref().is_none_or(|routes| routes.contains(&key))
-                    && waits_for_answer(
-                        self.sources.operator_config,
-                        self.consumer,
-                        &key,
-                        &billing,
-                    ))
-                .then_some(key)
+                let config = self.sources.operator_config;
+                waits_for_answer(config, self.consumer, &key, &billing).then_some(key)
             })
             .collect();
         if waiting.is_empty() {
