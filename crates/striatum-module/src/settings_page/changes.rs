@@ -121,11 +121,12 @@ impl Draft {
         self.edit(subjects, |editor| editor.apply(change))
     }
 
-    pub(super) fn edit(
+    /// Run `edit` on this draft, and blame what it can't write on the change.
+    pub(super) fn edit<T>(
         &self,
         subjects: &Subjects,
-        edit: impl FnOnce(&Editor<'_>) -> Result<Draft, Refusal>,
-    ) -> Result<Draft, Refusal> {
+        edit: impl FnOnce(&Editor<'_>) -> Result<T, Refusal>,
+    ) -> Result<T, Refusal> {
         let saved = Draft::unedited(&self.saved);
         let names = Names::known(subjects, &[&saved, self]);
         let editor = Editor {

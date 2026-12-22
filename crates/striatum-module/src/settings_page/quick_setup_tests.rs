@@ -333,9 +333,17 @@ fn a_plan_switched_off_and_on_again_gives_the_saved_settings() {
             let both = switch(&switch(&saved, "flat", false), "side", false);
             let other = switch(&switch(&saved, "side", false), "flat", false);
             assert_eq!(edits(&both), edits(&other), "{text}");
+            let once = json!({"plans": {"flat": false, "side": false}});
+            assert_eq!(
+                edits(&both),
+                edits(&answer(&saved, &subjects, once)),
+                "{text}"
+            );
             for (first, second) in [("flat", "side"), ("side", "flat")] {
-                let back = switch(&switch(&both, first, true), second, true);
-                assert_eq!(edits(&back), json!({}), "{first}\n{text}");
+                let one = switch(&both, first, true);
+                let alone = switch(&saved, second, false);
+                assert_eq!(edits(&one), edits(&alone), "{first}\n{text}");
+                assert_eq!(edits(&switch(&one, second, true)), json!({}), "{text}");
             }
         }
     }
@@ -403,15 +411,26 @@ fn switching_a_plan_off_writes_exactly_the_agreed_edits() {
         json!({"/models/acme~1large/not_for": ["tools.map", "tasks.build", "tools.scan"]})
     );
 
-    // An order chosen in between is what the task has now, so the switch can't
-    // be taken back and only the plan's rules go.
+    // An order chosen in between stays, with everything else taken back.
     let order = change(json!({"kind": "task_order", "task": "solo", "order": ["zeta/one"]}));
     let later = off.change(&subjects, &order).unwrap();
     let back = answer(&later, &subjects, json!({"plans": {"acme": true}}));
-    let kept = edits(&back);
-    assert_eq!(kept["/consumers/solo/ladder"], json!(["zeta/one"]));
-    assert_eq!(kept["/providers/acme/not_for"], json!(null));
-    assert!(is_on(&back, &subjects, "acme"));
+    assert_eq!(
+        edits(&back),
+        json!({
+            "/consumers/solo/ladder": ["zeta/one"],
+            "/consumers/solo/mode": "ladder",
+        })
+    );
+
+    // A rule that uses the plan for one task switches it on again.
+    let rule = change(
+        json!({"kind": "rule", "target": {"plan": "acme"}, "task": "solo", "state": "automatic"}),
+    );
+    let partly = off.change(&subjects, &rule).unwrap();
+    assert!(is_on(&partly, &subjects, "acme"));
+    let off_again = answer(&partly, &subjects, json!({"plans": {"acme": false}}));
+    assert_eq!(edits(&off_again), edits(&off));
 }
 
 /// The saved settings have this plan off, with rules of its own.

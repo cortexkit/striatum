@@ -61,7 +61,7 @@ pub(crate) struct LevelOption {
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub(crate) struct KeepFreeAnswer {
-    /// Null when the plans that are on differ, or none is on.
+    /// Null when the plans that are on have different reserves, or none is on.
     pub value: Option<Number>,
     pub min: u8,
     pub max: u8,
@@ -141,16 +141,16 @@ fn has_lifting_model(config: &LiveConfig, plan: &str) -> bool {
         .any(|rules| rules.pin_only == Some(false) || rules.automatic_for.is_some())
 }
 
-/// The tasks with an order of their own in the settings that names `plan`.
+/// The tasks with an order of their own in the settings that names one of `plans`.
 fn orders_with<'a>(
     config: &'a LiveConfig,
-    plan: &'a str,
+    plans: &'a BTreeSet<String>,
 ) -> impl Iterator<Item = (&'a String, &'a Vec<String>, Option<ConsumerMode>)> {
     config
         .consumer_entries()
         .filter(|(task, _)| *task != HEAD)
         .filter_map(|(task, policy)| Some((task, policy.ladder.as_ref()?, policy.mode)))
-        .filter(move |(_, order, _)| order.iter().any(|entry| plan_of(entry) == plan))
+        .filter(|(_, order, _)| order.iter().any(|entry| plans.contains(plan_of(entry))))
 }
 
 impl View<'_> {
@@ -216,8 +216,11 @@ impl View<'_> {
                     .filter(|_| on && has_lifting_model(config, plan))
             })
             .or_else(|| {
-                self.fleet_lock("consumers")
-                    .filter(|_| on && orders_with(config, plan).next().is_some())
+                self.fleet_lock("consumers").filter(|_| {
+                    on && orders_with(config, &[plan.to_owned()].into())
+                        .next()
+                        .is_some()
+                })
             })
     }
 
@@ -292,11 +295,118 @@ impl Draft {
         subjects: &Subjects,
         answers: &QuickSetup,
     ) -> Result<Draft, Refusal> {
+        let mut on = BTreeSet::new();
+        let mut off = BTreeSet::new();
+        self.edit(subjects, |editor| {
+            let now = editor.view().plans_on(editor.names);
+            for (plan, wanted) in &answers.plans {
+                if editor.may_switch(plan, *wanted != now.contains(plan))? {
+                    if *wanted { &mut on } else { &mut off }.insert(plan.clone());
+                }
+            }
+            Ok(())
+        })?;
         let mut draft = self.clone();
-        for (plan, on) in &answers.plans {
-            draft = draft.edit(subjects, |editor| editor.switch_plan(plan, *on))?;
+        let mut leaving = BTreeSet::new();
+        for plan in off {
+            let earlier = draft.edit(subjects, |editor| Ok(editor.take_back(&plan, false)))?;
+            draft = match earlier {
+                Some(earlier) => earlier,
+                None => {
+                    let next = draft.edit(subjects, |editor| editor.switch_off(&plan))?;
+                    leaving.insert(plan);
+                    next
+                }
+            };
+        }
+        // Orders come before the rules of the plans switched on: an order can
+        // be the only use of such a plan, and then its rules stay as they are.
+        draft = draft.switch_orders(subjects, self, &leaving, &on)?;
+        for plan in on {
+            draft = draft.edit(subjects, |editor| match editor.take_back(&plan, true) {
+                Some(earlier) => Ok(earlier),
+                None => editor.switch_on(&plan),
+            })?;
         }
         Ok(draft)
+    }
+
+    /// Take the models of the plans `leaving` out of the orders, and put those
+    /// of the plans `back` where the saved orders have them. `before` is the
+    /// draft before any plan was switched.
+    ///
+    /// The mode of one task depends on the orders of the broader ones, so
+    /// taking single plans out one by one would leave traces of the sequence.
+    /// Where the draft's orders are the saved ones without the plans switched
+    /// off so far, the new orders are therefore made from the saved ones too.
+    /// Orders changed in another way only lose the plans that leave.
+    fn switch_orders(
+        &self,
+        subjects: &Subjects,
+        before: &Draft,
+        leaving: &BTreeSet<String>,
+        back: &BTreeSet<String>,
+    ) -> Result<Draft, Refusal> {
+        let saved = Draft::unedited(&self.saved);
+        if orders_with(self.config(), leaving).next().is_none()
+            && orders_with(saved.config(), back).next().is_none()
+        {
+            return Ok(self.clone());
+        }
+        let changed = self.edit(subjects, |editor| editor.leave_orders(leaving))?;
+        let on = |draft: &Draft| {
+            let view = View::new(draft, subjects);
+            view.plans_on(&view.names())
+        };
+        let (saved_on, now_on) = (on(&saved), on(before));
+        let was_off: BTreeSet<String> = saved_on.difference(&now_on).cloned().collect();
+        let mut stays_off: BTreeSet<String> = was_off.difference(back).cloned().collect();
+        stays_off.extend(leaving.iter().cloned());
+        let without = |plans| saved.edit(subjects, |editor| editor.leave_orders(plans));
+        // Orders set for all computers can't be made from the saved ones.
+        let (Ok(from), Ok(to)) = (without(&was_off), without(&stays_off)) else {
+            return Ok(changed);
+        };
+        let field = |draft: &Draft, task: &str, field: &str| {
+            let at = path(&["consumers", task, field]);
+            draft.user.pointer(&at).cloned()
+        };
+        const FIELDS: [&str; 2] = ["ladder", "mode"];
+        let tasks: BTreeSet<&String> = [before, &from, &to]
+            .into_iter()
+            .flat_map(|draft| draft.config().consumer_entries())
+            .map(|(task, _)| task)
+            .filter(|task| *task != HEAD)
+            .collect();
+        // Settings reach from a task to those below it, never across groups.
+        let group = |task: &str| task.split('.').next().unwrap_or_default().to_owned();
+        let by_hand: BTreeSet<String> = tasks
+            .iter()
+            .filter(|task| {
+                FIELDS
+                    .iter()
+                    .any(|name| field(before, task, name) != field(&from, task, name))
+            })
+            .map(|task| group(task))
+            .collect();
+        let next = changed.edit(subjects, |editor| {
+            let mut user = changed.user.clone();
+            for task in &tasks {
+                if !by_hand.contains(&group(task)) {
+                    for name in FIELDS {
+                        let keys = ["consumers", task, name];
+                        editor.put(&mut user, &keys, field(&to, task, name), false);
+                    }
+                }
+            }
+            Draft::with_user(&changed.saved, changed.edits(), user)
+        })?;
+        // Orders set for all computers may have come back.
+        Ok(if orders_with(next.config(), leaving).next().is_none() {
+            next
+        } else {
+            changed
+        })
     }
 
     /// The second half: the level, and the reserve of every plan that is on.
@@ -345,31 +455,25 @@ impl Editor<'_> {
         self.view().plans_on(self.names).contains(plan)
     }
 
-    fn switch_plan(&self, plan: &str, on: bool) -> Result<Draft, Refusal> {
+    /// Whether a plan needs switching. Refuses a plan that is no question of the
+    /// quick setup, and a `change` that isn't possible on this computer.
+    fn may_switch(&self, plan: &str, change: bool) -> Result<bool, ChangeProblem> {
         // A plan that only the settings name has no sign-in here. Nothing says
         // how it is billed, so it could be a pay-per-use key.
         if !self.subjects.plans.contains_key(plan) {
-            return Err(ChangeProblem::UnknownPlan.into());
+            return Err(ChangeProblem::UnknownPlan);
         }
         if self.view().paid_automatic(plan).is_some() {
-            return Err(ChangeProblem::UnknownValue.into());
+            return Err(ChangeProblem::UnknownValue);
         }
-        if self.is_on(plan) == on {
-            return Ok(self.draft.clone());
+        if change {
+            self.editable("providers")?;
         }
-        self.editable("providers")?;
-        if let Some(earlier) = self.take_back(plan, on) {
-            return Ok(earlier);
-        }
-        if on {
-            self.switch_on(plan)
-        } else {
-            self.switch_off(plan)
-        }
+        Ok(change)
     }
 
-    /// The plan runs only when named, whatever its rules or its models' said
-    /// before. A model somebody barred from a task stays barred.
+    /// By its rules the plan runs only when named, whatever they or its models'
+    /// said before. A model somebody barred from a task stays barred.
     fn switch_off(&self, plan: &str) -> Result<Draft, Refusal> {
         let before = self.draft.config();
         let mut rules = before.rules_at(plan).cloned().unwrap_or_default();
@@ -382,10 +486,9 @@ impl Editor<'_> {
             rules.automatic_for = None;
             after = after.with_rules_at(&key, rules);
         }
-        let next = self.write_rules(&Target::Plan(plan.into()), &after, &[], |config| {
+        self.write_rules(&Target::Plan(plan.into()), &after, &[], |config| {
             !has_lifting_model(config, plan) && !picks(config, self.subjects, self.names, plan)
-        })?;
-        next.edit(self.subjects, |editor| editor.leave_orders(plan))
+        })
     }
 
     /// The plan's own task rules go, and its models follow the built-in rule
@@ -396,48 +499,34 @@ impl Editor<'_> {
         })
     }
 
-    /// Take the plan's models out of every order in the settings. An order may
-    /// use a model that otherwise runs only when named. One left empty is
+    /// Take the models of `plans` out of every order in the settings. An order
+    /// may use a model that otherwise runs only when named. One left empty is
     /// removed, and its tasks choose automatically.
-    fn leave_orders(&self, plan: &str) -> Result<Draft, Refusal> {
+    fn leave_orders(&self, plans: &BTreeSet<String>) -> Result<Draft, Refusal> {
         let config = self.draft.config();
-        if orders_with(config, plan).next().is_none() {
+        if orders_with(config, plans).next().is_none() {
             return Ok(self.draft.clone());
         }
         self.editable("consumers")?;
-        let view = self.view();
-        let saved = View::new(self.saved, self.subjects);
-        let own_mode = |draft: &Draft, task: &str| {
-            draft
-                .user
-                .pointer(&path(&["consumers", task, "mode"]))
-                .cloned()
-        };
+        let stays = |entry: &String| !plans.contains(plan_of(entry));
         // What each task with an order in the settings follows afterwards:
-        // `None` when its order is left empty. A task that lost its order to
-        // another plan's switch is read again, because the broader order it
-        // had to be kept off may go now.
-        let mut wanted: Vec<(&str, Option<Vec<String>>)> = Vec::new();
-        for task in self.names.broad_first() {
-            if let Some(mut order) = view.followed_order(task) {
-                order.retain(|entry| plan_of(entry) != plan);
-                wanted.push((task, (!order.is_empty()).then_some(order)));
-            } else if saved.followed_order(task).is_some()
-                && !self.owns_order(task)
-                && own_mode(self.draft, task) == Some(json!("demand"))
-                && own_mode(self.saved, task) != Some(json!("demand"))
-            {
-                wanted.push((task, None));
-            }
-        }
+        // `None` when its order is left empty.
+        let view = self.view();
+        let wanted: Vec<(&str, Option<Vec<String>>)> = self
+            .names
+            .broad_first()
+            .into_iter()
+            .filter_map(|task| {
+                let mut order = view.followed_order(task)?;
+                order.retain(stays);
+                Some((task, (!order.is_empty()).then_some(order)))
+            })
+            .collect();
         let mut left: Result<Draft, Refusal> = Err(ChangeProblem::CannotApply.into());
         for keep_map in self.map_choices() {
             let mut user = self.draft.user.clone();
-            for (task, order, mode) in orders_with(config, plan) {
-                let rest: Vec<&String> = order
-                    .iter()
-                    .filter(|entry| plan_of(entry) != plan)
-                    .collect();
+            for (task, order, mode) in orders_with(config, plans) {
+                let rest: Vec<&String> = order.iter().filter(|entry| stays(entry)).collect();
                 let emptied = rest.is_empty();
                 let rest = (!emptied).then(|| json!(rest));
                 self.put(&mut user, &["consumers", task, "ladder"], rest, keep_map);
@@ -445,14 +534,9 @@ impl Editor<'_> {
                     self.put(&mut user, &["consumers", task, "mode"], None, keep_map);
                 }
             }
-            for (task, order) in &wanted {
-                if order.is_none() {
-                    self.put(&mut user, &["consumers", task, "mode"], None, keep_map);
-                }
-            }
             let next = Draft::with_user(&self.draft.saved, self.draft.edits(), user)?;
             // The orders set for all computers can come back with such a model.
-            if orders_with(next.config(), plan).next().is_none() {
+            if orders_with(next.config(), plans).next().is_none() {
                 left = Ok(next);
                 break;
             }
@@ -475,102 +559,42 @@ impl Editor<'_> {
         })
     }
 
-    /// Whether the draft gives exactly this task an order.
-    fn owns_order(&self, task: &str) -> bool {
-        let order = path(&["consumers", task, "ladder"]);
-        self.draft.user.pointer(&order).is_some()
-    }
-
-    /// Undo the opposite switch: the settings from before it, if repeating it
-    /// on them gives exactly this draft.
+    /// Undo the opposite switch of a plan's rules: the rules from before it, if
+    /// repeating it on them gives exactly this draft.
     ///
-    /// Switching a plan off drops rules and shortens orders, and switching one
-    /// on drops the plan's rules. Without this step, off and on again would lose
-    /// them for good, although the person only took back a click. If anything the
-    /// switch wrote was changed since, there is nothing to take back.
+    /// Switching a plan off drops rules of the plan and its models, and
+    /// switching one on drops the plan's. Without this step, off and on again
+    /// would lose them for good, although the person only took back a click. If
+    /// a rule the switch wrote was changed since, there is nothing to take back.
     fn take_back(&self, plan: &str, on: bool) -> Option<Draft> {
-        let saved = &self.saved.user;
         let mut user = self.draft.user.clone();
-        let mut restore = |keys: &[&str]| {
-            self.put(&mut user, keys, saved.pointer(&path(keys)).cloned(), false);
-        };
         let mut entries = self.rules().entries_below(self.draft.config(), plan);
         entries.push(plan.into());
         for key in &entries {
-            restore(&[map_of(key), key, PIN_ONLY]);
-            for list in LISTS {
-                // Switching off touches no other list, so a later change to one
-                // of those is kept.
-                if !on || list == List::AutomaticFor {
-                    restore(&[map_of(key), key, list.field()]);
-                }
+            // Switching off touches no list but `automatic_for`, so a later
+            // change to one of the others is kept.
+            let lists = LISTS
+                .into_iter()
+                .filter(|list| !on || *list == List::AutomaticFor)
+                .map(List::field);
+            for field in lists.chain([PIN_ONLY]) {
+                let keys = [map_of(key), key, field];
+                let value = self.saved.user.pointer(&path(&keys)).cloned();
+                self.put(&mut user, &keys, value, false);
             }
         }
-        let mut attempts = vec![user];
-        if on {
-            self.restore_orders(&mut attempts[0], plan);
-            // A task without a mode may have lost it with its order, or somebody
-            // chose "automatic" for it. The check below tells which.
-            let mut with_modes = attempts[0].clone();
-            self.restore_modes(&mut with_modes, plan);
-            attempts.insert(0, with_modes);
-        }
-        attempts.into_iter().find_map(|user| {
-            let earlier = Draft::with_user(&self.draft.saved, self.draft.edits(), user).ok()?;
-            let again = earlier.edit(self.subjects, |editor| {
-                if editor.is_on(plan) != on {
-                    Err(ChangeProblem::CannotApply.into())
-                } else if on {
-                    editor.switch_off(plan)
-                } else {
-                    editor.switch_on(plan)
-                }
-            });
-            again
-                .is_ok_and(|again| same(&again.user, &self.draft.user))
-                .then_some(earlier)
-        })
-    }
-
-    /// Put the plan's models back where they are in the saved orders. Models of
-    /// other plans that left since stay out.
-    fn restore_orders(&self, user: &mut Value, plan: &str) {
-        for (task, order, _) in orders_with(self.saved.config(), plan) {
-            let keys = ["consumers", task, "ladder"];
-            let now = self.draft.user.pointer(&path(&keys));
-            let now = now.and_then(Value::as_array);
-            let order: Vec<&String> = order
-                .iter()
-                .filter(|entry| {
-                    plan_of(entry) == plan || now.is_some_and(|now| now.contains(&json!(entry)))
-                })
-                .collect();
-            self.put(user, &keys, Some(json!(order)), false);
-        }
-    }
-
-    /// Give the tasks that followed a saved order their saved mode back, except
-    /// where somebody chose "automatic" for a task that still has its order.
-    fn restore_modes(&self, user: &mut Value, plan: &str) {
-        let (saved, view) = (View::new(self.saved, self.subjects), self.view());
-        let lost: BTreeSet<&String> = orders_with(self.saved.config(), plan)
-            .map(|(task, ..)| task)
-            .filter(|task| !self.owns_order(task))
-            .collect();
-        for task in &self.names.tasks {
-            let restored = lost.contains(task)
-                || saved.followed_order(task).is_some_and(|order| {
-                    let left = view.written_order(task).unwrap_or_default();
-                    // Other plans that are still off can have emptied it too.
-                    view.followed_order(task).is_some()
-                        || (order.iter().any(|entry| plan_of(entry) == plan)
-                            && !order.iter().any(|entry| left.contains(entry)))
-                });
-            if restored {
-                let keys = ["consumers", task, "mode"];
-                let mode = self.saved.user.pointer(&path(&keys)).cloned();
-                self.put(user, &keys, mode, false);
+        let earlier = Draft::with_user(&self.draft.saved, self.draft.edits(), user).ok()?;
+        let again = earlier.edit(self.subjects, |editor| {
+            if editor.is_on(plan) != on {
+                Err(ChangeProblem::CannotApply.into())
+            } else if on {
+                editor.switch_off(plan)
+            } else {
+                editor.switch_on(plan)
             }
-        }
+        });
+        again
+            .is_ok_and(|again| same(&again.user, &self.draft.user))
+            .then_some(earlier)
     }
 }
