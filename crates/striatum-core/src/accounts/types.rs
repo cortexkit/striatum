@@ -34,6 +34,18 @@ impl GeneralWindow {
     }
 }
 
+/// The length a pool key uses for a monthly limit. Months differ in length and
+/// a producer may state none, so [`is_month_window`] decides whether a reported
+/// window is one; this value only names the period.
+pub const MONTH_WINDOW_MINUTES: u32 = 30 * 24 * 60;
+
+/// Whether a window of this kind and length covers a month: the producer calls
+/// it `monthly`, or it lasts between 28 and 31 days.
+pub fn is_month_window(kind: Option<&str>, minutes: Option<u32>) -> bool {
+    kind == Some("monthly")
+        || minutes.is_some_and(|minutes| (28 * 24 * 60..=31 * 24 * 60).contains(&minutes))
+}
+
 /// Family labels retained for exhaustion fences and allocation preferences.
 /// Applicable quota windows are derived from the producer's scope ids instead.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
