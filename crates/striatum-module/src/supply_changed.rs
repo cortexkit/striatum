@@ -108,8 +108,9 @@ impl Runners {
     pub(crate) fn publish(&mut self, runner: &str, serves: Option<&RunnerServes>, now: i64) {
         if let Some(serves) = serves {
             let grew = self.loaded && serves.adds_supply(self.last_good.get(runner), now);
-            // Compare with the last successful description even if an
-            // auto-enrolled runner was temporarily absent from the daemon.
+            // Compare with the runner's last successful description, also when
+            // the runner was away from the daemon in between: coming back with
+            // the same models is nothing new.
             self.last_good.insert(runner.to_owned(), serves.clone());
             if grew {
                 self.wake.changed();

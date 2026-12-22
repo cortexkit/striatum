@@ -183,7 +183,8 @@ async fn all_inadequate_reports_the_first_account_reset_and_a_capped_retry() {
             observed_at: RECOVERY_NOW as i64,
         })
         .unwrap();
-    // Quartz clears both its full windows before Flint clears the reserve.
+    // The account "quartz" gets room when the later of its two full windows
+    // resets, which is before "flint" is back under its keep-free line.
     set_account_resets(Some(FIRST_RESET + 1_800_000));
     assert_known_reset(&refusal(&route).await, FIRST_RESET + 600_000);
 }

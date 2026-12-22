@@ -2313,8 +2313,9 @@ pub(crate) async fn apply_live_listing_and_refresh(
     .await;
     refresh_derived_views(state, store, credentials, config).await;
     if view.is_some() {
-        // Callers can retry as soon as preferences_changed arrives. Publish it
-        // only after the new roster and its authentication methods are visible.
+        // This may send `preferences_changed`, and callers retry as soon as it
+        // arrives. So it runs only after the new logins and their sign-in
+        // methods are visible to a selection.
         if let (Ok(state), Ok(mut logins)) = (state.lock(), logins.lock()) {
             logins.publish(&state);
         }
