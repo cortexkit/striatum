@@ -553,17 +553,17 @@ impl Selection<'_> {
             Undecided::Refused(refusal) => return refusal,
             Undecided::Score(cause, no_route) => (cause, no_route),
         };
-        match cause {
+        let refusal = match cause {
+            ScoreRefusal::LoginConditions(conditions) => return Refusal::with(
+                RefusalCode::AuthRequired,
+                "The vault lists provider conditions that require action on the available logins.",
+                &conditions.detail(),
+            ),
             ScoreRefusal::HarnessUnavailable => self.runner_diagnostics.attach(
                 Refusal::no_route(NoRouteReason::HarnessUnavailable, None),
                 self.request,
                 self.registry,
                 "harness_routes",
-            ),
-            ScoreRefusal::LoginConditions(conditions) => Refusal::with(
-                RefusalCode::AuthRequired,
-                "The vault lists provider conditions that require action on the available logins.",
-                &conditions.detail(),
             ),
             ScoreRefusal::AccountsBlocked => {
                 let reset = no_route.earliest_reset.map(|reset| reset as u64);
@@ -592,7 +592,8 @@ impl Selection<'_> {
                 no_route_refusal(&no_route, self.now),
                 self.refused_window(&no_route),
             ),
-        }
+        };
+        self.with_paid_choice(refusal)
     }
 
     fn refused_window(&self, no_route: &NoRouteError) -> Option<&'static str> {

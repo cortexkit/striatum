@@ -1,0 +1,176 @@
+//! Say in a refused job that a paid key is waiting for a person's decision.
+
+use striatum_core::billing::RouteBilling;
+
+use super::*;
+use crate::settings_page::{waits_for_answer, Billing};
+
+impl Selection<'_> {
+    /// Name the plans whose key could take this job if the person allowed it,
+    /// in the detail and in one more sentence of the message.
+    pub(super) fn with_paid_choice(&self, mut refusal: Refusal) -> Refusal {
+        let plans = self.undecided_paid_plans();
+        if plans.is_empty() {
+            return refusal;
+        }
+        let named: Vec<String> = plans.iter().map(|plan| format!("\"{plan}\"")).collect();
+        let sentence = if named.len() == 1 {
+            format!(
+                "The pay-per-use key for {} could take this job, but it is used only when a model is named",
+                named[0]
+            )
+        } else {
+            format!(
+                "The pay-per-use keys for {} could take this job, but they are used only when a model is named",
+                named.join(", ")
+            )
+        };
+        let stop = if refusal.message.ends_with('.') {
+            ""
+        } else {
+            "."
+        };
+        refusal.message = format!(
+            "{}{stop} {sentence}; this can be allowed in the AI Model Routing settings.",
+            refusal.message
+        );
+        refusal
+            .detail
+            .insert("paid_choice".into(), json!({ "plans": plans }));
+        refusal
+    }
+
+    /// The pay-per-use plans nobody has decided about that have a model for
+    /// this request. Empty for a request that names its model, and when the
+    /// rules allow a subscription: that one does the work, and it is only empty
+    /// or paused now.
+    fn undecided_paid_plans(&self) -> BTreeSet<&str> {
+        let named = self.request.pin.is_some()
+            || self.request.pin_slot.is_some()
+            || self.project_pin.is_some();
+        let Some(classes) = self.classes.filter(|_| !named) else {
+            return BTreeSet::new();
+        };
+        let config = self.sources.operator_config;
+        // Cheap checks first: reading the accounts of a route is not, and most
+        // refusals have no key that waits for an answer.
+        let waiting = self.waiting_for_answer();
+        if waiting.is_empty() {
+            return BTreeSet::new();
+        }
+        let subscription = |fact: &ModelFact| {
+            !self.keyless_routes.contains(&fact_to_route(fact).route_key)
+                && classes.class(fact, false).subscription
+        };
+        let subscription_allowed = self.facts.iter().any(|fact| {
+            let key = fact_to_route(fact).route_key;
+            !fact.named_only
+                && !fact.decommissioned
+                && !fact.is_deprecated_upstream()
+                && striatum_core::model_facts::llm_classification_rejection(fact, false).is_none()
+                && config.route_allowed_on_plane(
+                    self.consumer,
+                    &key,
+                    false,
+                    fact.billing_plane.as_ref(),
+                    self.key_plan_covered.contains(&key),
+                )
+                && subscription(fact)
+        });
+        if subscription_allowed {
+            return BTreeSet::new();
+        }
+        // The settings page gives a plan one billing class for all its models.
+        // It asks only about pay-per-use plans, so a plan that a subscription
+        // covers in part, or that costs nothing, has no question to link to.
+        waiting
+            .into_iter()
+            .filter(|plan| {
+                let of_plan = || self.facts.iter().filter(|fact| fact.provider_id == *plan);
+                !of_plan().any(subscription)
+                    && of_plan().any(|fact| {
+                        !self.keyless_routes.contains(&fact_to_route(fact).route_key)
+                            && RouteBilling::from_priced_fact(fact, false)
+                                == RouteBilling::PayPerToken
+                            && !classes.class(fact, false).rows.is_empty()
+                    })
+            })
+            .collect()
+    }
+
+    /// The plans with a route that a runner and a key can serve, that meets the
+    /// request, and that only the missing answer keeps back.
+    fn waiting_for_answer(&self) -> BTreeSet<&str> {
+        // A task that follows an order gets nothing beside it. An order from
+        // the settings names its models, so no answer is needed for those.
+        let ordered = self.laddered().then(|| {
+            self.consumer_policy
+                .ladder
+                .iter()
+                .flatten()
+                .filter(|_| !self.consumer_policy.operator_ladder())
+                .filter_map(|entry| self.ladder_step(entry))
+                .flat_map(|step| step.routes)
+                .collect::<HashSet<String>>()
+        });
+        let waiting: HashSet<String> = self
+            .facts
+            .iter()
+            .filter(|fact| !fact.named_only)
+            .filter_map(|fact| {
+                let key = fact_to_route(fact).route_key;
+                let billing = Billing {
+                    plane: fact.billing_plane.clone(),
+                    key_plan_covered: self.key_plan_covered.contains(&key),
+                    plan_class: None,
+                };
+                (self.available.contains(&key)
+                    && ordered.as_ref().is_none_or(|routes| routes.contains(&key))
+                    && waits_for_answer(
+                        self.sources.operator_config,
+                        self.consumer,
+                        &key,
+                        &billing,
+                    ))
+                .then_some(key)
+            })
+            .collect();
+        if waiting.is_empty() {
+            return BTreeSet::new();
+        }
+        // What else could keep a route from this request, such as a missing
+        // capability or an exclusion the caller sent. The built-in rule is left
+        // out like for a named model; quota is no reason either way.
+        let mut input = self
+            .pass()
+            .input_with_policy(&waiting, Default::default(), true);
+        let variants = self.catalog_scoring(&mut input, false, None, None, false);
+        let rejections = self.eligible_rejections(&input.facts, &variants);
+        let admission = striatum_core::model_router::admit_routes_with_score_policy(
+            &input.facts,
+            None,
+            striatum_core::provider_model_spec::ExclusionPolicy {
+                operator: &input.operator_exclude_keys,
+                caller: &input.exclude_route_keys,
+            },
+            self.consumer_exclude,
+            input.required_capabilities,
+            &input.available_models,
+            &input.requirements,
+            &self.pass().routing_config(),
+            &rejections,
+            false,
+        );
+        let admitted: HashSet<&str> = admission
+            .admitted
+            .iter()
+            .map(|entry| entry.route.route_key.as_str())
+            .filter(|key| waiting.contains(*key))
+            .collect();
+        self.facts
+            .iter()
+            .filter(|fact| admitted.contains(fact_to_route(fact).route_key.as_str()))
+            .map(|fact| fact.provider_id.as_str())
+            .collect()
+    }
+}

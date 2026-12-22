@@ -54,6 +54,7 @@ mod eligible_routes;
 #[cfg(test)]
 mod eligible_routes_tests;
 pub(super) mod keyless;
+mod paid_choice;
 pub(super) mod prepared;
 pub(super) mod preview;
 mod price_answer;
