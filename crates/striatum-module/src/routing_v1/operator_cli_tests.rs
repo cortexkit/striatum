@@ -6,6 +6,7 @@ use striatum_core::route_state_store::CredentialRefusal;
 use subc_client_rs::CallError;
 use subc_protocol::FrameType;
 
+use super::super::conformance_tests::Harness;
 use super::{
     broad_runner_slot, configured, configured_with, operator, prepare_runner_preview, Route,
 };
@@ -88,10 +89,6 @@ fn what_if_rejects_conflicting_or_malformed_advanced_params() {
             r#""eq" conflicts with --eq"#,
         ),
         (&["--params", "[]"][..], "--params requires a JSON object"),
-        (
-            &["--params", r#"{"kind":"image"}"#][..],
-            "--params cannot set kind",
-        ),
     ] {
         let error = parse_startup_mode(
             ["what-if", "summary"]
@@ -103,6 +100,96 @@ fn what_if_rejects_conflicting_or_malformed_advanced_params() {
         .to_string();
         assert!(error.contains(expected), "{args:?}: {error}");
     }
+}
+
+#[test]
+fn what_if_with_a_kind_sends_a_media_preview_with_only_the_given_levels() {
+    let kind = ["what-if", "colliculus", "--params", r#"{"kind":"image"}"#];
+    assert_eq!(
+        request(&command(&kind)),
+        json!({"method": "route.what_if", "params": {
+            "consumer": "colliculus", "kind": "image", "requirements": {},
+            "privacy": "remote_allowed",
+        }})
+    );
+    let given = r#"{"kind":"image","privacy":"local_only","requirements":{"size":"1024x1024"}}"#;
+    assert_eq!(
+        request(&command(&[
+            "what-if",
+            "colliculus",
+            "--iq",
+            "80",
+            "--iq",
+            "20",
+            "--params",
+            given
+        ])),
+        json!({"method": "route.what_if", "params": {
+            "consumer": "colliculus", "kind": "image", "requirements": {"size":"1024x1024"},
+            "privacy": "local_only", "iqs": [80.0, 20.0],
+        }})
+    );
+}
+
+#[tokio::test]
+async fn what_if_previews_a_media_task_and_leaves_an_unknown_kind_to_routing() {
+    super::super::describe::with_candidate_capabilities(&["select_kind", "select_media"], async {
+        let harness = Harness::new("media-what-if-cli");
+        harness.edit_config(|config| {
+            config["consumers"] = json!({"colliculus":{"owner":"colliculus","pay_per_token":true}});
+        });
+        super::super::consumers::replace_catalog(&json!([
+            {"module_id":"colliculus","nonce_verified":true,"role_declarations":{
+                "media-provider/v1":{"engines":[{
+                    "kind":"image", "provider":"media-vendor", "model":"painter", "local":true,
+                    "formats":["image/png"], "languages":["en"], "latency_class":"batch"
+                }]},
+                "routing/v1":{"consumers":[{"name":"colliculus.image"}]}
+            }}
+        ]));
+        let direct = operator(&harness).await;
+        let what_if = |extra: &[&str]| {
+            command(&[&["what-if", "colliculus.image", "--params"][..], extra].concat())
+        };
+
+        for (args, expected) in [
+            (
+                &[r#"{"kind":"image"}"#][..],
+                "No IQ level: media-vendor/painter grade=- cost-usd=-",
+            ),
+            (
+                &[r#"{"kind":"image"}"#, "--iq", "20", "--iq", "80.5"][..],
+                "IQ 20: media-vendor/painter grade=- cost-usd=-\n\
+                 IQ 80.5: media-vendor/painter grade=- cost-usd=-",
+            ),
+            (
+                &[r#"{"kind":"video"}"#][..],
+                "No IQ level: no pick (no_route)",
+            ),
+        ] {
+            let preview = what_if(args);
+            let (frame, reply) = call(&direct, &preview).await;
+            assert_eq!(
+                frame,
+                FrameType::Response,
+                "{}",
+                String::from_utf8_lossy(&reply)
+            );
+            assert_eq!(preview.render_reply(&reply).unwrap(), expected);
+            let as_json = what_if(&[args, &["--json"]].concat());
+            assert_eq!(
+                serde_json::from_str::<Value>(&as_json.render_reply(&reply).unwrap()).unwrap(),
+                serde_json::from_slice::<Value>(&reply).unwrap()["result"]
+            );
+        }
+
+        let (frame, reply) = call(&direct, &what_if(&[r#"{"kind":"hologram"}"#])).await;
+        assert_eq!(frame, FrameType::Error);
+        let body: subc_protocol::ErrorBody = serde_json::from_slice(&reply).unwrap();
+        assert_eq!(body.code, "invalid_request");
+        assert_eq!(body.detail.as_ref().unwrap()["field"], "kind");
+    })
+    .await;
 }
 
 async fn call(route: &Route, command: &Command) -> (FrameType, Vec<u8>) {
