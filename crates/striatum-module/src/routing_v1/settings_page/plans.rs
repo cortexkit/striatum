@@ -24,7 +24,8 @@ pub(super) struct Row {
 struct AccountRow {
     account_id: String,
     label: Option<String>,
-    /// The most used window. Null when routing has no reading it trusts.
+    /// The most used window, ignoring limited windows on ready accounts if any
+    /// window still has headroom. Null when routing has no reading it trusts.
     used_percent: Option<f64>,
     window: Option<String>,
     resets_at_ms: Option<i64>,
@@ -82,10 +83,11 @@ fn accounts(
     plan.accounts
         .iter()
         .map(|account| {
-            let usage = Usage::read(plan_id, account, shown, deps, quota);
+            let ready = account.condition.is_none() && usable.contains(&account.id);
+            let usage = Usage::read(plan_id, account, shown, deps, quota, ready);
             let state = if let Some(condition) = &account.condition {
                 condition.clone()
-            } else if usable.contains(&account.id) {
+            } else if ready {
                 "ready".into()
             } else if usage.limited || fenced(plan_id, &account.id, shown) {
                 "out_of_quota".into()
@@ -154,6 +156,7 @@ impl Usage {
         shown: &Shown,
         deps: &Deps<'_>,
         quota: &crate::account_quota::SharedAccountQuota,
+        ready: bool,
     ) -> Self {
         let policy = shown.config.allocator_policy(plan_id);
         let ctx = Ctx {
@@ -164,16 +167,17 @@ impl Usage {
             now_ms: shown.known.classes.now_ms,
             classes: None,
         };
-        let status = super::super::reads::account_key_status(
-            &json!({"provider": plan_id, "account_id": account.id}),
-            plan_id,
-            &account.id,
-            &ctx,
-            deps,
-        )
-        .unwrap_or_default();
-        let limited = status["limit_state"] == "limited";
-        if !limited && status["limit_state"] != "available" {
+        let crate::account_selection::OpReply::Result(status) =
+            crate::account_selection::status::account_status_with_windows(
+                &json!({"provider": plan_id, "account_id": account.id}),
+                &ctx,
+                ready,
+            )
+        else {
+            return Self::default();
+        };
+        let limited = status["reason"]["code"] == "within_reserve";
+        if !limited && status["warm_ok"] != true {
             return Self::default();
         }
         let used = |window: &Value| window["used_percent"].as_f64();

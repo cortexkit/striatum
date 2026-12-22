@@ -611,16 +611,13 @@ impl Editor<'_> {
             return Ok(self.draft.clone());
         }
         let before = self.draft.config();
-        let billing = self.subjects.billing(plan);
         let saved = self
             .saved
             .config()
             .rules_at(plan)
             .and_then(|rules| rules.pin_only);
         for pin_only in [saved, None, Some(!on)] {
-            let named_only = pin_only.unwrap_or_else(|| {
-                before.pin_only_by_default(plan, billing.plane.as_ref(), billing.key_plan_covered)
-            });
+            let named_only = pin_only.unwrap_or(true);
             if named_only == on {
                 continue;
             }

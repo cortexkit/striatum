@@ -126,6 +126,43 @@ fn later_reads_add_new_rows_and_forget_days_that_fall_out() {
 }
 
 #[test]
+fn shutdown_stops_a_cold_demand_read_between_days() {
+    let ledger = ledger("demand-stop");
+    ledger.record("first-day", TODAY - 13 * DAY_MS, r#"{"iq":10}"#, CHOSEN);
+    ledger.record("second-day", TODAY - 12 * DAY_MS, r#"{"iq":20}"#, CHOSEN);
+    let store = &ledger.store;
+    let mut counts = store.demand_counts();
+    let mut checkpoints = 0;
+    let result = counts.refresh(store, day(TODAY), false, || {
+        checkpoints += 1;
+        if checkpoints == 3 {
+            // Metadata and the first day have been read. Stop before taking
+            // another reader from the pool, without relying on scan speed.
+            store.stop_recorded_demand_reads();
+        }
+        store.recorded_demand_reads_stopped()
+    });
+    assert_eq!(result.unwrap_err().0, "recorded demand reads stopped");
+    assert_eq!(checkpoints, 3);
+    assert!(counts.last_row.is_none());
+    assert!(counts.days.is_empty());
+}
+
+#[test]
+fn warmup_skips_a_store_without_a_decision_ledger() {
+    let ledger = ledger("demand-no-ledger");
+    ledger
+        .store
+        .with_writer_for_test(|conn| {
+            conn.execute_batch("ALTER TABLE model_route_decisions RENAME TO unavailable_ledger")
+        })
+        .unwrap();
+    ledger.store.warm_recorded_demands(TODAY).unwrap();
+    assert!(ledger.store.demand_counts().last_row.is_none());
+    assert!(ledger.store.recorded_demands(TODAY, 14).is_err());
+}
+
+#[test]
 fn neither_read_scans_the_ledger() {
     let ledger = ledger("demand-plan");
     for (sql, expected) in [
@@ -141,11 +178,17 @@ fn neither_read_scans_the_ledger() {
         let plan: String = ledger
             .store
             .with_reader_for_test(|conn| {
-                conn.query_row(
-                    &format!("EXPLAIN QUERY PLAN {sql}"),
-                    params![1, 2, NAMED_MODEL_EXPLANATION],
-                    |row| row.get(3),
-                )
+                let mut statement = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}"))?;
+                let binding = [
+                    1.into(),
+                    2.into(),
+                    rusqlite::types::Value::from(NAMED_MODEL_EXPLANATION.to_owned()),
+                    3.into(),
+                ];
+                let slots = statement.parameter_count();
+                statement.query_row(rusqlite::params_from_iter(&binding[..slots]), |row| {
+                    row.get(3)
+                })
             })
             .unwrap();
         assert!(plan.starts_with(expected), "{plan}");

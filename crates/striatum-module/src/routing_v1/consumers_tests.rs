@@ -328,7 +328,7 @@ async fn declared_placement_caller_runner_resolution_and_catalog_validation() {
 }
 
 #[tokio::test]
-async fn declared_placement_what_if_uses_unchanged_broca_parameter() {
+async fn declared_placement_what_if_checks_all_runners_unless_broca_is_requested() {
     super::describe::with_candidate_capabilities(&["consumer_declarations"], async {
         let h = harness();
         placement_catalog(
@@ -343,13 +343,25 @@ async fn declared_placement_what_if_uses_unchanged_broca_parameter() {
         });
         let operator = h.bind(reserved("callosum"), None).await;
         let mut request = json!({"consumer":"basal.task", "iqs":[30]});
-        let unresolved = operator.call("route.what_if", &request).await;
-        assert_eq!(unresolved.0, FrameType::Response, "{}", unresolved.1);
+        let all = operator.call("route.what_if", &request).await;
+        assert_eq!(all.0, FrameType::Response, "{}", all.1);
+        let result = &all.1["result"]["results"][0];
         assert_eq!(
-            unresolved.1["result"]["results"][0]["refusal"]["detail"]["reason"],
-            "caller_runner_unresolved",
+            result["pick"]["route"], "example-provider/model-b",
             "{}",
-            unresolved.1
+            all.1
+        );
+        // The preview reports models, not runners. Each of these models is
+        // configured on just one runner, so both placements were considered.
+        let adequate: std::collections::BTreeSet<_> = result["adequate"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| row["route"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            adequate,
+            ["example-provider/model-a", "example-provider/model-b"].into()
         );
         request["runner"] = json!("broca");
         let selected = operator.call("route.what_if", &request).await;

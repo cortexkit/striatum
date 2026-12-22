@@ -543,6 +543,10 @@ where
     )
     .await?;
     logging::startup_phase("background startup finished");
+    loops.spawn_once(
+        "recorded demand warmup",
+        routing_v1::warm_recorded_demands_after_delay(Arc::clone(store)),
+    );
 
     let min_band: SharedMinBand = Arc::new(std::sync::Mutex::new(
         config_overrides::live_config(&override_path).min_band(),
@@ -621,6 +625,7 @@ where
     drop(claims);
     drop(settings);
     shutdown.waiting_for("background loop joins and final quota snapshot flush");
+    store.stop_recorded_demand_reads();
     shutdown.begin();
     let flushed = quota_events::finish_clean_exit(loops, quota_cache, Arc::clone(store))
         .await

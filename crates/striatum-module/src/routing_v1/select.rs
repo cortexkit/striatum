@@ -1144,6 +1144,15 @@ async fn prepare_selection(
             request.runners.as_deref(),
             |module| credentials.runner_declarations.contains_key(module),
         )
+        .or_else(|refusal| {
+            // A settings client is not the eventual caller. Any enabled
+            // runner could ask for this task; an explicit runner filter still applies.
+            if evaluation.is_some() && refusal.detail["reason"] == "caller_runner_unresolved" {
+                Ok(None)
+            } else {
+                Err(refusal)
+            }
+        })
     } else {
         Ok(None)
     };

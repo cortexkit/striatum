@@ -277,6 +277,7 @@ impl Subjects {
         static UNKNOWN: Billing = Billing {
             plane: None,
             key_plan_covered: false,
+            plan_class: None,
         };
         self.models
             .get(key)

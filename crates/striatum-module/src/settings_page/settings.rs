@@ -384,14 +384,9 @@ impl<'a> View<'a> {
 
     /// Whether routing may pick a pay-per-use plan by itself, or `None` for a
     /// plan that isn't pay-per-use.
-    ///
-    /// The built-in rule decides what counts as pay-per-use. An API key whose
-    /// usage a subscription includes doesn't, and a `subscription` mark in the
-    /// settings wins either way.
     pub(crate) fn paid_automatic(&self, plan: &str) -> Option<Setting<bool>> {
-        let billing = self.subjects.billing(plan);
         let config = self.draft.config();
-        if !config.pin_only_by_default(plan, billing.plane.as_ref(), billing.key_plan_covered) {
+        if !self.plan_is_paid(plan) {
             return None;
         }
         let named_only = config
@@ -409,6 +404,21 @@ impl<'a> View<'a> {
             Setting::new(!named_only, source)
                 .options([true, false])
                 .locked(self.fleet_lock("providers")),
+        )
+    }
+
+    fn plan_is_paid(&self, plan: &str) -> bool {
+        let billing = self.subjects.billing(plan);
+        billing.plan_class.map_or_else(
+            // Only a view without the live catalog needs the settings-only rule.
+            || {
+                self.draft.config().pin_only_by_default(
+                    plan,
+                    billing.plane.as_ref(),
+                    billing.key_plan_covered,
+                )
+            },
+            |class| class == striatum_core::billing::RouteBilling::PayPerToken,
         )
     }
 

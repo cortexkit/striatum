@@ -4,6 +4,8 @@
 //! settings page needs only the picks, for hundreds of demands, so this
 //! prepares the task once. A pick or refusal here must equal the one
 //! `route.what_if` gives for the same settings, accounts and time.
+//! If a `caller_runner` placement can't name the caller's runner in a preview,
+//! any enabled runner is eligible. A runner filter still narrows that list.
 
 use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex};

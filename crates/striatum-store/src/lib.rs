@@ -954,6 +954,7 @@ pub struct SqliteRouteStateStore {
     /// rows, but does not apply operator grades used only for selection.
     catalog_facts: Mutex<Option<(CatalogFingerprintKey, Vec<CatalogFact>)>>,
     recorded_demands: Mutex<recorded_demands::DemandCounts>,
+    recorded_demand_reads_stopped: std::sync::atomic::AtomicBool,
     #[cfg(any(test, feature = "test-support"))]
     account_write_transactions: std::sync::Arc<AtomicU64>,
     #[cfg(any(test, feature = "test-support"))]

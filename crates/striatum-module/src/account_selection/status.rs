@@ -35,6 +35,12 @@ struct StatusWindow {
     reserve_window: ApplicableWindow,
 }
 
+impl StatusWindow {
+    fn limited(&self, policy: &striatum_core::accounts::AllocatorPolicy) -> bool {
+        100.0 - self.used_percent <= reserve_for(self.reserve_window, policy)
+    }
+}
+
 fn status_window(
     window: &RateWindow,
     reported_kind: Option<&str>,
@@ -66,6 +72,16 @@ fn status_window(
 }
 
 pub(crate) fn account_status(params: &Value, ctx: &Ctx<'_>) -> OpReply {
+    account_status_with_windows(params, ctx, false)
+}
+
+/// A ready account may still have exhausted windows for other models. The
+/// settings page asks for only the windows with headroom, if there are any.
+pub(crate) fn account_status_with_windows(
+    params: &Value,
+    ctx: &Ctx<'_>,
+    prefer_headroom: bool,
+) -> OpReply {
     let parsed: AccountStatusParams = match serde_json::from_value(params.clone()) {
         Ok(parsed) => parsed,
         Err(error) => return invalid(format!("invalid route.account_status params: {error}")),
@@ -215,7 +231,7 @@ pub(crate) fn account_status(params: &Value, ctx: &Ctx<'_>) -> OpReply {
             return WarmReason::ReadingMissing;
         }
         for window in &windows {
-            if 100.0 - window.used_percent <= reserve_for(window.reserve_window, ctx.policy) {
+            if window.limited(ctx.policy) {
                 return WarmReason::WithinReserve {
                     window: window.kind.clone(),
                 };
@@ -223,6 +239,9 @@ pub(crate) fn account_status(params: &Value, ctx: &Ctx<'_>) -> OpReply {
         }
         WarmReason::Headroom
     })();
+    if prefer_headroom && windows.iter().any(|window| !window.limited(ctx.policy)) {
+        windows.retain(|window| !window.limited(ctx.policy));
+    }
     OpReply::Result(json!({
         "provider": provider,
         "account_id": parsed.account_id,
