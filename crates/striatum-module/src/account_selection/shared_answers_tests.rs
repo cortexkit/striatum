@@ -144,12 +144,13 @@ impl Fixture {
         let mut first = self.context.clone();
         first.shared_answers = Some(Default::default());
         prepare(&mut first);
-        let before = self.ask(&first);
-        let mut second = first.clone();
+        // Asking can note who holds a probe, which a later copy would carry.
         assert!(
-            Arc::ptr_eq(first.group().unwrap(), second.clone().group().unwrap()),
+            Arc::ptr_eq(first.group().unwrap(), first.clone().group().unwrap()),
             "{member}: equal contexts share"
         );
+        let before = self.ask(&first);
+        let mut second = first.clone();
         change(&mut second);
         let mut alone = second.clone();
         alone.shared_answers = None;
@@ -212,7 +213,15 @@ fn every_input_keeps_different_contexts_apart() {
     fixture.case("config", true, none, reserved);
     let month_later = |context: &mut ClassContext| context.now_ms += 30 * 24 * HOUR;
     fixture.case("now_ms", true, none, month_later);
-    fixture.case("quota_module_absent", true, month_later, |context| {
+    // Readings from an hour ago are too old to use. While the module that reads
+    // them runs, the accounts wait for new ones.
+    let hour_later = |context: &mut ClassContext| {
+        context.now_ms += HOUR;
+        let (listing, _) = context.credentials.listing_version().unwrap();
+        let listing = listing.to_owned();
+        context.credentials.set_watch_confirmed(Some(&listing));
+    };
+    fixture.case("quota_module_absent", true, hour_later, |context| {
         context.quota_module_absent = true;
     });
     fixture.case(
