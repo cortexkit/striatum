@@ -162,6 +162,13 @@ pub(super) fn no_route_reason(no_route: &NoRouteError) -> NoRouteReason {
     }
 }
 
+pub(super) fn is_quota_blocker(reason: &str) -> bool {
+    matches!(
+        reason,
+        "quota_exhausted" | "subscription_reserve" | "no_eligible_account"
+    )
+}
+
 /// The scorer's failure as a v1 `no_route`. Retry timing is independent of the
 /// reason: even a quality refusal can have an adequate route behind a timed block.
 pub(super) fn no_route_refusal(no_route: &NoRouteError, now: f64) -> Refusal {
@@ -173,10 +180,7 @@ pub(super) fn no_route_refusal(no_route: &NoRouteError, now: f64) -> Refusal {
     if no_route.reason != RouteFailureReason::ConcurrencyFull
         && no_route.rejected.iter().any(|route| {
             Some(&route.route_key) == no_route.earliest_reset_route.as_ref()
-                && matches!(
-                    route.reason.as_str(),
-                    "quota_exhausted" | "subscription_reserve" | "no_eligible_account"
-                )
+                && is_quota_blocker(&route.reason)
         })
     {
         reset = super::super::quota_retry_hint(reset, now as u64);

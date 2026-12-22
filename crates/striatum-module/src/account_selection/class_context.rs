@@ -76,6 +76,8 @@ pub(crate) enum ProbeBinding {
 #[derive(Clone, Debug)]
 pub(crate) struct AccountBlock {
     pub reset_at_ms: Option<i64>,
+    /// Provider quota recovery, not a local recheck deadline for a fenced account.
+    pub quota_reset_at_ms: Option<i64>,
     pub limit_window: Option<&'static str>,
     pub lifetime: striatum_core::blocks::LifetimeClass,
     pub credential_code: Option<String>,
@@ -3036,8 +3038,8 @@ impl ClassContext {
         priced: bool,
         keep_free: f64,
     ) -> Option<AccountBlock> {
-        self.recovery_view(keep_free)
-            .account_recovery(provider, model, priced)
+        self.recovery_view()
+            .account_recovery(provider, model, priced, keep_free)
     }
 
     #[allow(clippy::too_many_arguments)]

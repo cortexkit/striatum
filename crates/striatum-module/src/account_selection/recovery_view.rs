@@ -30,21 +30,15 @@ pub(crate) fn recovery_view_builds(credentials: &crate::SharedBrocaCredentials) 
 /// only for retry diagnostics, never for admission.
 pub(crate) struct RecoveryView {
     recovered: ClassContext,
-    keep_free: f64,
     /// The allocator policy per provider with the keep-free margin applied,
-    /// so routes of the same provider share one copy.
-    policies: std::cell::RefCell<std::collections::HashMap<String, AllocatorPolicy>>,
+    /// so routes with the same margin share one copy.
+    policies: std::cell::RefCell<std::collections::HashMap<(String, u64), AllocatorPolicy>>,
 }
 
 impl ClassContext {
     /// Build the recovery view once; read each route with
     /// [`RecoveryView::account_recovery`].
-    ///
-    /// The settings keep-free margin for workers (`keep_free_percent`) can
-    /// exceed the allocator's own reserve. The view applies it only to its
-    /// own probes, so a weekly reset that frees that margin is diagnosed
-    /// without changing account admission policy.
-    pub(crate) fn recovery_view(&self, keep_free: f64) -> RecoveryView {
+    pub(crate) fn recovery_view(&self) -> RecoveryView {
         #[cfg(test)]
         {
             *RECOVERY_VIEW_BUILDS
@@ -80,7 +74,6 @@ impl ClassContext {
         );
         RecoveryView {
             recovered,
-            keep_free,
             policies: Default::default(),
         }
     }
@@ -89,18 +82,23 @@ impl ClassContext {
 impl RecoveryView {
     /// The dated account block for one route in this view, if its accounts
     /// are exhausted or reserve-limited.
+    /// Apply the model router's keep-free margin only to this diagnostic probe,
+    /// so it checks the same weekly headroom without changing account admission.
     pub(crate) fn account_recovery(
         &self,
         provider: &str,
         model: &str,
         priced: bool,
+        keep_free: f64,
     ) -> Option<AccountBlock> {
         let mut policies = self.policies.borrow_mut();
-        let policy = policies.entry(provider.to_owned()).or_insert_with(|| {
-            let mut policy = self.recovered.config.allocator_policy_ref(provider).clone();
-            policy.reserve_seven_day = policy.reserve_seven_day.max(self.keep_free);
-            policy
-        });
+        let policy = policies
+            .entry((provider.to_owned(), keep_free.to_bits()))
+            .or_insert_with(|| {
+                let mut policy = self.recovered.config.allocator_policy_ref(provider).clone();
+                policy.reserve_seven_day = policy.reserve_seven_day.max(keep_free);
+                policy
+            });
         self.recovered
             .blocked_account_with_policy(provider, model, priced, policy)
     }
