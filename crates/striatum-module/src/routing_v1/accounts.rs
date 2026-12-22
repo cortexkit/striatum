@@ -1402,8 +1402,9 @@ fn account_refusal(code: &str, message: String, detail: Option<&Value>) -> Refus
 
 /// Credential and route fences share the pool refusal code with quota walls.
 /// When exclusions have dates, only shorten the hint if every exclusion at
-/// that deadline is a quota cause. For undated exclusions, disregard rows
-/// that only explain why an account wasn't considered.
+/// that deadline is a quota cause. The allocator's own quota exclusions carry
+/// no date and supply the deadline when present, so disregard rows next to
+/// them that only explain why an account wasn't considered.
 fn quota_recovery_exclusions(exclusions: Option<&Value>, reset: u64) -> bool {
     let Some(exclusions) = exclusions
         .and_then(Value::as_array)
@@ -1417,20 +1418,24 @@ fn quota_recovery_exclusions(exclusions: Option<&Value>, reset: u64) -> bool {
             Some("below_reserve" | "below_broca_floor" | "scope_exhausted" | "confirmed_fence")
         )
     };
-    if exclusions
-        .iter()
-        .any(|row| row["reset_at_ms"].as_u64().is_some())
-    {
+    let dated = |row: &Value| row["reset_at_ms"].as_u64().is_some();
+    let undated_quota = exclusions.iter().any(|row| quota(row) && !dated(row));
+    if !undated_quota && exclusions.iter().any(dated) {
         let recovering: Vec<_> = exclusions
             .iter()
             .filter(|row| row["reset_at_ms"].as_u64() == Some(reset))
             .collect();
         !recovering.is_empty() && recovering.into_iter().all(quota)
     } else {
-        // An account the runner didn't offer can't supply a recovery time.
+        // Neither an account the runner didn't offer nor one the allocator
+        // skipped for its route fence supplied this recovery time.
         let mut relevant = exclusions
             .iter()
-            .filter(|row| row["reason"].as_str() != Some("not_in_runner_candidates"))
+            .filter(|row| match row["reason"].as_str() {
+                Some("not_in_runner_candidates") => false,
+                Some("route_fenced") => !dated(row),
+                _ => true,
+            })
             .peekable();
         relevant.peek().is_some() && relevant.all(quota)
     }

@@ -43,24 +43,18 @@ impl Overrides {
         let global_consumers = consumer_map(global).ok_or_else(fail)?;
         let mut result = Self::default();
         result.applied = Self::has_scoped_layer(view);
-        // Compare global-only settings without copying the document or treating a
-        // removed runner item as a change to the user's enrollment policy.
-        result.ignored_policy = effective.iter().any(|(key, value)| {
-            !matches!(key.as_str(), "consumers" | "model_limits") && global.get(key) != Some(value)
-        }) || global.keys().any(|key| {
-            !matches!(key.as_str(), "consumers" | "model_limits") && !effective.contains_key(key)
+        // The view names the layer that set each value. Its values must not be
+        // compared with `global`: the two can come from different versions of
+        // the user's file, and an edit would then look like a project setting.
+        result.ignored_policy = effective.keys().any(|key| {
+            !matches!(key.as_str(), "consumers" | "model_limits")
+                && scoped_source(&view.sources, &format!("/{}", pointer_token(key)), true)
         });
         if scoped_source(&view.sources, "/model_limits/alfonsos", true) {
             return Err(vec![
                 "model_limits.alfonsos is only allowed in global settings".into(),
             ]);
         }
-        result.ignored_policy |= effective
-            .get("model_limits")
-            .and_then(|value| value.get("alfonsos"))
-            != global
-                .get("model_limits")
-                .and_then(|value| value.get("alfonsos"));
         if let Some(limits) = effective.get("model_limits") {
             let limits: ModelLimits = serde_json::from_value(limits.clone())
                 .map_err(|error| vec![format!("model_limits: {error}")])?;
@@ -83,19 +77,18 @@ impl Overrides {
         let mut projected = BTreeMap::new();
         for (name, entry) in consumers.into_iter().flatten() {
             let entry = entry.as_object().ok_or_else(fail)?;
-            let global_entry = global_consumers
-                .and_then(|entries| entries.get(name))
-                .and_then(Value::as_object);
             let pointer = format!("/consumers/{}", pointer_token(name));
-            if global_entry.is_none() && scoped_source(&view.sources, &pointer, true) {
+            let in_global = global_consumers.is_some_and(|entries| entries.contains_key(name));
+            if !in_global && scoped_source(&view.sources, &pointer, true) {
                 result.names.insert(name.clone());
             }
-            result.ignored_policy |= entry.iter().any(|(key, value)| {
-                !scoped_field(key) && global_entry.and_then(|entry| entry.get(key)) != Some(value)
-            }) || global_entry.is_some_and(|entry_before| {
-                entry_before
-                    .keys()
-                    .any(|key| !scoped_field(key) && !entry.contains_key(key))
+            result.ignored_policy |= entry.keys().any(|key| {
+                !scoped_field(key)
+                    && scoped_source(
+                        &view.sources,
+                        &format!("{pointer}/{}", pointer_token(key)),
+                        true,
+                    )
             });
             let mut fields = Map::new();
             for key in ["runners", "service_tier", "service_tiers"] {
@@ -160,12 +153,6 @@ impl Overrides {
                 projected.insert(name.clone(), policy);
             }
         }
-        result.ignored_policy |= global_consumers.into_iter().flatten().any(|(name, entry)| {
-            !consumers.is_some_and(|entries| entries.contains_key(name))
-                && entry
-                    .as_object()
-                    .is_some_and(|entry| entry.keys().any(|key| !scoped_field(key)))
-        });
         result.applied |= !result.names.is_empty() || !projected.is_empty();
         result.consumers = Arc::new(projected);
         Ok(result)

@@ -93,6 +93,7 @@ fn operator_subcommand_help_prints_scoped_usage() {
                 "--json",
                 "--module",
                 "docs/route-what-if.md",
+                r#"preview a media task: --params '{"kind":"image"}'"#,
             ][..],
         ),
     ] {

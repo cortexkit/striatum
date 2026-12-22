@@ -133,6 +133,12 @@ doesn't place any models.
   same error `route.select_panel` returns. `runners` defaults to `[runner]` when
   the top-level `runner` is given. Unknown members are rejected.
 
+* `kind`: previews a media task instead, for example `"image"`. The request then
+  takes only `consumer`, `kind`, `requirements`, `privacy` and an optional `iqs`.
+  From the command line, `ck striatum what-if <consumer> --params '{"kind":"image"}'`
+  fills in `"requirements": {}` and `"privacy": "remote_allowed"` when they are
+  absent, and sends `iqs` only when `--iq` is given.
+
 Consumer policy, global exclusions, configured service tiers, grades, pricing
 (except the explicit request-local `pricing_patch`),
 runner availability and account eligibility all remain in force. As with

@@ -30,6 +30,7 @@ const WHAT_IF_USAGE: &str = "Usage: ck-striatum what-if <consumer> [options]\n\
     \x20 --params <json-object>  Add advanced params: policy_patch, pricing_patch,\n\
     \x20                         runner_declarations, head_choices, workloads, and panel.\n\
     \x20                         See docs/route-what-if.md; panel results require --json.\n\
+    \x20                         Add kind to preview a media task: --params '{\"kind\":\"image\"}'.\n\
     \x20 --module <id>           Target module (default: SUBC_MODULE_ID or striatum).\n\
     \x20 --json                  Print the result object as JSON.\n\
     \x20 -h, --help              Print this help and exit.\n";
@@ -157,12 +158,6 @@ fn parse_leaf(
         Operation::WhatIf => {
             let consumer = required(usage, positional, "<consumer>")?;
             let mut params = advanced.unwrap_or_default();
-            if params.contains_key("kind") {
-                return Err(usage_error(
-                    usage,
-                    "--params cannot set kind for an IQ sweep",
-                ));
-            }
             set_param(
                 usage,
                 &mut params,
@@ -179,9 +174,18 @@ fn parse_leaf(
             if let Some(runner) = runner {
                 set_param(usage, &mut params, "runner", "--runner", json!(runner))?;
             }
-            params
-                .entry("iqs")
-                .or_insert_with(|| json!((0..=100).step_by(10).collect::<Vec<_>>()));
+            if params.contains_key("kind") {
+                // Routing requires both members. A preview starts no job, so
+                // assume the least restricted one unless --params says more.
+                params.entry("requirements").or_insert_with(|| json!({}));
+                params
+                    .entry("privacy")
+                    .or_insert_with(|| json!("remote_allowed"));
+            } else {
+                params
+                    .entry("iqs")
+                    .or_insert_with(|| json!((0..=100).step_by(10).collect::<Vec<_>>()));
+            }
             Request::WhatIf(params)
         }
     };
@@ -285,8 +289,9 @@ impl Command {
         if self.json {
             return serde_json::to_string(result).map_err(ModuleError::Json);
         }
-        match self.request {
+        match &self.request {
             Request::ClearFences(_) => render_lifted_fences(result),
+            Request::WhatIf(params) if params.contains_key("kind") => render_media(result),
             Request::WhatIf(_) => render_sweep(result),
         }
     }
@@ -332,16 +337,68 @@ fn render_lifted_fences(result: &Value) -> Result<String, ModuleError> {
         .join("\n"))
 }
 
+#[derive(Deserialize)]
+struct Refusal {
+    code: String,
+}
+
+fn no_pick(refusal: Option<&Refusal>) -> String {
+    refusal.map_or_else(
+        || "no pick".into(),
+        |refusal| format!("no pick ({})", refusal.code),
+    )
+}
+
+fn render_media(result: &Value) -> Result<String, ModuleError> {
+    #[derive(Deserialize)]
+    struct Pick {
+        route: String,
+        grade: Option<f64>,
+        cost_usd: Option<f64>,
+    }
+
+    #[derive(Deserialize)]
+    struct Row {
+        iq: Option<f64>,
+        pick: Option<Pick>,
+        refusal: Option<Refusal>,
+    }
+
+    #[derive(Deserialize)]
+    struct MediaResult {
+        results: Vec<Row>,
+    }
+
+    let known = |value: Option<f64>| value.map_or_else(|| "-".into(), |value| value.to_string());
+    let reply = MediaResult::deserialize(result).map_err(ModuleError::Json)?;
+    Ok(reply
+        .results
+        .iter()
+        .map(|row| {
+            // Neither the request nor the task's settings need to set a level.
+            let level = row
+                .iq
+                .map_or_else(|| "No IQ level".into(), |iq| format!("IQ {iq}"));
+            let pick = match &row.pick {
+                Some(pick) => format!(
+                    "{} grade={} cost-usd={}",
+                    pick.route,
+                    known(pick.grade),
+                    known(pick.cost_usd)
+                ),
+                None => no_pick(row.refusal.as_ref()),
+            };
+            format!("{level}: {pick}")
+        })
+        .collect::<Vec<_>>()
+        .join("\n"))
+}
+
 fn render_sweep(result: &Value) -> Result<String, ModuleError> {
     #[derive(Deserialize)]
     struct Pick {
         route: String,
         variant: Option<String>,
-    }
-
-    #[derive(Deserialize)]
-    struct Refusal {
-        code: String,
     }
 
     #[derive(Deserialize)]
@@ -368,10 +425,7 @@ fn render_sweep(result: &Value) -> Result<String, ModuleError> {
                 pick.route,
                 pick.variant.as_deref().unwrap_or("-")
             ),
-            None => match &row.refusal {
-                Some(refusal) => format!("IQ {}: no pick ({})", row.iq, refusal.code),
-                None => format!("IQ {}: no pick", row.iq),
-            },
+            None => format!("IQ {}: {}", row.iq, no_pick(row.refusal.as_ref())),
         })
         .collect::<Vec<_>>()
         .join("\n"))
