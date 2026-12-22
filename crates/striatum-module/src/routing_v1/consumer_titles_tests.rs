@@ -215,6 +215,13 @@ async fn recorded_samples_match_the_handler() {
     assert_eq!(frame, FrameType::Response, "{reply}");
     // The rest of the describe reply (ops, runners, account policies) is
     // recorded by other sample sets; these two members carry the titles.
+    // These samples were published before `consumer_descriptions` existed.
+    let capabilities: Vec<_> = reply["result"]["capabilities"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|group| **group != "consumer_descriptions")
+        .collect();
     samples.push((
         "role-describe.json",
         json!({
@@ -222,7 +229,7 @@ async fn recorded_samples_match_the_handler() {
             "settings": settings(),
             "request": {"method": "role.describe", "params": params},
             "reply": {"result": {
-                "capabilities": reply["result"]["capabilities"],
+                "capabilities": capabilities,
                 "consumers": reply["result"]["consumers"],
             }},
         }),

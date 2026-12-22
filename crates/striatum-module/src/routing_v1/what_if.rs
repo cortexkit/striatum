@@ -250,8 +250,9 @@ pub(super) async fn what_if_with_profile_lookup(
             "consumer is not registered",
         ));
     }
-    // Settings screens label the previewed task with its declared title.
+    // Settings screens show the previewed task's own display text.
     let title = registry.title(&params.consumer).map(str::to_owned);
+    let description = registry.description(&params.consumer).map(str::to_owned);
     drop(registry);
     let panels = params
         .panel
@@ -413,6 +414,9 @@ pub(super) async fn what_if_with_profile_lookup(
             "anchor_version": live.scoring_anchor_version(), "concurrency":concurrency.report()});
     if let Some(title) = title {
         result["title"] = json!(title);
+    }
+    if let Some(description) = description {
+        result["description"] = json!(description);
     }
     if !panels.is_empty() {
         let dry = super::panels::DryRun {

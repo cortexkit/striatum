@@ -1,7 +1,9 @@
 //! `role.describe`: the role, its ops, the configured consumers and the
 //! requirement members this provider reads.
 
-use cortexkit_role_routing::capabilities::{SELECT_HARNESS_CAPABILITIES, SELECT_WORKLOAD};
+use cortexkit_role_routing::capabilities::{
+    CONSUMER_DESCRIPTIONS, SELECT_HARNESS_CAPABILITIES, SELECT_WORKLOAD,
+};
 use cortexkit_role_routing::describe::{ConsumerEntry, RoleDescribe};
 use cortexkit_role_routing::errors::Refusal;
 use serde_json::Value;
@@ -19,6 +21,7 @@ pub(super) const CAPABILITIES: &[&str] = &[
     cortexkit_role_routing::capabilities::CONSUMER_DECLARATIONS,
     cortexkit_role_routing::capabilities::CONSUMER_PRIORITY,
     cortexkit_role_routing::capabilities::CONSUMER_TITLES,
+    CONSUMER_DESCRIPTIONS,
     SELECT_WORKLOAD,
     cortexkit_role_routing::capabilities::SELECT_KIND,
     cortexkit_role_routing::capabilities::SELECT_MEDIA,
@@ -139,6 +142,8 @@ pub(crate) fn inherit_capabilities<F: std::future::Future>(
 pub(super) fn describe(deps: &Deps<'_>) -> Result<Value, Refusal> {
     let config = operator_config(deps);
     let registry = super::consumers::effective(&config);
+    let mut capabilities = capabilities();
+    let serves_descriptions = capabilities.contains(&CONSUMER_DESCRIPTIONS);
     let consumers = registry
         .names()
         .into_iter()
@@ -149,17 +154,16 @@ pub(super) fn describe(deps: &Deps<'_>) -> Result<Value, Refusal> {
                 .consumer_policy(&id, &Default::default(), &registry.policies)
                 .pay_per_token
                 .unwrap_or(false);
-            let title = registry.title(&id).map(str::to_owned);
-            let entry = ConsumerEntry::new(id, priced_only);
-            match title {
-                Some(title) => entry.with_title(title),
-                None => entry,
+            let mut entry = ConsumerEntry::new(id, priced_only);
+            entry.title = registry.title(&entry.id).map(str::to_owned);
+            if serves_descriptions {
+                entry.description = registry.description(&entry.id).map(str::to_owned);
             }
+            entry
         })
         .collect();
     // A `detail: true` select is answered with the selection's explanation
     // lines, rejections and score.
-    let mut capabilities = capabilities();
     if deps
         .quota_cache
         .lock()
