@@ -68,19 +68,25 @@ pub(super) fn decode(
         graded: row
             .get("quality.graded_effort")
             .and_then(|v| read("quality.graded_effort", v)),
-        // Fusiform serves the vendor default as `{"type":"effort","value":E}`,
-        // the same entry shape as `capability.reasoning_options`, not as a bare
-        // effort string like the workload and grade keys.
-        vendor_default: row.get("capability.reasoning_default").and_then(|v| {
-            match (v.get("type").and_then(Value::as_str), v.get("value")) {
-                (Some("effort"), Some(effort)) => read("capability.reasoning_default", effort),
-                _ if v.is_null() => None,
-                _ => {
-                    tracing::warn!(route, %v, "ignoring malformed capability.reasoning_default");
-                    None
+        // A sign-in route can have its own default, a plain string: the vendor's
+        // API default doesn't hold there. Fusiform serves the API default as
+        // `{"type":"effort","value":E}`, the same entry shape as
+        // `capability.reasoning_options`, not as a bare effort string like the
+        // route, workload and grade keys.
+        vendor_default: row
+            .get("route.reasoning_default")
+            .and_then(|v| read("route.reasoning_default", v))
+            .or_else(|| {
+                let v = row.get("capability.reasoning_default")?;
+                match (v.get("type").and_then(Value::as_str), v.get("value")) {
+                    (Some("effort"), Some(effort)) => read("capability.reasoning_default", effort),
+                    _ if v.is_null() => None,
+                    _ => {
+                        tracing::warn!(route, %v, "ignoring malformed capability.reasoning_default");
+                        None
+                    }
                 }
-            }
-        }),
+            }),
         ..Default::default()
     };
     for (key, value) in row.as_object().into_iter().flatten() {

@@ -123,3 +123,32 @@ fn vendor_default_reads_only_the_typed_effort_entry() {
     );
     assert_eq!(decode_default(json!({"type":"effort"})), None);
 }
+
+/// The current golden has sign-in routes that state only their own default.
+#[test]
+fn a_routes_own_default_goes_before_the_api_default() {
+    let golden: Value = serde_json::from_str(include_str!(
+        "../../fixtures/fusiform-74103148/served-payloads.json"
+    ))
+    .unwrap();
+    const ROUTE: &str = "google/antigravity-claude-sonnet-5-5";
+    fn row_with_default(value: &Value) -> Option<&Value> {
+        match value {
+            Value::Object(map) => map
+                .get(ROUTE)
+                .filter(|row| row.get("route.reasoning_default").is_some())
+                .or_else(|| map.values().find_map(row_with_default)),
+            Value::Array(items) => items.iter().find_map(row_with_default),
+            _ => None,
+        }
+    }
+    let mut row = row_with_default(&golden).unwrap().clone();
+    let offered = || Some(["low", "medium", "high"].map(String::from).to_vec());
+    let vendor_default = |row: &Value| decode(ROUTE, row, offered()).unwrap().vendor_default;
+    assert_eq!(vendor_default(&row).as_deref(), Some("low"));
+    row["capability.reasoning_default"] = json!({"type":"effort","value":"high"});
+    assert_eq!(vendor_default(&row).as_deref(), Some("low"));
+    // A default the route doesn't offer is no default; the API one still counts.
+    row["route.reasoning_default"] = json!("xhigh");
+    assert_eq!(vendor_default(&row).as_deref(), Some("high"));
+}
