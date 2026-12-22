@@ -8,7 +8,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Number, Value};
+use serde_json::{json, Number};
 
 use super::changes::{known_value, map_of, Change, Editor};
 use super::draft::{path, same, Draft};
