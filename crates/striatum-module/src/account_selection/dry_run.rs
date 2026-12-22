@@ -42,6 +42,11 @@ impl Sweep {
         }
     }
 
+    /// This copy's present state.
+    pub(crate) fn state(&self) -> Arc<AccountState> {
+        Arc::new(self.state.lock().unwrap().clone())
+    }
+
     /// Block every account that could serve one of `providers` now, with the
     /// record a confirmed usage limit leaves. An account that is already blocked
     /// keeps its own record and reset, so a provider that is really out of

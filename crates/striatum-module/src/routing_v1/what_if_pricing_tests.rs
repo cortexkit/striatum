@@ -968,3 +968,45 @@ async fn what_if_banked_capacity_patch_is_provider_scoped_and_does_not_publish()
         .banked_resets_capacity
         .contains("openai"));
 }
+
+/// Task prices follow the iq band, so the cheapest adequate model can change at
+/// every tenth point, and one band has no profile for one model.
+#[tokio::test]
+async fn task_preview_agrees_when_prices_change_by_iq_band() {
+    let _clock = crate::InjectedClock::set(1_000_000);
+    let (harness, _pools, fixture) = setup(false);
+    for consumer in ["mason", "sidekick"] {
+        let profiles = profiles(consumer, &fixture);
+        let missing = profiles.keys().min().unwrap().clone();
+        let lookup = move |_: &str, iq: f64, facts: &[striatum_core::ModelFact]| {
+            let band = usize::from(striatum_core::task_profile::iq_bucket(iq).unwrap());
+            crate::select::TaskProfileLookup {
+                profiles: facts
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(at, fact)| {
+                        let key = format!("{}/{}", fact.provider_id, fact.model_id);
+                        let mut profile = profiles
+                            .get(&key)
+                            .filter(|_| band != 3 || key != missing)?
+                            .clone();
+                        let scale = 1.0 + ((band + at) * 7 % 5) as f64 * 3.0;
+                        profile.tokens.fresh_input *= scale;
+                        profile.tokens.output_excluding_reasoning *= scale;
+                        Some((striatum_core::fact_to_route(fact).route_key, profile))
+                    })
+                    .collect(),
+                providers_without_cache_write_reports: Default::default(),
+            }
+        };
+        for patch in [json!({}), json!({"overqualification":"cost_scaled"})] {
+            let rows = crate::routing_v1::task_preview_tests::agree_with_profiles(
+                &harness,
+                json!({"consumer":consumer, "pricing_patch":patch}),
+                &lookup,
+            )
+            .await;
+            assert!(crate::routing_v1::task_preview_tests::distinct(&rows) > 1);
+        }
+    }
+}

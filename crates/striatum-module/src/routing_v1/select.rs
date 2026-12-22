@@ -1919,6 +1919,9 @@ async fn select_at_tier_attempt(
         runner_diagnostics: &inputs.runner_diagnostics,
         runners,
         runs,
+        private_accounts: evaluation
+            .filter(|view| view.task.is_some())
+            .map(|view| view.accounts.state()),
         preview: None,
         efforts: &shared.efforts,
         workload: inputs.workload,
@@ -2464,6 +2467,8 @@ struct Selection<'a> {
     runner_diagnostics: &'a super::runners::TaskRunnerDiagnostics,
     runners: &'a [RunnerPolicy],
     runs: &'a RunsRoute<'a>,
+    /// The account state of a task query, which may assume exhausted accounts.
+    private_accounts: Option<std::sync::Arc<crate::account_state::AccountState>>,
     /// Scoring shared by the demands of a task query.
     preview: Option<&'a preview::Prepared>,
     efforts: &'a effort_preview::Efforts,
@@ -3550,6 +3555,7 @@ impl<'a> Selection<'a> {
             &selected.model.provider_id,
             &selected.model.model_id,
             self.priced_per_token,
+            self.private_accounts.as_ref(),
         )
         .map_err(|refusal| {
             if matches!(

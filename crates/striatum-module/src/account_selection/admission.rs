@@ -1535,7 +1535,7 @@ pub(crate) fn preflight_model_for_class(
     model: &str,
     priced_per_token: bool,
 ) -> Result<(), (String, String)> {
-    preflight_model_for_class_with_reset(ctx, provider, model, priced_per_token)
+    preflight_model_for_class_with_reset(ctx, provider, model, priced_per_token, None)
         .map_err(|refusal| (refusal.code, refusal.message))
 }
 pub(crate) struct PreflightRefusal {
@@ -1545,11 +1545,15 @@ pub(crate) struct PreflightRefusal {
 }
 
 /// Keep dated account evidence separate from the legacy diagnostic message.
+///
+/// `private` replaces the published account state for a preview that assumes
+/// limits nobody reported.
 pub(crate) fn preflight_model_for_class_with_reset(
     ctx: &Ctx<'_>,
     provider: &str,
     model: &str,
     priced_per_token: bool,
+    private: Option<&std::sync::Arc<crate::account_state::AccountState>>,
 ) -> Result<(), PreflightRefusal> {
     if !ctx.flags.enabled {
         return Ok(());
@@ -1587,7 +1591,9 @@ pub(crate) fn preflight_model_for_class_with_reset(
         });
     // Demand comes from the published account state; a private projection
     // has none and reads SQL.
-    let state = if ctx.store.is_private_account_copy() {
+    let state = if let Some(private) = private {
+        Some(private.clone())
+    } else if ctx.store.is_private_account_copy() {
         None
     } else {
         Some(

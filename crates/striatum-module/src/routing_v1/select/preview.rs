@@ -49,7 +49,9 @@ struct ScoringKey {
     pinned: bool,
     explicit_variant: Option<String>,
     recovery_key: Option<String>,
-    available: HashSet<String>,
+    /// `None` for the selection's own usable routes, which stay the same set
+    /// for every demand and are too many to compare each time.
+    available: Option<HashSet<String>>,
 }
 
 /// State the demands of one task query share. It must not outlive a change to
@@ -134,11 +136,15 @@ impl Prepared {
         explicit_variant: Option<&str>,
         recovery_key: Option<&str>,
     ) -> Rc<Scoring> {
+        let usable = std::ptr::eq(available, selection.usable);
         if let Some((_, scoring)) = self.scorings.borrow().iter().find(|(key, _)| {
             key.pinned == pinned
                 && key.explicit_variant.as_deref() == explicit_variant
                 && key.recovery_key.as_deref() == recovery_key
-                && key.available == *available
+                && match &key.available {
+                    Some(known) => !usable && known == available,
+                    None => usable,
+                }
         }) {
             return scoring.clone();
         }
@@ -154,7 +160,7 @@ impl Prepared {
                 pinned,
                 explicit_variant: explicit_variant.map(str::to_owned),
                 recovery_key: recovery_key.map(str::to_owned),
-                available: available.clone(),
+                available: (!usable).then(|| available.clone()),
             },
             scoring.clone(),
         ));
@@ -334,14 +340,19 @@ impl<'a> TaskQuery<'a> {
                     selection.classifier_order = Some(order);
                     selection.recovery_available = recovery;
                 }
-                answer.outcomes.push(selection.outcome(&mut routes));
-                answer.outcomes.len() - 1
+                let outcome = selection.outcome(&mut routes);
+                let known = answer.outcomes.iter().position(|known| *known == outcome);
+                known.unwrap_or_else(|| {
+                    answer.outcomes.push(outcome);
+                    answer.outcomes.len() - 1
+                })
             });
             answer.points.push(outcome);
         }
         if !classifier {
             if selection.laddered() && !pinned {
                 selection.demand = ModelRequirements { iq: 0.0, eq: 0.0 };
+                let scoring = prepared.automatic(&selection);
                 answer.ladder = Some(
                     selection
                         .consumer_policy
@@ -350,7 +361,7 @@ impl<'a> TaskQuery<'a> {
                         .flatten()
                         .map(|entry| LadderEntry {
                             value: entry.clone(),
-                            state: selection.ladder_entry_state(entry),
+                            state: selection.ladder_entry_state(entry, &scoring.routes),
                         })
                         .collect(),
                 );
@@ -414,16 +425,12 @@ impl Selection<'_> {
                 .preview
                 .map(|preview| preview.following.borrow().clone())
                 .unwrap_or_default();
-            keys.iter()
+            keys.into_iter()
                 .filter_map(|key| {
-                    let fact = self
-                        .facts
-                        .iter()
-                        .find(|fact| fact_to_route(fact).route_key == *key)?;
                     routes
                         .0
-                        .entry((key.clone(), None))
-                        .or_insert_with(|| self.fact_choice(fact, false, None))
+                        .entry((key, None))
+                        .or_insert_with_key(|(key, _)| self.automatic_choice(key))
                         .clone()
                 })
                 .collect()
@@ -452,17 +459,17 @@ impl Selection<'_> {
         })
     }
 
-    fn fact_choice(
-        &self,
-        fact: &ModelFact,
-        pinned: bool,
-        explicit: Option<&str>,
-    ) -> Option<RouteChoice> {
+    fn automatic_choice(&self, route_key: &str) -> Option<RouteChoice> {
+        let scoring = self.preview?.automatic(self);
+        let fact = self
+            .facts
+            .iter()
+            .find(|fact| fact_to_route(fact).route_key == route_key)?;
         let route = fact_to_route(fact);
-        let choice = self.effort(fact, pinned, explicit).ok()?;
+        let choice = self.effort(fact, false, None).ok()?;
         self.runner(&route.route_key, &route.capacity_key)?;
         Some(RouteChoice {
-            billing: self.billing(fact, &route.route_key),
+            billing: self.billing(fact, &route.route_key, &scoring.routes),
             route_key: route.route_key,
             provider: route.provider_id,
             model: route.model_id,
@@ -470,14 +477,16 @@ impl Selection<'_> {
         })
     }
 
-    fn billing(&self, fact: &ModelFact, route_key: &str) -> RouteBilling {
+    fn billing(
+        &self,
+        fact: &ModelFact,
+        route_key: &str,
+        routes: &RoutePreview<'_>,
+    ) -> RouteBilling {
         if self.keyless_routes.contains(route_key) {
             return RouteBilling::Free;
         }
-        let covered = self
-            .preview
-            .is_some_and(|preview| preview.automatic(self).routes.covered(fact));
-        RouteBilling::from_priced_fact(fact, covered)
+        RouteBilling::from_priced_fact(fact, routes.covered(fact))
     }
 
     /// The ladder entries after the picked one that could be picked in its
@@ -511,7 +520,7 @@ impl Selection<'_> {
 
     /// Whether a ladder entry can run at all right now, at any demand. Needs a
     /// selection whose demand is zero.
-    fn ladder_entry_state(&self, entry: &str) -> Readiness {
+    fn ladder_entry_state(&self, entry: &str, routes: &RoutePreview<'_>) -> Readiness {
         let policy = self.consumer_policy;
         let Some(step) = self.ladder_step(entry) else {
             return Readiness::Unavailable("unknown_model".into());
@@ -544,7 +553,7 @@ impl Selection<'_> {
                     &route,
                     policy.operator_ladder(),
                 ) {
-                    self.readiness(fact)
+                    self.readiness(fact, routes)
                 } else {
                     Readiness::Unavailable("excluded".into())
                 }
@@ -565,7 +574,7 @@ impl Selection<'_> {
 
     /// Whether an account can serve a route right now, whatever the settings
     /// say about using it.
-    fn readiness(&self, fact: &ModelFact) -> Readiness {
+    fn readiness(&self, fact: &ModelFact, routes: &RoutePreview<'_>) -> Readiness {
         let route = fact_to_route(fact);
         if fact.decommissioned {
             return Readiness::Unavailable("decommissioned".into());
@@ -594,10 +603,7 @@ impl Selection<'_> {
                 Readiness::Unavailable(account_block_pin_reason(block).as_str().to_owned())
             };
         }
-        let block = self
-            .preview
-            .and_then(|preview| preview.automatic(self).routes.runtime_block(fact));
-        match block {
+        match routes.runtime_block(fact) {
             Some(block)
                 if matches!(
                     block.reason.as_str(),
@@ -676,7 +682,7 @@ impl Selection<'_> {
                 let (variant, readiness) = match self.effort(fact, false, None) {
                     Ok(choice) => {
                         choice.apply_scores(&mut graded);
-                        (choice.variant, self.readiness(fact))
+                        (choice.variant, self.readiness(fact, &scoring.routes))
                     }
                     Err(rejection) => (
                         fact.variant.clone(),
@@ -695,7 +701,7 @@ impl Selection<'_> {
                         .reach(&graded)
                         .map(|(iq, eq)| Reach { iq, eq }),
                     readiness,
-                    billing: self.billing(fact, &route.route_key),
+                    billing: self.billing(fact, &route.route_key, &scoring.routes),
                     cost: costs.get(&route.route_key).copied(),
                     variant,
                     provider: route.provider_id,

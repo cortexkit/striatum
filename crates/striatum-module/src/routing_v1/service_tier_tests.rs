@@ -2007,3 +2007,22 @@ async fn panel_settings_only_fast_passes_contract_checker_and_requested_tier_cap
         .await;
     assert_eq!(mismatched.1["detail"]["field"], "settings.project_id");
 }
+
+/// A configured speed narrows both accounts and runners.
+#[tokio::test]
+async fn task_preview_agrees_under_a_configured_service_tier() {
+    let _clock = crate::InjectedClock::set(NOW);
+    for runner_offers_fast in [true, false] {
+        let (harness, mut credentials) = setup(&["pro_200"], true, false);
+        if !runner_offers_fast {
+            credentials.runner_declarations.clear();
+            harness.set_credentials(credentials);
+        }
+        let consumer = select("fast")["consumer"].clone();
+        let name = consumer.as_str().unwrap();
+        for tier in ["standard", "fast"] {
+            harness.edit_config(|config| config["consumers"][name]["service_tier"] = json!(tier));
+            super::task_preview_tests::agree_over_grid(&harness, json!({"consumer":name})).await;
+        }
+    }
+}

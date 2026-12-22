@@ -3363,9 +3363,13 @@ pub(crate) fn rank_shortlist(
     // mason went from opus (fit 1.00) to a luna whose eq fit is below one. The
     // term may move a decision only to a route that fits at least as well as
     // the term-free winner; otherwise the term-free winner stands.
-    if candidates.iter().any(|c| c.overqualified) {
+    let with_winner = first(&chosen);
+    // No candidate fits better than the best fit, so then the guard can't act.
+    let could_fit_better = candidates
+        .iter()
+        .any(|c| candidates[with_winner].adequacy < c.adequacy);
+    if could_fit_better && candidates.iter().any(|c| c.overqualified) {
         let without_term = keys(false);
-        let with_winner = first(&chosen);
         let without_winner = first(&without_term);
         if with_winner != without_winner
             && candidates[with_winner].adequacy < candidates[without_winner].adequacy

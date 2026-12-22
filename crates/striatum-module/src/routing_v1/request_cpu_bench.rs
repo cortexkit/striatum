@@ -1429,6 +1429,7 @@ async fn what_if_sweep_cpu() {
         .map(|v| v.parse::<usize>().unwrap())
         .unwrap_or(10);
     assert!(batches >= 10);
+    super::task_preview_tests::PAUSED.store(true, std::sync::atomic::Ordering::Relaxed);
     for (label, fixture) in [
         (
             "production-sized (800 facts, 40 credentials)",
@@ -1471,6 +1472,79 @@ async fn what_if_sweep_cpu() {
             (fixture.store().account_command_queue_ns()-queue) as f64/n/1000.0,
             (after.sql_ns-timing.sql_ns) as f64/n/1000.0, (after.commit_ns-timing.commit_ns) as f64/n/1000.0,
             (fixture.store().writer_commit_count_for_test()-commits) as f64/n);
+    }
+}
+
+/// The settings page's 21 by 21 map for one consumer, with the price column, on
+/// uniform and on varied models, including the capture of accounts and catalog.
+#[tokio::test]
+#[ignore = "release CPU report: cargo test --release task_map_cpu -- --ignored --nocapture"]
+async fn task_map_cpu() {
+    let _clock = crate::InjectedClock::set(FIXTURE_NOW);
+    let points = super::task_preview_tests::map();
+    for (label, fixture) in [
+        ("uniform", production_fixture()),
+        ("varied", super::task_preview_tests::varied_production()),
+    ] {
+        let operator = fixture.harness.bind(json!({"kind":"direct"}), None).await;
+        for (case, points) in [("one point", &points[..1]), ("map", &points[..])] {
+            for out in [&[][..], &["cpu-provider-0"]] {
+                let mut walls = Vec::new();
+                for _ in 0..12 {
+                    let start = Instant::now();
+                    let answer = operator
+                        .task_preview(fixture::SUMMARY, points, out, Some(points[0]))
+                        .await;
+                    walls.push(start.elapsed().as_micros() as u64);
+                    assert_eq!(answer.points.len(), points.len());
+                }
+                walls.remove(0);
+                walls.sort_unstable();
+                println!(
+                    "task_map {label} {case} out_of_quota={} points={} p50_us={} max_us={}",
+                    out.len(),
+                    points.len(),
+                    walls[walls.len() / 2],
+                    walls[walls.len() - 1]
+                );
+            }
+        }
+    }
+}
+
+/// Allocations of the same map and of a single `route.what_if` row.
+#[cfg(feature = "heap-measure")]
+#[tokio::test(flavor = "current_thread")]
+#[ignore = "heap profile: --features heap-measure; run alone"]
+async fn task_map_heap() {
+    let _clock = crate::InjectedClock::set(FIXTURE_NOW);
+    super::task_preview_tests::PAUSED.store(true, std::sync::atomic::Ordering::Relaxed);
+    let points = super::task_preview_tests::map();
+    for (label, fixture) in [
+        ("uniform", production_fixture()),
+        ("varied", super::task_preview_tests::varied_production()),
+    ] {
+        let operator = fixture.harness.bind(json!({"kind":"direct"}), None).await;
+        let row = json!({"consumer":fixture::SUMMARY,"iqs":[50]});
+        operator
+            .task_preview(fixture::SUMMARY, &points, &[], None)
+            .await;
+        operator.call("route.what_if", &row).await;
+        let _profiler = crate::memory_measurements::profiler("task-map");
+        let start = dhat::HeapStats::get();
+        operator
+            .task_preview(fixture::SUMMARY, &points, &[], None)
+            .await;
+        let map = dhat::HeapStats::get();
+        operator.call("route.what_if", &row).await;
+        let end = dhat::HeapStats::get();
+        println!(
+            "task_map_heap {label} map_bytes={} map_blocks={} what_if_row_bytes={} what_if_row_blocks={}",
+            map.total_bytes - start.total_bytes,
+            map.total_blocks - start.total_blocks,
+            end.total_bytes - map.total_bytes,
+            end.total_blocks - map.total_blocks,
+        );
     }
 }
 

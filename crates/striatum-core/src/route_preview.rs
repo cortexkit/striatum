@@ -8,7 +8,7 @@
 //! [`crate::model_router::evaluate_model_route_with_concurrency`] makes for the
 //! same input.
 
-use std::cell::RefCell;
+use std::cell::{OnceCell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
@@ -74,6 +74,9 @@ enum PriceBasis {
     OutputOnly,
 }
 
+/// One price for each admitted route, filled in as demands shortlist them.
+type RoutePrices = Vec<OnceCell<ObjectiveBreakdown>>;
+
 /// A candidate that would be alone in its selection.
 #[derive(PartialEq)]
 struct Alone {
@@ -96,7 +99,8 @@ pub struct RoutePreview<'a> {
     /// demand equally, and catalogs repeat a model under many providers.
     grades: Vec<ModelFact>,
     profiles: RefCell<Vec<Rc<Profiles>>>,
-    prices: RefCell<HashMap<(usize, PriceBasis, bool), Rc<ObjectiveBreakdown>>>,
+    prices: RefCell<HashMap<(PriceBasis, bool), Rc<RoutePrices>>>,
+    surcharges: RefCell<HashMap<(u64, PriceBasis, bool), Rc<Vec<OnceCell<f64>>>>>,
 }
 
 /// The route picked for one demand.
@@ -188,6 +192,7 @@ impl<'a> RoutePreview<'a> {
             grades,
             profiles: Default::default(),
             prices: Default::default(),
+            surcharges: Default::default(),
         }
     }
 
@@ -268,18 +273,19 @@ impl<'a> RoutePreview<'a> {
         )
     }
 
+    fn empty<T>(&self) -> Rc<Vec<OnceCell<T>>> {
+        Rc::new(self.admitted.iter().map(|_| OnceCell::new()).collect())
+    }
+
     fn price(
         &self,
         idx: usize,
         basis: PriceBasis,
         profiles: &Profiles,
         best_effort: bool,
-    ) -> Rc<ObjectiveBreakdown> {
-        if let Some(price) = self.prices.borrow().get(&(idx, basis, best_effort)) {
-            return price.clone();
-        }
+    ) -> ObjectiveBreakdown {
         let route = &self.admitted[idx];
-        let (objective, _) = price_route(
+        price_route(
             &route.route,
             &route.runtime,
             route.covered,
@@ -296,12 +302,8 @@ impl<'a> RoutePreview<'a> {
             ),
             self.input.target_is_head,
             best_effort,
-        );
-        let objective = Rc::new(objective);
-        self.prices
-            .borrow_mut()
-            .insert((idx, basis, best_effort), objective.clone());
-        objective
+        )
+        .0
     }
 
     /// Pick for one demand. `enforce_concurrency` passes over routes whose
@@ -339,25 +341,36 @@ impl<'a> RoutePreview<'a> {
         let profiles = self.profiles.borrow()[set.0].clone();
         let unit = self.unit(&gate.shortlist, &profiles);
         let basis = price_basis(&unit, set);
-        let objectives: Vec<_> = gate
-            .shortlist
-            .iter()
-            .map(|&idx| self.price(idx, basis, &profiles, gate.best_effort))
-            .collect();
+        let prices = self
+            .prices
+            .borrow_mut()
+            .entry((basis, gate.best_effort))
+            .or_insert_with(|| self.empty())
+            .clone();
+        // The surcharge depends on the iq but not on the eq.
+        let surcharges = self
+            .surcharges
+            .borrow_mut()
+            .entry((requirements.iq.to_bits(), basis, gate.best_effort))
+            .or_insert_with(|| self.empty())
+            .clone();
         let candidates: Vec<_> = gate
             .shortlist
             .iter()
-            .zip(&objectives)
-            .map(|(&idx, objective)| {
+            .map(|&idx| {
                 let route = &self.admitted[idx];
-                let surcharge = overqualification(
-                    objective,
-                    &route.route.fact,
-                    &requirements,
-                    self.top_routable,
-                    &self.config,
-                )
-                .map_or(0.0, |term| term.surcharge);
+                let objective =
+                    prices[idx].get_or_init(|| self.price(idx, basis, &profiles, gate.best_effort));
+                let surcharge = *surcharges[idx].get_or_init(|| {
+                    overqualification(
+                        objective,
+                        &route.route.fact,
+                        &requirements,
+                        self.top_routable,
+                        &self.config,
+                    )
+                    .map_or(0.0, |term| term.surcharge)
+                });
                 RankCandidate {
                     route: &route.route,
                     objective,

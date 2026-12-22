@@ -119,7 +119,8 @@ pub(in crate::routing_v1) struct LadderEntry {
 pub(in crate::routing_v1) struct TaskPreview {
     /// The distinct answers.
     pub outcomes: Vec<PointOutcome>,
-    /// For each requested point, an index into `outcomes`.
+    /// For each requested point, an index into `outcomes`. Equal answers share
+    /// one index.
     pub points: Vec<usize>,
     /// Every model in the catalog. Empty when the task is refused before models
     /// are compared, for example because no runner can start it.
@@ -134,6 +135,17 @@ pub(in crate::routing_v1) struct TaskPreview {
 impl TaskPreview {
     pub(in crate::routing_v1) fn at(&self, point: usize) -> &PointOutcome {
         &self.outcomes[self.points[point]]
+    }
+
+    /// Whether two points get the same route, or the same refusal. A demand
+    /// axis applies to a task when some points that differ only along it do not.
+    pub(in crate::routing_v1) fn same_pick(&self, a: usize, b: usize) -> bool {
+        self.points[a] == self.points[b]
+            || match (self.at(a), self.at(b)) {
+                (Ok(a), Ok(b)) => a.route == b.route,
+                (Err(a), Err(b)) => a == b,
+                _ => false,
+            }
     }
 }
 
