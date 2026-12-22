@@ -10,7 +10,8 @@ pub(crate) struct TaskProfileLookup {
     pub(crate) providers_without_cache_write_reports: HashSet<String>,
 }
 
-/// Resolve only from memory; routing/v1 can call this after forming its shortlist.
+/// Look up a shortlist directly for the refresh tests.
+#[cfg(test)]
 pub(crate) fn task_profiles_for(
     workload: &str,
     iq: f64,
