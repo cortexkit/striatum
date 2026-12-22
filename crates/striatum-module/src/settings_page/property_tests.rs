@@ -8,24 +8,24 @@ use super::*;
 use crate::config_overrides::LiveConfig;
 
 /// A small fixed-seed generator: a failure names the settings that caused it.
-struct Random(u64);
+pub(super) struct Random(pub(super) u64);
 
 impl Random {
-    fn below(&mut self, limit: usize) -> usize {
+    pub(super) fn below(&mut self, limit: usize) -> usize {
         self.0 ^= self.0 << 13;
         self.0 ^= self.0 >> 7;
         self.0 ^= self.0 << 17;
         (self.0 >> 11) as usize % limit
     }
 
-    fn one_in(&mut self, chances: usize) -> bool {
+    pub(super) fn one_in(&mut self, chances: usize) -> bool {
         self.below(chances) == 0
     }
 }
 
 /// `work` and `work.a` can be requested although they have children; `group`
 /// only ever appears in rule lists.
-const TASKS: [&str; 7] = [
+pub(super) const TASKS: [&str; 7] = [
     "work",
     "work.a",
     "work.a.one",
@@ -45,7 +45,7 @@ const NAMES: [&str; 9] = [
     "solo",
     "head",
 ];
-const MODELS: [&str; 6] = [
+pub(super) const MODELS: [&str; 6] = [
     "flat/m",
     "flat/vendor/deep~er",
     "toll/m",
@@ -56,7 +56,7 @@ const MODELS: [&str; 6] = [
 /// A prefix of nested ids can have rules of its own.
 const PREFIX: &str = "flat/vendor";
 
-fn world() -> Subjects {
+pub(super) fn world() -> Subjects {
     let covered = Billing {
         key_plan_covered: true,
         ..paid()
@@ -112,7 +112,7 @@ fn rules(random: &mut Random) -> Map<String, Value> {
     rules
 }
 
-fn settings(random: &mut Random) -> Value {
+pub(super) fn settings(random: &mut Random) -> Value {
     let mut providers = Map::new();
     let mut models = Map::new();
     for plan in ["flat", "toll", "covered"] {
@@ -135,7 +135,7 @@ fn wire(target: &Target) -> Value {
     }
 }
 
-fn rule(target: &Target, task: &str, state: &str) -> Change {
+pub(super) fn rule(target: &Target, task: &str, state: &str) -> Change {
     change(json!({"kind": "rule", "target": wire(target), "task": task, "state": state}))
 }
 

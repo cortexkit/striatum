@@ -164,7 +164,7 @@ impl<'a> View<'a> {
         self.draft.user.pointer(&super::draft::path(keys)).is_some()
     }
 
-    fn fleet_lock(&self, map: &str) -> Option<Locked> {
+    pub(super) fn fleet_lock(&self, map: &str) -> Option<Locked> {
         self.draft
             .from_fleet(map)
             .then_some(Locked::SetForAllComputers)

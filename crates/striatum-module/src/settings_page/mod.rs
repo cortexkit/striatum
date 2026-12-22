@@ -14,6 +14,7 @@ use subc_protocol::ErrorBody;
 mod changes;
 mod draft;
 mod effects;
+mod quick_setup;
 mod rules;
 mod saved;
 mod settings;
@@ -21,6 +22,7 @@ mod settings;
 pub(crate) use changes::Change;
 pub(crate) use draft::{Draft, Edit};
 pub(crate) use effects::Changes;
+pub(crate) use quick_setup::{Answers, QuickSetup};
 pub(crate) use rules::{Cell, CellState, Target};
 pub(crate) use saved::{held, hold, Saved};
 pub(crate) use settings::{Choice, Locked, Setting, Source, View};
@@ -31,6 +33,8 @@ mod changes_tests;
 mod draft_tests;
 #[cfg(test)]
 mod property_tests;
+#[cfg(test)]
+mod quick_setup_tests;
 #[cfg(test)]
 mod test_support_tests;
 

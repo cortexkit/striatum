@@ -10,6 +10,7 @@ use serde_json::{json, Map, Number, Value};
 use striatum_core::panel::ClassPanelPolicy;
 
 use super::draft::Draft;
+use super::quick_setup::QuickSetup;
 use super::rules::{is_rule_field, state, RuleChoice, Rules, Target, LISTS, PIN_ONLY};
 use super::settings::{class_policy, panel_classes, Choice, Locked, View, MOST_SEATS};
 use super::{ChangeProblem, Names, Refusal, Subjects};
@@ -70,6 +71,8 @@ pub(crate) enum Change {
         /// Every seat of the panel, with its additional models.
         wanted: u64,
     },
+    /// The answers of the first-use assistant.
+    QuickSetup(QuickSetup),
     /// Exactly one of the fields is set.
     Reset {
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -99,13 +102,30 @@ impl Change {
 }
 
 /// A value of a closed list by its settings spelling.
-fn known_value<T: DeserializeOwned>(text: &str) -> Result<T, ChangeProblem> {
+pub(super) fn known_value<T: DeserializeOwned>(text: &str) -> Result<T, ChangeProblem> {
     serde_json::from_value(json!(text)).map_err(|_| ChangeProblem::UnknownValue)
 }
 
 impl Draft {
     /// This draft with one more change, or a refusal that leaves it as it is.
+    ///
+    /// A quick setup's `level` depends on scores this module doesn't have and is
+    /// refused here. Its caller uses [`Draft::switch_plans`] and
+    /// [`Draft::set_level_and_reserve`] instead.
     pub(crate) fn change(&self, subjects: &Subjects, change: &Change) -> Result<Draft, Refusal> {
+        if let Change::QuickSetup(answers) = change {
+            return self
+                .switch_plans(subjects, answers)?
+                .set_level_and_reserve(subjects, answers, None);
+        }
+        self.edit(subjects, |editor| editor.apply(change))
+    }
+
+    pub(super) fn edit(
+        &self,
+        subjects: &Subjects,
+        edit: impl FnOnce(&Editor<'_>) -> Result<Draft, Refusal>,
+    ) -> Result<Draft, Refusal> {
         let saved = Draft::unedited(&self.saved);
         let names = Names::known(subjects, &[&saved, self]);
         let editor = Editor {
@@ -114,7 +134,7 @@ impl Draft {
             subjects,
             names: &names,
         };
-        editor.apply(change).map_err(|refusal| match refusal {
+        edit(&editor).map_err(|refusal| match refusal {
             // The edits came from this change, so the change is what's wrong.
             Refusal::InvalidEdits { reasons, .. } => Refusal::InvalidChange {
                 reason: ChangeProblem::SettingsRefused,
@@ -128,19 +148,19 @@ impl Draft {
 /// One settings field and its new value; `None` removes it.
 type Field<'a> = (&'a [&'a str], Option<Value>);
 
-struct Editor<'a> {
-    draft: &'a Draft,
-    saved: &'a Draft,
-    subjects: &'a Subjects,
-    names: &'a Names,
+pub(super) struct Editor<'a> {
+    pub(super) draft: &'a Draft,
+    pub(super) saved: &'a Draft,
+    pub(super) subjects: &'a Subjects,
+    pub(super) names: &'a Names,
 }
 
 impl Editor<'_> {
-    fn view(&self) -> View<'_> {
+    pub(super) fn view(&self) -> View<'_> {
         View::new(self.draft, self.subjects)
     }
 
-    fn rules(&self) -> Rules<'_> {
+    pub(super) fn rules(&self) -> Rules<'_> {
         Rules {
             saved: self.saved.config(),
             names: self.names,
@@ -182,14 +202,14 @@ impl Editor<'_> {
     /// The daemon takes a whole map from this computer or from the value set
     /// for all computers. One own field would switch off every other value set
     /// for all computers in that map, so such a map can't be changed here.
-    fn editable(&self, map: &str) -> Result<(), ChangeProblem> {
+    pub(super) fn editable(&self, map: &str) -> Result<(), ChangeProblem> {
         if self.draft.from_fleet(map) {
             return Err(ChangeProblem::SetForAllComputers);
         }
         Ok(())
     }
 
-    fn apply(&self, change: &Change) -> Result<Draft, Refusal> {
+    pub(super) fn apply(&self, change: &Change) -> Result<Draft, Refusal> {
         match change {
             Change::QualityScale { top_score } => {
                 if top_score
@@ -297,11 +317,13 @@ impl Editor<'_> {
                 class,
                 wanted,
             } => self.panel_seats(task, class, *wanted),
+            // `Draft::change` takes these apart before it gets here.
+            Change::QuickSetup(_) => Err(ChangeProblem::CannotApply.into()),
             Change::Reset { task, model, plan } => match (task, model, plan) {
                 (Some(task), None, None) => self.reset_task(task),
                 (None, Some(model), None) => {
                     self.known_model(model)?;
-                    self.reset_rules(&Target::Model(model.clone()), &[])
+                    self.reset_rules(&Target::Model(model.clone()), &[], |_| true)
                 }
                 (None, None, Some(plan)) => {
                     self.known_plan(plan)?;
@@ -312,6 +334,7 @@ impl Editor<'_> {
                             &["providers", plan, "accounts", "strategy"],
                             &["providers", plan, "accounts", "order"],
                         ],
+                        |_| true,
                     )
                 }
                 _ => Err(ChangeProblem::Malformed.into()),
@@ -323,7 +346,13 @@ impl Editor<'_> {
     /// removal leaves empty. An entry that was already empty in the saved file
     /// stays. So does an emptied top-level map, unless the draft created it or
     /// it hides a value set for all computers; `keep_map` keeps it even then.
-    fn put(&self, user: &mut Value, keys: &[&str], value: Option<Value>, keep_map: bool) {
+    pub(super) fn put(
+        &self,
+        user: &mut Value,
+        keys: &[&str],
+        value: Option<Value>,
+        keep_map: bool,
+    ) {
         let (field, parents) = keys.split_last().expect("a field has a name");
         if let Some(value) = value {
             let mut at = user;
@@ -368,7 +397,7 @@ impl Editor<'_> {
     }
 
     /// The values of `keep_map` in [`Self::put`] that can differ.
-    fn map_choices(&self) -> impl Iterator<Item = bool> {
+    pub(super) fn map_choices(&self) -> impl Iterator<Item = bool> {
         let fleet = self.draft.saved.fleet.is_some();
         [false, true]
             .into_iter()
@@ -378,7 +407,7 @@ impl Editor<'_> {
     /// Give fields new values, and return the first result for which `holds`
     /// is true: the draft as it is, the fields as saved, without own values
     /// (only with `may_inherit`), and with the wanted values.
-    fn set(
+    pub(super) fn set(
         &self,
         fields: &[Field<'_>],
         may_inherit: bool,
@@ -611,7 +640,12 @@ impl Editor<'_> {
         Err(ChangeProblem::CannotApply.into())
     }
 
-    fn reset_rules(&self, target: &Target, others: &[&[&str]]) -> Result<Draft, Refusal> {
+    pub(super) fn reset_rules(
+        &self,
+        target: &Target,
+        others: &[&[&str]],
+        holds: impl Fn(&LiveConfig) -> bool,
+    ) -> Result<Draft, Refusal> {
         self.editable(map_of(target.key()))?;
         let before = self.draft.config();
         let mut own = before.rules_at(target.key()).cloned().unwrap_or_default();
@@ -625,13 +659,13 @@ impl Editor<'_> {
             before.with_rules_at(target.key(), own),
             target.key(),
         )?;
-        self.write_rules(target, &after, others, |_| true)
+        self.write_rules(target, &after, others, holds)
     }
 
     /// Write the rules that `after` changed at `target` and below it into the
     /// user settings, remove `others`, and check that the edited settings give
     /// exactly the states of `after`.
-    fn write_rules(
+    pub(super) fn write_rules(
         &self,
         target: &Target,
         after: &LiveConfig,
@@ -711,7 +745,7 @@ impl Editor<'_> {
 }
 
 /// The settings map that holds the entry for a rule target.
-fn map_of(key: &str) -> &'static str {
+pub(super) fn map_of(key: &str) -> &'static str {
     if key.contains('/') {
         "models"
     } else {
