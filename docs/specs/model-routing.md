@@ -78,7 +78,7 @@ Routing decision: the durable selected route, request, candidate explanations, p
   - **Without a usable catalog:** the query still answers. `pick` is null, `refused.code` is `catalog_withdrawn` or `catalog_not_loaded`, and there are no candidates and no map.
   - **`refused.code`:** `nothing_good_enough`, `out_of_quota`, `no_model_allowed`, or routing's own refusal code or `no_route` reason when none of those fits.
   - **Side effects:** none. It isn't counted among the recorded calls either.
-  - **Callers:** a local direct route that is not scoped to an agent; others are refused `not_permitted`. `head` has no simulation.
+  - **Callers:** a local direct route that is not scoped to an agent; others are refused `not_permitted`. `head`, classifier tasks and tasks that don't use a language model have no simulation.
   - **Refusals:** `invalid_request` with `detail.field`, and `routing_not_ready` before routing's first vault listing or settings view. (`crates/striatum-module/src/routing_v1/settings_simulate.rs`)
 - Tools (agent-facing): routing is automatic for supported worker launches; the agent runtime's consumer forwards model-fact, selection, policy, outcome, usage, cooldown, and backoff calls to the routing module.
 - Wire operations: Mutate operations include `route.select`, `route.model_upsert`, `route.select_panel`, `route.set_decision_outcome`, `route.record_usage`, `route.record_cooldown`, `route.clear_failure_backoff`, and `route.clear_cooldown`. Query operations include `route.resolve_policy`, `route.model_fact`, `route.model_facts`, `route.list_unscored`, `route.list_canonical_gaps`, `route.cooldown_status`, `route.explain`, `route.decisions_list`, `route.settings_simulate`, and `route.quota_status`. (`crates/striatum-module/src/main.rs`)

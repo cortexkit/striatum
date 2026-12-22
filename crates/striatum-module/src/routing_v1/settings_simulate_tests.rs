@@ -580,6 +580,16 @@ async fn a_panel_task_answers_with_the_seats_of_what_if() {
 #[tokio::test]
 async fn requests_it_cannot_answer_name_the_field() {
     let (harness, _) = configured().await;
+    harness.edit_config(|config| {
+        config["consumers"]["broca.classifier"] = json!({"owner": "broca"});
+        config["consumers"]["head"] = json!({"owner": "prefrontal"});
+    });
+    super::consumers::replace_catalog(&json!([{
+        "module_id": "example-studio", "nonce_verified": true,
+        "role_declarations": {"routing/v1": {"consumers": [
+            {"name": "example-studio.paint", "kind": "image"}
+        ]}}
+    }]));
     let page = Page::open(harness).await;
     let task = fixture::SUMMARY;
     let ask = |extra: Value| page.request(task, (50, 50), extra);
@@ -588,6 +598,9 @@ async fn requests_it_cannot_answer_name_the_field() {
     for (params, field) in [
         (ask(json!({"task": "head"})), "task"),
         (ask(json!({"task": "nobody"})), "task"),
+        (ask(json!({"task": "example-studio.paint"})), "task"),
+        (ask(json!({"task": "broca.classifier"})), "task"),
+        (ask(json!({"task": "broca.classifier.tone"})), "task"),
         (ask(json!({"task": null})), "task"),
         (ask(json!({"class": "audit"})), "class"),
         (ask(json!({"iq": 101})), "iq"),
@@ -604,6 +617,14 @@ async fn requests_it_cannot_answer_name_the_field() {
         let reply = page.refused(&params).await;
         assert_eq!(reply["code"], "invalid_request", "{params}: {reply}");
         assert_eq!(reply["detail"]["field"], field, "{params}: {reply}");
+    }
+    for (task, why) in [
+        ("head", "a chat"),
+        ("example-studio.paint", "language model"),
+        ("broca.classifier", "classifier"),
+    ] {
+        let reply = page.refused(&ask(json!({ "task": task }))).await;
+        assert!(reply["message"].as_str().unwrap().contains(why), "{reply}");
     }
 }
 

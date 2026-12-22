@@ -106,6 +106,11 @@ impl Request {
         {
             return refuse("task", "task doesn't use a language model");
         }
+        // Selection finds a classifier's runner by the module that asks, so an
+        // answer to the settings page would say that no model may do the job.
+        if super::classifier::matches_consumer(&self.task) {
+            return refuse("task", "classifier tasks can't be simulated");
+        }
         let classes = panel_classes(&self.task);
         match &self.class {
             None if classes.is_empty() => Ok(()),
