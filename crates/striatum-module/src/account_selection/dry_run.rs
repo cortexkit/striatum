@@ -5,6 +5,7 @@
 
 use super::*;
 use crate::account_state::{AccountState, Published};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use striatum_store::DryRunRepair;
 
@@ -13,6 +14,8 @@ pub(crate) struct Sweep {
     state: Mutex<AccountState>,
     /// Account answers that the tasks evaluated on this copy share.
     pub(super) shared: Option<Arc<shared_answers::SharedAnswers>>,
+    /// Set once this copy holds limits that nobody reported.
+    assumed: AtomicBool,
     #[cfg(test)]
     pub(super) oracle: Option<Arc<SqliteRouteStateStore>>,
 }
@@ -24,6 +27,7 @@ impl Sweep {
             state: Mutex::new((*initial).clone()),
             shared: None,
             initial,
+            assumed: AtomicBool::new(false),
             #[cfg(test)]
             oracle: if std::env::var_os("STRIATUM_SWEEP_SQL_ORACLE").is_some() {
                 Some(Arc::new(store.private_account_copy_for_test(
@@ -49,9 +53,16 @@ impl Sweep {
             initial: self.initial.clone(),
             state: Mutex::new(self.state.lock().unwrap().clone()),
             shared: self.shared.clone(),
+            assumed: AtomicBool::new(self.assumes_limits()),
             #[cfg(test)]
             oracle: self.oracle.clone(),
         }
+    }
+
+    /// Whether this copy differs from the published state on purpose, so that
+    /// every check has to read it instead.
+    pub(crate) fn assumes_limits(&self) -> bool {
+        self.assumed.load(Ordering::Relaxed)
     }
 
     /// This copy's present state.
@@ -72,7 +83,13 @@ impl Sweep {
         catalog: &striatum_store::CatalogFactsSnapshot,
         providers: &BTreeSet<String>,
     ) -> Result<(), String> {
+        self.assumed.store(true, Ordering::Relaxed);
+        // On a shared clock, so the limits aren't in the future of later readers.
         let now = crate::account_selection::now_ms();
+        let now = self
+            .shared
+            .as_ref()
+            .map_or(now, |shared| shared.now_ms(now));
         let context = ClassContext::read_for_sweep(
             store,
             credentials,

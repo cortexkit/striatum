@@ -795,7 +795,7 @@ mod pricing;
 
 /// Five same-IQ routes in distinct families, with an audit policy of two IQ
 /// top seats and one random extra, so the seed decides the third seat.
-async fn panel_harness() -> (std::sync::Arc<Harness>, Route, Vec<String>) {
+pub(super) async fn panel_harness() -> (std::sync::Arc<Harness>, Route, Vec<String>) {
     let harness = Harness::new("what-if-panels");
     let mut catalog = fixture::catalog();
     let original = catalog.models[0].clone();

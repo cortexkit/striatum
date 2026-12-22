@@ -83,6 +83,9 @@ mod settings_consumer_samples_tests;
 mod settings_page;
 #[cfg(test)]
 mod settings_samples_tests;
+mod settings_simulate;
+#[cfg(test)]
+mod settings_simulate_tests;
 mod shapes;
 #[cfg(test)]
 mod subscription_incident_tests;
@@ -610,7 +613,10 @@ pub(crate) fn record_call(
     if let Some(method) = request.get("method").and_then(Value::as_str) {
         if matches!(
             method,
-            crate::ROUTE_WHAT_IF_OP | crate::ROUTE_SETTINGS_PAGE_OP | ops::ROUTE_POOL_BLOCK
+            crate::ROUTE_WHAT_IF_OP
+                | crate::ROUTE_SETTINGS_PAGE_OP
+                | crate::ROUTE_SETTINGS_SIMULATE_OP
+                | ops::ROUTE_POOL_BLOCK
         ) {
             return Ok(());
         }
@@ -689,6 +695,9 @@ async fn answer_inner(
         crate::ROUTE_ACCOUNT_CHOICES_OP => account_choices::list(params, caller, deps),
         crate::ROUTE_LADDER_CHOICES_OP => reads::ladder_choices(params, caller, deps),
         crate::ROUTE_SETTINGS_PAGE_OP => settings_page::serve(params, caller, deps).await,
+        crate::ROUTE_SETTINGS_SIMULATE_OP => {
+            settings_simulate::simulate(params, caller, deps).await
+        }
         ops::ROUTE_CONSUMER_MODELS => reads::consumer_models(params, caller, deps),
         ops::ROUTE_MEDIA_CHOICES => media_choices::list(params, caller, deps),
         other => Err(Refusal::new(

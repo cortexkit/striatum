@@ -134,8 +134,8 @@ async fn stages(harness: &Arc<Harness>, route: &Route) {
         );
         last = Instant::now();
     };
-    let draft = RequestedDraft::Saved.open(&deps).unwrap();
-    let state = page_state(&credentials).await;
+    let draft = open_draft(&json!({}), &path, false).unwrap();
+    let state = page_catalog(&credentials).await.state;
     lap("draft and state");
     let accounts = crate::account_selection::Sweep::capture(deps.store)
         .unwrap()

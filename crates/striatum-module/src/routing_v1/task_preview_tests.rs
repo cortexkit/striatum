@@ -110,7 +110,7 @@ pub(super) async fn assert_agrees(
 const PROVIDER_A: &str = "example-provider";
 const PROVIDER_B: &str = "example-subscription";
 
-fn steps() -> Vec<u8> {
+pub(super) fn steps() -> Vec<u8> {
     (0..=100).step_by(5).collect()
 }
 
@@ -178,7 +178,7 @@ pub(super) fn distinct(rows: &[Value]) -> usize {
 }
 
 /// Register each built-in task, and a child of it with its own eq.
-fn register_consumers(harness: &Harness) {
+pub(super) fn register_consumers(harness: &Harness) {
     harness.edit_config(|config| {
         for (at, consumer) in crate::select_policy::Consumer::ALL.into_iter().enumerate() {
             config["consumers"][consumer.id()] = json!({"owner": "prefrontal"});

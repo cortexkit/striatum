@@ -511,6 +511,13 @@ async fn the_trust_file_is_never_read_on_a_runtime_worker() {
     crate::tests::health_report_for_with_credentials(crate::QuotaCache::default(), &credentials)
         .await;
     world.trust.put(None);
+    // A verified status would end the withdrawal again, within the same cycle
+    // that stores it.
+    world.producer.set(|served| {
+        served
+            .raw
+            .insert("status", (FrameType::Response, older_status()));
+    });
     crate::catalog_trust::note_refusal(&credentials, "catalog_withdrawn").await;
     assert_withdrawn(&select(&world.harness).await, "withdrawn");
     let store = world.harness.store();

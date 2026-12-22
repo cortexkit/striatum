@@ -15,8 +15,8 @@ use serde::Serialize;
 use serde_json::{json, Value};
 
 use super::{provider_refusal, refuse_unknown_members, select, store_refusal, Caller, Deps};
-use crate::catalog_trust::{page_state, PageState};
-use crate::settings_page::{held, Base, Change, Choice, Draft, Edit, Locked, Setting, View};
+use crate::catalog_trust::{page_catalog, PageCatalog, PageState};
+use crate::settings_page::{open_draft, Base, Change, Choice, Draft, Edit, Locked, Setting, View};
 
 mod jobs;
 mod models;
@@ -30,20 +30,11 @@ mod tests;
 struct Page<'a> {
     base: &'a Base,
     edits: &'a [Edit],
-    catalog: Catalog,
+    catalog: PageCatalog,
     quality_scale: QualityScale,
     tasks: Vec<tasks::Row>,
     plans: Vec<plans::Row>,
     models: Vec<models::Row>,
-}
-
-/// `id` names the loaded facts and stays while they are withdrawn. It is null
-/// for facts from a Model Catalog that doesn't name them.
-#[derive(Serialize)]
-struct Catalog {
-    state: PageState,
-    id: Option<String>,
-    version: Option<String>,
 }
 
 /// The scores are null while the catalog can't be used, and when no automatic
@@ -73,20 +64,27 @@ pub(super) async fn serve(
 }
 
 async fn page(params: &Value, caller: &Caller, deps: &Deps<'_>) -> Result<Value, Refusal> {
-    require_local_settings_client(caller)?;
+    if !super::reads::local_settings_client(caller) {
+        return Err(provider_refusal(
+            "not_permitted",
+            "Only a local settings client can open the routing settings page.",
+        ));
+    }
     refuse_unknown_members(params, &["base", "edits", "change"])?;
-    let mut draft = requested_draft(params)?.open(deps)?;
+    let change = params.get("change").filter(|change| !change.is_null());
+    // A change without its base could land on newer settings than the ones the
+    // person was looking at.
+    let mut draft = open_draft(params, deps.routing_config_path, change.is_some())?;
     let _turn = turn().await;
-    let state = page_state(deps.broca_credentials).await;
+    let catalog = page_catalog(deps.broca_credentials).await;
+    let state = catalog.state;
     let accounts = crate::account_selection::Sweep::capture(deps.store)
         .map_err(store_refusal)?
         .sharing_answers();
     let mut shown = Shown::read(&draft, &accounts, deps, state)?;
-    if let Some(change) = params.get("change").filter(|change| !change.is_null()) {
-        let change = Change::parse(change.clone()).map_err(refused)?;
-        draft = draft
-            .change(&shown.known.subjects, &change)
-            .map_err(refused)?;
+    if let Some(change) = change {
+        let change = Change::parse(change.clone())?;
+        draft = draft.change(&shown.known.subjects, &change)?;
         shown = Shown::read(&draft, &accounts, deps, state)?;
     }
     let shown = Arc::new(shown);
@@ -96,7 +94,7 @@ async fn page(params: &Value, caller: &Caller, deps: &Deps<'_>) -> Result<Value,
     let mut page = Page {
         base: draft.base(),
         edits: draft.edits(),
-        catalog: catalog(state, deps)?,
+        catalog,
         quality_scale: quality_scale(&shown, &view, &answers),
         tasks: Vec::new(),
         plans: plans::rows(&shown, &view, deps),
@@ -111,60 +109,6 @@ async fn page(params: &Value, caller: &Caller, deps: &Deps<'_>) -> Result<Value,
 pub(super) async fn turn() -> tokio::sync::MutexGuard<'static, ()> {
     static TURN: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
     TURN.lock().await
-}
-
-/// The person at this computer, through a route that is not an agent's.
-fn require_local_settings_client(caller: &Caller) -> Result<(), Refusal> {
-    let operator = caller
-        .binding
-        .is_some_and(|(channel, epoch)| crate::head_choices::operator_route(channel, epoch));
-    if caller.principal == "direct" && operator {
-        return Ok(());
-    }
-    Err(provider_refusal(
-        "not_permitted",
-        "Only a local settings client can open the routing settings page.",
-    ))
-}
-
-fn refused(refusal: crate::settings_page::Refusal) -> Refusal {
-    super::reads::choice_error(refusal.into())
-}
-
-/// The draft a request carries, before it is checked against the settings.
-enum RequestedDraft {
-    Saved,
-    Edited(Base, Vec<Edit>),
-}
-
-fn requested_draft(params: &Value) -> Result<RequestedDraft, Refusal> {
-    let member = |name: &str| params.get(name).filter(|value| !value.is_null());
-    let (base, edits) = (member("base"), member("edits"));
-    if base.is_none() && edits.is_none() && member("change").is_none() {
-        return Ok(RequestedDraft::Saved);
-    }
-    // A change without its base could land on newer settings than the ones the
-    // person was looking at.
-    let required = |name: &str, value: Option<&Value>| {
-        value.cloned().ok_or_else(|| {
-            Refusal::invalid_request(name, format!("{name} is required with edits or a change"))
-        })
-    };
-    let base = serde_json::from_value(required("base", base)?)
-        .map_err(|error| Refusal::invalid_request("base", error.to_string()))?;
-    let edits = serde_json::from_value(required("edits", edits)?)
-        .map_err(|error| Refusal::invalid_request("edits", error.to_string()))?;
-    Ok(RequestedDraft::Edited(base, edits))
-}
-
-impl RequestedDraft {
-    fn open(self, deps: &Deps<'_>) -> Result<Draft, Refusal> {
-        let saved = held(deps.operator_config_path).map_err(refused)?;
-        match self {
-            Self::Saved => Ok(Draft::unedited(&saved)),
-            Self::Edited(base, edits) => Draft::open(&saved, &base, &edits).map_err(refused),
-        }
-    }
 }
 
 /// The running system as seen under one draft's settings.
@@ -229,17 +173,6 @@ impl Shown {
             PageState::Withdrawn => Some("catalog_withdrawn"),
         }
     }
-}
-
-fn catalog(state: PageState, deps: &Deps<'_>) -> Result<Catalog, Refusal> {
-    let credentials = deps.broca_credentials.lock().map_err(store_refusal)?;
-    Ok(Catalog {
-        state,
-        id: credentials.loaded_catalog_trust().flatten(),
-        version: credentials
-            .loaded_catalog_version()
-            .map(|version| version.to_string()),
-    })
 }
 
 /// The scale and the models on it: those some automatic task may pick.

@@ -234,8 +234,10 @@ async fn requests_are_checked_before_anything_is_shown() {
     let base = page(&harness).await["base"].clone();
     for (params, field) in [
         (json!({"extra": 1}), "extra"),
-        (json!({"edits": []}), "base"),
-        (json!({"base": base}), "edits"),
+        (
+            json!({"edits": [set_edit("/quality_at_100", json!(1900))]}),
+            "base",
+        ),
         (
             json!({"change": {"kind": "reset", "task": SUMMARY}}),
             "base",
@@ -952,16 +954,15 @@ async fn sharing_account_answers_changes_no_page() {
         broca_credentials: &credentials,
     };
     let caller = direct(harness).await.caller_for_test();
-    let saved = RequestedDraft::Saved.open(&deps).unwrap();
+    let saved = open_draft(&json!({}), &path, false).unwrap();
     // The reserve decides which accounts are free, so the drafts need answers of
     // their own from the same captured accounts.
     let edits = [set_edit(
         "/providers/cpu-provider-0/accounts",
         json!({"weekly_reserve_percent": 100}),
     )];
-    let edited = RequestedDraft::Edited(saved.base().clone(), edits.to_vec())
-        .open(&deps)
-        .unwrap();
+    let edited = json!({"base": saved.base(), "edits": edits});
+    let edited = open_draft(&edited, &path, true).unwrap();
     let capture = || crate::account_selection::Sweep::capture(deps.store).unwrap();
     let shared = capture().sharing_answers();
     let mut pages = Vec::new();

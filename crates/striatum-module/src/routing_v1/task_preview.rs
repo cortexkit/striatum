@@ -9,6 +9,7 @@ use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex};
 
 use cortexkit_role_routing::errors::Refusal;
+use serde::Serialize;
 use serde_json::json;
 use striatum_core::billing::RouteBilling;
 use striatum_core::route_preview::PreviewCost;
@@ -37,7 +38,7 @@ pub(in crate::routing_v1) struct TaskRequest<'a> {
     pub points: &'a [DemandPoint],
     /// Providers whose accounts are all treated as exhausted.
     pub out_of_quota: &'a BTreeSet<String>,
-    /// The demand to price the candidates for.
+    /// The demand to price and judge the candidates for.
     pub cost_at: Option<DemandPoint>,
 }
 
@@ -51,9 +52,22 @@ pub(in crate::routing_v1) struct RouteChoice {
     pub billing: RouteBilling,
 }
 
+/// The rule that picked a route.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(in crate::routing_v1) enum Why {
+    CheapestGoodEnough,
+    /// The settings or the task's module name the models to try, or one fixed
+    /// model.
+    FirstInOrder,
+    /// Nothing is good enough, and the settings allow a weaker model.
+    ClosestBelowBar,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub(in crate::routing_v1) struct PickedRoute {
     pub route: RouteChoice,
+    pub why: Why,
     /// The next routes in this demand's order, best first, at most four. Empty
     /// for a pinned task, which has no second choice.
     pub following: Vec<RouteChoice>,
@@ -72,12 +86,35 @@ impl From<(String, Option<String>)> for PreviewRefusal {
     }
 }
 
+impl From<&Refusal> for PreviewRefusal {
+    fn from(refusal: &Refusal) -> Self {
+        Self {
+            code: refusal.code.as_str().to_owned(),
+            reason: refusal
+                .detail
+                .get("reason")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_owned),
+        }
+    }
+}
+
 pub(in crate::routing_v1) type PointOutcome = Result<PickedRoute, PreviewRefusal>;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::routing_v1) struct Reach {
     pub iq: u8,
     pub eq: u8,
+}
+
+/// How a model's quality compares with the demand candidates are judged for.
+/// Settings can fix a task's iq or eq, and then those count instead.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::routing_v1) struct Fit {
+    pub iq: bool,
+    pub eq: bool,
+    /// Far enough above the demand that routing prefers a weaker model.
+    pub stronger_than_needed: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -126,12 +163,21 @@ pub(in crate::routing_v1) struct Candidate {
     pub billing: RouteBilling,
     /// Its cost for the requested demand. `None` when the price is unknown.
     pub cost: Option<PreviewCost>,
+    /// `None` without a score, or when no demand was named to judge by.
+    pub fit: Option<Fit>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
 pub(in crate::routing_v1) struct LadderEntry {
     pub value: String,
     pub state: Readiness,
+    /// `provider/model`, or `None` when the catalog doesn't know the entry.
+    pub model: Option<String>,
+    /// Like [`Candidate::reach`], on the scale the ladder itself is judged by.
+    /// Naming a model admits it where an automatic pick would not, so that
+    /// scale can differ from the one of the candidates.
+    pub reach: Option<Reach>,
+    pub fit: Option<Fit>,
 }
 
 #[derive(Debug, Default)]
@@ -195,18 +241,13 @@ pub(in crate::routing_v1) async fn preview(
             "consumer is not registered",
         ));
     }
-    let accounts = request.accounts.fork();
-    if !request.out_of_quota.is_empty() {
-        accounts
-            .exhaust(
-                deps.store,
-                deps.broca_credentials,
-                &request.operator,
-                &request.inputs.catalog_snapshot,
-                request.out_of_quota,
-            )
-            .map_err(store_refusal)?;
-    }
+    let accounts = without_quota(
+        request.accounts,
+        request.out_of_quota,
+        &request.operator,
+        request.inputs,
+        deps,
+    )?;
     let query = select::preview::TaskQuery::new(request.points, request.cost_at);
     let view = select::Evaluation {
         live_config: request.live.clone(),
@@ -230,17 +271,33 @@ pub(in crate::routing_v1) async fn preview(
     }
     // The task was refused before any demand was read, so every point is.
     let refusal = prepared.expect_err("an evaluated task query leaves an answer");
-    let reason = refusal
-        .detail
-        .get("reason")
-        .and_then(serde_json::Value::as_str)
-        .map(str::to_owned);
     Ok(TaskPreview {
-        outcomes: vec![Err(PreviewRefusal {
-            code: refusal.code.as_str().to_owned(),
-            reason,
-        })],
+        outcomes: vec![Err(PreviewRefusal::from(&refusal))],
         points: vec![0; request.points.len()],
         ..Default::default()
     })
+}
+
+/// A private copy of the captured accounts in which every account of these
+/// providers is out of quota.
+pub(in crate::routing_v1) fn without_quota(
+    accounts: &Sweep,
+    providers: &BTreeSet<String>,
+    operator: &Arc<LiveConfig>,
+    inputs: &select::RequestInputs,
+    deps: &Deps<'_>,
+) -> Result<Sweep, Refusal> {
+    let accounts = accounts.fork();
+    if !providers.is_empty() {
+        accounts
+            .exhaust(
+                deps.store,
+                deps.broca_credentials,
+                operator,
+                &inputs.catalog_snapshot,
+                providers,
+            )
+            .map_err(store_refusal)?;
+    }
+    Ok(accounts)
 }

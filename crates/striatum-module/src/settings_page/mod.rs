@@ -18,12 +18,14 @@ mod draft;
     reason = "only the `changes` member of route.settings_page reads it, which isn't served yet"
 )]
 mod effects;
+mod request;
 mod rules;
 mod saved;
 mod settings;
 
 pub(crate) use changes::Change;
 pub(crate) use draft::{Draft, Edit};
+pub(crate) use request::open_draft;
 pub(crate) use rules::{Cell, CellState, Target};
 pub(crate) use saved::{held, hold};
 pub(crate) use settings::{panel_classes, Choice, Locked, Setting, Source, View};

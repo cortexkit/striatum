@@ -1512,6 +1512,51 @@ async fn task_map_cpu() {
     }
 }
 
+/// The settings page's simulation through the frame handler, on the same
+/// fixtures: as saved, and with a draft and a plan taken away.
+#[tokio::test]
+#[ignore = "release CPU report: cargo test --release settings_simulate_cpu -- --ignored --nocapture"]
+async fn settings_simulate_cpu() {
+    use super::settings_simulate_tests::{save, OP};
+    let _clock = crate::InjectedClock::set(FIXTURE_NOW);
+    for (label, fixture) in [
+        ("uniform", production_fixture()),
+        ("varied", super::task_preview_tests::varied_production()),
+    ] {
+        super::conformance_tests::install_head_snapshot(&fixture.harness);
+        let base = save(&fixture.harness).await;
+        let operator = fixture.harness.bind(json!({"kind":"direct"}), None).await;
+        let request =
+            json!({"base": base, "edits": [], "task": fixture::SUMMARY, "iq": 70, "eq": 20});
+        let mut drafted = request.clone();
+        drafted["edits"] = json!([{"module_id": "striatum", "layer": "user",
+            "path": "/quality_at_100", "set": 1700}]);
+        drafted["out_of_quota"] = json!(["cpu-provider-0"]);
+        for (case, request) in [("saved", request), ("draft, one plan out", drafted)] {
+            let (mut walls, mut bytes) = (Vec::new(), 0);
+            for _ in 0..12 {
+                let start = Instant::now();
+                let (ty, body) = operator.call_raw(OP, &request).await;
+                walls.push(start.elapsed().as_micros() as u64);
+                assert_eq!(
+                    ty,
+                    FrameType::Response,
+                    "{}",
+                    String::from_utf8_lossy(&body)
+                );
+                bytes = body.len();
+            }
+            walls.remove(0);
+            walls.sort_unstable();
+            println!(
+                "settings_simulate {label} {case} p50_us={} max_us={} reply_bytes={bytes}",
+                walls[walls.len() / 2],
+                walls[walls.len() - 1]
+            );
+        }
+    }
+}
+
 /// Allocations of the same map and of a single `route.what_if` row.
 #[cfg(feature = "heap-measure")]
 #[tokio::test(flavor = "current_thread")]

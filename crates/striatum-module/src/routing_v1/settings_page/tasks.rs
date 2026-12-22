@@ -344,11 +344,10 @@ async fn seated(
     // from depending on the order in which the threads finish.
     let accounts = shown.accounts.fork();
     let evaluated = async {
-        let request = cortexkit_role_routing::panel::parse_select_panel_request_serving(
+        let (request, policy) = super::super::what_if::panel_request(
             &json!({"class": class, "consumer": task}),
-            &super::super::describe::capabilities(),
+            &shown.config,
         )?;
-        let policy = panels::request_policy(&request, &shown.config)?;
         let dry = panels::DryRun {
             live_config: shown.config.clone(),
             operator_config: shown.config.clone(),

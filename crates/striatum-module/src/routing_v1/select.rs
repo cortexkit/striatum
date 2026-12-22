@@ -1909,7 +1909,7 @@ async fn select_at_tier_attempt(
         runners,
         runs,
         private_accounts: evaluation
-            .filter(|view| view.task.is_some())
+            .filter(|view| view.task.is_some() || view.accounts.assumes_limits())
             .map(|view| view.accounts.state()),
         preview: None,
         efforts: &shared.efforts,

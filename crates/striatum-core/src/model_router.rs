@@ -1992,6 +1992,23 @@ pub(crate) struct Overqualification {
     pub surcharge: f64,
 }
 
+/// How far a model's IQ is above the request's and the over-qualification term
+/// for it, or `None` when the model isn't far enough above to have one.
+pub(crate) fn surplus_term(
+    fact: &ModelFact,
+    requirements: &ModelRequirements,
+    quality_scale: QualityScale,
+    config: &RoutingConfig,
+) -> Option<(f64, f64)> {
+    if requirements.iq <= 0.0 {
+        return None;
+    }
+    let model_iq = demand_for_score(quality_scale.elo, fact.scores.elo, config.demand_exponent);
+    let surplus = model_iq - requirements.iq;
+    let term = config.overqualification.term(surplus);
+    (term > 0.0).then_some((surplus, term))
+}
+
 /// The surcharge on a route priced by [`price_route`], or `None` when the
 /// request leaves its price as it is.
 pub(crate) fn overqualification(
@@ -2001,15 +2018,7 @@ pub(crate) fn overqualification(
     quality_scale: QualityScale,
     config: &RoutingConfig,
 ) -> Option<Overqualification> {
-    if requirements.iq <= 0.0 {
-        return None;
-    }
-    let model_iq = demand_for_score(quality_scale.elo, fact.scores.elo, config.demand_exponent);
-    let surplus = model_iq - requirements.iq;
-    let term = config.overqualification.term(surplus);
-    if term <= 0.0 {
-        return None;
-    }
+    let (surplus, term) = surplus_term(fact, requirements, quality_scale, config)?;
     // An additive surcharge would make a zero price nonzero before
     // the reset tie-break. Quality has already decided which routes qualify.
     if objective
