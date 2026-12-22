@@ -5,14 +5,14 @@ use striatum_core::subscription::{QuotaAccount, SubscriptionPlan, SubscriptionPo
 const FIRST_RESET: u64 = RECOVERY_NOW + 1_800_000;
 const RETRY_HINT: u64 = RECOVERY_NOW + 900_000;
 
-async fn reserve_fixture() -> (std::sync::Arc<Harness>, Route, impl Drop) {
+async fn recovery_fixture(accounts: &[&str]) -> (std::sync::Arc<Harness>, Route) {
     let (harness, route) = configured().await;
     let mut catalog = fixture::catalog();
     let template = catalog.accounts[0].clone();
     catalog
         .accounts
         .retain(|account| account.provider != fixture::SUBSCRIPTION_PROVIDER);
-    for name in ["quartz", "agate", "flint"] {
+    for &name in accounts {
         let mut account = template.clone();
         account.account_id = name.into();
         account.credential_id = format!("credential-{name}");
@@ -21,7 +21,6 @@ async fn reserve_fixture() -> (std::sync::Arc<Harness>, Route, impl Drop) {
     install_catalog(&harness, &catalog);
     harness.edit_config(|config| {
         config["consumers"][fixture::SUMMARY]["below_bar"] = json!("refuse");
-        config["providers"][fixture::SUBSCRIPTION_PROVIDER]["keep_free_percent"] = json!(30);
     });
     for mut fact in harness.store().get_facts().unwrap() {
         fact.scores.elo = if fact_to_route(&fact).route_key == ACCOUNT_ROUTE {
@@ -37,6 +36,14 @@ async fn reserve_fixture() -> (std::sync::Arc<Harness>, Route, impl Drop) {
             )
             .unwrap();
     }
+    (harness, route)
+}
+
+async fn reserve_fixture() -> (std::sync::Arc<Harness>, Route, impl Drop) {
+    let (harness, route) = recovery_fixture(&["quartz", "agate", "flint"]).await;
+    harness.edit_config(|config| {
+        config["providers"][fixture::SUBSCRIPTION_PROVIDER]["keep_free_percent"] = json!(30);
+    });
     let accounts = [(100.0, true), (100.0, true), (90.0, false)]
         .into_iter()
         .map(|(weekly_used, short_walled)| QuotaAccount {
@@ -210,4 +217,58 @@ async fn all_inadequate_omits_account_times_while_the_route_is_switched_off() {
 
     harness.edit_config(|config| config["models"][ACCOUNT_ROUTE]["pin_only"] = json!(false));
     assert_known_reset(&refusal(&route).await, FIRST_RESET);
+}
+
+const SHORT_PAUSE: u64 = RECOVERY_NOW + 20_000;
+const FAR_RESET: u64 = RECOVERY_NOW + 2 * 86_400_000;
+
+async fn mixed_recovery_refusal(available: &[&str], route_cooldown: bool) -> Value {
+    let _clock = crate::InjectedClock::set(RECOVERY_NOW);
+    let (harness, route) = recovery_fixture(&["jasper", "onyx"]).await;
+    {
+        let mut state = crate::ACCOUNT_QUOTA.get().unwrap().lock().unwrap();
+        let reading = state
+            .readings
+            .readings
+            .values_mut()
+            .find(|reading| reading.entry["account"] == "jasper")
+            .unwrap();
+        reading.entry["usage"]["secondary"]["usedPercent"] = json!(100.0);
+        reading.entry["usage"]["secondary"]["resetsAt"] =
+            json!(crate::account_selection::rfc3339(FAR_RESET as i64));
+    }
+    harness
+        .store()
+        .record_account_route_fence(&striatum_store::AccountRouteFence {
+            provider: fixture::SUBSCRIPTION_PROVIDER.into(),
+            credential_id: "credential-onyx".into(),
+            model: ACCOUNT_ROUTE.split_once('/').unwrap().1.into(),
+            until_ms: SHORT_PAUSE as i64,
+            decision_id: String::new(),
+            recorded_at: RECOVERY_NOW as i64,
+        })
+        .unwrap();
+    if route_cooldown {
+        // A shorter model-level cooldown exposes the scoring refusal without
+        // delaying the first account that can serve after its pause.
+        recovery_wall(&harness, ACCOUNT_ROUTE, RECOVERY_NOW + 5_000);
+    }
+    refusal_with_routes(&route, available).await
+}
+
+#[tokio::test]
+async fn accounts_blocked_retries_at_the_short_pause_not_the_far_quota_reset() {
+    let reply = mixed_recovery_refusal(&[ACCOUNT_ROUTE], false).await;
+    assert_eq!(reply["detail"]["reason"], "accounts_blocked", "{reply}");
+    assert_eq!(reply["detail"]["reset_at_ms"], SHORT_PAUSE, "{reply}");
+}
+
+#[tokio::test]
+async fn all_inadequate_retries_at_the_short_pause_not_the_far_quota_reset() {
+    let reply = mixed_recovery_refusal(&[ACCOUNT_ROUTE, WALL_ROUTE], true).await;
+    assert_eq!(reply["detail"]["reason"], "all_inadequate", "{reply}");
+    assert_eq!(reply["detail"]["reset_at_ms"], SHORT_PAUSE, "{reply}");
+    assert!(adequate_route(&reply, "not_available")
+        .get("resetAtMs")
+        .is_none());
 }
