@@ -19,13 +19,17 @@ artifact_dir="${CARGO_TARGET_DIR:-target}"
 build=(build --locked --release)
 case "${1:-}" in
     '') ;;
+    aarch64-apple-darwin|x86_64-pc-windows-msvc|aarch64-pc-windows-msvc)
+        build+=(--target "$1")
+        artifact_dir="$artifact_dir/$1"
+        ;;
     x86_64-unknown-linux-gnu|aarch64-unknown-linux-gnu)
         # Build bundled SQLite and the executable against the same glibc floor
         # rather than the newer glibc on the build runner.
         build=(zigbuild --locked --release --target "$1.2.28")
         artifact_dir="$artifact_dir/$1"
         ;;
-    *) echo "unsupported Linux release target: $1" >&2; exit 1 ;;
+    *) echo "unsupported release target: $1" >&2; exit 1 ;;
 esac
 CK_BUILD_GIT_SHA="$revision" CK_BUILD_GIT_DIRTY=false \
     cargo "${build[@]}" -p striatum-module --bin ck-striatum

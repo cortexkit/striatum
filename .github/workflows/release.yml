@@ -93,6 +93,7 @@ jobs:
         include:
           - target: darwin-arm64
             runner: macos-latest
+            rust_target: aarch64-apple-darwin
           - target: linux-x64
             runner: ubuntu-latest
             rust_target: x86_64-unknown-linux-gnu
@@ -105,14 +106,16 @@ jobs:
             zigbuild_sha256: 5917d5416884cba0f23c2653016f7f2df2ec04e74eb6b259598fecc066f8c429
           - target: windows-x64
             runner: windows-latest
+            rust_target: x86_64-pc-windows-msvc
           - target: windows-arm64
             runner: windows-11-arm
+            rust_target: aarch64-pc-windows-msvc
     env:
       RELEASE_TARGET: ${{ matrix.target }}
       RELEASE_REVISION: ${{ needs.verify.outputs.revision }}
       RELEASE_VERSION: ${{ needs.verify.outputs.version }}
-      LINUX_RUST_TARGET: ${{ matrix.rust_target }}
-      RELEASE_DIR: ${{ matrix.rust_target && format('target/{0}/release', matrix.rust_target) || 'target/release' }}
+      RUST_TARGET: ${{ matrix.rust_target }}
+      RELEASE_DIR: target/${{ matrix.rust_target }}/release
     defaults:
       run:
         shell: bash
@@ -146,10 +149,10 @@ jobs:
           ZIG_SHA256: ${{ matrix.zig_sha256 }}
           CARGO_ZIGBUILD_SHA256: ${{ matrix.zigbuild_sha256 }}
         run: |
-          rustup target add "$LINUX_RUST_TARGET"
+          rustup target add "$RUST_TARGET"
           cd "$RUNNER_TEMP"
-          zig="zig-${LINUX_RUST_TARGET%%-*}-linux-$ZIG_VERSION"
-          zigbuild="cargo-zigbuild-$LINUX_RUST_TARGET"
+          zig="zig-${RUST_TARGET%%-*}-linux-$ZIG_VERSION"
+          zigbuild="cargo-zigbuild-$RUST_TARGET"
           curl --fail --silent --show-error --location --retry 3 -o "$zig.tar.xz" \
             "https://ziglang.org/download/$ZIG_VERSION/$zig.tar.xz"
           curl --fail --silent --show-error --location --retry 3 -o "$zigbuild.tar.xz" \
@@ -168,7 +171,16 @@ jobs:
             arm64:ARM64|x64:X64) ;;
             *) echo "::error::$RELEASE_TARGET cannot be built natively on $RUNNER_ARCH"; exit 1 ;;
           esac
-          bash scripts/release-build.sh "$LINUX_RUST_TARGET"
+          bash scripts/release-build.sh "$RUST_TARGET"
+
+      - name: Generate third-party notices
+        uses: cortexkit/commons/.github/actions/third-party-notices@1ea438a063c3b98a566cbf6f8e8b99b2ae873d2e
+        with:
+          mode: generate
+          manifest-paths: crates/striatum-module/Cargo.toml
+          target: ${{ matrix.rust_target }}
+          program-name: ck-striatum
+          output: ${{ env.RELEASE_DIR }}/THIRD-PARTY-NOTICES.md
 
       - name: Check Linux glibc requirements
         if: runner.os == 'Linux'
@@ -207,7 +219,7 @@ jobs:
           umask 077
           printf '%s' "$APP_STORE_CONNECT_API_KEY" > "$APP_STORE_CONNECT_API_KEY_PATH"
           unset APP_STORE_CONNECT_API_KEY
-          bash scripts/release/macos-sign-notarize.sh target/release target/release-assets "$RELEASE_TARGET"
+          bash scripts/release/macos-sign-notarize.sh "$RELEASE_DIR" target/release-assets "$RELEASE_TARGET"
 
       - name: Remove signing credentials
         if: always() && runner.os == 'macOS'
@@ -221,6 +233,15 @@ jobs:
       - name: Package the Linux or Windows archive
         if: runner.os != 'macOS'
         run: python scripts/release/assets.py pack "$RELEASE_DIR" target/release-assets "$RELEASE_TARGET"
+
+      - name: Check third-party notices in the release ZIP
+        uses: cortexkit/commons/.github/actions/third-party-notices@1ea438a063c3b98a566cbf6f8e8b99b2ae873d2e
+        with:
+          mode: check
+          manifest-paths: crates/striatum-module/Cargo.toml
+          target: ${{ matrix.rust_target }}
+          program-name: ck-striatum
+          archive: target/release-assets/ck-striatum-${{ matrix.target }}.zip
 
       - name: Verify the packaged binary and checksum the final ZIP
         run: python scripts/release/assets.py verify-target target/release-assets "$RELEASE_TARGET" "$RELEASE_VERSION" "$RELEASE_REVISION"

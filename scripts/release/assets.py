@@ -11,10 +11,11 @@ import stat
 import subprocess
 import sys
 import tempfile
-from zipfile import ZIP_DEFLATED, BadZipFile, ZipFile
+from zipfile import ZIP_DEFLATED, BadZipFile, ZipFile, ZipInfo
 
 
 BINARY = "ck-striatum"
+NOTICES = "THIRD-PARTY-NOTICES.md"
 TARGETS = ("darwin-arm64", "linux-x64", "linux-arm64", "windows-x64", "windows-arm64")
 GLIBC_FLOOR = (2, 28)
 TRIPLET = r"(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)"
@@ -33,9 +34,18 @@ def member_name(target):
 
 def pack(args):
     name = member_name(args.target)
+    source = args.source / NOTICES
+    notices = source.read_bytes()
+    if not notices:
+        raise ValueError(f"{source}: notices must not be empty")
+    # Keep the ZIP independent of when the notices were written and their local file permissions.
+    entry = ZipInfo(NOTICES)
+    entry.create_system = 3  # Store Unix mode bits on every runner.
+    entry.external_attr = (stat.S_IFREG | 0o644) << 16
     args.directory.mkdir(parents=True, exist_ok=True)
     with ZipFile(archive_path(args.directory, args.target), "x", ZIP_DEFLATED) as archive:
         archive.write(args.source / name, arcname=name)
+        archive.writestr(entry, notices, compress_type=ZIP_DEFLATED)
 
 
 def checksum(archive):
@@ -49,8 +59,8 @@ def checksum(archive):
 def archive_member(archive, target):
     expected = member_name(target)
     entries = archive.infolist()
-    if len(entries) != 1 or entries[0].filename != expected or not entries[0].file_size:
-        raise ValueError(f"{archive.filename}: expected only a nonempty {expected} at the ZIP root")
+    if [entry.filename for entry in entries] != [expected, NOTICES] or not all(entry.file_size for entry in entries):
+        raise ValueError(f"{archive.filename}: expected only nonempty {expected} and {NOTICES} at the ZIP root")
     if not target.startswith("windows-"):
         mode = entries[0].external_attr >> 16
         if not stat.S_ISREG(mode) or not mode & stat.S_IXUSR:
