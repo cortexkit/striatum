@@ -965,12 +965,15 @@ impl LiveConfig {
 }
 
 impl RoutingConfigFile {
+    /// Whether some `automatic_for` names a consumer. An empty list lifts
+    /// nothing, so when all are empty the shared policy fits every consumer.
     pub(super) fn has_automatic_for(&self) -> bool {
         self.providers
             .values()
             .map(|provider| &provider.rules)
             .chain(self.model_routing.models.values().map(|model| &model.rules))
-            .any(|rules| rules.automatic_for.is_some())
+            .filter_map(|rules| rules.automatic_for.as_ref())
+            .any(|consumers| !consumers.is_empty())
     }
 
     /// The pin-only providers and models for one consumer, in the same list

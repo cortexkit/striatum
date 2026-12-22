@@ -59,11 +59,11 @@ impl Selection<'_> {
             return BTreeSet::new();
         }
         let subscription = |fact: &ModelFact| {
-            !self.keyless_routes.contains(&fact_to_route(fact).route_key)
+            !self.keyless_routes.contains(&fact_route_key(fact))
                 && classes.class(fact, false).subscription
         };
         let subscription_allowed = self.facts.iter().any(|fact| {
-            let key = fact_to_route(fact).route_key;
+            let key = fact_route_key(fact);
             !fact.named_only
                 && !fact.decommissioned
                 && !fact.is_deprecated_upstream()
@@ -89,7 +89,7 @@ impl Selection<'_> {
                 let of_plan = || self.facts.iter().filter(|fact| fact.provider_id == *plan);
                 !of_plan().any(subscription)
                     && of_plan().any(|fact| {
-                        !self.keyless_routes.contains(&fact_to_route(fact).route_key)
+                        !self.keyless_routes.contains(&fact_route_key(fact))
                             && RouteBilling::from_priced_fact(fact, false)
                                 == RouteBilling::PayPerToken
                             && !classes.class(fact, false).rows.is_empty()
@@ -118,7 +118,7 @@ impl Selection<'_> {
             .iter()
             .filter(|fact| !fact.named_only)
             .filter_map(|fact| {
-                let key = fact_to_route(fact).route_key;
+                let key = fact_route_key(fact);
                 if !self.available.contains(&key)
                     || ordered
                         .as_ref()
@@ -169,7 +169,7 @@ impl Selection<'_> {
             .collect();
         self.facts
             .iter()
-            .filter(|fact| admitted.contains(fact_to_route(fact).route_key.as_str()))
+            .filter(|fact| admitted.contains(fact_route_key(fact).as_str()))
             .map(|fact| fact.provider_id.as_str())
             .collect()
     }
