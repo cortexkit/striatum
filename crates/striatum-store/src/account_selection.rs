@@ -2929,7 +2929,7 @@ mod transient_fence_tests {
         .unwrap();
         let mut fence = AccountRouteFence {
             provider: "openai".into(),
-            credential_id: "chatgpt:openai:third".into(),
+            credential_id: "chatgpt:openai:second".into(),
             model: "gpt-6-astra".into(),
             until_ms: 10_000,
             decision_id: "quota".into(),
@@ -2949,7 +2949,7 @@ mod transient_fence_tests {
             "independent transient evidence survives quota"
         );
         assert_eq!(
-            store.account_route_fence_latest_reports().unwrap()["chatgpt:openai:third"],
+            store.account_route_fence_latest_reports().unwrap()["chatgpt:openai:second"],
             1_000
         );
         fence.recorded_at = 11_000;
