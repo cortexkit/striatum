@@ -520,15 +520,15 @@ impl Selection<'_> {
         let fact = self
             .facts
             .iter()
-            .find(|fact| fact_to_route(fact).route_key == route_key)?;
-        let route = fact_to_route(fact);
+            .find(|fact| fact_route_key(fact) == route_key)?;
+        let route = fact_route_keys(fact);
         let choice = self.effort(fact, false, None).ok()?;
         self.runner(&route.route_key, &route.capacity_key)?;
         Some(RouteChoice {
             billing: self.billing(fact, &route.route_key, &scoring.routes),
             route_key: route.route_key,
-            provider: route.provider_id,
-            model: route.model_id,
+            provider: fact.provider_id.clone(),
+            model: fact.model_id.clone(),
             variant: choice.variant,
         })
     }
@@ -599,11 +599,11 @@ impl Selection<'_> {
             .facts
             .iter()
             .filter(|fact| {
-                let route = fact_to_route(fact);
+                let route = fact_route_keys(fact);
                 route.route_key == step.route_key || route.capacity_key == step.route_key
             })
             .map(|fact| {
-                let route = fact_to_route(fact).route_key;
+                let route = fact_route_key(fact);
                 // Only a ladder from the settings names its models. One that a
                 // module declares can't use a catalog-marked variant.
                 let named = policy.operator_ladder();
@@ -662,7 +662,7 @@ impl Selection<'_> {
         };
         let routes = &scoring.routes;
         let named = |fact: &&ModelFact| {
-            let route = fact_to_route(fact);
+            let route = fact_route_keys(fact);
             route.route_key == step.route_key || route.capacity_key == step.route_key
         };
         let quality = routes
@@ -675,7 +675,7 @@ impl Selection<'_> {
         let fact = self.facts.iter().find(named);
         let model = fact.map(|fact| format!("{}/{}", fact.provider_id, fact.model_id));
         let reach = fixed_eq.zip(fact).and_then(|((eq, iq), fact)| {
-            let route = fact_to_route(fact);
+            let route = fact_route_keys(fact);
             routes
                 .fixed_eq_reaches(eq, iq, |key| {
                     key == step.route_key || key == route.route_key
@@ -689,7 +689,7 @@ impl Selection<'_> {
     /// Whether an account can serve a route right now, whatever the settings
     /// say about using it.
     fn readiness(&self, fact: &ModelFact, routes: &RoutePreview<'_>) -> Readiness {
-        let route = fact_to_route(fact);
+        let route = fact_route_keys(fact);
         if fact.decommissioned {
             return Readiness::Unavailable("decommissioned".into());
         }
@@ -796,17 +796,16 @@ impl Selection<'_> {
                     .facts
                     .iter()
                     .filter_map(|fact| {
-                        let route = fact_to_route(fact).route_key;
+                        let route = fact_route_key(fact);
                         let mut served = fact.clone();
                         served.variant = self.effort(fact, false, None).ok()?.variant;
-                        (!self.usable.contains(&route))
-                            .then(|| (route, fact_to_route(&served).route_key))
+                        (!self.usable.contains(&route)).then(|| (route, fact_route_key(&served)))
                     })
                     .collect(),
                 served: self
                     .facts
                     .iter()
-                    .filter(|fact| !self.usable.contains(&fact_to_route(fact).route_key))
+                    .filter(|fact| !self.usable.contains(&fact_route_key(fact)))
                     .filter_map(|fact| {
                         let mut served = fact.clone();
                         served.variant = self.effort(fact, false, None).ok()?.variant;
@@ -826,7 +825,7 @@ impl Selection<'_> {
             // A speed mode of another model is reached through that model.
             .filter(|fact| fact.mode_of.is_none())
             .map(|fact| {
-                let route = fact_to_route(fact);
+                let route = fact_route_keys(fact);
                 let mut graded = fact.clone();
                 let (variant, readiness) = match self.effort(fact, false, None) {
                     Ok(choice) => {
@@ -850,8 +849,8 @@ impl Selection<'_> {
                     fit: fit(&scoring.routes, &graded, priced.then_some(self.demand)),
                     cost: costs.get(&route.route_key).copied(),
                     variant,
-                    provider: route.provider_id,
-                    model: route.model_id,
+                    provider: fact.provider_id.clone(),
+                    model: fact.model_id.clone(),
                     route_key: route.route_key,
                 }
             })

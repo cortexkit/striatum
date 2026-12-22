@@ -14,7 +14,8 @@ use std::rc::Rc;
 
 use crate::concurrency_availability::ConcurrencyAvailability;
 use crate::model_facts::{
-    fact_to_route, ClassVector, ModelFact, ModelRequirements, ModelRoute, ScoreProvenance,
+    fact_route_keys, fact_to_route, ClassVector, ModelFact, ModelRequirements, ModelRoute,
+    ScoreProvenance,
 };
 use crate::model_router::{
     admit_without_demand, all_zero, classify_empty_admission, cost_basis, fleet_ephemeral_vector,
@@ -520,7 +521,7 @@ impl<'a> RoutePreview<'a> {
         let reachable = admit(&self.input.facts, &HashSet::new()).top_routable;
         let mut by_key: HashMap<String, Vec<usize>> = HashMap::new();
         for (idx, fact) in self.input.facts.iter().enumerate() {
-            let route = fact_to_route(fact);
+            let route = fact_route_keys(fact);
             if route.capacity_key != route.route_key {
                 by_key.entry(route.capacity_key).or_default().push(idx);
             }

@@ -94,7 +94,7 @@ pub(crate) fn key_plan_covered_routes(
                 key_plan_covered(row) && credential_serves_fact(row, fact, &catalog, credentials)
             })
         })
-        .map(|fact| striatum_core::fact_to_route(fact).route_key)
+        .map(|fact| striatum_core::fact_route_key(fact))
         .collect()
 }
 

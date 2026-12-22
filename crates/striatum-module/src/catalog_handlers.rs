@@ -616,7 +616,7 @@ pub(super) fn panel_canonical_ids(
     Ok(facts
         .iter()
         .filter_map(|fact| {
-            let route_key = fact_to_route(fact).route_key;
+            let route_key = fact_route_key(fact);
             let catalog_key = striatum_core::score_alias::catalog_key(catalog_targets, &route_key);
             stored
                 .get(&catalog_key)

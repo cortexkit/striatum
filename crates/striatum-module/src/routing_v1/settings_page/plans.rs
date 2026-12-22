@@ -42,7 +42,9 @@ struct AccountOrder {
 }
 
 pub(super) fn rows(shown: &Shown, view: &View<'_>, deps: &Deps<'_>) -> Vec<Row> {
-    let quota = Arc::new(std::sync::Mutex::new(shown.known.classes.quota.clone()));
+    let quota = Arc::new(std::sync::Mutex::new(
+        shown.known.classes.quota.as_ref().clone(),
+    ));
     shown
         .known
         .plans

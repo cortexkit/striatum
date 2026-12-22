@@ -314,7 +314,8 @@ impl<'a> Simulation<'a> {
                 deps,
                 Arc::clone(config),
                 Arc::clone(config),
-            )?,
+            )?
+            .sharing_preparations(),
         })
     }
 

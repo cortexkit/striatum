@@ -156,7 +156,7 @@ impl SelectionPolicyMemo {
         let routes: Vec<_> = facts
             .iter()
             .map(|fact| {
-                let route = striatum_core::fact_to_route(fact).route_key;
+                let route = striatum_core::fact_route_key(fact);
                 let covered = key_plan_covered.contains(&route);
                 (
                     route,
@@ -228,7 +228,7 @@ async fn panel_policy_memo_matches_uncached_verdicts() {
                 let expected: Vec<_> = facts
                     .iter()
                     .filter_map(|fact| {
-                        let route = striatum_core::fact_to_route(fact).route_key;
+                        let route = striatum_core::fact_route_key(fact);
                         config
                             .config
                             .uncached_refusal(
@@ -259,7 +259,7 @@ async fn panel_policy_memo_matches_uncached_verdicts() {
                     "identical inputs must hit the memo"
                 );
                 for fact in facts {
-                    let route = striatum_core::fact_to_route(fact).route_key;
+                    let route = striatum_core::fact_route_key(fact);
                     for (metered, covered) in [(false, false), (true, false), (true, true)] {
                         for scope in [PinOnlyScope::ProviderAndModel, PinOnlyScope::Model] {
                             assert_eq!(
@@ -950,7 +950,7 @@ impl LiveConfig {
         facts
             .iter()
             .filter_map(|fact| {
-                let route = striatum_core::fact_to_route(fact).route_key;
+                let route = striatum_core::fact_route_key(fact);
                 (!self.route_allowed_on_plane(
                     consumer,
                     &route,

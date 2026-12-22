@@ -31,7 +31,7 @@ use striatum_core::model_router::{
     SelectedModelRoute,
 };
 use striatum_core::slot_saturation::{ConcurrencySlotState, ConcurrencySlots};
-use striatum_core::{fact_to_route, ModelFact, ModelRequirements, RoutingConfig};
+use striatum_core::{fact_route_key, fact_route_keys, ModelFact, ModelRequirements, RoutingConfig};
 use striatum_store::V1Decision;
 
 use super::effort_preview;
@@ -42,6 +42,7 @@ use crate::{
     DecisionProvenance, SelectionPolicySources,
 };
 
+mod attempt;
 mod catalog_input;
 mod choose;
 #[cfg(test)]
@@ -53,6 +54,7 @@ mod eligible_routes;
 #[cfg(test)]
 mod eligible_routes_tests;
 pub(super) mod keyless;
+mod prepared;
 pub(super) mod preview;
 mod price_answer;
 #[cfg(test)]
@@ -61,7 +63,9 @@ mod priced_routes;
 mod refusals;
 mod speed_twin_pin;
 mod tier_catalog;
+use attempt::Attempt;
 use choose::Decided;
+pub(super) use prepared::PricedInputs;
 use refusals::*;
 
 /// The members a v1 select may carry.
@@ -651,6 +655,8 @@ pub(super) struct RequestInputs {
     pub(super) catalog_targets: std::collections::BTreeMap<String, String>,
     policy_memo: std::sync::Arc<config_overrides::SelectionPolicyMemo>,
     captured_consumers: Option<std::sync::Arc<super::consumers::Registry>>,
+    /// What the evaluations of one page share. `None` for a live selection.
+    preparations: Option<std::sync::Arc<prepared::Preparations>>,
 }
 
 impl RequestInputs {
@@ -724,6 +730,7 @@ impl RequestInputs {
             catalog_targets,
             policy_memo: Default::default(),
             captured_consumers: None,
+            preparations: None,
         }
     }
 
@@ -739,7 +746,14 @@ impl RequestInputs {
         }
         let mut inputs = Self::with_facts(deps, config.clone(), config, catalog, facts);
         inputs.captured_consumers = Some(consumers);
-        inputs
+        inputs.sharing_preparations()
+    }
+
+    /// Let the evaluations that read these inputs share the prices, registries
+    /// and account state they start from.
+    pub(super) fn sharing_preparations(mut self) -> Self {
+        self.preparations = Some(Default::default());
+        self
     }
 
     pub(super) fn consumers(&self) -> std::sync::Arc<super::consumers::Registry> {
@@ -748,7 +762,7 @@ impl RequestInputs {
             .unwrap_or_else(|| super::consumers::effective(&self.operator_config))
     }
 
-    pub(super) fn prepare_for_sweep(
+    fn prepare_for_sweep(
         &self,
         deps: &Deps<'_>,
         sweep: Option<&crate::account_selection::Sweep>,
@@ -874,10 +888,11 @@ struct SelectionInputs {
     workload: Option<effort_preview::Workload>,
     consumer_pinned: bool,
     now: f64,
-    facts: Vec<ModelFact>,
-    snapshot: ModelRouteStateSnapshot,
+    facts: std::sync::Arc<Vec<ModelFact>>,
+    snapshot: std::sync::Arc<ModelRouteStateSnapshot>,
     priced: crate::select::PricedSelection,
-    registry: super::runners::Registry,
+    common: Option<std::sync::Arc<prepared::Common>>,
+    registry: std::sync::Arc<super::runners::Registry>,
     runner_diagnostics: super::runners::TaskRunnerDiagnostics,
     runners: Vec<RunnerPolicy>,
     consumer_policy: crate::config_policy::ConsumerPolicy,
@@ -991,7 +1006,6 @@ async fn prepare_selection(
     project_layers: &crate::tier_settings::Layers,
     evaluation: Option<&Evaluation<'_>>,
 ) -> Result<SelectionInputs, Refusal> {
-    let live_config = &shared.live_config;
     let operator_config = &shared.operator_config;
     let consumers = shared.consumers();
     let AdmittedDemand {
@@ -1095,37 +1109,14 @@ async fn prepare_selection(
         .and_then(|pin| pin.split_once('/'))
         .map(|(provider, _)| provider)
         .filter(|provider| operator_config.purchased_credit_for(provider, &consumer));
-    let crate::PreparedSelectionInputs {
-        catalog_snapshot,
-        now,
-        mut facts,
-        snapshot,
-        quota_signal_json,
-    } = shared.prepare_for_sweep(
+    let mut start = shared.priced(
         deps,
         evaluation.map(|view| view.accounts),
+        priced_per_token,
         purchased_credit_provider,
     )?;
-    let catalog_targets = &shared.catalog_targets;
-    let sources = SelectionPolicySources {
-        live_config: &live_config,
-        operator_config: &operator_config,
-        operator_config_path: deps.operator_config_path,
-        catalog_targets: &catalog_targets,
-    };
-    let mut priced = crate::select::price_selection_inputs_for_sweep(
-        &mut facts,
-        quota_signal_json,
-        &sources,
-        Some(&catalog_snapshot),
-        deps.store,
-        deps.broca_credentials,
-        true,
-        priced_per_token,
-        false,
-        evaluation.map(|view| view.accounts),
-    )
-    .map_err(|error| store_refusal(error.to_string()))?;
+    let now = start.now;
+    let facts = start.facts.clone();
 
     // Runners the caller can send to that reach every tool capability tag the
     // work lists. Tags are matched; a tool provider's module name is not.
@@ -1188,7 +1179,8 @@ async fn prepare_selection(
                         &credentials,
                         &facts,
                         now as u64,
-                    );
+                    )
+                    .into();
                 }
                 return caller
                     .attested_module()
@@ -1203,12 +1195,13 @@ async fn prepare_selection(
                             now as u64,
                         )
                     })
-                    .unwrap_or_default();
+                    .unwrap_or_default()
+                    .into();
             }
-            super::runners::Registry::build_for_task(
-                super::runners::RunnerPolicies::for_consumer(operator_config, &consumer_policy),
+            shared.task_registry(
+                &start,
                 &credentials,
-                &facts,
+                &consumer_policy,
                 now as u64,
                 request.harness.as_deref(),
                 &request.requirements,
@@ -1315,7 +1308,12 @@ async fn prepare_selection(
     if runners.is_empty() {
         return Err(Refusal::no_route(NoRouteReason::MissingCapability, None));
     }
-    if let Some(classes) = priced.classes.as_mut().filter(|_| evaluation.is_none()) {
+    if let Some(classes) = start
+        .priced
+        .classes
+        .as_mut()
+        .filter(|_| evaluation.is_none())
+    {
         let keyless_models = keyless::models_without_logins(&facts, &registry, &runners);
         classes
             .reserve_selection_probes_where(deps.store, deps.broca_credentials, |fact| {
@@ -1334,8 +1332,9 @@ async fn prepare_selection(
         consumer_pinned,
         now,
         facts,
-        snapshot,
-        priced,
+        snapshot: start.snapshot,
+        priced: start.priced,
+        common: start.common,
         registry,
         runner_diagnostics,
         runners,
@@ -1457,354 +1456,70 @@ async fn select_at_tier_attempt(
         operator_config_path: deps.operator_config_path,
         catalog_targets,
     };
+    let shares_attempt =
+        panel_seat && evaluation.is_some() && service_tier.is_none() && unpriceable.is_empty();
+    let common = inputs.common.clone().filter(|_| shares_attempt);
+    let mut prepare = || {
+        attempt::prepare(
+            params,
+            caller,
+            deps,
+            service_tier,
+            sticky_credential,
+            tier_trace,
+            tier_settings,
+            evaluation,
+            shared,
+            inputs,
+            unpriceable,
+        )
+    };
+    let mut attempt = match common {
+        Some(common) => common.seat_attempt(params, prepare)?,
+        None => std::sync::Arc::new(prepare()?),
+    };
     let request = &inputs.request;
     let consumer = request.consumer.clone();
     let consumer_policy = &inputs.consumer_policy;
     let operator_policy = operator_config.operator_policy_ref();
-    let legacy_consumer = select_policy::Consumer::from_id(&consumer);
     let priced_per_token = inputs.priced_per_token;
     let now = inputs.now;
-    let mut facts = inputs.facts.clone();
-    let mut snapshot = inputs.snapshot.clone();
-    let registry = &inputs.registry;
+    let registry = &*inputs.registry;
     let runners = &inputs.runners;
-    // Start from pre-tier facts and account evidence, never the affinity
-    // attempt's tier-filtered account lists or sticky credential.
-    let mut priced = crate::select::PricedSelection {
-        routing_config: inputs.priced.routing_config.clone(),
-        provenance: inputs.priced.provenance.clone(),
-        entitlement_fences: inputs.priced.entitlement_fences.clone(),
-        subscription_plan_providers: inputs.priced.subscription_plan_providers.clone(),
-        // A single-attempt selection can use the original context, including
-        // its already-built indexes. Only tier retries need a pristine clone.
-        classes: if service_tier.is_none() {
-            inputs.priced.classes.take()
-        } else {
-            inputs.priced.classes.clone()
-        },
-    };
     let classifier = super::classifier::matches_consumer(&consumer);
-    let tier_consumer = request
-        .settings
-        .as_ref()
-        .and_then(|settings| settings.tier_consumer.as_deref())
-        .or_else(|| params.get("tier_consumer").and_then(Value::as_str))
-        .or(request.pin_slot.as_deref())
-        .unwrap_or(&consumer);
-    let configured_tiers = if service_tier.is_none() {
-        priced
-            .classes
-            .as_mut()
-            .map(|classes| {
-                let tiers = tier_settings.tier_resolver(&operator_config, tier_consumer);
-                classes.apply_configured_service_tiers(
-                    &mut facts,
-                    |fact| tiers.resolve(&fact.provider_id, &fact.model_id),
-                    &runners,
-                    &registry,
-                    priced_per_token,
-                )
-            })
-            .unwrap_or_default()
-    } else {
-        Default::default()
-    };
-    if let Some(tier) = service_tier {
-        let Some(classes) = &mut priced.classes else {
-            tier_trace.rejections.push(json!({"check": "account"}));
-            return Err(Refusal::no_route(NoRouteReason::NoAvailableModel, None));
-        };
-        tier_trace.rejections = classes.apply_service_tier(
-            &mut facts,
-            tier.as_str(),
-            &runners,
-            &registry,
-            priced_per_token,
-            sticky_credential,
-        );
-    }
-    let tier_catalog = std::sync::OnceLock::new();
-    let runs = |runner: &RunnerPolicy, route_key: &str, capacity_key: &str| -> bool {
-        registry.runs(runner, route_key, capacity_key)
-            && service_tier
-                .or_else(|| configured_tiers.get(capacity_key).copied())
-                .filter(|tier| !tier.is_standard())
-                .is_none_or(|tier| {
-                    priced.classes.as_ref().is_some_and(|classes| {
-                        tier_catalog
-                            .get_or_init(|| tier_catalog::TierCatalog::new(&inputs.facts))
-                            .get(capacity_key)
-                            .is_some_and(|fact| {
-                                registry.get(runner).is_some_and(|runner| {
-                                    !runner.keyless(route_key, capacity_key)
-                                        && classes.tier_runner_serves(runner, fact, tier.as_str())
-                                })
-                            })
-                    })
-                })
-    };
-
-    let eligible_catalog_empty = request.eligible_routes.is_some()
-        && !facts
-            .iter()
-            .any(|fact| eligible_routes::includes_model(request.eligible_routes.as_deref(), fact));
-    let keyless_routes = keyless::routes(
-        &facts,
-        registry,
-        runners,
-        consumer_policy.runner.as_deref(),
-        &runs,
-    );
-    keyless::clear_account_state(&keyless_routes, &mut facts, &mut snapshot);
-    let available_fact = |fact: &ModelFact| {
-        eligible_routes::includes_model(request.eligible_routes.as_deref(), fact)
-            && request.available_routes.as_ref().is_none_or(|routes| {
-                routes.contains(&format!("{}/{}", fact.provider_id, fact.model_id))
-            })
-    };
-    let runner_rejections: HashMap<String, String> = facts
-        .iter()
-        .filter_map(|fact| {
-            let route = fact_to_route(fact);
-            (!runners
-                .iter()
-                .any(|runner| runs(runner, &route.route_key, &route.capacity_key))
-                && runners.iter().any(|runner| {
-                    registry.no_runner_account(runner, &route.route_key, &route.capacity_key)
-                }))
-            .then_some((route.route_key, "no_runner_account".into()))
-        })
-        .collect();
+    let tier_consumer = tier_consumer(params, request);
     let requirements = &request.requirements;
-    let mut context_fit = context_fit::ContextFit::new(
-        live_config.model_limits(),
-        tier_settings.model_limits.as_deref(),
-        priced.classes.as_ref(),
-        &consumer,
-        caller,
-    );
-    let reachable = context_fit.reachable(
-        &mut facts,
-        available_fact,
-        runners,
-        registry,
-        (!classifier)
-            .then_some(requirements.context_window)
-            .flatten(),
-        requirements.max_output_tokens,
-    );
-    let modalities = requirements.modalities.as_deref().unwrap_or_default();
-    let vision = modalities.contains(&Modality::Image);
-    let audio = modalities.contains(&Modality::Audio);
-    let pdf = modalities.contains(&Modality::Pdf);
-    // There is no routing fact that can confirm structured-output support.
-    let unconfirmable = requirements.structured_output == Some(true);
-    let mut capable: Vec<&ModelFact> = reachable
-        .iter()
-        .copied()
-        .filter(|(_, output)| {
-            requirements
-                .max_output_tokens
-                .is_none_or(|floor| *output >= floor)
-        })
-        .map(|(fact, _)| fact)
-        .filter(|_| !unconfirmable)
-        .filter(|_| classifier || requirements.questions.is_none())
-        .filter(|fact| {
-            (!audio || shared.supports_catalog_input(fact, "audio"))
-                && (!pdf || shared.supports_catalog_input(fact, "pdf"))
-        })
-        .filter(|fact| {
-            !classifier
-                || deps.broca_credentials.lock().is_ok_and(|credentials| {
-                    // Classifier placements all belong to one module. Check
-                    // the same listing that supplied the prepared runners.
-                    runners.first().is_some_and(|runner| {
-                        super::classifier::meets_capabilities(
-                            &credentials,
-                            &runner.module,
-                            fact,
-                            requirements,
-                            now as i64,
-                        )
-                    })
-                })
-        })
-        .filter(|fact| {
-            requirements.tools != Some(ToolsRequirement::Required)
-                || fact.supports_tool_use == Some(true)
-        })
-        .collect();
-    if let Some(cap) = &requirements.max_cost_usd {
-        price_answer::apply_max_cost(
-            &mut capable,
-            deps.broca_credentials.lock().ok().as_deref(),
-            cap.as_f64(),
-            requirements.input_tokens.unwrap_or(0),
-            |fact| {
-                // Chat checks vision and context in the scorer. A route that
-                // would fail those checks cannot establish a cost-only refusal.
-                if !classifier
-                    && ((vision && fact.supports_vision != Some(true))
-                        || requirements.context_window.is_some_and(|floor| {
-                            floor > 0 && fact.context_window.is_none_or(|size| size < floor as f64)
-                        }))
-                {
-                    return false;
-                }
-                let route = fact_to_route(fact);
-                striatum_core::model_facts::llm_classification_rejection(fact, classifier).is_none()
-                    && runners
-                        .iter()
-                        .any(|runner| runs(runner, &route.route_key, &route.capacity_key))
-            },
-        )?;
-    }
-    if capable.is_empty() && !reachable.is_empty() {
-        return Err(Refusal::no_route(NoRouteReason::MissingCapability, None));
-    }
-    if capable.is_empty() && runner_rejections.is_empty() && !eligible_catalog_empty {
-        if !classifier && !unconfirmable && !audio && !pdf && requirements.questions.is_none() {
-            let credentials = deps
-                .broca_credentials
-                .lock()
-                .map_err(store_refusal)?
-                .snapshot();
-            return Err(super::runners::empty_reachable(
-                request,
-                request.pin.as_deref().or(inputs.slot_pin.as_deref()),
-                registry,
-                runners,
-                &facts
-                    .iter()
-                    .filter(|fact| available_fact(fact))
-                    .collect::<Vec<_>>(),
-                &credentials,
-                now as u64,
-            ));
-        }
-        return Err(Refusal::no_route(NoRouteReason::MissingCapability, None));
-    }
-
-    // A route served on a different harness can explain why the requested
-    // harness has no candidates, but cannot be selected there.
-    let other_harness_routes: HashSet<String> = capable
-        .iter()
-        .filter_map(|fact| {
-            let route = fact_to_route(fact);
-            (!runners
-                .iter()
-                .any(|runner| registry.can_run(runner, &route.route_key, &route.capacity_key)))
-            .then_some(route.route_key)
-        })
-        .collect();
-    let statically_available: HashSet<String> = capable
-        .iter()
-        .map(|fact| fact_to_route(fact).route_key)
-        .filter(|key| !other_harness_routes.contains(key))
-        .collect();
-    let available: HashSet<String> = capable
-        .iter()
-        .filter_map(|fact| {
-            let route = fact_to_route(fact);
-            runners
-                .iter()
-                .any(|runner| runs(runner, &route.route_key, &route.capacity_key))
-                .then_some(route.route_key)
-        })
-        .collect();
-    if available.is_empty()
-        && runner_rejections.is_empty()
-        && !eligible_catalog_empty
-        && other_harness_routes.is_empty()
-    {
-        return Err(Refusal::no_route(NoRouteReason::MissingCapability, None));
-    }
-    if let Some(classes) = &priced.classes {
-        classes.apply_eligibility(
-            &mut snapshot,
-            facts
-                .iter()
-                .filter(|fact| !keyless_routes.contains(&fact_to_route(fact).route_key)),
-            priced_per_token,
-            false,
-        );
-    }
-    let candidates = select_policy::prepare_candidates(
-        &facts,
-        &mut snapshot,
+    let vision = requirements
+        .modalities
+        .as_deref()
+        .unwrap_or_default()
+        .contains(&Modality::Image);
+    let Attempt {
+        facts,
+        snapshot,
+        priced,
+        configured_tiers,
+        keyless_routes,
+        other_harness_routes,
+        statically_available,
         available,
-        runner_rejections,
-        select_policy::CandidateSource::Vault {
-            credentials: deps.broca_credentials,
-            fences: &priced.entitlement_fences,
-            stale: &[],
-            defer_pool_pin: false,
-            keyless_routes: Some(&keyless_routes),
-        },
-        classifier,
-        legacy_consumer,
-        priced_per_token,
-        None,
-        priced.subscription_plan_providers.as_ref(),
-        operator_config.as_ref(),
-        &catalog_targets,
+        usable,
+        rejections,
+        runtime_unavailable,
+        account_blocks,
+        subscription_keys,
+        key_plan_covered,
+    } = &*attempt;
+    let at_tier = attempt::AtTier::new(
+        registry,
+        &inputs.facts,
         priced.classes.as_ref(),
+        service_tier,
+        configured_tiers,
     );
-    let mut rejections = candidates.rejected;
-    let mut available = candidates.available;
-    for key in unpriceable {
-        available.remove(key);
-        rejections.insert(key.clone(), price_answer::UNKNOWN.into());
-    }
-    let mut usable = available.clone();
-    let mut runtime_unavailable: HashSet<String> = statically_available
-        .difference(&available)
-        .filter(|key| !rejections.contains_key(*key))
-        .cloned()
-        .collect();
-    let mut account_blocks = HashMap::new();
-    if let Some(classes) = &priced.classes {
-        for fact in &facts {
-            if keyless_routes.contains(&fact_to_route(fact).route_key) {
-                continue;
-            }
-            if let Err(block) =
-                classes.admission(&fact.provider_id, &fact.model_id, priced_per_token)
-            {
-                let key = fact_to_route(fact).route_key;
-                if usable.remove(&key) && !rejections.contains_key(&key) {
-                    runtime_unavailable.insert(key);
-                }
-                if let Some(block) = block {
-                    account_blocks.insert(striatum_core::fact_to_route(fact).route_key, block);
-                }
-            }
-        }
-    }
-    let subscription_keys = candidates.subscription_keys;
-    let key_plan_covered = candidates.key_plan_covered;
-
-    // V1 keeps account walls out of scoring so pinned and ladder requests can
-    // still inspect holds. Its ledger must nevertheless record the same timed
-    // account exclusions that removed routes from automatic selection.
-    let mut account_snapshot = snapshot.clone();
-    for fact in &facts {
-        let route = fact_to_route(fact);
-        if let Some(block) = account_blocks.get(&route.route_key) {
-            let state = account_snapshot
-                .by_capacity
-                .entry(route.capacity_key)
-                .or_default();
-            if block.lifetime == striatum_core::blocks::LifetimeClass::Quota {
-                state.quota_exhausted_until = block.reset_at_ms.map(|reset| reset as f64);
-                state.quota_pressure = Some(1.0);
-            } else {
-                state.failure_backoff_until = block.reset_at_ms.map(|reset| reset as f64);
-            }
-        }
-    }
-    priced.provenance = priced.provenance.with_account_snapshot(&account_snapshot);
+    let runs = |runner: &RunnerPolicy, route_key: &str, capacity_key: &str| {
+        at_tier.runs(runner, route_key, capacity_key)
+    };
 
     // Operator score targets allow fractions; keep them in the internal demand
     // rather than sending them through the integer-only request validator.
@@ -1875,7 +1590,7 @@ async fn select_at_tier_attempt(
         .with_operator_group(&consumer_exclude);
         let eligible: Vec<_> = facts
             .iter()
-            .filter(|fact| available.contains(&fact_to_route(fact).route_key))
+            .filter(|fact| available.contains(&fact_route_key(fact)))
             .collect();
         // Only policy- and requirement-eligible grades set the threshold.
         // A temporary route or key block must not lower the required grade.
@@ -1886,7 +1601,7 @@ async fn select_at_tier_attempt(
             consumer_policy.ladder.iter().flatten().cloned().collect(),
             iq,
             |fact| {
-                let key = fact_to_route(fact).route_key;
+                let key = fact_route_key(fact);
                 !fact.decommissioned
                     && !fact.is_deprecated_upstream()
                     && fact.mode_of.is_none()
@@ -1909,7 +1624,7 @@ async fn select_at_tier_attempt(
             .filter(|key| {
                 consumer_policy.mode != Some(crate::config_policy::ConsumerMode::Ladder)
                     || consumer_policy.ladder.iter().flatten().any(|entry| {
-                        work_model_pin::parse_pin(entry, &facts)
+                        work_model_pin::parse_pin(entry, facts)
                             .is_some_and(|route| route.route_key() == **key)
                     })
             })
@@ -1922,17 +1637,17 @@ async fn select_at_tier_attempt(
         .as_deref()
         .or(inputs.slot_pin.as_deref())
         .filter(|_| request.pin_fallback != Some(PinFallback::Route))
-        .map(|pin| crate::select_concurrency::pin_capacity(pin, &facts));
+        .map(|pin| crate::select_concurrency::pin_capacity(pin, facts));
     let concurrency = crate::select_concurrency::capture_with_snapshot(
         deps.store,
         priced.classes.as_ref(),
-        &facts,
+        facts,
         priced_per_token,
         now as i64,
         evaluation.map(|view| view.accounts.initial.as_ref()),
         |fact| {
-            !keyless_routes.contains(&fact_to_route(fact).route_key)
-                && crate::select_concurrency::considered(fact, &available, ledger_pin.as_deref())
+            !keyless_routes.contains(&fact_route_key(fact))
+                && crate::select_concurrency::considered(fact, available, ledger_pin.as_deref())
                 && request.eligible_routes.as_ref().is_none_or(|routes| {
                     routes.iter().any(|route| {
                         route.provider == fact.provider_id && route.model == fact.model_id
@@ -1971,11 +1686,11 @@ async fn select_at_tier_attempt(
         slot_pin: inputs.slot_pin.as_deref(),
         project_pin,
         continuing,
-        available: &available,
-        usable: &usable,
+        available,
+        usable,
         unpriceable,
-        other_harness_routes: &other_harness_routes,
-        statically_available: &statically_available,
+        other_harness_routes,
+        statically_available,
         registry,
         runner_diagnostics: &inputs.runner_diagnostics,
         runners,
@@ -2005,17 +1720,17 @@ async fn select_at_tier_attempt(
         profile_lookup,
         task_ref: request.task_ref.as_deref(),
         required_capabilities,
-        facts: &facts,
-        snapshot: &snapshot,
+        facts,
+        snapshot,
         exclude: &exclude,
         operator_exclude,
         consumer_exclude: &consumer_exclude,
-        subscription_keys: &subscription_keys,
-        key_plan_covered: &key_plan_covered,
-        rejections: &rejections,
-        runtime_unavailable: &runtime_unavailable,
+        subscription_keys,
+        key_plan_covered,
+        rejections,
+        runtime_unavailable,
         recovery_available,
-        account_blocks: &account_blocks,
+        account_blocks,
         routing_config: &priced.routing_config,
         slots: slots.as_ref(),
         min_band: live_config.min_band(),
@@ -2025,7 +1740,7 @@ async fn select_at_tier_attempt(
         reasoning: shared.catalog_snapshot.reasoning.as_deref(),
         account_flags: live_config.account_flags(),
         classes: priced.classes.as_ref(),
-        keyless_routes: &keyless_routes,
+        keyless_routes,
         scope: caller.scope.clone(),
         now,
         hold_ok: params
@@ -2055,13 +1770,13 @@ async fn select_at_tier_attempt(
     if let Some(view) = evaluation.filter(|_| !panel_seat) {
         let mut evidence = view.evidence.lock().unwrap();
         let scoring = Some(&mut evidence.scoring);
-        let _ = selection.score_candidates_evaluated(&usable, false, None, None, scoring);
+        let _ = selection.score_candidates_evaluated(usable, false, None, None, scoring);
         evidence.annotate(
             &operator_config,
             &consumer,
-            &facts,
-            &keyless_routes,
-            &key_plan_covered,
+            facts,
+            keyless_routes,
+            key_plan_covered,
         );
     }
 
@@ -2109,7 +1824,7 @@ async fn select_at_tier_attempt(
                 // Do not record or bind a decision the caller cannot send. Put
                 // back the account view taken for this attempt before retrying.
                 if service_tier.is_none() {
-                    inputs.priced.classes = priced.classes.take();
+                    inputs.priced.classes = attempt::take_classes(&mut attempt);
                 }
                 return Ok(SelectionAttempt::PriceUnknown(selected.route_key));
             };
@@ -2290,7 +2005,7 @@ async fn select_at_tier_attempt(
                 if let Some(original) = &inputs.priced.classes {
                     original.remember_probe_holds(classes);
                 } else {
-                    inputs.priced.classes = priced.classes.take();
+                    inputs.priced.classes = attempt::take_classes(&mut attempt);
                 }
                 return Ok(SelectionAttempt::ProbeLost(retry_at));
             }
@@ -2324,7 +2039,14 @@ async fn select_at_tier_attempt(
         expires_at_ms: expires_at_ms as i64,
     };
 
-    let (fact, limits) = context_fit.for_answer(&facts, &inputs.facts, &route);
+    let (fact, limits) = context_fit::ContextFit::new(
+        live_config.model_limits(),
+        tier_settings.model_limits.as_deref(),
+        priced.classes.as_ref(),
+        &consumer,
+        caller,
+    )
+    .for_answer(facts, &inputs.facts, &route);
     let explanation = clamp_sentence(format!(
         "{} on {} for consumer {consumer}, chosen by {}.",
         route.pin(),
@@ -2494,6 +2216,17 @@ async fn select_at_tier_attempt(
     crate::account_writer::v1_record_selection(deps.store, &binding, Some(&value.to_string()))
         .map_err(store_refusal)?;
     Ok(SelectionAttempt::Selected(value))
+}
+
+/// The consumer whose tier settings apply to a request.
+fn tier_consumer<'a>(params: &'a Value, request: &'a SelectRequest) -> &'a str {
+    request
+        .settings
+        .as_ref()
+        .and_then(|settings| settings.tier_consumer.as_deref())
+        .or_else(|| params.get("tier_consumer").and_then(Value::as_str))
+        .or(request.pin_slot.as_deref())
+        .unwrap_or(&request.consumer)
 }
 
 fn concurrency_rejected_routes(refusal: &Refusal) -> Vec<String> {
@@ -2931,7 +2664,7 @@ impl<'a> Selection<'a> {
         self.facts
             .iter()
             .filter_map(|fact| {
-                let route = fact_to_route(fact);
+                let route = fact_route_keys(fact);
                 let key = &route.route_key;
                 if self.keyless_routes.contains(key)
                     || !self.recovery_available.contains(key)
@@ -2950,7 +2683,8 @@ impl<'a> Selection<'a> {
                     || !select_policy::subscription_covered(
                         self.priced_per_token,
                         self.subscription_keys,
-                        &route,
+                        &route.route_key,
+                        &route.capacity_key,
                     ) {
                     0.0
                 } else {
@@ -3034,7 +2768,7 @@ impl<'a> Selection<'a> {
         recovery_available.extend(account_resets.keys().cloned());
         let mut recovery_snapshot = self.scoring_snapshot(pinned);
         for fact in self.facts {
-            let route = fact_to_route(fact);
+            let route = fact_route_keys(fact);
             if recoveries.get(&route.route_key).is_some_and(|block| {
                 block
                     .credential_code
@@ -3165,7 +2899,7 @@ impl<'a> Selection<'a> {
                 fact.provider_id == selected.model.provider_id
                     && fact.model_id == selected.model.model_id
             })
-            .min_by_key(|fact| fact_to_route(fact).route_key != selected.route_key)
+            .min_by_key(|fact| fact_route_key(fact) != selected.route_key)
             .expect("selection has a model fact");
         let pinned = !self.panel_seat
             && (matches!(
@@ -3224,7 +2958,7 @@ impl<'a> Selection<'a> {
         let mut variants = HashMap::new();
         let available = &input.available_models;
         input.facts.retain_mut(|fact| {
-            let route = fact_to_route(fact);
+            let route = fact_route_keys(fact);
             let pinned = pinned
                 && !self.panel_seat
                 && pinned_route.is_none_or(|key| route.capacity_key == key);
@@ -3314,7 +3048,7 @@ impl<'a> Selection<'a> {
             input.facts.retain(|fact| {
                 !fact.named_only
                     || route.is_none_or(|named| {
-                        let route = fact_to_route(fact);
+                        let route = fact_route_keys(fact);
                         route.capacity_key == named || route.route_key == named
                     })
             });
@@ -3552,11 +3286,11 @@ impl<'a> Selection<'a> {
         let mut fact = self
             .facts
             .iter()
-            .find(|fact| fact_to_route(fact).route_key == pin_key)
+            .find(|fact| fact_route_key(fact) == pin_key)
             .or_else(|| {
                 self.facts
                     .iter()
-                    .find(|fact| fact_to_route(fact).capacity_key == pin_capacity)
+                    .find(|fact| fact_route_keys(fact).capacity_key == pin_capacity)
             })?
             .clone();
         if let Some(variant) = variant {
@@ -3791,7 +3525,7 @@ impl ProfileShortlist {
         let mut identities = Vec::new();
         let mut served_facts = Vec::new();
         for fact in &input.facts {
-            let route = fact_to_route(fact);
+            let route = fact_route_keys(fact);
             if !input.available_models.contains(&route.route_key)
                 && !input.available_models.contains(&route.capacity_key)
             {
@@ -3802,7 +3536,7 @@ impl ProfileShortlist {
             served.variant = variant;
             // Profiles follow the variant that will run, while routing keeps
             // the original keys for exclusions, availability and reservations.
-            identities.push((route.route_key, fact_to_route(&served).route_key));
+            identities.push((route.route_key, fact_route_key(&served)));
             served_facts.push(served);
         }
         Self {
@@ -3887,6 +3621,7 @@ fn clone_scoring_snapshot(snapshot: &ModelRouteStateSnapshot) -> ModelRouteState
 
 #[cfg(test)]
 mod tests {
+    use striatum_core::fact_to_route;
     mod account_reset_tests;
     mod quota_retry_tests;
     use super::super::{

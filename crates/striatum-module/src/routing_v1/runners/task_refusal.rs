@@ -40,7 +40,7 @@ pub(crate) fn empty_reachable(
                         })
                 })
         })
-        .map(|fact| (fact, striatum_core::fact_to_route(fact)))
+        .map(|fact| (fact, striatum_core::fact_route_keys(fact)))
         .collect();
 
     let mut rows = Vec::new();

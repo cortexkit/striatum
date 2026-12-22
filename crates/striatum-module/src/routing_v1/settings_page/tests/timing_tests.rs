@@ -2,7 +2,7 @@
 
 use std::time::Instant;
 
-use super::super::super::request_cpu_bench::{RequestFixture, FIXTURE_NOW};
+use super::super::super::request_cpu_bench::{build_fixture, cpu_us, RequestFixture, FIXTURE_NOW};
 use super::super::super::task_preview::{preview, DemandPoint, TaskRequest};
 use super::super::super::task_preview_tests::varied_production;
 use super::*;
@@ -12,7 +12,35 @@ use super::*;
 /// and two weeks of recorded requests.
 fn production(served: usize) -> RequestFixture {
     let fixture = varied_production();
+    furnish(&fixture.harness, 10, served, 18);
+    fixture
+}
+
+/// The counts of our largest user: 516 models of which about 150 can run, 12
+/// tasks, and 7 accounts on the plan with the most of them. The models have
+/// families and windows, so that the panels fill their seats.
+fn largest_user() -> RequestFixture {
+    let fixture = build_fixture(516, 31);
     let harness = &fixture.harness;
+    vary(harness);
+    let families = ["claude", "gpt", "gemini", "grok", "qwen", "deepseek"];
+    for (at, mut fact) in harness.store().get_facts().unwrap().into_iter().enumerate() {
+        if fact.score_provenance == striatum_core::ScoreProvenance::Unscored {
+            continue;
+        }
+        fact.family = Some(families[at % families.len()].into());
+        fact.context_window = Some(1_000_000.0);
+        fact.max_output_tokens = Some(32_000);
+        harness
+            .store()
+            .upsert_fact(&fact, striatum_core::FactSource::Override)
+            .unwrap();
+    }
+    furnish(harness, 7, 22, 5);
+    fixture
+}
+
+fn furnish(harness: &Harness, providers: usize, served: usize, others: usize) {
     install_catalog_snapshot_for_timing(harness);
     let mut consumers = vec![
         "prefrontal.athena".to_owned(),
@@ -22,12 +50,12 @@ fn production(served: usize) -> RequestFixture {
         "prefrontal.wake".into(),
         "broca.classifier".into(),
     ];
-    consumers.extend((0..18).map(|at| format!("example-module-{}.task-{at}", at % 5)));
+    consumers.extend((0..others).map(|at| format!("example-module-{}.task-{at}", at % 5)));
     harness.edit_config(|config| {
         for consumer in &consumers {
             config["consumers"][consumer] = owned();
         }
-        config["runners"][0]["routes"] = (0..10)
+        config["runners"][0]["routes"] = (0..providers)
             .flat_map(|provider| {
                 (0..served).map(move |model| format!("cpu-provider-{provider}/model-{model}"))
             })
@@ -57,7 +85,6 @@ fn production(served: usize) -> RequestFixture {
             Ok(())
         })
         .unwrap();
-    fixture
 }
 
 fn install_catalog_snapshot_for_timing(harness: &Harness) {
@@ -118,6 +145,76 @@ async fn settings_page_timing() {
         }
         println!("settings_page first call: {cold:.1} ms");
         stages(harness, &route).await;
+    }
+}
+
+/// The processor time of one page, over all its threads, and a digest of each
+/// reply, so that two builds can be compared.
+#[tokio::test]
+#[ignore = "release CPU report: cargo test --release settings_page_cpu -- --ignored --nocapture"]
+async fn settings_page_cpu() {
+    use sha2::Digest;
+    let _clock = crate::InjectedClock::set(FIXTURE_NOW);
+    let samples = std::env::var("STRIATUM_CPU_PAGE_SAMPLES").map_or(10, |n| n.parse().unwrap());
+    let fixture = largest_user();
+    let harness = &fixture.harness;
+    let route = direct(harness).await;
+    let saved = call(&route, json!({})).await;
+    println!(
+        "settings_page_cpu models={} runnable={} tasks={}",
+        saved["models"].as_array().unwrap().len(),
+        saved["models"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|model| model["state"] == "ready")
+            .count(),
+        saved["models"][0]["tasks"].as_object().unwrap().len(),
+    );
+    for panel in saved["tasks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|task| task["panels"].as_array().into_iter().flatten())
+    {
+        println!(
+            "settings_page_cpu panel {} seats={} missing={}",
+            panel["class"],
+            panel["seats"].as_array().unwrap().len(),
+            panel["missing"]
+        );
+    }
+    let base = &saved["base"];
+    let click = json!({"base": base, "edits": [],
+        "change": {"kind": "quality_scale", "top_score": 1900}});
+    let job = json!({"base": base, "edits": [], "task": "prefrontal.mason", "iq": 70, "eq": 20});
+    let panel = json!({"base": base, "edits": [], "task": "prefrontal.athena",
+        "class": "audit", "iq": 70, "eq": 20});
+    let simulate = "route.settings_simulate";
+    for (label, op, params) in [
+        ("as saved", OP, json!({})),
+        ("draft", OP, click),
+        ("simulated job", simulate, job),
+        ("simulated panel", simulate, panel),
+    ] {
+        let mut body = Vec::new();
+        let start = cpu_us();
+        for _ in 0..samples {
+            let (ty, reply) = route.call_raw(op, &params).await;
+            assert_eq!(
+                ty,
+                FrameType::Response,
+                "{}",
+                String::from_utf8_lossy(&reply)
+            );
+            body = reply.to_vec();
+        }
+        println!(
+            "settings_page_cpu {label}: {:.1} ms bytes={} sha256={:x}",
+            (cpu_us() - start) as f64 / samples as f64 / 1000.0,
+            body.len(),
+            sha2::Sha256::digest(&body),
+        );
     }
 }
 

@@ -56,8 +56,11 @@ impl SharedAnswers {
         *self.now_ms.get_or_init(|| now_ms)
     }
 
-    pub(super) fn quota(&self, read: impl FnOnce() -> AccountQuotaState) -> AccountQuotaState {
-        self.quota.get_or_init(|| Arc::new(read())).as_ref().clone()
+    pub(super) fn quota(
+        &self,
+        read: impl FnOnce() -> Arc<AccountQuotaState>,
+    ) -> Arc<AccountQuotaState> {
+        self.quota.get_or_init(read).clone()
     }
 
     fn group(&self, inputs: AnswerInputs) -> Arc<Group> {
@@ -73,6 +76,8 @@ impl SharedAnswers {
             admission: Default::default(),
             marks: Default::default(),
             tiers: Default::default(),
+            blocks: Default::default(),
+            fence_resets: Default::default(),
         });
         groups.push(Arc::clone(&group));
         group
@@ -85,6 +90,8 @@ pub(super) struct Group {
     admission: Answers<Result<(), Option<AccountBlock>>>,
     marks: Answers<Option<CredentialRefusalMark>>,
     tiers: Answers<BTreeSet<Option<String>>>,
+    blocks: Answers<Option<AccountBlock>>,
+    fence_resets: Answers<Option<i64>>,
 }
 
 /// The inputs that belong to one question.
@@ -102,7 +109,7 @@ struct RouteKey {
 /// rows of the same model, for example at another tier's prices.
 struct Answers<T>(Mutex<HashMap<RouteKey, ByRow<T>>>);
 
-type ByRow<T> = Vec<(Option<ModelFact>, T)>;
+type ByRow<T> = Vec<(Option<ModelFact>, Arc<OnceLock<T>>)>;
 
 impl<T> Default for Answers<T> {
     fn default() -> Self {
@@ -112,25 +119,21 @@ impl<T> Default for Answers<T> {
 
 impl<T: Clone> Answers<T> {
     fn get(&self, key: RouteKey, fact: Option<&ModelFact>, find: impl FnOnce() -> T) -> T {
-        let known = |answers: &[(Option<ModelFact>, T)]| {
-            answers
-                .iter()
-                .find(|(row, _)| row.as_ref() == fact)
-                .map(|(_, answer)| answer.clone())
+        let answer = {
+            let mut answers = self.0.lock().unwrap();
+            let rows = answers.entry(key).or_default();
+            match rows.iter().find(|(row, _)| row.as_ref() == fact) {
+                Some((_, answer)) => answer.clone(),
+                None => {
+                    let answer = Arc::<OnceLock<T>>::default();
+                    rows.push((fact.cloned(), answer.clone()));
+                    answer
+                }
+            }
         };
-        if let Some(answer) = self.0.lock().unwrap().get(&key).and_then(|a| known(a)) {
-            return answer;
-        }
-        // Found without the lock: two threads may both work it out, and neither
-        // waits for the other's whole catalog.
-        let answer = find();
-        self.0
-            .lock()
-            .unwrap()
-            .entry(key)
-            .or_default()
-            .push((fact.cloned(), answer.clone()));
-        answer
+        // Found without the lock: a thread waits at most for the one answer it
+        // needs, never for another thread's whole catalog.
+        answer.get_or_init(find).clone()
     }
 }
 
@@ -287,6 +290,41 @@ impl ClassContext {
         group.tiers.get(key, self.fact_for(provider, model), find)
     }
 
+    pub(super) fn shared_block(
+        &self,
+        provider: &str,
+        model: &str,
+        priced_per_token: bool,
+        find: impl FnOnce() -> Option<AccountBlock>,
+    ) -> Option<AccountBlock> {
+        let find = || {
+            #[cfg(test)]
+            count_block(&self.config);
+            find()
+        };
+        let Some(group) = self.group() else {
+            return find();
+        };
+        let key = self.route_key(provider, model, priced_per_token);
+        group.blocks.get(key, self.fact_for(provider, model), find)
+    }
+
+    pub(super) fn shared_fence_reset(
+        &self,
+        provider: &str,
+        model: &str,
+        priced_per_token: bool,
+        find: impl FnOnce() -> Option<i64>,
+    ) -> Option<i64> {
+        let Some(group) = self.group() else {
+            return find();
+        };
+        let key = self.route_key(provider, model, priced_per_token);
+        group
+            .fence_resets
+            .get(key, self.fact_for(provider, model), find)
+    }
+
     fn route_key(&self, provider: &str, model: &str, priced_per_token: bool) -> RouteKey {
         RouteKey {
             provider: provider.to_owned(),
@@ -300,7 +338,7 @@ impl ClassContext {
         }
     }
 
-    fn group(&self) -> Option<&Arc<Group>> {
+    pub(super) fn group(&self) -> Option<&Arc<Group>> {
         let shared = self.shared_answers.as_ref()?;
         Some(
             self.indexes
@@ -382,6 +420,25 @@ impl ClassContext {
             probe_holds: self.probe_holds().clone(),
         }
     }
+}
+
+/// How often the block of a route's accounts was worked out, by settings.
+#[cfg(test)]
+static BLOCKS_FOUND: Mutex<BTreeMap<usize, usize>> = Mutex::new(BTreeMap::new());
+
+#[cfg(test)]
+fn count_block(config: &Arc<crate::config_overrides::LiveConfig>) {
+    *BLOCKS_FOUND
+        .lock()
+        .unwrap()
+        .entry(Arc::as_ptr(config) as usize)
+        .or_default() += 1;
+}
+
+#[cfg(test)]
+pub(crate) fn take_blocks_found(config: &Arc<crate::config_overrides::LiveConfig>) -> usize {
+    let key = Arc::as_ptr(config) as usize;
+    BLOCKS_FOUND.lock().unwrap().remove(&key).unwrap_or(0)
 }
 
 #[cfg(all(test, any(target_os = "linux", target_os = "macos", windows)))]

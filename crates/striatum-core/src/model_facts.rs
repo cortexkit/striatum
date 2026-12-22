@@ -788,14 +788,33 @@ pub fn derive_provider_key(key: &str) -> Option<&str> {
 /// Exact route identity. Variants are distinct routes.
 pub fn make_route_key(provider_id: &str, model_id: &str, variant: Option<&str>) -> String {
     match variant {
-        Some(v) => format!("{provider_id}/{model_id}/{v}"),
-        None => format!("{provider_id}/{model_id}"),
+        Some(variant) => [provider_id, model_id, variant].join("/"),
+        None => make_capacity_key(provider_id, model_id),
     }
 }
 
 /// Shared provider/model capacity identity. Variants collapse to one capacity.
 pub fn make_capacity_key(provider_id: &str, model_id: &str) -> String {
-    format!("{provider_id}/{model_id}")
+    [provider_id, model_id].join("/")
+}
+
+/// The two keys of a [`ModelRoute`], for callers that need nothing else of it.
+/// [`fact_to_route`] also copies the whole fact.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RouteKeys {
+    pub route_key: String,
+    pub capacity_key: String,
+}
+
+pub fn fact_route_keys(fact: &ModelFact) -> RouteKeys {
+    RouteKeys {
+        route_key: fact_route_key(fact),
+        capacity_key: make_capacity_key(&fact.provider_id, &fact.model_id),
+    }
+}
+
+pub fn fact_route_key(fact: &ModelFact) -> String {
+    make_route_key(&fact.provider_id, &fact.model_id, fact.variant.as_deref())
 }
 
 #[cfg(test)]

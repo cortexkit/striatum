@@ -100,7 +100,7 @@ fn compiled_class_equals_old_class_for_every_fact_and_payment_on_both_s0_fixture
         )
         .unwrap();
         assert!(std::sync::Arc::ptr_eq(&config, &context.config));
-        for fact in &context.facts {
+        for fact in context.facts.iter() {
             assert_reference(&context, fact);
             assert_reference(&context, fact);
             let memo = context.class_memo.lock().unwrap();

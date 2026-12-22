@@ -6,7 +6,7 @@ use std::sync::{Arc, LazyLock, Mutex, Weak};
 use cortexkit_role_routing::{errors::Refusal, panel::*, select::SelectAnswer};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use striatum_core::{fact_to_route, panel as scoring};
+use striatum_core::{fact_route_key, fact_route_keys, make_capacity_key, panel as scoring};
 
 use super::{operator_config, store_refusal, Caller, Deps};
 
@@ -794,7 +794,6 @@ async fn candidates(
         Some(&shared.project_views),
     )
     .await?;
-    let mut prepared = shared.prepare_for_sweep(deps, dry.map(|dry| dry.accounts), None)?;
     let aliases = &shared.catalog_targets;
     let consumers = shared.consumers();
     let mut policy =
@@ -808,38 +807,28 @@ async fn candidates(
         &policy,
         crate::select_policy::Consumer::from_id(&request.consumer),
     );
-    let sources = crate::SelectionPolicySources {
-        live_config: &live,
-        operator_config: &config,
-        operator_config_path: deps.operator_config_path,
-        catalog_targets: &aliases,
-    };
     // A dry run reads and repairs its private account state and grants no
     // probe, exactly as select's evaluation path does.
-    let mut priced = crate::select::price_selection_inputs_for_sweep(
-        &mut prepared.facts,
-        prepared.quota_signal_json.clone(),
-        &sources,
-        Some(&prepared.catalog_snapshot),
-        deps.store,
-        deps.broca_credentials,
-        true,
-        metered,
-        false,
-        dry.map(|dry| dry.accounts),
-    )
-    .map_err(store_refusal)?;
+    let prepared = shared.priced(deps, dry.map(|dry| dry.accounts), metered, None)?;
     let registry = {
         let credentials = deps.broca_credentials.lock().map_err(store_refusal)?;
-        super::runners::Registry::build_for_task(
-            super::runners::RunnerPolicies::for_consumer(config, &policy),
+        shared.task_registry(
+            &prepared,
             &credentials,
-            &prepared.facts,
+            &policy,
             super::now_ms(),
             request.harness.as_deref(),
             &request.seat_request(&[]).requirements,
         )
     };
+    let super::select::PricedInputs {
+        facts,
+        snapshot,
+        mut priced,
+        ..
+    } = prepared;
+    let mut facts = Arc::unwrap_or_clone(facts);
+    let mut snapshot = Arc::unwrap_or_clone(snapshot);
     let runners: Vec<_> = registry
         .task_policies()
         .into_iter()
@@ -859,7 +848,7 @@ async fn candidates(
         })
         .collect();
     let keyless = super::select::keyless::routes(
-        &prepared.facts,
+        &facts,
         &registry,
         &runners,
         policy.runner.as_deref(),
@@ -867,7 +856,7 @@ async fn candidates(
     );
     if let Some(classes) = priced.classes.as_mut().filter(|_| dry.is_none()) {
         let without_logins =
-            super::select::keyless::models_without_logins(&prepared.facts, &registry, &runners);
+            super::select::keyless::models_without_logins(&facts, &registry, &runners);
         classes
             .reserve_selection_probes_where(deps.store, deps.broca_credentials, |fact| {
                 !without_logins.contains(&(fact.provider_id.as_str(), fact.model_id.as_str()))
@@ -879,15 +868,11 @@ async fn candidates(
         .as_ref()
         .and_then(|s| s.tier_consumer.as_deref())
         .unwrap_or(&request.consumer);
-    super::select::keyless::clear_account_state(
-        &keyless,
-        &mut prepared.facts,
-        &mut prepared.snapshot,
-    );
+    super::select::keyless::clear_account_state(&keyless, &mut facts, &mut snapshot);
     if let Some(classes) = &mut priced.classes {
         let tiers = layers.tier_resolver(&config, tier_consumer);
         classes.apply_configured_service_tiers(
-            &mut prepared.facts,
+            &mut facts,
             |fact| {
                 request
                     .service_tier
@@ -898,15 +883,14 @@ async fn candidates(
             metered,
         );
         let credentialed = || {
-            prepared.facts.iter().filter(|fact| {
-                keyless.is_empty() || !keyless.contains(&fact_to_route(fact).route_key)
-            })
+            facts
+                .iter()
+                .filter(|fact| keyless.is_empty() || !keyless.contains(&fact_route_key(fact)))
         };
-        classes.apply_eligibility(&mut prepared.snapshot, credentialed(), metered, false);
-        classes.apply_legacy_route_fences(&mut prepared.snapshot, credentialed(), metered, false);
+        classes.apply_eligibility(&mut snapshot, credentialed(), metered, false);
+        classes.apply_legacy_route_fences(&mut snapshot, credentialed(), metered, false);
     }
     let required = request.requirements.as_ref();
-    let mut facts = prepared.facts;
     let stored_ids = deps
         .store
         .canonical_ids_by_route_key()
@@ -932,7 +916,7 @@ async fn candidates(
         if fact.decommissioned {
             return true;
         }
-        let route = fact_to_route(fact);
+        let route = fact_route_keys(fact);
         if let Some(reason) = striatum_core::model_facts::llm_classification_rejection(fact, false)
         {
             rejected.push(PanelRejectedCandidate::new(route.route_key, reason));
@@ -1042,7 +1026,7 @@ async fn candidates(
         facts
             .iter()
             .filter(|f| {
-                let route = fact_to_route(f).route_key;
+                let route = fact_route_key(f);
                 let key_covered = key_plan_covered.contains(&route);
                 !config.route_allowed_on_plane(
                     &request.consumer,
@@ -1052,11 +1036,11 @@ async fn candidates(
                     key_covered,
                 )
             })
-            .map(|f| fact_to_route(f).route_key),
+            .map(|f| fact_route_key(f)),
     );
     let mut exclude = request.exclude.clone().unwrap_or_default();
     exclude.extend_from_slice(extra_exclude);
-    let available: Vec<_> = facts.iter().map(|f| fact_to_route(f).route_key).collect();
+    let available: Vec<_> = facts.iter().map(|f| fact_route_key(f)).collect();
     let resolved = striatum_core::launch_policy::resolve_compiled_routing_policy(
         available.iter().cloned(),
         &operator_policy,
@@ -1095,7 +1079,12 @@ async fn candidates(
     };
     let families: HashMap<_, _> = facts
         .iter()
-        .map(|fact| (fact_to_route(fact).capacity_key, fact.family.clone()))
+        .map(|fact| {
+            (
+                make_capacity_key(&fact.provider_id, &fact.model_id),
+                fact.family.clone(),
+            )
+        })
         .collect();
     let outcome = live.apply(&mut facts);
     let mut catalog = {
@@ -1112,7 +1101,7 @@ async fn candidates(
             if fact.decommissioned {
                 return true;
             }
-            let route = fact_to_route(fact);
+            let route = fact_route_keys(fact);
             match preview.resolve(fact, aliases, workload, false, None) {
                 Ok(choice) => {
                     if !served_history.is_empty() {
@@ -1155,7 +1144,7 @@ async fn candidates(
     };
     let mut evidence = HashMap::new();
     for fact in &facts {
-        let route = fact_to_route(fact);
+        let route = fact_route_keys(fact);
         catalog
             .capacities
             .insert(route.route_key.clone(), route.capacity_key.clone());
@@ -1163,7 +1152,7 @@ async fn candidates(
             .package_tokens
             .map(|tokens| package_fit(tokens, fact));
         let reset = striatum_core::model_router::route_wall_until(
-            &prepared.snapshot,
+            &snapshot,
             &route.route_key,
             &route.capacity_key,
         )
@@ -1187,7 +1176,7 @@ async fn candidates(
             selection: scoring::PanelSelection::NPick,
             roster: Vec::new(),
             facts,
-            runtime_snapshot: Some(prepared.snapshot),
+            runtime_snapshot: Some(snapshot),
             exclude_route_keys: exclude,
             operator_exclude_keys: operator_exclude,
             required_capabilities: None,

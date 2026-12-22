@@ -283,7 +283,7 @@ fn alias_membership_is_exact_and_request_case_normalizes_unambiguously() {
     assert_eq!(blocked_until(&ctx, PROVIDER, "unknown"), None);
     let mut collision = fixture.fact.clone();
     collision.model_id = "Fixture-Chat".into();
-    ctx.classes.as_mut().unwrap().facts.push(collision);
+    std::sync::Arc::make_mut(&mut ctx.classes.as_mut().unwrap().facts).push(collision);
     assert_eq!(blocked_until(&ctx, PROVIDER, MODEL), None);
 }
 

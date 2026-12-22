@@ -102,7 +102,7 @@ pub(super) fn for_selection(
     model.variant = selected.prompt_params.variant.clone();
     let profile = lookup(&request.consumer, iq, std::slice::from_ref(&model))
         .profiles
-        .remove(&striatum_core::fact_to_route(&model).route_key);
+        .remove(&striatum_core::fact_route_key(&model));
     let mut metered = model.clone();
     let mut has_metered_plane = false;
     let mut billing = PriceBilling {

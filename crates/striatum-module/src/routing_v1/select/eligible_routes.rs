@@ -24,7 +24,7 @@ impl Selection<'_> {
         };
         let mut rejections = self.rejections.clone();
         for fact in facts {
-            let route = striatum_core::fact_to_route(fact);
+            let route = striatum_core::fact_route_keys(fact);
             if !eligible.contains(&RouteRef {
                 provider: fact.provider_id.clone(),
                 model: fact.model_id.clone(),

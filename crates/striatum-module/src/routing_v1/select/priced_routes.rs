@@ -97,7 +97,7 @@ impl RequestInputs {
         let routes = facts
             .into_iter()
             .map(|mut fact| {
-                let route = fact_to_route(&fact);
+                let route = fact_route_keys(&fact);
                 let (key, model) = (&route.route_key, &route.capacity_key);
                 let keyless = keyless.contains(key);
                 let class = classes.class(&fact, false);

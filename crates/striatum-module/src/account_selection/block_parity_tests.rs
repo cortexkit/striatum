@@ -298,7 +298,7 @@ fn compare(fixture: &bench::RequestFixture, mut current: ClassContext) {
         })
         .collect();
     for row in current.credentials.listed_credentials() {
-        for fact in &current.facts {
+        for fact in current.facts.iter() {
             identities.push(ParityIdentity {
                 account: current.account_id(row),
                 row,
