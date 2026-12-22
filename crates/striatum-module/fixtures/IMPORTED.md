@@ -758,8 +758,7 @@ added list entry doesn't reach it.
 ## Connected Devices phone declarations
 
 `callosum-phone-declarations-1205/striatum.json` copies Connected Devices'
-ready-made declaration file for routing byte for byte from
-`CortexKit-scratch/phone-declarations-1205/striatum.json` (posted 5 Dec 2026).
+ready-made declaration file for routing byte for byte (dated 5 Dec 2026).
 It lists the operations a paired release phone already had by hand grant. The
 file matched its entry in that folder's `SHA256SUMS` before import.
 
