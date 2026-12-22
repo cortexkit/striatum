@@ -170,6 +170,16 @@ pub(super) fn distinct(rows: &[Value]) -> usize {
         .len()
 }
 
+/// Register each built-in task, and a child of it with its own eq.
+fn register_consumers(harness: &Harness) {
+    harness.edit_config(|config| {
+        for (at, consumer) in crate::select_policy::Consumer::ALL.into_iter().enumerate() {
+            config["consumers"][consumer.id()] = json!({"owner": "prefrontal"});
+            config["consumers"][format!("{}.child", consumer.id())] = json!({"eq": 15 * at});
+        }
+    });
+}
+
 fn consumers(harness: &Harness) -> Vec<String> {
     super::consumers::effective(&harness.operator_config()).names()
 }
@@ -220,12 +230,7 @@ pub(super) fn varied_production() -> RequestFixture {
 async fn every_registered_consumer_agrees_over_the_demand_grid() {
     let (harness, _) = configured().await;
     vary(&harness);
-    harness.edit_config(|config| {
-        for (at, consumer) in crate::select_policy::Consumer::ALL.into_iter().enumerate() {
-            config["consumers"][consumer.id()] = json!({"owner": "prefrontal"});
-            config["consumers"][format!("{}.child", consumer.id())] = json!({"eq": 15 * at});
-        }
-    });
+    register_consumers(&harness);
     let names = consumers(&harness);
     assert!(names.len() > 10, "{names:?}");
     let mut varied = 0;
@@ -265,6 +270,7 @@ async fn production_sized_consumers_agree_with_every_what_if_row() {
         rows.len(),
         distinct(&rows)
     );
+    register_consumers(&fixture.harness);
     for consumer in consumers(&fixture.harness) {
         let rows = agree_over_grid(&fixture.harness, json!({"consumer": consumer})).await;
         println!(

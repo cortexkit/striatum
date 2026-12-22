@@ -5,7 +5,8 @@
 //! prepares the task once. A pick or refusal here must equal the one
 //! `route.what_if` gives for the same settings, accounts and time.
 
-// The settings operations that will call this are not served yet.
+// No operation calls this yet: the settings page's operations, which will, don't
+// exist in this module.
 #![cfg_attr(not(test), allow(dead_code))]
 
 use std::collections::BTreeSet;

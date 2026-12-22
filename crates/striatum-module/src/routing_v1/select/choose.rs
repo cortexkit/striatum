@@ -114,8 +114,8 @@ impl Selection<'_> {
     /// A pin does not fall through unless the request asks for it with
     /// `pin_fallback: "route"`: then a pin that cannot be served is dropped
     /// before the order runs, and the order runs as for an unpinned request.
-    /// The continuing model falls through once it is no longer allowed. Legacy
-    /// targetAgent bodies never reach this surface.
+    /// The continuing model falls through once it is no longer allowed. Older
+    /// request bodies that name a `targetAgent` never reach this path.
     fn choose(&self) -> Result<Choice, Refusal> {
         let request = self.request;
         let consumer_policy = self.consumer_policy;

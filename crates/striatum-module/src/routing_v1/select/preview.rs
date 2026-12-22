@@ -4,7 +4,7 @@
 //! any preview, then hands its [`Selection`] here. Each demand goes through
 //! [`Selection::decide`] like a live request. The only difference is that the
 //! scorer reads [`Prepared`], which keeps what does not depend on the demand,
-//! and leaves out the audit text.
+//! and leaves out the explanation of each choice.
 
 use std::cell::{OnceCell, RefCell};
 use std::rc::Rc;
