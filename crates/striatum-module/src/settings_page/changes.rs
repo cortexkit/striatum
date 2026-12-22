@@ -367,6 +367,14 @@ impl Editor<'_> {
         }
     }
 
+    /// The values of `keep_map` in [`Self::put`] that can differ.
+    fn map_choices(&self) -> impl Iterator<Item = bool> {
+        let fleet = self.draft.saved.fleet.is_some();
+        [false, true]
+            .into_iter()
+            .filter(move |keep_map| fleet || !keep_map)
+    }
+
     /// Give fields new values, and return the first result for which `holds`
     /// is true: the draft as it is, the fields as saved, without own values
     /// (only with `may_inherit`), and with the wanted values.
@@ -397,7 +405,7 @@ impl Editor<'_> {
             // Removing the last own field of a map brings back the values set
             // for all computers. When they don't fit, keep the map as an own
             // empty one.
-            for keep_map in [false, true] {
+            for keep_map in self.map_choices() {
                 let mut user = self.draft.user.clone();
                 for ((keys, _), value) in fields.iter().zip(&values) {
                     self.put(&mut user, keys, value.clone(), keep_map);
@@ -549,7 +557,9 @@ impl Editor<'_> {
         }
         let rules = self.rules();
         let before = self.draft.config();
-        let after = rules.choose(before, target, task, choice)?;
+        let Some(after) = rules.choose(before, target, task, choice)? else {
+            return Ok(self.draft.clone());
+        };
         let after = rules.carry(before, after, target.key())?;
         // `choose` read the state back already. After the edits are written
         // it is needed again when values set for all computers come back.
@@ -662,7 +672,7 @@ impl Editor<'_> {
         // Write values before removing others, so an entry that only changes
         // which fields it has is never empty in between.
         fields.sort_by_key(|(_, value)| value.is_none());
-        for keep_map in [false, true] {
+        for keep_map in self.map_choices() {
             let mut user = self.draft.user.clone();
             for (keys, value) in &fields {
                 self.put(&mut user, keys, value.clone(), keep_map);

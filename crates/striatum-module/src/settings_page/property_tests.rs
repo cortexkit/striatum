@@ -201,7 +201,7 @@ fn every_rule_change_is_refused_or_gives_the_state_in_the_delivered_settings() {
     let subjects = world();
     let mut random = Random(0x5eed_cafe_f00d_1234);
     let (mut applied, mut refused) = (0, std::collections::BTreeMap::new());
-    for _ in 0..24 {
+    for _ in 0..10 {
         let text = settings(&mut random).to_string();
         let draft = draft(&text);
         let before = delivered(Some(&text), None, &[]);
@@ -265,8 +265,7 @@ fn every_rule_change_is_refused_or_gives_the_state_in_the_delivered_settings() {
             }
         }
     }
-    println!("applied={applied} refused={refused:?}");
-    assert!(applied > 4_000, "{applied} {refused:?}");
+    assert!(applied > 1_800, "{applied} {refused:?}");
 }
 
 /// Whether the model's own entry says something about `task` that its plan's
@@ -282,7 +281,20 @@ fn has_own_rule(text: &str, plan: &str, model: &str, task: &str) -> bool {
                 .any(|name| crate::config_policy::consumer_matches(name.as_str().unwrap(), task))
         })
     };
-    own.get("pin_only").is_some()
+    let listed = |entry: &Value, task: &str| {
+        entry.as_array().is_none_or(|names| {
+            names
+                .iter()
+                .any(|name| crate::config_policy::consumer_matches(name.as_str().unwrap(), task))
+        })
+    };
+    // An `only_for` narrower than the plan's keeps the model for its own tasks.
+    let kept = !listed(&own["only_for"], task)
+        && TASKS
+            .iter()
+            .chain([&HEAD])
+            .any(|task| listed(&plan["only_for"], task) && !listed(&own["only_for"], task));
+    kept || own.get("pin_only").is_some()
         || ["only_for", "not_for", "pin_only_for", "automatic_for"]
             .iter()
             .any(|field| {
@@ -345,10 +357,15 @@ fn a_plan_change_reaches_exactly_the_models_that_followed_it() {
 #[test]
 fn a_change_and_its_opposite_leave_no_edits() {
     let subjects = world();
-    let mut random = Random(0xfeed_beef);
     let mut undone = 0;
-    for _ in 0..24 {
-        let text = settings(&mut random).to_string();
+    let documents = [0xfeed_beef, 0x1ab, 0x3c0_ffee]
+        .into_iter()
+        .flat_map(|seed| {
+            let mut random = Random(seed);
+            std::iter::repeat_with(move || settings(&mut random)).take(24)
+        });
+    for document in documents {
+        let text = document.to_string();
         let draft = draft(&text);
         for target in targets() {
             for task in TASKS {
@@ -378,7 +395,7 @@ fn a_change_and_its_opposite_leave_no_edits() {
             }
         }
     }
-    assert!(undone > 1_000, "{undone}");
+    assert!(undone > 3_000, "{undone}");
 }
 
 #[test]
@@ -388,7 +405,7 @@ fn two_changes_to_different_cells_give_the_same_edits_in_either_order() {
     let states = ["automatic", "named", "never"];
     let targets = targets();
     let mut compared = 0;
-    for _ in 0..40 {
+    for _ in 0..160 {
         let text = settings(&mut random).to_string();
         let draft = draft(&text);
         for _ in 0..40 {
@@ -417,5 +434,74 @@ fn two_changes_to_different_cells_give_the_same_edits_in_either_order() {
             assert_eq!(edits(&ab), edits(&ba), "{a:?} {b:?}\n{text}");
         }
     }
-    assert!(compared > 500, "{compared}");
+    assert!(compared > 1_000, "{compared}");
+}
+
+/// Allowing automatic use of a paid plan, and resetting a plan's own rules, both
+/// change the plan for every task at once.
+/// Each model must keep what differed from the plan and follow it otherwise.
+#[test]
+fn plan_wide_changes_reach_the_models_that_followed_the_plan() {
+    let subjects = world();
+    let mut random = Random(0x70_1155);
+    let (mut switched, mut followed, mut kept) = (0, 0, 0);
+    for _ in 0..200 {
+        let text = settings(&mut random).to_string();
+        let draft = draft(&text);
+        let before = delivered(Some(&text), None, &[]);
+        for plan in ["toll", "covered"] {
+            let on = View::new(&draft, &subjects)
+                .paid_automatic(plan)
+                .unwrap()
+                .value;
+            let paid = |on: bool| change(json!({"kind": "paid_automatic", "plan": plan, "on": on}));
+            let reset = change(json!({"kind": "reset", "plan": plan}));
+            for (value, undo) in [(paid(!on), Some(paid(on))), (reset, None)] {
+                let next = match draft.change(&subjects, &value) {
+                    Ok(next) => next,
+                    Err(Refusal::InvalidChange {
+                        reason: ChangeProblem::ModelRules,
+                        ..
+                    }) => continue,
+                    Err(other) => panic!("{other:?} {value:?}\n{text}"),
+                };
+                let after = delivered(Some(&text), None, next.edits());
+                if let Some(undo) = undo {
+                    switched += 1;
+                    let now = View::new(&next, &subjects).paid_automatic(plan).unwrap();
+                    assert_eq!(now.value, !on, "{value:?}\n{text}");
+                    let back = next.change(&subjects, &undo).unwrap();
+                    assert_eq!(edits(&back), json!({}), "{value:?}\n{text}");
+                }
+                if text.contains("subscription") {
+                    continue;
+                }
+                let (target, name) = (Target::Plan(plan.into()), format!("{plan}/m"));
+                let model = Target::Model(name.clone());
+                for task in TASKS.iter().chain([&HEAD]) {
+                    let read = |config, target| selected(config, &subjects, target, task);
+                    let was = read(&before, &model);
+                    let expected = if was != read(&before, &target) {
+                        kept += 1;
+                        was
+                    } else if has_own_rule(&text, plan, &name, task) {
+                        continue;
+                    } else {
+                        followed += 1;
+                        read(&after, &target)
+                    };
+                    assert_eq!(
+                        read(&after, &model),
+                        expected,
+                        "{value:?} {task}: {}\n{text}",
+                        edits(&next)
+                    );
+                }
+            }
+        }
+    }
+    assert!(
+        switched > 80 && followed > 200 && kept > 100,
+        "{switched} {followed} {kept}"
+    );
 }

@@ -113,15 +113,6 @@ impl List {
             Self::AutomaticFor => "automatic_for",
         }
     }
-
-    /// Whether two values have the same effect. A missing `only_for` admits
-    /// everybody and an empty one nobody; the other lists do nothing either way.
-    fn equal(self, a: Option<&[String]>, b: Option<&[String]>) -> bool {
-        let set = |names: Option<&[String]>| -> BTreeSet<String> {
-            names.unwrap_or_default().iter().cloned().collect()
-        };
-        (self != Self::OnlyFor || a.is_some() == b.is_some()) && set(a) == set(b)
-    }
 }
 
 pub(super) const PIN_ONLY: &str = "pin_only";
@@ -489,7 +480,17 @@ impl Rules<'_> {
         };
         let goal = match way {
             Way::SavedLists => {
+                let own = |config: &LiveConfig, list: List| {
+                    config
+                        .rules_at(key)
+                        .is_some_and(|rules| list.of(rules).is_some())
+                };
                 for list in LISTS {
+                    // A list that is broader both then and now isn't this
+                    // entry's to bring back.
+                    if !own(config, list) && !own(self.saved, list) {
+                        continue;
+                    }
                     let at = list as usize;
                     let rest = |names: &Option<Vec<String>>| {
                         let mut names = names.clone();
@@ -498,7 +499,11 @@ impl Rules<'_> {
                         }
                         names
                     };
-                    if list.equal(rest(&lists[at]).as_deref(), rest(&saved[at]).as_deref()) {
+                    if self.same(
+                        list,
+                        rest(&lists[at]).as_deref(),
+                        rest(&saved[at]).as_deref(),
+                    ) {
                         lists[at].clone_from(&saved[at]);
                     }
                 }
@@ -526,17 +531,16 @@ impl Rules<'_> {
                 place(&mut lists, List::OnlyFor, true);
                 // For the head, automatic already means listed.
                 if task != HEAD {
-                    // A broader name stays on `automatic_for`: `pin_only_for`
-                    // wins over it, so the broader task keeps its state.
-                    let automatic = lists[List::AutomaticFor as usize].as_mut();
-                    let lifted = automatic.is_some_and(|names| {
-                        let lifted = names.iter().any(|name| below(task, name));
-                        if !lifted {
+                    let automatic = &mut lists[List::AutomaticFor as usize];
+                    let broader = automatic.iter().flatten().any(|name| below(task, name));
+                    if self.requires_naming(config, key) && !broader {
+                        if let Some(names) = automatic {
                             names.retain(|name| name != task);
                         }
-                        lifted
-                    });
-                    if lifted || !self.requires_naming(config, key) {
+                    } else {
+                        // This list wins over `automatic_for`, so a broader
+                        // name there can stay and keep the broader task's
+                        // state.
                         place(&mut lists, List::PinOnlyFor, true);
                     }
                 }
@@ -553,22 +557,48 @@ impl Rules<'_> {
         let mut rules = config.rules_at(key).cloned().unwrap_or_default();
         for list in LISTS {
             let at = list as usize;
-            if !list.equal(before[at].as_deref(), lists[at].as_deref()) {
-                *list.slot(&mut rules) =
-                    Some(ordered(lists[at].take().unwrap_or_default(), &saved[at]));
+            if !self.same(list, before[at].as_deref(), lists[at].as_deref()) {
+                *list.slot(&mut rules) = Some(canonical(
+                    &lists[at].take().unwrap_or_default(),
+                    saved[at].as_deref(),
+                ));
             }
         }
         let next = config.with_rules_at(key, rules);
         self.tidy(
             &next,
             key,
+            Some(task),
             matches!(way, Way::Inherited | Way::InheritedRules(_)),
         )
     }
 
-    /// Drop the lists at `key` that only repeat what applies without them. A
-    /// list that is in the saved file as it is stays, unless `all`.
-    fn tidy(&self, config: &LiveConfig, key: &str, all: bool) -> LiveConfig {
+    /// Whether two values of a list have the same effect on every known name. A
+    /// missing `only_for` admits everybody and an empty one nobody; the other
+    /// lists do nothing either way.
+    fn same(&self, list: List, a: Option<&[String]>, b: Option<&[String]>) -> bool {
+        (list != List::OnlyFor || a.is_some() == b.is_some())
+            && self.names.all.iter().all(|name| {
+                covers(a.unwrap_or_default(), name) == covers(b.unwrap_or_default(), name)
+            })
+    }
+
+    /// Whether the saved list says the same as `own`. It may also name a group
+    /// that `own` only has all members of: splitting that group was one edit,
+    /// and with every member back it is undone. The changed `task` itself must
+    /// always agree.
+    fn as_before(&self, own: &[String], saved: &[String], task: Option<&str>) -> bool {
+        self.names.all.iter().all(|name| {
+            covers(own, name) == covers(saved, name)
+                || (covers(saved, name) && !self.names.tasks.contains(name) && task != Some(name))
+        })
+    }
+
+    /// Bring the lists at `key` into the one form that their effect has, so it
+    /// doesn't show which changes led there. A list with the effect of the
+    /// saved one is written as saved. One that only repeats what applies
+    /// without it is dropped, with `all` even if it was saved that way.
+    fn tidy(&self, config: &LiveConfig, key: &str, task: Option<&str>, all: bool) -> LiveConfig {
         let Some(mut rules) = config.rules_at(key).cloned() else {
             return config.clone();
         };
@@ -577,27 +607,28 @@ impl Rules<'_> {
                 continue;
             };
             let without = self.applied(config, key, list, Own::Without(list));
-            let repeats = list.equal(Some(&own), without.as_deref());
+            let repeats = self.same(list, Some(&own), without.as_deref());
             let saved = self.saved.rules_at(key).and_then(|rules| list.of(rules));
-            let as_saved = saved.is_some_and(|saved| list.equal(Some(&own), Some(saved)));
-            if repeats && (all || !as_saved) {
+            let as_saved = saved.filter(|saved| self.as_before(&own, saved, task));
+            if repeats && (all || as_saved.is_none()) {
                 *list.slot(&mut rules) = None;
-            } else if as_saved {
-                *list.slot(&mut rules) = saved.cloned();
+            } else if as_saved.is_some() {
+                *list.slot(&mut rules) = as_saved.cloned();
             }
         }
         config.with_rules_at(key, rules)
     }
 
     /// Give one cell the state a person chose. No other task's state for the
-    /// same target may change, except the tasks below the named one.
+    /// same target may change, except the tasks below the named one. Returns
+    /// nothing when the cell has that state already.
     pub(super) fn choose(
         &self,
         config: &LiveConfig,
         target: &Target,
         task: &str,
         choice: RuleChoice,
-    ) -> Result<LiveConfig, ChangeProblem> {
+    ) -> Result<Option<LiveConfig>, ChangeProblem> {
         let key = target.key();
         let billing = self.subjects.billing(key);
         let now = state(config, target, task, billing);
@@ -626,7 +657,7 @@ impl Rules<'_> {
             shown(task, state) == shown(task, goal)
         };
         if !inherit && shown(task, now) == shown(task, goal) {
-            return Ok(config.clone());
+            return Ok(None);
         }
         let ways: &[Way] = if inherit {
             &[Way::Inherited, Way::InheritedRules(goal)]
@@ -651,12 +682,12 @@ impl Rules<'_> {
                     || state(config, target, other, billing) == state(&next, target, other, billing)
             });
             if kept {
-                return Ok(next);
+                return Ok(Some(next));
             }
             problem = ChangeProblem::BroaderTask;
         }
         if inherit && reached(config) {
-            return Ok(config.clone());
+            return Ok(None);
         }
         Err(problem)
     }
@@ -690,47 +721,105 @@ impl Rules<'_> {
             .collect()
     }
 
-    /// Bring back the saved lists of a model that were dropped because they
-    /// only repeated an edited plan, once the plan's list is as saved again.
-    fn untidy(&self, config: LiveConfig, key: &str) -> LiveConfig {
-        let mut rules = config.rules_at(key).cloned().unwrap_or_default();
-        let mut returned = false;
-        for list in LISTS {
-            let Some(saved) = self.saved.rules_at(key).and_then(|rules| list.of(rules)) else {
+    /// Write a model's lists as saved wherever that gives every task the state
+    /// it has now, once what the model takes over is as saved again. A list may
+    /// have been dropped or split while the plan was edited, and the plan's undo
+    /// has to undo that too. `before` holds the settings before this change.
+    fn restore(&self, before: &LiveConfig, config: LiveConfig, key: &str) -> LiveConfig {
+        let pin_only = |config: &LiveConfig| {
+            levels(broader(key))
+                .filter_map(|level| config.rules_at(level)?.pin_only)
+                .last()
+        };
+        if pin_only(&config) != pin_only(self.saved) {
+            return config;
+        }
+        let taken_over = |config| LISTS.map(|list| self.applied(config, key, list, Own::None));
+        let (now, saved) = (taken_over(&config), taken_over(self.saved));
+        if LISTS.iter().any(|list| {
+            let at = *list as usize;
+            !self.same(*list, now[at].as_deref(), saved[at].as_deref())
+        }) {
+            return config;
+        }
+        let billing = self.subjects.billing(key);
+        let saved = self.saved.rules_at(key).cloned().unwrap_or_default();
+        let mut config = config;
+        let each: [&[List]; 5] = [
+            &LISTS,
+            &[List::OnlyFor],
+            &[List::NotFor],
+            &[List::PinOnlyFor],
+            &[List::AutomaticFor],
+        ];
+        for lists in each {
+            let mut rules = config.rules_at(key).cloned().unwrap_or_default();
+            let mut changed = false;
+            for list in lists {
+                let from = list.of(&saved).cloned();
+                // A list the saved file doesn't have goes only if it kept a
+                // state while the plan was edited. One without an effect then
+                // was written on purpose, in the Advanced tab.
+                if from.is_none() && !self.matters(before, key, *list) {
+                    continue;
+                }
+                changed |= list.of(&rules) != from.as_ref();
+                *list.slot(&mut rules) = from;
+            }
+            if !changed {
                 continue;
-            };
-            let applied = |config, own| self.applied(config, key, list, own);
-            if list.of(&rules).is_none()
-                && list.equal(Some(saved), applied(&config, Own::Without(list)).as_deref())
-                && list.equal(
-                    applied(&config, Own::None).as_deref(),
-                    applied(self.saved, Own::None).as_deref(),
-                )
+            }
+            let restored = config.with_rules_at(key, rules);
+            let read =
+                |config: &LiveConfig, task: &str| state_within(config, key, key, task, billing);
+            if self
+                .names
+                .tasks
+                .iter()
+                .all(|task| read(&restored, task) == read(&config, task))
             {
-                *list.slot(&mut rules) = Some(saved.clone());
-                returned = true;
+                config = restored;
             }
         }
-        if returned {
-            config.with_rules_at(key, rules)
-        } else {
-            config
+        config
+    }
+
+    /// Whether the own list at `key` decides any task's state.
+    fn matters(&self, config: &LiveConfig, key: &str, list: List) -> bool {
+        let Some(mut rules) = config.rules_at(key).cloned() else {
+            return false;
+        };
+        if list.slot(&mut rules).take().is_none() {
+            return false;
         }
+        let billing = self.subjects.billing(key);
+        let without = config.with_rules_at(key, rules);
+        self.names.tasks.iter().any(|task| {
+            state_within(config, key, key, task, billing)
+                != state_within(&without, key, key, task, billing)
+        })
     }
 
     /// Whether an own list at `key` says something else about `task` than what
     /// would apply without that list.
+    ///
+    /// The page only ever widens an `only_for` that it copied from the plan. One
+    /// that leaves out a task the plan admits was written to keep the model for
+    /// its own tasks, so everything it leaves out is meant for this model.
     fn differs(&self, config: &LiveConfig, key: &str, list: List, task: &str) -> bool {
-        let own = config.rules_at(key).and_then(|rules| list.of(rules));
-        own.is_some_and(|names| {
-            covers(names, task)
-                != listed(
-                    list,
-                    self.applied(config, key, list, Own::Without(list))
-                        .as_deref(),
-                    task,
-                )
-        })
+        let Some(own) = config.rules_at(key).and_then(|rules| list.of(rules)) else {
+            return false;
+        };
+        let without = self.applied(config, key, list, Own::Without(list));
+        let admits = |task: &str| listed(list, without.as_deref(), task);
+        covers(own, task) != admits(task)
+            || (list == List::OnlyFor
+                && !covers(own, task)
+                && self
+                    .names
+                    .tasks
+                    .iter()
+                    .any(|other| admits(other) && !covers(own, other)))
     }
 
     /// Whether the model's own entry for `task` on this list is a choice made
@@ -779,9 +868,11 @@ impl Rules<'_> {
             // right one, even if the plan's edit had changed it in between.
             let restored = |config: &LiveConfig, task: &str| {
                 own_naming(config) == own_naming(self.saved)
-                    && LISTS
-                        .iter()
-                        .all(|list| self.as_saved(config, &model, *list, task))
+                    && LISTS.iter().all(|list| {
+                        let names = |config| self.applied(config, &model, *list, Own::All);
+                        listed(*list, names(config).as_deref(), task)
+                            == listed(*list, names(self.saved).as_deref(), task)
+                    })
                     && [broader(&model), &model]
                         .iter()
                         .all(|limit| read(config, limit, task) == read(self.saved, limit, task))
@@ -791,19 +882,30 @@ impl Rules<'_> {
                 let state = read(before, &model, task);
                 let chosen = LISTS.map(|list| self.chosen(before, &model, list, task));
                 let differs = state != read(before, broader(&model), task);
-                config = self.follow(&config, &model, task, chosen);
+                let follows = chosen == [false; 4] && !differs && own_naming(before).is_none();
+                if let Some(next) = self.follow(&config, &model, task, chosen, false) {
+                    config = next;
+                }
+                if follows && read(&config, &model, task) != read(&config, broader(&model), task) {
+                    if let Some(next) = self.follow(&config, &model, task, chosen, true) {
+                        config = next;
+                    }
+                }
                 if restored(&config, task) {
                     expected.push((task, read(&config, &model, task)));
                 } else if differs {
                     if read(&config, &model, task) != state {
-                        config = [Way::SavedLists, Way::Saved, Way::Rules(state)]
+                        // Without a way the check below refuses the change.
+                        if let Some(next) = [Way::SavedLists, Way::Saved, Way::Rules(state)]
                             .into_iter()
                             .map(|way| self.propose(&config, &model, task, way))
                             .find(|next| read(next, &model, task) == state)
-                            .ok_or(ChangeProblem::ModelRules)?;
+                        {
+                            config = next;
+                        }
                     }
                     expected.push((task, state));
-                } else if own_naming(before).is_none() && chosen == [false; 4] {
+                } else if follows {
                     expected.push((task, read(&config, broader(&model), task)));
                 }
                 // Otherwise the plan only happened to agree with the model's
@@ -811,7 +913,7 @@ impl Rules<'_> {
                 // model kept for one task must not open up to another because
                 // the plan does.
             }
-            config = self.untidy(self.tidy(&config, &model, false), &model);
+            config = self.restore(before, self.tidy(&config, &model, None, false), &model);
             if expected.iter().any(|(task, state)| {
                 self.names.tasks.contains(*task) && read(&config, &model, task) != *state
             }) {
@@ -822,8 +924,18 @@ impl Rules<'_> {
     }
 
     /// Take over the broader lists for `task` in the model's own lists, except
-    /// where the model's own entry was `chosen`.
-    fn follow(&self, config: &LiveConfig, key: &str, task: &str, chosen: [bool; 4]) -> LiveConfig {
+    /// where the model's own entry was `chosen`. A name that also covers a
+    /// broader task somebody can request stays, unless `split`: most such names
+    /// have no effect here, and splitting one costs the broader task its place.
+    /// Returns nothing when no list changes.
+    fn follow(
+        &self,
+        config: &LiveConfig,
+        key: &str,
+        task: &str,
+        chosen: [bool; 4],
+        split: bool,
+    ) -> Option<LiveConfig> {
         let mut rules = config.rules_at(key).cloned().unwrap_or_default();
         let mut followed = false;
         for list in LISTS {
@@ -836,15 +948,18 @@ impl Rules<'_> {
             if chosen[list as usize] || covers(names, task) == wanted {
                 continue;
             }
-            self.place(names, task, wanted, &[saved.clone(), without]);
-            *names = ordered(std::mem::take(names), &saved);
+            let mut placed = names.clone();
+            self.place(&mut placed, task, wanted, &[saved.clone(), without]);
+            let costs_others = self.names.tasks.iter().any(|other| {
+                !consumer_matches(task, other) && covers(names, other) != covers(&placed, other)
+            });
+            if costs_others && !split {
+                continue;
+            }
+            *names = canonical(&placed, saved.as_deref());
             followed = true;
         }
-        if followed {
-            config.with_rules_at(key, rules)
-        } else {
-            config.clone()
-        }
+        followed.then(|| config.with_rules_at(key, rules))
     }
 }
 
@@ -853,16 +968,20 @@ fn listed(list: List, names: Option<&[String]>, task: &str) -> bool {
     names.map_or(list == List::OnlyFor, |names| covers(names, task))
 }
 
-/// `names` in the order of the saved list they grew from, then the new names
-/// by name. The order in which changes were made leaves no trace.
-fn ordered(names: Vec<String>, saved: &Option<Vec<String>>) -> Vec<String> {
-    let mut added: BTreeSet<String> = names.into_iter().collect();
-    let mut ordered = Vec::new();
-    for name in saved.iter().flatten() {
-        if added.remove(name) {
-            ordered.push(name.clone());
-        }
-    }
-    ordered.extend(added);
-    ordered
+/// The one form of a list with the effect of `names`: the saved names it still
+/// covers, in their order, then the broadest of the others by name.
+fn canonical(names: &[String], saved: Option<&[String]>) -> Vec<String> {
+    let mut form: Vec<String> = saved
+        .unwrap_or_default()
+        .iter()
+        .filter(|name| covers(names, name))
+        .cloned()
+        .collect();
+    let added: BTreeSet<&String> = names
+        .iter()
+        .filter(|name| !covers(&form, name))
+        .filter(|name| !names.iter().any(|other| below(name, other)))
+        .collect();
+    form.extend(added.into_iter().cloned());
+    form
 }

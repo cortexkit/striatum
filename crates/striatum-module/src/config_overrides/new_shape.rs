@@ -833,6 +833,7 @@ impl LiveConfig {
         key_plan_covered: bool,
     ) -> bool {
         let provider = route.split('/').next().unwrap_or(route);
+        let built_in = self.pin_only_by_default(route, plane, key_plan_covered);
         RoutingConfigFile::rules_refusal(
             self.config
                 .providers
@@ -842,8 +843,7 @@ impl LiveConfig {
             Some(consumer),
             route,
             pinned,
-            self.pin_only_by_default(route, plane, key_plan_covered),
-            false,
+            |_| built_in,
             PinOnlyScope::ProviderAndModel,
             self.compiled
                 .entities
@@ -1142,8 +1142,10 @@ impl RoutingConfigFile {
             consumer,
             route,
             pinned,
-            default_pin_only,
-            key_plan_covered,
+            |subscription| {
+                default_pin_only
+                    && !crate::plan_coverage::route_plan_covered(subscription, key_plan_covered)
+            },
             pin_only_scope,
             models,
         );
@@ -1167,15 +1169,16 @@ impl RoutingConfigFile {
     }
 
     /// The refusal the given provider and model rules give on their own,
-    /// leaving out a provider's `models` list.
+    /// leaving out a provider's `models` list. `built_in_pin_only` gets the
+    /// `subscription` mark of these rules and says whether the built-in rule
+    /// for pay-per-use billing applies.
     #[allow(clippy::too_many_arguments)]
     fn rules_refusal<'a, 'rules>(
         provider_rules: Option<&'rules EntityPolicy>,
         consumer: Option<&str>,
         route: &'a str,
         pinned: bool,
-        default_pin_only: bool,
-        key_plan_covered: bool,
+        built_in_pin_only: impl FnOnce(Option<bool>) -> bool,
         pin_only_scope: PinOnlyScope,
         models: impl Iterator<Item = (&'a str, &'rules EntityPolicy)>,
     ) -> Option<EntityRefusal<'a>> {
@@ -1217,9 +1220,7 @@ impl RoutingConfigFile {
         // in the settings decides the class; without one, an API key whose
         // vault cost setting says a subscription includes it is plan-covered.
         // Neither overrides an operator's separate pin-only rule.
-        if default_pin_only
-            && !crate::plan_coverage::route_plan_covered(subscription, key_plan_covered)
-        {
+        if built_in_pin_only(subscription) {
             pin_only.apply_built_in();
         }
         if let Some((source, names)) = only_for {

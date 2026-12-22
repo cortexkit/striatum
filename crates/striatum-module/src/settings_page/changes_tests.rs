@@ -234,6 +234,37 @@ fn a_model_outside_the_plans_own_list_can_not_be_allowed() {
     );
 }
 
+/// A `subscription` mark says how a model is billed. It is no rule of the page,
+/// so it still counts when the model inherits its plan's rules.
+#[test]
+fn an_inherited_state_keeps_the_models_own_billing_mark() {
+    let text = r#"{
+        "providers": {"tolled": {"subscription": true}},
+        "models": {"tolled/one": {"subscription": false, "pin_only": false}}
+    }"#;
+    let next = after(text, &[rule(json!("tolled/one"), "solo", "inherit")]);
+    assert_eq!(
+        edits(&next),
+        json!({"/models/tolled~1one/pin_only_for": ["solo"]})
+    );
+    assert_eq!(
+        cell(&next, model("tolled/one"), "solo"),
+        json!({"state": "named", "source": {"from": "built_in"}, "locked": null})
+    );
+    assert_eq!(cell(&next, plan("tolled"), "solo")["state"], "automatic");
+}
+
+/// A name on `automatic_for` has no effect on a model that needs no naming.
+/// Leaving it alone keeps the result independent of the order of the clicks.
+#[test]
+fn a_list_without_an_effect_is_left_alone() {
+    let text = r#"{"models": {"acme/large": {"automatic_for": ["solo"]}}}"#;
+    assert_eq!(
+        edits(&after(text, &[rule(json!("acme/large"), "solo", "named")])),
+        json!({"/models/acme~1large/pin_only_for": ["solo"]})
+    );
+}
+
 /// A plan opening up must not open a model that is kept for other tasks, also
 /// when the plan's old rule and the model's own one said the same.
 #[test]
