@@ -15,6 +15,8 @@ use super::Caller;
 pub(super) mod declared;
 pub(super) mod kind;
 
+type IgnoredMembers = (String, BTreeSet<String>);
+
 /// Claims stay keyed by their declaring module until the effective view is
 /// built. No module can overwrite another module's claim to the same name.
 #[derive(Clone, Default)]
@@ -23,10 +25,12 @@ pub(crate) struct Catalog {
     // Each module's declared consumer titles, keyed like `modules`. A title
     // belongs to the exact name that declared it; children never inherit it.
     titles: BTreeMap<String, BTreeMap<String, String>>,
+    descriptions: BTreeMap<String, BTreeMap<String, String>>,
     engines: BTreeMap<String, cortexkit_role_routing::EngineDeclarations>,
     search: BTreeMap<String, cortexkit_role_routing::SearchDeclarations>,
     agent_hosts: BTreeSet<String>,
     issues: Vec<String>,
+    ignored_members: Vec<IgnoredMembers>,
     media: Arc<Mutex<Option<MediaJoin>>>,
     // The registry for the last settings snapshot this catalog served. A
     // catalog refresh replaces the whole catalog, and with it this entry.
@@ -76,11 +80,26 @@ static CATALOG: OnceLock<RwLock<Catalog>> = OnceLock::new();
 
 pub(crate) fn replace_catalog(modules: &Value) {
     let mut snapshot = Catalog::from_catalog(modules);
-    static REPORTED: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
+    struct Reported {
+        issues: BTreeSet<String>,
+        ignored_members: BTreeSet<IgnoredMembers>,
+    }
+    static REPORTED: Mutex<Reported> = Mutex::new(Reported {
+        issues: BTreeSet::new(),
+        ignored_members: BTreeSet::new(),
+    });
     if let Ok(mut reported) = REPORTED.lock() {
         for issue in &snapshot.issues {
-            if reported.insert(issue.clone()) {
+            if reported.issues.insert(issue.clone()) {
                 crate::warn_operator(format!("[striatum] {issue}"));
+            }
+        }
+        for (module, paths) in snapshot.ignored_members.drain(..) {
+            if reported
+                .ignored_members
+                .insert((module.clone(), paths.clone()))
+            {
+                tracing::warn!(module = %module, paths = ?paths, "ignored consumer declaration members");
             }
         }
     }
@@ -228,6 +247,7 @@ pub(crate) struct Registry {
     pub policies: BTreeMap<String, ConsumerPolicy>,
     defaults: BTreeMap<String, DemandDefaults>,
     titles: BTreeMap<String, String>,
+    descriptions: BTreeMap<String, String>,
     priorities: BTreeMap<String, cortexkit_role_routing::declarations::ConsumerPriority>,
 }
 
@@ -309,6 +329,11 @@ impl Catalog {
             };
             match declared::parse(slot) {
                 Ok(declarations) => {
+                    if !declarations.ignored.is_empty() {
+                        catalog
+                            .ignored_members
+                            .push((module.to_owned(), declarations.ignored));
+                    }
                     let honored: Vec<_> = declarations
                         .consumers
                         .into_iter()
@@ -323,6 +348,15 @@ impl Catalog {
                             .iter()
                             .filter_map(|declaration| {
                                 Some((declaration.name.clone(), declaration.title.clone()?))
+                            })
+                            .collect(),
+                    );
+                    catalog.descriptions.insert(
+                        module.to_owned(),
+                        honored
+                            .iter()
+                            .filter_map(|declaration| {
+                                Some((declaration.name.clone(), declaration.description.clone()?))
                             })
                             .collect(),
                     );
@@ -369,6 +403,7 @@ impl Catalog {
             policies: BTreeMap::new(),
             defaults: BTreeMap::new(),
             titles: BTreeMap::new(),
+            descriptions: BTreeMap::new(),
             priorities: config.consumer_priorities(),
         };
         for name in config.v1_consumers() {
@@ -394,6 +429,15 @@ impl Catalog {
                 registry.defaults.insert(name.clone(), defaults.clone());
                 if let Some(title) = self.titles.get(module).and_then(|titles| titles.get(name)) {
                     registry.titles.insert(name.clone(), title.clone());
+                }
+                if let Some(description) = self
+                    .descriptions
+                    .get(module)
+                    .and_then(|descriptions| descriptions.get(name))
+                {
+                    registry
+                        .descriptions
+                        .insert(name.clone(), description.clone());
                 }
             }
         }
@@ -434,6 +478,9 @@ impl Catalog {
             .retain(|name, _| registry.owners[name].len() == 1);
         registry
             .titles
+            .retain(|name, _| registry.owners[name].len() == 1);
+        registry
+            .descriptions
             .retain(|name, _| registry.owners[name].len() == 1);
         registry
     }
@@ -497,6 +544,11 @@ impl Registry {
     /// titles never pass from a parent to its children.
     pub(crate) fn title(&self, consumer: &str) -> Option<&str> {
         self.titles.get(consumer).map(String::as_str)
+    }
+
+    /// Only the exact consumer's description; policy inheritance does not apply.
+    pub(crate) fn description(&self, consumer: &str) -> Option<&str> {
+        self.descriptions.get(consumer).map(String::as_str)
     }
 
     pub(crate) fn names(&self) -> Vec<String> {
