@@ -636,9 +636,16 @@ impl NoRouteError {
                 routes,
             })
             .collect();
-        // Callers read the first group as the cause. Put groups blocking adequate
-        // routes first, keeping alphabetical order within each part.
-        causes.sort_by_key(|cause| cause.adequate_routes.is_empty());
+        // Callers read the first group as the cause, and some show only the first
+        // few models. Groups blocking adequate routes come first, and among them
+        // what ends by itself (quota, reserve, pauses) before what someone chose.
+        // Within each part the order stays alphabetical.
+        causes.sort_by_key(|cause| {
+            (
+                cause.adequate_routes.is_empty(),
+                excluded_on_purpose(&cause.reason),
+            )
+        });
         causes
     }
 
@@ -3084,6 +3091,12 @@ pub(crate) fn prompt_params(fact: &ModelFact) -> PromptParams {
     }
 }
 
+/// Whether settings or the request itself left the route out. Such a block
+/// stays until somebody changes it.
+fn excluded_on_purpose(reason: &str) -> bool {
+    matches!(reason, REASON_EXCLUDED_BY_OPERATOR | "excluded")
+}
+
 fn append_below_bar_blockers(
     message: &mut String,
     rejected: &[RejectedRoute],
@@ -3093,14 +3106,17 @@ fn append_below_bar_blockers(
     let mut other_counts = HashMap::new();
     for route in rejected {
         if adequate_blockers.contains_key(&route.route_key) {
-            adequate.push(adequate_blocker_label(route));
+            adequate.push(route);
         } else {
             *other_counts.entry(route.reason.as_str()).or_insert(0) += 1;
         }
     }
     if !adequate.is_empty() {
+        // The same order as `NoRouteError::blocking_causes`.
+        adequate.sort_by_key(|route| excluded_on_purpose(&route.reason));
+        let labels: Vec<_> = adequate.into_iter().map(adequate_blocker_label).collect();
         message.push_str(" Adequate routes blocked: ");
-        message.push_str(&adequate.join("; "));
+        message.push_str(&labels.join("; "));
         message.push('.');
     }
     let mut counts: Vec<_> = other_counts.into_iter().collect();

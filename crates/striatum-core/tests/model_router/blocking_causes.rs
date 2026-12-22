@@ -104,6 +104,23 @@ fn blocking_causes_identify_only_adequate_routes_and_effective_wall_expiries() {
         "full rejected routes remain recorded"
     );
     assert_eq!(error.rejected.len(), 6);
+    let order: Vec<_> = groups
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|group| group["reason"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        order,
+        [
+            "backoff_active",
+            "cooldown_active",
+            "credential_unentitled",
+            "quota_exhausted",
+            "excluded_by_operator",
+        ],
+        "a block that ends by itself comes before a setting"
+    );
 }
 
 fn current_route(model: &str) -> ModelFact {
@@ -303,8 +320,9 @@ fn below_bar_refusal_names_adequate_blockers_before_unavailable_counts() {
     assert_eq!(
         blockers,
         concat!(
-            "openai/strong: excluded; anthropic/claude-opus-5-5: subscription_reserve ",
-            "(workers may spend only live quota above the per-account keep-free margin; subscription_reserve means no account has quota above that margin). ",
+            "anthropic/claude-opus-5-5: subscription_reserve ",
+            "(workers may spend only live quota above the per-account keep-free margin; subscription_reserve means no account has quota above that margin); ",
+            "openai/strong: excluded. ",
             "Other unavailable routes: 267 decommissioned, 234 excluded_by_operator, 1 excluded, 1 not_available."
         )
     );
