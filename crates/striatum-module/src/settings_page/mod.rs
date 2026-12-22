@@ -22,6 +22,11 @@ mod draft;
     reason = "only the page itself, not a simulation, lists changes"
 )]
 mod effects;
+#[allow(
+    dead_code,
+    reason = "only the page itself, not a simulation, offers quick setup"
+)]
+mod quick_setup;
 mod request;
 #[allow(
     dead_code,
@@ -43,6 +48,7 @@ pub(crate) use settings::panel_classes;
 pub(crate) use {
     changes::Change,
     effects::Changes,
+    quick_setup::{Answers, QuickSetup},
     rules::{Cell, CellState, Target},
     saved::Saved,
     settings::{Choice, Locked, Setting, Source, View},
@@ -54,6 +60,8 @@ mod changes_tests;
 mod draft_tests;
 #[cfg(test)]
 mod property_tests;
+#[cfg(test)]
+mod quick_setup_tests;
 #[cfg(test)]
 mod test_support_tests;
 

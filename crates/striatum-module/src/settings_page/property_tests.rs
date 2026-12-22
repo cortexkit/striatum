@@ -8,24 +8,24 @@ use super::*;
 use crate::config_overrides::LiveConfig;
 
 /// A small fixed-seed generator: a failure names the settings that caused it.
-struct Random(u64);
+pub(super) struct Random(pub(super) u64);
 
 impl Random {
-    fn below(&mut self, limit: usize) -> usize {
+    pub(super) fn below(&mut self, limit: usize) -> usize {
         self.0 ^= self.0 << 13;
         self.0 ^= self.0 >> 7;
         self.0 ^= self.0 << 17;
         (self.0 >> 11) as usize % limit
     }
 
-    fn one_in(&mut self, chances: usize) -> bool {
+    pub(super) fn one_in(&mut self, chances: usize) -> bool {
         self.below(chances) == 0
     }
 }
 
 /// `work` and `work.a` can be requested although they have children; `group`
 /// only ever appears in rule lists.
-const TASKS: [&str; 7] = [
+pub(super) const TASKS: [&str; 7] = [
     "work",
     "work.a",
     "work.a.one",
@@ -45,7 +45,7 @@ const NAMES: [&str; 9] = [
     "solo",
     "head",
 ];
-const MODELS: [&str; 6] = [
+pub(super) const MODELS: [&str; 6] = [
     "flat/m",
     "flat/vendor/deep~er",
     "toll/m",
@@ -56,7 +56,7 @@ const MODELS: [&str; 6] = [
 /// A prefix of nested ids can have rules of its own.
 const PREFIX: &str = "flat/vendor";
 
-fn world() -> Subjects {
+pub(super) fn world() -> Subjects {
     let covered = Billing {
         key_plan_covered: true,
         ..paid()
@@ -112,7 +112,7 @@ fn rules(random: &mut Random) -> Map<String, Value> {
     rules
 }
 
-fn settings(random: &mut Random) -> Value {
+pub(super) fn settings(random: &mut Random) -> Value {
     let mut providers = Map::new();
     let mut models = Map::new();
     for plan in ["flat", "toll", "covered"] {
@@ -135,7 +135,7 @@ fn wire(target: &Target) -> Value {
     }
 }
 
-fn rule(target: &Target, task: &str, state: &str) -> Change {
+pub(super) fn rule(target: &Target, task: &str, state: &str) -> Change {
     change(json!({"kind": "rule", "target": wire(target), "task": task, "state": state}))
 }
 
@@ -450,13 +450,22 @@ fn plan_wide_changes_reach_the_models_that_followed_the_plan() {
         let draft = draft(&text);
         let before = delivered(Some(&text), None, &[]);
         for plan in ["toll", "covered"] {
-            let on = View::new(&draft, &subjects)
-                .paid_automatic(plan)
-                .unwrap()
-                .value;
+            let on = View::new(&draft, &subjects).paid_automatic(plan);
             let paid = |on: bool| change(json!({"kind": "paid_automatic", "plan": plan, "on": on}));
             let reset = change(json!({"kind": "reset", "plan": plan}));
-            for (value, undo) in [(paid(!on), Some(paid(on))), (reset, None)] {
+            // The settings' own mark wins over what the key says.
+            let document: Value = serde_json::from_str(&text).unwrap();
+            let mark = document["providers"][plan]["subscription"].as_bool();
+            let included = mark.unwrap_or(plan == "covered");
+            assert_eq!(on.is_none(), included, "{plan}\n{text}");
+            let mut cases = vec![(reset, None)];
+            if let Some(on) = on.map(|setting| setting.value) {
+                cases.push((paid(!on), Some((paid(on), !on))));
+            } else {
+                let refused = draft.change(&subjects, &paid(false));
+                assert_eq!(reason(refused), ChangeProblem::NotPaid, "{plan}\n{text}");
+            }
+            for (value, undo) in cases {
                 let next = match draft.change(&subjects, &value) {
                     Ok(next) => next,
                     Err(Refusal::InvalidChange {
@@ -466,10 +475,10 @@ fn plan_wide_changes_reach_the_models_that_followed_the_plan() {
                     Err(other) => panic!("{other:?} {value:?}\n{text}"),
                 };
                 let after = delivered(Some(&text), None, next.edits());
-                if let Some(undo) = undo {
+                if let Some((undo, on)) = undo {
                     switched += 1;
                     let now = View::new(&next, &subjects).paid_automatic(plan).unwrap();
-                    assert_eq!(now.value, !on, "{value:?}\n{text}");
+                    assert_eq!(now.value, on, "{value:?}\n{text}");
                     let back = next.change(&subjects, &undo).unwrap();
                     assert_eq!(edits(&back), json!({}), "{value:?}\n{text}");
                 }

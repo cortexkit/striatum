@@ -8,7 +8,6 @@ use striatum_core::panel::{ClassPanelPolicy, PanelClass};
 
 use super::draft::Draft;
 use super::{Subjects, HEAD};
-use crate::config_overrides::default_pin_only;
 use crate::config_policy::{
     consumer_matches, BelowBarPolicy, ConsumerLadderSource, ConsumerMode, ConsumerPolicy,
 };
@@ -164,7 +163,7 @@ impl<'a> View<'a> {
         self.draft.user.pointer(&super::draft::path(keys)).is_some()
     }
 
-    fn fleet_lock(&self, map: &str) -> Option<Locked> {
+    pub(super) fn fleet_lock(&self, map: &str) -> Option<Locked> {
         self.draft
             .from_fleet(map)
             .then_some(Locked::SetForAllComputers)
@@ -385,18 +384,20 @@ impl<'a> View<'a> {
 
     /// Whether routing may pick a pay-per-use plan by itself, or `None` for a
     /// plan that isn't pay-per-use.
+    ///
+    /// The built-in rule decides what counts as pay-per-use. An API key whose
+    /// usage a subscription includes doesn't, and a `subscription` mark in the
+    /// settings wins either way.
     pub(crate) fn paid_automatic(&self, plan: &str) -> Option<Setting<bool>> {
         let billing = self.subjects.billing(plan);
-        if !default_pin_only(billing.plane.as_ref()) {
+        let config = self.draft.config();
+        if !config.pin_only_by_default(plan, billing.plane.as_ref(), billing.key_plan_covered) {
             return None;
         }
-        let config = self.draft.config();
         let named_only = config
             .rules_at(plan)
             .and_then(|rules| rules.pin_only)
-            .unwrap_or_else(|| {
-                config.pin_only_by_default(plan, billing.plane.as_ref(), billing.key_plan_covered)
-            });
+            .unwrap_or(true);
         let source = if self.draft.from_fleet("providers") {
             Source::AllComputers
         } else if self.is_own(&["providers", plan, super::rules::PIN_ONLY]) {

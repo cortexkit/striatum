@@ -6,8 +6,9 @@ use serde::Serialize;
 use serde_json::Value;
 
 use super::draft::{difference, is_page_field, keys, path, Draft};
+use super::quick_setup::plan_of;
 use super::rules::{shown, state, CellState, Target, LISTS};
-use super::{below, Names, Subjects};
+use super::{below, Names, Subjects, View};
 
 /// The parts of the reply's `changes` that follow from the settings alone.
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -43,22 +44,26 @@ pub(crate) enum Warning {
     /// A rule for a whole group was replaced by rules for its known tasks, so
     /// a task installed later isn't covered.
     RuleSplit { target: Target, task: String },
+    /// Models left this task's order because their plan was switched off.
+    OrderChanged { task: String },
 }
 
 impl Draft {
     /// The effects of the whole draft, not of the last change.
     pub(crate) fn changes(&self, subjects: &Subjects) -> Changes {
         let saved = Draft::unedited(&self.saved);
+        let names = Names::known(subjects, &[&saved, self]);
+        let mut warnings = orders(&saved, self, subjects, &names);
+        warnings.extend(splits(&saved, self));
         Changes {
-            rules: rules(&saved, self, subjects),
+            rules: rules(&saved, self, subjects, &names),
             other: other(&saved, self),
-            warnings: splits(&saved, self),
+            warnings,
         }
     }
 }
 
-fn rules(saved: &Draft, draft: &Draft, subjects: &Subjects) -> Vec<RuleEffect> {
-    let names = Names::known(subjects, &[saved, draft]);
+fn rules(saved: &Draft, draft: &Draft, subjects: &Subjects, names: &Names) -> Vec<RuleEffect> {
     let mut targets: BTreeSet<Target> = subjects
         .plans
         .keys()
@@ -151,9 +156,33 @@ fn value_at(draft: &Draft, at: &[String], pointer: &str) -> Value {
         .unwrap_or(Value::Null)
 }
 
+/// The tasks whose order lost models of a plan that this draft switches off.
+/// Taking the last model of a plan out of the last order that uses it switches
+/// that plan off too: both ways of doing it end in the same settings.
+fn orders(saved: &Draft, draft: &Draft, subjects: &Subjects, names: &Names) -> Vec<Warning> {
+    let (saved, draft) = (View::new(saved, subjects), View::new(draft, subjects));
+    let still_on = draft.plans_on(names);
+    let mut off = saved.plans_on(names);
+    off.retain(|plan| !still_on.contains(plan));
+    if off.is_empty() {
+        return Vec::new();
+    }
+    names
+        .tasks
+        .iter()
+        .filter(|task| {
+            let left = saved.written_order(task).unwrap_or_default();
+            let kept = draft.written_order(task).unwrap_or_default();
+            left.iter()
+                .any(|entry| off.contains(plan_of(entry)) && !kept.contains(entry))
+        })
+        .map(|task| Warning::OrderChanged { task: task.clone() })
+        .collect()
+}
+
 fn splits(saved: &Draft, draft: &Draft) -> Vec<Warning> {
     let config = draft.config();
-    let mut warnings = Vec::new();
+    let mut splits: Vec<(Target, String)> = Vec::new();
     for target in config
         .provider_keys()
         .cloned()
@@ -185,16 +214,16 @@ fn splits(saved: &Draft, draft: &Draft) -> Vec<Warning> {
                     && names
                         .iter()
                         .any(|name| below(name, group) && !before.contains(name));
-                let warning = Warning::RuleSplit {
-                    target: target.clone(),
-                    task: group.clone(),
-                };
-                if replaced && !warnings.contains(&warning) {
-                    warnings.push(warning);
+                let split = (target.clone(), group.clone());
+                if replaced && !splits.contains(&split) {
+                    splits.push(split);
                 }
             }
         }
     }
-    warnings.sort_by_key(|Warning::RuleSplit { target, task }| (target.clone(), task.clone()));
-    warnings
+    splits.sort();
+    splits
+        .into_iter()
+        .map(|(target, task)| Warning::RuleSplit { target, task })
+        .collect()
 }
