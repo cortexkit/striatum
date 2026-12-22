@@ -1,6 +1,8 @@
 //! The tasks on the page: how each chooses its models, and what its recorded
 //! requests would get under the settings shown.
 
+use std::sync::atomic::{AtomicUsize, Ordering};
+
 use super::jobs::{median_eq, Demand, Jobs};
 use super::*;
 use crate::config_policy::consumer_matches;
@@ -89,6 +91,7 @@ pub(super) fn nearest<'t>(tasks: &'t [Task], name: &str) -> Option<&'t Task> {
 }
 
 /// What routing says about one task.
+#[derive(Default)]
 pub(super) struct Answer {
     typical_eq: u8,
     /// `None` when the counts can't be read, or don't apply to the task.
@@ -97,89 +100,227 @@ pub(super) struct Answer {
     /// `None` while the catalog can't be used, and for tasks without picks. Its
     /// points are the 101 difficulties at `typical_eq`, then `demands`.
     pub preview: Option<TaskPreview>,
-    panels: Option<Vec<Panel>>,
+    /// What each panel class of the task seats, by its settings key.
+    panels: BTreeMap<&'static str, Seated>,
 }
 
 pub(super) type Answers = BTreeMap<String, Answer>;
 
 const DIFFICULTIES: usize = 101;
 
+/// The most threads one page uses. Live requests come first, so it also never
+/// takes more than half of the processors.
+const MOST_THREADS: usize = 4;
+
+/// One piece of work for a thread: a task's picks, or one of its panels.
+#[derive(Clone, Copy)]
+enum Part {
+    Picks { task: usize },
+    Panel { task: usize, class: &'static str },
+}
+
+enum Done {
+    Picks(TaskPreview),
+    Panel(&'static str, Seated),
+}
+
 pub(super) async fn evaluate(
-    shown: &Shown,
-    view: &View<'_>,
+    shown: &Arc<Shown>,
     jobs: Option<&Jobs>,
     caller: &Caller,
     deps: &Deps<'_>,
 ) -> Result<Answers, Refusal> {
-    let mut answers = Answers::new();
-    for task in &shown.tasks {
-        let answer = answer(task, shown, view, jobs, caller, deps).await?;
-        answers.insert(task.id.clone(), answer);
+    let mut answers: Vec<Answer> = shown
+        .tasks
+        .iter()
+        .map(|task| {
+            let demands = jobs
+                .filter(|_| task.is_work())
+                .map(|jobs| jobs.of(task, &shown.tasks));
+            Answer {
+                typical_eq: demands
+                    .as_deref()
+                    .and_then(median_eq)
+                    .unwrap_or(task.declared_eq),
+                demands,
+                days: jobs.map_or(0, |jobs| jobs.days),
+                ..Default::default()
+            }
+        })
+        .collect();
+    if shown.ready() {
+        let mut parts = Vec::new();
+        for (at, task) in shown.tasks.iter().enumerate() {
+            let points = match task.kind {
+                Kind::Work => points(&answers[at]),
+                // A panel's models still have a reach.
+                Kind::Panel => Vec::new(),
+                Kind::Chat | Kind::Decision => continue,
+            };
+            parts.push((Part::Picks { task: at }, points));
+            for (_, class) in panel_classes(&task.id) {
+                parts.push((Part::Panel { task: at, class }, Vec::new()));
+            }
+        }
+        for (task, done) in run(shown, parts, caller, deps).await? {
+            match done {
+                Done::Picks(preview) => answers[task].preview = Some(preview),
+                Done::Panel(class, seated) => {
+                    answers[task].panels.insert(class, seated);
+                }
+            }
+        }
     }
-    Ok(answers)
+    let ids = shown.tasks.iter().map(|task| task.id.clone());
+    Ok(ids.zip(answers).collect())
 }
 
-pub(super) async fn answer(
-    task: &Task,
-    shown: &Shown,
-    view: &View<'_>,
-    jobs: Option<&Jobs>,
-    caller: &Caller,
-    deps: &Deps<'_>,
-) -> Result<Answer, Refusal> {
-    let demands = jobs
-        .filter(|_| task.is_work())
-        .map(|jobs| jobs.of(task, &shown.tasks));
-    let typical_eq = demands
-        .as_deref()
-        .and_then(median_eq)
-        .unwrap_or(task.declared_eq);
+fn points(answer: &Answer) -> Vec<DemandPoint> {
     let point = |iq, eq| DemandPoint {
         iq: f64::from(iq),
         eq: Some(f64::from(eq)),
     };
-    let points: Vec<DemandPoint> = if task.is_work() {
-        (0..DIFFICULTIES as u8)
-            .map(|iq| point(iq, typical_eq))
-            .chain(demands.iter().flatten().map(|d| point(d.iq, d.eq)))
-            .collect()
-    } else {
-        // A panel's models still have a reach.
-        Vec::new()
-    };
-    let preview = if shown.ready() && matches!(task.kind, Kind::Work | Kind::Panel) {
-        let request = TaskRequest {
-            consumer: &task.id,
-            live: shown.config.clone(),
-            operator: shown.config.clone(),
-            accounts: &shown.accounts,
-            inputs: &shown.inputs,
-            runner: None,
-            points: &points,
-            out_of_quota: &BTreeSet::new(),
-            cost_at: None,
-        };
-        Some(preview(request, caller, deps, &select::live_profile_lookup).await?)
-    } else {
-        None
-    };
-    let panels = match task.kind {
-        Kind::Panel => Some(panels(&task.id, shown, view, caller, deps).await?),
-        _ => None,
-    };
-    Ok(Answer {
-        typical_eq,
-        demands,
-        days: jobs.map_or(0, |jobs| jobs.days),
-        preview,
-        panels,
-    })
+    (0..DIFFICULTIES as u8)
+        .map(|iq| point(iq, answer.typical_eq))
+        .chain(
+            answer
+                .demands
+                .iter()
+                .flatten()
+                .map(|demand| point(demand.iq, demand.eq)),
+        )
+        .collect()
+}
+
+/// Work through the parts on the blocking pool, where the scoring can't hold up
+/// a runtime worker. The caller waits on its own blocking thread.
+async fn run(
+    shown: &Arc<Shown>,
+    parts: Vec<(Part, Vec<DemandPoint>)>,
+    caller: &Caller,
+    deps: &Deps<'_>,
+) -> Result<Vec<(usize, Done)>, Refusal> {
+    let processors = std::thread::available_parallelism().map_or(1, usize::from);
+    let threads = MOST_THREADS.min(processors / 2).min(parts.len()).max(1);
+    let parts = Arc::new(parts);
+    let next = Arc::new(AtomicUsize::new(0));
+    let workers: Vec<_> = (0..threads)
+        .map(|_| {
+            let (shown, parts, next) = (Arc::clone(shown), Arc::clone(&parts), Arc::clone(&next));
+            let (caller, deps) = (caller.clone(), OwnedDeps::from(deps));
+            tokio::spawn(crate::run_route_handler_off_async_workers(async move {
+                let deps = deps.borrow();
+                let mut done = Vec::new();
+                while let Some((part, points)) = parts.get(next.fetch_add(1, Ordering::Relaxed)) {
+                    let answer = match answer(*part, points, &shown, &caller, &deps).await {
+                        Ok(answer) => answer,
+                        Err(refusal) => {
+                            // Nobody reads the other parts of a refused page.
+                            next.store(parts.len(), Ordering::Relaxed);
+                            return Ok(Err(refusal));
+                        }
+                    };
+                    done.push(answer);
+                }
+                Ok(Ok(done))
+            }))
+        })
+        .collect();
+    let mut done = Vec::new();
+    let mut refused = None;
+    // Wait for every thread, also after a refusal: the next page must not run
+    // beside what is left of this one.
+    for worker in workers {
+        match worker.await {
+            Ok(Ok(Ok(parts))) => done.extend(parts),
+            Ok(Ok(Err(refusal))) => refused = refused.or(Some(refusal)),
+            Ok(Err(error)) => refused = refused.or(Some(stopped(error))),
+            Err(error) => refused = refused.or(Some(stopped(error))),
+        }
+    }
+    refused.map_or(Ok(done), Err)
+}
+
+fn stopped(error: impl std::fmt::Display) -> Refusal {
+    provider_refusal(
+        "internal_error",
+        format!("routing couldn't work out what the settings would pick: {error}"),
+    )
+}
+
+/// [`Deps`] for a thread of its own.
+struct OwnedDeps {
+    quota_cache: crate::SharedQuotaCache,
+    store: crate::SharedStore,
+    routing_config_path: std::path::PathBuf,
+    operator_config_path: std::path::PathBuf,
+    broca_credentials: crate::SharedBrocaCredentials,
+}
+
+impl From<&Deps<'_>> for OwnedDeps {
+    fn from(deps: &Deps<'_>) -> Self {
+        Self {
+            quota_cache: Arc::clone(deps.quota_cache),
+            store: Arc::clone(deps.store),
+            routing_config_path: deps.routing_config_path.to_path_buf(),
+            operator_config_path: deps.operator_config_path.to_path_buf(),
+            broca_credentials: Arc::clone(deps.broca_credentials),
+        }
+    }
+}
+
+impl OwnedDeps {
+    fn borrow(&self) -> Deps<'_> {
+        Deps {
+            quota_cache: &self.quota_cache,
+            store: &self.store,
+            routing_config_path: &self.routing_config_path,
+            operator_config_path: &self.operator_config_path,
+            broca_credentials: &self.broca_credentials,
+        }
+    }
+}
+
+async fn answer(
+    part: Part,
+    points: &[DemandPoint],
+    shown: &Shown,
+    caller: &Caller,
+    deps: &Deps<'_>,
+) -> Result<(usize, Done), Refusal> {
+    match part {
+        Part::Picks { task } => {
+            let request = TaskRequest {
+                consumer: &shown.tasks[task].id,
+                live: shown.config.clone(),
+                operator: shown.config.clone(),
+                accounts: &shown.accounts,
+                inputs: &shown.inputs,
+                runner: None,
+                points,
+                out_of_quota: &BTreeSet::new(),
+                cost_at: None,
+            };
+            let preview = preview(request, caller, deps, &select::live_profile_lookup).await?;
+            Ok((task, Done::Picks(preview)))
+        }
+        Part::Panel { task, class } => {
+            let seated = seated(&shown.tasks[task].id, class, shown, caller, deps).await;
+            Ok((task, Done::Panel(class, seated)))
+        }
+    }
 }
 
 #[derive(Serialize)]
 struct Panel {
     class: &'static str,
     wanted: Setting<usize>,
+    #[serde(flatten)]
+    seated: Seated,
+}
+
+#[derive(Default, Serialize)]
+struct Seated {
     seats: Vec<Seat>,
     /// Why fewer models than wanted get a seat.
     missing: Option<String>,
@@ -191,73 +332,79 @@ struct Seat {
     variant: Option<String>,
 }
 
-/// Every panel class of a task, seated by the dry run of `route.what_if`.
-async fn panels(
-    task: &str,
-    shown: &Shown,
-    view: &View<'_>,
-    caller: &Caller,
-    deps: &Deps<'_>,
-) -> Result<Vec<Panel>, Refusal> {
-    let mut rows = Vec::new();
-    for (_, class) in panel_classes(task) {
-        let mut row = Panel {
-            class,
-            wanted: view
-                .panel_seats(class)
-                .ok_or_else(|| store_refusal(format!("panel class {class} has no policy")))?,
-            seats: Vec::new(),
-            missing: shown.unavailable().map(str::to_owned),
-        };
-        if shown.ready() {
-            match seated(task, class, shown, caller, deps).await {
-                Ok(evaluated) => {
-                    row.missing = evaluated
-                        .shortfall
-                        .map(|shortfall| shortfall.code.as_str().to_owned());
-                    row.seats = evaluated
-                        .seats
-                        .into_iter()
-                        .map(|seat| Seat {
-                            model: format!(
-                                "{}/{}",
-                                seat.answer.route.provider, seat.answer.route.model
-                            ),
-                            variant: seat.answer.route.variant,
-                        })
-                        .collect();
-                }
-                Err(refusal) => {
-                    let reason = refusal.detail.get("reason").and_then(Value::as_str);
-                    row.missing = Some(reason.unwrap_or(refusal.code.as_str()).to_owned());
-                }
-            }
-        }
-        rows.push(row);
-    }
-    Ok(rows)
-}
-
+/// One panel, seated by the dry run of `route.what_if`.
 async fn seated(
     task: &str,
     class: &str,
     shown: &Shown,
     caller: &Caller,
     deps: &Deps<'_>,
-) -> Result<panels::PanelEvaluation, Refusal> {
-    let request = cortexkit_role_routing::panel::parse_select_panel_request_serving(
-        &json!({"class": class, "consumer": task}),
-        &super::super::describe::capabilities(),
-    )?;
-    let policy = panels::request_policy(&request, &shown.config)?;
-    let dry = panels::DryRun {
-        live_config: shown.config.clone(),
-        operator_config: shown.config.clone(),
-        accounts: &shown.accounts,
-        inputs: &shown.inputs,
-        profile_lookup: &select::live_profile_lookup,
-    };
-    panels::evaluate_panel(&request, policy, caller, deps, &dry).await
+) -> Seated {
+    // The dry run repairs the accounts it reads. Its own copy keeps the panels
+    // from depending on the order in which the threads finish.
+    let accounts = shown.accounts.fork();
+    let evaluated = async {
+        let request = cortexkit_role_routing::panel::parse_select_panel_request_serving(
+            &json!({"class": class, "consumer": task}),
+            &super::super::describe::capabilities(),
+        )?;
+        let policy = panels::request_policy(&request, &shown.config)?;
+        let dry = panels::DryRun {
+            live_config: shown.config.clone(),
+            operator_config: shown.config.clone(),
+            accounts: &accounts,
+            inputs: &shown.inputs,
+            profile_lookup: &select::live_profile_lookup,
+        };
+        panels::evaluate_panel(&request, policy, caller, deps, &dry).await
+    }
+    .await;
+    match evaluated {
+        Ok(evaluated) => Seated {
+            missing: evaluated
+                .shortfall
+                .map(|shortfall| shortfall.code.as_str().to_owned()),
+            seats: evaluated
+                .seats
+                .into_iter()
+                .map(|seat| Seat {
+                    model: format!("{}/{}", seat.answer.route.provider, seat.answer.route.model),
+                    variant: seat.answer.route.variant,
+                })
+                .collect(),
+        },
+        Err(refusal) => {
+            let reason = refusal.detail.get("reason").and_then(Value::as_str);
+            Seated {
+                seats: Vec::new(),
+                missing: Some(reason.unwrap_or(refusal.code.as_str()).to_owned()),
+            }
+        }
+    }
+}
+
+/// Every panel class of a task, or nothing for a task without panels.
+fn panels(
+    task: &Task,
+    seated: &mut BTreeMap<&'static str, Seated>,
+    shown: &Shown,
+    view: &View<'_>,
+) -> Option<Vec<Panel>> {
+    (task.kind == Kind::Panel).then(|| {
+        panel_classes(&task.id)
+            .into_iter()
+            .filter_map(|(_, class)| {
+                Some(Panel {
+                    class,
+                    wanted: view.panel_seats(class)?,
+                    seated: seated.remove(class).unwrap_or_else(|| Seated {
+                        seats: Vec::new(),
+                        missing: shown.unavailable().map(str::to_owned),
+                    }),
+                })
+            })
+            .collect()
+    })
 }
 
 #[derive(Serialize)]
@@ -376,7 +523,7 @@ fn branch(
         .collect()
 }
 
-fn row(task: &Task, answer: Answer, shown: &Shown, view: &View<'_>) -> Row {
+fn row(task: &Task, mut answer: Answer, shown: &Shown, view: &View<'_>) -> Row {
     let total = |demands: &[Demand]| demands.iter().map(|demand| demand.requests).sum();
     let picks = answer.preview.as_ref().filter(|_| task.is_work());
     let replay = answer
@@ -420,7 +567,7 @@ fn row(task: &Task, answer: Answer, shown: &Shown, view: &View<'_>) -> Row {
         // the model and its speed.
         below_bar: (!chat).then(|| view.below_bar(&task.id)),
         speed: (!chat).then(|| view.speed(&task.id)),
-        panels: answer.panels,
+        panels: panels(task, &mut answer.panels, shown, view),
         children: Vec::new(),
     }
 }

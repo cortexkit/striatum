@@ -1,0 +1,357 @@
+//! Account answers that several tasks of one evaluation share.
+//!
+//! The settings page asks for every task which accounts could serve each model.
+//! Most tasks get the same answer, and working it out is most of the cost of a
+//! preview. An evaluation that covers many tasks can therefore keep the answers
+//! with its private [`Sweep`](super::Sweep). They live as long as the sweep and
+//! its forks. A live selection has no sweep, so it never reads or adds one.
+//!
+//! Only answers that are pure readings of a [`ClassContext`] are kept. Every
+//! task still builds its own context, because building one also repairs the
+//! sweep's private account state.
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, OnceLock, Weak};
+
+use striatum_core::{CredentialRefusalMark, ModelFact};
+
+use super::class_context::ProbeHoldKey;
+use super::*;
+
+/// What one evaluation holds still, and the answers found under it.
+#[derive(Default)]
+pub(crate) struct SharedAnswers {
+    /// The first context's clock and quota readings, for all later ones. With
+    /// each task on its own millisecond no two contexts would be equal.
+    now_ms: OnceLock<i64>,
+    quota: OnceLock<Arc<AccountQuotaState>>,
+    groups: Mutex<Vec<Arc<Group>>>,
+}
+
+impl SharedAnswers {
+    pub(super) fn now_ms(&self, now_ms: i64) -> i64 {
+        *self.now_ms.get_or_init(|| now_ms)
+    }
+
+    pub(super) fn quota(&self, read: impl FnOnce() -> AccountQuotaState) -> AccountQuotaState {
+        self.quota.get_or_init(|| Arc::new(read())).as_ref().clone()
+    }
+
+    fn group(&self, inputs: AnswerInputs) -> Arc<Group> {
+        let mut groups = self.groups.lock().unwrap();
+        if let Some(group) = groups
+            .iter()
+            .find(|group| group.inputs.difference(&inputs).is_none())
+        {
+            return Arc::clone(group);
+        }
+        let group = Arc::new(Group {
+            inputs,
+            admission: Default::default(),
+            marks: Default::default(),
+            tiers: Default::default(),
+        });
+        groups.push(Arc::clone(&group));
+        group
+    }
+}
+
+/// The answers of contexts with equal inputs.
+pub(super) struct Group {
+    inputs: AnswerInputs,
+    admission: Answers<Result<(), Option<AccountBlock>>>,
+    marks: Answers<Option<CredentialRefusalMark>>,
+    tiers: Answers<BTreeSet<Option<String>>>,
+}
+
+/// The inputs that belong to one question.
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct RouteKey {
+    provider: String,
+    model: String,
+    priced_per_token: bool,
+    /// The accounts left by the task's service tier. The outer `None` means
+    /// that no tier filter applies, the inner one that it leaves no list.
+    tier_accounts: Option<Option<Vec<String>>>,
+}
+
+/// Each answer with the catalog row it was found for. Tasks can hold different
+/// rows of the same model, for example at another tier's prices.
+struct Answers<T>(Mutex<HashMap<RouteKey, Vec<(Option<ModelFact>, T)>>>);
+
+impl<T> Default for Answers<T> {
+    fn default() -> Self {
+        Self(Default::default())
+    }
+}
+
+impl<T: Clone> Answers<T> {
+    fn get(&self, key: RouteKey, fact: Option<&ModelFact>, find: impl FnOnce() -> T) -> T {
+        let known = |answers: &[(Option<ModelFact>, T)]| {
+            answers
+                .iter()
+                .find(|(row, _)| row.as_ref() == fact)
+                .map(|(_, answer)| answer.clone())
+        };
+        if let Some(answer) = self.0.lock().unwrap().get(&key).and_then(|a| known(a)) {
+            return answer;
+        }
+        // Found without the lock: two threads may both work it out, and neither
+        // waits for the other's whole catalog.
+        let answer = find();
+        self.0
+            .lock()
+            .unwrap()
+            .entry(key)
+            .or_default()
+            .push((fact.cloned(), answer.clone()));
+        answer
+    }
+}
+
+/// Every part of a [`ClassContext`] that an answer can depend on, besides what
+/// [`RouteKey`] and the catalog row state.
+struct AnswerInputs {
+    credentials: crate::broca_credentials::BrocaCredentials,
+    config: Arc<crate::config_overrides::LiveConfig>,
+    now_ms: i64,
+    quota_module_absent: bool,
+    account_ids: crate::broca_credentials::CredentialAccounts,
+    rechecks: Vec<striatum_store::FenceRecheck>,
+    probe_authorizations: Vec<striatum_store::ProbeAuthorization>,
+    refusals: Vec<striatum_core::route_state_store::CredentialEntitlementFence>,
+    fences: BTreeMap<String, Vec<Fence>>,
+    eligibility: Vec<striatum_store::AccountEligibilityFact>,
+    size_refusals: Vec<striatum_store::AccountSizeRefusal>,
+    route_fences: Vec<striatum_store::AccountRouteFence>,
+    transient_route_fences: Vec<striatum_store::AccountRouteFence>,
+    pool_walls: BTreeSet<(String, String)>,
+    catalog: crate::broca_credentials::AuthCatalog,
+    targets: BTreeMap<String, String>,
+    vendorless_quota: quota_route::VendorlessQuota,
+    continuation_credential: Option<String>,
+    media_route: bool,
+    probe_owner: Option<String>,
+    probe_scope: Weak<Mutex<crate::broca_credentials::BrocaCredentials>>,
+    /// Probes that requests hold right now, and the ones this context noted.
+    reservations: Vec<probe_reservations::Held>,
+    probe_holds: HashMap<ProbeHoldKey, i64>,
+}
+
+impl AnswerInputs {
+    /// The first member in which two contexts differ.
+    fn difference(&self, other: &Self) -> Option<&'static str> {
+        [
+            (
+                "credentials",
+                self.credentials.same_snapshot(&other.credentials),
+            ),
+            ("config", Arc::ptr_eq(&self.config, &other.config)),
+            ("now_ms", self.now_ms == other.now_ms),
+            (
+                "quota_module_absent",
+                self.quota_module_absent == other.quota_module_absent,
+            ),
+            ("account_ids", self.account_ids == other.account_ids),
+            ("rechecks", self.rechecks == other.rechecks),
+            (
+                "probe_authorizations",
+                self.probe_authorizations == other.probe_authorizations,
+            ),
+            ("refusals", self.refusals == other.refusals),
+            ("fences", self.fences == other.fences),
+            ("eligibility", self.eligibility == other.eligibility),
+            ("size_refusals", self.size_refusals == other.size_refusals),
+            ("route_fences", self.route_fences == other.route_fences),
+            (
+                "transient_route_fences",
+                self.transient_route_fences == other.transient_route_fences,
+            ),
+            ("pool_walls", self.pool_walls == other.pool_walls),
+            ("catalog", self.catalog == other.catalog),
+            ("targets", self.targets == other.targets),
+            (
+                "vendorless_quota",
+                self.vendorless_quota == other.vendorless_quota,
+            ),
+            (
+                "continuation_credential",
+                self.continuation_credential == other.continuation_credential,
+            ),
+            ("media_route", self.media_route == other.media_route),
+            ("probe_owner", self.probe_owner == other.probe_owner),
+            ("probe_scope", self.probe_scope.ptr_eq(&other.probe_scope)),
+            ("reservations", self.reservations == other.reservations),
+            ("probe_holds", self.probe_holds == other.probe_holds),
+        ]
+        .into_iter()
+        .find(|(member, same)| !same && !left_out(member))
+        .map(|(member, _)| member)
+    }
+}
+
+/// Lets a test show that a member of the key is needed: a run that leaves it
+/// out gives one context another's answer.
+#[cfg(test)]
+fn left_out(member: &str) -> bool {
+    std::env::var("STRIATUM_SHARED_ANSWERS_WITHOUT").is_ok_and(|name| name == member)
+}
+#[cfg(not(test))]
+fn left_out(_member: &str) -> bool {
+    false
+}
+
+impl ClassContext {
+    /// Whether an account could take work on this model now, and otherwise what
+    /// blocks them, as far as a block is known.
+    pub(crate) fn admission(
+        &self,
+        provider: &str,
+        model: &str,
+        priced_per_token: bool,
+    ) -> Result<(), Option<AccountBlock>> {
+        let find = || {
+            let probe = self.probe(
+                provider,
+                model,
+                priced_per_token,
+                false,
+                None,
+                "demand-preflight",
+            );
+            if matches!(probe.outcome, Outcome::Admit(_)) {
+                Ok(())
+            } else {
+                Err(self.blocked_account(provider, model, priced_per_token))
+            }
+        };
+        let Some(group) = self.group() else {
+            return find();
+        };
+        group.admission.get(
+            self.route_key(provider, model, priced_per_token),
+            self.fact_for(provider, model),
+            find,
+        )
+    }
+
+    pub(super) fn shared_mark(
+        &self,
+        fact: &ModelFact,
+        priced_per_token: bool,
+        find: impl FnOnce() -> Option<CredentialRefusalMark>,
+    ) -> Option<CredentialRefusalMark> {
+        let Some(group) = self.group() else {
+            return find();
+        };
+        let key = self.route_key(&fact.provider_id, &fact.model_id, priced_per_token);
+        group.marks.get(key, Some(fact), find)
+    }
+
+    pub(super) fn shared_tiers(
+        &self,
+        provider: &str,
+        model: &str,
+        find: impl FnOnce() -> BTreeSet<Option<String>>,
+    ) -> BTreeSet<Option<String>> {
+        let Some(group) = self.group() else {
+            return find();
+        };
+        let key = self.route_key(provider, model, false);
+        group.tiers.get(key, self.fact_for(provider, model), find)
+    }
+
+    fn route_key(&self, provider: &str, model: &str, priced_per_token: bool) -> RouteKey {
+        RouteKey {
+            provider: provider.to_owned(),
+            model: model.to_owned(),
+            priced_per_token: priced_per_token && !left_out("priced_per_token"),
+            tier_accounts: self
+                .tier_accounts
+                .as_ref()
+                .filter(|_| !left_out("tier_accounts"))
+                .map(|accounts| accounts.get(&format!("{provider}/{model}")).cloned()),
+        }
+    }
+
+    fn group(&self) -> Option<&Arc<Group>> {
+        let shared = self.shared_answers.as_ref()?;
+        Some(
+            self.indexes
+                .answers
+                .get_or_init(|| shared.group(self.answer_inputs())),
+        )
+    }
+
+    /// Lists every field, so that a new one must be placed here before this
+    /// compiles.
+    fn answer_inputs(&self) -> AnswerInputs {
+        let Self {
+            // Part of the question: see `RouteKey` and `Answers`.
+            facts: _,
+            tier_accounts: _,
+            // The same for the whole evaluation: `SharedAnswers::quota`.
+            quota: _,
+            shared_answers: _,
+            // Work that `config`, `credentials`, `catalog` and `targets` give
+            // for a row, and other values derived from the fields below.
+            serving_index: _,
+            class_memo: _,
+            // Its probe holds are read below; the rest is derived.
+            indexes: _,
+            // Only live selections reserve probes. The owner that lets one use
+            // its own reservation is `probe_owner`.
+            selection_probes: _,
+            rechecks,
+            probe_authorizations,
+            account_ids,
+            credentials,
+            config,
+            refusals,
+            quota_module_absent,
+            fences,
+            now_ms,
+            eligibility,
+            size_refusals,
+            route_fences,
+            transient_route_fences,
+            pool_walls,
+            catalog,
+            targets,
+            vendorless_quota,
+            continuation_credential,
+            media_route,
+            probe_scope,
+            probe_owner,
+        } = self;
+        AnswerInputs {
+            credentials: credentials.snapshot(),
+            config: Arc::clone(config),
+            now_ms: *now_ms,
+            quota_module_absent: *quota_module_absent,
+            account_ids: account_ids.clone(),
+            rechecks: rechecks.clone(),
+            probe_authorizations: probe_authorizations.clone(),
+            refusals: refusals.clone(),
+            fences: fences.clone(),
+            eligibility: eligibility.clone(),
+            size_refusals: size_refusals.clone(),
+            route_fences: route_fences.clone(),
+            transient_route_fences: transient_route_fences.clone(),
+            pool_walls: pool_walls.clone(),
+            catalog: catalog.clone(),
+            targets: targets.clone(),
+            vendorless_quota: vendorless_quota.clone(),
+            continuation_credential: continuation_credential.clone(),
+            media_route: *media_route,
+            probe_owner: probe_owner.clone(),
+            probe_scope: probe_scope.clone(),
+            reservations: probe_reservations::held(probe_scope, *now_ms),
+            probe_holds: self.probe_holds().clone(),
+        }
+    }
+}
+
+#[cfg(all(test, any(target_os = "linux", target_os = "macos", windows)))]
+#[path = "shared_answers_tests.rs"]
+mod tests;

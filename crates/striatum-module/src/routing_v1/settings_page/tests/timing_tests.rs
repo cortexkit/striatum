@@ -3,8 +3,8 @@
 use std::time::Instant;
 
 use super::super::super::request_cpu_bench::{RequestFixture, FIXTURE_NOW};
+use super::super::super::task_preview::{preview, DemandPoint, TaskRequest};
 use super::super::super::task_preview_tests::varied_production;
-use super::super::*;
 use super::*;
 
 /// The fixture's 800 models and 40 accounts with `served` models per provider
@@ -81,7 +81,7 @@ fn install_catalog_snapshot_for_timing(harness: &Harness) {
 #[ignore = "release report: cargo test --release settings_page_timing -- --ignored --nocapture"]
 async fn settings_page_timing() {
     let _clock = crate::InjectedClock::set(FIXTURE_NOW);
-    for served in [15, 80] {
+    for served in [15, 50, 80] {
         let fixture = production(served);
         let harness = &fixture.harness;
         let route = direct(harness).await;
@@ -137,27 +137,52 @@ async fn stages(harness: &Arc<Harness>, route: &Route) {
     let draft = RequestedDraft::Saved.open(&deps).unwrap();
     let state = page_state(&credentials).await;
     lap("draft and state");
-    let shown = Shown::read(&draft, &deps, state).unwrap();
+    let accounts = crate::account_selection::Sweep::capture(deps.store)
+        .unwrap()
+        .sharing_answers();
+    let shown = Arc::new(Shown::read(&draft, &accounts, &deps, state).unwrap());
     lap("accounts, catalog and prices");
     let jobs = jobs::read(&deps).await;
     lap("recorded demands");
+    let answers = tasks::evaluate(&shown, jobs.as_ref(), &caller, &deps)
+        .await
+        .unwrap();
+    lap("tasks and panels, on threads");
     let view = View::new(&draft, &shown.known.subjects);
-    let mut answers = tasks::Answers::new();
-    for kind in [
-        tasks::Kind::Chat,
-        tasks::Kind::Decision,
-        tasks::Kind::Work,
-        tasks::Kind::Panel,
-    ] {
-        let mut count = 0;
-        for task in shown.tasks.iter().filter(|task| task.kind == kind) {
-            count += 1;
-            let answer = tasks::answer(task, &shown, &view, jobs.as_ref(), &caller, &deps)
-                .await
-                .unwrap();
-            answers.insert(task.id.clone(), answer);
+    let work = shown.tasks.iter().find(|task| task.is_work()).unwrap();
+    let demands = jobs.as_ref().unwrap().of(work, &shown.tasks);
+    let point = |iq: u8, eq: u8| DemandPoint {
+        iq: f64::from(iq),
+        eq: Some(f64::from(eq)),
+    };
+    let ranges: Vec<_> = (0..=100).map(|iq| point(iq, 20)).collect();
+    let all: Vec<_> = ranges
+        .iter()
+        .copied()
+        .chain(demands.iter().map(|demand| point(demand.iq, demand.eq)))
+        .collect();
+    for points in [&[][..], &ranges[..1], &ranges, &all] {
+        for _ in 0..3 {
+            preview(
+                TaskRequest {
+                    consumer: &work.id,
+                    live: shown.config.clone(),
+                    operator: shown.config.clone(),
+                    accounts: &shown.accounts,
+                    inputs: &shown.inputs,
+                    runner: None,
+                    points,
+                    out_of_quota: &BTreeSet::new(),
+                    cost_at: None,
+                },
+                &caller,
+                &deps,
+                &select::live_profile_lookup,
+            )
+            .await
+            .unwrap();
         }
-        lap(&format!("{count} tasks of kind {kind:?}"));
+        lap(&format!("3 previews of {} points", points.len()));
     }
     let models = models::rows(&shown, &view, &answers);
     lap("cells of the models");

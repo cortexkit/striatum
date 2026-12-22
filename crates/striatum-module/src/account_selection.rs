@@ -232,6 +232,7 @@ mod probe_reservations;
 mod quota_route;
 pub(crate) mod recovery_view;
 mod retry_hints;
+pub(crate) mod shared_answers;
 
 fn store_error(error: RouteStateStoreError) -> OpReply {
     OpReply::typed(

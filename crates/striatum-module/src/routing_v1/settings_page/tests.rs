@@ -1,11 +1,8 @@
 //! `route.settings_page` through the real frame handler, settings and store.
 
-use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
 
 use cortexkit_role_routing_conformance::fixture::{self, SUMMARY};
-use serde_json::{json, Value};
 use striatum_core::RouteStateStore;
 use subc_protocol::FrameType;
 
@@ -13,6 +10,7 @@ use super::super::conformance_tests::{Harness, Route};
 use super::super::dispatch_tests::{configured, configured_with};
 use super::super::task_preview_tests::{exhaust, vary};
 use super::super::what_if_tests::rows;
+use super::*;
 use crate::settings_page::test_support_tests::{set_edit, view, MODULE};
 
 const OP: &str = "route.settings_page";
@@ -900,4 +898,106 @@ async fn a_draft_shows_the_picks_its_settings_would_give() {
     for member in ["tasks", "plans", "models", "quality_scale"] {
         assert_eq!(after[member], draft[member], "{member}");
     }
+}
+
+/// Every task's preview and the rows made from it, for one draft.
+async fn evaluated(
+    draft: &Draft,
+    accounts: &crate::account_selection::Sweep,
+    caller: &Caller,
+    deps: &Deps<'_>,
+) -> Vec<String> {
+    let shown = Shown::read(draft, accounts, deps, PageState::Ready).unwrap();
+    let shown = Arc::new(shown);
+    let answers = tasks::evaluate(&shown, None, caller, deps).await.unwrap();
+    let view = View::new(draft, &shown.known.subjects);
+    let mut found: Vec<_> = answers
+        .iter()
+        .map(|(task, answer)| format!("{task}: {:?}", answer.preview))
+        .collect();
+    let models = models::rows(&shown, &view, &answers);
+    found.push(serde_json::to_string(&models).unwrap());
+    found.push(serde_json::to_string(&tasks::rows(&shown, &view, answers)).unwrap());
+    found
+}
+
+/// Tasks that differ in how they pay and at which speed they run, on the
+/// production-size fixture, under the saved and under edited settings.
+#[tokio::test]
+async fn sharing_account_answers_changes_no_page() {
+    use super::super::request_cpu_bench::FIXTURE_NOW;
+    let _clock = crate::InjectedClock::set(FIXTURE_NOW);
+    let fixture = super::super::task_preview_tests::varied_production();
+    let harness = &fixture.harness;
+    let metered = "cpu-provider-2";
+    harness.edit_config(|config| {
+        config["consumers"]["tasks.metered"] = owned();
+        config["consumers"]["tasks.metered"]["pay_per_token"] = json!(true);
+        config["consumers"]["tasks.fast"] = owned();
+        config["consumers"]["tasks.fast"]["service_tier"] = json!("fast");
+        config["consumers"]["tasks.list"] = owned();
+        config["consumers"]["tasks.list"]["mode"] = json!("ladder");
+        config["consumers"]["tasks.list"]["ladder"] =
+            json!(["cpu-provider-1/model-3", "cpu-provider-0/model-1"]);
+        config["providers"][metered]["pin_only"] = json!(false);
+    });
+    hold(harness);
+    let path = harness.config_path_for_test();
+    let credentials = harness.credentials();
+    let deps = Deps {
+        quota_cache: harness.quota_cache_for_test(),
+        store: harness.store(),
+        routing_config_path: &path,
+        operator_config_path: &path,
+        broca_credentials: &credentials,
+    };
+    let caller = direct(harness).await.caller_for_test();
+    let saved = RequestedDraft::Saved.open(&deps).unwrap();
+    // The reserve decides which accounts are free, so the drafts need answers of
+    // their own from the same captured accounts.
+    let edits = [set_edit(
+        "/providers/cpu-provider-0/accounts",
+        json!({"weekly_reserve_percent": 100}),
+    )];
+    let edited = RequestedDraft::Edited(saved.base().clone(), edits.to_vec())
+        .open(&deps)
+        .unwrap();
+    let capture = || crate::account_selection::Sweep::capture(deps.store).unwrap();
+    let shared = capture().sharing_answers();
+    let mut pages = Vec::new();
+    for draft in [&saved, &edited, &saved] {
+        let page = evaluated(draft, &shared, &caller, &deps).await;
+        assert_eq!(page, evaluated(draft, &capture(), &caller, &deps).await);
+        pages.push(page);
+    }
+    assert_ne!(pages[0], pages[1], "the edit changes who can be picked");
+    assert_eq!(pages[0], pages[2]);
+    let picks = |task: &str| {
+        let start = format!("{task}: ");
+        pages[0]
+            .iter()
+            .find_map(|page| page.strip_prefix(&start))
+            .unwrap()
+            .to_owned()
+    };
+    assert_ne!(picks("tasks.metered"), picks(SUMMARY));
+}
+
+#[tokio::test]
+async fn a_second_page_waits_for_the_first() {
+    let (harness, _) = opened(|_| {}).await;
+    let route = direct(&harness).await;
+    let turn = super::turn().await;
+    let request = json!({});
+    let mut waiting = std::pin::pin!(route.call(OP, &request));
+    let early = tokio::time::timeout(std::time::Duration::from_millis(300), &mut waiting).await;
+    assert!(early.is_err(), "the page didn't wait");
+    // Requests for work don't.
+    let (_, summary) = direct(&harness)
+        .await
+        .call("route.ladder_choices", &json!({"consumer": SUMMARY}))
+        .await;
+    assert!(summary["result"]["models"].is_array(), "{summary}");
+    drop(turn);
+    assert_eq!(waiting.await.0, FrameType::Response);
 }

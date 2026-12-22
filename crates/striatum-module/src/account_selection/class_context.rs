@@ -36,7 +36,7 @@ pub(crate) struct ClassContext {
     pub(super) indexes: RequestIndexes,
     // Clones share predicate-validated entries, never references into a clone's
     // credential vector. Every hit rechecks the resolver's effective inputs.
-    class_memo: std::sync::Arc<std::sync::Mutex<ClassMemo>>,
+    pub(super) class_memo: std::sync::Arc<std::sync::Mutex<ClassMemo>>,
     pub(super) rechecks: Vec<striatum_store::FenceRecheck>,
     pub(super) probe_authorizations: Vec<striatum_store::ProbeAuthorization>,
     pub(super) account_ids: crate::broca_credentials::CredentialAccounts,
@@ -45,13 +45,13 @@ pub(crate) struct ClassContext {
     pub facts: Vec<striatum_core::ModelFact>,
     pub refusals: Vec<striatum_core::route_state_store::CredentialEntitlementFence>,
     pub quota: AccountQuotaState,
-    quota_module_absent: bool,
+    pub(super) quota_module_absent: bool,
     pub fences: BTreeMap<String, Vec<Fence>>,
     pub now_ms: i64,
     pub(super) eligibility: Vec<striatum_store::AccountEligibilityFact>,
     pub(super) size_refusals: Vec<striatum_store::AccountSizeRefusal>,
     pub(super) route_fences: Vec<striatum_store::AccountRouteFence>,
-    transient_route_fences: Vec<striatum_store::AccountRouteFence>,
+    pub(super) transient_route_fences: Vec<striatum_store::AccountRouteFence>,
     pub(super) pool_walls: BTreeSet<(String, String)>,
     pub(super) catalog: crate::broca_credentials::AuthCatalog,
     pub(super) targets: BTreeMap<String, String>,
@@ -62,7 +62,9 @@ pub(crate) struct ClassContext {
     pub(super) probe_scope:
         std::sync::Weak<std::sync::Mutex<crate::broca_credentials::BrocaCredentials>>,
     pub(super) probe_owner: Option<String>,
-    selection_probes: Option<std::sync::Arc<probe_reservations::Selection>>,
+    pub(super) selection_probes: Option<std::sync::Arc<probe_reservations::Selection>>,
+    /// Only in an evaluation of several tasks.
+    pub(super) shared_answers: Option<std::sync::Arc<shared_answers::SharedAnswers>>,
 }
 
 pub(crate) enum ProbeBinding {
@@ -111,7 +113,7 @@ impl LaunchRefusal {
     }
 }
 
-type ClassMemo = std::collections::HashMap<
+pub(super) type ClassMemo = std::collections::HashMap<
     String,
     std::collections::HashMap<String, [Option<ClassMemoEntry>; 4]>,
 >;
@@ -124,7 +126,7 @@ struct ClassRowInputs {
     usable: bool,
 }
 
-struct ClassMemoEntry {
+pub(super) struct ClassMemoEntry {
     inputs: Vec<ClassRowInputs>,
     rows: Vec<usize>,
     subscription: bool,
@@ -139,10 +141,13 @@ pub(super) struct RequestIndexes {
     rechecks: std::sync::OnceLock<RecheckIndex>,
     pub(super) facts: std::sync::OnceLock<fact_index::FactIndex>,
     probe_holds: std::sync::Mutex<std::collections::HashMap<ProbeHoldKey, i64>>,
+    /// The shared answers of contexts equal to this one. A clone looks them up
+    /// again, because it can be changed.
+    pub(super) answers: std::sync::OnceLock<std::sync::Arc<shared_answers::Group>>,
 }
 
 /// Provider, credential and the context's probe owner.
-type ProbeHoldKey = (String, String, Option<String>);
+pub(super) type ProbeHoldKey = (String, String, Option<String>);
 
 #[cfg(test)]
 static INDEX_BUILDS: [std::sync::atomic::AtomicU64; 3] =
@@ -206,11 +211,13 @@ impl ClassContext {
     pub(super) fn replace_rechecks(&mut self, rechecks: Vec<striatum_store::FenceRecheck>) {
         self.rechecks = rechecks;
         self.indexes.rechecks.take();
+        self.indexes.answers.take();
     }
 
-    fn replace_fences(&mut self, fences: BTreeMap<String, Vec<Fence>>) {
+    pub(super) fn replace_fences(&mut self, fences: BTreeMap<String, Vec<Fence>>) {
         self.fences = fences;
         self.indexes.rechecks.take();
+        self.indexes.answers.take();
     }
 
     pub(super) fn replace_refusals(
@@ -219,6 +226,7 @@ impl ClassContext {
     ) {
         self.refusals = refusals;
         self.indexes.blocks.take();
+        self.indexes.answers.take();
     }
 
     fn block_index(&self) -> &BlockIndex {
@@ -483,7 +491,7 @@ impl ClassContext {
         self.probe_holds().extend(holds);
     }
 
-    fn probe_holds(
+    pub(super) fn probe_holds(
         &self,
     ) -> std::sync::MutexGuard<'_, std::collections::HashMap<ProbeHoldKey, i64>> {
         self.indexes
@@ -1198,6 +1206,10 @@ impl ClassContext {
                 now_ms,
             );
         }
+        let shared_answers = sweep.and_then(|sweep| sweep.shared.clone());
+        let now_ms = shared_answers
+            .as_ref()
+            .map_or(now_ms, |shared| shared.now_ms(now_ms));
         #[cfg(test)]
         CONTEXT_LOADS.with(|loads| loads.set(loads.get() + 1));
         // Expired admission probes and continuation offers read as released
@@ -1269,9 +1281,15 @@ impl ClassContext {
             }
         }
         striatum_core::score_alias::append_alias_rows(&mut facts, &targets);
-        let quota = accounts
-            .and_then(|accounts| accounts.lock().ok().map(|state| state.clone()))
-            .unwrap_or_default();
+        let read_quota = || {
+            accounts
+                .and_then(|accounts| accounts.lock().ok().map(|state| state.clone()))
+                .unwrap_or_default()
+        };
+        let quota = match &shared_answers {
+            Some(shared) => shared.quota(read_quota),
+            None => read_quota(),
+        };
         let vendorless_quota = quota_route::vendorless_quota(&quota, &catalog_snapshot.facts);
         let account_ids = credentials.quota_account_ids(&quota);
         let size_clocks = dry_run::published(store, sweep, now_ms)
@@ -1458,6 +1476,7 @@ impl ClassContext {
             probe_scope,
             probe_owner: None,
             selection_probes: None,
+            shared_answers,
         };
         let recovered: Vec<_> = context
             .rechecks
@@ -2953,25 +2972,31 @@ impl ClassContext {
             .collect()
     }
 
-    fn account_tiers_without_quota(&self, provider: &str, model: &str) -> BTreeSet<Option<String>> {
-        self.allocator_eligible_accounts(provider, model, false, |account| {
-            account.quota.is_none().then(|| {
-                account
-                    .credentials
-                    .iter()
-                    .map(|credential| {
-                        self.credentials
-                            .listed_credentials()
-                            .iter()
-                            .find(|row| row.id == credential.credential_id)
-                            .and_then(|row| row.plan_tier.clone())
-                    })
-                    .collect::<Vec<_>>()
+    pub(super) fn account_tiers_without_quota(
+        &self,
+        provider: &str,
+        model: &str,
+    ) -> BTreeSet<Option<String>> {
+        self.shared_tiers(provider, model, || {
+            self.allocator_eligible_accounts(provider, model, false, |account| {
+                account.quota.is_none().then(|| {
+                    account
+                        .credentials
+                        .iter()
+                        .map(|credential| {
+                            self.credentials
+                                .listed_credentials()
+                                .iter()
+                                .find(|row| row.id == credential.credential_id)
+                                .and_then(|row| row.plan_tier.clone())
+                        })
+                        .collect::<Vec<_>>()
+                })
             })
+            .into_iter()
+            .flatten()
+            .collect()
         })
-        .into_iter()
-        .flatten()
-        .collect()
     }
 
     /// Inspect the requesting payment class with the allocator's own filters.
@@ -3197,7 +3222,8 @@ impl ClassContext {
             if defer_pool_pin && self.targets.contains_key(&fact.provider_id) {
                 continue;
             }
-            if let Some(mark) = self.refusal_mark(fact, priced) {
+            let mark = self.shared_mark(fact, priced, || self.refusal_mark(fact, priced));
+            if let Some(mark) = mark {
                 snapshot
                     .by_capacity
                     .entry(capacity)

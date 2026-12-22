@@ -76,18 +76,23 @@ async fn page(params: &Value, caller: &Caller, deps: &Deps<'_>) -> Result<Value,
     require_local_settings_client(caller)?;
     refuse_unknown_members(params, &["base", "edits", "change"])?;
     let mut draft = requested_draft(params)?.open(deps)?;
+    let _turn = turn().await;
     let state = page_state(deps.broca_credentials).await;
-    let mut shown = Shown::read(&draft, deps, state)?;
+    let accounts = crate::account_selection::Sweep::capture(deps.store)
+        .map_err(store_refusal)?
+        .sharing_answers();
+    let mut shown = Shown::read(&draft, &accounts, deps, state)?;
     if let Some(change) = params.get("change").filter(|change| !change.is_null()) {
         let change = Change::parse(change.clone()).map_err(refused)?;
         draft = draft
             .change(&shown.known.subjects, &change)
             .map_err(refused)?;
-        shown = Shown::read(&draft, deps, state)?;
+        shown = Shown::read(&draft, &accounts, deps, state)?;
     }
+    let shown = Arc::new(shown);
     let jobs = jobs::read(deps).await;
+    let answers = tasks::evaluate(&shown, jobs.as_ref(), caller, deps).await?;
     let view = View::new(&draft, &shown.known.subjects);
-    let answers = tasks::evaluate(&shown, &view, jobs.as_ref(), caller, deps).await?;
     let mut page = Page {
         base: draft.base(),
         edits: draft.edits(),
@@ -99,6 +104,13 @@ async fn page(params: &Value, caller: &Caller, deps: &Deps<'_>) -> Result<Value,
     };
     page.tasks = tasks::rows(&shown, &view, answers);
     serde_json::to_value(page).map_err(store_refusal)
+}
+
+/// Only one evaluation of many tasks runs at a time; the next one waits here.
+/// They use several threads each, and requests for work come first.
+pub(super) async fn turn() -> tokio::sync::MutexGuard<'static, ()> {
+    static TURN: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    TURN.lock().await
 }
 
 /// The person at this computer, through a route that is not an agent's.
@@ -166,7 +178,14 @@ struct Shown {
 }
 
 impl Shown {
-    fn read(draft: &Draft, deps: &Deps<'_>, state: PageState) -> Result<Self, Refusal> {
+    /// `accounts` is the state captured for the request. Pages under different
+    /// settings can start from the same capture; each works on its own copy.
+    fn read(
+        draft: &Draft,
+        accounts: &crate::account_selection::Sweep,
+        deps: &Deps<'_>,
+        state: PageState,
+    ) -> Result<Self, Refusal> {
         let listed = deps
             .broca_credentials
             .lock()
@@ -183,8 +202,7 @@ impl Shown {
             return Err(refusal);
         }
         let config = Arc::clone(draft.config());
-        let accounts =
-            crate::account_selection::Sweep::capture(deps.store).map_err(store_refusal)?;
+        let accounts = accounts.fork();
         let inputs = select::RequestInputs::read_with_config(deps, config.clone(), config.clone())?;
         let registry = super::consumers::effective(&config);
         let tasks = tasks::listed(&registry);

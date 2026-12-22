@@ -123,6 +123,11 @@ impl BrocaCredentials {
         }
     }
 
+    /// Whether nothing changed between two views.
+    pub(crate) fn same_snapshot(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.inner, &other.inner)
+    }
+
     pub(crate) fn restore_catalog_cursor(
         &mut self,
         store: &striatum_store::SqliteRouteStateStore,
