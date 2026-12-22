@@ -497,6 +497,24 @@ pub(crate) fn effective(config: &LiveConfig) -> Arc<Registry> {
         .shared_effective(config)
 }
 
+/// A page compares both settings against the same declarations, even if a
+/// module refreshes its registration midway through the evaluation.
+pub(super) fn declarations() -> Catalog {
+    CATALOG
+        .get_or_init(Default::default)
+        .read()
+        .unwrap()
+        .clone()
+}
+
+impl Catalog {
+    pub(super) fn same_tasks(&self, other: &Self) -> bool {
+        self.modules == other.modules
+            && self.titles == other.titles
+            && self.descriptions == other.descriptions
+    }
+}
+
 pub(crate) fn is_declared_or_builtin(name: &str) -> bool {
     crate::select_policy::Consumer::from_id(name).is_some()
         || crate::config_policy::is_slot(name)

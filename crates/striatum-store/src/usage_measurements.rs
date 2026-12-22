@@ -215,20 +215,7 @@ impl SqliteRouteStateStore {
                     fact.speed_is_fleet_median = true;
                 }
             }
-            let route_key = striatum_core::make_route_key(
-                &fact.provider_id,
-                &fact.model_id,
-                fact.variant.as_deref(),
-            );
-            if let Some(multiplier) = pricing.speed_multiplier(&route_key) {
-                fact.scores.speed *= multiplier;
-                fact.speed_multiplier = Some(multiplier);
-            }
-            // Subscription subsidy is overlaid rather than persisted, so the
-            // objective can price the route at list ÷ multiplier.
-            if let Some(multiplier) = pricing.subscription_multiplier(&route_key) {
-                fact.subscription_multiplier = Some(multiplier);
-            }
+            pricing.overlay_multipliers(&mut fact);
             overlaid.push(fact);
         }
         Ok(overlaid)
@@ -243,6 +230,21 @@ impl SqliteRouteStateStore {
         let facts =
             self.overlay_observed_speed(snapshot.facts.clone(), &snapshot.efforts, now, pricing)?;
         Ok((snapshot, facts))
+    }
+
+    /// Observations for an already captured catalog. Apply the saved or draft
+    /// settings after reading the observations, not before.
+    pub fn observed_catalog_facts(
+        &self,
+        snapshot: &CatalogFactsSnapshot,
+        now: f64,
+    ) -> RouteStateResult<Vec<ModelFact>> {
+        self.overlay_observed_speed(
+            snapshot.facts.clone(),
+            &snapshot.efforts,
+            now,
+            &Default::default(),
+        )
     }
 
     /// Fetch each effective catalog route through its own bounded index seek while

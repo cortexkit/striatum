@@ -88,12 +88,19 @@ async fn settings_page_timing() {
         let cold = Instant::now();
         let saved = call(&route, json!({})).await;
         let cold = cold.elapsed().as_secs_f64() * 1000.0;
-        let edits =
-            json!({"base": saved["base"], "edits": [set_edit("/quality_at_100", json!(1900))]});
-        for (label, params) in [("as saved", json!({})), ("draft", edits)] {
+        let click = json!({"base": saved["base"], "edits": [],
+            "change": {"kind": "quality_scale", "top_score": 1900}});
+        for (label, params, keep) in [
+            ("as saved", json!({}), true),
+            ("click on open page", click.clone(), true),
+            ("click without capture", click, false),
+        ] {
             let mut walls = Vec::new();
             let mut bytes = 0;
             for _ in 0..9 {
+                if !keep {
+                    capture::clear();
+                }
                 let start = Instant::now();
                 let (ty, body) = route.call_raw(OP, &params).await;
                 walls.push(start.elapsed().as_secs_f64() * 1000.0);
@@ -188,7 +195,7 @@ async fn stages(harness: &Arc<Harness>, route: &Route) {
     lap("cells of the models");
     let plans = plans::rows(&shown, &view, &deps);
     lap("plans and accounts");
-    let tasks = tasks::rows(&shown, &view, answers);
+    let tasks = tasks::rows(&shown, &view, &answers);
     lap("task rows");
     let sizes = [
         ("models", serde_json::to_vec(&models).unwrap().len()),

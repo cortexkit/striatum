@@ -531,6 +531,13 @@ pub(crate) struct PageCatalog {
 /// The catalog as the settings page's operations report it. It waits for Model
 /// Catalog no longer than [`check`] does.
 pub(crate) async fn page_catalog(credentials: &SharedBrocaCredentials) -> PageCatalog {
+    page_catalog_with(credentials, |_| ()).await.0
+}
+
+pub(crate) async fn page_catalog_with<T>(
+    credentials: &SharedBrocaCredentials,
+    snapshot: impl FnOnce(&BrocaCredentials) -> T,
+) -> (PageCatalog, T) {
     let (verdict, guard) = judge(credentials).await;
     let state = match verdict {
         Err(Refused::Withdrawn | Refused::Unknown) => PageState::Withdrawn,
@@ -542,13 +549,14 @@ pub(crate) async fn page_catalog(credentials: &SharedBrocaCredentials) -> PageCa
         }
         Ok(()) => PageState::Ready,
     };
-    PageCatalog {
+    let catalog = PageCatalog {
         state,
         id: guard.loaded_catalog_trust().flatten(),
         version: guard
             .loaded_catalog_version()
             .map(|version| version.to_string()),
-    }
+    };
+    (catalog, snapshot(&guard))
 }
 
 /// The ids stay readable after another holder panicked, and each operation

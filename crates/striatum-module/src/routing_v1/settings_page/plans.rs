@@ -41,6 +41,7 @@ struct AccountOrder {
 }
 
 pub(super) fn rows(shown: &Shown, view: &View<'_>, deps: &Deps<'_>) -> Vec<Row> {
+    let quota = Arc::new(std::sync::Mutex::new(shown.known.classes.quota.clone()));
     shown
         .known
         .plans
@@ -50,7 +51,7 @@ pub(super) fn rows(shown: &Shown, view: &View<'_>, deps: &Deps<'_>) -> Vec<Row> 
             let order = view.account_order(id);
             Row {
                 billing: plan.billing,
-                accounts: accounts(id, plan, shown, deps),
+                accounts: accounts(id, plan, shown, deps, &quota),
                 keep_free_percent: view.keep_free(id),
                 strategy: view.strategy(Some(id)),
                 account_order: AccountOrder {
@@ -70,12 +71,18 @@ pub(super) fn rows(shown: &Shown, view: &View<'_>, deps: &Deps<'_>) -> Vec<Row> 
         .collect()
 }
 
-fn accounts(plan_id: &str, plan: &Plan, shown: &Shown, deps: &Deps<'_>) -> Vec<AccountRow> {
+fn accounts(
+    plan_id: &str,
+    plan: &Plan,
+    shown: &Shown,
+    deps: &Deps<'_>,
+    quota: &crate::account_quota::SharedAccountQuota,
+) -> Vec<AccountRow> {
     let usable = usable(plan_id, plan, shown);
     plan.accounts
         .iter()
         .map(|account| {
-            let usage = Usage::read(plan_id, account, shown, deps);
+            let usage = Usage::read(plan_id, account, shown, deps, quota);
             let state = if let Some(condition) = &account.condition {
                 condition.clone()
             } else if usable.contains(&account.id) {
@@ -141,11 +148,17 @@ struct Usage {
 impl Usage {
     /// The account's windows as `route.account_status` reports them. A reading
     /// that is missing, stale or malformed there is not known here.
-    fn read(plan_id: &str, account: &Account, shown: &Shown, deps: &Deps<'_>) -> Self {
+    fn read(
+        plan_id: &str,
+        account: &Account,
+        shown: &Shown,
+        deps: &Deps<'_>,
+        quota: &crate::account_quota::SharedAccountQuota,
+    ) -> Self {
         let policy = shown.config.allocator_policy(plan_id);
         let ctx = Ctx {
             store: deps.store.as_ref(),
-            accounts: crate::ACCOUNT_QUOTA.get(),
+            accounts: Some(quota),
             flags: shown.config.account_flags(),
             policy: &policy,
             now_ms: shown.known.classes.now_ms,

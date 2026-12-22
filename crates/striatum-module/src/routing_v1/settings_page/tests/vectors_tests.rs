@@ -1,0 +1,315 @@
+//! Record the actual frames consumed by the desktop settings page.
+
+use super::draft_effects_tests::*;
+use super::*;
+use sha2::{Digest, Sha256};
+use std::path::Path;
+
+async fn sample(
+    cases: &mut BTreeMap<String, Value>,
+    name: &str,
+    route: &Route,
+    method: &str,
+    params: Value,
+    error: Option<&str>,
+) -> Value {
+    let (frame, reply) = route.call(method, &params).await;
+    if let Some(code) = error {
+        assert_eq!(frame, FrameType::Error, "{name}: {reply}");
+        assert_eq!(reply["code"], code, "{name}: {reply}");
+    } else {
+        assert_eq!(frame, FrameType::Response, "{name}: {reply}");
+    }
+    assert!(
+        serde_json::to_string_pretty(&reply).unwrap().len() < 60_000,
+        "{name} outgrew the sample fixture"
+    );
+    cases.insert(
+        name.to_owned(),
+        json!({
+            "request": {"method": method, "params": params}, "reply": reply
+        }),
+    );
+    reply["result"].clone()
+}
+
+#[tokio::test]
+async fn settings_page_frames_match_the_desktop_samples() {
+    let _clock = crate::InjectedClock::set(NOW);
+    let mut pages = BTreeMap::new();
+    let mut errors = BTreeMap::new();
+    let mut simulations = BTreeMap::new();
+    const SIM: &str = "route.settings_simulate";
+
+    let (harness, route) = example(false, false).await;
+    // Keep the sample generation independent of other harnesses in this test.
+    let path = harness.config_path_for_test();
+    let text = std::fs::read_to_string(&path).unwrap();
+    crate::settings_page::hold(&path, MODULE, &view(17, Some(&text), None));
+    let saved = sample(&mut pages, "as-saved", &route, OP, json!({}), None).await;
+    assert_eq!(
+        find(&saved["plans"], COVERED)["paid_automatic"],
+        Value::Null
+    );
+    assert_eq!(task(&saved, ORDER)["choice"]["value"], "order");
+    assert_eq!(task(&saved, "prefrontal.mason.review")["jobs"]["total"], 0);
+    assert!(task(&saved, PANEL)["panels"].is_array());
+
+    let no_jobs = sample(
+        &mut pages,
+        "no-jobs",
+        &route,
+        OP,
+        click(
+            &saved,
+            json!({
+                "kind":"rule", "task":"prefrontal.mason.review", "target":SOL, "state":"never"
+            }),
+        ),
+        None,
+    )
+    .await;
+    assert_eq!(task(&no_jobs, "prefrontal.mason.review")["mix"], json!([]));
+    let rule = sample(
+        &mut pages,
+        "rule-change",
+        &route,
+        OP,
+        click(
+            &saved,
+            json!({
+                "kind":"rule", "task":"head", "target":SOL, "state":"never"
+            }),
+        ),
+        None,
+    )
+    .await;
+    assert_eq!(rule["changes"]["chat"]["removed"], json!([SOL]));
+    let one = sample(
+        &mut pages,
+        "one-account-left",
+        &route,
+        OP,
+        click(&saved, block(COMPASS)),
+        None,
+    )
+    .await;
+    assert!(
+        notice(&one, "one_account_left").is_some_and(|warning| warning["suggestion"].is_object()),
+        "{}",
+        one["notices"]
+    );
+    let covered_off = super::call(
+        &route,
+        click(
+            &saved,
+            json!({
+                "kind": "rule", "task": MASON, "target": {"plan": COVERED}, "state": "never"
+            }),
+        ),
+    )
+    .await;
+    let nothing = sample(
+        &mut pages,
+        "no-model-left",
+        &route,
+        OP,
+        click(&covered_off, block(SOL)),
+        None,
+    )
+    .await;
+    assert!(notice(&nothing, "no_model_left").is_some());
+    let quick = sample(
+        &mut pages,
+        "quick-setup",
+        &route,
+        OP,
+        click(
+            &saved,
+            json!({
+                "kind":"quick_setup", "plans": {OPENAI: false}, "level": "balanced"
+            }),
+        ),
+        None,
+    )
+    .await;
+    assert!(
+        quick["changes"]["warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|w| w["code"] == "order_changed"),
+        "{}",
+        quick["changes"]
+    );
+    let paid = sample(
+        &mut pages,
+        "uses-paid-key",
+        &route,
+        OP,
+        click(
+            &saved,
+            json!({
+                "kind":"paid_automatic", "plan":METERED, "on": true
+            }),
+        ),
+        None,
+    )
+    .await;
+    assert!(
+        paid["changes"]["warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|w| w["code"] == "uses_paid_key"),
+        "{}",
+        paid["changes"]
+    );
+
+    let params = |page: &Value, task, iq, eq| json!({"base": page["base"], "edits": page["edits"], "task": task, "iq": iq, "eq": eq});
+    let normal = sample(
+        &mut simulations,
+        "normal",
+        &route,
+        SIM,
+        params(&saved, MASON, 45, 20),
+        None,
+    )
+    .await;
+    let plan = normal["pick"]["plan"].as_str().expect("normal pick");
+    let mut without = params(&saved, MASON, 45, 20);
+    without["out_of_quota"] = json!([plan]);
+    let other = sample(
+        &mut simulations,
+        "without-one-plan",
+        &route,
+        SIM,
+        without,
+        None,
+    )
+    .await;
+    assert_ne!(other["pick"]["plan"], normal["pick"]["plan"]);
+    let mut without = params(&saved, MASON, 100, 20);
+    without["out_of_quota"] = json!([OPENAI, COVERED]);
+    let no_pick = sample(&mut simulations, "no-pick", &route, SIM, without, None).await;
+    assert!(no_pick["pick"].is_null());
+    sample(
+        &mut simulations,
+        "order",
+        &route,
+        SIM,
+        params(&saved, ORDER, 60, 20),
+        None,
+    )
+    .await;
+    let mut panel = params(&saved, PANEL, 60, 20);
+    panel["class"] = json!("audit");
+    sample(&mut simulations, "panel", &route, SIM, panel, None).await;
+
+    for (name, request) in [
+        (
+            "settings_changed",
+            json!({"base": {"generation": 16, "digest": saved["base"]["digest"]}, "edits": []}),
+        ),
+        ("invalid_change", click(&saved, block("example-ai/unknown"))),
+        (
+            "invalid_edits",
+            json!({"base": saved["base"], "edits": [{"module_id": "other", "layer": "user", "path": "/quality_at_100", "set": 1700}]}),
+        ),
+    ] {
+        sample(&mut errors, name, &route, OP, request, Some(name)).await;
+    }
+
+    exhaust(&harness, OPENAI, NOW as i64);
+    exhaust(&harness, COVERED, NOW as i64);
+    exhaust(&harness, METERED, NOW as i64);
+    let quota = sample(&mut pages, "out-of-quota", &route, OP, json!({}), None).await;
+    assert_eq!(
+        notice(&quota, "no_model_left").unwrap()["reason"],
+        "out_of_quota"
+    );
+    harness
+        .credentials()
+        .lock()
+        .unwrap()
+        .catalog_trust
+        .restore(true);
+    let withdrawn = sample(&mut pages, "withdrawn", &route, OP, json!({}), None).await;
+    assert_eq!(withdrawn["catalog"]["state"], "withdrawn");
+    let withdrawn_draft = sample(
+        &mut pages,
+        "withdrawn-draft",
+        &route,
+        OP,
+        click(&withdrawn, block(SOL)),
+        None,
+    )
+    .await;
+    assert_eq!(withdrawn_draft["changes"]["complete"], false);
+    sample(
+        &mut simulations,
+        "withdrawn",
+        &route,
+        SIM,
+        params(&withdrawn, MASON, 60, 20),
+        None,
+    )
+    .await;
+
+    let (locked, _) = example(false, false).await;
+    locked.edit_config(|config| config["providers"][OPENAI]["keep_free_percent"] = json!(25));
+    let path = locked.config_path_for_test();
+    let mut user: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    let providers = user.as_object_mut().unwrap().remove("providers").unwrap();
+    let fleet = json!({"providers": providers});
+    crate::settings_page::hold(
+        &path,
+        MODULE,
+        &view(18, Some(&user.to_string()), Some(&fleet)),
+    );
+    let route = direct(&locked).await;
+    let locked = sample(&mut pages, "locked", &route, OP, json!({}), None).await;
+    assert_eq!(
+        find(&locked["plans"], OPENAI)["keep_free_percent"]["locked"],
+        "set_for_all_computers"
+    );
+    let cold = Harness::new("settings-sample-not-ready");
+    sample(
+        &mut errors,
+        "routing_not_ready",
+        &direct(&cold).await,
+        OP,
+        json!({}),
+        Some("routing_not_ready"),
+    )
+    .await;
+
+    let directory =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../test-vectors/route-settings-page-v1");
+    let update = std::env::var_os("UPDATE_ROUTE_SETTINGS_PAGE_VECTORS").is_some();
+    let readme = std::fs::read(directory.join("README.md")).unwrap();
+    let mut sums = format!("{:x}  README.md\n", Sha256::digest(readme));
+    for (name, samples) in [
+        ("page.json", pages),
+        ("refusals.json", errors),
+        ("simulate.json", simulations),
+    ] {
+        let bytes = serde_json::to_string_pretty(&samples).unwrap() + "\n";
+        record(&directory.join(name), &bytes, update);
+        sums.push_str(&format!("{:x}  {name}\n", Sha256::digest(bytes)));
+    }
+    record(&directory.join("SHA256SUMS"), &sums, update);
+}
+
+fn record(path: &Path, expected: &str, update: bool) {
+    if update {
+        std::fs::write(path, expected).unwrap();
+    } else {
+        assert_eq!(
+            std::fs::read_to_string(path).unwrap_or_default(),
+            expected,
+            "{} changed; see the fixture README",
+            path.display()
+        );
+    }
+}

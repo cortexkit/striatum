@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use serde::Serialize;
-use serde_json::Value;
+use serde_json::{json, Value};
 
 use super::draft::{difference, is_page_field, keys, path, Draft};
 use super::quick_setup::plan_of;
@@ -15,8 +15,10 @@ use super::{below, Names, Subjects, View};
 pub(crate) struct Changes {
     /// Every cell whose state differs, whichever edit caused it.
     pub rules: Vec<RuleEffect>,
+    pub settings: Vec<Value>,
     /// Settings the page doesn't show itself.
     pub other: Vec<OtherEffect>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<Warning>,
 }
 
@@ -46,6 +48,12 @@ pub(crate) enum Warning {
     RuleSplit { target: Target, task: String },
     /// Models left this task's order because their plan was switched off.
     OrderChanged { task: String },
+    UsesPaidKey {
+        task: String,
+        plan: String,
+        jobs: u64,
+        percent: f64,
+    },
 }
 
 impl Draft {
@@ -57,10 +65,121 @@ impl Draft {
         warnings.extend(splits(&saved, self));
         Changes {
             rules: rules(&saved, self, subjects, &names),
+            settings: settings(&saved, self, subjects, &names),
             other: other(&saved, self),
             warnings,
         }
     }
+}
+
+fn settings(saved: &Draft, draft: &Draft, subjects: &Subjects, names: &Names) -> Vec<Value> {
+    let (a, b) = (View::new(saved, subjects), View::new(draft, subjects));
+    let mut effects = Vec::new();
+    let mut record = |kind, subject: Value, before: Value, after: Value| {
+        if before != after {
+            let mut effect = subject
+                .as_object()
+                .expect("effect identifiers are members")
+                .clone();
+            effect.extend([
+                ("kind".into(), json!(kind)),
+                ("before".into(), before),
+                ("after".into(), after),
+            ]);
+            effects.push(Value::Object(effect));
+        }
+    };
+    record(
+        "quality_scale",
+        json!({}),
+        json!(a.quality_scale().value),
+        json!(b.quality_scale().value),
+    );
+    record(
+        "strategy",
+        json!({"plan": null}),
+        json!(a.strategy(None).value),
+        json!(b.strategy(None).value),
+    );
+    let mut classes = BTreeMap::new();
+    for task in names
+        .tasks
+        .iter()
+        .filter(|task| task.as_str() != super::HEAD)
+    {
+        let subject = json!({"task": task});
+        record(
+            "task_choice",
+            subject.clone(),
+            json!(a.choice(task).value),
+            json!(b.choice(task).value),
+        );
+        record(
+            "task_order",
+            subject.clone(),
+            json!(a.order(task).value),
+            json!(b.order(task).value),
+        );
+        record(
+            "below_bar",
+            subject.clone(),
+            json!(a.below_bar(task).value),
+            json!(b.below_bar(task).value),
+        );
+        record(
+            "speed",
+            subject,
+            json!(a.speed(task).value),
+            json!(b.speed(task).value),
+        );
+        for (_, class) in super::panel_classes(task) {
+            classes
+                .entry((task, class))
+                .or_insert_with(|| (a.panel_seats(class), b.panel_seats(class)));
+        }
+    }
+    for ((task, class), (before, after)) in classes {
+        record(
+            "panel_seats",
+            json!({"task": task, "class": class}),
+            json!(before.map(|s| s.value)),
+            json!(after.map(|s| s.value)),
+        );
+    }
+    let plans: BTreeSet<_> = subjects
+        .plans
+        .keys()
+        .chain(saved.config().provider_keys())
+        .chain(draft.config().provider_keys())
+        .collect();
+    for plan in plans {
+        let subject = json!({"plan": plan});
+        record(
+            "keep_free",
+            subject.clone(),
+            json!(a.keep_free(plan).value),
+            json!(b.keep_free(plan).value),
+        );
+        record(
+            "strategy",
+            subject.clone(),
+            json!(a.strategy(Some(plan)).value),
+            json!(b.strategy(Some(plan)).value),
+        );
+        record(
+            "account_order",
+            subject.clone(),
+            json!(a.account_order(plan).value),
+            json!(b.account_order(plan).value),
+        );
+        record(
+            "paid_automatic",
+            subject,
+            json!(a.paid_automatic(plan).map(|s| s.value)),
+            json!(b.paid_automatic(plan).map(|s| s.value)),
+        );
+    }
+    effects
 }
 
 fn rules(saved: &Draft, draft: &Draft, subjects: &Subjects, names: &Names) -> Vec<RuleEffect> {

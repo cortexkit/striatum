@@ -18,7 +18,9 @@ const OP: &str = "route.settings_page";
 const PAID: &str = "example-provider";
 const PLAN: &str = "example-subscription";
 
+mod draft_effects_tests;
 mod timing_tests;
+mod vectors_tests;
 
 /// Deliver the harness's settings as the daemon does, so a draft can start
 /// from them.
@@ -285,9 +287,9 @@ async fn a_page_as_saved_names_its_facts_and_writes_nothing() {
         page["catalog"],
         json!({"state": "ready", "id": "example-catalog", "version": "1040"})
     );
-    for later in ["changes", "notices", "quick_setup"] {
-        assert!(page.get(later).is_none(), "{later}");
-    }
+    assert!(page.get("changes").is_none());
+    assert!(page["notices"].is_array());
+    assert!(page["quick_setup"].is_object());
     let model = find(&page["models"], "example-subscription/model-c");
     assert_eq!(model["name"], "Example model-c");
     assert_eq!(model["plan"], PLAN);
@@ -478,6 +480,24 @@ async fn unreadable_counts_are_null_and_picks_are_still_served() {
         assert_eq!(task[member], Value::Null, "{member}");
     }
     assert!(!task["ranges"].as_array().unwrap().is_empty());
+    let draft = call(
+        &direct(&harness).await,
+        json!({
+            "base": page["base"], "edits": [set_edit("/quality_at_100", json!(1250))]
+        }),
+    )
+    .await;
+    assert_eq!(draft["changes"]["complete"], false);
+    assert_eq!(
+        draft["changes"]["unknown"],
+        json!(["job_counts_unavailable"])
+    );
+    assert_eq!(
+        draft["changes"]["settings"],
+        json!([
+            {"kind": "quality_scale", "before": null, "after": 1250.0}
+        ])
+    );
 }
 
 #[tokio::test]
@@ -903,7 +923,10 @@ async fn panels_seat_the_models_route_what_if_seats() {
 
 #[tokio::test]
 async fn a_draft_shows_the_picks_its_settings_would_give() {
-    let (harness, owner) = opened(|_| {}).await;
+    let (harness, owner) = opened(|config| {
+        config["consumers"]["prefrontal.athena"] = owned();
+    })
+    .await;
     for iq in [15, 70, 95] {
         select(&owner, iq, 30, json!({})).await;
     }
@@ -931,11 +954,40 @@ async fn a_draft_shows_the_picks_its_settings_would_give() {
     );
     let shown = by_difficulty(&task(&draft, SUMMARY)["ranges"]);
     assert_ne!(shown, by_difficulty(&task(&saved, SUMMARY)["ranges"]));
+    let before = find(&draft["changes"]["tasks"], SUMMARY);
+    for member in ["mix", "refused", "ranges"] {
+        assert_eq!(
+            before["before"][member],
+            task(&saved, SUMMARY)[member],
+            "{member}"
+        );
+        assert_eq!(
+            before["after"][member],
+            task(&draft, SUMMARY)[member],
+            "{member}"
+        );
+    }
 
-    // Save the same edits and ask route.what_if.
+    // Apply the returned edit pointers to the user file, as config.plan does.
+    let mut text = std::fs::read_to_string(harness.config_path_for_test()).unwrap();
+    for edit in serde_json::from_value::<Vec<Edit>>(draft["edits"].clone()).unwrap() {
+        let keys: Vec<String> = edit
+            .path
+            .strip_prefix('/')
+            .unwrap()
+            .split('/')
+            .map(|part| part.replace("~1", "/").replace("~0", "~"))
+            .collect();
+        let keys: Vec<&str> = keys.iter().map(String::as_str).collect();
+        match edit.set {
+            Some(value) => subc_jsonc::set_member(&mut text, &keys, &value).unwrap(),
+            None => {
+                subc_jsonc::remove_member(&mut text, &keys).unwrap();
+            }
+        }
+    }
     settings(&harness, |config| {
-        config["quality_at_100"] = json!(strongest - 300.0);
-        config["models"][picked.as_str().unwrap()]["not_for"] = json!([SUMMARY]);
+        *config = serde_json::from_str(&text).unwrap()
     });
     let after = page(&harness).await;
     let typical = task(&draft, SUMMARY)["typical_eq"].as_u64().unwrap();
@@ -963,7 +1015,7 @@ async fn evaluated(
         .collect();
     let models = models::rows(&shown, &view, &answers);
     found.push(serde_json::to_string(&models).unwrap());
-    found.push(serde_json::to_string(&tasks::rows(&shown, &view, answers)).unwrap());
+    found.push(serde_json::to_string(&tasks::rows(&shown, &view, &answers)).unwrap());
     found
 }
 

@@ -12,7 +12,7 @@ use cortexkit_role_routing::errors::Refusal;
 use serde::Serialize;
 use serde_json::json;
 use striatum_core::billing::RouteBilling;
-use striatum_core::route_preview::PreviewCost;
+use striatum_core::route_preview::{FixedEqReach, PreviewCost};
 use striatum_core::routing_config::{QualityScale, TopRoutableScores};
 
 use super::{select, store_refusal, Caller, Deps};
@@ -159,6 +159,7 @@ pub(in crate::routing_v1) struct Candidate {
     /// The highest demand it is good enough for on [`TaskPreview::quality`]'s
     /// scale. `None` without a score.
     pub reach: Option<Reach>,
+    pub(crate) fixed_eq: Option<FixedEqReach>,
     pub readiness: Readiness,
     pub billing: RouteBilling,
     /// Its cost for the requested demand. `None` when the price is unknown.
@@ -178,6 +179,7 @@ pub(in crate::routing_v1) struct LadderEntry {
     /// scale can differ from the one of the candidates.
     pub reach: Option<Reach>,
     pub fit: Option<Fit>,
+    pub(crate) fixed_eq: Option<(FixedEqReach, RouteBilling)>,
 }
 
 #[derive(Debug, Default)]
@@ -225,6 +227,16 @@ pub(in crate::routing_v1) async fn preview(
     deps: &Deps<'_>,
     profile_lookup: &select::ProfileLookup,
 ) -> Result<TaskPreview, Refusal> {
+    preview_with_reach(request, caller, deps, profile_lookup, None).await
+}
+
+pub(in crate::routing_v1) async fn preview_with_reach(
+    request: TaskRequest<'_>,
+    caller: &Caller,
+    deps: &Deps<'_>,
+    profile_lookup: &select::ProfileLookup,
+    typical_eq: Option<u8>,
+) -> Result<TaskPreview, Refusal> {
     for point in request.points.iter().chain(&request.cost_at) {
         for (field, value) in [("iq", Some(point.iq)), ("eq", point.eq)] {
             if value.is_some_and(|value| !(0.0..=100.0).contains(&value)) {
@@ -235,7 +247,7 @@ pub(in crate::routing_v1) async fn preview(
             }
         }
     }
-    if !super::consumers::effective(&request.operator).knows(request.consumer) {
+    if !request.inputs.consumers().knows(request.consumer) {
         return Err(Refusal::invalid_request(
             "consumer",
             "consumer is not registered",
@@ -248,7 +260,7 @@ pub(in crate::routing_v1) async fn preview(
         request.inputs,
         deps,
     )?;
-    let query = select::preview::TaskQuery::new(request.points, request.cost_at);
+    let query = select::preview::TaskQuery::new(request.points, request.cost_at, typical_eq);
     let view = select::Evaluation {
         live_config: request.live.clone(),
         operator_config: request.operator.clone(),

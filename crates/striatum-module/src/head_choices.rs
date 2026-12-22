@@ -279,6 +279,94 @@ pub(crate) fn choices_for_harness_with_effort_detail(
         );
     };
     let reasoning = serving_catalog.reasoning.as_deref().ok_or_else(not_ready)?;
+    let models = picker_models(
+        &facts,
+        &aliases,
+        reasoning,
+        &efforts,
+        &registry,
+        runner,
+        credentials,
+        config,
+        module,
+        now_ms,
+        effort_detail,
+    );
+    Ok(json!({"catalog_version": catalog_version, "runner_module": module, "models": models}))
+}
+
+/// With no runner chosen in the settings UI, a model leaves chat only when
+/// none of its enrolled session runners would list it.
+pub(crate) fn page_models(
+    serving_catalog: &striatum_store::CatalogFactsSnapshot,
+    config: &config_overrides::LiveConfig,
+    credentials: &BrocaCredentials,
+    now_ms: u64,
+) -> std::collections::BTreeSet<String> {
+    let Some(reasoning) = serving_catalog.reasoning.as_deref() else {
+        return Default::default();
+    };
+    let efforts = routing_v1::effort_preview::Efforts {
+        models: serving_catalog.efforts.clone(),
+        workloads: Default::default(),
+    };
+    let (mut facts, aliases) = picker_facts(&serving_catalog.facts, credentials);
+    facts.retain(|fact| fact.mode_of.is_none());
+    config.apply(&mut facts);
+    let registry = routing_v1::runners::Registry::build_for_selection(
+        config,
+        credentials,
+        &facts,
+        now_ms,
+        None,
+    );
+    let mut models = std::collections::BTreeSet::new();
+    // No known session runner means there are no chat choices to compare.
+    // It does not make the work and settings effects incomplete.
+    for policy in registry.policies() {
+        let Some(runner) = registry
+            .get(&policy.module)
+            .filter(|runner| runner.starts_sessions)
+        else {
+            continue;
+        };
+        for model in picker_models(
+            &facts,
+            &aliases,
+            reasoning,
+            &efforts,
+            &registry,
+            runner,
+            credentials,
+            config,
+            &policy.module,
+            now_ms,
+            false,
+        ) {
+            if let (Some(provider), Some(model)) =
+                (model["provider"].as_str(), model["model"].as_str())
+            {
+                models.insert(format!("{provider}/{model}"));
+            }
+        }
+    }
+    models
+}
+
+#[allow(clippy::too_many_arguments)]
+fn picker_models(
+    facts: &[ModelFact],
+    aliases: &std::collections::BTreeMap<String, String>,
+    reasoning: &striatum_store::ReasoningCatalog,
+    efforts: &routing_v1::effort_preview::Efforts,
+    registry: &routing_v1::runners::Registry,
+    runner: &routing_v1::runners::EffectiveRunner,
+    credentials: &BrocaCredentials,
+    config: &config_overrides::LiveConfig,
+    module: &str,
+    now_ms: u64,
+    effort_detail: bool,
+) -> Vec<serde_json::Value> {
     let accounts = PickerAccounts {
         credentials,
         config,
@@ -399,7 +487,7 @@ pub(crate) fn choices_for_harness_with_effort_detail(
         }
         models.push(choice);
     }
-    Ok(json!({"catalog_version": catalog_version, "runner_module": module, "models": models}))
+    models
 }
 
 pub(super) async fn serve(

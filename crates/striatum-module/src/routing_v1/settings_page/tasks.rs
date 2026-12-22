@@ -7,7 +7,7 @@ use super::jobs::{median_eq, Demand, Jobs};
 use super::*;
 use crate::config_policy::consumer_matches;
 use crate::routing_v1::task_preview::{
-    preview, DemandPoint, PointOutcome, Readiness, TaskPreview, TaskRequest,
+    preview_with_reach, DemandPoint, PointOutcome, Readiness, TaskPreview, TaskRequest,
 };
 use crate::routing_v1::{classifier, consumers, panels};
 use crate::settings_page::{panel_classes, HEAD};
@@ -93,9 +93,9 @@ pub(super) fn nearest<'t>(tasks: &'t [Task], name: &str) -> Option<&'t Task> {
 /// What routing says about one task.
 #[derive(Default)]
 pub(super) struct Answer {
-    typical_eq: u8,
+    pub typical_eq: u8,
     /// `None` when the counts can't be read, or don't apply to the task.
-    demands: Option<Vec<Demand>>,
+    pub demands: Option<Vec<Demand>>,
     days: u32,
     /// `None` while the catalog can't be used, and for tasks without picks. Its
     /// points are the 101 difficulties at `typical_eq`, then `demands`.
@@ -106,16 +106,16 @@ pub(super) struct Answer {
 
 pub(super) type Answers = BTreeMap<String, Answer>;
 
-const DIFFICULTIES: usize = 101;
+pub(super) const DIFFICULTIES: usize = 101;
 
 /// The most threads one page uses. Live requests come first, so it also never
 /// takes more than half of the processors.
-const MOST_THREADS: usize = 4;
+const MOST_THREADS: usize = 6;
 
 /// One piece of work for a thread: a task's picks, or one of its panels.
 #[derive(Clone, Copy)]
 enum Part {
-    Picks { task: usize },
+    Picks { task: usize, notice_eq: Option<u8> },
     Panel { task: usize, class: &'static str },
 }
 
@@ -158,7 +158,16 @@ pub(super) async fn evaluate(
                 Kind::Panel => Vec::new(),
                 Kind::Chat | Kind::Decision => continue,
             };
-            parts.push((Part::Picks { task: at }, points));
+            let notice_eq = (task.is_work()
+                && !answers[at].demands.as_ref().is_some_and(Vec::is_empty))
+            .then_some(answers[at].typical_eq);
+            parts.push((
+                Part::Picks {
+                    task: at,
+                    notice_eq,
+                },
+                points,
+            ));
             for (_, class) in panel_classes(&task.id) {
                 parts.push((Part::Panel { task: at, class }, Vec::new()));
             }
@@ -174,6 +183,43 @@ pub(super) async fn evaluate(
     }
     let ids = shown.tasks.iter().map(|task| task.id.clone());
     Ok(ids.zip(answers).collect())
+}
+
+/// A quick setup level is a share of the strongest automatic score after any
+/// plans are switched. The prepared previews know the scores without replaying jobs.
+pub(super) async fn strongest(
+    shown: &Arc<Shown>,
+    view: &View<'_>,
+    caller: &Caller,
+    deps: &Deps<'_>,
+) -> Result<Option<f64>, Refusal> {
+    if !shown.ready() {
+        return Ok(None);
+    }
+    let parts = shown
+        .tasks
+        .iter()
+        .enumerate()
+        .filter(|(_, task)| task.is_work() && view.choice(&task.id).value == Choice::Automatic)
+        .map(|(task, _)| {
+            (
+                Part::Picks {
+                    task,
+                    notice_eq: None,
+                },
+                Vec::new(),
+            )
+        })
+        .collect();
+    Ok(run(shown, parts, caller, deps)
+        .await?
+        .into_iter()
+        .filter_map(|(_, done)| match done {
+            Done::Picks(preview) => preview.quality.map(|quality| quality.strongest.elo),
+            Done::Panel(..) => None,
+        })
+        .filter(|score| *score > 0.0)
+        .max_by(f64::total_cmp))
 }
 
 fn points(answer: &Answer) -> Vec<DemandPoint> {
@@ -289,8 +335,12 @@ async fn answer(
     caller: &Caller,
     deps: &Deps<'_>,
 ) -> Result<(usize, Done), Refusal> {
+    let snapshot = shown.profiles.clone();
+    let profiles = move |task: &str, iq, facts: &[striatum_core::ModelFact]| {
+        select::profiles_from(&snapshot, task, iq, facts)
+    };
     match part {
-        Part::Picks { task } => {
+        Part::Picks { task, notice_eq } => {
             let request = TaskRequest {
                 consumer: &shown.tasks[task].id,
                 live: shown.config.clone(),
@@ -302,11 +352,11 @@ async fn answer(
                 out_of_quota: &BTreeSet::new(),
                 cost_at: None,
             };
-            let preview = preview(request, caller, deps, &select::live_profile_lookup).await?;
+            let preview = preview_with_reach(request, caller, deps, &profiles, notice_eq).await?;
             Ok((task, Done::Picks(preview)))
         }
         Part::Panel { task, class } => {
-            let seated = seated(&shown.tasks[task].id, class, shown, caller, deps).await;
+            let seated = seated(&shown.tasks[task].id, class, shown, caller, deps, &profiles).await;
             Ok((task, Done::Panel(class, seated)))
         }
     }
@@ -320,14 +370,14 @@ struct Panel {
     seated: Seated,
 }
 
-#[derive(Default, Serialize)]
+#[derive(Clone, Default, Serialize)]
 struct Seated {
     seats: Vec<Seat>,
     /// Why fewer models than wanted get a seat.
     missing: Option<String>,
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 struct Seat {
     model: String,
     variant: Option<String>,
@@ -340,6 +390,7 @@ async fn seated(
     shown: &Shown,
     caller: &Caller,
     deps: &Deps<'_>,
+    profiles: &select::ProfileLookup,
 ) -> Seated {
     // The dry run repairs the accounts it reads. Its own copy keeps the panels
     // from depending on the order in which the threads finish.
@@ -354,7 +405,7 @@ async fn seated(
             operator_config: shown.config.clone(),
             accounts: &accounts,
             inputs: &shown.inputs,
-            profile_lookup: &select::live_profile_lookup,
+            profile_lookup: profiles,
         };
         panels::evaluate_panel(&request, policy, caller, deps, &dry).await
     }
@@ -386,7 +437,7 @@ async fn seated(
 /// Every panel class of a task, or nothing for a task without panels.
 fn panels(
     task: &Task,
-    seated: &mut BTreeMap<&'static str, Seated>,
+    seated: &BTreeMap<&'static str, Seated>,
     shown: &Shown,
     view: &View<'_>,
 ) -> Option<Vec<Panel>> {
@@ -397,7 +448,7 @@ fn panels(
                 Some(Panel {
                     class,
                     wanted: view.panel_seats(class)?,
-                    seated: seated.remove(class).unwrap_or_else(|| Seated {
+                    seated: seated.get(class).cloned().unwrap_or_else(|| Seated {
                         seats: Vec::new(),
                         missing: shown.unavailable().map(str::to_owned),
                     }),
@@ -409,7 +460,7 @@ fn panels(
 
 #[derive(Serialize)]
 pub(super) struct Row {
-    id: String,
+    pub id: String,
     title: Option<String>,
     description: Option<String>,
     module: Option<String>,
@@ -424,7 +475,44 @@ pub(super) struct Row {
     below_bar: Option<Setting<crate::config_policy::BelowBarPolicy>>,
     speed: Option<Setting<crate::tier_settings::Tier>>,
     panels: Option<Vec<Panel>>,
-    children: Vec<Row>,
+    pub children: Vec<Row>,
+}
+
+impl Row {
+    pub fn picks(&self) -> impl Serialize + '_ {
+        #[derive(Serialize)]
+        struct Picks<'a> {
+            mix: &'a Option<Vec<Share>>,
+            refused: &'a Option<Refused>,
+            ranges: &'a [Range],
+        }
+        Picks {
+            mix: &self.mix,
+            refused: &self.refused,
+            ranges: &self.ranges,
+        }
+    }
+
+    pub fn seats(&self) -> impl Iterator<Item = (&'static str, Vec<String>)> + '_ {
+        self.panels.iter().flatten().map(|panel| {
+            (
+                panel.class,
+                panel
+                    .seated
+                    .seats
+                    .iter()
+                    .map(|seat| seat.model.clone())
+                    .collect(),
+            )
+        })
+    }
+
+    pub fn price_unknown(&self) -> bool {
+        self.panels
+            .iter()
+            .flatten()
+            .any(|panel| panel.seated.missing.as_deref() == Some("price_unknown"))
+    }
 }
 
 #[derive(Serialize)]
@@ -478,7 +566,7 @@ struct Entry {
 }
 
 /// The rows as a tree: a task below another listed one is inside it.
-pub(super) fn rows(shown: &Shown, view: &View<'_>, mut answers: Answers) -> Vec<Row> {
+pub(super) fn rows(shown: &Shown, view: &View<'_>, answers: &Answers) -> Vec<Row> {
     let mut inside: BTreeMap<Option<&str>, Vec<&Task>> = BTreeMap::new();
     for task in &shown.tasks {
         let parent = task
@@ -500,7 +588,7 @@ pub(super) fn rows(shown: &Shown, view: &View<'_>, mut answers: Answers) -> Vec<
             )
         });
     }
-    branch(None, &inside, shown, view, &mut answers)
+    branch(None, &inside, shown, view, answers)
 }
 
 fn branch(
@@ -508,14 +596,12 @@ fn branch(
     inside: &BTreeMap<Option<&str>, Vec<&Task>>,
     shown: &Shown,
     view: &View<'_>,
-    answers: &mut Answers,
+    answers: &Answers,
 ) -> Vec<Row> {
     let tasks = inside.get(&parent).into_iter().flatten();
     tasks
         .map(|task| {
-            let answer = answers
-                .remove(&task.id)
-                .expect("every listed task was evaluated");
+            let answer = &answers[&task.id];
             let mut row = row(task, answer, shown, view);
             row.children = branch(Some(&task.id), inside, shown, view, answers);
             row
@@ -523,7 +609,7 @@ fn branch(
         .collect()
 }
 
-fn row(task: &Task, mut answer: Answer, shown: &Shown, view: &View<'_>) -> Row {
+fn row(task: &Task, answer: &Answer, shown: &Shown, view: &View<'_>) -> Row {
     let total = |demands: &[Demand]| demands.iter().map(|demand| demand.requests).sum();
     let picks = answer.preview.as_ref().filter(|_| task.is_work());
     let replay = answer
@@ -567,7 +653,7 @@ fn row(task: &Task, mut answer: Answer, shown: &Shown, view: &View<'_>) -> Row {
         // the model and its speed.
         below_bar: (!chat).then(|| view.below_bar(&task.id)),
         speed: (!chat).then(|| view.speed(&task.id)),
-        panels: panels(task, &mut answer.panels, shown, view),
+        panels: panels(task, &answer.panels, shown, view),
         children: Vec::new(),
     }
 }
@@ -584,7 +670,7 @@ fn picked(outcome: &PointOutcome) -> Option<String> {
     Some(format!("{}/{}", route.provider, route.model))
 }
 
-fn percent(part: u64, total: u64) -> f64 {
+pub(super) fn percent(part: u64, total: u64) -> f64 {
     if total == 0 {
         return 0.0;
     }

@@ -47,6 +47,35 @@ impl Sweep {
         self
     }
 
+    /// Each page request gets its own memoized answers, but both sides of the
+    /// comparison judge the accounts at the instant the page was captured.
+    pub(crate) fn sharing_answers_at(
+        mut self,
+        now: i64,
+        quota: Arc<AccountQuotaState>,
+        credentials: &crate::SharedBrocaCredentials,
+    ) -> Self {
+        // The page evaluates against a private credential view. Its probe
+        // reservations belong to the live view that supplied the snapshot.
+        let probes = probe_reservations::held(&Arc::downgrade(credentials), now);
+        self.shared = Some(Arc::new(shared_answers::SharedAnswers::captured(
+            now, quota, probes,
+        )));
+        self
+    }
+
+    pub(crate) fn fork_with_fresh_answers(&self) -> Self {
+        let mut copy = self.fork();
+        copy.shared = self.shared.as_ref().map(|shared| Arc::new(shared.fresh()));
+        copy
+    }
+
+    pub(crate) fn time(&self, fallback: i64) -> i64 {
+        self.shared
+            .as_ref()
+            .map_or(fallback, |shared| shared.now_ms(fallback))
+    }
+
     /// Another private copy at this copy's present state.
     pub(crate) fn fork(&self) -> Self {
         Self {
@@ -160,7 +189,7 @@ impl Sweep {
         }
         Published::State {
             state: Arc::new(self.state.lock().unwrap().clone()),
-            now_ms: crate::account_selection::now_ms(),
+            now_ms: self.time(crate::account_selection::now_ms()),
         }
     }
 
@@ -180,7 +209,7 @@ impl Sweep {
             .lock()
             .unwrap()
             .blocks
-            .route_state_snapshot(now, crate::account_selection::now_ms())
+            .route_state_snapshot(now, self.time(crate::account_selection::now_ms()))
     }
 
     /// Release this copy's expired admission probes and continuation offers
