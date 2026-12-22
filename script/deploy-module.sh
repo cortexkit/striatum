@@ -114,6 +114,19 @@ if ! "$SRC" --check-config; then
   exit 9
 fi
 
+# The daemon treats a development build as one of ours only if a record names its
+# bytes when it starts. Without one it runs, but gets no approved permissions.
+# Ask first, because a commit that no GitHub branch contains is refused.
+DEV_RECORD="$REPO_ROOT/../subconscious/scripts/fleet/write-dev-origin-record.sh"
+if [ ! -f "$DEV_RECORD" ]; then
+  echo "REFUSED: $DEV_RECORD is missing; $NAME would run without its permissions" >&2
+  exit 11
+fi
+if ! bash "$DEV_RECORD" "$MODULE" --repo "$REPO_ROOT" --staged "$SRC" >/dev/null; then
+  echo "REFUSED: no origin record is possible for $SRC (is its commit pushed?); nothing was changed" >&2
+  exit 11
+fi
+
 CK="$HOME/.local/share/cortexkit/bin/ck"
 if [ "${DEPLOY_NO_RESTART:-0}" != "1" ]; then
   # The supervisor status reports a spawn generation, not a process PID. Capture
@@ -145,6 +158,11 @@ sh "$REPO_ROOT/script/module-signing.sh" place "$SRC" routing "$DEST"
 # is already in ~/.local/share/cortexkit/bin, so its ck-* name is intentional.
 # Finish Gatekeeper's first-launch assessment before the supervisor starts it.
 "$DEST" --version >/dev/null 2>&1 || true
+# Signing changes the bytes, so the record is written from the placed file.
+bash "$DEV_RECORD" "$MODULE" --repo "$REPO_ROOT" --staged "$DEST" --write >/dev/null || {
+  echo "VERIFY FAILED: $NAME is placed but has no origin record; not restarted" >&2
+  exit 11
+}
 # DEPLOY_NO_RESTART=1 places the signed, warm-exec'd binary for the next daemon
 # start (a planned machine reboot) and leaves the running process alone. Nothing
 # below applies: there is no new process yet to verify. Verify the boot after the restart
