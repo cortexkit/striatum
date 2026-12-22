@@ -5,12 +5,15 @@
 
 use super::*;
 use crate::account_state::{AccountState, Published};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use striatum_store::DryRunRepair;
 
 pub(crate) struct Sweep {
     pub(crate) initial: Arc<AccountState>,
     state: Mutex<AccountState>,
+    /// Set once this copy holds limits that nobody reported.
+    assumed: AtomicBool,
     #[cfg(test)]
     pub(super) oracle: Option<Arc<SqliteRouteStateStore>>,
 }
@@ -21,6 +24,7 @@ impl Sweep {
         Ok(Self {
             state: Mutex::new((*initial).clone()),
             initial,
+            assumed: AtomicBool::new(false),
             #[cfg(test)]
             oracle: if std::env::var_os("STRIATUM_SWEEP_SQL_ORACLE").is_some() {
                 Some(Arc::new(store.private_account_copy_for_test(
@@ -37,9 +41,16 @@ impl Sweep {
         Self {
             initial: self.initial.clone(),
             state: Mutex::new(self.state.lock().unwrap().clone()),
+            assumed: AtomicBool::new(self.assumes_limits()),
             #[cfg(test)]
             oracle: self.oracle.clone(),
         }
+    }
+
+    /// Whether this copy differs from the published state on purpose, so that
+    /// every check has to read it instead.
+    pub(crate) fn assumes_limits(&self) -> bool {
+        self.assumed.load(Ordering::Relaxed)
     }
 
     /// This copy's present state.
@@ -60,6 +71,7 @@ impl Sweep {
         catalog: &striatum_store::CatalogFactsSnapshot,
         providers: &BTreeSet<String>,
     ) -> Result<(), String> {
+        self.assumed.store(true, Ordering::Relaxed);
         let now = crate::account_selection::now_ms();
         let context = ClassContext::read_for_sweep(
             store,

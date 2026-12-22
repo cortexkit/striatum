@@ -21,8 +21,8 @@ use crate::model_router::{
     merged_runtime_state, normalized_metered_cost, overqualification, price_route, pricing_unit,
     prompt_params, quality_gate, rank_shortlist, requirements_are_valid, reserve_rejection,
     route_basket_vector, route_is_uncached, selected_model, subscription_route_covered,
-    wall_rejection, HardAdmission, NoRouteError, ObjectiveBreakdown, PricingMode, PricingUnit,
-    QualityGate, RankCandidate, RecoveryCandidates, RejectedRoute, RouteFailureReason,
+    surplus_term, wall_rejection, HardAdmission, NoRouteError, ObjectiveBreakdown, PricingMode,
+    PricingUnit, QualityGate, RankCandidate, RecoveryCandidates, RejectedRoute, RouteFailureReason,
     RouteRuntimeState, RouteTaskProfiles, SelectModelRouteInput, SelectedModelRoute,
     SelectedRouteScore,
 };
@@ -111,6 +111,8 @@ pub struct PreviewPick {
     pub selected: SelectedModelRoute,
     /// Keys of the routes that follow it, best first.
     pub following: Vec<String>,
+    /// No route clears the quality bar, so the closest one was picked.
+    pub below_bar: bool,
 }
 
 /// What a route costs in the unit one selection compares its candidates in.
@@ -435,6 +437,7 @@ impl<'a> RoutePreview<'a> {
                 .iter()
                 .map(|&position| candidates[position].route.route_key.clone())
                 .collect(),
+            below_bar: gate.best_effort,
         })
     }
 
@@ -540,6 +543,23 @@ impl<'a> RoutePreview<'a> {
         (self.top_routable, self.quality_scale)
     }
 
+    /// The facts the candidates are judged by, with the scores of the effort
+    /// each would run at.
+    pub fn facts(&self) -> &[ModelFact] {
+        &self.input.facts
+    }
+
+    /// Whether this grade clears the bar of a demand on the scale in force.
+    pub fn clears(&self, fact: &ModelFact, requirements: &ModelRequirements) -> bool {
+        self.fit(fact, requirements, self.quality_scale).clears
+    }
+
+    /// Whether this grade is so far above the demand that selection prefers a
+    /// weaker model at a similar price.
+    pub fn overqualified(&self, fact: &ModelFact, requirements: &ModelRequirements) -> bool {
+        surplus_term(fact, requirements, self.quality_scale, &self.config).is_some()
+    }
+
     /// The highest whole demand on each axis, 0 to 100, whose bar this grade
     /// clears on the quality scale in force. `None` without a score.
     pub fn reach(&self, fact: &ModelFact) -> Option<(u8, u8)> {
@@ -551,15 +571,7 @@ impl<'a> RoutePreview<'a> {
             let (mut clears, mut misses) = (0_u8, 101_u8);
             while misses - clears > 1 {
                 let middle = clears + (misses - clears) / 2;
-                if measure_adequacy(
-                    fact,
-                    &demand(f64::from(middle)),
-                    self.quality_scale,
-                    &self.config,
-                    false,
-                )
-                .clears_adequacy_floor()
-                {
+                if self.clears(fact, &demand(f64::from(middle))) {
                     clears = middle;
                 } else {
                     misses = middle;

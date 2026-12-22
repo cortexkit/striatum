@@ -464,6 +464,17 @@ struct PanelRequest {
     configured: bool,
 }
 
+/// A dry-run panel's request and class policy, as `route.select_panel` reads
+/// them.
+pub(super) fn panel_request(
+    params: &Value,
+    operator: &LiveConfig,
+) -> Result<(SelectPanelRequest, ClassPanelPolicy), Refusal> {
+    let request = parse_select_panel_request_serving(params, &super::describe::capabilities())?;
+    let policy = super::panels::request_policy(&request, operator)?;
+    Ok((request, policy))
+}
+
 /// Build each class's request through `route.select_panel`'s parser and class
 /// policy lookup, so malformed members and unknown classes are refused the same way.
 fn panel_requests(
@@ -498,9 +509,7 @@ fn panel_requests(
             if let Some(seed) = &panel.seed {
                 params["seed"] = seed.clone();
             }
-            let request =
-                parse_select_panel_request_serving(&params, &super::describe::capabilities())?;
-            let policy = super::panels::request_policy(&request, operator)?;
+            let (request, policy) = panel_request(&params, operator)?;
             let configured = crate::panel_policy::configured_class_policy(
                 operator.panels(),
                 super::panels::class(&request)?,

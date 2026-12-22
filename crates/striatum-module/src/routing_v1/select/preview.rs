@@ -6,7 +6,7 @@
 //! scorer reads [`Prepared`], which keeps what does not depend on the demand,
 //! and leaves out the explanation of each choice.
 
-use std::cell::{OnceCell, RefCell};
+use std::cell::{Cell, OnceCell, RefCell};
 use std::rc::Rc;
 
 use striatum_core::billing::RouteBilling;
@@ -18,8 +18,8 @@ use super::choose::{refusal_code_and_reason, Undecided};
 use super::*;
 use crate::account_selection::class_context::LoginConditions;
 use crate::routing_v1::task_preview::{
-    Candidate, DemandPoint, LadderEntry, PickedRoute, PointOutcome, PreviewRefusal, Quality, Reach,
-    Readiness, RefusedBy, RouteChoice, TaskPreview,
+    Candidate, DemandPoint, Fit, LadderEntry, PickedRoute, PointOutcome, PreviewRefusal, Quality,
+    Reach, Readiness, RefusedBy, RouteChoice, TaskPreview, Why,
 };
 
 /// How many routes after the pick an answer names.
@@ -61,6 +61,8 @@ pub(super) struct Prepared {
     scorings: RefCell<Vec<(ScoringKey, Rc<Scoring>)>>,
     /// Routes that followed the last successful automatic pick.
     following: RefCell<Vec<String>>,
+    /// Whether that pick was the closest one below the quality bar.
+    below_bar: Cell<bool>,
     harness_emptied: OnceCell<bool>,
     login_conditions: OnceCell<Option<LoginConditions>>,
     blocked: OnceCell<AloneCandidates>,
@@ -99,6 +101,7 @@ impl Prepared {
         {
             Ok(pick) => {
                 *self.following.borrow_mut() = pick.following;
+                self.below_bar.set(pick.below_bar);
                 let mut selected = pick.selected;
                 if scoring.keep_free_exempt {
                     selected
@@ -354,15 +357,24 @@ impl<'a> TaskQuery<'a> {
             if selection.laddered() && !pinned {
                 selection.demand = ModelRequirements { iq: 0.0, eq: 0.0 };
                 let scoring = prepared.automatic(&selection);
+                let judged_at = self.cost_at.map(|point| demand_for(point.iq, point.eq));
                 answer.ladder = Some(
                     selection
                         .consumer_policy
                         .ladder
                         .iter()
                         .flatten()
-                        .map(|entry| LadderEntry {
-                            value: entry.clone(),
-                            state: selection.ladder_entry_state(entry, &scoring.routes),
+                        .map(|entry| {
+                            let state = selection.ladder_entry_state(entry, &scoring.routes);
+                            let (model, quality) =
+                                selection.ladder_entry_quality(entry, &prepared, judged_at);
+                            LadderEntry {
+                                value: entry.clone(),
+                                state,
+                                model,
+                                reach: quality.map(|(reach, _)| reach),
+                                fit: quality.and_then(|(_, fit)| fit),
+                            }
                         })
                         .collect(),
                 );
@@ -380,6 +392,23 @@ impl<'a> TaskQuery<'a> {
         }
         *self.answer.lock().unwrap() = Some(answer);
     }
+}
+
+/// Compare a grade with a demand, one axis at a time as [`RoutePreview::reach`]
+/// does.
+fn fit(
+    routes: &RoutePreview<'_>,
+    fact: &ModelFact,
+    demand: Option<ModelRequirements>,
+) -> Option<Fit> {
+    let demand =
+        demand.filter(|_| fact.score_provenance != striatum_core::ScoreProvenance::Unscored)?;
+    let alone = |iq, eq| routes.clears(fact, &ModelRequirements { iq, eq });
+    Some(Fit {
+        iq: alone(demand.iq, 0.0),
+        eq: alone(0.0, demand.eq),
+        stronger_than_needed: routes.overqualified(fact, &demand),
+    })
 }
 
 /// Resolved routes by key and named effort, so a route that wins hundreds of
@@ -438,7 +467,18 @@ impl Selection<'_> {
                 })
                 .collect()
         };
-        Ok(PickedRoute { route, following })
+        let why = if decided.basis != Basis::Automatic || self.laddered() {
+            Why::FirstInOrder
+        } else if self.preview.is_some_and(|preview| preview.below_bar.get()) {
+            Why::ClosestBelowBar
+        } else {
+            Why::CheapestGoodEnough
+        };
+        Ok(PickedRoute {
+            route,
+            why,
+            following,
+        })
     }
 
     fn route_choice(
@@ -577,6 +617,49 @@ impl Selection<'_> {
                     state => state,
                 },
             )
+    }
+
+    /// A ladder entry's model and quality, judged with the scoring that decides
+    /// whether the entry is good enough.
+    fn ladder_entry_quality(
+        &self,
+        entry: &str,
+        prepared: &Prepared,
+        demand: Option<ModelRequirements>,
+    ) -> (Option<String>, Option<(Reach, Option<Fit>)>) {
+        let Some(step) = self.ladder_step(entry) else {
+            return (None, None);
+        };
+        // The same choice as in [`Selection::score_ladder`].
+        let scoring = if self.consumer_policy.operator_ladder() {
+            prepared.scoring(
+                self,
+                &step.routes,
+                true,
+                step.variant.as_deref(),
+                Some(&step.route_key),
+            )
+        } else {
+            prepared.scoring(self, &step.routes, false, None, None)
+        };
+        let routes = &scoring.routes;
+        let named = |fact: &&ModelFact| {
+            let route = fact_to_route(fact);
+            route.route_key == step.route_key || route.capacity_key == step.route_key
+        };
+        let quality = routes
+            .facts()
+            .iter()
+            .filter(named)
+            .filter_map(|fact| Some((routes.reach(fact)?, fit(routes, fact, demand))))
+            .max_by_key(|(reach, _)| *reach)
+            .map(|((iq, eq), fit)| (Reach { iq, eq }, fit));
+        let model = self
+            .facts
+            .iter()
+            .find(named)
+            .map(|fact| format!("{}/{}", fact.provider_id, fact.model_id));
+        (model, quality)
     }
 
     /// Whether an account can serve a route right now, whatever the settings
@@ -730,6 +813,7 @@ impl Selection<'_> {
                         .map(|(iq, eq)| Reach { iq, eq }),
                     readiness,
                     billing: self.billing(fact, &route.route_key, &scoring.routes),
+                    fit: fit(&scoring.routes, &graded, priced.then_some(self.demand)),
                     cost: costs.get(&route.route_key).copied(),
                     variant,
                     provider: route.provider_id,

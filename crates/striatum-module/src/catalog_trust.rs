@@ -21,6 +21,7 @@ use fusiform_protocol::{
     catalog_trust_path, read_catalog_trust, CatalogTrust as Record, CatalogTrustState as State,
     CatalogUse, CODE_CATALOG_WITHDRAWN,
 };
+use serde::Serialize;
 use serde_json::{json, Value};
 use tokio::time::Instant;
 
@@ -480,20 +481,74 @@ pub(crate) async fn check(
     if !guards(method, params) {
         return Ok(());
     }
+    let verdict = judge(credentials).await.0;
+    verdict.map_err(|refused| refusal(refused, method, params))
+}
+
+/// Whether the loaded catalog may be used, with the credentials it was judged
+/// with. This wakes the refresh loop when only the loop can change the answer.
+async fn judge(
+    credentials: &SharedBrocaCredentials,
+) -> (
+    Result<(), Refused>,
+    std::sync::MutexGuard<'_, BrocaCredentials>,
+) {
     let trust = Arc::clone(&lock(credentials).catalog_trust);
     let finding = trust.current(credentials).await;
     let guard = lock(credentials);
     if std::mem::take(&mut trust.known().unannounced) {
         guard.catalog_rebind_wake.notify_one();
     }
-    let Err(refused) = verdict(&finding, &guard.loaded_trust()) else {
-        return Ok(());
-    };
-    if refused == Refused::Changed && trust.should_wake() {
+    let verdict = verdict(&finding, &guard.loaded_trust());
+    if verdict == Err(Refused::Changed) && trust.should_wake() {
         guard.catalog_rebind_wake.notify_one();
     }
-    drop(guard);
-    Err(refusal(refused, method, params))
+    (verdict, guard)
+}
+
+/// Whether the settings page may show choices, prices and scores.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum PageState {
+    Ready,
+    /// No list is loaded, a new one is being read, or its trust can't be
+    /// checked yet. Asking again soon can help.
+    NotLoaded,
+    Withdrawn,
+}
+
+/// The model catalog as the settings page names it. The page still shows rules
+/// and orders without a usable catalog, so this never refuses.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub(crate) struct PageCatalog {
+    pub state: PageState,
+    /// The trust id the loaded list was served under, which it keeps when the
+    /// list is withdrawn. Null for a list from before such ids.
+    pub id: Option<String>,
+    pub version: Option<String>,
+}
+
+/// The catalog as the settings page's operations report it. It waits for Model
+/// Catalog no longer than [`check`] does.
+pub(crate) async fn page_catalog(credentials: &SharedBrocaCredentials) -> PageCatalog {
+    let (verdict, guard) = judge(credentials).await;
+    let state = match verdict {
+        Err(Refused::Withdrawn | Refused::Unknown) => PageState::Withdrawn,
+        Err(Refused::Changed | Refused::Pending | Refused::Unchecked) => PageState::NotLoaded,
+        // Selection answers nothing before it has both the models and the
+        // prices of the sign-ins that serve them.
+        Ok(()) if guard.awaiting_first_catalog() || !guard.billing_catalog.is_loaded() => {
+            PageState::NotLoaded
+        }
+        Ok(()) => PageState::Ready,
+    };
+    PageCatalog {
+        state,
+        id: guard.loaded_catalog_trust().flatten(),
+        version: guard
+            .loaded_catalog_version()
+            .map(|version| version.to_string()),
+    }
 }
 
 /// The ids stay readable after another holder panicked, and each operation
