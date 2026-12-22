@@ -2832,8 +2832,10 @@ impl<'a> Selection<'a> {
                     ) {
                         *slot = Some(reset as f64);
                     }
-                    if block.quota_reset_at_ms.is_some() || row.reason == "subscription_reserve" {
-                        // A credential recheck doesn't restore the keep-free share.
+                    if row.reason == "subscription_reserve" {
+                        // The end of a pause or a recheck doesn't restore the
+                        // keep-free share. Every other row keeps its earliest
+                        // recovery, so callers don't wait longer than needed.
                         block.reset_at_ms = block.quota_reset_at_ms;
                     }
                 }
