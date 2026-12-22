@@ -363,10 +363,7 @@ async fn fetch(wire: &Wire, project: &str) -> Result<Delivery, String> {
         // Without approved project settings the daemon returns the active
         // global view, tagged with the requested project ID.
         if view.status.is_active() && view.attempt.is_none() && !Overrides::has_scoped_layer(view) {
-            return Ok(Overrides {
-                ignored_policy: overrides.ignored_policy,
-                ..Overrides::default()
-            });
+            return Ok(Overrides::default());
         }
         Ok(overrides)
     };

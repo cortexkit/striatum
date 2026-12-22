@@ -526,6 +526,77 @@ async fn daemon_project_ignores_user_only_fields_and_warns_once_per_unknown_name
 }
 
 #[tokio::test]
+async fn user_edit_alone_never_warns_about_a_project_but_its_own_user_only_field_does() {
+    use crate::managed_settings::test_daemon;
+    use subc_protocol::config::{ConfigGetReply, ConfigLayer, ConfigLayerSnapshot};
+
+    let harness = fixture_with_runners(&HARNESSES);
+    let mut edited = Value::Null;
+    harness.edit_config(|config| edited = config.clone());
+    // The daemon already has the person's edit; routing still runs without it.
+    edited["quality_at_100"] = json!({"elo":1500});
+    edited["consumers"][MASON]["iq"] = json!(40);
+    edited["consumers"]["prefrontal.new"] = json!({"owner":"prefrontal", "iq":10});
+    edited["consumers"]
+        .as_object_mut()
+        .unwrap()
+        .remove("prefrontal.sidekick");
+    let user_layer = |project: &str| {
+        let mut layer = ConfigLayerSnapshot::file(
+            crate::DEFAULT_MODULE_ID,
+            ConfigLayer::User,
+            "/ignored/user/striatum.jsonc",
+            Some(serde_json::to_vec(&edited).unwrap()),
+        );
+        layer.project_id = Some(project.into());
+        layer
+    };
+    let allowed = runner_layer(MASON, json!([agent("claude-code")]));
+    let mut user_only = allowed.clone();
+    user_only["consumers"][MASON]["pin"] = json!({"model":"anthropic/model-b"});
+    let daemon = harness.project_daemon().await;
+    let path = harness.config_path_for_test();
+    let warnings = WarningLog::default();
+    let _subscriber = tracing::subscriber::set_default(warnings.clone());
+    for (project, layer, with_user_layer, expected) in [
+        ("pj-no-file", None, true, 0),
+        ("pj-tier-only", Some(&allowed), true, 0),
+        ("pj-no-user-layer", Some(&allowed), false, 0),
+        ("pj-sets-pin", Some(&user_only), true, 1),
+        (
+            "pj-sets-top-level",
+            Some(&json!({"runners":[{"module":"broca"}]})),
+            true,
+            1,
+        ),
+    ] {
+        let mut view = match layer {
+            Some(layer) => test_daemon::project_view(&edited, project, layer),
+            None => test_daemon::active(edited.clone(), Some(project)),
+        };
+        if with_user_layer {
+            view.layers.insert(0, user_layer(project));
+        }
+        daemon.deliver(project, ConfigGetReply::new(Some(view), None));
+        warnings.0.lock().unwrap().clear();
+        let resolved = crate::managed_settings::project_view(&path, project)
+            .await
+            .unwrap();
+        assert_eq!(
+            resolved.consumers.contains_key(MASON),
+            layer.is_some_and(|layer| layer.get("consumers").is_some()),
+            "{project}"
+        );
+        let log = warnings.0.lock().unwrap().join("\n");
+        assert_eq!(
+            log.matches("ignored user-only fields").count(),
+            expected,
+            "{project}: {log}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn project_routes_and_harnesses_cannot_widen_a_global_entry() {
     let harness = fixture_with_runners(&HARNESSES);
     harness.edit_config(|config| {
