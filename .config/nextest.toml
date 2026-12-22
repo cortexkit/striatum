@@ -5,12 +5,13 @@ status-level = "slow"
 final-status-level = "slow"
 slow-timeout = { period = "120s", terminate-after = 2, grace-period = "60s" }
 
-# Hosted runners run generated writes and admission sequences, all orderings of
-# admission facts, attempt reports against their legacy twins, the serving-index
-# differential over every fact, payment and probe combination, and conformance
-# suites in parallel on fewer cores. Keep the early warning, but allow those
-# tests more time to finish before treating them as hung.
-[[profile.ci.overrides]]
+# Generated writes and admission sequences, all orderings of admission facts,
+# attempt reports against their legacy twins, the serving-index differential over
+# every fact, payment and probe combination, generated settings edits, and the
+# conformance suites run for two to four minutes on a busy build server and longer
+# on hosted runners. Keep the early warning, but allow those tests more time to
+# finish before treating them as hung.
+[[profile.default.overrides]]
 filter = '''
     (package(=striatum-module) and (
         test(/::routing_v1_(conformance_kit_matches_served_checks|explicit_harness_needs_conformance_case|fork_of_undeclared_conformance_case)$/)
@@ -19,6 +20,7 @@ filter = '''
         | test(=account_selection::class_context::serving_index_tests::serving_index_differential_all_facts_payments_probes_and_continuations)
         | test(=account_state::admission_tests::generated_admission_sequences_with_pruning_match_a_fresh_load)
         | test(=routing_v1::report::attempt_tests::attempt_effects_match_legacy_twins_and_typed_account_additions)
+        | test(/^settings_page::property_tests::/)
     )) | (package(=striatum-store) and (
         test(=block_state::tests::the_route_state_snapshot_from_memory_equals_sql_over_generated_route_writes)
         | test(=block_state::tests::a_pool_decision_on_a_state_stale_in_any_one_input_runs_again_on_a_fresh_load)
@@ -26,6 +28,9 @@ filter = '''
     ))
 '''
 slow-timeout = { period = "120s", terminate-after = 6, grace-period = "60s" }
+
+# Selected by CI; it has no settings of its own.
+[profile.ci]
 
 [test-groups]
 daemon = { max-threads = 8 }
