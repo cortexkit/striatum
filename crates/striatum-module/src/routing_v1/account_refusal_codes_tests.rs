@@ -610,6 +610,108 @@ async fn account_for_logs_when_the_only_offered_login_has_hit_its_weekly_limit()
 }
 
 #[tokio::test]
+async fn used_up_pool_with_a_fenced_account_explains_every_account_and_names_no_speed() {
+    let _clock = crate::InjectedClock::set(NOW);
+    let (harness, mut credentials) = setup("anthropic", false);
+    let mut rows = credentials.listed_credentials().to_vec();
+    let template = rows
+        .iter()
+        .find(|row| row.id == "oauth:test")
+        .unwrap()
+        .clone();
+    for (account, credential) in [
+        ("second-account", "oauth:anthropic:second"),
+        ("third-account", "oauth:anthropic:third"),
+    ] {
+        let mut row = template.clone();
+        row.id = credential.into();
+        row.account_id = Some(account.into());
+        rows.push(row);
+    }
+    credentials.apply_listing(
+        &cortexkit_claustrum_client::ScopedCredentialListing {
+            view: "used-up-pool".into(),
+            credentials: rows,
+            ..Default::default()
+        },
+        NOW,
+    );
+    harness.set_credentials(credentials);
+    let runner = harness.bind(reserved(RUNNER), None).await;
+    let offered = json!([
+        {"account_id":"oauth-account", "credential_id":"oauth:test"},
+        {"account_id":"second-account", "credential_id":"oauth:anthropic:second"},
+        {"account_id":"third-account", "credential_id":"oauth:anthropic:third"},
+    ]);
+    let retry_at = NOW + 2_700_001;
+    // Two accounts use up their week. The third is closed by a route fence, so
+    // the allocator skips it without judging its quota.
+    for (candidate, observation) in offered.as_array().unwrap().iter().zip([
+        json!({"kind":"account_limit_exhausted", "limit_window":"seven_day",
+            "resets_at_ms":NOW + 86_400_000}),
+        json!({"kind":"account_limit_exhausted", "limit_window":"seven_day",
+            "resets_at_ms":NOW + 86_400_000}),
+        json!({"kind":"transient_backoff", "retry_at_ms":retry_at}),
+    ]) {
+        let account = candidate["account_id"].as_str().unwrap();
+        let mut request = v1_request("anthropic", account);
+        request["candidates"] = json!({"view_digest":account, "accounts":[candidate]});
+        let admitted = runner.call("route.account_for", &request).await;
+        assert_eq!(admitted.0, FrameType::Response, "{}", admitted.1);
+        let mut observation = observation.clone();
+        observation["event_id"] = json!(account);
+        observation["admission_id"] = json!(account);
+        observation["served_account_id"] = json!(account);
+        let observed = runner.call("route.account_observe", &observation).await;
+        assert_eq!(observed.0, FrameType::Response, "{}", observed.1);
+    }
+
+    // The log keeps one line a minute for each reason, so ask a minute apart.
+    for (id, now, candidates) in [
+        (
+            "used-up-offered",
+            NOW,
+            Some(json!({"view_digest":"all", "accounts":offered})),
+        ),
+        ("used-up-any-account", NOW + 60_000, None),
+    ] {
+        let _clock = crate::InjectedClock::set(now);
+        let mut request = v1_request("anthropic", id);
+        request["mode"] = json!("admit");
+        request["hold_wait_max_s"] = json!(0);
+        if let Some(candidates) = candidates {
+            request["candidates"] = candidates;
+        }
+        crate::take_operator_warnings();
+        let refused = runner.call("route.account_for", &request).await;
+        assert_eq!(refused.0, FrameType::Error, "{}", refused.1);
+        assert_eq!(refused.1["code"], "account_pool_exhausted", "{}", refused.1);
+        // Naming the fenced account leaves the pool's own retry time alone.
+        assert_eq!(refused.1["detail"]["reset_at_ms"], Value::Null, "{id}");
+        assert_eq!(refused.1["detail"]["retry_after_s"], 300, "{id}");
+        let fields = crate::take_operator_warnings()
+            .iter()
+            .filter_map(|line| line.strip_prefix("routing refused an account call: "))
+            .map(|line| serde_json::from_str::<Value>(line).unwrap())
+            .find(|fields| fields["admission_id"] == id)
+            .expect("used-up refusal log");
+        // The speed check had passed; the allocator refused.
+        assert_eq!(fields["reason"], "allocator_filters", "{fields}");
+        assert_eq!(
+            fields["exclusions"],
+            "oauth-account:confirmed_fence,second-account:confirmed_fence,third-account:route_fenced",
+            "{fields}"
+        );
+        let exclusions = refused.1["detail"]["exclusions"].as_array().unwrap();
+        assert_eq!(
+            exclusions.last().unwrap(),
+            &json!({"account_id":"third-account", "reason":"route_fenced", "reset_at_ms":retry_at}),
+            "{id}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn route_fence_names_eligible_accounts_outside_the_offered_set() {
     let _clock = crate::InjectedClock::set(NOW);
     let (harness, mut credentials) = setup("synthetic", false);

@@ -77,6 +77,16 @@ pub(crate) fn because<T>(reason: &'static str, reply: T) -> T {
     reply
 }
 
+/// Run `call` and also return the last stage it recorded with `checking`.
+/// The trace belongs to one thread, so work moved to another thread must hand
+/// its stage back; otherwise the log names a check that had already passed.
+pub(crate) fn with_last_stage<T>(call: impl FnOnce() -> T) -> (T, Option<&'static str>) {
+    let _guard = TraceGuard(TRACE.with(|trace| trace.replace(Some(Trace::default()))));
+    let result = call();
+    let stage = TRACE.with(|trace| trace.borrow().as_ref().map_or("", |trace| trace.reason));
+    (result, (!stage.is_empty()).then_some(stage))
+}
+
 pub(crate) fn pinned_ineligibility(diagnostic: Value) {
     TRACE.with(|trace| {
         if let Some(trace) = trace.borrow_mut().as_mut() {
@@ -208,11 +218,8 @@ pub(crate) fn record_if<R: RefusalReply>(
             TRACE.with(|trace| {
                 let trace = trace.borrow();
                 let trace = trace.as_ref().unwrap();
-                // The allocator runs on the writer thread and cannot update
-                // this trace. Its exclusions can show why no account was admitted.
-                // The concurrency refusal is decided there too, so the caller
-                // thread still shows the last checking stage (`service_tier`);
-                // its reply detail carries the reason across the thread hop.
+                // The last stage says where the call was refused. Where the
+                // reply itself gives a more exact cause, name that instead.
                 let cause = if op == "route.account_for"
                     && (detail.get("reason").and_then(Value::as_str) == Some("concurrency_full")
                         || code == "concurrency_full")
@@ -220,7 +227,7 @@ pub(crate) fn record_if<R: RefusalReply>(
                     "concurrency_full"
                 } else if op == "route.account_for"
                     && code == "account_pool_exhausted"
-                    && matches!(trace.reason, "service_tier" | "candidates_filter")
+                    && matches!(trace.reason, "allocator_filters" | "candidates_filter")
                     && all_offered_accounts_at_limit(params, &detail)
                 {
                     "offered_accounts_at_limit"

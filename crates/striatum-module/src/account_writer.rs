@@ -93,22 +93,40 @@ pub(crate) fn execute_with_error<T: Send + 'static, E: striatum_store::AccountCo
     }
     #[cfg(test)]
     let inputs = crate::TestThreadState::capture();
-    let mut command =
-        move |tx: &AccountTx<'_>, state: Option<&mut (dyn AccountWorkingState + 'static)>| {
+    if store.is_private_account_copy() {
+        return store.account_command_with_error(kind, move |tx| {
             #[cfg(test)]
             let _inputs = inputs.clone().install();
-            command(&mut AccountCommand::new(tx, state))
-        };
-    if store.is_private_account_copy() {
-        store.account_command_with_error(kind, move |tx| command(tx, None))
-    } else {
-        store
-            .enqueue_account_state_command_with_error(kind, command)?
-            .wait()
+            command(&mut AccountCommand::new(tx, None))
+        });
     }
+    let last_stage = Arc::new(Mutex::new(None));
+    let writer_stage = Arc::clone(&last_stage);
+    let result = store
+        .enqueue_account_state_command_with_error(
+            kind,
+            move |tx: &AccountTx<'_>, state: Option<&mut (dyn AccountWorkingState + 'static)>| {
+                #[cfg(test)]
+                let _inputs = inputs.clone().install();
+                let (result, stage) = crate::account_refusal_log::with_last_stage(|| {
+                    command(&mut AccountCommand::new(tx, state))
+                });
+                // A command that runs again replaces the stage of its first run.
+                *writer_stage.lock().unwrap_or_else(PoisonError::into_inner) = stage;
+                result
+            },
+        )?
+        .wait();
+    // The refusal log reads the calling thread's trace, so continue it with
+    // the check the writer thread reached.
+    if let Some(stage) = *last_stage.lock().unwrap_or_else(PoisonError::into_inner) {
+        crate::account_refusal_log::checking(stage);
+    }
+    result
 }
 
 use std::collections::{BTreeMap, HashSet};
+use std::sync::{Arc, Mutex, PoisonError};
 use striatum_core::route_state_store::*;
 use striatum_core::{FactSource, ModelFact, RouteStateStore};
 use striatum_store::*;

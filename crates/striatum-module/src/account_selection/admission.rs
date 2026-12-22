@@ -377,6 +377,41 @@ fn wire_exclusions(decision: &Decision) -> Vec<Value> {
     out
 }
 
+/// `wire_exclusions` plus the accounts a route fence closed. The allocator
+/// skips those accounts without a note, so without this a refusal would not
+/// explain them. Each has the time routing may try it again.
+fn refusal_exclusions(
+    decision: &Decision,
+    route_fenced: &BTreeMap<String, i64>,
+    roster: &RosterBuild,
+    params: &AccountForParams,
+) -> Vec<Value> {
+    let mut out = wire_exclusions(decision);
+    let skipped = roster
+        .roster
+        .iter()
+        .flat_map(|roster| &roster.accounts)
+        .filter(|view| {
+            !decision
+                .explanation
+                .accounts
+                .iter()
+                .any(|note| note.account_id == view.account_id)
+                && view.credentials.iter().any(|credential| {
+                    params.offers_pair(&view.account_id, &credential.credential_id)
+                })
+        });
+    for view in skipped {
+        if let Some(until) = route_fenced.get(&view.account_id) {
+            out.push(
+                json!({"account_id": view.account_id, "reason": "route_fenced",
+                "reset_at_ms": until}),
+            );
+        }
+    }
+    out
+}
+
 // ---------------------------------------------------------------------------
 // route.account_for
 // ---------------------------------------------------------------------------
@@ -1920,6 +1955,7 @@ pub(super) fn serve_with_details(
     if let Some(reply) = route_refusal.filter(|_| !established) {
         return Ok(reply.clone());
     }
+    let offered_roster = roster;
     let mut roster = roster.clone();
     // Explicit candidates already bound the choice. Keep their blocked
     // credentials until the atomic probe check can preserve the refusal cause.
@@ -2041,6 +2077,7 @@ pub(super) fn serve_with_details(
             .request_input_tokens
             .unwrap_or_else(|| params.initial_input_bytes.div_ceil(4)),
     ) as i64;
+    let mut skipped_until = route_fenced.cloned().unwrap_or_default();
     if let Some(route_fenced) = route_fenced {
         inputs.route_fenced.extend(route_fenced.keys().cloned());
         if let Some(pin) = affinity_row.as_ref().filter(|_| established) {
@@ -2062,6 +2099,7 @@ pub(super) fn serve_with_details(
                 .max()
             {
                 inputs.route_fenced.insert(pin.account_id.clone());
+                skipped_until.entry(pin.account_id.clone()).or_insert(until);
                 if short_backoff(until, now)
                     && applicable()
                         .filter(|origin| {
@@ -2578,6 +2616,7 @@ pub(super) fn serve_with_details(
             tx, ctx, params, principal, &hash, &decision, &state, &inputs,
         );
     }
+    let exclusions = || refusal_exclusions(&decision, &skipped_until, offered_roster, params);
     let decision_id = params
         .budget
         .as_ref()
@@ -2681,7 +2720,7 @@ pub(super) fn serve_with_details(
                     until,
                     now,
                     json!(decision_id),
-                    json!(wire_exclusions(&decision)),
+                    json!(exclusions()),
                 ));
             }
             tx.insert_hold(&AccountHoldRow {
@@ -2779,7 +2818,7 @@ pub(super) fn serve_with_details(
                     until,
                     now,
                     json!(decision_id),
-                    json!(wire_exclusions(&decision)),
+                    json!(exclusions()),
                 ));
             }
             let timed = matches!(
@@ -2795,14 +2834,14 @@ pub(super) fn serve_with_details(
                     reset.map_or(lost, |reset| reset.min(lost)),
                     now,
                     json!(decision_id),
-                    json!(wire_exclusions(&decision)),
+                    json!(exclusions()),
                 ));
             }
             let mut detail = json!({
                 "code": code,
                 "retry_after_s": timed.then_some(refusal.retry_after_s).flatten(),
                 "decision_id": decision_id,
-                "exclusions": wire_exclusions(&decision),
+                "exclusions": exclusions(),
                 "reset_at_ms": timed.then_some(reset).flatten(),
             });
             if code == "account_pool_exhausted" {

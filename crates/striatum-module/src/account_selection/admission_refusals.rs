@@ -205,11 +205,9 @@ pub(super) fn prepare_service_tier(
             // No account left can serve the tier, but some are only held
             // out for a while: wait for them, as a lost probe does.
             if let Some(until) = held_until {
-                return Err(lost_probe_refusal(
-                    until,
-                    ctx.now_ms,
-                    Value::Null,
-                    json!([]),
+                return Err(because(
+                    "route_fence",
+                    lost_probe_refusal(until, ctx.now_ms, Value::Null, json!([])),
                 ));
             }
             return Err(bound_service_tier_refusal(parsed));
@@ -388,7 +386,7 @@ fn prepare_exact_service_tier(
 
     let in_scope = |id: &str| supported.is_empty() || supported.contains(id);
     if let Some(reply) = route_fence_refusal(roster, fenced, params, ctx.now_ms, Some(classes)) {
-        return Err(reply);
+        return Err(because("route_fence", reply));
     }
     if let Some(reply) = empty_roster_refusal_scoped(
         classes,
