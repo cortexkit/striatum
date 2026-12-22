@@ -170,6 +170,20 @@ impl RunnerServes {
         })
     }
 
+    /// Whether the last answer left out a list, because the runner hasn't read
+    /// it yet: that of a declared harness, or its only one if it declares none.
+    pub(super) fn awaits_list(&self, declared: Option<&[String]>) -> bool {
+        let answered = |harness: Option<&str>| {
+            self.lists
+                .iter()
+                .any(|(name, list)| list.in_last_answer && name.as_deref() == harness)
+        };
+        match declared {
+            Some(harnesses) => harnesses.iter().any(|name| !answered(Some(name))),
+            None => !answered(None),
+        }
+    }
+
     pub(super) fn status(&self, harness: Option<&str>, now: i64) -> ListStatus {
         match self
             .lists

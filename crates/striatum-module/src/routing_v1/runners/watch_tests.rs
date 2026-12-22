@@ -662,6 +662,55 @@ async fn runner_describe_misses_do_not_reconnect_or_reprobe_healthy_runners() {
 }
 
 #[tokio::test]
+async fn a_harness_whose_list_is_not_ready_is_asked_again_within_seconds() {
+    let mut unread = runner_describe();
+    unread["result"]["serves"]["harnesses"] = json!({});
+    let rig = Rig::with_supply("watch-unread", Default::default(), Some(unread)).await;
+    let describes = || rig.state.describes.load(Ordering::SeqCst);
+    let passes = rig.state.lists.load(Ordering::SeqCst);
+    let first = describes();
+    assert_eq!(rig.select().await.0, FrameType::Error);
+    until(
+        || describes() >= first + 2,
+        Duration::from_secs(6),
+        "the runner was not asked again for the list it left out",
+    )
+    .await;
+    assert_eq!(rig.state.lists.load(Ordering::SeqCst), passes);
+
+    // The runner is asked at once when the catalog changes, for example after
+    // its restart, however long the next retry would still wait.
+    let before = describes();
+    rig.push(vec![2]);
+    until(
+        || describes() > before,
+        Duration::from_millis(900),
+        "a pending retry held back the pass of a catalog change",
+    )
+    .await;
+
+    *rig.state.describe_override.lock().unwrap() = None;
+    let credentials = rig.harness.credentials();
+    until(
+        || {
+            credentials
+                .lock()
+                .unwrap()
+                .runner_serves
+                .get(fixture::RUNNER_ONE)
+                .is_some_and(|serves| serves.has_fresh_list(crate::now_ms() as i64))
+        },
+        Duration::from_secs(5),
+        "the finished list was not read",
+    )
+    .await;
+    assert_eq!(rig.select().await.0, FrameType::Response);
+    let answered = describes();
+    tokio::time::sleep(Duration::from_millis(2_500)).await;
+    assert_eq!(describes(), answered, "a complete answer needs no retry");
+}
+
+#[tokio::test]
 async fn malformed_classifier_describe_retries_without_a_catalog_push() {
     let rig = Rig::new("watch-classifier-retry").await;
     rig.state.classifier.store(true, Ordering::SeqCst);

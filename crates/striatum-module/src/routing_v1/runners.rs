@@ -1171,7 +1171,11 @@ pub(crate) async fn refresh_loop(
                         )
                         .await
                         {
-                            Refresh::Catalog => break,
+                            Refresh::Catalog => {
+                                discovery.expect_new_lists();
+                                break;
+                            }
+                            Refresh::Backstop => break,
                             Refresh::Describe => {
                                 if !discovery.retry_describes().await {
                                     return;
@@ -1256,6 +1260,8 @@ async fn watch_catalog(
 
 enum Refresh {
     Catalog,
+    /// Nothing changed, but the last answers get old.
+    Backstop,
     Describe,
     Reconnect,
 }
@@ -1281,7 +1287,7 @@ async fn wait_for_catalog_refresh(
             *deadline = (*deadline).min(tokio::time::Instant::now() + WATCH_FALLBACK);
         }
         tokio::select! {
-            _ = tokio::time::sleep_until(*deadline) => return Refresh::Catalog,
+            _ = tokio::time::sleep_until(*deadline) => return Refresh::Backstop,
             _ = wake.notified() => return Refresh::Catalog,
             _ = async { tokio::time::sleep_until(retry.unwrap()).await }, if retry.is_some() => return Refresh::Describe,
             result = changes.changed() => if result.is_err() { return Refresh::Reconnect; },
@@ -1298,6 +1304,26 @@ enum DescribeTarget {
 struct DescribeRetry {
     due: tokio::time::Instant,
     delay: std::time::Duration,
+    cause: RetryCause,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RetryCause {
+    /// The answer is missing or can't be used.
+    Failed,
+    /// The answer is good, but the runner hasn't read all its lists yet.
+    ListsNotReady,
+}
+
+impl RetryCause {
+    /// A harness that never gets ready must not cost more than the regular
+    /// passes, so its runner is asked less and less often.
+    fn longest_delay(self) -> std::time::Duration {
+        match self {
+            Self::Failed => WATCH_RETRY_MAX,
+            Self::ListsNotReady => WATCH_BACKSTOP,
+        }
+    }
 }
 
 struct Discovery<'a> {
@@ -1364,11 +1390,9 @@ impl Discovery<'_> {
             .unwrap_or_default();
         self.retries.retain(|target, _| targets.contains(target));
         for target in targets {
-            if self
-                .retries
-                .get(&target)
-                .is_none_or(|retry| retry.due <= tokio::time::Instant::now())
-            {
+            if self.retries.get(&target).is_none_or(|retry| {
+                retry.cause == RetryCause::ListsNotReady || retry.due <= tokio::time::Instant::now()
+            }) {
                 if !self.describe(target, &policies).await {
                     return false;
                 }
@@ -1376,6 +1400,13 @@ impl Discovery<'_> {
         }
         self.cache.complete_pass();
         true
+    }
+
+    /// A runner that changed, for example by a restart, may finish its lists
+    /// soon, so the wait for them starts again with the shortest delay.
+    fn expect_new_lists(&mut self) {
+        self.retries
+            .retain(|_, retry| retry.cause != RetryCause::ListsNotReady);
     }
 
     fn next_retry(&self) -> Option<tokio::time::Instant> {
@@ -1400,7 +1431,7 @@ impl Discovery<'_> {
     }
 
     async fn describe(&mut self, target: DescribeTarget, policies: &[RunnerPolicy]) -> bool {
-        let success = match &target {
+        let retry = match &target {
             DescribeTarget::Classifier(module) => {
                 let result = super::classifier::fetch_describe(
                     self.consumer,
@@ -1416,7 +1447,7 @@ impl Discovery<'_> {
                 {
                     return false;
                 }
-                self.credentials.lock().is_ok_and(|mut credentials| {
+                let success = self.credentials.lock().is_ok_and(|mut credentials| {
                     let revoked = matches!(result, Ok(None));
                     if revoked {
                         self.classifiers.revoke(module, &mut credentials);
@@ -1428,7 +1459,8 @@ impl Discovery<'_> {
                         crate::now_ms() as i64,
                     );
                     revoked || valid
-                })
+                });
+                (!success).then_some(RetryCause::Failed)
             }
             DescribeTarget::Tiers(module) => {
                 let describe = admission::fetch_describe_result(
@@ -1446,32 +1478,51 @@ impl Discovery<'_> {
                     // advertised. Re-read the catalog before sending a describe.
                     return false;
                 }
-                self.credentials.lock().is_ok_and(|mut credentials| {
-                    self.cache.reply(
-                        module,
-                        describe.as_ref().ok().and_then(Option::as_ref),
-                        &mut credentials,
-                        crate::now_ms() as i64,
-                    )
-                })
+                self.credentials
+                    .lock()
+                    .map_or(Some(RetryCause::Failed), |mut credentials| {
+                        let success = self.cache.reply(
+                            module,
+                            describe.as_ref().ok().and_then(Option::as_ref),
+                            &mut credentials,
+                            crate::now_ms() as i64,
+                        );
+                        if !success {
+                            return Some(RetryCause::Failed);
+                        }
+                        let declared = credentials
+                            .runner_declarations
+                            .get(module)
+                            .and_then(|declaration| declaration.harnesses.as_deref());
+                        credentials
+                            .runner_serves
+                            .get(module)
+                            .is_some_and(|serves| serves.awaits_list(declared))
+                            .then_some(RetryCause::ListsNotReady)
+                    })
             }
         };
-        if success {
+        let Some(cause) = retry else {
             self.retries.remove(&target);
-        } else {
-            // Only a catalog exchange failure replaces the shared consumer. A
-            // describe miss retries just that endpoint without extending its TTL.
-            let delay = self.retries.get(&target).map_or(WATCH_RETRY_MIN, |retry| {
-                (retry.delay * 2).min(WATCH_RETRY_MAX)
+            return true;
+        };
+        // Only a catalog exchange failure replaces the shared consumer. A
+        // describe miss retries just that endpoint without extending its TTL.
+        let delay = self
+            .retries
+            .get(&target)
+            .filter(|retry| retry.cause == cause)
+            .map_or(WATCH_RETRY_MIN, |retry| {
+                (retry.delay * 2).min(cause.longest_delay())
             });
-            self.retries.insert(
-                target,
-                DescribeRetry {
-                    due: tokio::time::Instant::now() + delay,
-                    delay,
-                },
-            );
-        }
+        self.retries.insert(
+            target,
+            DescribeRetry {
+                due: tokio::time::Instant::now() + delay,
+                delay,
+                cause,
+            },
+        );
         true
     }
 }
