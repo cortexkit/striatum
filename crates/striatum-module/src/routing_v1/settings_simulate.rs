@@ -162,9 +162,6 @@ struct Route {
 struct Pick {
     #[serde(flatten)]
     route: Route,
-    /// Neither the preview nor `route.what_if` says which account would take
-    /// the job, so this is always null.
-    account: Option<Value>,
     billing: striatum_core::billing::RouteBilling,
     why: super::task_preview::Why,
 }
@@ -391,7 +388,6 @@ impl<'a> Simulation<'a> {
                 reply.if_plan_runs_out = self.without_plan(&route.plan).await?;
                 reply.pick = Some(Pick {
                     route,
-                    account: None,
                     billing: picked.route.billing,
                     why: picked.why,
                 });
