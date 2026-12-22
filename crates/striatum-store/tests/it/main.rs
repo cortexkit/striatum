@@ -9,6 +9,7 @@ mod observed_speed_query_plan;
 mod quota_reading_log;
 mod read_first_repairs;
 mod reads_off_writer;
+mod release_stores;
 mod retention;
 mod route_state_store;
 mod wal_checkpoints;

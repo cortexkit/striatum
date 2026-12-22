@@ -22,6 +22,13 @@ TRIPLET = r"(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)"
 # The public documentation page ships with every release so the documentation
 # site can publish the page that matches the installed version.
 PAGE = "module-striatum.md"
+# The databases in routing's data folder, with the migrations of each. `ck
+# upgrade` copies only databases that the release names, and undoing an upgrade
+# needs that copy: an older program refuses a newer schema.
+STORES = {
+    "store.db": "crates/striatum-store/migrations",
+    "history.db": "crates/striatum-store/history-migrations",
+}
 
 
 def archive_path(directory, target):
@@ -134,6 +141,21 @@ def core_floor(dry_run):
     return floor
 
 
+def store_formats(root=Path(__file__).resolve().parents[2]):
+    """The schema number of each database: the number of its newest migration."""
+    formats = {}
+    for name, folder in STORES.items():
+        numbers = [
+            int(match[1])
+            for path in (root / folder).glob("*.sql")
+            if (match := re.match(r"([0-9]{3})_", path.name))
+        ]
+        if not numbers:
+            raise ValueError(f"{folder}: no migration names the schema of {name}")
+        formats[name] = max(numbers)
+    return formats
+
+
 def assemble(args):
     validate_revision(args.revision)
     floor = core_floor(args.dry_run)
@@ -155,7 +177,10 @@ def assemble(args):
         shutil.copyfile(sidecar, args.output / sidecar.name)
     attach_page(args.page, args.output)
 
-    manifest: dict[str, object] = {"binaries": {BINARY: {"reports": args.revision}}}
+    manifest: dict[str, object] = {
+        "binaries": {BINARY: {"reports": args.revision}},
+        "stores": store_formats(),
+    }
     if floor is not None:
         manifest["requires_core"] = floor
     (args.output / "release-manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")

@@ -12,6 +12,10 @@ from zipfile import ZipFile
 
 
 ASSETS = Path(__file__).resolve().parents[1] / "release" / "assets.py"
+sys.path.insert(0, str(ASSETS.parent))
+# The line above makes this import possible, so it can't move to the top (E402).
+import assets  # noqa: E402
+
 WORKFLOW = ASSETS.parents[2] / ".github" / "workflows" / "release.yml"
 NOTICES = "THIRD-PARTY-NOTICES.md"
 VERSION = "1.2.3"
@@ -132,6 +136,49 @@ class ReleaseGlibcTests(unittest.TestCase):
             self.assertEqual(archive.namelist(), [self.binary.name, NOTICES])
             self.assertEqual(archive.read(NOTICES), content)
             self.assertEqual(archive.getinfo(NOTICES).external_attr >> 16, 0o100644)
+
+
+class ReleaseManifestTests(unittest.TestCase):
+    def setUp(self):
+        scratch = tempfile.TemporaryDirectory()
+        self.addCleanup(scratch.cleanup)
+        self.root = Path(scratch.name)
+        self.built = self.root / "built"
+        self.output = self.root / "release"
+        (self.root / NOTICES).write_text("Fixture notices\n", encoding="utf-8")
+        (self.root / "page.md").write_text("# Fixture page\n", encoding="utf-8")
+        for target in assets.TARGETS:
+            program = self.root / assets.member_name(target)
+            program.write_bytes(b"fixture program")
+            program.chmod(0o755)
+            self.invoke("pack", self.root, self.built, target)
+            path = assets.archive_path(self.built, target)
+            path.with_suffix(".zip.sha256").write_bytes(assets.checksum(path))
+
+    def invoke(self, *args):
+        subprocess.run(
+            [sys.executable, ASSETS, *args], check=True, stdout=subprocess.DEVNULL, timeout=30,
+            env=dict(os.environ, STRIATUM_REQUIRES_CORE="0.25.12"),
+        )
+
+    def test_names_both_databases_with_their_newest_migration(self):
+        self.invoke("assemble", self.built, self.output, REVISION, "--page", self.root / "page.md")
+        manifest = json.loads((self.output / "release-manifest.json").read_text(encoding="utf-8"))
+
+        crate = ASSETS.parents[2] / "crates" / "striatum-store"
+        newest = {
+            name: max(int(path.name[:3]) for path in (crate / folder).glob("*.sql"))
+            for name, folder in (("store.db", "migrations"), ("history.db", "history-migrations"))
+        }
+        self.assertEqual(manifest, {
+            "binaries": {"ck-striatum": {"reports": REVISION}},
+            "requires_core": "0.25.12",
+            "stores": newest,
+        })
+
+    def test_refuses_a_checkout_without_migrations(self):
+        with self.assertRaisesRegex(ValueError, "no migration names the schema of store.db"):
+            assets.store_formats(self.root)
 
 
 class ReleaseWorkflowTests(unittest.TestCase):
