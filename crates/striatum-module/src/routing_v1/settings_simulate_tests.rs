@@ -798,8 +798,8 @@ async fn a_production_sized_catalog_gets_the_picks_of_what_if() {
     assert!(size < 1_000_000, "{size} bytes");
 }
 
-/// The answers a simulation shares between its previews and panel seats change
-/// nothing, for tasks that differ in how they pay and how fast they run.
+/// A simulation replies the same whether or not it reuses account answers, for
+/// tasks that differ in how they pay and how fast they run.
 #[tokio::test]
 async fn sharing_account_answers_changes_no_simulation() {
     let _clock = crate::InjectedClock::set(FIXTURE_NOW);

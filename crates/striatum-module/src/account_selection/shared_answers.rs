@@ -77,7 +77,9 @@ struct RouteKey {
 
 /// Each answer with the catalog row it was found for. Tasks can hold different
 /// rows of the same model, for example at another tier's prices.
-struct Answers<T>(Mutex<HashMap<RouteKey, Vec<(Option<ModelFact>, T)>>>);
+struct Answers<T>(Mutex<HashMap<RouteKey, ByRow<T>>>);
+
+type ByRow<T> = Vec<(Option<ModelFact>, T)>;
 
 impl<T> Default for Answers<T> {
     fn default() -> Self {

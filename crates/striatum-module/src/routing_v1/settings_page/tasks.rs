@@ -153,7 +153,8 @@ pub(super) async fn evaluate(
         for (at, task) in shown.tasks.iter().enumerate() {
             let points = match task.kind {
                 Kind::Work => points(&answers[at]),
-                // A panel's models still have a reach.
+                // Without a demand the preview still says how difficult a job each
+                // model is good enough for, which the cells of a panel task show.
                 Kind::Panel => Vec::new(),
                 Kind::Chat | Kind::Decision => continue,
             };
