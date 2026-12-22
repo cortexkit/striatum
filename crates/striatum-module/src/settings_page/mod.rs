@@ -18,6 +18,11 @@ mod draft;
     reason = "only the `changes` member of route.settings_page reads it, which isn't served yet"
 )]
 mod effects;
+#[allow(
+    dead_code,
+    reason = "only the `quick_setup` member of route.settings_page reads it, which isn't served yet"
+)]
+mod quick_setup;
 mod request;
 mod rules;
 mod saved;
@@ -29,6 +34,14 @@ pub(crate) use request::open_draft;
 pub(crate) use rules::{Cell, CellState, Target};
 pub(crate) use saved::{held, hold};
 pub(crate) use settings::{panel_classes, Choice, Locked, Setting, Source, View};
+#[allow(
+    unused_imports,
+    reason = "for the `changes` and `quick_setup` members of route.settings_page, which aren't served yet"
+)]
+pub(crate) use {
+    effects::Changes,
+    quick_setup::{Answers, QuickSetup},
+};
 
 #[cfg(test)]
 use saved::Saved;
@@ -39,6 +52,8 @@ mod changes_tests;
 mod draft_tests;
 #[cfg(test)]
 mod property_tests;
+#[cfg(test)]
+mod quick_setup_tests;
 #[cfg(test)]
 pub(crate) mod test_support_tests;
 

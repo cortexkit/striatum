@@ -58,10 +58,7 @@ pub(super) fn rows(shown: &Shown, view: &View<'_>, deps: &Deps<'_>) -> Vec<Row> 
                     locked: order.locked,
                     account_ids: order.value,
                 },
-                // A key that a subscription covers is billed as the plan.
-                paid_automatic: view
-                    .paid_automatic(id)
-                    .filter(|_| plan.billing == RouteBilling::PayPerToken),
+                paid_automatic: view.paid_automatic(id),
                 tasks: shown
                     .tasks
                     .iter()
