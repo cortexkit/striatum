@@ -335,7 +335,7 @@ const MIGRATION_068: &str = include_str!("../migrations/068_account_demand_by_ac
 const MIGRATION_069: &str = include_str!("../migrations/069_task_workload.sql");
 const MIGRATION_071: &str = include_str!("../migrations/071_service_tiers.sql");
 
-fn route_state_migrations() -> [Migration; 108] {
+fn route_state_migrations() -> [Migration; 109] {
     [
         Migration {
             version: 1,
@@ -766,6 +766,10 @@ fn route_state_migrations() -> [Migration; 108] {
             version: 109,
             statements: include_str!("../migrations/109_model_named_only.sql"),
         },
+        Migration {
+            version: 110,
+            statements: include_str!("../migrations/110_catalog_trust.sql"),
+        },
     ]
 }
 
@@ -779,7 +783,7 @@ fn migrate_route_state(store: &SqliteStore, migrations: &[Migration]) -> RouteSt
     #[cfg(any(test, feature = "test-support"))]
     store
         .with_conn(|conn| {
-            named_only_shim::drop_column_before_upgrade(
+            later_columns::drop_before_upgrade(
                 conn,
                 history::version(conn, ROUTE_STATE_NAMESPACE)?,
                 migrations.last().map_or(0, |migration| migration.version),
@@ -958,7 +962,7 @@ mod close_diagnostics;
 pub use close_diagnostics::StoreCloseProgress;
 mod connection_store;
 #[cfg(any(test, feature = "test-support"))]
-mod named_only_shim;
+mod later_columns;
 #[cfg(any(test, feature = "test-support"))]
 mod reader_authorizer;
 pub use account_writer::{AccountCommandError, AccountCommandKind, AccountReply, STATE_DIVERGED};
@@ -1069,11 +1073,11 @@ impl SqliteRouteStateStore {
             .filter(|migration| migration.version <= version)
             .collect();
         let store = Self::open_with_migrations(descriptor, &migrations)?;
-        // Current code needs a column this schema doesn't have yet. The shim
-        // adds it here, and drops it when the store is upgraded.
+        // Current code needs columns this schema doesn't have yet. They are
+        // added here, and dropped when the store is upgraded.
         store
             .store
-            .with_conn(|conn| named_only_shim::add_column(conn, version))
+            .with_conn(|conn| later_columns::add(conn, version))
             .map_err(err)?;
         Ok(store)
     }

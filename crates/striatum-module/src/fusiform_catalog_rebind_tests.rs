@@ -57,7 +57,7 @@ mod rebind_tests {
             let health = Arc::new(Mutex::new(CatalogReachHealth::new(600_000)));
             let mut wire = WakeWire {
                 inner: FakeWire {
-                    status: CatalogStatusReply { catalog_version: 0 },
+                    status: CatalogStatusReply { catalog_version: 0, trust: None },
                     snapshot: decode_catalog_get(&get_reply("catalog.get — one model, current"))
                         .unwrap(),
                     get_calls: 0,
@@ -259,6 +259,7 @@ mod rebind_tests {
                 FusiformCatalogCursor {
                     catalog_version: 10,
                     resolved_at_ms: 1,
+                    trust_id: None,
                 },
             )
             .unwrap();

@@ -9,10 +9,10 @@ use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::{advance, Instant};
 
 const STATUS: &[u8] = include_bytes!("../../../fixtures/catalog-status-first-release-pending.json");
-const PROVIDER: &str = "release-vendor";
+pub(super) const PROVIDER: &str = "release-vendor";
 const MODEL: &str = "first-model";
-const KEY: &str = "release-vendor/first-model";
-const RUNNER: &str = "release-runner";
+pub(super) const KEY: &str = "release-vendor/first-model";
+pub(super) const RUNNER: &str = "release-runner";
 const VERSION: i64 = 123;
 
 #[derive(serde::Deserialize)]
@@ -22,7 +22,7 @@ struct StatusCase<'a> {
     response: &'a RawValue,
 }
 
-fn release_models() -> Value {
+pub(super) fn release_models() -> Value {
     json!({
         KEY: {
             "existence":"present", "limit.context":32000, "limit.output":4096,
@@ -322,7 +322,7 @@ fn hold_clock() -> (std::sync::mpsc::Sender<()>, JoinHandle<()>) {
     (release, task)
 }
 
-fn prepare_pick(harness: &Harness) {
+pub(super) fn prepare_pick(harness: &Harness) {
     harness.set_credentials(BrocaCredentials::default());
     harness.edit_config(|cfg| {
         cfg["runners"] = json!([{"module":RUNNER,"routes":[KEY]}]);
@@ -426,7 +426,7 @@ async fn with_wall_watchdog<T>(stage: &str, work: impl std::future::Future<Outpu
     result
 }
 
-fn select_request() -> Value {
+pub(super) fn select_request() -> Value {
     json!({"consumer":"release-pick", "requirements":{"iq":0}})
 }
 
@@ -563,7 +563,7 @@ async fn first_release_pending_retries_and_picks_on_the_first_good_cycle() {
     );
 }
 
-fn account_request() -> Value {
+pub(super) fn account_request() -> Value {
     json!({"provider":PROVIDER,"model":MODEL,"service_tier":"standard",
         "conversation_key":"release-test","admission_id":"release-test"})
 }

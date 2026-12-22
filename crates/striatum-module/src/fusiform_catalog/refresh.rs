@@ -72,14 +72,29 @@ pub(super) fn needs_catalog_get(
     credentials: Option<&SharedBrocaCredentials>,
     cursor: Option<FusiformCatalogCursor>,
     version: i64,
+    trust: Option<&crate::catalog_trust::Trust>,
 ) -> Result<bool, FusiformCatalogError> {
+    let stored = crate::catalog_trust::Loaded(
+        cursor
+            .iter()
+            .map(|cursor| cursor.trust_id.clone())
+            .collect(),
+    );
+    // A catalog can be replaced without its version moving.
+    if crate::catalog_trust::status_differs(trust, &stored) {
+        return Ok(true);
+    }
     let published_differs = match credentials {
-        Some(cache) => cache
-            .lock()
-            .map_err(|_| error("credential cache poisoned"))?
-            .catalog_snapshot
-            .as_ref()
-            .is_some_and(|snapshot| snapshot.version() != version),
+        Some(cache) => {
+            let guard = cache
+                .lock()
+                .map_err(|_| error("credential cache poisoned"))?;
+            crate::catalog_trust::status_differs(trust, &guard.loaded_trust())
+                || guard
+                    .catalog_snapshot
+                    .as_ref()
+                    .is_some_and(|snapshot| snapshot.version() != version)
+        }
         None => false,
     };
     // The facts transaction advances the cursor before operator grades are

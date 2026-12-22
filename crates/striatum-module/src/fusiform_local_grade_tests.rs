@@ -15,7 +15,7 @@ impl CatalogWire for LocalGradeWire {
         })).unwrap())
     }
     async fn catalog_status(&mut self) -> Result<CatalogStatusReply, FusiformCatalogError> {
-        Ok(CatalogStatusReply { catalog_version: self.version })
+        Ok(CatalogStatusReply { catalog_version: self.version, trust: None })
     }
     async fn local_grades(&mut self) -> Result<media_grades::LocalGrades, FusiformCatalogError> {
         self.reads += 1;

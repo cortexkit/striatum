@@ -31,6 +31,7 @@ impl CatalogWire for Wire {
     async fn catalog_status(&mut self) -> Result<CatalogStatusReply, FusiformCatalogError> {
         Ok(CatalogStatusReply {
             catalog_version: VERSION,
+            trust: None,
         })
     }
 

@@ -127,15 +127,56 @@ impl BrocaCredentials {
         &mut self,
         store: &striatum_store::SqliteRouteStateStore,
     ) -> Result<(), striatum_core::RouteStateStoreError> {
-        Arc::make_mut(&mut self.inner).restored_catalog_cursor =
-            store.fusiform_catalog_cursor()?.is_some();
+        Arc::make_mut(&mut self.inner).restored_catalog_cursor = store.fusiform_catalog_cursor()?;
+        self.inner
+            .catalog_trust
+            .restore(store.fusiform_catalog_withdrawn()?);
         Ok(())
     }
 
     pub(crate) fn awaiting_first_catalog(&self) -> bool {
         // A cursor is written with the full set of facts, and a live snapshot
         // is published after application. Version zero can be a valid cursor.
-        !self.restored_catalog_cursor && self.catalog_snapshot.is_none()
+        self.restored_catalog_cursor.is_none() && self.catalog_snapshot.is_none()
+    }
+
+    /// The trust id of the loaded model list, or of the stored copy until this
+    /// process has read a list. The outer `None` means there is neither.
+    pub(crate) fn loaded_catalog_trust(&self) -> Option<Option<String>> {
+        match &self.catalog_snapshot {
+            Some(snapshot) => Some(snapshot.trust_id().map(str::to_owned)),
+            None => self
+                .restored_catalog_cursor
+                .as_ref()
+                .map(|cursor| cursor.trust_id.clone()),
+        }
+    }
+
+    /// Give every loaded catalog part `id`, as one refresh would.
+    #[cfg(test)]
+    pub(crate) fn stamp_trust(&mut self, id: Option<&str>) {
+        let snapshot = self.catalog_snapshot.as_deref().cloned();
+        self.catalog_snapshot = snapshot.map(|snapshot| Arc::new(snapshot.with_trust_id(id)));
+        self.billing_catalog = self.billing_catalog.clone().with_trust_id(id);
+        if self.plan_prices["prices"].is_array() {
+            self.plan_prices["trust_id"] = serde_json::json!(id);
+        }
+    }
+
+    pub(crate) fn loaded_trust(&self) -> crate::catalog_trust::Loaded {
+        let rates = self
+            .billing_catalog
+            .is_loaded()
+            .then(|| self.billing_catalog.trust_id().map(str::to_owned));
+        let prices = self.plan_prices["prices"]
+            .is_array()
+            .then(|| crate::catalog_trust::reply_id(&self.plan_prices).map(str::to_owned));
+        crate::catalog_trust::Loaded(
+            [self.loaded_catalog_trust(), rates, prices]
+                .into_iter()
+                .flatten()
+                .collect(),
+        )
     }
 
     #[cfg(test)]
@@ -304,7 +345,8 @@ pub struct CredentialData {
     subscription_plan_providers: Option<HashSet<String>>,
     billing_loaded: Arc<tokio::sync::Notify>,
     listing_loaded: Arc<(Mutex<bool>, std::sync::Condvar)>,
-    restored_catalog_cursor: bool,
+    restored_catalog_cursor: Option<striatum_store::FusiformCatalogCursor>,
+    pub(crate) catalog_trust: Arc<crate::catalog_trust::CatalogTrust>,
     pub(crate) catalog_snapshot: Option<Arc<crate::fusiform_catalog::CatalogSnapshot>>,
     pub(crate) catalog_import_coverage: Arc<crate::fusiform_catalog::ImportCoverage>,
     pub(crate) catalog_retirements: Arc<crate::fusiform_catalog::retirements::CatalogRetirements>,
@@ -433,6 +475,21 @@ pub(crate) fn wait_for_first_listing(credentials: &SharedBrocaCredentials) -> bo
 }
 
 pub(crate) fn listing_not_ready(params: &serde_json::Value) -> crate::account_selection::OpReply {
+    not_loaded(
+        params,
+        "Routing is awaiting its first credential listing; retry shortly.",
+        "credential_listing_not_loaded",
+        "routing just started and hasn't read the credential list yet",
+    )
+}
+
+/// Admission's answer while routing has not loaded one of its own inputs.
+pub(crate) fn not_loaded(
+    params: &serde_json::Value,
+    message: &str,
+    cause: &str,
+    reason: &str,
+) -> crate::account_selection::OpReply {
     // Keep the 3-second startup retry interval and candidate explanation, so
     // this earlier check does not change an existing caller's retry behavior.
     let exclusions: Vec<_> = params["candidates"]["accounts"]
@@ -441,15 +498,15 @@ pub(crate) fn listing_not_ready(params: &serde_json::Value) -> crate::account_se
         .flatten()
         .map(|candidate| {
             serde_json::json!({"account_id": candidate["account_id"],
-            "reason": "routing just started and hasn't read the credential list yet"})
+            "reason": reason})
         })
         .collect();
     crate::account_selection::OpReply::typed(
         "account_selection_unavailable",
-        "Routing is awaiting its first credential listing; retry shortly.",
+        message,
         serde_json::json!({"code": "account_selection_unavailable", "retry_after_s": 3,
             "retry_after_ms": 3000,
-            "cause": "credential_listing_not_loaded",
+            "cause": cause,
             "decision_id": params["decision_id"], "exclusions": exclusions}),
     )
 }

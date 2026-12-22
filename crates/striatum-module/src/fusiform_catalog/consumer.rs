@@ -1,6 +1,6 @@
 use std::{collections::BTreeSet, path::Path, sync::Arc, time::Duration};
 
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use serde_json::{json, Value};
 use subc_protocol::{Flags, Frame, FrameType, Priority};
 use subc_transport::{authenticate_client, connection_file, read_frame, write_frame};
@@ -74,15 +74,29 @@ struct CatalogStatusRequest {
     arguments: CatalogStatusArguments,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone)]
 pub(super) struct CatalogStatusReply {
     pub(super) catalog_version: i64,
+    /// Absent from a Model Catalog that predates trust records.
+    pub(super) trust: Option<crate::catalog_trust::Trust>,
 }
 
 pub(super) fn decode_catalog_status(
     bytes: &[u8],
 ) -> Result<CatalogStatusReply, FusiformCatalogError> {
     decode::status(bytes)
+}
+
+/// Ask Model Catalog once for its trust record; `None` when its status has none.
+pub(crate) async fn read_status_trust(
+    connection_file_path: &Path,
+) -> Result<Option<crate::catalog_trust::Trust>, FusiformCatalogError> {
+    let root = connection_file_path.parent().unwrap_or(Path::new("."));
+    let mut client = FusiformCatalogConsumer::connect(connection_file_path, root).await?;
+    let status = client.catalog_status().await?;
+    // The answer is already complete; a failed goodbye doesn't change it.
+    let _ = client.close().await;
+    Ok(status.trust)
 }
 
 /// Short-lived Fusiform connection. Callers create one per bootstrap/poll cycle
@@ -139,6 +153,25 @@ impl FusiformCatalogConsumer {
         let corr = self.next_corr;
         self.next_corr = self.next_corr.wrapping_add(1).max(1);
         corr
+    }
+
+    async fn note_refusal(&self, code: &str) {
+        if let Some(credentials) = &self.credentials {
+            crate::catalog_trust::note_refusal(credentials, code).await;
+        }
+    }
+
+    async fn plan_prices(&mut self, trust_id: &str) -> Result<Value, FusiformCatalogError> {
+        let body = serde_json::to_vec(&json!({"name":"plan.prices", "arguments":{}}))
+            .map_err(FusiformCatalogError::Json)?;
+        let prices: Value = decode::tool_reply(&self.call(body).await?)?;
+        if !prices["prices"].is_array() {
+            return Err(error("Fusiform plan prices reply has no prices"));
+        }
+        if crate::catalog_trust::reply_id(&prices) != Some(trust_id) {
+            return Err(super::mixed_trust());
+        }
+        Ok(prices)
     }
 
     async fn route_open(
@@ -218,6 +251,7 @@ impl FusiformCatalogConsumer {
         if let Some((code, message)) =
             decode::refusal(&reply.body, reply.header.ty == FrameType::Error)
         {
+            self.note_refusal(&code).await;
             return Err(FusiformCatalogError::Refused { code, message });
         }
         if reply.header.ty == FrameType::Error {
@@ -303,7 +337,7 @@ impl CatalogWire for FusiformCatalogConsumer {
         let Some(credentials) = self.credentials.clone() else {
             return Ok(());
         };
-        let (keys, mut cache) = {
+        let (keys, mut cache, trust, trust_id, held_prices) = {
             let guard = credentials
                 .lock()
                 .map_err(|_| error("credential cache lock poisoned"))?;
@@ -311,11 +345,33 @@ impl CatalogWire for FusiformCatalogConsumer {
                 Some(snapshot) => guard.plane_keys_for_catalog(snapshot),
                 None => guard.plane_keys(),
             };
-            (keys, guard.billing_catalog.clone())
+            let trust_id = snapshot
+                .or(guard.catalog_snapshot.as_deref())
+                .and_then(CatalogSnapshot::trust_id)
+                .map(str::to_owned);
+            (
+                keys,
+                guard.billing_catalog.clone(),
+                std::sync::Arc::clone(&guard.catalog_trust),
+                trust_id,
+                crate::catalog_trust::reply_id(&guard.plan_prices).map(str::to_owned),
+            )
         };
         let mut version_changed = false;
         if let Some(snapshot) = snapshot {
-            version_changed = cache.version != Some(snapshot.cursor.catalog_version);
+            version_changed = cache.version != Some(snapshot.cursor.catalog_version)
+                || cache.trust_id != trust_id;
+            let (previous, next) = (cache.trust_id.clone(), trust_id.clone());
+            if cache.is_loaded()
+                && trust
+                    .blocking(move |trust| trust.changed(previous.as_deref(), next.as_deref()))
+                    .await
+            {
+                // Everything below keeps older pages and rates when a new read
+                // fails. None of that may outlive the catalog it came from.
+                cache = Default::default();
+            }
+            cache.trust_id.clone_from(&trust_id);
             cache.version = Some(snapshot.cursor.catalog_version);
             cache.base = base_rates_after(std::mem::take(&mut cache.base), snapshot);
             // The whole-catalog read speaks for every provider's schedules;
@@ -350,7 +406,19 @@ impl CatalogWire for FusiformCatalogConsumer {
             // frames as plane replies so either can carry a refusal.
             let frame = self.call_frame(body).await?;
             let page = decode_plane_get(&frame.body)?;
+            if let PlaneReply::Refused { code, message } = &page {
+                if code == super::WITHDRAWN {
+                    self.note_refusal(code).await;
+                    return Err(FusiformCatalogError::Refused {
+                        code: code.clone(),
+                        message: message.clone(),
+                    });
+                }
+            }
             if let PlaneReply::Served(page) = &page {
+                if page.trust_id != trust_id {
+                    return Err(super::mixed_trust());
+                }
                 if &page.plane.provider_id != provider_id || &page.plane.auth_method != auth_method
                 {
                     return Err(error("Fusiform replied on a different billing plane"));
@@ -373,10 +441,31 @@ impl CatalogWire for FusiformCatalogConsumer {
             }
             cache.pages.insert(key, page);
         }
-        credentials
-            .lock()
-            .map_err(|_| error("credential cache lock poisoned"))?
-            .publish_billing_catalog(cache);
+        // Plan prices are normally read by their own job. After a change of
+        // catalog, requests stay refused until every part comes from the new
+        // one, so read them here instead of waiting for that job.
+        let prices = match &trust_id {
+            Some(id) if snapshot.is_some() && held_prices.as_ref() != Some(id) => {
+                Some(self.plan_prices(id).await?)
+            }
+            _ => None,
+        };
+        trust
+            .blocking(move |trust| super::confirm(trust, trust_id.as_deref()))
+            .await?;
+        let new_prices = prices.is_some();
+        {
+            let mut guard = credentials
+                .lock()
+                .map_err(|_| error("credential cache lock poisoned"))?;
+            if let Some(prices) = prices {
+                guard.publish_plan_prices(&prices);
+            }
+            guard.publish_billing_catalog(cache);
+        }
+        if new_prices {
+            crate::subscription_economics::adopt_plan_prices(&credentials).await;
+        }
         Ok(())
     }
 
@@ -408,6 +497,17 @@ impl CatalogWire for FusiformCatalogConsumer {
                 };
                 let page = decode::CatalogPage::read(&reply, true)?;
                 drop(reply);
+                if whole
+                    .as_ref()
+                    .is_some_and(|whole| whole.trust_id != page.trust_id)
+                {
+                    if restart == MAX_CATALOG_RESTARTS {
+                        return Err(super::mixed_trust());
+                    }
+                    // The catalog's trust changed between pages. Pages from
+                    // both sides must not be combined, so read them all again.
+                    break;
+                }
                 let next = page.next_page_token.clone();
                 if let Some(whole) = whole.as_mut() {
                     whole.append(page)?;

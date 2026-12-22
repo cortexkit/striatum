@@ -649,6 +649,7 @@ pub(super) fn catalog_fact(harness: &Harness, fact: &striatum_core::ModelFact) {
             FusiformCatalogCursor {
                 catalog_version: VERSION.fetch_add(1, Ordering::Relaxed) as i64,
                 resolved_at_ms: NOW as i64,
+                trust_id: None,
             },
         )
         .unwrap();

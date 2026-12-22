@@ -806,6 +806,38 @@ synthetic.
 | `insula-unmetered-pools-v1/usage-get-unmetered.json` | `9532d1065af56ffba2d61f7c1b81da4914dc888200d25caebd8f69182e947d0d` |
 | `insula-unmetered-pools-v1/usage-get-unknown-charge.json` | `4f93164c5714ac1c521f8c6978ee50e5cdaaa5e84c856990bea0695551cef07b` |
 
+## Model Catalog trust record
+
+`fusiform-catalog-trust-v1/` copies the 16 JSON samples, README and
+`SHA256SUMS` byte for byte from Model Catalog's (`fusiform`)
+`fusiform-catalog-trust-v1.tar.gz` (SHA-256
+`975b862ad640ec38e105bed4db912393a7e111ea87a85deefdd231d73f8df2a6`), recorded
+from its private build. The README names the producer test that writes them.
+All JSON files matched `SHA256SUMS` before import. The samples show `trust_id`
+only on a plain `catalog.get`; the paged, login-page, `plan.prices` and
+`quality.grades` replies in routing's tests are written by hand.
+
+| Imported path | SHA-256 |
+| --- | --- |
+| `fusiform-catalog-trust-v1/catalog-get.json` | `16cc4c9053b370ec231c8d6f6e1cd76e59106d242aafbaf73efc891a6b979678` |
+| `fusiform-catalog-trust-v1/first-release-pending-file.json` | `78ea856685e955a29ad6b87fabc952af3ced4a243888297d7136a70e2555be23` |
+| `fusiform-catalog-trust-v1/first-release-pending-status.json` | `50b80ed8c3d8420b625f892c1615cf18d4ea96e8099a5c22bd40f4240d555efb` |
+| `fusiform-catalog-trust-v1/proof-pending-status.json` | `5a144ba2a17165f5e3db6ad133de566d560765f296ed48252f98668a3528a7cc` |
+| `fusiform-catalog-trust-v1/recovered-file.json` | `843cebbe7d6ff97cbc764fa4ff43fcb9f173fdd12e8eef63c76ab2154367a447` |
+| `fusiform-catalog-trust-v1/recovered-status.json` | `05d40a2a1b8d86b45a145de9470b8b0c33d03e509f6f5e6053ba903cd3832cb4` |
+| `fusiform-catalog-trust-v1/restored-file-after.json` | `086120a0cf8bfc6703c9f09cc2f83dc071c57a287f026e0a29c4b8fd6fb415a8` |
+| `fusiform-catalog-trust-v1/restored-file-before.json` | `512d9ec721e24e0555117c1dcd83b607a79dd0d897fe7a971a59a5f895aef3ff` |
+| `fusiform-catalog-trust-v1/restored-status.json` | `17abe6ebcac18f48a0aac2ef55839a7988b66c66de8707b0d5b4faeb6ae4c4ec` |
+| `fusiform-catalog-trust-v1/upgraded-file.json` | `9301360f48bfe711576dc9e96988a10c913cb96359f6815cbf263ebb6a04d4c1` |
+| `fusiform-catalog-trust-v1/upgraded-status.json` | `d3dd936488e008fb4277c71ab84247f603a33737bfdab73095979bfabb50ab29` |
+| `fusiform-catalog-trust-v1/verified-file.json` | `512d9ec721e24e0555117c1dcd83b607a79dd0d897fe7a971a59a5f895aef3ff` |
+| `fusiform-catalog-trust-v1/verified-status.json` | `80ace11f72d9fa337d029eaf24821f1d1552a5f7ec5b73b20e550296faa09075` |
+| `fusiform-catalog-trust-v1/withdrawn-catalog-get.json` | `5131de7c46cee5be6edcb2ddc356e18defbfb614ba2caaf39077a9884d58545a` |
+| `fusiform-catalog-trust-v1/withdrawn-file.json` | `37a404b0430b30eda137d7b06878a779caab1f807acac96f12a3fee2a27dc346` |
+| `fusiform-catalog-trust-v1/withdrawn-status.json` | `8f3579cb1eef2d4b6883f708b1e704262e40455ecb5a947c5159541ee6978302` |
+| `fusiform-catalog-trust-v1/README.md` | `518f7aecdf1e3578e824487f9951cc58881af565ea28126f94858745ca4b02a9` |
+| `fusiform-catalog-trust-v1/SHA256SUMS` | `94d42ae23b7e3af7b35f51c4fb949b2408d1cb3b4d749f58e2e19c3746591d1c` |
+
 ## Token-relay exact model lists and exclusions
 
 `thalamus-pi-exact-serves-1221-v1/` copies `pi.reply.json`,

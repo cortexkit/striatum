@@ -3073,6 +3073,7 @@ fn fusiform_precedence_updates_unscored_facts_and_preserves_same_field_overrides
             FusiformCatalogCursor {
                 catalog_version: 1,
                 resolved_at_ms: 100,
+                trust_id: None,
             },
         )
         .unwrap();
@@ -3100,6 +3101,7 @@ fn fusiform_precedence_updates_unscored_facts_and_preserves_same_field_overrides
             FusiformCatalogCursor {
                 catalog_version: 2,
                 resolved_at_ms: 200,
+                trust_id: None,
             },
         )
         .unwrap();
@@ -3135,6 +3137,7 @@ fn fusiform_precedence_updates_unscored_facts_and_preserves_same_field_overrides
             FusiformCatalogCursor {
                 catalog_version: 3,
                 resolved_at_ms: 300,
+                trust_id: None,
             },
         )
         .unwrap();
@@ -3187,6 +3190,7 @@ fn fusiform_catalog_keys_on_provider_and_model_never_bare_model_id() {
             FusiformCatalogCursor {
                 catalog_version: 7,
                 resolved_at_ms: 700,
+                trust_id: None,
             },
             &["anthropic".to_string(), "openai".to_string()].into(),
         )
@@ -3253,6 +3257,7 @@ fn catalog_service_level_twins_survive_store_reopen() {
             FusiformCatalogCursor {
                 catalog_version: 1,
                 resolved_at_ms: 100,
+                trust_id: None,
             },
             &[base.provider_id.clone()].into(),
         )
@@ -3317,6 +3322,7 @@ fn fusiform_first_sight_rows_are_minted_only_under_operator_known_providers() {
             FusiformCatalogCursor {
                 catalog_version: 9,
                 resolved_at_ms: 900,
+                trust_id: None,
             },
         )
         .unwrap();
@@ -3392,6 +3398,7 @@ fn withdrawn_model_leaves_the_routable_set_and_is_never_minted_on_first_sight() 
             FusiformCatalogCursor {
                 catalog_version: 5,
                 resolved_at_ms: 500,
+                trust_id: None,
             },
         )
         .unwrap();
@@ -3480,6 +3487,7 @@ fn fusiform_apply_treats_a_pair_minted_earlier_in_the_batch_as_stored() {
             FusiformCatalogCursor {
                 catalog_version: 11,
                 resolved_at_ms: 1_100,
+                trust_id: None,
             },
             &std::collections::HashSet::from(["mapped-provider".to_string()]),
         )
@@ -3511,9 +3519,54 @@ fn fusiform_cursor_is_committed_with_the_applied_snapshot() {
     let cursor = FusiformCatalogCursor {
         catalog_version: 11,
         resolved_at_ms: 1_234,
+        trust_id: None,
     };
-    store.apply_fusiform_catalog(&[], cursor).unwrap();
+    store.apply_fusiform_catalog(&[], cursor.clone()).unwrap();
     assert_eq!(store.fusiform_catalog_cursor().unwrap(), Some(cursor));
+}
+
+#[test]
+fn catalog_trust_is_stored_beside_the_cursor_and_survives_an_upgrade() {
+    let rig = Rig::new("catalog-trust");
+    let d = dev_descriptor("striatum", rig.db_path());
+    let store = SqliteRouteStateStore::open_at_version_for_test(&d, 108).unwrap();
+    store
+        .with_writer_for_test(|conn| {
+            conn.execute_batch("INSERT INTO fusiform_catalog_cursor (singleton, catalog_version, resolved_at_ms, updated_at) VALUES (1, 7, 700, 1)")
+        })
+        .unwrap();
+    drop(store);
+
+    let store = rig.open();
+    let mut cursor = FusiformCatalogCursor {
+        catalog_version: 7,
+        resolved_at_ms: 700,
+        trust_id: None,
+    };
+    assert_eq!(
+        store.fusiform_catalog_cursor().unwrap(),
+        Some(cursor.clone())
+    );
+    assert!(!store.fusiform_catalog_withdrawn().unwrap());
+
+    cursor.trust_id = Some("first".into());
+    store.apply_fusiform_catalog(&[], cursor.clone()).unwrap();
+    store.set_fusiform_catalog_withdrawn(true).unwrap();
+    drop(store);
+    let store = rig.open();
+    assert_eq!(
+        store.fusiform_catalog_cursor().unwrap(),
+        Some(cursor.clone())
+    );
+    assert!(store.fusiform_catalog_withdrawn().unwrap());
+
+    // Applying a catalog doesn't end a withdrawal; only a verified record does.
+    cursor.trust_id = None;
+    store.apply_fusiform_catalog(&[], cursor.clone()).unwrap();
+    assert_eq!(store.fusiform_catalog_cursor().unwrap(), Some(cursor));
+    assert!(store.fusiform_catalog_withdrawn().unwrap());
+    store.set_fusiform_catalog_withdrawn(false).unwrap();
+    assert!(!store.fusiform_catalog_withdrawn().unwrap());
 }
 
 fn class_obs(
@@ -4405,6 +4458,7 @@ fn complete_catalog_sync_stamps_missing_rows_and_prunes_unpicked_absence() {
             FusiformCatalogCursor {
                 catalog_version: 100,
                 resolved_at_ms: now_ms,
+                trust_id: None,
             },
             &HashSet::new(),
             &HashSet::new(),
@@ -4619,6 +4673,7 @@ fn new_routes_inherit_the_provider_wall_cause_through_the_insert_trigger() {
             FusiformCatalogCursor {
                 catalog_version: 1,
                 resolved_at_ms: 100,
+                trust_id: None,
             },
         )
         .unwrap();
@@ -4684,14 +4739,18 @@ fn migration_83_preserves_unknown_classification_and_catalog_refreshes_all_varia
     let cursor = FusiformCatalogCursor {
         catalog_version: 1,
         resolved_at_ms: 1,
+        trust_id: None,
     };
     store
-        .apply_fusiform_catalog(&[update(Some("transcription"), None)], cursor)
+        .apply_fusiform_catalog(&[update(Some("transcription"), None)], cursor.clone())
         .unwrap();
     let typed_fingerprint = store.catalog_fingerprint().unwrap();
     assert_ne!(initial_fingerprint, typed_fingerprint);
     store
-        .apply_fusiform_catalog(&[update(Some("transcription"), Some("decision"))], cursor)
+        .apply_fusiform_catalog(
+            &[update(Some("transcription"), Some("decision"))],
+            cursor.clone(),
+        )
         .unwrap();
     assert_ne!(typed_fingerprint, store.catalog_fingerprint().unwrap());
     let mut variant = initial.clone();
@@ -4704,7 +4763,9 @@ fn migration_83_preserves_unknown_classification_and_catalog_refreshes_all_varia
     }
     let mut discovered = update(Some("image"), Some("extraction"));
     discovered.model_id = "new-image-engine".into();
-    store.apply_fusiform_catalog(&[discovered], cursor).unwrap();
+    store
+        .apply_fusiform_catalog(&[discovered], cursor.clone())
+        .unwrap();
     let fact = store
         .get_fact_by_route_key("anthropic/new-image-engine")
         .unwrap()

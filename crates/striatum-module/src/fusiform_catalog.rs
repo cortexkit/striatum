@@ -66,6 +66,7 @@ mod variant_marks;
 
 #[cfg(test)]
 use consumer::decode_catalog_status;
+pub(crate) use consumer::read_status_trust;
 pub use consumer::FusiformCatalogConsumer;
 use consumer::{CatalogStatusReply, CatalogWire};
 #[cfg(test)]
@@ -101,6 +102,68 @@ impl fmt::Display for FusiformCatalogError {
 }
 
 impl std::error::Error for FusiformCatalogError {}
+
+/// Model Catalog's refusal code while its catalog is withdrawn.
+const WITHDRAWN: &str = fusiform_protocol::CODE_CATALOG_WITHDRAWN;
+
+impl FusiformCatalogError {
+    fn is_withdrawn(&self) -> bool {
+        matches!(self, Self::Refused { code, .. } if code == WITHDRAWN)
+    }
+}
+
+fn withdrawn() -> FusiformCatalogError {
+    FusiformCatalogError::Refused {
+        code: WITHDRAWN.into(),
+        message: "Model Catalog's catalog is withdrawn".into(),
+    }
+}
+
+/// Check once more, just before publishing, that data read under `id` still
+/// belongs to the current catalog.
+fn confirm(
+    trust: &crate::catalog_trust::CatalogTrust,
+    id: Option<&str>,
+) -> Result<(), FusiformCatalogError> {
+    use fusiform_protocol::CatalogUse;
+    match trust.confirm(id) {
+        CatalogUse::Current => Ok(()),
+        CatalogUse::Refresh => Err(error("the catalog's trust changed while it was being read")),
+        CatalogUse::Withdrawn => Err(withdrawn()),
+    }
+}
+
+/// Take a status reply's trust record, and stop the cycle if the catalog may
+/// not be read.
+async fn check_status_trust(
+    credentials: Option<&crate::broca_credentials::SharedBrocaCredentials>,
+    status: &CatalogStatusReply,
+) -> Result<(), FusiformCatalogError> {
+    let Some(credentials) = credentials else {
+        return Ok(());
+    };
+    let trust = Arc::clone(
+        &credentials
+            .lock()
+            .map_err(|_| error("credential cache poisoned"))?
+            .catalog_trust,
+    );
+    let record = status.trust.clone();
+    let still_withdrawn = trust
+        .blocking(move |trust| {
+            trust.note_status(record);
+            trust.still_withdrawn()
+        })
+        .await;
+    if crate::catalog_trust::status_withdrawn(status.trust.as_ref()) || still_withdrawn {
+        return Err(withdrawn());
+    }
+    Ok(())
+}
+
+fn mixed_trust() -> FusiformCatalogError {
+    error("Fusiform replies of one refresh belong to different catalogs")
+}
 
 fn error(message: impl Into<String>) -> FusiformCatalogError {
     FusiformCatalogError::Message(message.into())
@@ -482,6 +545,16 @@ impl CatalogSnapshot {
         self.cursor.catalog_version
     }
 
+    pub(crate) fn trust_id(&self) -> Option<&str> {
+        self.cursor.trust_id.as_deref()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_trust_id(mut self, id: Option<&str>) -> Self {
+        self.cursor.trust_id = id.map(str::to_owned);
+        self
+    }
+
     /// Keep the provider index tied to the version of the catalog that supplied it.
     pub(crate) fn provider_index(&self) -> (i64, BTreeSet<String>) {
         let providers = self
@@ -497,7 +570,7 @@ impl CatalogSnapshot {
     /// snapshot to a store directly.
     #[cfg(test)]
     pub(crate) fn parts(&self) -> (&[FusiformFactUpdate], FusiformCatalogCursor) {
-        (&self.facts, self.cursor)
+        (&self.facts, self.cursor.clone())
     }
 }
 
@@ -533,6 +606,7 @@ struct BillingRule {
 #[derive(Debug, Clone, PartialEq)]
 struct PlanePage {
     plane: PlaneDescriptor,
+    trust_id: Option<String>,
     rates: BTreeMap<String, Arc<ModelRates>>,
     token_limits: BTreeMap<String, PlaneTokenLimits>,
     wire_apis: BTreeMap<String, String>,
@@ -593,6 +667,7 @@ fn decode_plane_get(bytes: &[u8]) -> Result<PlaneReply, FusiformCatalogError> {
     Ok(PlaneReply::Served(PlanePage {
         plane: serde_json::from_value(value["plane"].clone())
             .map_err(FusiformCatalogError::Json)?,
+        trust_id: crate::catalog_trust::reply_id(&value).map(str::to_owned),
         rates: model_rates(models)?,
         // The row already contains the resolved fact; fact_overrides only
         // explains where that value came from.
@@ -686,6 +761,7 @@ impl RouteTimeWindows {
 #[derive(Debug, Clone, Default, PartialEq)]
 pub(crate) struct PlaneCatalog {
     version: Option<i64>,
+    trust_id: Option<String>,
     base: BTreeMap<String, Arc<ModelRates>>,
     pages: BTreeMap<(String, String), PlaneReply>,
     retry_at: BTreeMap<(String, String), tokio::time::Instant>,
@@ -818,6 +894,16 @@ impl PlaneCatalog {
             .collect()
     }
 
+    pub(crate) fn trust_id(&self) -> Option<&str> {
+        self.trust_id.as_deref()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_trust_id(mut self, id: Option<&str>) -> Self {
+        self.trust_id = id.map(str::to_owned);
+        self
+    }
+
     pub(crate) fn is_loaded(&self) -> bool {
         self.version.is_some()
     }
@@ -892,6 +978,7 @@ impl PlaneCatalog {
                             source_ref: None,
                             review_by_ms: None,
                         },
+                        trust_id: None,
                         rates: BTreeMap::from([(
                             format!("{}/{}", fact.provider_id, fact.model_id),
                             Arc::new(ModelRates {
@@ -1184,6 +1271,7 @@ fn decode_catalog_get_legacy(bytes: &[u8]) -> Result<CatalogSnapshot, FusiformCa
         cursor: FusiformCatalogCursor {
             catalog_version: reply.catalog_version,
             resolved_at_ms: reply.resolved_at_ms,
+            trust_id: None,
         },
         model_index: facts
             .iter()
@@ -1517,11 +1605,29 @@ pub(crate) fn apply_mapped_catalog(
     if let Some(provider) = explicit_provider {
         providers.insert(provider.to_string());
     }
-    let retained: HashSet<(String, String)> = snapshot.retained.iter().cloned().collect();
+    let mut retained: HashSet<(String, String)> = snapshot.retained.iter().cloned().collect();
+    if let Some(credentials) = credentials {
+        let (trust, loaded) = {
+            let guard = credentials
+                .lock()
+                .map_err(|_| error("credential cache poisoned"))?;
+            (
+                Arc::clone(&guard.catalog_trust),
+                guard.loaded_catalog_trust(),
+            )
+        };
+        // The read can have taken long enough for trust to change under it.
+        confirm(&trust, snapshot.trust_id())?;
+        if loaded.is_some_and(|loaded| trust.changed(loaded.as_deref(), snapshot.trust_id())) {
+            // An unreadable entry normally keeps its stored row. That row is
+            // from another catalog here, so it is marked absent instead.
+            retained.clear();
+        }
+    }
     crate::account_writer::apply_fusiform_catalog_snapshot_for_providers(
         store,
         &snapshot.facts,
-        snapshot.cursor,
+        snapshot.cursor.clone(),
         &providers,
         &retained,
     )
@@ -1723,6 +1829,7 @@ async fn poll_cycle<C: CatalogWire>(
     if let Ok(mut health) = health.lock() {
         health.note_reached(now_ms());
     }
+    check_status_trust(client.credentials().as_ref(), &status).await?;
     let cursor_store = Arc::clone(store);
     let cursor = on_blocking_thread(move || {
         cursor_store
@@ -1731,8 +1838,12 @@ async fn poll_cycle<C: CatalogWire>(
     })
     .await?;
     let credentials = client.credentials();
-    let should_get =
-        refresh::needs_catalog_get(credentials.as_ref(), cursor, status.catalog_version)?;
+    let should_get = refresh::needs_catalog_get(
+        credentials.as_ref(),
+        cursor.clone(),
+        status.catalog_version,
+        status.trust.as_ref(),
+    )?;
     let get_calls = if should_get {
         let snapshot = media_grades::refresh_snapshot(client).await?;
         striatum_store::job_timing::run(
@@ -1801,15 +1912,22 @@ pub async fn catalog_refresh_loop(
     let _ = std::fs::create_dir_all(&project_root);
     let mut bootstrapped = false;
     let mut last_logged_error: Option<String> = None;
-    let (wake, rebind_wake) = {
+    let (wake, rebind_wake, trust) = {
         let mut guard = credentials.lock().unwrap();
         guard.connection_file_path = Some(connection_file_path.clone());
         (
             Arc::clone(&guard.catalog_wake),
             Arc::clone(&guard.catalog_rebind_wake),
+            Arc::clone(&guard.catalog_trust),
         )
     };
+    let save_trust = || async {
+        let store = Arc::clone(&store);
+        trust.blocking(move |trust| trust.save(&store)).await;
+    };
     loop {
+        // Store a withdrawal even when Model Catalog can't be reached.
+        save_trust().await;
         let result = striatum_store::job_timing::run("catalog_poll", async {
             match FusiformCatalogConsumer::connect(&connection_file_path, &project_root).await {
                 Ok(mut consumer) if bootstrapped => {
@@ -1825,6 +1943,11 @@ pub async fn catalog_refresh_loop(
                 }
                 Ok(mut consumer) => {
                     consumer.credentials = Some(Arc::clone(&credentials));
+                    if trust.blocking(|trust| trust.still_withdrawn()).await {
+                        // Without a file, only a status can end a withdrawal.
+                        let status = consumer.catalog_status().await?;
+                        check_status_trust(Some(&credentials), &status).await?;
+                    }
                     bootstrap_cycle(
                         &mut consumer,
                         &store,
@@ -1838,6 +1961,10 @@ pub async fn catalog_refresh_loop(
             }
         })
         .await;
+        // The replies read in this cycle can have changed the state.
+        if trust.unsaved() {
+            save_trust().await;
+        }
         match result {
             Ok(_) => {
                 bootstrapped = true;
@@ -1846,6 +1973,20 @@ pub async fn catalog_refresh_loop(
                     health.set_poll_ms(cadence);
                 }
                 let delay = refresh::poll_delay(&credentials, Duration::from_millis(cadence));
+                if wait_for_catalog_cycle(&wake, &rebind_wake, delay).await {
+                    bootstrapped = false;
+                }
+            }
+            // Model Catalog is up and says its catalog may not be used. That is
+            // no outage: keep the stored copy and the normal cadence. Requests
+            // are refused meanwhile, and wake this loop once trust returns.
+            Err(reason) if reason.is_withdrawn() => {
+                let cadence = crate::config_overrides::live_config(&config_path).catalog_poll_ms();
+                if let Ok(mut health) = health.lock() {
+                    health.set_poll_ms(cadence);
+                    health.note_reached(now_ms());
+                }
+                let delay = Duration::from_millis(cadence);
                 if wait_for_catalog_cycle(&wake, &rebind_wake, delay).await {
                     bootstrapped = false;
                 }

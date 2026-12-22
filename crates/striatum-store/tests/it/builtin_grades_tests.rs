@@ -46,6 +46,7 @@ fn cursor(version: i64) -> FusiformCatalogCursor {
     FusiformCatalogCursor {
         catalog_version: version,
         resolved_at_ms: 100 * version,
+        trust_id: None,
     }
 }
 

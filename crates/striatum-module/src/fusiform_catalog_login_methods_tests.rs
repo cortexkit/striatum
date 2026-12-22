@@ -68,7 +68,7 @@ mod login_methods_tests {
         store
             .apply_fusiform_catalog_for_providers(
                 &snapshot.facts,
-                snapshot.cursor,
+                snapshot.cursor.clone(),
                 &["openai".into(), "anthropic".into(), "google".into()].into(),
             )
             .unwrap();
@@ -280,7 +280,7 @@ mod login_methods_tests {
         store
             .apply_fusiform_catalog_for_providers(
                 &updates,
-                snapshot.cursor,
+                snapshot.cursor.clone(),
                 &["google".into()].into(),
             )
             .unwrap();

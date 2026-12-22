@@ -2925,6 +2925,7 @@ fn every_production_block_writer_writes_inside_an_account_command() {
             crate::FusiformCatalogCursor {
                 catalog_version: 1,
                 resolved_at_ms: now,
+                trust_id: None,
             },
         )
         .unwrap();

@@ -6,7 +6,7 @@ use crate::{
         map_scoped_window, parse_rfc3339_ms, scope_family_for_model, AccountEntry,
         AccountQuotaState, AgeBand, SharedAccountQuota,
     },
-    quota_consumer::QuotaConsumer,
+    quota_consumer::{QuotaConsumer, QuotaConsumerError},
 };
 use serde_json::{json, Value};
 
@@ -729,14 +729,21 @@ fn build_with_credentials(
     out
 }
 
-pub(crate) async fn fetch_plan_prices(connection: &Path, project: &Path) -> Option<Value> {
+pub(crate) async fn fetch_plan_prices(
+    connection: &Path,
+    project: &Path,
+    credentials: &crate::broca_credentials::SharedBrocaCredentials,
+) -> Option<Value> {
     let mut fusi = QuotaConsumer::connect_module(connection, project, "fusiform", "tool_provider")
         .await
         .ok()?;
     let reply = fusi
         .query(json!({"name":"plan.prices", "arguments":{}}))
-        .await
-        .ok()?;
+        .await;
+    if let Err(QuotaConsumerError::Refused { code, .. }) = &reply {
+        crate::catalog_trust::note_refusal(credentials, code).await;
+    }
+    let reply = reply.ok()?;
     reply["prices"].is_array().then_some(reply)
 }
 
@@ -780,10 +787,8 @@ pub(crate) async fn refresh(
     // Admission needs plan prices even when Astro's spend report is slow.
     // Publish them as soon as Fusiform answers, without waiting for Astro.
     let prices = async {
-        if let Some(prices) = fetch_plan_prices(connection, project).await {
-            if let Ok(mut credentials) = credentials.lock() {
-                credentials.publish_plan_prices(&prices);
-            }
+        if let Some(prices) = fetch_plan_prices(connection, project, credentials).await {
+            crate::catalog_trust::publish_plan_prices(credentials, &prices).await;
         }
     };
     let ((), report) = tokio::join!(
@@ -826,6 +831,45 @@ pub(crate) async fn refresh(
         (guard.prepare(now), previous_inputs)
     };
     drop(previous_inputs);
+    build_and_publish(work).await;
+    // A catalog refresh can publish another catalog's prices while this job was
+    // collecting its inputs. Don't leave the older ones behind.
+    adopt_plan_prices(credentials).await;
+}
+
+/// Rebuild plan values from the published prices when they come from another
+/// catalog than the prices last used here.
+pub(crate) async fn adopt_plan_prices(
+    credentials: &crate::broca_credentials::SharedBrocaCredentials,
+) {
+    use crate::catalog_trust::reply_id;
+    let Some(prices) = credentials
+        .lock()
+        .ok()
+        .map(|credentials| credentials.plan_prices.clone())
+    else {
+        return;
+    };
+    let work = {
+        let Ok(mut guard) = cache().lock() else {
+            return;
+        };
+        let Some(inputs) = guard
+            .inputs
+            .as_ref()
+            .filter(|inputs| reply_id(&inputs.prices) != reply_id(&prices))
+        else {
+            return;
+        };
+        let inputs = Inputs {
+            state: inputs.state.clone(),
+            prices,
+            credentials: inputs.credentials.clone(),
+            unpriced_tiers: inputs.unpriced_tiers.clone(),
+        };
+        guard.inputs = Some(Arc::new(inputs));
+        guard.prepare(crate::now_ms() as i64)
+    };
     build_and_publish(work).await;
 }
 

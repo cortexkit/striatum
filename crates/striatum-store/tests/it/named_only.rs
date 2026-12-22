@@ -68,6 +68,7 @@ fn named_only_mark_follows_the_catalog_across_reopens() {
                 FusiformCatalogCursor {
                     catalog_version: version,
                     resolved_at_ms: version,
+                    trust_id: None,
                 },
             )
             .unwrap();

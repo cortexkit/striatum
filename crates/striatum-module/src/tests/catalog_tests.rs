@@ -400,6 +400,7 @@ fn panel_canonical_ids_follow_score_alias_rows_to_their_target() {
             striatum_store::FusiformCatalogCursor {
                 catalog_version: 1,
                 resolved_at_ms: 1,
+                trust_id: None,
             },
             &["openrouter", "opencode"]
                 .into_iter()

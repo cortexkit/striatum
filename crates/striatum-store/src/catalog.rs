@@ -48,10 +48,13 @@ pub struct CatalogFact {
 }
 
 /// Durable cursor committed atomically with a Fusiform catalog snapshot.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FusiformCatalogCursor {
     pub catalog_version: i64,
     pub resolved_at_ms: i64,
+    /// The producer's trust record these facts were served under. `None` for
+    /// facts stored before the producer sent an id.
+    pub trust_id: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -1039,19 +1042,45 @@ impl SqliteRouteStateStore {
             .with_conn(|connection: &Connection| {
                 connection
                     .query_row(
-                        "SELECT catalog_version, resolved_at_ms
+                        "SELECT catalog_version, resolved_at_ms, trust_id
                          FROM fusiform_catalog_cursor WHERE singleton = 1",
                         [],
                         |row| {
                             Ok(FusiformCatalogCursor {
                                 catalog_version: row.get(0)?,
                                 resolved_at_ms: row.get(1)?,
+                                trust_id: row.get(2)?,
                             })
                         },
                     )
                     .optional()
             })
             .map_err(err)
+    }
+
+    /// Whether the last trust record seen for the stored catalog withdrew it.
+    pub fn fusiform_catalog_withdrawn(&self) -> RouteStateResult<bool> {
+        self.store
+            .with_conn(|connection: &Connection| {
+                connection
+                    .query_row(
+                        "SELECT trust_withdrawn IS 1 FROM fusiform_catalog_cursor
+                         WHERE singleton = 1",
+                        [],
+                        |row| row.get(0),
+                    )
+                    .optional()
+            })
+            .map(|withdrawn| withdrawn.unwrap_or(false))
+            .map_err(err)
+    }
+
+    /// Record beside the stored catalog whether its trust was last seen
+    /// withdrawn. A store that never held a catalog has nothing to mark.
+    pub fn set_fusiform_catalog_withdrawn(&self, withdrawn: bool) -> RouteStateResult<()> {
+        self.account_command(crate::AccountCommandKind::Maintenance, move |tx| {
+            tx.set_fusiform_catalog_withdrawn(withdrawn)
+        })
     }
 
     /// Apply a batch of Fusiform facts and advance its cursor atomically. The
@@ -1067,7 +1096,7 @@ impl SqliteRouteStateStore {
     ) -> RouteStateResult<()> {
         let facts = facts.to_owned();
         self.account_command(crate::AccountCommandKind::Maintenance, move |tx| {
-            tx.apply_fusiform_catalog(&facts, cursor)
+            tx.apply_fusiform_catalog(&facts, cursor.clone())
         })
     }
 
@@ -1083,7 +1112,7 @@ impl SqliteRouteStateStore {
         let facts = facts.to_owned();
         let mapped_providers = mapped_providers.to_owned();
         self.account_command(crate::AccountCommandKind::Maintenance, move |tx| {
-            tx.apply_fusiform_catalog_for_providers(&facts, cursor, &mapped_providers)
+            tx.apply_fusiform_catalog_for_providers(&facts, cursor.clone(), &mapped_providers)
         })
     }
 
@@ -1107,7 +1136,7 @@ impl SqliteRouteStateStore {
         self.account_command(crate::AccountCommandKind::Maintenance, move |tx| {
             tx.apply_fusiform_catalog_snapshot_for_providers(
                 &facts,
-                cursor,
+                cursor.clone(),
                 &mapped_providers,
                 &retained,
             )
@@ -1141,6 +1170,20 @@ impl SqliteRouteStateStore {
 }
 
 impl crate::AccountTx<'_> {
+    pub fn set_fusiform_catalog_withdrawn(&self, withdrawn: bool) -> RouteStateResult<()> {
+        #[cfg(any(test, feature = "test-support"))]
+        let _writer_entry =
+            crate::writer_entry_trace::enter("account_tx::catalog::set_fusiform_catalog_withdrawn");
+        self.command_sql(|connection: &Connection| {
+            connection.execute(
+                "UPDATE fusiform_catalog_cursor SET trust_withdrawn = ?1 WHERE singleton = 1",
+                [withdrawn.then_some(1_i64)],
+            )?;
+            Ok(())
+        })
+        .map_err(err)
+    }
+
     pub fn apply_fusiform_catalog(
         &self,
         facts: &[FusiformFactUpdate],
@@ -1436,13 +1479,19 @@ impl crate::AccountTx<'_> {
                 crate::block_state::model_retirement::clear_confirmed_retirements(tx, facts)?;
                 tx.execute(
                     "INSERT INTO fusiform_catalog_cursor (
-                       singleton, catalog_version, resolved_at_ms, updated_at
-                     ) VALUES (1, ?1, ?2, ?3)
+                       singleton, catalog_version, resolved_at_ms, updated_at, trust_id
+                     ) VALUES (1, ?1, ?2, ?3, ?4)
                      ON CONFLICT(singleton) DO UPDATE SET
                        catalog_version = excluded.catalog_version,
                        resolved_at_ms = excluded.resolved_at_ms,
-                       updated_at = excluded.updated_at",
-                    params![cursor.catalog_version, cursor.resolved_at_ms, now_ms()],
+                       updated_at = excluded.updated_at,
+                       trust_id = excluded.trust_id",
+                    params![
+                        cursor.catalog_version,
+                        cursor.resolved_at_ms,
+                        now_ms(),
+                        cursor.trust_id
+                    ],
                 )?;
                 Ok(())
             })
@@ -1701,6 +1750,7 @@ mod tests {
                 FusiformCatalogCursor {
                     catalog_version: 3,
                     resolved_at_ms: 300,
+                    trust_id: None,
                 },
             )
             .unwrap();

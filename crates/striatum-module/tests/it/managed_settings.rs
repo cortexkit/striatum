@@ -360,8 +360,9 @@ async fn capable_daemon_gets_a_declaration_without_a_startup_flag() {
     );
 }
 
-#[tokio::test]
-async fn account_request_before_settings_reaches_account_handler_after_startup() {
+/// Repeat a granted admission that was sent before the settings arrived.
+/// Returns its answer, the recorded one, and whether it came too early.
+async fn repeat_admission_before_settings(trust: Option<&[u8]>) -> (Frame, Value, bool) {
     use cortexkit_role_routing::account::{
         parse_account_for_request_serving, Account, AccountForAnswer, AccountPin, AccountReason,
         AccountReasonCode, Admission,
@@ -420,6 +421,11 @@ async fn account_request_before_settings_reaches_account_handler_after_startup()
                 now as i64,
             )
             .unwrap();
+        if let Some(trust) = trust {
+            let folder = root.join("data/cortexkit/fusiform");
+            std::fs::create_dir_all(&folder).unwrap();
+            std::fs::write(folder.join("catalog-trust.json"), trust).unwrap();
+        }
     })
     .await;
     let declare = rig.declare().await;
@@ -461,6 +467,18 @@ async fn account_request_before_settings_reaches_account_handler_after_startup()
     } else {
         recv(&mut rig.peer).await
     };
+    rig.finish().await;
+    (answer, expected, answered_early)
+}
+
+#[tokio::test]
+async fn account_request_before_settings_reaches_account_handler_after_startup() {
+    // No Model Catalog runs here, so only its trust file can say that the
+    // catalog may be used.
+    let (answer, expected, answered_early) = repeat_admission_before_settings(Some(
+        include_bytes!("../../fixtures/fusiform-catalog-trust-v1/upgraded-file.json"),
+    ))
+    .await;
     let reply = body(&answer);
     assert_eq!(
         (answer.header.ty, answer.header.corr),
@@ -469,7 +487,18 @@ async fn account_request_before_settings_reaches_account_handler_after_startup()
     );
     assert_eq!(reply["result"], expected);
     assert!(!answered_early, "routing answered before settings arrived");
-    rig.finish().await;
+}
+
+#[tokio::test]
+async fn a_repeated_admission_waits_for_a_trust_file_or_a_model_catalog_answer() {
+    let (answer, _, _) = repeat_admission_before_settings(None).await;
+    let reply = body(&answer);
+    assert_eq!(
+        (answer.header.ty, answer.header.corr),
+        (FrameType::Error, 82),
+        "{reply}"
+    );
+    assert_eq!(reply["code"], "routing_not_ready", "{reply}");
 }
 
 #[tokio::test]
