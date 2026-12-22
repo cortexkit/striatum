@@ -152,6 +152,17 @@ impl BrocaCredentials {
         }
     }
 
+    /// The version of the same model list.
+    pub(crate) fn loaded_catalog_version(&self) -> Option<i64> {
+        match &self.catalog_snapshot {
+            Some(snapshot) => Some(snapshot.version()),
+            None => self
+                .restored_catalog_cursor
+                .as_ref()
+                .map(|cursor| cursor.catalog_version),
+        }
+    }
+
     /// Give every loaded catalog part `id`, as one refresh would.
     #[cfg(test)]
     pub(crate) fn stamp_trust(&mut self, id: Option<&str>) {

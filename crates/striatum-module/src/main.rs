@@ -79,11 +79,6 @@ mod select_concurrency;
 mod select_policy;
 mod service_tiers;
 mod serving_index;
-#[allow(
-    dead_code,
-    unused_imports,
-    reason = "the route.settings_page operation that calls it is not registered yet"
-)]
 mod settings_page;
 mod shutdown;
 #[cfg(test)]
@@ -214,6 +209,9 @@ const ROUTE_HEAD_CHOICES_OP: &str = "route.head_choices";
 /// `accounts.order` takes, for the desktop's account order picker.
 const ROUTE_ACCOUNT_CHOICES_OP: &str = "route.account_choices";
 const ROUTE_LADDER_CHOICES_OP: &str = "route.ladder_choices";
+/// Which model would take one job under settings that may not be saved yet, for
+/// the settings page's Simulation tab. It records nothing.
+const ROUTE_SETTINGS_SIMULATE_OP: &str = "route.settings_simulate";
 /// Live catalog write: add a model or adjust its scores/metadata without a
 /// store migration or module deploy. Merge semantics against the stored fact;
 /// writes land as FactSource::Override so a re-seed never reverts them.
@@ -731,6 +729,7 @@ pub(crate) fn handles(method: &str) -> bool {
             | ROUTE_HEAD_CHOICES_OP
             | ROUTE_ACCOUNT_CHOICES_OP
             | ROUTE_LADDER_CHOICES_OP
+            | ROUTE_SETTINGS_SIMULATE_OP
             | ROUTE_MODEL_UPSERT_OP
             | ROUTE_LIST_UNSCORED_OP
             | ROUTE_LIST_CANONICAL_GAPS_OP
@@ -824,6 +823,14 @@ pub(crate) fn served_operations() -> Vec<ManagementOperation> {
             name: ROUTE_LADDER_CHOICES_OP.to_string(),
             kind: ManagementOperationKind::Query,
             description: Some("List model and effort choices for a task's preference order".into()),
+        },
+        ManagementOperation {
+            name: ROUTE_SETTINGS_SIMULATE_OP.to_string(),
+            kind: ManagementOperationKind::Query,
+            description: Some(
+                "Show which model would take one job under the saved or edited settings, without recording anything (this computer only)"
+                    .to_string(),
+            ),
         },
         ManagementOperation {
             name: ROUTE_ACCOUNT_CHOICES_OP.to_string(),

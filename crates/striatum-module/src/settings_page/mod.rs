@@ -11,19 +11,42 @@ use serde::{Deserialize, Serialize};
 use striatum_core::billing::BillingPlane;
 use subc_protocol::ErrorBody;
 
+#[allow(
+    dead_code,
+    reason = "only the page itself, not a simulation, changes settings"
+)]
 mod changes;
 mod draft;
+#[allow(
+    dead_code,
+    reason = "only the page itself, not a simulation, lists changes"
+)]
 mod effects;
+mod request;
+#[allow(
+    dead_code,
+    reason = "only the page itself, not a simulation, shows rules"
+)]
 mod rules;
 mod saved;
+#[allow(
+    dead_code,
+    reason = "only the page itself, not a simulation, shows settings"
+)]
 mod settings;
 
-pub(crate) use changes::Change;
 pub(crate) use draft::{Draft, Edit};
-pub(crate) use effects::Changes;
-pub(crate) use rules::{Cell, CellState, Target};
-pub(crate) use saved::{held, hold, Saved};
-pub(crate) use settings::{Choice, Locked, Setting, Source, View};
+pub(crate) use request::open_draft;
+pub(crate) use saved::{held, hold};
+pub(crate) use settings::panel_classes;
+#[allow(unused_imports, reason = "for the page itself")]
+pub(crate) use {
+    changes::Change,
+    effects::Changes,
+    rules::{Cell, CellState, Target},
+    saved::Saved,
+    settings::{Choice, Locked, Setting, Source, View},
+};
 
 #[cfg(test)]
 mod changes_tests;

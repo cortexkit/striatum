@@ -194,6 +194,15 @@ pub(super) fn explain(params: &Value, caller: &Caller, deps: &Deps<'_>) -> Resul
     Ok(answer)
 }
 
+/// Whether the caller is the person's settings screen on this computer: not a
+/// module, an agent or a paired device.
+pub(super) fn local_settings_client(caller: &Caller) -> bool {
+    caller.principal == "direct"
+        && caller
+            .binding
+            .is_some_and(|(channel, epoch)| crate::head_choices::operator_route(channel, epoch))
+}
+
 /// A local settings edit names the task being configured, not the caller's own task.
 /// This grants no authority to make a selection on that task's behalf.
 pub(super) fn ladder_choices(
@@ -201,11 +210,7 @@ pub(super) fn ladder_choices(
     caller: &Caller,
     deps: &Deps<'_>,
 ) -> Result<Value, Refusal> {
-    if caller.principal != "direct"
-        || !caller
-            .binding
-            .is_some_and(|(channel, epoch)| crate::head_choices::operator_route(channel, epoch))
-    {
+    if !local_settings_client(caller) {
         return Err(provider_refusal(
             "not_permitted",
             "Only a local settings client can list model preferences.",
@@ -261,7 +266,7 @@ pub(super) fn head_choices_with_config(
     .map_err(choice_error)
 }
 
-fn choice_error(error: crate::ErrorBody) -> Refusal {
+pub(super) fn choice_error(error: crate::ErrorBody) -> Refusal {
     let mut refusal = provider_refusal(&error.code, error.message);
     if let Some(Value::Object(detail)) = error.detail {
         refusal.detail = detail;
