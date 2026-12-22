@@ -139,4 +139,4 @@ fn body(revision: &str) -> Vec<u8> {
 
 #[cfg(test)]
 #[path = "preferences_changed_tests.rs"]
-mod tests;
+pub(crate) mod tests;

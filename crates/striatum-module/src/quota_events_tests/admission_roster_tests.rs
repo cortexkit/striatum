@@ -4,6 +4,9 @@ use crate::config_overrides::AccountSelectionFlags;
 use cortexkit_claustrum_client::{ListedCredential, ScopedCredentialListing};
 use striatum_core::accounts::AllocatorPolicy;
 
+#[path = "supply_tests.rs"]
+mod supply_tests;
+
 pub(crate) const NOW: i64 = 1_795_708_800_000;
 pub(crate) const A: &str = "00000000-0000-4000-8000-00000000001a";
 pub(crate) const B: &str = "00000000-0000-4000-8000-00000000001b";
@@ -67,6 +70,7 @@ impl AdmissionIngest {
             accounts,
             store,
             snapshot_baseline: Default::default(),
+            supply: Default::default(),
         })
     }
 

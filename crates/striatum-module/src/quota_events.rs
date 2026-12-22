@@ -87,12 +87,14 @@ struct LiveQuota {
     accounts: account_quota::SharedAccountQuota,
     store: SharedStore,
     snapshot_baseline: Arc<Mutex<InventoryCoverage>>,
+    supply: Arc<Mutex<crate::supply_changed::FirstReadings>>,
 }
 
 struct CommittedQuota {
     cache: crate::QuotaCache,
     baseline: Option<InventoryCoverage>,
     updated: Option<ReadingKey>,
+    first_readings: Vec<crate::supply_changed::ReadingKey>,
 }
 
 #[derive(Default)]
@@ -239,11 +241,60 @@ impl LiveQuota {
         );
         live.recent_pace = accounts.recent_pace;
         live.last_insula_error = None;
+        let first_readings =
+            self.first_readings(&live, &previous, &rows, incremental, at_ms as i64)?;
         Ok(CommittedQuota {
             cache,
             baseline,
             updated,
+            first_readings,
         })
+    }
+
+    fn first_readings(
+        &self,
+        live: &account_quota::AccountQuotaState,
+        previous: &account_quota::AccountReadings,
+        rows: &[striatum_store::PersistedAccountReading],
+        incremental: bool,
+        now: i64,
+    ) -> Result<Vec<crate::supply_changed::ReadingKey>, String> {
+        let supply = self.supply.lock().map_err(|_| "quota supply poisoned")?;
+        let starting = !incremental && !supply.loaded();
+        let usable = |key: &crate::supply_changed::ReadingKey,
+                      reading: &account_quota::StoredReading| {
+            let provider = reading.routing_provider()?;
+            let account = (provider.to_owned(), reading.account_id.clone());
+            if supply.seen(&account)
+                || (!starting
+                    && previous.readings.get(key).is_some_and(|old| {
+                        old.entry == reading.entry
+                            && old.tombstoned_at_ms == reading.tombstoned_at_ms
+                    }))
+            {
+                return None;
+            }
+            let verdict = live.stable_verdict(key, reading);
+            (!verdict.tombstoned && !verdict.binding_conflict && reading.usable_for_supply(now))
+                .then_some(account)
+        };
+        let readings = &live.readings.readings;
+        if starting {
+            // The first complete publication includes any usable last-good
+            // readings carried from disk as well as today's inventory.
+            return Ok(readings
+                .iter()
+                .filter_map(|(key, reading)| usable(key, reading))
+                .collect());
+        }
+        Ok(rows
+            .iter()
+            .filter_map(|row| {
+                let key = (row.provider.clone(), row.account_id.clone());
+                let reading = readings.get(&key)?;
+                usable(&key, reading)
+            })
+            .collect())
     }
 
     fn publish(&self, committed: CommittedQuota) -> Result<(), String> {
@@ -264,6 +315,7 @@ impl LiveQuota {
         cache.consumer = consumer;
         cache.module_present_in_catalog = module_present_in_catalog;
         cache.snapshot_persistence = persistence;
+        let complete = committed.baseline.is_some();
         if let Some(coverage) = committed.baseline {
             *baseline = coverage;
         } else if let Some(key) = committed.updated {
@@ -271,6 +323,12 @@ impl LiveQuota {
             // inventory no longer establishes that a later event is redundant.
             baseline.entries.remove(&key);
         }
+        drop(baseline);
+        drop(cache);
+        self.supply
+            .lock()
+            .map_err(|_| "quota supply poisoned")?
+            .publish(committed.first_readings, complete);
         Ok(())
     }
 
@@ -444,6 +502,7 @@ pub(crate) fn store_test_samples(
         accounts,
         store,
         snapshot_baseline: Default::default(),
+        supply: Default::default(),
     };
     for (at, sample) in samples {
         let _clock = crate::InjectedClock::set(at as u64);
@@ -462,6 +521,7 @@ pub(crate) async fn store_test_snapshot(
         accounts,
         store,
         snapshot_baseline: Default::default(),
+        supply: Default::default(),
     };
     live.store_body(body, false).await.unwrap();
 }
@@ -1011,12 +1071,14 @@ pub(super) async fn run(
     store: SharedStore,
     handler: crate::route_facts::Handler,
     bus_slot: crate::preferences_changed::BusSlot,
+    wake: crate::preferences_changed::Wake,
 ) {
     let live = LiveQuota {
         cache,
         accounts,
         store,
         snapshot_baseline: Default::default(),
+        supply: Arc::new(Mutex::new(crate::supply_changed::FirstReadings::new(wake))),
     };
     let project_root =
         std::env::temp_dir().join(format!("{}-quota-consumer", crate::DEFAULT_MODULE_ID));
@@ -1334,6 +1396,7 @@ pub(crate) mod bench {
                     accounts: Default::default(),
                     store,
                     snapshot_baseline: Default::default(),
+                    supply: Default::default(),
                 },
                 source,
                 cursor: bus.consumer(owner).await.unwrap(),

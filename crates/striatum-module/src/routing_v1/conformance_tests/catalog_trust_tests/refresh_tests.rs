@@ -1,5 +1,8 @@
 use super::*;
 
+#[path = "supply_tests.rs"]
+mod supply_tests;
+
 struct World {
     harness: Arc<Harness>,
     producer: Producer,

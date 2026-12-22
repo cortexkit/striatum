@@ -1100,10 +1100,11 @@ pub(crate) async fn refresh_loop(
     credentials: crate::SharedBrocaCredentials,
     config_path: std::path::PathBuf,
     quota_cache: crate::SharedQuotaCache,
+    supply_wake: crate::preferences_changed::Wake,
 ) {
     use subc_client_rs::{ConsumerOptions, SubcConsumer};
     let mut attestations = CatalogAttestations::default();
-    let mut cache = DescribeCache::default();
+    let mut cache = DescribeCache::with_supply(supply_wake);
     let mut classifiers = super::classifier::DescribeCache::default();
     let (wake, budget) = {
         let credentials = credentials.lock().expect("credentials lock");
@@ -1354,6 +1355,7 @@ impl Discovery<'_> {
                 }
             }
         }
+        self.cache.complete_pass();
         true
     }
 

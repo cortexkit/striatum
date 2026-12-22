@@ -337,6 +337,7 @@ fn fixture() -> (ScratchDir, LiveQuota) {
         accounts: Arc::new(Mutex::new(Default::default())),
         store: Arc::new(store),
         snapshot_baseline: Default::default(),
+        supply: Default::default(),
     };
     (scratch, live)
 }
@@ -1161,6 +1162,7 @@ async fn crash_after_ack_restores_current_accounts_and_old_cache_until_full_poll
         cache: Arc::new(Mutex::new(cache)),
         accounts: Arc::new(Mutex::new(accounts)),
         snapshot_baseline: Default::default(),
+        supply: Default::default(),
     };
     assert_eq!(used(&live), 70.0);
     let reboot_bus = self::bus();

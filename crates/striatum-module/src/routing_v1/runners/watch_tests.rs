@@ -30,6 +30,7 @@ enum Command {
 struct DaemonState {
     declared: AtomicBool,
     modules_override: Mutex<Option<Value>>,
+    describe_override: Mutex<Option<Value>>,
     generation: AtomicU64,
     watch_up: AtomicBool,
     block_describe: AtomicBool,
@@ -210,8 +211,10 @@ async fn serve(
                         if state.block_describe.load(Ordering::SeqCst) {
                             held_describe = Some(request);
                         } else {
+                            let describe = state.describe_override.lock().unwrap().clone()
+                                .unwrap_or_else(runner_describe);
                             reply(&mut stream, &request, FrameType::Response,
-                                runner_describe()).await;
+                                describe).await;
                         }
                     }
                     _ => panic!("unexpected fake daemon request: {body}"),
@@ -241,6 +244,14 @@ async fn serve(
 
 impl Rig {
     async fn new(label: &str) -> Self {
+        Self::with_supply(label, Default::default(), None).await
+    }
+
+    async fn with_supply(
+        label: &str,
+        wake: crate::preferences_changed::Wake,
+        describe: Option<Value>,
+    ) -> Self {
         let harness = Harness::new(label);
         install_catalog(&harness, &fixture::catalog());
         harness.edit_config(|config| {
@@ -265,6 +276,8 @@ impl Rig {
         let state = Arc::new(DaemonState::default());
         state.watch_up.store(true, Ordering::SeqCst);
         state.generation.store(1, Ordering::SeqCst);
+        state.declared.store(describe.is_some(), Ordering::SeqCst);
+        *state.describe_override.lock().unwrap() = describe;
         let (commands, _) = broadcast::channel(64);
         let daemon = {
             let state = state.clone();
@@ -289,6 +302,7 @@ impl Rig {
             harness.credentials(),
             harness.config_path_for_test(),
             Default::default(),
+            wake,
         ));
         let rig = Self {
             harness,
@@ -353,6 +367,56 @@ impl Rig {
         )
         .await;
     }
+}
+
+#[tokio::test]
+async fn supply_runner_entry_wakes_after_select_can_pick_it() {
+    let mut hints = crate::preferences_changed::tests::Hints::start().await;
+    let mut empty = runner_describe();
+    empty["result"]["serves"]["harnesses"]["fixture"] = json!([]);
+    let rig = Rig::with_supply("watch-supply", hints.wake(), Some(empty)).await;
+    rig.ready().await;
+    hints.none().await;
+    assert_eq!(rig.select().await.0, FrameType::Error);
+
+    *rig.state.describe_override.lock().unwrap() = None;
+    rig.push(vec![2]);
+    hints.next("a new runner entry").await;
+    let (ty, answer) = rig.select().await;
+    assert_eq!(ty, FrameType::Response, "{answer}");
+    hints.none().await;
+
+    let mut reordered = runner_describe();
+    reordered["result"]["serves"]["generation"] = json!("reordered");
+    reordered["result"]["serves"]["harnesses"]["fixture"]
+        .as_array_mut()
+        .unwrap()
+        .reverse();
+    *rig.state.describe_override.lock().unwrap() = Some(reordered);
+    rig.push(vec![3]);
+    hints.none().await;
+
+    rig.state.declared.store(false, Ordering::SeqCst);
+    rig.push(vec![4]);
+    until(
+        || {
+            !rig.harness
+                .credentials()
+                .lock()
+                .unwrap()
+                .runner_declarations
+                .contains_key(fixture::RUNNER_ONE)
+        },
+        Duration::from_secs(3),
+        "runner did not disappear",
+    )
+    .await;
+    hints.none().await;
+    rig.state.declared.store(true, Ordering::SeqCst);
+    rig.push(vec![5]);
+    rig.ready().await;
+    hints.none().await;
+    assert_eq!(rig.select().await.0, FrameType::Response);
 }
 
 #[tokio::test]

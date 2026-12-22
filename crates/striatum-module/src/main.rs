@@ -86,6 +86,7 @@ mod slow_route_select_timing_tests;
 mod stage_timing;
 mod startup_settings;
 mod subscription_economics;
+mod supply_changed;
 mod task_profile_refresh;
 #[cfg(test)]
 mod test_config;

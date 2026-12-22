@@ -62,6 +62,47 @@ pub(super) enum ListStatus {
 }
 
 impl RunnerServes {
+    pub(crate) fn has_fresh_list(&self, now: i64) -> bool {
+        self.lists(now).next().is_some()
+    }
+
+    pub(crate) fn adds_supply(&self, previous: Option<&Self>, now: i64) -> bool {
+        self.lists.iter().any(|(harness, list)| {
+            let old = previous
+                .and_then(|previous| previous.lists.get(harness))
+                .filter(|old| fresh(old, now));
+            fresh(list, now)
+                && !old.is_some_and(|old| Arc::ptr_eq(&old.entries, &list.entries))
+                && list.entries.iter().any(|entry| {
+                    let same_kind = |old: &&IndexedEntry| {
+                        old.provider == entry.provider && old.keyless == entry.keyless
+                    };
+                    let old_entries = old.into_iter().flat_map(|old| old.entries.iter());
+                    let was_served = |model: &str| {
+                        old_entries
+                            .clone()
+                            .filter(same_kind)
+                            .any(|old| old.placement(model).is_some())
+                    };
+                    if entry.all {
+                        // Only an earlier wildcard can cover a new wildcard.
+                        // Then only its exclusions could have become available.
+                        old_entries
+                            .clone()
+                            .filter(same_kind)
+                            .find(|old| old.all)
+                            .is_none_or(|old| {
+                                old.ids
+                                    .iter()
+                                    .any(|id| !entry.ids.contains(id) && !was_served(id))
+                            })
+                    } else {
+                        entry.ids.iter().any(|id| !was_served(id))
+                    }
+                })
+        })
+    }
+
     /// Report whether publishing or renewing the lists may add a keyless provider.
     pub(super) fn apply(
         &mut self,

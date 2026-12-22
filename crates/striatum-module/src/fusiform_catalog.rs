@@ -1529,11 +1529,11 @@ pub(crate) fn apply_catalog_snapshot(
     ladder: Option<&LadderSources>,
     credentials: Option<&crate::broca_credentials::SharedBrocaCredentials>,
     context: &str,
-) -> Result<(), FusiformCatalogError> {
+) -> Result<Option<Arc<striatum_store::CatalogFactsSnapshot>>, FusiformCatalogError> {
     apply_mapped_catalog(store, snapshot, credentials, None)
         .map_err(|reason| error(format!("apply {context}: {reason}")))?;
     striatum_store::job_timing::rows(snapshot.facts.len() as u64);
-    if let Some(path) = config_path {
+    let catalog = if let Some(path) = config_path {
         let shadowed = crate::config_overrides::live_config(path).shadowed_operator_grades(
             &store
                 .operator_quality()
@@ -1549,8 +1549,10 @@ pub(crate) fn apply_catalog_snapshot(
                 "[striatum] these models entries set elo or eq over the grade Fusiform serves, and the settings win: {shadowed:?}"
             );
         }
-        refresh_catalog_diagnostics(store, path, snapshot.cursor.catalog_version, credentials)?;
-    }
+        refresh_catalog_diagnostics(store, path, snapshot.cursor.catalog_version, credentials)?
+    } else {
+        None
+    };
     if let Some(sources) = ladder {
         winner_ladder::announce(
             store,
@@ -1558,7 +1560,7 @@ pub(crate) fn apply_catalog_snapshot(
             &format!("Fusiform catalog apply ({context})"),
         );
     }
-    Ok(())
+    Ok(catalog)
 }
 
 fn refresh_catalog_diagnostics(
@@ -1566,7 +1568,7 @@ fn refresh_catalog_diagnostics(
     path: &Path,
     version: i64,
     credentials: Option<&crate::broca_credentials::SharedBrocaCredentials>,
-) -> Result<(), FusiformCatalogError> {
+) -> Result<Option<Arc<striatum_store::CatalogFactsSnapshot>>, FusiformCatalogError> {
     let config = crate::config_overrides::live_config(path);
     let presence = config
         .model_config_presence(store, credentials)
@@ -1577,13 +1579,19 @@ fn refresh_catalog_diagnostics(
         })?;
     config.report_dormant_models(path, version, presence);
     if let Some(credentials) = credentials {
-        if let Err(reason) =
-            crate::unscored_reachable::refresh(store, &config, credentials, crate::now_ms() as i64)
-        {
-            tracing::warn!(%reason, "could not refresh unscored reachability sightings");
-        }
+        match crate::unscored_reachable::refresh(
+            store,
+            &config,
+            credentials,
+            crate::now_ms() as i64,
+        ) {
+            Ok(catalog) => return Ok(Some(catalog)),
+            Err(reason) => {
+                tracing::warn!(%reason, "could not refresh unscored reachability sightings")
+            }
+        };
     }
-    Ok(())
+    Ok(None)
 }
 
 pub(crate) fn report_unserved_routes(
@@ -1791,7 +1799,7 @@ async fn apply_and_report(
     striatum_store::job_timing::run(
         "catalog_apply",
         on_blocking_thread(move || {
-            apply_catalog_snapshot(
+            let catalog = apply_catalog_snapshot(
                 &store,
                 &snapshot,
                 config_path.as_deref(),
@@ -1799,7 +1807,21 @@ async fn apply_and_report(
                 credentials.as_ref(),
                 context,
             )?;
-            report_unserved_routes(&store, &health)
+            report_unserved_routes(&store, &health)?;
+            // Only background catalog publication sends model hints; settings
+            // already send their own and other store writes are not observed here.
+            if let (Some(catalog), Some(credentials)) = (catalog, credentials) {
+                if let Ok(guard) = credentials.lock() {
+                    if guard
+                        .catalog_snapshot
+                        .as_ref()
+                        .is_some_and(|active| Arc::ptr_eq(active, &snapshot))
+                    {
+                        guard.catalog_trust.publish_supply(&catalog, &guard);
+                    }
+                }
+            }
+            Ok(())
         }),
     )
     .await
@@ -1923,6 +1945,7 @@ pub async fn catalog_refresh_loop(
     config_path: PathBuf,
     ladder_sources: LadderSources,
     credentials: crate::broca_credentials::SharedBrocaCredentials,
+    supply_wake: crate::preferences_changed::Wake,
 ) {
     let project_root =
         std::env::temp_dir().join(format!("{}-fusiform-consumer", crate::DEFAULT_MODULE_ID));
@@ -1938,6 +1961,7 @@ pub async fn catalog_refresh_loop(
             Arc::clone(&guard.catalog_trust),
         )
     };
+    trust.track_supply(supply_wake);
     let save_trust = || async {
         let store = Arc::clone(&store);
         trust.blocking(move |trust| trust.save(&store)).await;
@@ -1998,6 +2022,7 @@ pub async fn catalog_refresh_loop(
             // no outage: keep the stored copy and the normal cadence. Requests
             // are refused meanwhile, and wake this loop once trust returns.
             Err(reason) if reason.is_withdrawn() => {
+                trust.withdraw_supply();
                 let cadence = crate::config_overrides::live_config(&config_path).catalog_poll_ms();
                 if let Ok(mut health) = health.lock() {
                     health.set_poll_ms(cadence);
