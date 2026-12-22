@@ -40,7 +40,7 @@ pub(crate) struct Pickable<'a> {
 }
 
 /// Whether the question is about `task`. A person picks the model of a chat,
-/// and decision tasks may use a paid key without an answer.
+/// and the classifier's tasks may use a paid key without an answer.
 fn concerns(task: &str) -> bool {
     task != HEAD && !crate::routing_v1::classifier::matches_consumer(task)
 }

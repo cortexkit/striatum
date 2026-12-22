@@ -139,8 +139,9 @@ impl Selection<'_> {
             return BTreeSet::new();
         }
         // What else could keep a route from this request, such as a missing
-        // capability or an exclusion the caller sent. The built-in rule is left
-        // out like for a named model; quota is no reason either way.
+        // capability or an exclusion the caller sent. The rule that a paid model
+        // must be named is left out, as if this request named one; quota is no
+        // reason either way.
         let mut input = self
             .pass()
             .input_with_policy(&waiting, Default::default(), true);
