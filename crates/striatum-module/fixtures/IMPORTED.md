@@ -878,3 +878,11 @@ as both Flex and Spot, one US-only Spot, and one Spot id without a base.
 | Imported path | SHA-256 |
 | --- | --- |
 | `service-levels-58f75bc4.json` | `5edfdf1819a5100b897e1d34e4a76f10ed7945658ad45d72066072ed15c2fc32` |
+
+## Model Runner's task declarations
+
+`broca-consumer-labels-1222/routing-slot.json` is the `routing/v1` slot of Model
+Runner's manifest, copied byte for byte from a capture of its build `de0984fc2`
+(22 Dec 2026). It declares `broca.complete` and `broca.classifier` with their
+titles and descriptions. It holds no account, model or usage data. SHA-256:
+`ef075309d082298ebf6daad9e64245e68a6baa73dd2a17e677cb932e58478fef`.

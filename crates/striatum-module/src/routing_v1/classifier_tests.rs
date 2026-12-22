@@ -980,3 +980,56 @@ async fn decision_models_marked_as_variants_run_only_when_named() {
     });
     assert_eq!(route_key(&selected(&route, json!({"iq":0})).await), CLEF);
 }
+
+/// On a new computer no settings file names the task, so Model Runner's own
+/// declaration must be enough. Where settings name the owner as well, the
+/// declaration must not change a pick.
+#[tokio::test]
+async fn broca_declares_classification_for_computers_without_settings() {
+    const SLOT: &[u8] =
+        include_bytes!("../../fixtures/broca-consumer-labels-1222/routing-slot.json");
+    async fn picks(route: &Route) -> Vec<String> {
+        let mut picks = Vec::new();
+        for iq in [0, 40, 80] {
+            picks.push(route_key(&selected(route, json!({"iq": iq})).await));
+        }
+        picks
+    }
+    let harness = rig(decision_grades, |_| {});
+    let broca = harness.bind(reserved("broca"), None).await;
+    let from_settings = picks(&broca).await;
+
+    harness.edit_config(|config| config["consumers"] = json!({}));
+    let (frame, reply) = broca
+        .call("route.select", &request(json!({"iq": 40})))
+        .await;
+    assert_eq!(frame, FrameType::Error, "{reply}");
+    assert_eq!(reply["code"], "unknown_consumer", "{reply}");
+
+    let slot: Value = serde_json::from_slice(SLOT).unwrap();
+    super::consumers::replace_catalog(&json!([{
+        "module_id": "broca", "nonce_verified": true, "role_declarations": {"routing/v1": slot}
+    }]));
+    let issues = super::consumers::health()["issues"].clone();
+    assert_eq!(issues, json!([]), "{issues}");
+    assert_eq!(picks(&broca).await, from_settings);
+    let outsider = harness.bind(reserved("other"), None).await;
+    let (frame, reply) = outsider
+        .call("route.select", &request(json!({"iq": 40})))
+        .await;
+    assert_eq!(frame, FrameType::Error, "{reply}");
+    assert_eq!(reply["code"], "consumer_not_owned", "{reply}");
+    let operator = harness.bind(json!({"kind": "direct"}), None).await;
+    let described = result(operator.call("role.describe", &json!({})).await);
+    let row = described["consumers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["id"] == CONSUMER)
+        .unwrap();
+    assert_eq!(row["title"], "Classification");
+    assert_eq!(row["description"], "Answers questions about a set of items");
+
+    harness.edit_config(|config| config["consumers"][CONSUMER] = json!({"owner": "broca"}));
+    assert_eq!(picks(&broca).await, from_settings);
+}
