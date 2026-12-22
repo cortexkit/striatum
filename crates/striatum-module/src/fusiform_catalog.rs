@@ -1808,8 +1808,9 @@ async fn apply_and_report(
                 context,
             )?;
             report_unserved_routes(&store, &health)?;
-            // Only background catalog publication sends model hints; settings
-            // already send their own and other store writes are not observed here.
+            // Only this background publication tells waiting callers about new
+            // models (`preferences_changed`). A settings change tells them on its
+            // own, and other writes to the store aren't observed here.
             if let (Some(catalog), Some(credentials)) = (catalog, credentials) {
                 if let Ok(guard) = credentials.lock() {
                     if guard
