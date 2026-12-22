@@ -158,9 +158,9 @@ pub enum ObservationKind {
     /// Source 1: Broca's typed `account_limit_exhausted` for the frozen account.
     BrocaLimitExhausted {
         /// Verbatim value of the `anthropic-ratelimit-unified-representative-claim`
-        /// response header; absent when the header was absent. `five_hour`
-        /// and `seven_day` name the unnamed windows of that length; any other
-        /// value names a pool of unknown length.
+        /// response header; absent when the header was absent. `five_hour`,
+        /// `seven_day` and `monthly` name the unnamed windows of that length;
+        /// any other value names a pool of unknown length.
         limit_window: Option<String>,
         /// The quota pool the report names (the routing/v1 `pool` member);
         /// absent when the account is one pool.
