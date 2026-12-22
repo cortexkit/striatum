@@ -44,14 +44,18 @@ jobs:
         run: bash scripts/rust-test-gate.sh
 
   windows-test:
-    name: Test (${{ matrix.platform }})
+    name: Test (${{ matrix.platform }}, part ${{ matrix.part }} of 2)
     runs-on: ${{ matrix.runner }}
     # A cold Windows build of the workspace and its tests takes far longer
-    # than the Linux or macOS gate.
+    # than the Linux or macOS gate, and some runners are half as fast as others.
+    # So each platform runs the suite in two halves side by side. release.yml
+    # requires every one of these jobs by name.
     timeout-minutes: 120
     strategy:
       fail-fast: false
       matrix:
+        platform: [windows-x64, windows-arm64]
+        part: [1, 2]
         include:
           - platform: windows-x64
             runner: windows-latest
@@ -82,4 +86,4 @@ jobs:
       # The gate script's source checks are platform-neutral and already run on
       # Linux and macOS; Windows runs the same test suite natively.
       - name: Run the routing tests
-        run: cargo nextest run --locked --workspace --lib --bins --tests --no-fail-fast
+        run: cargo nextest run --locked --workspace --lib --bins --tests --no-fail-fast --partition count:${{ matrix.part }}/2
