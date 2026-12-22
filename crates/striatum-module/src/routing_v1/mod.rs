@@ -83,6 +83,11 @@ mod settings_samples_tests;
 mod shapes;
 #[cfg(test)]
 mod subscription_incident_tests;
+mod task_preview;
+#[cfg(test)]
+mod task_preview_settings_tests;
+#[cfg(test)]
+mod task_preview_tests;
 mod what_if;
 #[cfg(test)]
 mod what_if_tests;

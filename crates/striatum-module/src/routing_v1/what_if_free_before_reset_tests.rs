@@ -276,6 +276,12 @@ async fn sweep(
         }
         prices
     };
+    crate::routing_v1::task_preview_tests::agree_with_profiles(
+        harness,
+        json!({"consumer":"prefrontal.mason"}),
+        &with_grok,
+    )
+    .await;
     operator(harness)
         .await
         .what_if_with_profiles(

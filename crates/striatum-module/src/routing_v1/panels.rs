@@ -586,6 +586,7 @@ async fn evaluate_seat(
         eq: None,
         evidence: Mutex::new(Default::default()),
         effort_diagnostics: Mutex::new(Default::default()),
+        task: None,
     };
     let evaluated = super::select::evaluate_with_inputs(
         &select,

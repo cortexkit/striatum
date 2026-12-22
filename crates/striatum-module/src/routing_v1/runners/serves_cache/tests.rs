@@ -489,6 +489,12 @@ async fn keyless_selection_does_not_admit_an_account_even_when_a_login_appears()
         assert_eq!(error.code, "routing_not_ready");
     }
 
+    crate::routing_v1::task_preview_tests::agree_over_grid(
+        &harness,
+        json!({"consumer":"sidekick"}),
+    )
+    .await;
+
     let choices = |pin_only| {
         let credentials = harness.credentials();
         let credentials = credentials.lock().unwrap();
@@ -1304,4 +1310,6 @@ async fn a_keyless_base_does_not_remove_a_credentialed_variants_quota_wall() {
     assert_eq!(reply["code"], "pin_unavailable", "{reply}");
     assert_eq!(reply["detail"]["reason"], "quota_exhausted", "{reply}");
     assert_eq!(reply["detail"]["reset_at_ms"], until, "{reply}");
+    crate::routing_v1::task_preview_tests::agree_over_grid(&harness, json!({"consumer":"mason"}))
+        .await;
 }

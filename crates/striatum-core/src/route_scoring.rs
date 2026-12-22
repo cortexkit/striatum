@@ -58,6 +58,19 @@ pub fn score_adequacy(
     scale: QualityScale,
     config: &RoutingConfig,
 ) -> AdequacyScore {
+    measure_adequacy(fact, requirements, scale, config, true)
+}
+
+/// [`score_adequacy`], leaving `explanation` empty unless `explain` is set. A
+/// preview scores the same routes for hundreds of demands and never shows the
+/// text, which costs far more than the numbers.
+pub(crate) fn measure_adequacy(
+    fact: &ModelFact,
+    requirements: &ModelRequirements,
+    scale: QualityScale,
+    config: &RoutingConfig,
+    explain: bool,
+) -> AdequacyScore {
     let mut metrics: BTreeMap<ModelMetric, MetricFit> = BTreeMap::new();
     let mut explanation: Vec<String> = Vec::new();
     let mut numerator = 0.0;
@@ -87,6 +100,9 @@ pub fn score_adequacy(
                 fit,
             },
         );
+        if !explain {
+            continue;
+        }
         let tail = if fit >= 1.0 {
             "clears".to_string()
         } else {
@@ -103,9 +119,9 @@ pub fn score_adequacy(
     }
 
     if denominator == 0.0 {
-        explanation.push(
-            "capability-only: no quality bar (differentiated by cost/speed objective)".to_string(),
-        );
+        explanation.extend(explain.then(|| {
+            "capability-only: no quality bar (differentiated by cost/speed objective)".to_string()
+        }));
         return AdequacyScore {
             adequacy: 1.0,
             raw_adequacy: 1.0,
@@ -119,10 +135,9 @@ pub fn score_adequacy(
     let mut adequacy = raw_adequacy;
     if fact.confidence == Confidence::Unknown {
         adequacy = (adequacy - UNKNOWN_FACT_CONFIDENCE_PENALTY).max(0.0);
-        explanation.push(format!(
-            "unknown-fact penalty −{:.2}",
-            UNKNOWN_FACT_CONFIDENCE_PENALTY
-        ));
+        explanation.extend(
+            explain.then(|| format!("unknown-fact penalty −{UNKNOWN_FACT_CONFIDENCE_PENALTY:.2}")),
+        );
     }
 
     AdequacyScore {

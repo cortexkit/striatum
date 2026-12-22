@@ -1413,3 +1413,38 @@ async fn an_expired_probe_reads_released_with_no_command_and_the_release_writes_
         refused.1
     );
 }
+
+/// Pay-per-token consumers, billing fences, route fences and their timed
+/// rechecks, both on a ladder and by demand.
+#[tokio::test]
+async fn task_preview_agrees_on_metered_and_fenced_accounts() {
+    let harness = harness(json!({ "prices": [{ "provider_id": "plan-provider" }] }));
+    harness
+        .edit_config(|config| config["providers"]["plan-provider"]["subscription"] = json!(true));
+    for consumer in ["mason", "codemode", "flow"] {
+        super::task_preview_tests::agree_over_grid(&harness, json!({"consumer":consumer})).await;
+    }
+    let _clock = crate::InjectedClock::set(FENCE_NOW);
+    for since_ms in [None, Some(60_000), Some(30 * 60_000), Some(2 * 3_600_000)] {
+        for mode in ["ladder", "demand"] {
+            let harness = if since_ms.is_some() {
+                broca_fence_harness()
+            } else {
+                quota_probe_harness()
+            };
+            if let Some(since_ms) = since_ms {
+                fence_inception(&harness, FENCE_NOW as i64 - since_ms);
+            }
+            harness.edit_config(|config| {
+                config["consumers"]["mason"]["mode"] = json!(mode);
+                if mode == "demand" {
+                    config["consumers"]["mason"]
+                        .as_object_mut()
+                        .unwrap()
+                        .remove("ladder");
+                }
+            });
+            super::task_preview_tests::agree_over_grid(&harness, json!({"consumer":"mason"})).await;
+        }
+    }
+}

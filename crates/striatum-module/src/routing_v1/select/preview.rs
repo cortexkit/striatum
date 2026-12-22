@@ -1,0 +1,742 @@
+//! Answers one task's selection for many demands from one prepared state.
+//!
+//! [`super::select_at_tier_attempt`] prepares facts, prices and accounts as for
+//! any preview, then hands its [`Selection`] here. Each demand goes through
+//! [`Selection::decide`] like a live request. The only difference is that the
+//! scorer reads [`Prepared`], which keeps what does not depend on the demand,
+//! and leaves out the explanation of each choice.
+
+use std::cell::{OnceCell, RefCell};
+use std::rc::Rc;
+
+use striatum_core::billing::RouteBilling;
+use striatum_core::route_preview::{
+    AloneCandidates, EarliestRecoveries, PreviewCost, ProfileSet, RoutePreview,
+};
+
+use super::choose::{refusal_code_and_reason, Undecided};
+use super::*;
+use crate::account_selection::class_context::LoginConditions;
+use crate::routing_v1::task_preview::{
+    Candidate, DemandPoint, LadderEntry, PickedRoute, PointOutcome, PreviewRefusal, Quality, Reach,
+    Readiness, RefusedBy, RouteChoice, TaskPreview,
+};
+
+/// How many routes after the pick an answer names.
+const FOLLOWING: usize = 4;
+
+/// The demands one evaluation answers, and where it leaves the answer.
+pub(in crate::routing_v1) struct TaskQuery<'a> {
+    points: &'a [DemandPoint],
+    cost_at: Option<DemandPoint>,
+    answer: std::sync::Mutex<Option<TaskPreview>>,
+}
+
+/// One candidate set scored for any demand.
+struct Scoring {
+    routes: RoutePreview<'static>,
+    shortlist: ProfileShortlist,
+    keep_free_exempt: bool,
+    /// Rejections that decide a refusal's code. The others only explain it.
+    login_rows: Vec<RejectedRoute>,
+    profiles: RefCell<HashMap<u64, ProfileSet>>,
+    recoveries: OnceCell<Option<EarliestRecoveries>>,
+}
+
+/// What identifies a scoring besides the demand.
+#[derive(PartialEq)]
+struct ScoringKey {
+    pinned: bool,
+    explicit_variant: Option<String>,
+    recovery_key: Option<String>,
+    /// `None` for the selection's own usable routes, which stay the same set
+    /// for every demand and are too many to compare each time.
+    available: Option<HashSet<String>>,
+}
+
+/// State the demands of one task query share. It must not outlive a change to
+/// anything in the [`Selection`] but its demand.
+#[derive(Default)]
+pub(super) struct Prepared {
+    scorings: RefCell<Vec<(ScoringKey, Rc<Scoring>)>>,
+    /// Routes that followed the last successful automatic pick.
+    following: RefCell<Vec<String>>,
+    harness_emptied: OnceCell<bool>,
+    login_conditions: OnceCell<Option<LoginConditions>>,
+    blocked: OnceCell<AloneCandidates>,
+}
+
+impl Prepared {
+    pub(super) fn harness_emptied(&self, find: impl FnOnce() -> bool) -> bool {
+        *self.harness_emptied.get_or_init(find)
+    }
+
+    pub(super) fn login_conditions(
+        &self,
+        find: impl FnOnce() -> Option<LoginConditions>,
+    ) -> Option<LoginConditions> {
+        self.login_conditions.get_or_init(find).clone()
+    }
+
+    /// The counterpart of a full scoring pass in
+    /// [`Selection::score_candidates_evaluated`].
+    pub(super) fn score(
+        &self,
+        selection: &Selection<'_>,
+        available: &HashSet<String>,
+        pinned: bool,
+        explicit_variant: Option<&str>,
+        recovery_key: Option<&str>,
+    ) -> Result<SelectedModelRoute, NoRouteError> {
+        let scoring = self.scoring(selection, available, pinned, explicit_variant, recovery_key);
+        let enforced = selection
+            .use_concurrency
+            .get()
+            .then_some(selection.concurrency);
+        match scoring
+            .routes
+            .pick(selection.demand, scoring.profiles(selection), enforced)
+        {
+            Ok(pick) => {
+                *self.following.borrow_mut() = pick.following;
+                let mut selected = pick.selected;
+                if scoring.keep_free_exempt {
+                    selected
+                        .explanation
+                        .push(PINNED_KEEP_FREE_EXPLANATION.into());
+                }
+                Ok(selected)
+            }
+            Err(mut error) if error.reason == RouteFailureReason::InvalidRequirements => {
+                error.rejected.clear();
+                Err(error)
+            }
+            Err(mut error) => {
+                error.rejected.extend(scoring.login_rows.iter().cloned());
+                if error.reason != RouteFailureReason::ConcurrencyFull {
+                    if let Some(recoveries) =
+                        scoring.recoveries(selection, pinned, explicit_variant, recovery_key)
+                    {
+                        (error.earliest_reset, error.earliest_reset_route) = scoring
+                            .routes
+                            .earliest_recovery(recoveries, &selection.demand)
+                            .unzip();
+                    }
+                }
+                Err(error)
+            }
+        }
+    }
+
+    fn scoring(
+        &self,
+        selection: &Selection<'_>,
+        available: &HashSet<String>,
+        pinned: bool,
+        explicit_variant: Option<&str>,
+        recovery_key: Option<&str>,
+    ) -> Rc<Scoring> {
+        let usable = std::ptr::eq(available, selection.usable);
+        if let Some((_, scoring)) = self.scorings.borrow().iter().find(|(key, _)| {
+            key.pinned == pinned
+                && key.explicit_variant.as_deref() == explicit_variant
+                && key.recovery_key.as_deref() == recovery_key
+                && match &key.available {
+                    Some(known) => !usable && known == available,
+                    None => usable,
+                }
+        }) {
+            return scoring.clone();
+        }
+        let scoring = Rc::new(Scoring::new(
+            selection,
+            available,
+            pinned,
+            explicit_variant,
+            recovery_key,
+        ));
+        self.scorings.borrow_mut().push((
+            ScoringKey {
+                pinned,
+                explicit_variant: explicit_variant.map(str::to_owned),
+                recovery_key: recovery_key.map(str::to_owned),
+                available: (!usable).then(|| available.clone()),
+            },
+            scoring.clone(),
+        ));
+        scoring
+    }
+
+    /// The scoring behind every automatic pick.
+    fn automatic(&self, selection: &Selection<'_>) -> Rc<Scoring> {
+        self.scoring(selection, selection.usable, false, None, None)
+    }
+
+    /// Whether an automatic selection would have picked some route if account
+    /// blocks had not removed it. Most blocked routes differ only in name, so
+    /// one of each kind stands for the rest.
+    pub(super) fn any_blocked_serves(&self, selection: &Selection<'_>) -> bool {
+        let scoring = self.automatic(selection);
+        let blocked = self.blocked.get_or_init(|| {
+            scoring.routes.alone(
+                selection
+                    .account_blocks
+                    .keys()
+                    .filter(|key| {
+                        selection.available.contains(*key)
+                            && selection.sources.operator_config.route_allowed(
+                                selection.consumer,
+                                key,
+                                false,
+                            )
+                    })
+                    .map(String::as_str),
+                selection.concurrency,
+            )
+        });
+        scoring
+            .routes
+            .any_alone_serves(blocked, &selection.demand, selection.use_concurrency.get())
+    }
+}
+
+impl Scoring {
+    fn new(
+        selection: &Selection<'_>,
+        available: &HashSet<String>,
+        pinned: bool,
+        explicit_variant: Option<&str>,
+        recovery_key: Option<&str>,
+    ) -> Self {
+        let (mut input, keep_free_exempt) =
+            selection.scoring_input(available, pinned, explicit_variant, recovery_key);
+        let variants =
+            selection.catalog_scoring(&mut input, pinned, recovery_key, explicit_variant, false);
+        let rejections = selection
+            .eligible_rejections(&input.facts, &variants)
+            .into_owned();
+        let shortlist = ProfileShortlist::new(&input, &variants);
+        let routes = RoutePreview::new(
+            input,
+            selection.attempt_config(pinned, recovery_key),
+            selection.consumer_exclude,
+            &rejections,
+            selection.classifier_order.is_some(),
+            selection.concurrency,
+        );
+        Self {
+            login_rows: routes
+                .rejected()
+                .iter()
+                .filter(|row| row.reason == "login_condition")
+                .cloned()
+                .collect(),
+            routes,
+            shortlist,
+            keep_free_exempt,
+            profiles: Default::default(),
+            recoveries: Default::default(),
+        }
+    }
+
+    /// The profiles for the selection's current iq.
+    fn profiles(&self, selection: &Selection<'_>) -> ProfileSet {
+        *self
+            .profiles
+            .borrow_mut()
+            .entry(selection.demand.iq.to_bits())
+            .or_insert_with(|| {
+                let (profiles, silent_providers) = selection.profiles(&self.shortlist);
+                self.routes.hold_profiles(&profiles, silent_providers)
+            })
+    }
+
+    fn recoveries(
+        &self,
+        selection: &Selection<'_>,
+        pinned: bool,
+        explicit_variant: Option<&str>,
+        recovery_key: Option<&str>,
+    ) -> Option<&EarliestRecoveries> {
+        self.recoveries
+            .get_or_init(|| {
+                let recoveries = selection.account_recoveries(pinned, recovery_key);
+                let (input, rejections, resets) =
+                    selection.recovery_input(pinned, explicit_variant, recovery_key, &recoveries);
+                striatum_core::model_router::recovery_candidates(
+                    &input,
+                    &selection.attempt_config(pinned, recovery_key),
+                    selection.consumer_exclude,
+                    &rejections,
+                    &resets,
+                    selection.classifier_order.is_some(),
+                )
+                .map(EarliestRecoveries::new)
+            })
+            .as_ref()
+    }
+}
+
+/// Which demands share an answer.
+#[derive(PartialEq, Eq, Hash)]
+enum DemandKey {
+    /// A pin is admitted without comparing it to the demand.
+    Pinned,
+    /// Classifiers read only the request's whole iq.
+    Classifier(u8),
+    Scored(u64, u64),
+}
+
+impl<'a> TaskQuery<'a> {
+    pub(in crate::routing_v1) fn new(
+        points: &'a [DemandPoint],
+        cost_at: Option<DemandPoint>,
+    ) -> Self {
+        Self {
+            points,
+            cost_at,
+            answer: Default::default(),
+        }
+    }
+
+    pub(in crate::routing_v1) fn into_answer(self) -> Option<TaskPreview> {
+        self.answer.into_inner().unwrap()
+    }
+
+    /// Decide every point with `selection`, whose demand this sets.
+    /// `demand_for` resolves the settings and defaults that override a point's
+    /// iq and eq, and `classifiers` orders classifier routes for one iq.
+    pub(super) fn answer(
+        &self,
+        selection: Selection<'_>,
+        demand_for: impl Fn(f64, Option<f64>) -> ModelRequirements,
+        classifiers: impl Fn(
+            f64,
+        )
+            -> Option<(crate::routing_v1::classifier::RankedRoutes, HashSet<String>)>,
+    ) {
+        let prepared = Prepared::default();
+        // Shortens the selection's borrows to the prepared state's life.
+        let mut selection = selection;
+        let classifier = selection.classifier_order.is_some();
+        if !classifier {
+            selection.preview = Some(&prepared);
+        }
+        let pinned = selection.request.pin.is_some() || selection.project_pin.is_some();
+        let mut answer = TaskPreview::default();
+        let mut decided: HashMap<DemandKey, usize> = HashMap::new();
+        let mut routes = RouteChoices::default();
+        for point in self.points {
+            let demand = demand_for(point.iq, point.eq);
+            let key = if pinned {
+                DemandKey::Pinned
+            } else if classifier {
+                DemandKey::Classifier(point.iq.round() as u8)
+            } else {
+                DemandKey::Scored(demand.iq.to_bits(), demand.eq.to_bits())
+            };
+            let outcome = *decided.entry(key).or_insert_with(|| {
+                selection.demand = demand;
+                if let Some((order, recovery)) = classifiers(point.iq.round()) {
+                    selection.classifier_order = Some(order);
+                    selection.recovery_available = recovery;
+                }
+                let outcome = selection.outcome(&mut routes);
+                let known = answer.outcomes.iter().position(|known| *known == outcome);
+                known.unwrap_or_else(|| {
+                    answer.outcomes.push(outcome);
+                    answer.outcomes.len() - 1
+                })
+            });
+            answer.points.push(outcome);
+        }
+        if !classifier {
+            if selection.laddered() && !pinned {
+                selection.demand = ModelRequirements { iq: 0.0, eq: 0.0 };
+                let scoring = prepared.automatic(&selection);
+                answer.ladder = Some(
+                    selection
+                        .consumer_policy
+                        .ladder
+                        .iter()
+                        .flatten()
+                        .map(|entry| LadderEntry {
+                            value: entry.clone(),
+                            state: selection.ladder_entry_state(entry, &scoring.routes),
+                        })
+                        .collect(),
+                );
+            }
+            if let Some(point) = self.cost_at {
+                selection.demand = demand_for(point.iq, point.eq);
+            }
+            let (strongest, scale) = prepared.automatic(&selection).routes.scale();
+            answer.quality = Some(Quality { strongest, scale });
+            answer.candidates = selection.candidates(&prepared, self.cost_at.is_some());
+        }
+        #[cfg(test)]
+        {
+            answer.scorings = prepared.scorings.borrow().len();
+        }
+        *self.answer.lock().unwrap() = Some(answer);
+    }
+}
+
+/// Resolved routes by key and named effort, so a route that wins hundreds of
+/// demands is looked up once.
+#[derive(Default)]
+struct RouteChoices(HashMap<(String, Option<String>), Option<RouteChoice>>);
+
+impl Selection<'_> {
+    fn outcome(&self, routes: &mut RouteChoices) -> PointOutcome {
+        if let Some(preview) = self.preview {
+            preview.following.borrow_mut().clear();
+        }
+        let decided = self
+            .decide(None)
+            .map_err(|failure: Undecided| PreviewRefusal::from(failure.code_and_reason()))?;
+        let mut resolve = |selected: &SelectedModelRoute, basis, explicit: Option<&str>| {
+            routes
+                .0
+                .entry((selected.route_key.clone(), explicit.map(str::to_owned)))
+                .or_insert_with(|| self.route_choice(selected, basis, explicit))
+                .clone()
+        };
+        let explicit = decided.explicit_variant.as_deref();
+        if self.consumer_policy.operator_ladder() {
+            self.check_ladder_variant(&decided.selected, explicit)
+                .map_err(|refusal| PreviewRefusal::from(refusal_code_and_reason(&refusal)))?;
+        }
+        let route = resolve(&decided.selected, decided.basis, explicit).ok_or_else(|| {
+            PreviewRefusal::from(refusal_code_and_reason(&Refusal::no_route(
+                NoRouteReason::NoAvailableModel,
+                None,
+            )))
+        })?;
+        let following = if decided.basis != Basis::Automatic || self.classifier_order.is_some() {
+            Vec::new()
+        } else if self.laddered() {
+            self.later_ladder_picks(&decided.selected, explicit)
+                .into_iter()
+                .filter_map(|(selected, variant)| {
+                    resolve(&selected, Basis::Automatic, variant.as_deref())
+                })
+                .take(FOLLOWING)
+                .collect()
+        } else {
+            let keys = self
+                .preview
+                .map(|preview| preview.following.borrow().clone())
+                .unwrap_or_default();
+            keys.into_iter()
+                .filter_map(|key| {
+                    routes
+                        .0
+                        .entry((key, None))
+                        .or_insert_with_key(|(key, _)| self.automatic_choice(key))
+                        .clone()
+                })
+                .collect()
+        };
+        Ok(PickedRoute { route, following })
+    }
+
+    fn route_choice(
+        &self,
+        selected: &SelectedModelRoute,
+        basis: Basis,
+        explicit: Option<&str>,
+    ) -> Option<RouteChoice> {
+        let (choice, fact) = self.catalog_choice(selected, basis, explicit);
+        let (_, keyless) = self.runner(&selected.route_key, &selected.capacity_key)?;
+        Some(RouteChoice {
+            route_key: selected.route_key.clone(),
+            provider: selected.model.provider_id.clone(),
+            model: selected.model.model_id.clone(),
+            variant: choice.variant,
+            billing: if keyless {
+                RouteBilling::Free
+            } else {
+                RouteBilling::from_priced_fact(fact, selected.score.objective.subscription_covered)
+            },
+        })
+    }
+
+    fn automatic_choice(&self, route_key: &str) -> Option<RouteChoice> {
+        let scoring = self.preview?.automatic(self);
+        let fact = self
+            .facts
+            .iter()
+            .find(|fact| fact_to_route(fact).route_key == route_key)?;
+        let route = fact_to_route(fact);
+        let choice = self.effort(fact, false, None).ok()?;
+        self.runner(&route.route_key, &route.capacity_key)?;
+        Some(RouteChoice {
+            billing: self.billing(fact, &route.route_key, &scoring.routes),
+            route_key: route.route_key,
+            provider: route.provider_id,
+            model: route.model_id,
+            variant: choice.variant,
+        })
+    }
+
+    fn billing(
+        &self,
+        fact: &ModelFact,
+        route_key: &str,
+        routes: &RoutePreview<'_>,
+    ) -> RouteBilling {
+        if self.keyless_routes.contains(route_key) {
+            return RouteBilling::Free;
+        }
+        RouteBilling::from_priced_fact(fact, routes.covered(fact))
+    }
+
+    /// The ladder entries after the picked one that could be picked in its
+    /// place, in the ladder's order.
+    fn later_ladder_picks(
+        &self,
+        selected: &SelectedModelRoute,
+        explicit: Option<&str>,
+    ) -> Vec<(SelectedModelRoute, Option<String>)> {
+        let policy = self.consumer_policy;
+        policy
+            .ladder
+            .iter()
+            .flatten()
+            .filter_map(|entry| self.ladder_step(entry))
+            .skip_while(|step| {
+                !(step.routes.contains(&selected.route_key) && step.variant.as_deref() == explicit)
+            })
+            .skip(1)
+            .filter_map(|step| {
+                let variant = step.variant.as_deref();
+                let next = self
+                    .score_ladder(&step.routes, policy, variant, Some(&step.route_key))
+                    .ok()?;
+                self.check_ladder_variant(&next, variant).ok()?;
+                self.account_check(&next).ok()?;
+                Some((next, step.variant))
+            })
+            .collect()
+    }
+
+    /// Whether a ladder entry can run at all right now, at any demand. Needs a
+    /// selection whose demand is zero.
+    fn ladder_entry_state(&self, entry: &str, routes: &RoutePreview<'_>) -> Readiness {
+        let policy = self.consumer_policy;
+        let Some(step) = self.ladder_step(entry) else {
+            return Readiness::Unavailable("unknown_model".into());
+        };
+        let variant = step.variant.as_deref();
+        if let Ok(selected) =
+            self.score_ladder(&step.routes, policy, variant, Some(&step.route_key))
+        {
+            if self.check_ladder_variant(&selected, variant).is_err() {
+                return Readiness::Unavailable("invalid_variant".into());
+            }
+            return match self.account_check(&selected) {
+                Ok(()) => Readiness::Ready,
+                Err(refusal) => Readiness::OutOfQuota {
+                    until_ms: refusal.wait_until_ms(),
+                },
+            };
+        }
+        let mut states = self
+            .facts
+            .iter()
+            .filter(|fact| {
+                let route = fact_to_route(fact);
+                route.route_key == step.route_key || route.capacity_key == step.route_key
+            })
+            .map(|fact| {
+                let route = fact_to_route(fact).route_key;
+                // Only a ladder from the settings names its models. One that a
+                // module declares can't use a catalog-marked variant.
+                let named = policy.operator_ladder();
+                if (named || !fact.named_only)
+                    && self
+                        .sources
+                        .operator_config
+                        .route_allowed(self.consumer, &route, named)
+                {
+                    self.readiness(fact, routes)
+                } else {
+                    Readiness::Unavailable("excluded".into())
+                }
+            });
+        let first = states.next();
+        states
+            .find(|state| matches!(state, Readiness::OutOfQuota { .. }))
+            .or(first)
+            .map_or_else(
+                || Readiness::Unavailable("unknown_model".into()),
+                |state| match state {
+                    // Every account is free, yet the scorer still refused it.
+                    Readiness::Ready => Readiness::Unavailable("not_available".into()),
+                    state => state,
+                },
+            )
+    }
+
+    /// Whether an account can serve a route right now, whatever the settings
+    /// say about using it.
+    fn readiness(&self, fact: &ModelFact, routes: &RoutePreview<'_>) -> Readiness {
+        let route = fact_to_route(fact);
+        if fact.decommissioned {
+            return Readiness::Unavailable("decommissioned".into());
+        }
+        if fact.is_deprecated_upstream() {
+            return Readiness::Unavailable(striatum_core::REASON_DEPRECATED_UPSTREAM.into());
+        }
+        if let Some(reason) = striatum_core::model_facts::llm_classification_rejection(fact, false)
+        {
+            return Readiness::Unavailable(reason);
+        }
+        if let Some(reason) = self.rejections.get(&route.route_key) {
+            // Payment-class refusals are sentences; every other one is a code.
+            return Readiness::Unavailable(if reason.contains(' ') {
+                "payment_class".into()
+            } else {
+                reason.clone()
+            });
+        }
+        if let Some(block) = self.account_blocks.get(&route.route_key) {
+            return if block.lifetime == striatum_core::blocks::LifetimeClass::Quota {
+                Readiness::OutOfQuota {
+                    until_ms: block.reset_at_ms.and_then(|at| u64::try_from(at).ok()),
+                }
+            } else {
+                Readiness::Unavailable(account_block_pin_reason(block).as_str().to_owned())
+            };
+        }
+        match routes.runtime_block(fact) {
+            Some(block)
+                if matches!(
+                    block.reason.as_str(),
+                    "quota_exhausted" | "subscription_reserve"
+                ) =>
+            {
+                Readiness::OutOfQuota {
+                    until_ms: striatum_core::model_router::route_wall_until(
+                        self.snapshot,
+                        &route.route_key,
+                        &route.capacity_key,
+                    )
+                    .map(|until| until as u64),
+                }
+            }
+            Some(block) => Readiness::Unavailable(block.reason),
+            None if self.usable.contains(&route.route_key) => {
+                if self.use_concurrency_at_start()
+                    && self.concurrency.accounts(&route.route_key).is_some()
+                {
+                    Readiness::Unavailable("concurrency_full".into())
+                } else {
+                    Readiness::Ready
+                }
+            }
+            None => Readiness::Unavailable("not_available".into()),
+        }
+    }
+
+    fn use_concurrency_at_start(&self) -> bool {
+        self.sources
+            .live_config
+            .concurrency_caps()
+            .enforcement_enabled
+            && !crate::select_concurrency::head(self.sources.operator_config, self.consumer)
+    }
+
+    /// What keeps a model out of automatic picks.
+    fn refused_by(&self, fact: &ModelFact, route_key: &str) -> Option<RefusedBy> {
+        let settings = self.sources.operator_config;
+        if fact.named_only {
+            // Lifting a rule that only asks for a pin would change nothing. A
+            // rule that refuses pins as well is the one worth naming.
+            return Some(
+                settings
+                    .route_policy_refusal_with_pin_and_setting(self.consumer, route_key, true)
+                    .map_or(RefusedBy::CatalogVariant, |(_, setting)| {
+                        RefusedBy::Setting(setting)
+                    }),
+            );
+        }
+        settings
+            .exclusion_setting(
+                self.consumer,
+                route_key,
+                fact.billing_plane.as_ref(),
+                self.key_plan_covered.contains(route_key),
+            )
+            .map(RefusedBy::Setting)
+    }
+
+    fn candidates(&self, prepared: &Prepared, priced: bool) -> Vec<Candidate> {
+        let scoring = prepared.automatic(self);
+        let costs: HashMap<String, PreviewCost> = if priced {
+            let unusable = ProfileShortlist {
+                identities: self
+                    .facts
+                    .iter()
+                    .filter_map(|fact| {
+                        let route = fact_to_route(fact).route_key;
+                        let mut served = fact.clone();
+                        served.variant = self.effort(fact, false, None).ok()?.variant;
+                        (!self.usable.contains(&route))
+                            .then(|| (route, fact_to_route(&served).route_key))
+                    })
+                    .collect(),
+                served: self
+                    .facts
+                    .iter()
+                    .filter(|fact| !self.usable.contains(&fact_to_route(fact).route_key))
+                    .filter_map(|fact| {
+                        let mut served = fact.clone();
+                        served.variant = self.effort(fact, false, None).ok()?.variant;
+                        Some(served)
+                    })
+                    .collect(),
+            };
+            let (others, _) = self.profiles(&unusable);
+            scoring
+                .routes
+                .costs(&self.demand, scoring.profiles(self), &others)
+        } else {
+            HashMap::new()
+        };
+        self.facts
+            .iter()
+            // A speed mode of another model is reached through that model.
+            .filter(|fact| fact.mode_of.is_none())
+            .map(|fact| {
+                let route = fact_to_route(fact);
+                let mut graded = fact.clone();
+                let (variant, readiness) = match self.effort(fact, false, None) {
+                    Ok(choice) => {
+                        choice.apply_scores(&mut graded);
+                        (choice.variant, self.readiness(fact, &scoring.routes))
+                    }
+                    Err(rejection) => (
+                        fact.variant.clone(),
+                        Readiness::Unavailable(rejection.code().into()),
+                    ),
+                };
+                Candidate {
+                    refused_by: self.refused_by(fact, &route.route_key),
+                    reach: scoring
+                        .routes
+                        .reach(&graded)
+                        .map(|(iq, eq)| Reach { iq, eq }),
+                    readiness,
+                    billing: self.billing(fact, &route.route_key, &scoring.routes),
+                    cost: costs.get(&route.route_key).copied(),
+                    variant,
+                    provider: route.provider_id,
+                    model: route.model_id,
+                    route_key: route.route_key,
+                }
+            })
+            .collect()
+    }
+}

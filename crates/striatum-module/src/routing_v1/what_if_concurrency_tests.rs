@@ -160,6 +160,11 @@ async fn what_if_reports_ledger_cap_counts_with_either_switch_without_writes() {
                 {"scope":"account","model":null,"effective_cap":null,"holds_in_flight":2}
             ])
         );
+        crate::routing_v1::task_preview_tests::agree_over_grid(
+            &harness,
+            json!({"consumer":fixture::SUMMARY}),
+        )
+        .await;
         // A full ledger is diagnostic only until enforcement is connected.
         assert!(answer["results"][0]["pick"].is_object(), "{answer}");
         if let Some(baseline) = &baseline {
