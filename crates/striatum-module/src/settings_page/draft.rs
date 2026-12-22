@@ -55,6 +55,10 @@ pub(crate) struct Draft {
 }
 
 impl Draft {
+    pub(crate) fn saved(&self) -> Self {
+        Self::unedited(&self.saved)
+    }
+
     /// The saved settings without edits.
     pub(crate) fn unedited(saved: &Arc<Saved>) -> Self {
         Self {

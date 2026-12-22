@@ -225,20 +225,30 @@ pub(super) fn live_profile_lookup(
     iq: f64,
     facts: &[ModelFact],
 ) -> crate::select::TaskProfileLookup {
-    let complete = crate::select::task_profiles_for(workload, iq, facts);
-    if !complete.profiles.is_empty() || facts.len() <= 1 {
-        return complete;
-    }
+    let snapshot = crate::task_profile_refresh::cache().snapshot();
+    profiles_from(&snapshot, workload, iq, facts)
+}
+
+pub(super) fn profiles_from(
+    snapshot: &crate::task_profile_refresh::ProfileSnapshot,
+    workload: &str,
+    iq: f64,
+    facts: &[ModelFact],
+) -> crate::select::TaskProfileLookup {
+    let complete = snapshot.lookup(workload, iq, facts);
     // Resolve each route from one refresh snapshot. The core scorer, which
     // knows the final adequate shortlist, enforces all-or-nothing pricing;
     // an excluded or inadequate route must not prevent the remaining routes
     // from using profile pricing.
-    let snapshot = crate::task_profile_refresh::cache().snapshot();
     crate::select::TaskProfileLookup {
-        profiles: facts
-            .iter()
-            .flat_map(|fact| snapshot.lookup(workload, iq, std::slice::from_ref(fact)))
-            .collect(),
+        profiles: if complete.is_empty() && facts.len() > 1 {
+            facts
+                .iter()
+                .flat_map(|fact| snapshot.lookup(workload, iq, std::slice::from_ref(fact)))
+                .collect()
+        } else {
+            complete
+        },
         providers_without_cache_write_reports: snapshot
             .providers_without_cache_write_reports
             .clone(),
@@ -282,7 +292,7 @@ pub(super) async fn evaluate_with_inputs(
     panel_seat: bool,
 ) -> Result<Value, Refusal> {
     let request = if panel_seat {
-        let consumers = super::consumers::effective(&shared.operator_config);
+        let consumers = shared.consumers();
         Some(parse_admitted_request(params, caller, &consumers, true)?)
     } else {
         None
@@ -640,6 +650,7 @@ pub(super) struct RequestInputs {
     facts: Vec<ModelFact>,
     pub(super) catalog_targets: std::collections::BTreeMap<String, String>,
     policy_memo: std::sync::Arc<config_overrides::SelectionPolicyMemo>,
+    captured_consumers: Option<std::sync::Arc<super::consumers::Registry>>,
 }
 
 impl RequestInputs {
@@ -666,10 +677,26 @@ impl RequestInputs {
         live_config: std::sync::Arc<config_overrides::LiveConfig>,
         operator_config: std::sync::Arc<config_overrides::LiveConfig>,
     ) -> Result<Self, Refusal> {
-        let (catalog_snapshot, mut facts) = deps
+        let (catalog_snapshot, facts) = deps
             .store
             .get_facts_with_observed_speed_and_generation(now_ms() as f64, live_config.pricing())
             .map_err(store_refusal)?;
+        Ok(Self::with_facts(
+            deps,
+            live_config,
+            operator_config,
+            catalog_snapshot,
+            facts,
+        ))
+    }
+
+    fn with_facts(
+        deps: &Deps<'_>,
+        live_config: std::sync::Arc<config_overrides::LiveConfig>,
+        operator_config: std::sync::Arc<config_overrides::LiveConfig>,
+        catalog_snapshot: std::sync::Arc<striatum_store::CatalogFactsSnapshot>,
+        mut facts: Vec<ModelFact>,
+    ) -> Self {
         let (catalog_targets, fusiform_catalog) = deps
             .broca_credentials
             .lock()
@@ -683,7 +710,7 @@ impl RequestInputs {
             .unwrap_or_default();
         #[cfg(test)]
         count_input_build(&operator_config, 0);
-        Ok(Self {
+        Self {
             live_config,
             operator_config,
             project_views: Default::default(),
@@ -696,7 +723,29 @@ impl RequestInputs {
             facts,
             catalog_targets,
             policy_memo: Default::default(),
-        })
+            captured_consumers: None,
+        }
+    }
+
+    pub(super) fn for_page(
+        deps: &Deps<'_>,
+        config: std::sync::Arc<config_overrides::LiveConfig>,
+        consumers: std::sync::Arc<super::consumers::Registry>,
+        catalog: std::sync::Arc<striatum_store::CatalogFactsSnapshot>,
+        mut facts: Vec<ModelFact>,
+    ) -> Self {
+        for fact in &mut facts {
+            config.pricing().overlay_multipliers(fact);
+        }
+        let mut inputs = Self::with_facts(deps, config.clone(), config, catalog, facts);
+        inputs.captured_consumers = Some(consumers);
+        inputs
+    }
+
+    pub(super) fn consumers(&self) -> std::sync::Arc<super::consumers::Registry> {
+        self.captured_consumers
+            .clone()
+            .unwrap_or_else(|| super::consumers::effective(&self.operator_config))
     }
 
     pub(super) fn prepare_for_sweep(
@@ -705,7 +754,8 @@ impl RequestInputs {
         sweep: Option<&crate::account_selection::Sweep>,
         purchased_credit_provider: Option<&str>,
     ) -> Result<crate::PreparedSelectionInputs, Refusal> {
-        let now = now_ms() as f64;
+        let now = now_ms() as i64;
+        let now = sweep.map_or(now, |sweep| sweep.time(now)) as f64;
         // Read after the previous seat's admission, before this seat reserves
         // its own probes. Only the immutable catalog is shared between seats.
         let mut snapshot = match sweep {
@@ -943,7 +993,7 @@ async fn prepare_selection(
 ) -> Result<SelectionInputs, Refusal> {
     let live_config = &shared.live_config;
     let operator_config = &shared.operator_config;
-    let consumers = super::consumers::effective(operator_config);
+    let consumers = shared.consumers();
     let AdmittedDemand {
         mut request,
         workload,

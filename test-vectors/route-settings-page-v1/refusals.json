@@ -1,0 +1,92 @@
+{
+  "invalid_change": {
+    "reply": {
+      "code": "invalid_change",
+      "detail": {
+        "reason": "unknown_model",
+        "reasons": []
+      },
+      "message": "Routing can't make this change."
+    },
+    "request": {
+      "method": "route.settings_page",
+      "params": {
+        "base": {
+          "digest": "sha256:2f8a31f221f14ef1572b64c3a7073db0cde1bcf833307fee2795dbe26c319950",
+          "generation": 17
+        },
+        "change": {
+          "kind": "rule",
+          "state": "never",
+          "target": "example-ai/unknown",
+          "task": "prefrontal.mason"
+        },
+        "edits": []
+      }
+    }
+  },
+  "invalid_edits": {
+    "reply": {
+      "code": "invalid_edits",
+      "detail": {
+        "path": "/quality_at_100",
+        "reason": "wrong_module",
+        "reasons": []
+      },
+      "message": "These edits can't be applied to the routing settings."
+    },
+    "request": {
+      "method": "route.settings_page",
+      "params": {
+        "base": {
+          "digest": "sha256:2f8a31f221f14ef1572b64c3a7073db0cde1bcf833307fee2795dbe26c319950",
+          "generation": 17
+        },
+        "edits": [
+          {
+            "layer": "user",
+            "module_id": "other",
+            "path": "/quality_at_100",
+            "set": 1700
+          }
+        ]
+      }
+    }
+  },
+  "routing_not_ready": {
+    "reply": {
+      "code": "routing_not_ready",
+      "detail": {
+        "retry_after_ms": 1000,
+        "retryable": true
+      },
+      "message": "Routing is still waiting for its settings. Try again in a second."
+    },
+    "request": {
+      "method": "route.settings_page",
+      "params": {}
+    }
+  },
+  "settings_changed": {
+    "reply": {
+      "code": "settings_changed",
+      "detail": {
+        "base": {
+          "digest": "sha256:2f8a31f221f14ef1572b64c3a7073db0cde1bcf833307fee2795dbe26c319950",
+          "generation": 17
+        }
+      },
+      "message": "The routing settings changed since these edits were made."
+    },
+    "request": {
+      "method": "route.settings_page",
+      "params": {
+        "base": {
+          "digest": "sha256:2f8a31f221f14ef1572b64c3a7073db0cde1bcf833307fee2795dbe26c319950",
+          "generation": 16
+        },
+        "edits": []
+      }
+    }
+  }
+}

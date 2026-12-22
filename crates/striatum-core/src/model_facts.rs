@@ -51,6 +51,20 @@ pub struct RoutePricing {
 }
 
 impl RoutePricing {
+    /// Apply the settings-dependent part of the observed speed and price overlay.
+    pub fn overlay_multipliers(&self, fact: &mut ModelFact) {
+        let route =
+            crate::make_route_key(&fact.provider_id, &fact.model_id, fact.variant.as_deref());
+        if let Some(multiplier) = self.speed_multiplier(&route) {
+            fact.scores.speed *= multiplier;
+            fact.speed_multiplier = Some(multiplier);
+        }
+        // The objective prices a subscription at list divided by its subsidy.
+        if let Some(multiplier) = self.subscription_multiplier(&route) {
+            fact.subscription_multiplier = Some(multiplier);
+        }
+    }
+
     pub fn speed_multiplier(&self, route_key: &str) -> Option<f64> {
         self.speed_multipliers.get(route_key).copied()
     }

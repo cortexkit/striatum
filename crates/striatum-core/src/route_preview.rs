@@ -115,6 +115,57 @@ pub struct PreviewPick {
     pub below_bar: bool,
 }
 
+/// A runnable grade at one fixed EQ. Only the IQ scale can change when a
+/// settings-page suggestion lowers the bar.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FixedEqReach {
+    pub iq: Option<u8>,
+    elo: f64,
+    strongest_elo: f64,
+    exponent: f64,
+    eq: f64,
+    eq_fit: f64,
+    penalty: f64,
+    fixed_iq: Option<f64>,
+}
+
+impl FixedEqReach {
+    pub fn with_top_score(self, score: f64) -> Option<u8> {
+        use crate::routing_config::{demand_bar, fit_ratio, ADEQUACY_FLOOR};
+        let score = score.min(self.strongest_elo);
+        highest_clearing(|iq| {
+            let iq = self.fixed_iq.unwrap_or(iq);
+            if iq == 0.0 && self.eq == 0.0 {
+                return true;
+            }
+            let fit = fit_ratio(self.elo, demand_bar(score, iq, self.exponent));
+            (iq == 0.0 || fit >= ADEQUACY_FLOOR)
+                && (self.eq == 0.0 || self.eq_fit >= ADEQUACY_FLOOR)
+                && (fit * iq + self.eq_fit * self.eq) / (iq + self.eq) - self.penalty
+                    >= ADEQUACY_FLOOR
+        })
+    }
+}
+
+fn highest_clearing(clears: impl Fn(f64) -> bool) -> Option<u8> {
+    if clears(100.0) {
+        return Some(100);
+    }
+    if !clears(0.0) {
+        return None;
+    }
+    let (mut low, mut high) = (0, 100);
+    while high - low > 1 {
+        let middle = low + (high - low) / 2;
+        if clears(f64::from(middle)) {
+            low = middle;
+        } else {
+            high = middle;
+        }
+    }
+    Some(low)
+}
+
 /// What a route costs in the unit one selection compares its candidates in.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct PreviewCost {
@@ -552,6 +603,59 @@ impl<'a> RoutePreview<'a> {
     /// Whether this grade clears the bar of a demand on the scale in force.
     pub fn clears(&self, fact: &ModelFact, requirements: &ModelRequirements) -> bool {
         self.fit(fact, requirements, self.quality_scale).clears
+    }
+
+    /// Highest clearing IQ for each grade selection can actually run, without
+    /// building another scorer or pricing any of the routes again.
+    pub fn fixed_eq_reaches(
+        &self,
+        eq: f64,
+        fixed_iq: Option<f64>,
+        includes: impl Fn(&str) -> bool,
+    ) -> impl Iterator<Item = (&str, FixedEqReach)> {
+        use crate::routing_config::{demand_bar, fit_ratio, UNKNOWN_FACT_CONFIDENCE_PENALTY};
+        self.admitted.iter().filter_map(move |route| {
+            let fact = &route.route.fact;
+            if fact.score_provenance == ScoreProvenance::Unscored
+                || route.full
+                || !includes(&route.route.route_key)
+            {
+                return None;
+            }
+            let iq = highest_clearing(|iq| {
+                self.clears(
+                    fact,
+                    &ModelRequirements {
+                        iq: fixed_iq.unwrap_or(iq),
+                        eq,
+                    },
+                )
+            });
+            Some((
+                route.route.route_key.as_str(),
+                FixedEqReach {
+                    iq,
+                    elo: fact.scores.elo,
+                    strongest_elo: self.top_routable.elo,
+                    exponent: self.config.demand_exponent,
+                    eq,
+                    eq_fit: if eq == 0.0 {
+                        1.0
+                    } else {
+                        fit_ratio(
+                            fact.scores.eq,
+                            demand_bar(self.quality_scale.eq, eq, self.config.demand_exponent),
+                        )
+                    },
+                    penalty: if fact.confidence == crate::model_facts::Confidence::Unknown {
+                        UNKNOWN_FACT_CONFIDENCE_PENALTY
+                    } else {
+                        0.0
+                    },
+                    fixed_iq,
+                },
+            ))
+        })
     }
 
     /// Whether this grade is so far above the demand that selection prefers a

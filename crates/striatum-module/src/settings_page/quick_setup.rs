@@ -31,6 +31,12 @@ pub(crate) struct QuickSetup {
     keep_free: Option<Number>,
 }
 
+impl QuickSetup {
+    pub(crate) fn needs_strongest(&self) -> bool {
+        self.level.is_some()
+    }
+}
+
 /// The current answers, for the settings shown.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub(crate) struct Answers {

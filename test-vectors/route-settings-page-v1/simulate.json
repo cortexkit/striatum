@@ -1,0 +1,1017 @@
+{
+  "no-pick": {
+    "reply": {
+      "result": {
+        "applies": {
+          "eq": false,
+          "iq": false
+        },
+        "base": {
+          "digest": "sha256:2f8a31f221f14ef1572b64c3a7073db0cde1bcf833307fee2795dbe26c319950",
+          "generation": 17
+        },
+        "candidates": [
+          {
+            "cost_share": 0.3333333333333333,
+            "eq": {
+              "ok": true,
+              "reach": 100
+            },
+            "iq": {
+              "ok": true,
+              "reach": 100
+            },
+            "model": "openai/gpt-6.2-sol",
+            "quota": {
+              "ok": false,
+              "reason": "simulated"
+            },
+            "stronger_than_needed": false
+          },
+          {
+            "cost_share": 1.0,
+            "eq": {
+              "ok": true,
+              "reach": 55
+            },
+            "iq": {
+              "ok": false,
+              "reach": 55
+            },
+            "model": "opencode-go/scout",
+            "quota": {
+              "ok": false,
+              "reason": "simulated"
+            },
+            "stronger_than_needed": false
+          },
+          {
+            "cost_share": null,
+            "eq": {
+              "ok": true,
+              "reach": 100
+            },
+            "iq": {
+              "ok": true,
+              "reach": 100
+            },
+            "model": "opencode-go/compass",
+            "quota": {
+              "ok": false,
+              "reason": "simulated"
+            },
+            "stronger_than_needed": false
+          }
+        ],
+        "catalog": {
+          "id": "example-settings-catalog",
+          "state": "ready",
+          "version": "42"
+        },
+        "if_plan_runs_out": null,
+        "map": null,
+        "next": [],
+        "pick": null,
+        "refused": {
+          "code": "out_of_quota"
+        },
+        "seats": null
+      }
+    },
+    "request": {
+      "method": "route.settings_simulate",
+      "params": {
+        "base": {
+          "digest": "sha256:2f8a31f221f14ef1572b64c3a7073db0cde1bcf833307fee2795dbe26c319950",
+          "generation": 17
+        },
+        "edits": [],
+        "eq": 20,
+        "iq": 100,
+        "out_of_quota": [
+          "openai",
+          "opencode-go"
+        ],
+        "task": "prefrontal.mason"
+      }
+    }
+  },
+  "normal": {
+    "reply": {
+      "result": {
+        "applies": {
+          "eq": true,
+          "iq": true
+        },
+        "base": {
+          "digest": "sha256:2f8a31f221f14ef1572b64c3a7073db0cde1bcf833307fee2795dbe26c319950",
+          "generation": 17
+        },
+        "candidates": [
+          {
+            "cost_share": 0.3333333333333333,
+            "eq": {
+              "ok": true,
+              "reach": 100
+            },
+            "iq": {
+              "ok": true,
+              "reach": 100
+            },
+            "model": "openai/gpt-6.2-sol",
+            "quota": {
+              "ok": true,
+              "reason": null
+            },
+            "stronger_than_needed": true
+          },
+          {
+            "cost_share": 1.0,
+            "eq": {
+              "ok": true,
+              "reach": 55
+            },
+            "iq": {
+              "ok": true,
+              "reach": 55
+            },
+            "model": "opencode-go/scout",
+            "quota": {
+              "ok": true,
+              "reason": null
+            },
+            "stronger_than_needed": false
+          },
+          {
+            "cost_share": null,
+            "eq": {
+              "ok": true,
+              "reach": 100
+            },
+            "iq": {
+              "ok": true,
+              "reach": 100
+            },
+            "model": "opencode-go/compass",
+            "quota": {
+              "ok": true,
+              "reason": null
+            },
+            "stronger_than_needed": true
+          }
+        ],
+        "catalog": {
+          "id": "example-settings-catalog",
+          "state": "ready",
+          "version": "42"
+        },
+        "if_plan_runs_out": {
+          "model": "openai/gpt-6.2-sol",
+          "plan": "openai",
+          "variant": null
+        },
+        "map": {
+          "cells": [
+            [
+              0,
+              1,
+              1,
+              1,
+              1,
+              1,
+              1,
+              1,
+              1,
+              1,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0
+            ],
+            [
+              0,
+              1,
+              1,
+              1,
+              1,
+              1,
+              1,
+              1,
+              1,
+              1,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0
+            ],
+            [
+              0,
+              1,
+              1,
+              1,
+              1,
+              1,
+              1,
+              1,
+              1,
+              1,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0
+            ],
+            [
+              0,
+              1,
+              1,
+              1,
+              1,
+              1,
+              1,
+              1,
+              1,
+              1,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0
+            ],
+            [
+              0,
+              1,
+              1,
+              1,
+              1,
+              1,
+              1,
+              1,
+              1,
+              1,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0
+            ],
+            [
+              0,
+              1,
+              1,
+              1,
+              1,
+              1,
+              1,
+              1,
+              1,
+              1,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0
+            ],
+            [
+              0,
+              1,
+              1,
+              1,
+              1,
+              1,
+              1,
+              1,
+              1,
+              1,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0
+            ],
+            [
+              0,
+              1,
+              1,
+              1,
+              1,
+              1,
+              1,
+              1,
+              1,
+              1,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0
+            ],
+            [
+              0,
+              1,
+              1,
+              1,
+              1,
+              1,
+              1,
+              1,
+              1,
+              1,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0
+            ],
+            [
+              0,
+              1,
+              1,
+              1,
+              1,
+              1,
+              1,
+              1,
+              1,
+              1,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0
+            ],
+            [
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0
+            ],
+            [
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0
+            ],
+            [
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0
+            ],
+            [
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0
+            ],
+            [
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0
+            ],
+            [
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0
+            ],
+            [
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0
+            ],
+            [
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0
+            ],
+            [
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0
+            ],
+            [
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0
+            ],
+            [
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0
+            ]
+          ],
+          "eq": [
+            0,
+            5,
+            10,
+            15,
+            20,
+            25,
+            30,
+            35,
+            40,
+            45,
+            50,
+            55,
+            60,
+            65,
+            70,
+            75,
+            80,
+            85,
+            90,
+            95,
+            100
+          ],
+          "iq": [
+            0,
+            5,
+            10,
+            15,
+            20,
+            25,
+            30,
+            35,
+            40,
+            45,
+            50,
+            55,
+            60,
+            65,
+            70,
+            75,
+            80,
+            85,
+            90,
+            95,
+            100
+          ],
+          "models": [
+            "openai/gpt-6.2-sol",
+            "opencode-go/scout"
+          ]
+        },
+        "next": [
+          {
+            "model": "openai/gpt-6.2-sol"
+          },
+          {
+            "model": "opencode-go/compass"
+          }
+        ],
+        "pick": {
+          "billing": "subscription",
+          "model": "opencode-go/scout",
+          "plan": "opencode-go",
+          "variant": null,
+          "why": "cheapest_good_enough"
+        },
+        "refused": null,
+        "seats": null
+      }
+    },
+    "request": {
+      "method": "route.settings_simulate",
+      "params": {
+        "base": {
+          "digest": "sha256:2f8a31f221f14ef1572b64c3a7073db0cde1bcf833307fee2795dbe26c319950",
+          "generation": 17
+        },
+        "edits": [],
+        "eq": 20,
+        "iq": 45,
+        "task": "prefrontal.mason"
+      }
+    }
+  },
+  "order": {
+    "reply": {
+      "result": {
+        "applies": {
+          "eq": false,
+          "iq": false
+        },
+        "base": {
+          "digest": "sha256:2f8a31f221f14ef1572b64c3a7073db0cde1bcf833307fee2795dbe26c319950",
+          "generation": 17
+        },
+        "candidates": [
+          {
+            "cost_share": 0.3333333333333333,
+            "eq": {
+              "ok": true,
+              "reach": 100
+            },
+            "iq": {
+              "ok": true,
+              "reach": 100
+            },
+            "model": "openai/gpt-6.2-sol",
+            "quota": {
+              "ok": true,
+              "reason": null
+            },
+            "stronger_than_needed": false
+          },
+          {
+            "cost_share": 1.0,
+            "eq": {
+              "ok": true,
+              "reach": 100
+            },
+            "iq": {
+              "ok": true,
+              "reach": 100
+            },
+            "model": "opencode-go/scout",
+            "quota": {
+              "ok": true,
+              "reason": null
+            },
+            "stronger_than_needed": false
+          }
+        ],
+        "catalog": {
+          "id": "example-settings-catalog",
+          "state": "ready",
+          "version": "42"
+        },
+        "if_plan_runs_out": {
+          "model": "opencode-go/scout",
+          "plan": "opencode-go",
+          "variant": null
+        },
+        "map": null,
+        "next": [
+          {
+            "model": "opencode-go/scout"
+          }
+        ],
+        "pick": {
+          "billing": "subscription",
+          "model": "openai/gpt-6.2-sol",
+          "plan": "openai",
+          "variant": null,
+          "why": "first_in_order"
+        },
+        "refused": null,
+        "seats": null
+      }
+    },
+    "request": {
+      "method": "route.settings_simulate",
+      "params": {
+        "base": {
+          "digest": "sha256:2f8a31f221f14ef1572b64c3a7073db0cde1bcf833307fee2795dbe26c319950",
+          "generation": 17
+        },
+        "edits": [],
+        "eq": 20,
+        "iq": 60,
+        "task": "prefrontal.sidekick"
+      }
+    }
+  },
+  "panel": {
+    "reply": {
+      "result": {
+        "applies": {
+          "eq": false,
+          "iq": false
+        },
+        "base": {
+          "digest": "sha256:2f8a31f221f14ef1572b64c3a7073db0cde1bcf833307fee2795dbe26c319950",
+          "generation": 17
+        },
+        "candidates": [],
+        "catalog": {
+          "id": "example-settings-catalog",
+          "state": "ready",
+          "version": "42"
+        },
+        "if_plan_runs_out": null,
+        "map": null,
+        "next": [],
+        "pick": null,
+        "refused": null,
+        "seats": [
+          {
+            "model": "openai/gpt-6.2-sol",
+            "variant": null
+          }
+        ]
+      }
+    },
+    "request": {
+      "method": "route.settings_simulate",
+      "params": {
+        "base": {
+          "digest": "sha256:2f8a31f221f14ef1572b64c3a7073db0cde1bcf833307fee2795dbe26c319950",
+          "generation": 17
+        },
+        "class": "audit",
+        "edits": [],
+        "eq": 20,
+        "iq": 60,
+        "task": "prefrontal.athena"
+      }
+    }
+  },
+  "withdrawn": {
+    "reply": {
+      "result": {
+        "applies": {
+          "eq": false,
+          "iq": false
+        },
+        "base": {
+          "digest": "sha256:2f8a31f221f14ef1572b64c3a7073db0cde1bcf833307fee2795dbe26c319950",
+          "generation": 17
+        },
+        "candidates": [],
+        "catalog": {
+          "id": "example-settings-catalog",
+          "state": "withdrawn",
+          "version": "42"
+        },
+        "if_plan_runs_out": null,
+        "map": null,
+        "next": [],
+        "pick": null,
+        "refused": {
+          "code": "catalog_withdrawn"
+        },
+        "seats": null
+      }
+    },
+    "request": {
+      "method": "route.settings_simulate",
+      "params": {
+        "base": {
+          "digest": "sha256:2f8a31f221f14ef1572b64c3a7073db0cde1bcf833307fee2795dbe26c319950",
+          "generation": 17
+        },
+        "edits": [],
+        "eq": 20,
+        "iq": 60,
+        "task": "prefrontal.mason"
+      }
+    }
+  },
+  "without-one-plan": {
+    "reply": {
+      "result": {
+        "applies": {
+          "eq": false,
+          "iq": false
+        },
+        "base": {
+          "digest": "sha256:2f8a31f221f14ef1572b64c3a7073db0cde1bcf833307fee2795dbe26c319950",
+          "generation": 17
+        },
+        "candidates": [
+          {
+            "cost_share": 0.3333333333333333,
+            "eq": {
+              "ok": true,
+              "reach": 100
+            },
+            "iq": {
+              "ok": true,
+              "reach": 100
+            },
+            "model": "openai/gpt-6.2-sol",
+            "quota": {
+              "ok": true,
+              "reason": null
+            },
+            "stronger_than_needed": true
+          },
+          {
+            "cost_share": 1.0,
+            "eq": {
+              "ok": true,
+              "reach": 55
+            },
+            "iq": {
+              "ok": true,
+              "reach": 55
+            },
+            "model": "opencode-go/scout",
+            "quota": {
+              "ok": false,
+              "reason": "simulated"
+            },
+            "stronger_than_needed": false
+          },
+          {
+            "cost_share": null,
+            "eq": {
+              "ok": true,
+              "reach": 100
+            },
+            "iq": {
+              "ok": true,
+              "reach": 100
+            },
+            "model": "opencode-go/compass",
+            "quota": {
+              "ok": false,
+              "reason": "simulated"
+            },
+            "stronger_than_needed": true
+          }
+        ],
+        "catalog": {
+          "id": "example-settings-catalog",
+          "state": "ready",
+          "version": "42"
+        },
+        "if_plan_runs_out": null,
+        "map": null,
+        "next": [],
+        "pick": {
+          "billing": "subscription",
+          "model": "openai/gpt-6.2-sol",
+          "plan": "openai",
+          "variant": null,
+          "why": "cheapest_good_enough"
+        },
+        "refused": null,
+        "seats": null
+      }
+    },
+    "request": {
+      "method": "route.settings_simulate",
+      "params": {
+        "base": {
+          "digest": "sha256:2f8a31f221f14ef1572b64c3a7073db0cde1bcf833307fee2795dbe26c319950",
+          "generation": 17
+        },
+        "edits": [],
+        "eq": 20,
+        "iq": 45,
+        "out_of_quota": [
+          "opencode-go"
+        ],
+        "task": "prefrontal.mason"
+      }
+    }
+  }
+}

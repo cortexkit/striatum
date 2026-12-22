@@ -11,7 +11,7 @@ use std::rc::Rc;
 
 use striatum_core::billing::RouteBilling;
 use striatum_core::route_preview::{
-    AloneCandidates, EarliestRecoveries, PreviewCost, ProfileSet, RoutePreview,
+    AloneCandidates, EarliestRecoveries, FixedEqReach, PreviewCost, ProfileSet, RoutePreview,
 };
 
 use super::choose::{refusal_code_and_reason, Undecided};
@@ -29,6 +29,7 @@ const FOLLOWING: usize = 4;
 pub(in crate::routing_v1) struct TaskQuery<'a> {
     points: &'a [DemandPoint],
     cost_at: Option<DemandPoint>,
+    typical_eq: Option<u8>,
     answer: std::sync::Mutex<Option<TaskPreview>>,
 }
 
@@ -294,10 +295,12 @@ impl<'a> TaskQuery<'a> {
     pub(in crate::routing_v1) fn new(
         points: &'a [DemandPoint],
         cost_at: Option<DemandPoint>,
+        typical_eq: Option<u8>,
     ) -> Self {
         Self {
             points,
             cost_at,
+            typical_eq,
             answer: Default::default(),
         }
     }
@@ -354,6 +357,11 @@ impl<'a> TaskQuery<'a> {
             answer.points.push(outcome);
         }
         if !classifier {
+            let fixed_eq = self.typical_eq.filter(|_| !pinned).map(|eq| {
+                let at_zero = demand_for(0.0, Some(f64::from(eq)));
+                let at_top = demand_for(100.0, Some(f64::from(eq)));
+                (at_zero.eq, (at_zero.iq == at_top.iq).then_some(at_zero.iq))
+            });
             if selection.laddered() && !pinned {
                 selection.demand = ModelRequirements { iq: 0.0, eq: 0.0 };
                 let scoring = prepared.automatic(&selection);
@@ -366,14 +374,15 @@ impl<'a> TaskQuery<'a> {
                         .flatten()
                         .map(|entry| {
                             let state = selection.ladder_entry_state(entry, &scoring.routes);
-                            let (model, quality) =
-                                selection.ladder_entry_quality(entry, &prepared, judged_at);
+                            let (model, quality, fixed_eq) = selection
+                                .ladder_entry_quality(entry, &prepared, judged_at, fixed_eq);
                             LadderEntry {
                                 value: entry.clone(),
                                 state,
                                 model,
                                 reach: quality.map(|(reach, _)| reach),
                                 fit: quality.and_then(|(_, fit)| fit),
+                                fixed_eq,
                             }
                         })
                         .collect(),
@@ -384,7 +393,11 @@ impl<'a> TaskQuery<'a> {
             }
             let (strongest, scale) = prepared.automatic(&selection).routes.scale();
             answer.quality = Some(Quality { strongest, scale });
-            answer.candidates = selection.candidates(&prepared, self.cost_at.is_some());
+            answer.candidates = selection.candidates(
+                &prepared,
+                self.cost_at.is_some(),
+                fixed_eq.filter(|_| answer.ladder.is_none()),
+            );
         }
         #[cfg(test)]
         {
@@ -626,9 +639,14 @@ impl Selection<'_> {
         entry: &str,
         prepared: &Prepared,
         demand: Option<ModelRequirements>,
-    ) -> (Option<String>, Option<(Reach, Option<Fit>)>) {
+        fixed_eq: Option<(f64, Option<f64>)>,
+    ) -> (
+        Option<String>,
+        Option<(Reach, Option<Fit>)>,
+        Option<(FixedEqReach, RouteBilling)>,
+    ) {
         let Some(step) = self.ladder_step(entry) else {
-            return (None, None);
+            return (None, None, None);
         };
         // The same choice as in [`Selection::score_ladder`].
         let scoring = if self.consumer_policy.operator_ladder() {
@@ -654,12 +672,18 @@ impl Selection<'_> {
             .filter_map(|fact| Some((routes.reach(fact)?, fit(routes, fact, demand))))
             .max_by_key(|(reach, _)| *reach)
             .map(|((iq, eq), fit)| (Reach { iq, eq }, fit));
-        let model = self
-            .facts
-            .iter()
-            .find(named)
-            .map(|fact| format!("{}/{}", fact.provider_id, fact.model_id));
-        (model, quality)
+        let fact = self.facts.iter().find(named);
+        let model = fact.map(|fact| format!("{}/{}", fact.provider_id, fact.model_id));
+        let reach = fixed_eq.zip(fact).and_then(|((eq, iq), fact)| {
+            let route = fact_to_route(fact);
+            routes
+                .fixed_eq_reaches(eq, iq, |key| {
+                    key == step.route_key || key == route.route_key
+                })
+                .map(|(_, reach)| (reach, self.billing(fact, &route.route_key, routes)))
+                .max_by_key(|(reach, _)| reach.iq)
+        });
+        (model, quality, reach)
     }
 
     /// Whether an account can serve a route right now, whatever the settings
@@ -755,8 +779,17 @@ impl Selection<'_> {
             .map(RefusedBy::Setting)
     }
 
-    fn candidates(&self, prepared: &Prepared, priced: bool) -> Vec<Candidate> {
+    fn candidates(
+        &self,
+        prepared: &Prepared,
+        priced: bool,
+        fixed_eq: Option<(f64, Option<f64>)>,
+    ) -> Vec<Candidate> {
         let scoring = prepared.automatic(self);
+        let fixed: HashMap<_, _> = fixed_eq
+            .into_iter()
+            .flat_map(|(eq, iq)| scoring.routes.fixed_eq_reaches(eq, iq, |_| true))
+            .collect();
         let costs: HashMap<String, PreviewCost> = if priced {
             let unusable = ProfileShortlist {
                 identities: self
@@ -811,6 +844,7 @@ impl Selection<'_> {
                         .routes
                         .reach(&graded)
                         .map(|(iq, eq)| Reach { iq, eq }),
+                    fixed_eq: fixed.get(route.route_key.as_str()).copied(),
                     readiness,
                     billing: self.billing(fact, &route.route_key, &scoring.routes),
                     fit: fit(&scoring.routes, &graded, priced.then_some(self.demand)),

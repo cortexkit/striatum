@@ -10,15 +10,20 @@ pub(super) struct Jobs {
 }
 
 /// `None` when the counts can't be read; the page then shows none.
+#[cfg(test)]
 pub(super) async fn read(deps: &Deps<'_>) -> Option<Jobs> {
+    read_at(deps, super::super::now_ms()).await
+}
+
+pub(super) async fn read_at(deps: &Deps<'_>, now: u64) -> Option<Jobs> {
     let store = Arc::clone(deps.store);
     let kept = crate::retention::retention_windows(deps.operator_config_path);
     let days = u32::try_from(kept.model_route_decisions_days)
         .unwrap_or(u32::MAX)
         .min(RECORDED_DEMAND_DAYS);
-    let now = super::super::now_ms() as i64;
     let read =
-        crate::stage_timing::spawn_job_blocking(move || store.recorded_demands(now, days)).await;
+        crate::stage_timing::spawn_job_blocking(move || store.recorded_demands(now as i64, days))
+            .await;
     match read {
         Ok(Ok(demands)) => Some(Jobs { days, demands }),
         Ok(Err(error)) => {

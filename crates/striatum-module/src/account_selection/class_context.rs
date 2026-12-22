@@ -462,13 +462,28 @@ impl ClassContext {
         {
             return Some(*until);
         }
-        let until = probe_reservations::blocked_until(
-            &self.probe_scope,
-            provider,
-            credential,
-            self.probe_owner.as_deref(),
-            self.now_ms,
-        )?;
+        let captured = self
+            .shared_answers
+            .as_ref()
+            .and_then(|shared| shared.probes.as_ref());
+        let until = if let Some(probes) = captured {
+            probes
+                .iter()
+                .find_map(|(held_provider, held_credential, owner, until)| {
+                    (held_provider == provider
+                        && held_credential == credential
+                        && Some(owner.as_str()) != self.probe_owner.as_deref())
+                    .then_some(*until)
+                })
+        } else {
+            probe_reservations::blocked_until(
+                &self.probe_scope,
+                provider,
+                credential,
+                self.probe_owner.as_deref(),
+                self.now_ms,
+            )
+        }?;
         self.probe_holds().insert(key, until);
         Some(until)
     }

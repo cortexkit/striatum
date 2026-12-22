@@ -486,7 +486,6 @@ impl Registry {
 
     /// Session selection resolves defaults; a picker without a harness sees
     /// the union of the runner's starting harnesses.
-    #[cfg(test)]
     pub(crate) fn build_for_selection<'a>(
         policies: impl Into<RunnerPolicies<'a>>,
         credentials: &BrocaCredentials,

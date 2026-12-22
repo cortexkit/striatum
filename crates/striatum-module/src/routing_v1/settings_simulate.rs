@@ -686,7 +686,7 @@ const NO_MODEL_ALLOWED: &str = "no_model_allowed";
 
 /// The page's name for a refusal, or routing's own where the page has none.
 /// `None` means selection still waits for its first prices.
-fn refused_code(code: &str, reason: Option<&str>) -> Result<Option<String>, Refusal> {
+pub(super) fn refused_code(code: &str, reason: Option<&str>) -> Result<Option<String>, Refusal> {
     Ok(Some(
         match (code, reason) {
             ("routing_not_ready", _) => return Ok(None),

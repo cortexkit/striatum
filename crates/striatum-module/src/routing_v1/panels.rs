@@ -796,7 +796,7 @@ async fn candidates(
     .await?;
     let mut prepared = shared.prepare_for_sweep(deps, dry.map(|dry| dry.accounts), None)?;
     let aliases = &shared.catalog_targets;
-    let consumers = super::consumers::effective(&config);
+    let consumers = shared.consumers();
     let mut policy =
         config.consumer_policy(&request.consumer, &Default::default(), &consumers.policies);
     let project_runners = layers.runners(&request.consumer, config, policy.runners.as_deref());

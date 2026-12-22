@@ -25,10 +25,33 @@ pub(crate) struct SharedAnswers {
     /// each task on its own millisecond no two contexts would be equal.
     now_ms: OnceLock<i64>,
     quota: OnceLock<Arc<AccountQuotaState>>,
+    pub(super) probes: Option<Arc<Vec<probe_reservations::Held>>>,
     groups: Mutex<Vec<Arc<Group>>>,
 }
 
 impl SharedAnswers {
+    pub(super) fn captured(
+        now: i64,
+        quota: Arc<AccountQuotaState>,
+        probes: Vec<probe_reservations::Held>,
+    ) -> Self {
+        Self {
+            now_ms: OnceLock::from(now),
+            quota: OnceLock::from(quota),
+            probes: Some(Arc::new(probes)),
+            groups: Default::default(),
+        }
+    }
+
+    pub(super) fn fresh(&self) -> Self {
+        Self {
+            now_ms: self.now_ms.clone(),
+            quota: self.quota.clone(),
+            probes: self.probes.clone(),
+            groups: Default::default(),
+        }
+    }
+
     pub(super) fn now_ms(&self, now_ms: i64) -> i64 {
         *self.now_ms.get_or_init(|| now_ms)
     }
@@ -295,7 +318,7 @@ impl ClassContext {
             tier_accounts: _,
             // The same for the whole evaluation: `SharedAnswers::quota`.
             quota: _,
-            shared_answers: _,
+            shared_answers,
             // Work that `config`, `credentials`, `catalog` and `targets` give
             // for a row, and other values derived from the fields below.
             serving_index: _,
@@ -349,7 +372,13 @@ impl ClassContext {
             media_route: *media_route,
             probe_owner: probe_owner.clone(),
             probe_scope: probe_scope.clone(),
-            reservations: probe_reservations::held(probe_scope, *now_ms),
+            reservations: shared_answers
+                .as_ref()
+                .and_then(|shared| shared.probes.as_deref())
+                .map_or_else(
+                    || probe_reservations::held(probe_scope, *now_ms),
+                    Vec::clone,
+                ),
             probe_holds: self.probe_holds().clone(),
         }
     }

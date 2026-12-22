@@ -15,11 +15,16 @@ use serde::Serialize;
 use serde_json::{json, Value};
 
 use super::{provider_refusal, refuse_unknown_members, select, store_refusal, Caller, Deps};
-use crate::catalog_trust::{page_catalog, PageCatalog, PageState};
+#[cfg(test)]
+use crate::catalog_trust::page_catalog;
+use crate::catalog_trust::{PageCatalog, PageState};
 use crate::settings_page::{open_draft, Base, Change, Choice, Draft, Edit, Locked, Setting, View};
 
+mod capture;
+mod comparison;
 mod jobs;
 mod models;
+mod notices;
 mod plans;
 mod tasks;
 
@@ -35,6 +40,10 @@ struct Page<'a> {
     tasks: Vec<tasks::Row>,
     plans: Vec<plans::Row>,
     models: Vec<models::Row>,
+    notices: Vec<notices::Notice>,
+    quick_setup: Option<crate::settings_page::Answers>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    changes: Option<comparison::Comparison>,
 }
 
 /// The scores are null while the catalog can't be used, and when no automatic
@@ -74,34 +83,110 @@ async fn page(params: &Value, caller: &Caller, deps: &Deps<'_>) -> Result<Value,
     let change = params.get("change").filter(|change| !change.is_null());
     // A change without its base could land on newer settings than the ones the
     // person was looking at.
-    let mut draft = open_draft(params, deps.routing_config_path, change.is_some())?;
     let _turn = turn().await;
-    let catalog = page_catalog(deps.broca_credentials).await;
-    let state = catalog.state;
-    let accounts = crate::account_selection::Sweep::capture(deps.store)
-        .map_err(store_refusal)?
-        .sharing_answers();
-    let mut shown = Shown::read(&draft, &accounts, deps, state)?;
+    let mut draft = open_draft(params, deps.routing_config_path, change.is_some())?;
+    let saved = draft.saved();
+    let current = capture::Current::read(deps).await?;
+    let open = change.is_none() && draft.edits().is_empty();
+    let reusable = (!open).then(|| current.kept(&saved)).flatten();
+    let (capture, before) = if let Some((capture, before)) = reusable {
+        (capture, Some(before))
+    } else {
+        (current.capture(&saved, deps).await?, None)
+    };
+    let deps = &capture.deps(deps);
+    let accounts = capture.accounts();
+    let mut shown = Arc::new(capture.shown(&draft, &accounts, deps)?);
+    let mut saved_shown = None;
     if let Some(change) = change {
         let change = Change::parse(change.clone())?;
-        draft = draft.change(&shown.known.subjects, &change)?;
-        shown = Shown::read(&draft, &accounts, deps, state)?;
+        let adjusted = match &change {
+            Change::QuickSetup(answers) if answers.needs_strongest() => {
+                let switched = draft.switch_plans(&shown.known.subjects, answers)?;
+                let switched_shown = if Arc::ptr_eq(draft.config(), switched.config()) {
+                    shown.clone()
+                } else {
+                    Arc::new(capture.shown(&switched, &accounts, deps)?)
+                };
+                let view = View::new(&switched, &switched_shown.known.subjects);
+                let strongest = tasks::strongest(&switched_shown, &view, caller, deps).await?;
+                switched.set_level_and_reserve(
+                    &switched_shown.known.subjects,
+                    answers,
+                    strongest,
+                )?
+            }
+            _ => draft.change(&shown.known.subjects, &change)?,
+        };
+        if !Arc::ptr_eq(draft.config(), adjusted.config()) {
+            if before.is_none() && draft.edits().is_empty() {
+                saved_shown = Some(shown);
+            }
+            shown = Arc::new(capture.shown(&adjusted, &accounts, deps)?);
+        }
+        draft = adjusted;
     }
-    let shown = Arc::new(shown);
-    let jobs = jobs::read(deps).await;
-    let answers = tasks::evaluate(&shown, jobs.as_ref(), caller, deps).await?;
+    let (answers, tasks, summary) = evaluated(&shown, &draft, &capture, caller, deps).await?;
     let view = View::new(&draft, &shown.known.subjects);
-    let mut page = Page {
+    let quality_scale = quality_scale(&shown, &view, &answers);
+    let quick_setup = shown
+        .ready()
+        .then(|| view.quick_setup(quality_scale.strongest_score))
+        .flatten();
+    let changes = if !draft.edits().is_empty() {
+        let before = match before {
+            Some(before) => before,
+            None => {
+                let saved_shown = match saved_shown {
+                    Some(shown) => shown,
+                    None => Arc::new(capture.shown(&saved, &accounts, deps)?),
+                };
+                let (_, _, summary) =
+                    evaluated(&saved_shown, &saved, &capture, caller, deps).await?;
+                Arc::new(summary)
+            }
+        };
+        Some(comparison::Comparison::between(
+            &before,
+            &summary,
+            draft.changes(&shown.known.subjects),
+        ))
+    } else {
+        None
+    };
+    let notices = summary.notices.clone();
+    let page = Page {
         base: draft.base(),
         edits: draft.edits(),
-        catalog,
-        quality_scale: quality_scale(&shown, &view, &answers),
-        tasks: Vec::new(),
+        catalog: capture.catalog.clone(),
+        quality_scale,
+        tasks,
         plans: plans::rows(&shown, &view, deps),
         models: models::rows(&shown, &view, &answers),
+        notices,
+        quick_setup,
+        changes,
     };
-    page.tasks = tasks::rows(&shown, &view, answers);
-    serde_json::to_value(page).map_err(store_refusal)
+    let reply = serde_json::to_value(page).map_err(store_refusal)?;
+    if open {
+        capture.keep(summary);
+    }
+    Ok(reply)
+}
+
+async fn evaluated(
+    shown: &Arc<Shown>,
+    draft: &Draft,
+    capture: &capture::Capture,
+    caller: &Caller,
+    deps: &Deps<'_>,
+) -> Result<(tasks::Answers, Vec<tasks::Row>, comparison::Answers), Refusal> {
+    let answers = tasks::evaluate(shown, capture.jobs.as_ref(), caller, deps).await?;
+    let view = View::new(draft, &shown.known.subjects);
+    let mut summary = comparison::Answers::read(shown, &view, &answers, capture)?;
+    let rows = tasks::rows(shown, &view, &answers);
+    summary.rows(&rows);
+    Ok((answers, rows, summary))
 }
 
 /// Only one evaluation of many tasks runs at a time; the next one waits here.
@@ -117,6 +202,7 @@ struct Shown {
     config: Arc<crate::config_overrides::LiveConfig>,
     accounts: crate::account_selection::Sweep,
     inputs: select::RequestInputs,
+    profiles: Arc<crate::task_profile_refresh::ProfileSnapshot>,
     tasks: Vec<tasks::Task>,
     known: models::Known,
 }
@@ -124,31 +210,34 @@ struct Shown {
 impl Shown {
     /// `accounts` is the state captured for the request. Pages under different
     /// settings can start from the same capture; each works on its own copy.
+    #[cfg(test)]
     fn read(
         draft: &Draft,
         accounts: &crate::account_selection::Sweep,
         deps: &Deps<'_>,
         state: PageState,
     ) -> Result<Self, Refusal> {
-        let listed = deps
-            .broca_credentials
-            .lock()
-            .map_err(store_refusal)?
-            .listing_version()
-            .is_some();
-        if !listed {
-            let mut refusal = provider_refusal(
-                "routing_not_ready",
-                "Routing is still loading the vault's list of logins, so it can't show the settings page yet. Try again in a second.",
-            );
-            refusal.detail.insert("retryable".into(), json!(true));
-            refusal.detail.insert("retry_after_ms".into(), json!(1000));
-            return Err(refusal);
-        }
         let config = Arc::clone(draft.config());
-        let accounts = accounts.fork();
         let inputs = select::RequestInputs::read_with_config(deps, config.clone(), config.clone())?;
-        let registry = super::consumers::effective(&config);
+        Self::new(
+            accounts,
+            inputs,
+            crate::task_profile_refresh::cache().snapshot(),
+            deps,
+            state,
+        )
+    }
+
+    fn new(
+        accounts: &crate::account_selection::Sweep,
+        inputs: select::RequestInputs,
+        profiles: Arc<crate::task_profile_refresh::ProfileSnapshot>,
+        deps: &Deps<'_>,
+        state: PageState,
+    ) -> Result<Self, Refusal> {
+        let config = inputs.operator_config.clone();
+        let accounts = accounts.fork();
+        let registry = inputs.consumers();
         let tasks = tasks::listed(&registry);
         let known = models::Known::read(&config, &registry, &tasks, &inputs, &accounts, deps)?;
         Ok(Self {
@@ -156,6 +245,7 @@ impl Shown {
             config,
             accounts,
             inputs,
+            profiles,
             tasks,
             known,
         })
