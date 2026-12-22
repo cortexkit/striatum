@@ -23,7 +23,7 @@ use crate::settings_page::{open_draft, Base, Change, Choice, Draft, Edit, Locked
 mod capture;
 mod comparison;
 mod jobs;
-pub(crate) use jobs::warm_recorded_demands_after_delay;
+pub(crate) use jobs::keep_recorded_demands_warm;
 mod models;
 mod notices;
 mod plans;

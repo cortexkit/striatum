@@ -81,7 +81,7 @@ mod service_tier_tests;
 #[cfg(test)]
 mod settings_consumer_samples_tests;
 mod settings_page;
-pub(crate) use settings_page::warm_recorded_demands_after_delay;
+pub(crate) use settings_page::keep_recorded_demands_warm;
 #[cfg(test)]
 mod settings_samples_tests;
 mod settings_simulate;

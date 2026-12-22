@@ -1,25 +1,41 @@
-//! The last days' recorded demands, read on the blocking pool. A delayed
-//! warmup fills the same store cache that an early page can fill on demand.
+//! The last days' recorded demands, read on the blocking pool. A background
+//! loop keeps the store's counts current, so that a page rarely reads much.
 
 use super::*;
 use striatum_store::{RecordedDemand, RECORDED_DEMAND_DAYS};
 
-const WARMUP_DELAY: std::time::Duration = std::time::Duration::from_secs(60);
+/// Leaves the first minute after a start to requests that waited for it.
+const FIRST_READ: std::time::Duration = std::time::Duration::from_secs(60);
+/// On a large ledger the first read takes many seconds, and so does catching
+/// up after hours without a page. Rows read soon after they were written are
+/// few and usually still in memory.
+const READ_EVERY: std::time::Duration = std::time::Duration::from_secs(5 * 60);
 
-pub(crate) async fn warm_recorded_demands_after_delay(store: crate::SharedStore) {
-    tokio::time::sleep(WARMUP_DELAY).await;
-    let warming = Arc::clone(&store);
-    let read = crate::stage_timing::spawn_job_blocking(move || {
-        warming.warm_recorded_demands(crate::now_ms() as i64)
-    })
-    .await;
-    if store.recorded_demand_reads_stopped() {
-        return;
-    }
-    match read {
-        Ok(Ok(())) => {}
-        Ok(Err(error)) => tracing::warn!(%error, "could not warm recorded request counts"),
-        Err(error) => tracing::warn!(%error, "warming recorded request counts stopped"),
+pub(crate) async fn keep_recorded_demands_warm(store: crate::SharedStore) {
+    let mut ticks = tokio::time::interval_at(tokio::time::Instant::now() + FIRST_READ, READ_EVERY);
+    ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut failing = false;
+    loop {
+        ticks.tick().await;
+        let warming = Arc::clone(&store);
+        let read = crate::stage_timing::spawn_job_blocking(move || {
+            warming.warm_recorded_demands(crate::now_ms() as i64)
+        })
+        .await;
+        // Shutdown stops a read on purpose and then ends this loop.
+        if store.recorded_demand_reads_stopped() {
+            continue;
+        }
+        let error = match read {
+            Ok(Ok(())) => None,
+            Ok(Err(error)) => Some(error.to_string()),
+            Err(error) => Some(error.to_string()),
+        };
+        // One line per outage: a page that needs the counts reads them itself.
+        if let Some(error) = error.as_ref().filter(|_| !failing) {
+            tracing::warn!(%error, "could not read recorded request counts ahead of a settings page");
+        }
+        failing = error.is_some();
     }
 }
 
