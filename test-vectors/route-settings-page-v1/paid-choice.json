@@ -1,0 +1,1998 @@
+{
+  "after-no": {
+    "reply": {
+      "result": {
+        "base": {
+          "digest": "sha256:645025f8c978fbb0b0776b4b25a4494e7423421de8961d67e8ef936a18272d85",
+          "generation": 21
+        },
+        "catalog": {
+          "id": "example-paid-catalog",
+          "state": "ready",
+          "version": "7"
+        },
+        "changes": {
+          "chat": {
+            "added": [],
+            "removed": []
+          },
+          "complete": true,
+          "other": [],
+          "panels": [],
+          "rules": [],
+          "settings": [
+            {
+              "after": false,
+              "before": null,
+              "kind": "paid_choice",
+              "plan": "example-ai"
+            }
+          ],
+          "tasks": [],
+          "unknown": [],
+          "warnings": []
+        },
+        "edits": [
+          {
+            "layer": "user",
+            "module_id": "striatum",
+            "path": "/providers/example-ai/automatic_for",
+            "set": []
+          }
+        ],
+        "models": [
+          {
+            "id": "example-ai/nova",
+            "name": "Example nova",
+            "plan": "example-ai",
+            "scores": {
+              "eq": 2000.0,
+              "iq": 2000.0
+            },
+            "tasks": {
+              "head": {
+                "fixed": null,
+                "locked": null,
+                "reach": null,
+                "source": {
+                  "from": "built_in"
+                },
+                "state": "named"
+              },
+              "prefrontal.mason": {
+                "fixed": null,
+                "locked": null,
+                "reach": {
+                  "eq": 100,
+                  "iq": 100
+                },
+                "source": {
+                  "from": "built_in"
+                },
+                "state": "named"
+              },
+              "prefrontal.sidekick": {
+                "fixed": null,
+                "locked": null,
+                "reach": {
+                  "eq": 100,
+                  "iq": 100
+                },
+                "source": {
+                  "from": "built_in"
+                },
+                "state": "named"
+              }
+            },
+            "variants": []
+          },
+          {
+            "id": "example-ai/nova-mini",
+            "name": "Example nova-mini",
+            "plan": "example-ai",
+            "scores": {
+              "eq": 1800.0,
+              "iq": 1800.0
+            },
+            "tasks": {
+              "head": {
+                "fixed": null,
+                "locked": null,
+                "reach": null,
+                "source": {
+                  "from": "built_in"
+                },
+                "state": "named"
+              },
+              "prefrontal.mason": {
+                "fixed": null,
+                "locked": null,
+                "reach": {
+                  "eq": 100,
+                  "iq": 100
+                },
+                "source": {
+                  "from": "built_in"
+                },
+                "state": "named"
+              },
+              "prefrontal.sidekick": {
+                "fixed": null,
+                "locked": null,
+                "reach": {
+                  "eq": 100,
+                  "iq": 100
+                },
+                "source": {
+                  "from": "built_in"
+                },
+                "state": "named"
+              }
+            },
+            "variants": []
+          }
+        ],
+        "notices": [],
+        "plans": [
+          {
+            "account_order": {
+              "account_ids": [],
+              "locked": null,
+              "source": {
+                "from": "built_in"
+              }
+            },
+            "accounts": [
+              {
+                "account_id": "account-example-ai",
+                "label": "Personal",
+                "resets_at_ms": 1800259200000,
+                "state": "ready",
+                "used_percent": 20.0,
+                "window": "weekly"
+              }
+            ],
+            "billing": "pay_per_token",
+            "id": "example-ai",
+            "keep_free_percent": {
+              "locked": null,
+              "max": 100.0,
+              "min": 0.0,
+              "source": {
+                "from": "built_in"
+              },
+              "value": 0.0
+            },
+            "paid_automatic": {
+              "locked": null,
+              "options": [
+                true,
+                false
+              ],
+              "source": {
+                "from": "built_in"
+              },
+              "value": false
+            },
+            "strategy": {
+              "locked": null,
+              "options": [
+                "sticky",
+                "hybrid",
+                "round_robin",
+                "ordered"
+              ],
+              "source": {
+                "from": "built_in"
+              },
+              "value": "sticky"
+            },
+            "tasks": {
+              "head": {
+                "locked": null,
+                "source": {
+                  "from": "built_in"
+                },
+                "state": "named"
+              },
+              "prefrontal.mason": {
+                "locked": null,
+                "source": {
+                  "from": "built_in"
+                },
+                "state": "named"
+              },
+              "prefrontal.sidekick": {
+                "locked": null,
+                "source": {
+                  "from": "built_in"
+                },
+                "state": "named"
+              }
+            }
+          }
+        ],
+        "quality_scale": {
+          "marks": [],
+          "max": null,
+          "min": null,
+          "strongest_score": null,
+          "top_score": {
+            "locked": null,
+            "source": {
+              "from": "built_in"
+            },
+            "value": null
+          }
+        },
+        "quick_setup": null,
+        "tasks": [
+          {
+            "below_bar": null,
+            "children": [],
+            "choice": {
+              "locked": "chosen_in_chat",
+              "options": [
+                "chat"
+              ],
+              "source": {
+                "from": "built_in"
+              },
+              "value": "chat"
+            },
+            "demand": null,
+            "description": "The conversations you have with Fonsos",
+            "id": "head",
+            "jobs": null,
+            "mix": null,
+            "module": "striatum",
+            "order": {
+              "entries": [],
+              "locked": "chosen_in_chat",
+              "source": {
+                "from": "built_in"
+              }
+            },
+            "panels": null,
+            "ranges": [],
+            "refused": null,
+            "speed": null,
+            "title": "Fonso chats",
+            "typical_eq": 0
+          },
+          {
+            "below_bar": {
+              "locked": null,
+              "options": [
+                "refuse",
+                "best_effort"
+              ],
+              "source": {
+                "from": "built_in"
+              },
+              "value": "refuse"
+            },
+            "children": [],
+            "choice": {
+              "locked": null,
+              "options": [
+                "automatic"
+              ],
+              "source": {
+                "from": "built_in"
+              },
+              "value": "automatic"
+            },
+            "demand": [],
+            "description": "Work handed off by a Fonso",
+            "id": "prefrontal.mason",
+            "jobs": {
+              "days": 14,
+              "total": 0
+            },
+            "mix": [],
+            "module": "prefrontal",
+            "order": {
+              "entries": [],
+              "locked": null,
+              "source": {
+                "from": "built_in"
+              }
+            },
+            "panels": null,
+            "ranges": [
+              {
+                "from_iq": 0,
+                "model": null,
+                "to_iq": 100
+              }
+            ],
+            "refused": {
+              "jobs": 0,
+              "percent": 0.0
+            },
+            "speed": {
+              "locked": null,
+              "options": [
+                "standard",
+                "fast",
+                "ultrafast"
+              ],
+              "source": {
+                "from": "built_in"
+              },
+              "value": "standard"
+            },
+            "title": "Delegated work",
+            "typical_eq": 20
+          },
+          {
+            "below_bar": {
+              "locked": null,
+              "options": [
+                "refuse",
+                "best_effort"
+              ],
+              "source": {
+                "from": "built_in"
+              },
+              "value": "best_effort"
+            },
+            "children": [],
+            "choice": {
+              "locked": null,
+              "options": [
+                "automatic"
+              ],
+              "source": {
+                "from": "built_in"
+              },
+              "value": "automatic"
+            },
+            "demand": [],
+            "description": "Short questions about the code",
+            "id": "prefrontal.sidekick",
+            "jobs": {
+              "days": 14,
+              "total": 0
+            },
+            "mix": [],
+            "module": "prefrontal",
+            "order": {
+              "entries": [],
+              "locked": null,
+              "source": {
+                "from": "built_in"
+              }
+            },
+            "panels": null,
+            "ranges": [
+              {
+                "from_iq": 0,
+                "model": null,
+                "to_iq": 100
+              }
+            ],
+            "refused": {
+              "jobs": 0,
+              "percent": 0.0
+            },
+            "speed": {
+              "locked": null,
+              "options": [
+                "standard",
+                "fast",
+                "ultrafast"
+              ],
+              "source": {
+                "from": "built_in"
+              },
+              "value": "standard"
+            },
+            "title": "Lookups",
+            "typical_eq": 0
+          }
+        ]
+      }
+    },
+    "request": {
+      "method": "route.settings_page",
+      "params": {
+        "base": {
+          "digest": "sha256:645025f8c978fbb0b0776b4b25a4494e7423421de8961d67e8ef936a18272d85",
+          "generation": 21
+        },
+        "change": {
+          "kind": "paid_choice",
+          "on": false,
+          "plan": "example-ai"
+        },
+        "edits": []
+      }
+    }
+  },
+  "after-yes": {
+    "reply": {
+      "result": {
+        "base": {
+          "digest": "sha256:645025f8c978fbb0b0776b4b25a4494e7423421de8961d67e8ef936a18272d85",
+          "generation": 21
+        },
+        "catalog": {
+          "id": "example-paid-catalog",
+          "state": "ready",
+          "version": "7"
+        },
+        "changes": {
+          "chat": {
+            "added": [],
+            "removed": []
+          },
+          "complete": true,
+          "other": [],
+          "panels": [],
+          "rules": [
+            {
+              "after": "automatic",
+              "before": "named",
+              "kind": "rule",
+              "target": {
+                "model": "example-ai/nova"
+              },
+              "task": "prefrontal.mason"
+            },
+            {
+              "after": "automatic",
+              "before": "named",
+              "kind": "rule",
+              "target": {
+                "model": "example-ai/nova"
+              },
+              "task": "prefrontal.sidekick"
+            },
+            {
+              "after": "automatic",
+              "before": "named",
+              "kind": "rule",
+              "target": {
+                "model": "example-ai/nova-mini"
+              },
+              "task": "prefrontal.mason"
+            },
+            {
+              "after": "automatic",
+              "before": "named",
+              "kind": "rule",
+              "target": {
+                "model": "example-ai/nova-mini"
+              },
+              "task": "prefrontal.sidekick"
+            },
+            {
+              "after": "automatic",
+              "before": "named",
+              "kind": "rule",
+              "target": {
+                "plan": "example-ai"
+              },
+              "task": "prefrontal.mason"
+            },
+            {
+              "after": "automatic",
+              "before": "named",
+              "kind": "rule",
+              "target": {
+                "plan": "example-ai"
+              },
+              "task": "prefrontal.sidekick"
+            }
+          ],
+          "settings": [
+            {
+              "after": true,
+              "before": false,
+              "kind": "paid_automatic",
+              "plan": "example-ai"
+            }
+          ],
+          "tasks": [
+            {
+              "after": {
+                "mix": [],
+                "ranges": [
+                  {
+                    "from_iq": 0,
+                    "model": "example-ai/nova-mini",
+                    "to_iq": 85
+                  },
+                  {
+                    "from_iq": 86,
+                    "model": "example-ai/nova",
+                    "to_iq": 100
+                  }
+                ],
+                "refused": {
+                  "jobs": 0,
+                  "percent": 0.0
+                }
+              },
+              "before": {
+                "mix": [],
+                "ranges": [
+                  {
+                    "from_iq": 0,
+                    "model": null,
+                    "to_iq": 100
+                  }
+                ],
+                "refused": {
+                  "jobs": 0,
+                  "percent": 0.0
+                }
+              },
+              "id": "prefrontal.mason"
+            },
+            {
+              "after": {
+                "mix": [],
+                "ranges": [
+                  {
+                    "from_iq": 0,
+                    "model": "example-ai/nova-mini",
+                    "to_iq": 85
+                  },
+                  {
+                    "from_iq": 86,
+                    "model": "example-ai/nova",
+                    "to_iq": 100
+                  }
+                ],
+                "refused": {
+                  "jobs": 0,
+                  "percent": 0.0
+                }
+              },
+              "before": {
+                "mix": [],
+                "ranges": [
+                  {
+                    "from_iq": 0,
+                    "model": null,
+                    "to_iq": 100
+                  }
+                ],
+                "refused": {
+                  "jobs": 0,
+                  "percent": 0.0
+                }
+              },
+              "id": "prefrontal.sidekick"
+            }
+          ],
+          "unknown": [],
+          "warnings": []
+        },
+        "edits": [
+          {
+            "layer": "user",
+            "module_id": "striatum",
+            "path": "/providers/example-ai/pin_only",
+            "set": false
+          }
+        ],
+        "models": [
+          {
+            "id": "example-ai/nova",
+            "name": "Example nova",
+            "plan": "example-ai",
+            "scores": {
+              "eq": 2000.0,
+              "iq": 2000.0
+            },
+            "tasks": {
+              "head": {
+                "fixed": null,
+                "locked": null,
+                "reach": null,
+                "source": {
+                  "from": "built_in"
+                },
+                "state": "named"
+              },
+              "prefrontal.mason": {
+                "fixed": null,
+                "locked": null,
+                "reach": {
+                  "eq": 100,
+                  "iq": 100
+                },
+                "source": {
+                  "from": "plan",
+                  "id": "example-ai"
+                },
+                "state": "automatic"
+              },
+              "prefrontal.sidekick": {
+                "fixed": null,
+                "locked": null,
+                "reach": {
+                  "eq": 100,
+                  "iq": 100
+                },
+                "source": {
+                  "from": "plan",
+                  "id": "example-ai"
+                },
+                "state": "automatic"
+              }
+            },
+            "variants": []
+          },
+          {
+            "id": "example-ai/nova-mini",
+            "name": "Example nova-mini",
+            "plan": "example-ai",
+            "scores": {
+              "eq": 1800.0,
+              "iq": 1800.0
+            },
+            "tasks": {
+              "head": {
+                "fixed": null,
+                "locked": null,
+                "reach": null,
+                "source": {
+                  "from": "built_in"
+                },
+                "state": "named"
+              },
+              "prefrontal.mason": {
+                "fixed": null,
+                "locked": null,
+                "reach": {
+                  "eq": 85,
+                  "iq": 85
+                },
+                "source": {
+                  "from": "plan",
+                  "id": "example-ai"
+                },
+                "state": "automatic"
+              },
+              "prefrontal.sidekick": {
+                "fixed": null,
+                "locked": null,
+                "reach": {
+                  "eq": 85,
+                  "iq": 85
+                },
+                "source": {
+                  "from": "plan",
+                  "id": "example-ai"
+                },
+                "state": "automatic"
+              }
+            },
+            "variants": []
+          }
+        ],
+        "notices": [],
+        "plans": [
+          {
+            "account_order": {
+              "account_ids": [],
+              "locked": null,
+              "source": {
+                "from": "built_in"
+              }
+            },
+            "accounts": [
+              {
+                "account_id": "account-example-ai",
+                "label": "Personal",
+                "resets_at_ms": 1800259200000,
+                "state": "ready",
+                "used_percent": 20.0,
+                "window": "weekly"
+              }
+            ],
+            "billing": "pay_per_token",
+            "id": "example-ai",
+            "keep_free_percent": {
+              "locked": null,
+              "max": 100.0,
+              "min": 0.0,
+              "source": {
+                "from": "built_in"
+              },
+              "value": 0.0
+            },
+            "paid_automatic": {
+              "locked": null,
+              "options": [
+                true,
+                false
+              ],
+              "source": {
+                "from": "own"
+              },
+              "value": true
+            },
+            "strategy": {
+              "locked": null,
+              "options": [
+                "sticky",
+                "hybrid",
+                "round_robin",
+                "ordered"
+              ],
+              "source": {
+                "from": "built_in"
+              },
+              "value": "sticky"
+            },
+            "tasks": {
+              "head": {
+                "locked": null,
+                "source": {
+                  "from": "built_in"
+                },
+                "state": "named"
+              },
+              "prefrontal.mason": {
+                "locked": null,
+                "source": {
+                  "from": "own"
+                },
+                "state": "automatic"
+              },
+              "prefrontal.sidekick": {
+                "locked": null,
+                "source": {
+                  "from": "own"
+                },
+                "state": "automatic"
+              }
+            }
+          }
+        ],
+        "quality_scale": {
+          "marks": [
+            {
+              "model": "example-ai/nova",
+              "score": 2000.0
+            },
+            {
+              "model": "example-ai/nova-mini",
+              "score": 1800.0
+            }
+          ],
+          "max": 2000.0,
+          "min": 1800.0,
+          "strongest_score": 2000.0,
+          "top_score": {
+            "locked": null,
+            "max": 2000.0,
+            "min": 1800.0,
+            "source": {
+              "from": "built_in"
+            },
+            "value": null
+          }
+        },
+        "quick_setup": {
+          "keep_free": {
+            "locked": null,
+            "max": 80,
+            "min": 0,
+            "value": null
+          },
+          "level": {
+            "options": [
+              {
+                "top_score": 1820,
+                "value": "save_quota"
+              },
+              {
+                "top_score": 1900,
+                "value": "balanced"
+              },
+              {
+                "top_score": 2000,
+                "value": "best"
+              }
+            ],
+            "value": "best"
+          },
+          "plans": []
+        },
+        "tasks": [
+          {
+            "below_bar": null,
+            "children": [],
+            "choice": {
+              "locked": "chosen_in_chat",
+              "options": [
+                "chat"
+              ],
+              "source": {
+                "from": "built_in"
+              },
+              "value": "chat"
+            },
+            "demand": null,
+            "description": "The conversations you have with Fonsos",
+            "id": "head",
+            "jobs": null,
+            "mix": null,
+            "module": "striatum",
+            "order": {
+              "entries": [],
+              "locked": "chosen_in_chat",
+              "source": {
+                "from": "built_in"
+              }
+            },
+            "panels": null,
+            "ranges": [],
+            "refused": null,
+            "speed": null,
+            "title": "Fonso chats",
+            "typical_eq": 0
+          },
+          {
+            "below_bar": {
+              "locked": null,
+              "options": [
+                "refuse",
+                "best_effort"
+              ],
+              "source": {
+                "from": "built_in"
+              },
+              "value": "refuse"
+            },
+            "children": [],
+            "choice": {
+              "locked": null,
+              "options": [
+                "automatic"
+              ],
+              "source": {
+                "from": "built_in"
+              },
+              "value": "automatic"
+            },
+            "demand": [],
+            "description": "Work handed off by a Fonso",
+            "id": "prefrontal.mason",
+            "jobs": {
+              "days": 14,
+              "total": 0
+            },
+            "mix": [],
+            "module": "prefrontal",
+            "order": {
+              "entries": [],
+              "locked": null,
+              "source": {
+                "from": "built_in"
+              }
+            },
+            "panels": null,
+            "ranges": [
+              {
+                "from_iq": 0,
+                "model": "example-ai/nova-mini",
+                "to_iq": 85
+              },
+              {
+                "from_iq": 86,
+                "model": "example-ai/nova",
+                "to_iq": 100
+              }
+            ],
+            "refused": {
+              "jobs": 0,
+              "percent": 0.0
+            },
+            "speed": {
+              "locked": null,
+              "options": [
+                "standard",
+                "fast",
+                "ultrafast"
+              ],
+              "source": {
+                "from": "built_in"
+              },
+              "value": "standard"
+            },
+            "title": "Delegated work",
+            "typical_eq": 20
+          },
+          {
+            "below_bar": {
+              "locked": null,
+              "options": [
+                "refuse",
+                "best_effort"
+              ],
+              "source": {
+                "from": "built_in"
+              },
+              "value": "best_effort"
+            },
+            "children": [],
+            "choice": {
+              "locked": null,
+              "options": [
+                "automatic"
+              ],
+              "source": {
+                "from": "built_in"
+              },
+              "value": "automatic"
+            },
+            "demand": [],
+            "description": "Short questions about the code",
+            "id": "prefrontal.sidekick",
+            "jobs": {
+              "days": 14,
+              "total": 0
+            },
+            "mix": [],
+            "module": "prefrontal",
+            "order": {
+              "entries": [],
+              "locked": null,
+              "source": {
+                "from": "built_in"
+              }
+            },
+            "panels": null,
+            "ranges": [
+              {
+                "from_iq": 0,
+                "model": "example-ai/nova-mini",
+                "to_iq": 85
+              },
+              {
+                "from_iq": 86,
+                "model": "example-ai/nova",
+                "to_iq": 100
+              }
+            ],
+            "refused": {
+              "jobs": 0,
+              "percent": 0.0
+            },
+            "speed": {
+              "locked": null,
+              "options": [
+                "standard",
+                "fast",
+                "ultrafast"
+              ],
+              "source": {
+                "from": "built_in"
+              },
+              "value": "standard"
+            },
+            "title": "Lookups",
+            "typical_eq": 0
+          }
+        ]
+      }
+    },
+    "request": {
+      "method": "route.settings_page",
+      "params": {
+        "base": {
+          "digest": "sha256:645025f8c978fbb0b0776b4b25a4494e7423421de8961d67e8ef936a18272d85",
+          "generation": 21
+        },
+        "change": {
+          "kind": "paid_choice",
+          "on": true,
+          "plan": "example-ai"
+        },
+        "edits": []
+      }
+    }
+  },
+  "open": {
+    "reply": {
+      "result": {
+        "base": {
+          "digest": "sha256:645025f8c978fbb0b0776b4b25a4494e7423421de8961d67e8ef936a18272d85",
+          "generation": 21
+        },
+        "catalog": {
+          "id": "example-paid-catalog",
+          "state": "ready",
+          "version": "7"
+        },
+        "edits": [],
+        "models": [
+          {
+            "id": "example-ai/nova",
+            "name": "Example nova",
+            "plan": "example-ai",
+            "scores": {
+              "eq": 2000.0,
+              "iq": 2000.0
+            },
+            "tasks": {
+              "head": {
+                "fixed": null,
+                "locked": null,
+                "reach": null,
+                "source": {
+                  "from": "built_in"
+                },
+                "state": "named"
+              },
+              "prefrontal.mason": {
+                "fixed": null,
+                "locked": null,
+                "reach": {
+                  "eq": 100,
+                  "iq": 100
+                },
+                "source": {
+                  "from": "built_in"
+                },
+                "state": "named"
+              },
+              "prefrontal.sidekick": {
+                "fixed": null,
+                "locked": null,
+                "reach": {
+                  "eq": 100,
+                  "iq": 100
+                },
+                "source": {
+                  "from": "built_in"
+                },
+                "state": "named"
+              }
+            },
+            "variants": []
+          },
+          {
+            "id": "example-ai/nova-mini",
+            "name": "Example nova-mini",
+            "plan": "example-ai",
+            "scores": {
+              "eq": 1800.0,
+              "iq": 1800.0
+            },
+            "tasks": {
+              "head": {
+                "fixed": null,
+                "locked": null,
+                "reach": null,
+                "source": {
+                  "from": "built_in"
+                },
+                "state": "named"
+              },
+              "prefrontal.mason": {
+                "fixed": null,
+                "locked": null,
+                "reach": {
+                  "eq": 100,
+                  "iq": 100
+                },
+                "source": {
+                  "from": "built_in"
+                },
+                "state": "named"
+              },
+              "prefrontal.sidekick": {
+                "fixed": null,
+                "locked": null,
+                "reach": {
+                  "eq": 100,
+                  "iq": 100
+                },
+                "source": {
+                  "from": "built_in"
+                },
+                "state": "named"
+              }
+            },
+            "variants": []
+          }
+        ],
+        "notices": [],
+        "paid_choice": {
+          "jobs_refused": true,
+          "plans": [
+            {
+              "id": "example-ai",
+              "locked": null
+            }
+          ]
+        },
+        "plans": [
+          {
+            "account_order": {
+              "account_ids": [],
+              "locked": null,
+              "source": {
+                "from": "built_in"
+              }
+            },
+            "accounts": [
+              {
+                "account_id": "account-example-ai",
+                "label": "Personal",
+                "resets_at_ms": 1800259200000,
+                "state": "ready",
+                "used_percent": 20.0,
+                "window": "weekly"
+              }
+            ],
+            "billing": "pay_per_token",
+            "id": "example-ai",
+            "keep_free_percent": {
+              "locked": null,
+              "max": 100.0,
+              "min": 0.0,
+              "source": {
+                "from": "built_in"
+              },
+              "value": 0.0
+            },
+            "paid_automatic": {
+              "locked": null,
+              "options": [
+                true,
+                false
+              ],
+              "source": {
+                "from": "built_in"
+              },
+              "value": false
+            },
+            "strategy": {
+              "locked": null,
+              "options": [
+                "sticky",
+                "hybrid",
+                "round_robin",
+                "ordered"
+              ],
+              "source": {
+                "from": "built_in"
+              },
+              "value": "sticky"
+            },
+            "tasks": {
+              "head": {
+                "locked": null,
+                "source": {
+                  "from": "built_in"
+                },
+                "state": "named"
+              },
+              "prefrontal.mason": {
+                "locked": null,
+                "source": {
+                  "from": "built_in"
+                },
+                "state": "named"
+              },
+              "prefrontal.sidekick": {
+                "locked": null,
+                "source": {
+                  "from": "built_in"
+                },
+                "state": "named"
+              }
+            }
+          }
+        ],
+        "quality_scale": {
+          "marks": [],
+          "max": null,
+          "min": null,
+          "strongest_score": null,
+          "top_score": {
+            "locked": null,
+            "source": {
+              "from": "built_in"
+            },
+            "value": null
+          }
+        },
+        "quick_setup": null,
+        "tasks": [
+          {
+            "below_bar": null,
+            "children": [],
+            "choice": {
+              "locked": "chosen_in_chat",
+              "options": [
+                "chat"
+              ],
+              "source": {
+                "from": "built_in"
+              },
+              "value": "chat"
+            },
+            "demand": null,
+            "description": "The conversations you have with Fonsos",
+            "id": "head",
+            "jobs": null,
+            "mix": null,
+            "module": "striatum",
+            "order": {
+              "entries": [],
+              "locked": "chosen_in_chat",
+              "source": {
+                "from": "built_in"
+              }
+            },
+            "panels": null,
+            "ranges": [],
+            "refused": null,
+            "speed": null,
+            "title": "Fonso chats",
+            "typical_eq": 0
+          },
+          {
+            "below_bar": {
+              "locked": null,
+              "options": [
+                "refuse",
+                "best_effort"
+              ],
+              "source": {
+                "from": "built_in"
+              },
+              "value": "refuse"
+            },
+            "children": [],
+            "choice": {
+              "locked": null,
+              "options": [
+                "automatic"
+              ],
+              "source": {
+                "from": "built_in"
+              },
+              "value": "automatic"
+            },
+            "demand": [],
+            "description": "Work handed off by a Fonso",
+            "id": "prefrontal.mason",
+            "jobs": {
+              "days": 14,
+              "total": 0
+            },
+            "mix": [],
+            "module": "prefrontal",
+            "order": {
+              "entries": [],
+              "locked": null,
+              "source": {
+                "from": "built_in"
+              }
+            },
+            "panels": null,
+            "ranges": [
+              {
+                "from_iq": 0,
+                "model": null,
+                "to_iq": 100
+              }
+            ],
+            "refused": {
+              "jobs": 0,
+              "percent": 0.0
+            },
+            "speed": {
+              "locked": null,
+              "options": [
+                "standard",
+                "fast",
+                "ultrafast"
+              ],
+              "source": {
+                "from": "built_in"
+              },
+              "value": "standard"
+            },
+            "title": "Delegated work",
+            "typical_eq": 20
+          },
+          {
+            "below_bar": {
+              "locked": null,
+              "options": [
+                "refuse",
+                "best_effort"
+              ],
+              "source": {
+                "from": "built_in"
+              },
+              "value": "best_effort"
+            },
+            "children": [],
+            "choice": {
+              "locked": null,
+              "options": [
+                "automatic"
+              ],
+              "source": {
+                "from": "built_in"
+              },
+              "value": "automatic"
+            },
+            "demand": [],
+            "description": "Short questions about the code",
+            "id": "prefrontal.sidekick",
+            "jobs": {
+              "days": 14,
+              "total": 0
+            },
+            "mix": [],
+            "module": "prefrontal",
+            "order": {
+              "entries": [],
+              "locked": null,
+              "source": {
+                "from": "built_in"
+              }
+            },
+            "panels": null,
+            "ranges": [
+              {
+                "from_iq": 0,
+                "model": null,
+                "to_iq": 100
+              }
+            ],
+            "refused": {
+              "jobs": 0,
+              "percent": 0.0
+            },
+            "speed": {
+              "locked": null,
+              "options": [
+                "standard",
+                "fast",
+                "ultrafast"
+              ],
+              "source": {
+                "from": "built_in"
+              },
+              "value": "standard"
+            },
+            "title": "Lookups",
+            "typical_eq": 0
+          }
+        ]
+      }
+    },
+    "request": {
+      "method": "route.settings_page",
+      "params": {}
+    }
+  },
+  "refused-job": {
+    "reply": {
+      "code": "no_route",
+      "detail": {
+        "blockingCauses": [
+          {
+            "adequateRoutes": [
+              {
+                "routeKey": "example-ai/nova"
+              },
+              {
+                "routeKey": "example-ai/nova-mini"
+              }
+            ],
+            "count": 2,
+            "reason": "excluded_by_operator",
+            "routes": [
+              {
+                "reason": "excluded_by_operator",
+                "routeKey": "example-ai/nova"
+              },
+              {
+                "reason": "excluded_by_operator",
+                "routeKey": "example-ai/nova-mini"
+              }
+            ]
+          }
+        ],
+        "paid_choice": {
+          "plans": [
+            "example-ai"
+          ]
+        },
+        "reason": "no_available_model",
+        "rejected": [
+          {
+            "reason": "excluded_by_operator",
+            "routeKey": "example-ai/nova"
+          },
+          {
+            "reason": "excluded_by_operator",
+            "routeKey": "example-ai/nova-mini"
+          }
+        ]
+      },
+      "message": "no route meets the request: no_available_model: no admissible model route for requirements. The pay-per-use key for \"example-ai\" could take this job, but it is used only when a model is named; this can be allowed in the AI Model Routing settings."
+    },
+    "request": {
+      "method": "route.select",
+      "params": {
+        "consumer": "prefrontal.mason",
+        "requirements": {
+          "eq": 20,
+          "iq": 40
+        }
+      }
+    }
+  },
+  "second-key-after-a-saved-yes": {
+    "reply": {
+      "result": {
+        "base": {
+          "digest": "sha256:81abc3144d813317d04864fe2899d6d764519c41e1284396534f49115eebaa5c",
+          "generation": 23
+        },
+        "catalog": {
+          "id": "example-paid-catalog",
+          "state": "ready",
+          "version": "7"
+        },
+        "edits": [],
+        "models": [
+          {
+            "id": "example-ai/nova",
+            "name": "Example nova",
+            "plan": "example-ai",
+            "scores": {
+              "eq": 2000.0,
+              "iq": 2000.0
+            },
+            "tasks": {
+              "head": {
+                "fixed": null,
+                "locked": null,
+                "reach": null,
+                "source": {
+                  "from": "built_in"
+                },
+                "state": "named"
+              },
+              "prefrontal.mason": {
+                "fixed": null,
+                "locked": null,
+                "reach": {
+                  "eq": 100,
+                  "iq": 100
+                },
+                "source": {
+                  "from": "plan",
+                  "id": "example-ai"
+                },
+                "state": "automatic"
+              },
+              "prefrontal.sidekick": {
+                "fixed": null,
+                "locked": null,
+                "reach": {
+                  "eq": 100,
+                  "iq": 100
+                },
+                "source": {
+                  "from": "plan",
+                  "id": "example-ai"
+                },
+                "state": "automatic"
+              }
+            },
+            "variants": []
+          },
+          {
+            "id": "example-ai/nova-mini",
+            "name": "Example nova-mini",
+            "plan": "example-ai",
+            "scores": {
+              "eq": 1800.0,
+              "iq": 1800.0
+            },
+            "tasks": {
+              "head": {
+                "fixed": null,
+                "locked": null,
+                "reach": null,
+                "source": {
+                  "from": "built_in"
+                },
+                "state": "named"
+              },
+              "prefrontal.mason": {
+                "fixed": null,
+                "locked": null,
+                "reach": {
+                  "eq": 85,
+                  "iq": 85
+                },
+                "source": {
+                  "from": "plan",
+                  "id": "example-ai"
+                },
+                "state": "automatic"
+              },
+              "prefrontal.sidekick": {
+                "fixed": null,
+                "locked": null,
+                "reach": {
+                  "eq": 85,
+                  "iq": 85
+                },
+                "source": {
+                  "from": "plan",
+                  "id": "example-ai"
+                },
+                "state": "automatic"
+              }
+            },
+            "variants": []
+          },
+          {
+            "id": "example-lab/atlas",
+            "name": "Example atlas",
+            "plan": "example-lab",
+            "scores": {
+              "eq": 1600.0,
+              "iq": 1600.0
+            },
+            "tasks": {
+              "head": {
+                "fixed": null,
+                "locked": null,
+                "reach": null,
+                "source": {
+                  "from": "built_in"
+                },
+                "state": "named"
+              },
+              "prefrontal.mason": {
+                "fixed": null,
+                "locked": null,
+                "reach": {
+                  "eq": 61,
+                  "iq": 61
+                },
+                "source": {
+                  "from": "built_in"
+                },
+                "state": "named"
+              },
+              "prefrontal.sidekick": {
+                "fixed": null,
+                "locked": null,
+                "reach": {
+                  "eq": 61,
+                  "iq": 61
+                },
+                "source": {
+                  "from": "built_in"
+                },
+                "state": "named"
+              }
+            },
+            "variants": []
+          }
+        ],
+        "notices": [],
+        "paid_choice": {
+          "jobs_refused": false,
+          "plans": [
+            {
+              "id": "example-lab",
+              "locked": null
+            }
+          ]
+        },
+        "plans": [
+          {
+            "account_order": {
+              "account_ids": [],
+              "locked": null,
+              "source": {
+                "from": "built_in"
+              }
+            },
+            "accounts": [
+              {
+                "account_id": "account-example-ai",
+                "label": "Personal",
+                "resets_at_ms": 1800259200000,
+                "state": "ready",
+                "used_percent": 20.0,
+                "window": "weekly"
+              }
+            ],
+            "billing": "pay_per_token",
+            "id": "example-ai",
+            "keep_free_percent": {
+              "locked": null,
+              "max": 100.0,
+              "min": 0.0,
+              "source": {
+                "from": "built_in"
+              },
+              "value": 0.0
+            },
+            "paid_automatic": {
+              "locked": null,
+              "options": [
+                true,
+                false
+              ],
+              "source": {
+                "from": "own"
+              },
+              "value": true
+            },
+            "strategy": {
+              "locked": null,
+              "options": [
+                "sticky",
+                "hybrid",
+                "round_robin",
+                "ordered"
+              ],
+              "source": {
+                "from": "built_in"
+              },
+              "value": "sticky"
+            },
+            "tasks": {
+              "head": {
+                "locked": null,
+                "source": {
+                  "from": "built_in"
+                },
+                "state": "named"
+              },
+              "prefrontal.mason": {
+                "locked": null,
+                "source": {
+                  "from": "own"
+                },
+                "state": "automatic"
+              },
+              "prefrontal.sidekick": {
+                "locked": null,
+                "source": {
+                  "from": "own"
+                },
+                "state": "automatic"
+              }
+            }
+          },
+          {
+            "account_order": {
+              "account_ids": [],
+              "locked": null,
+              "source": {
+                "from": "built_in"
+              }
+            },
+            "accounts": [
+              {
+                "account_id": "account-example-lab",
+                "label": "Personal",
+                "resets_at_ms": 1800259200000,
+                "state": "ready",
+                "used_percent": 20.0,
+                "window": "weekly"
+              }
+            ],
+            "billing": "pay_per_token",
+            "id": "example-lab",
+            "keep_free_percent": {
+              "locked": null,
+              "max": 100.0,
+              "min": 0.0,
+              "source": {
+                "from": "built_in"
+              },
+              "value": 0.0
+            },
+            "paid_automatic": {
+              "locked": null,
+              "options": [
+                true,
+                false
+              ],
+              "source": {
+                "from": "built_in"
+              },
+              "value": false
+            },
+            "strategy": {
+              "locked": null,
+              "options": [
+                "sticky",
+                "hybrid",
+                "round_robin",
+                "ordered"
+              ],
+              "source": {
+                "from": "built_in"
+              },
+              "value": "sticky"
+            },
+            "tasks": {
+              "head": {
+                "locked": null,
+                "source": {
+                  "from": "built_in"
+                },
+                "state": "named"
+              },
+              "prefrontal.mason": {
+                "locked": null,
+                "source": {
+                  "from": "built_in"
+                },
+                "state": "named"
+              },
+              "prefrontal.sidekick": {
+                "locked": null,
+                "source": {
+                  "from": "built_in"
+                },
+                "state": "named"
+              }
+            }
+          }
+        ],
+        "quality_scale": {
+          "marks": [
+            {
+              "model": "example-ai/nova",
+              "score": 2000.0
+            },
+            {
+              "model": "example-ai/nova-mini",
+              "score": 1800.0
+            }
+          ],
+          "max": 2000.0,
+          "min": 1800.0,
+          "strongest_score": 2000.0,
+          "top_score": {
+            "locked": null,
+            "max": 2000.0,
+            "min": 1800.0,
+            "source": {
+              "from": "built_in"
+            },
+            "value": null
+          }
+        },
+        "quick_setup": {
+          "keep_free": {
+            "locked": null,
+            "max": 80,
+            "min": 0,
+            "value": null
+          },
+          "level": {
+            "options": [
+              {
+                "top_score": 1820,
+                "value": "save_quota"
+              },
+              {
+                "top_score": 1900,
+                "value": "balanced"
+              },
+              {
+                "top_score": 2000,
+                "value": "best"
+              }
+            ],
+            "value": "best"
+          },
+          "plans": []
+        },
+        "tasks": [
+          {
+            "below_bar": null,
+            "children": [],
+            "choice": {
+              "locked": "chosen_in_chat",
+              "options": [
+                "chat"
+              ],
+              "source": {
+                "from": "built_in"
+              },
+              "value": "chat"
+            },
+            "demand": null,
+            "description": "The conversations you have with Fonsos",
+            "id": "head",
+            "jobs": null,
+            "mix": null,
+            "module": "striatum",
+            "order": {
+              "entries": [],
+              "locked": "chosen_in_chat",
+              "source": {
+                "from": "built_in"
+              }
+            },
+            "panels": null,
+            "ranges": [],
+            "refused": null,
+            "speed": null,
+            "title": "Fonso chats",
+            "typical_eq": 0
+          },
+          {
+            "below_bar": {
+              "locked": null,
+              "options": [
+                "refuse",
+                "best_effort"
+              ],
+              "source": {
+                "from": "built_in"
+              },
+              "value": "refuse"
+            },
+            "children": [],
+            "choice": {
+              "locked": null,
+              "options": [
+                "automatic"
+              ],
+              "source": {
+                "from": "built_in"
+              },
+              "value": "automatic"
+            },
+            "demand": [],
+            "description": "Work handed off by a Fonso",
+            "id": "prefrontal.mason",
+            "jobs": {
+              "days": 14,
+              "total": 0
+            },
+            "mix": [],
+            "module": "prefrontal",
+            "order": {
+              "entries": [],
+              "locked": null,
+              "source": {
+                "from": "built_in"
+              }
+            },
+            "panels": null,
+            "ranges": [
+              {
+                "from_iq": 0,
+                "model": "example-ai/nova-mini",
+                "to_iq": 85
+              },
+              {
+                "from_iq": 86,
+                "model": "example-ai/nova",
+                "to_iq": 100
+              }
+            ],
+            "refused": {
+              "jobs": 0,
+              "percent": 0.0
+            },
+            "speed": {
+              "locked": null,
+              "options": [
+                "standard",
+                "fast",
+                "ultrafast"
+              ],
+              "source": {
+                "from": "built_in"
+              },
+              "value": "standard"
+            },
+            "title": "Delegated work",
+            "typical_eq": 20
+          },
+          {
+            "below_bar": {
+              "locked": null,
+              "options": [
+                "refuse",
+                "best_effort"
+              ],
+              "source": {
+                "from": "built_in"
+              },
+              "value": "best_effort"
+            },
+            "children": [],
+            "choice": {
+              "locked": null,
+              "options": [
+                "automatic"
+              ],
+              "source": {
+                "from": "built_in"
+              },
+              "value": "automatic"
+            },
+            "demand": [],
+            "description": "Short questions about the code",
+            "id": "prefrontal.sidekick",
+            "jobs": {
+              "days": 14,
+              "total": 0
+            },
+            "mix": [],
+            "module": "prefrontal",
+            "order": {
+              "entries": [],
+              "locked": null,
+              "source": {
+                "from": "built_in"
+              }
+            },
+            "panels": null,
+            "ranges": [
+              {
+                "from_iq": 0,
+                "model": "example-ai/nova-mini",
+                "to_iq": 85
+              },
+              {
+                "from_iq": 86,
+                "model": "example-ai/nova",
+                "to_iq": 100
+              }
+            ],
+            "refused": {
+              "jobs": 0,
+              "percent": 0.0
+            },
+            "speed": {
+              "locked": null,
+              "options": [
+                "standard",
+                "fast",
+                "ultrafast"
+              ],
+              "source": {
+                "from": "built_in"
+              },
+              "value": "standard"
+            },
+            "title": "Lookups",
+            "typical_eq": 0
+          }
+        ]
+      }
+    },
+    "request": {
+      "method": "route.settings_page",
+      "params": {}
+    }
+  }
+}

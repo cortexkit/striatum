@@ -73,23 +73,29 @@ pub(super) async fn computer(
             row
         })
         .collect();
-    catalog.runners.truncate(1);
-    let runner = &mut catalog.runners[0];
-    runner.harnesses = Some(vec![fixture::HARNESS.into()]);
-    runner.route_keys = catalog.models.iter().map(|row| row.route_key()).collect();
-    let module = runner.module.clone();
+    // One runner can't serve a provider both with and without a login, so the
+    // free models have a runner of their own.
+    catalog
+        .runners
+        .truncate(if free.is_empty() { 1 } else { 2 });
+    let keys: Vec<String> = catalog.models.iter().map(|row| row.route_key()).collect();
+    let (keyed, keyless) = keys.split_at(keys.len() - free.len());
+    for (runner, keys) in catalog.runners.iter_mut().zip([keyed, keyless]) {
+        runner.route_keys = keys.to_vec();
+    }
     install_catalog(&harness, &catalog);
-    let entries: Vec<Value> = logins
-        .iter()
-        .map(|login| json!({"provider": login.provider, "models": login.models}))
-        .chain(free.iter().map(
-            |(provider, name)| json!({"provider": provider, "models": [name], "login": "none"}),
-        ))
-        .collect();
-    harness.publish_runner_serves(
-        &module,
-        &json!({"generation": "paid-choice", "harnesses": {fixture::HARNESS: entries}}),
-    );
+    if !free.is_empty() {
+        let entries: Vec<Value> = free
+            .iter()
+            .map(
+                |(provider, name)| json!({"provider": provider, "models": [name], "login": "none"}),
+            )
+            .collect();
+        harness.publish_runner_serves(
+            fixture::RUNNER_TWO,
+            &json!({"generation": "free", "entries": entries}),
+        );
+    }
     {
         let credentials = harness.credentials();
         let mut credentials = credentials.lock().unwrap();
@@ -211,7 +217,10 @@ async fn one_answer_opens_the_jobs_and_the_other_closes_the_question() {
     assert!(no.get("paid_choice").is_none(), "{no}");
     assert_eq!(
         no["edits"],
-        json!([set_edit("/providers", json!({NOVA: {"automatic_for": []}}))])
+        json!([set_edit(
+            &format!("/providers/{NOVA}/automatic_for"),
+            json!([])
+        )])
     );
     for member in ["tasks", "panels", "rules", "other"] {
         assert_eq!(no["changes"][member], json!([]), "{member}");
@@ -336,17 +345,20 @@ async fn keys_without_a_model_for_tasks_and_an_unread_catalog_open_no_question()
     assert!(page.get("paid_choice").is_none());
     credentials.lock().unwrap().catalog_snapshot = snapshot;
 
-    let fact = harness.store().get_facts().unwrap().remove(0);
-    for (reason, change) in [
-        ("speech", (Some("speech"), false)),
-        ("named only", (None, true)),
+    for (reason, model_type, named_only) in [
+        ("speech", Some("speech"), false),
+        ("named only", None, true),
     ] {
-        let mut fact = fact.clone();
-        fact.model_type = change.0.map(str::to_owned);
-        fact.named_only = change.1;
+        // Writing the facts of a known model keeps its old marks, so change
+        // them where they are stored.
         harness
             .store()
-            .upsert_fact(&fact, striatum_core::FactSource::Override)
+            .with_writer_for_test(|conn| {
+                conn.execute(
+                    "UPDATE model_facts SET model_type = ?1, named_only = ?2 WHERE provider_id = ?3",
+                    rusqlite::params![model_type, named_only, ATLAS],
+                )
+            })
             .unwrap();
         let page = call(&person, json!({})).await;
         assert!(page.get("paid_choice").is_none(), "{reason}: {page}");
