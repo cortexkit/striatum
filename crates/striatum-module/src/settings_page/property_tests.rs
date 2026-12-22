@@ -450,13 +450,22 @@ fn plan_wide_changes_reach_the_models_that_followed_the_plan() {
         let draft = draft(&text);
         let before = delivered(Some(&text), None, &[]);
         for plan in ["toll", "covered"] {
-            let on = View::new(&draft, &subjects)
-                .paid_automatic(plan)
-                .unwrap()
-                .value;
+            let on = View::new(&draft, &subjects).paid_automatic(plan);
             let paid = |on: bool| change(json!({"kind": "paid_automatic", "plan": plan, "on": on}));
             let reset = change(json!({"kind": "reset", "plan": plan}));
-            for (value, undo) in [(paid(!on), Some(paid(on))), (reset, None)] {
+            // The settings' own mark wins over what the key says.
+            let document: Value = serde_json::from_str(&text).unwrap();
+            let mark = document["providers"][plan]["subscription"].as_bool();
+            let included = mark.unwrap_or(plan == "covered");
+            assert_eq!(on.is_none(), included, "{plan}\n{text}");
+            let mut cases = vec![(reset, None)];
+            if let Some(on) = on.map(|setting| setting.value) {
+                cases.push((paid(!on), Some((paid(on), !on))));
+            } else {
+                let refused = draft.change(&subjects, &paid(false));
+                assert_eq!(reason(refused), ChangeProblem::NotPaid, "{plan}\n{text}");
+            }
+            for (value, undo) in cases {
                 let next = match draft.change(&subjects, &value) {
                     Ok(next) => next,
                     Err(Refusal::InvalidChange {
@@ -466,10 +475,10 @@ fn plan_wide_changes_reach_the_models_that_followed_the_plan() {
                     Err(other) => panic!("{other:?} {value:?}\n{text}"),
                 };
                 let after = delivered(Some(&text), None, next.edits());
-                if let Some(undo) = undo {
+                if let Some((undo, on)) = undo {
                     switched += 1;
                     let now = View::new(&next, &subjects).paid_automatic(plan).unwrap();
-                    assert_eq!(now.value, !on, "{value:?}\n{text}");
+                    assert_eq!(now.value, on, "{value:?}\n{text}");
                     let back = next.change(&subjects, &undo).unwrap();
                     assert_eq!(edits(&back), json!({}), "{value:?}\n{text}");
                 }

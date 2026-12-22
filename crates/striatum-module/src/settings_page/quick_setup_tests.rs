@@ -643,3 +643,51 @@ fn an_order_changed_by_hand_gives_no_warning() {
     // The saved order has only models of the other plan, which is still on.
     assert_eq!(json!(off.changes(&subjects).warnings), json!([]));
 }
+
+/// An API key whose usage a subscription includes: routing picks it by itself,
+/// so it is a plan like any other. A mark in the settings can say otherwise.
+#[test]
+fn a_key_that_a_subscription_includes_is_a_plan() {
+    let mut subjects = plans();
+    let included = Billing {
+        key_plan_covered: true,
+        ..paid()
+    };
+    subjects.plans.insert("bundle".into(), included.clone());
+    subjects.models.insert("bundle/one".into(), included);
+    let model = Target::Model("bundle/one".into());
+
+    let saved = draft(FIXTURE);
+    assert_eq!(
+        current(&saved, &subjects)["plans"][1],
+        json!({"id": "bundle", "on": true, "locked": null})
+    );
+    assert_eq!(View::new(&saved, &subjects).paid_automatic("bundle"), None);
+    let off = answer(&saved, &subjects, json!({"plans": {"bundle": false}}));
+    assert_eq!(edits(&off), json!({"/providers/bundle/pin_only": true}));
+    assert!(!is_on(&off, &subjects, "bundle"));
+    let config = delivered(Some(FIXTURE), None, off.edits());
+    for task in ["solo", "registered.later"] {
+        assert_eq!(
+            selected(&config, &subjects, &model, task),
+            CellState::Named,
+            "{task}"
+        );
+    }
+    let on = answer(&off, &subjects, json!({"plans": {"bundle": true}}));
+    assert_eq!(edits(&on), json!({}));
+
+    let marked = draft(r#"{"providers": {"bundle": {"subscription": false}}}"#);
+    let shown = current(&marked, &subjects);
+    let listed = shown["plans"].as_array().unwrap();
+    assert!(listed.iter().all(|row| row["id"] != "bundle"), "{shown}");
+    let paid = View::new(&marked, &subjects).paid_automatic("bundle");
+    assert!(!paid.unwrap().value);
+    for on in [true, false] {
+        let answers = json!({"plans": {"bundle": on}});
+        assert_eq!(
+            reason(try_answer(&marked, &subjects, answers)),
+            ChangeProblem::UnknownValue
+        );
+    }
+}

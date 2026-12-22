@@ -572,15 +572,21 @@ fn paid_use_is_switched_for_the_plan_and_the_models_that_follow_it() {
     let subjects = subjects();
     assert_eq!(View::new(&on, &subjects).paid_automatic("acme"), None);
 
-    // A key whose usage a subscription includes stays automatic without the
-    // setting, so switching it off has to say so.
+    // A key whose usage a subscription includes is no pay-per-use plan.
     let mut covered = subjects;
     covered.plans.get_mut("tolled").unwrap().key_plan_covered = true;
     let text = r#"{"providers": {"tolled": {"pin_only": false}}}"#;
-    let next = draft(text)
-        .change(&covered, &change(paid("tolled", false)))
-        .unwrap();
-    assert_eq!(edits(&next), json!({"/providers/tolled/pin_only": true}));
+    let included = draft(text);
+    assert_eq!(
+        View::new(&included, &covered).paid_automatic("tolled"),
+        None
+    );
+    for on in [true, false] {
+        assert_eq!(
+            reason(included.change(&covered, &change(paid("tolled", on)))),
+            ChangeProblem::NotPaid
+        );
+    }
 }
 
 #[test]

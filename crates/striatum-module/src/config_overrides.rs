@@ -47,7 +47,7 @@ mod new_shape;
 mod settings_schema;
 pub(crate) mod settings_shape;
 pub(crate) use model_limits::ModelLimits;
-pub(crate) use new_shape::{default_pin_only, SelectionPolicyMemo};
+pub(crate) use new_shape::SelectionPolicyMemo;
 #[cfg(test)]
 mod automatic_for_tests;
 #[cfg(test)]
