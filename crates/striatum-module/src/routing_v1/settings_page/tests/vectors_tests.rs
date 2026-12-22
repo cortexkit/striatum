@@ -1,6 +1,7 @@
 //! Record the actual frames consumed by the desktop settings page.
 
 use super::draft_effects_tests::*;
+use super::paid_choice_tests::{answer, computer, job, save, ATLAS, NOVA, PAID_ONE, PAID_TWO};
 use super::*;
 use sha2::{Digest, Sha256};
 use std::path::Path;
@@ -31,6 +32,47 @@ async fn sample(
         }),
     );
     reply["result"].clone()
+}
+
+/// A small computer whose only login is a key with a price per use, and later a
+/// second one.
+async fn paid_choice_samples() -> BTreeMap<String, Value> {
+    let mut cases = BTreeMap::new();
+    let hold_at = |harness: &Harness, generation| {
+        let path = harness.config_path_for_test();
+        let text = std::fs::read_to_string(&path).unwrap();
+        crate::settings_page::hold(&path, MODULE, &view(generation, Some(&text), None));
+    };
+    let (harness, person, module) = computer(&[PAID_ONE], &[]).await;
+    hold_at(&harness, 21);
+    let open = sample(&mut cases, "open", &person, OP, json!({}), None).await;
+    assert_eq!(open["paid_choice"]["jobs_refused"], true);
+    sample(
+        &mut cases,
+        "refused-job",
+        &module,
+        "route.select",
+        job(MASON),
+        Some("no_route"),
+    )
+    .await;
+    for (name, on) in [("after-yes", true), ("after-no", false)] {
+        let click = click(&open, answer(NOVA, on));
+        let answered = sample(&mut cases, name, &person, OP, click, None).await;
+        assert!(answered.get("paid_choice").is_none(), "{name}");
+    }
+
+    let (harness, person, _) = computer(&[PAID_ONE, PAID_TWO], &[]).await;
+    hold_at(&harness, 22);
+    let page = super::call(&person, json!({})).await;
+    let yes = super::call(&person, click(&page, answer(NOVA, true))).await;
+    save(&harness, &yes);
+    hold_at(&harness, 23);
+    let second = "second-key-after-a-saved-yes";
+    let second = sample(&mut cases, second, &person, OP, json!({}), None).await;
+    assert_eq!(second["paid_choice"]["plans"][0]["id"], ATLAS);
+    assert_eq!(second["paid_choice"]["jobs_refused"], false);
+    cases
 }
 
 #[tokio::test]
@@ -291,6 +333,7 @@ async fn settings_page_frames_match_the_desktop_samples() {
     let mut sums = format!("{:x}  README.md\n", Sha256::digest(readme));
     for (name, samples) in [
         ("page.json", pages),
+        ("paid-choice.json", paid_choice_samples().await),
         ("refusals.json", errors),
         ("simulate.json", simulations),
     ] {

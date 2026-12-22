@@ -5,6 +5,8 @@ request and the corresponding reply from the real management frame handler.
 The clock, catalog, task declarations, quota and login identities are invented
 fixture data. The selections and settings edits are not mocked.
 
+`paid-choice.json` holds the same for a computer whose only login is a key with a price per use: the open question, both answers, a second key after a saved yes, and the refused `route.select`.
+
 Regenerate the vectors and their checksums with:
 
 ```sh
