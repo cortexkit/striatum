@@ -16,9 +16,9 @@ use crate::fusiform_catalog::{
 };
 
 const RUNNER: &str = "chat-runner";
-const CONSUMER: &str = "prefrontal.mason";
+pub(super) const CONSUMER: &str = "prefrontal.mason";
 
-fn key(model: &str) -> String {
+pub(super) fn key(model: &str) -> String {
     format!("{PROVIDER}/{model}")
 }
 
@@ -29,7 +29,7 @@ fn import(harness: &Harness, snapshot: Arc<CatalogSnapshot>) {
 
 /// The five sample rows, restarted once. Each variant outscores the base so
 /// far that the base fails the quality bar if a variant takes part in it.
-fn harness() -> Arc<Harness> {
+pub(super) fn harness() -> Arc<Harness> {
     let harness = Harness::new("named-only");
     harness.edit_config(|config| {
         config["runners"] = json!([{"module":RUNNER}]);

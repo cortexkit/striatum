@@ -13,7 +13,7 @@ use super::conformance_tests::{Harness, Route};
 use super::dispatch_tests::configured;
 use super::request_cpu_bench::{production_fixture, RequestFixture, FIXTURE_NOW};
 use super::select::ProfileLookup;
-use super::task_preview::{preview, DemandPoint, PointOutcome, Readiness, TaskRequest};
+use super::task_preview::{preview, DemandPoint, PointOutcome, Readiness, RefusedBy, TaskRequest};
 use super::what_if_tests::rows;
 use super::{Caller, Deps};
 
@@ -92,6 +92,13 @@ pub(super) async fn assert_agrees(
             "{consumer} at iq {} eq {eq:?}",
             points[at].iq
         );
+        if let Some(quality) = answer.quality {
+            let (top, scale) = (quality.strongest, quality.scale);
+            assert_eq!(row["top_routable"], json!({"elo": top.elo, "eq": top.eq}));
+            // A row names the scale only while `quality_at_100` is set.
+            let shown = row.get("quality_scale").unwrap_or(&row["top_routable"]);
+            assert_eq!(*shown, json!(scale), "{consumer}");
+        }
         *COMPARED
             .lock()
             .unwrap()
@@ -657,7 +664,12 @@ async fn candidates_explain_the_picks() {
                 }
                 _ if !route["setting"].is_null() => {
                     seen.insert("setting");
-                    assert_eq!(json!(candidate.refused_by), route["setting"], "{key}");
+                    let setting = route["setting"].as_str().unwrap().to_owned();
+                    assert_eq!(
+                        candidate.refused_by,
+                        Some(RefusedBy::Setting(setting)),
+                        "{key}"
+                    );
                 }
                 _ => {
                     seen.insert("unavailable");

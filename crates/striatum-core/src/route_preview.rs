@@ -310,7 +310,7 @@ impl<'a> RoutePreview<'a> {
     /// Pick for one demand. `enforce_concurrency` passes over routes whose
     /// accounts are all at their cap.
     ///
-    /// The answer carries no audit text and no list of the other candidates,
+    /// The answer doesn't explain the choice or list the other candidates,
     /// and an error carries only the rejections this demand caused.
     pub fn pick(
         &self,

@@ -266,6 +266,60 @@ async fn a_used_up_month_outlives_five_hour_and_weekly_headroom() {
     }
 }
 
+/// The settings page's task preview reads the same block, and assuming the plan
+/// out of quota adds nothing to it.
+#[tokio::test]
+async fn a_task_preview_moves_off_a_plan_with_a_used_up_month() {
+    use super::super::task_preview::{DemandPoint, Readiness};
+    use super::super::task_preview_tests::agree_over_grid;
+    let _clock = crate::InjectedClock::set(AT as u64);
+    let plan = plan("model").await;
+    plan.refresh(AT, &json!({}));
+    let operator = plan.harness.bind(json!({"kind":"direct"}), None).await;
+    let points = [0.0, 100.0].map(|iq| DemandPoint { iq, eq: None });
+    for consumer in ["mason", "sage"] {
+        let rows = agree_over_grid(&plan.harness, json!({"consumer":consumer})).await;
+        let picked = rows[0]["pick"]["route"].as_str().unwrap();
+        assert!(picked.starts_with(PLAN), "{consumer}: {picked}");
+    }
+    result(plan.admit("job", "model").await);
+    plan.report("job", Some("monthly"), AT).await;
+    assert_eq!(plan.blocks().len(), 1);
+    // Inside the first fifteen minutes no job may test the block again.
+    let now = AT + 14 * MINUTE;
+    let _now = crate::InjectedClock::set(now as u64);
+    plan.refresh(now, &json!({}));
+    for consumer in ["mason", "sage"] {
+        let rows = agree_over_grid(&plan.harness, json!({"consumer":consumer})).await;
+        assert!(rows
+            .iter()
+            .all(|row| row["pick"]["route"] == "example-spare/model"));
+        let real = operator.task_preview(consumer, &points, &[], None).await;
+        let assumed = operator
+            .task_preview(consumer, &points, &[PLAN], None)
+            .await;
+        assert_eq!(real.outcomes, assumed.outcomes, "{consumer}");
+        for answer in [&real, &assumed] {
+            for candidate in &answer.candidates {
+                assert_eq!(
+                    matches!(candidate.readiness, Readiness::OutOfQuota { .. }),
+                    candidate.provider == PLAN,
+                    "{consumer}: {candidate:?}"
+                );
+            }
+            if consumer == "sage" {
+                let states: Vec<_> = answer
+                    .ladder
+                    .iter()
+                    .flatten()
+                    .map(|entry| matches!(entry.state, Readiness::OutOfQuota { .. }))
+                    .collect();
+                assert_eq!(states, [true, false]);
+            }
+        }
+    }
+}
+
 #[tokio::test]
 async fn only_a_monthly_window_with_headroom_ends_the_block() {
     type Shape = fn(f64) -> Value;

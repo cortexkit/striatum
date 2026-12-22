@@ -16,6 +16,7 @@ use cortexkit_role_routing::errors::Refusal;
 use serde_json::json;
 use striatum_core::billing::RouteBilling;
 use striatum_core::route_preview::PreviewCost;
+use striatum_core::routing_config::{QualityScale, TopRoutableScores};
 
 use super::{select, store_refusal, Caller, Deps};
 use crate::account_selection::Sweep;
@@ -93,16 +94,37 @@ pub(in crate::routing_v1) enum Readiness {
     Unavailable(String),
 }
 
+/// Why routing never picks a model by itself for the task.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(in crate::routing_v1) enum RefusedBy {
+    /// The rule in the settings, as a JSON pointer, or `built_in` for the rule
+    /// that pay-per-use models run only when named.
+    Setting(String),
+    /// The catalog marks the model as an interruptible or regional variant. It
+    /// runs only when named, and no setting can change that.
+    CatalogVariant,
+}
+
+/// The scores behind the task's bars.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(in crate::routing_v1) struct Quality {
+    /// The strongest scores among the models an automatic pick could use.
+    pub strongest: TopRoutableScores,
+    /// The scores a demand of 100 stands for. They equal `strongest` unless
+    /// `quality_at_100` is set to a lower score.
+    pub scale: QualityScale,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub(in crate::routing_v1) struct Candidate {
     pub route_key: String,
     pub provider: String,
     pub model: String,
     pub variant: Option<String>,
-    /// The setting that keeps this route out of automatic picks, as a JSON
-    /// pointer or `built_in`. `None` when the settings allow it.
-    pub refused_by: Option<String>,
-    /// The highest demand it is good enough for. `None` without a score.
+    /// `None` when routing may pick it automatically.
+    pub refused_by: Option<RefusedBy>,
+    /// The highest demand it is good enough for on [`TaskPreview::quality`]'s
+    /// scale. `None` without a score.
     pub reach: Option<Reach>,
     pub readiness: Readiness,
     pub billing: RouteBilling,
@@ -126,6 +148,9 @@ pub(in crate::routing_v1) struct TaskPreview {
     /// Every model in the catalog. Empty when the task is refused before models
     /// are compared, for example because no runner can start it.
     pub candidates: Vec<Candidate>,
+    /// `None` when no candidates are compared by quality: for a task refused
+    /// beforehand, and for one that uses classifier models.
+    pub quality: Option<Quality>,
     /// The entries of a task that follows an ordered list.
     pub ladder: Option<Vec<LadderEntry>>,
     /// How many candidate sets were prepared for scoring.

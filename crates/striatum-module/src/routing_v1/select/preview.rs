@@ -18,8 +18,8 @@ use super::choose::{refusal_code_and_reason, Undecided};
 use super::*;
 use crate::account_selection::class_context::LoginConditions;
 use crate::routing_v1::task_preview::{
-    Candidate, DemandPoint, LadderEntry, PickedRoute, PointOutcome, PreviewRefusal, Reach,
-    Readiness, RouteChoice, TaskPreview,
+    Candidate, DemandPoint, LadderEntry, PickedRoute, PointOutcome, PreviewRefusal, Quality, Reach,
+    Readiness, RefusedBy, RouteChoice, TaskPreview,
 };
 
 /// How many routes after the pick an answer names.
@@ -370,6 +370,8 @@ impl<'a> TaskQuery<'a> {
             if let Some(point) = self.cost_at {
                 selection.demand = demand_for(point.iq, point.eq);
             }
+            let (strongest, scale) = prepared.automatic(&selection).routes.scale();
+            answer.quality = Some(Quality { strongest, scale });
             answer.candidates = selection.candidates(&prepared, self.cost_at.is_some());
         }
         #[cfg(test)]
@@ -549,11 +551,15 @@ impl Selection<'_> {
             })
             .map(|fact| {
                 let route = fact_to_route(fact).route_key;
-                if self.sources.operator_config.route_allowed(
-                    self.consumer,
-                    &route,
-                    policy.operator_ladder(),
-                ) {
+                // Only a ladder from the settings names its models. One that a
+                // module declares can't use a catalog-marked variant.
+                let named = policy.operator_ladder();
+                if (named || !fact.named_only)
+                    && self
+                        .sources
+                        .operator_config
+                        .route_allowed(self.consumer, &route, named)
+                {
                     self.readiness(fact, routes)
                 } else {
                     Readiness::Unavailable("excluded".into())
@@ -642,6 +648,30 @@ impl Selection<'_> {
             && !crate::select_concurrency::head(self.sources.operator_config, self.consumer)
     }
 
+    /// What keeps a model out of automatic picks.
+    fn refused_by(&self, fact: &ModelFact, route_key: &str) -> Option<RefusedBy> {
+        let settings = self.sources.operator_config;
+        if fact.named_only {
+            // Lifting a rule that only asks for a pin would change nothing. A
+            // rule that refuses pins as well is the one worth naming.
+            return Some(
+                settings
+                    .route_policy_refusal_with_pin_and_setting(self.consumer, route_key, true)
+                    .map_or(RefusedBy::CatalogVariant, |(_, setting)| {
+                        RefusedBy::Setting(setting)
+                    }),
+            );
+        }
+        settings
+            .exclusion_setting(
+                self.consumer,
+                route_key,
+                fact.billing_plane.as_ref(),
+                self.key_plan_covered.contains(route_key),
+            )
+            .map(RefusedBy::Setting)
+    }
+
     fn candidates(&self, prepared: &Prepared, priced: bool) -> Vec<Candidate> {
         let scoring = prepared.automatic(self);
         let costs: HashMap<String, PreviewCost> = if priced {
@@ -677,6 +707,8 @@ impl Selection<'_> {
         };
         self.facts
             .iter()
+            // A speed mode of another model is reached through that model.
+            .filter(|fact| fact.mode_of.is_none())
             .map(|fact| {
                 let route = fact_to_route(fact);
                 let mut graded = fact.clone();
@@ -691,12 +723,7 @@ impl Selection<'_> {
                     ),
                 };
                 Candidate {
-                    refused_by: self.sources.operator_config.exclusion_setting(
-                        self.consumer,
-                        &route.route_key,
-                        fact.billing_plane.as_ref(),
-                        self.key_plan_covered.contains(&route.route_key),
-                    ),
+                    refused_by: self.refused_by(fact, &route.route_key),
                     reach: scoring
                         .routes
                         .reach(&graded)
