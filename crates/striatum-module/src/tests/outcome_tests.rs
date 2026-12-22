@@ -628,10 +628,10 @@ async fn clear_fences_as(
     principal: &str,
     credential: &str,
 ) -> Frame {
-    route_principals()
-        .lock()
-        .unwrap()
-        .insert(channel, (1, principal.to_string()));
+    route_principals().lock().unwrap().insert(
+        channel,
+        crate::route_transport::test_principal(1, principal.to_string()),
+    );
     let frame = Frame::build(
         FrameType::Request,
         Flags::new(false, Priority::Interactive, false),

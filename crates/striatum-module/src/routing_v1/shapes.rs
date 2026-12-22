@@ -102,6 +102,7 @@ pub(super) fn census_shape(method: &str, params: &Value) -> &'static str {
         | ops::ROUTE_ENGINE_EVAL
         | ops::ROUTE_REPORT
         | ops::ROUTE_ACCOUNT_STATUS
+        | ops::ROUTE_POOL_BLOCK
         | ops::ROUTE_HEAD_CHOICES
         | ops::ROUTE_BUDGET_QUOTE
         | ops::ROUTE_CONSUMER_MODELS
@@ -128,6 +129,7 @@ pub(super) fn claims(method: &str, params: &Value) -> bool {
         | ops::ROUTE_REPORT
         | ops::ROUTE_BUDGET_QUOTE
         | ops::ROUTE_ACCOUNT_STATUS
+        | ops::ROUTE_POOL_BLOCK
         | ops::ROUTE_HEAD_CHOICES
         | crate::ROUTE_LADDER_CHOICES_OP
         | crate::ROUTE_ACCOUNT_CHOICES_OP => true,

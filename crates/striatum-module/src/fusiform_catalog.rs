@@ -44,6 +44,8 @@ mod decode;
 mod document_budget_tests;
 pub(crate) mod efforts;
 #[cfg(test)]
+pub(crate) mod fireworks_service_levels_tests;
+#[cfg(test)]
 pub(crate) mod media_batch2_tests;
 mod media_grades;
 #[cfg(test)]
@@ -60,6 +62,7 @@ mod speed_twins;
 mod tests;
 #[cfg(test)]
 mod time_windows_tests;
+mod variant_marks;
 
 #[cfg(test)]
 use consumer::decode_catalog_status;
@@ -398,6 +401,14 @@ impl CatalogSnapshot {
         self.facts
             .iter()
             .filter(|fact| fact.mode_of.is_some())
+            .map(|fact| (fact.provider_id.as_str(), fact.model_id.as_str()))
+    }
+
+    /// Models the catalog marks as interruptible or regional variants.
+    pub(crate) fn named_only_ids(&self) -> impl Iterator<Item = (&str, &str)> {
+        self.facts
+            .iter()
+            .filter(|fact| fact.named_only)
             .map(|fact| (fact.provider_id.as_str(), fact.model_id.as_str()))
     }
 
@@ -1275,6 +1286,7 @@ fn decode_model_entry(
         model_type: model.model_type,
         model_kind: model.model_kind,
         mode_of: speed_twins::decode(provider_id, model_id, entry),
+        named_only: variant_marks::decode(provider_id, model_id, entry),
     };
     Ok(DecodedModelEntry {
         fact,

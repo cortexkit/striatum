@@ -771,6 +771,7 @@ pub(super) fn catalog_fact(
         model_type: None,
         model_kind: None,
         mode_of: None,
+        named_only: false,
     }
 }
 
@@ -863,29 +864,22 @@ pub(super) fn publish_runner_serves(
     list: &Value,
 ) {
     let mut answer = json!({"capabilities": ["serves"], "serves": list});
-    for (capability, payload) in [
-        (
-            "service_tier",
-            credentials
-                .runner_service_tiers
-                .get(module)
-                .map(|tiers| ("service_tiers", json!(tiers))),
-        ),
-        (
-            "routed_accounts",
-            credentials
-                .runner_routed_accounts
-                .get(module)
-                .map(|methods| ("routed_accounts", json!(methods))),
-        ),
-    ] {
-        if let Some((member, payload)) = payload {
-            answer["capabilities"]
-                .as_array_mut()
-                .unwrap()
-                .push(json!(capability));
-            answer[member] = payload;
+    if let Some(tiers) = credentials.runner_service_tiers.get(module) {
+        answer["capabilities"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!("service_tier"));
+        answer["service_tiers"] = json!(tiers.legacy);
+        if let Some(providers) = &tiers.by_provider {
+            answer["service_tiers_by_provider"] = json!(providers);
         }
+    }
+    if let Some(methods) = credentials.runner_routed_accounts.get(module) {
+        answer["capabilities"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!("routed_accounts"));
+        answer["routed_accounts"] = json!(methods);
     }
     assert!(super::runners::DescribeCache::default().reply(
         module,
@@ -2146,6 +2140,18 @@ impl RoutingSubject for KitSubject {
     }
 
     async fn route(&self, stamp: &RouteStamp) -> Result<KitRoute, String> {
+        // The kit names Agent Coordination directly. Its route stamp has no
+        // claim field, so supply the daemon's own-connection stamp at bind.
+        if stamp.principal == "reserved:prefrontal"
+            && stamp.scope.is_none()
+            && stamp.project_id.is_none()
+        {
+            let harness = self.harness();
+            return Ok(KitRoute {
+                route: super::pool_block_tests::bound(&harness, "own", false).await,
+                profiles: harness.selection_profiles.clone(),
+            });
+        }
         if stamp.principal == "reserved:prefrontal-core" {
             // The routing conformance suite sends pin_origin checks from
             // reserved:prefrontal-core instead of its usual example-consumer.
@@ -2393,6 +2399,9 @@ async fn routing_v1_conformance_kit_matches_served_checks() {
         "continue_account_decision_chain",
         "account_head_turn_runner",
         "account_head_turn_non_runner",
+        "pool_block_empty_roster_no_proof",
+        "pool_block_invalid_params_refused",
+        "pool_block_unbound_callers_refused",
         "fork_of_parent_account",
         "fork_of_blocked_parent",
         "fork_of_unknown_retry",

@@ -210,6 +210,7 @@ fn apply_levels(schema: &mut Value, defs: &mut Map<String, Value>) {
         ("catalog", "expert"),
         ("overqualification", "expert"),
         ("demand_exponent", "expert"),
+        ("quality_at_100", "advanced"),
         ("min_best_effort_adequacy", "expert"),
         ("consecutive_terminal_failure_threshold", "expert"),
         ("pin_origin_callers", "expert"),
@@ -262,6 +263,7 @@ fn apply_fleet_settings(schema: &mut Value) {
         "overqualification",
         "panels",
         "providers",
+        "quality_at_100",
         "quota_model_pools",
         "subscription_multipliers",
     ] {
@@ -588,9 +590,10 @@ fn item_description(owner: &str, field: &str) -> &'static str {
             "Minimum remaining quota for one pool or window."
         }
         ("ProviderPolicy", "models") => "One model this provider may serve.",
-        ("ProviderPolicy" | "ModelFactOverride", "only_for" | "not_for" | "pin_only_for") => {
-            "One consumer name, including its dotted subgroups."
-        }
+        (
+            "ProviderPolicy" | "ModelFactOverride",
+            "only_for" | "not_for" | "pin_only_for" | "automatic_for",
+        ) => "One consumer name, including its dotted subgroups.",
         ("ConsumerPolicy", "ladder") => "Choose a model and optionally set its reasoning effort.",
         ("RunnerPolicy", "routes") => {
             "One route or group of routes, as provider, provider/model, or provider/model/variant."

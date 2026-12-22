@@ -105,6 +105,7 @@ pub(super) fn fact(provider: &str, model: &str) -> ModelFact {
         model_type: None,
         model_kind: None,
         mode_of: None,
+        named_only: false,
     }
 }
 
@@ -3063,6 +3064,7 @@ fn fusiform_precedence_updates_unscored_facts_and_preserves_same_field_overrides
         model_type: None,
         model_kind: None,
         mode_of: None,
+        named_only: false,
         lineage: None,
     };
     store
@@ -3176,6 +3178,7 @@ fn fusiform_catalog_keys_on_provider_and_model_never_bare_model_id() {
         model_type: None,
         model_kind: None,
         mode_of: None,
+        named_only: false,
         lineage: None,
     };
     store
@@ -3200,6 +3203,72 @@ fn fusiform_catalog_keys_on_provider_and_model_never_bare_model_id() {
     assert_eq!(rows[0].fact.supports_vision, Some(true));
     assert_eq!(rows[1].fact.provider_id, "openai");
     assert_eq!(rows[1].fact.supports_vision, Some(false));
+}
+
+#[test]
+fn catalog_service_level_twins_survive_store_reopen() {
+    use striatum_core::model_facts::{SpeedTwin, SpeedTwinMode};
+
+    let rig = Rig::new("catalog-service-level-twins");
+    let base = FusiformFactUpdate {
+        provider_id: "fixture-provider".into(),
+        model_id: "nested/models/base".into(),
+        present: true,
+        auth_methods: None,
+        login_methods_documented: false,
+        context_window: None,
+        max_output_tokens: None,
+        cost_tier: None,
+        cost_per_mtok_out: None,
+        input_rate: None,
+        cache_read_rate: None,
+        cache_write_rate: None,
+        reasoning_rate: None,
+        supports_vision: None,
+        supports_tool_use: None,
+        reasoning_efforts: None,
+        catalog_efforts: None,
+        canonical_id: None,
+        upstream_status: None,
+        model_type: None,
+        model_kind: None,
+        mode_of: None,
+        named_only: false,
+        lineage: None,
+    };
+    let modes = ["priority", "flex", "spot"];
+    let updates: Vec<_> = std::iter::once(base.clone())
+        .chain(modes.map(|mode| FusiformFactUpdate {
+            model_id: format!("nested/routers/base-{mode}"),
+            mode_of: Some(SpeedTwin {
+                mode: SpeedTwinMode::parse(mode).expect("catalog twin mode"),
+                model_id: base.model_id.clone(),
+            }),
+            ..base.clone()
+        }))
+        .collect();
+    rig.open()
+        .apply_fusiform_catalog_for_providers(
+            &updates,
+            FusiformCatalogCursor {
+                catalog_version: 1,
+                resolved_at_ms: 100,
+            },
+            &[base.provider_id.clone()].into(),
+        )
+        .unwrap();
+
+    let rows = rig.open().get_catalog_facts().unwrap();
+    for mode in modes {
+        let model = format!("nested/routers/base-{mode}");
+        let twin = rows
+            .iter()
+            .find(|row| row.fact.provider_id == base.provider_id && row.fact.model_id == model)
+            .and_then(|row| row.fact.mode_of.as_ref())
+            .expect("stored service-level twin");
+        assert_eq!(twin.model_id, base.model_id);
+        assert_eq!(twin.mode.as_str(), mode);
+    }
 }
 
 #[test]
@@ -3234,6 +3303,7 @@ fn fusiform_first_sight_rows_are_minted_only_under_operator_known_providers() {
         model_type: None,
         model_kind: None,
         mode_of: None,
+        named_only: false,
         lineage: None,
     };
     store
@@ -3303,6 +3373,7 @@ fn withdrawn_model_leaves_the_routable_set_and_is_never_minted_on_first_sight() 
         model_type: None,
         model_kind: None,
         mode_of: None,
+        named_only: false,
         lineage: None,
     };
     let routable_before = store.get_facts().unwrap().len();
@@ -3391,6 +3462,7 @@ fn fusiform_apply_treats_a_pair_minted_earlier_in_the_batch_as_stored() {
         model_type: None,
         model_kind: None,
         mode_of: None,
+        named_only: false,
         lineage: None,
     };
     let before = store.get_catalog_facts().unwrap().len();
@@ -4324,6 +4396,7 @@ fn complete_catalog_sync_stamps_missing_rows_and_prunes_unpicked_absence() {
         model_type: None,
         model_kind: None,
         mode_of: None,
+        named_only: false,
         lineage: None,
     };
     store
@@ -4540,6 +4613,7 @@ fn new_routes_inherit_the_provider_wall_cause_through_the_insert_trigger() {
                 model_type: None,
                 model_kind: None,
                 mode_of: None,
+                named_only: false,
                 lineage: None,
             }],
             FusiformCatalogCursor {
@@ -4605,6 +4679,7 @@ fn migration_83_preserves_unknown_classification_and_catalog_refreshes_all_varia
         model_type: model_type.map(str::to_owned),
         model_kind: model_kind.map(str::to_owned),
         mode_of: None,
+        named_only: false,
     };
     let cursor = FusiformCatalogCursor {
         catalog_version: 1,

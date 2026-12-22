@@ -452,7 +452,7 @@ async fn select_with_tier_fallback(
     inputs: &mut SelectionInputs,
     evaluation: Option<&Evaluation<'_>>,
 ) -> Result<Value, Refusal> {
-    use cortexkit_role_routing::service_tier::ServiceTier;
+    use cortexkit_role_routing::service_tier::{fallback, ServiceTier};
     let mut trace = TierTrace {
         project_settings,
         ..Default::default()
@@ -490,7 +490,9 @@ async fn select_with_tier_fallback(
             .decision_service_tier(&previous.decision_id)
             .map_err(store_refusal)?
         {
-            if let Some(tier) = ServiceTier::parse(&tier).filter(|tier| *tier <= requested) {
+            if let Some(tier) = ServiceTier::parse(&tier)
+                .filter(|tier| fallback(requested).any(|level| level == *tier))
+            {
                 let credential = deps
                     .store
                     .decision_provider_identity(&previous.decision_id)
@@ -521,12 +523,7 @@ async fn select_with_tier_fallback(
         }
     }
     let mut last = None;
-    for tier in ServiceTier::ALL
-        .iter()
-        .rev()
-        .copied()
-        .filter(|tier| *tier <= requested)
-    {
+    for tier in fallback(requested) {
         match select_at_tier(
             params,
             caller,
@@ -1797,6 +1794,8 @@ async fn select_at_tier_attempt(
     let mut exclude: Vec<String> = request.exclude.clone().unwrap_or_default();
     exclude.extend(request.exclude_providers.clone().unwrap_or_default());
     let consumer_exclude = operator_config.consumer_exclusions(&consumer);
+    let consumer_routing_policy = operator_config.routing_policy_for(&consumer);
+    let operator_exclude = &consumer_routing_policy.input.exclude;
     let slots = request.concurrency_slots.as_ref().map(|slots| {
         ConcurrencySlots::new(slots.iter().map(|slot| ConcurrencySlotState {
             key: slot.key.clone(),
@@ -1809,7 +1808,7 @@ async fn select_at_tier_attempt(
         use striatum_core::provider_model_spec::{ExclusionPolicy, ExclusionSpecs};
 
         let exclusions = ExclusionSpecs::parse(ExclusionPolicy {
-            operator: &operator_policy.exclude,
+            operator: operator_exclude,
             caller: &exclude,
         })
         .with_operator_group(&consumer_exclude);
@@ -1830,6 +1829,7 @@ async fn select_at_tier_attempt(
                 !fact.decommissioned
                     && !fact.is_deprecated_upstream()
                     && fact.mode_of.is_none()
+                    && !fact.named_only
                     && !exclusions.excludes(&key)
                     && !rejections.contains_key(&key)
                     && operator_config.route_allowed(&consumer, &key, false)
@@ -1933,6 +1933,10 @@ async fn select_at_tier_attempt(
         use_concurrency: &use_concurrency,
         eligible_routes: request.eligible_routes.as_deref(),
         classifier_order,
+        operator_ladder: consumer_policy
+            .ladder
+            .as_deref()
+            .filter(|_| consumer_policy.operator_ladder()),
         prefer_prompt_cache: request.prefer_prompt_cache.unwrap_or(false),
         consumer: &consumer,
         priced_per_token,
@@ -1943,7 +1947,7 @@ async fn select_at_tier_attempt(
         facts: &facts,
         snapshot: &snapshot,
         exclude: &exclude,
-        operator_exclude: &operator_policy.exclude,
+        operator_exclude,
         consumer_exclude: &consumer_exclude,
         subscription_keys: &subscription_keys,
         key_plan_covered: &key_plan_covered,
@@ -2480,6 +2484,8 @@ struct Selection<'a> {
     use_concurrency: &'a std::cell::Cell<bool>,
     eligible_routes: Option<&'a [RouteRef]>,
     classifier_order: Option<super::classifier::RankedRoutes>,
+    /// The ladder a person wrote in the settings, never one a module declared.
+    operator_ladder: Option<&'a [String]>,
     prefer_prompt_cache: bool,
     hold_ok: bool,
     hold_wait_max_s: Option<u64>,
@@ -2779,7 +2785,7 @@ impl<'a> Selection<'a> {
                 (error.earliest_reset, error.earliest_reset_route) =
                     striatum_core::model_router::earliest_admissible_recovery(
                         &input,
-                        &self.pass().routing_config(),
+                        &self.attempt_config(pinned, recovery_key),
                         self.consumer_exclude,
                         &rejections,
                         &resets,
@@ -2823,7 +2829,7 @@ impl<'a> Selection<'a> {
         let mut snapshot = self.scoring_snapshot(pinned);
         let keep_free_exempt =
             pinned && recovery_key.is_some_and(|key| exempt_pinned_keep_free(&mut snapshot, key));
-        let mut input = self.pass().input_with_policy(&allowed, snapshot, pinned);
+        let mut input = self.attempt_input(&allowed, snapshot, pinned, recovery_key);
         select_policy::apply_explicit_variant(&mut input, explicit_variant);
         (input, keep_free_exempt)
     }
@@ -2935,8 +2941,7 @@ impl<'a> Selection<'a> {
             }
         }
         let mut recovery_input =
-            self.pass()
-                .input_with_policy(&recovery_available, recovery_snapshot, pinned);
+            self.attempt_input(&recovery_available, recovery_snapshot, pinned, recovery_key);
         select_policy::apply_explicit_variant(&mut recovery_input, explicit_variant);
         let variants = self.catalog_scoring(
             &mut recovery_input,
@@ -2992,7 +2997,7 @@ impl<'a> Selection<'a> {
         input.providers_without_cache_write_reports = silent_providers;
         striatum_core::model_router::evaluate_model_route_with_concurrency(
             input,
-            &self.pass().routing_config(),
+            &self.attempt_config(pinned, pinned_route),
             self.slots,
             consumer_exclude,
             &rejections,
@@ -3154,6 +3159,48 @@ impl<'a> Selection<'a> {
             operator_config: self.sources.operator_config,
             policy_memo: self.policy_memo,
         }
+    }
+
+    /// Whether a person chose this attempt's model by name: a pin, or an entry
+    /// of the ladder in their settings. Classifier attempts never set `pinned`,
+    /// so their ladder is checked here.
+    fn names_model(&self, pinned: bool, route: Option<&str>) -> bool {
+        pinned
+            || (self.classifier_order.is_some()
+                && self
+                    .operator_ladder
+                    .zip(route)
+                    .is_some_and(|(ladder, route)| ladder.iter().any(|entry| entry == route)))
+    }
+
+    fn attempt_config(&self, pinned: bool, route: Option<&str>) -> RoutingConfig {
+        RoutingConfig {
+            admit_named_only: self.names_model(pinned, route),
+            ..self.pass().routing_config()
+        }
+    }
+
+    /// The input for scoring one attempt. When the attempt names a model, the
+    /// other catalog-marked variants leave it: naming one admits no other, and
+    /// none may raise the quality bar.
+    fn attempt_input(
+        &self,
+        available: &HashSet<String>,
+        snapshot: ModelRouteStateSnapshot,
+        pinned: bool,
+        route: Option<&str>,
+    ) -> striatum_core::SelectModelRouteInput<'static> {
+        let mut input = self.pass().input_with_policy(available, snapshot, pinned);
+        if self.names_model(pinned, route) {
+            input.facts.retain(|fact| {
+                !fact.named_only
+                    || route.is_none_or(|named| {
+                        let route = fact_to_route(fact);
+                        route.capacity_key == named || route.route_key == named
+                    })
+            });
+        }
+        input
     }
 
     /// A named model, through the same pin admission a work run's `model=`
@@ -3460,7 +3507,7 @@ impl<'a> Selection<'a> {
         let account_resets = HashMap::from([(pin_key.into(), reset as f64)]);
         let (reset, _) = striatum_core::model_router::earliest_admissible_recovery(
             &input,
-            &self.pass().routing_config(),
+            &self.attempt_config(true, None),
             &[],
             self.rejections,
             &account_resets,
@@ -4439,6 +4486,7 @@ mod tests {
     fn known_recoveries_time_quota_and_quality_refusals() {
         let refusal = |reason, reset| NoRouteError {
             adequate_blockers: Default::default(),
+            quality_scale: None,
             candidates: Vec::new(),
             reason,
             message: "m".into(),
@@ -4487,6 +4535,7 @@ mod tests {
             earliest_reset: None,
             earliest_reset_route: None,
             adequate_blockers: Default::default(),
+            quality_scale: None,
         };
         error
             .rejected

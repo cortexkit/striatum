@@ -26,13 +26,13 @@ use striatum_core::accounts::evidence::{
     ExhaustionObservation, FrameOrigin, ObservationKind, ResetSource, WindowEvidence,
 };
 use striatum_core::accounts::{
-    block_end, grown_recovery_set, recovery_set_from, validate_pool_name, AccountRef,
-    AccountRequest, AccountStrategy, AccountView, AdmissionDemand, AdmissionState, AffinityOutcome,
-    AllocatorPolicy, AllocatorState, ApplicableWindow, CallerKind, CandidateRef,
+    block_end, grown_recovery_set, is_month_window, recovery_set_from, validate_pool_name,
+    AccountRef, AccountRequest, AccountStrategy, AccountView, AdmissionDemand, AdmissionState,
+    AffinityOutcome, AllocatorPolicy, AllocatorState, ApplicableWindow, CallerKind, CandidateRef,
     ConfirmationSource, ConversationAffinity, ConversationKeySource, CredentialRecord, Decision,
     EpochMs, Fence, GeneralWindow, ModelFamily, ModelReach, ObservationSource, Outcome,
     PoolWindowReading, PrincipalExclusion, QuotaReading, QuotaWindow, RefusalCode, ResetTime,
-    Roster, RunnerCandidates, ScopedList, ScopedWindow, StaleDisclosure,
+    Roster, RunnerCandidates, ScopedList, ScopedWindow, StaleDisclosure, MONTH_WINDOW_MINUTES,
 };
 use striatum_core::quota::RateWindow;
 use striatum_core::{RouteStateResult, RouteStateStoreError};
@@ -439,6 +439,7 @@ mod dry_run;
 pub(crate) use dry_run::Sweep;
 
 pub(crate) mod class_context;
+pub(crate) mod pool_block;
 use class_context::*;
 pub(crate) mod roster;
 use roster::*;

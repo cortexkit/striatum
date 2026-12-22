@@ -7,6 +7,7 @@ pub(super) fn runner_window(window: &str) -> Option<&'static str> {
     match window {
         "five_hour" => Some("five_hour"),
         "seven_day" => Some("seven_day"),
+        "monthly" => Some("monthly"),
         "credit" => Some("credit"),
         _ => None,
     }
@@ -62,10 +63,7 @@ pub(crate) fn attach(refusal: Refusal, window: Option<&str>) -> Refusal {
 }
 
 pub(super) fn detail_window(detail: &Value) -> Option<&'static str> {
-    match detail.get("limit_window")?.as_str()? {
-        "monthly" => Some("monthly"),
-        window => runner_window(window),
-    }
+    runner_window(detail.get("limit_window")?.as_str()?)
 }
 
 pub(super) fn origin_window(origin: &striatum_store::FenceRecheck) -> Option<&'static str> {

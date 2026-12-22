@@ -42,6 +42,9 @@ pub(crate) mod describe;
 pub(crate) mod effort_preview;
 #[cfg(test)]
 mod ladder_choices_tests;
+mod pool_block;
+#[cfg(test)]
+mod pool_block_tests;
 #[cfg(test)]
 pub(crate) use describe::inherit_capabilities;
 mod engines;
@@ -69,6 +72,8 @@ pub(crate) mod runners;
 #[cfg(test)]
 mod search_tests;
 mod select;
+#[cfg(test)]
+mod service_level_samples_tests;
 #[cfg(test)]
 mod service_tier_tests;
 #[cfg(test)]
@@ -133,6 +138,8 @@ mod limit_window_tests;
 #[cfg(test)]
 mod metered_tests;
 #[cfg(test)]
+mod named_only_tests;
+#[cfg(test)]
 mod order_tests;
 #[cfg(test)]
 mod profile_tests;
@@ -178,6 +185,7 @@ pub(crate) const PROVIDES: &str = cortexkit_role_routing::PROVIDES;
 /// Operations exclusive to `routing/v1`; shared names are registered with
 /// the older operations in the module manifest.
 pub(crate) const V1_ONLY_OPS: &[&str] = &[
+    ops::ROUTE_POOL_BLOCK,
     ops::ROLE_DESCRIBE,
     ops::ROUTE_SELECT_ENGINE,
     ops::ROUTE_ENGINE_REPORT,
@@ -316,6 +324,10 @@ impl Caller {
     }
 
     pub(crate) fn binding_is_current(&self) -> bool {
+        self.current_binding_matches(false)
+    }
+
+    fn current_binding_matches(&self, require_own: bool) -> bool {
         self.binding.is_some_and(|(channel, epoch)| {
             // A missing route and a real unattested caller share a principal
             // label, so require a stored binding with the matching epoch.
@@ -323,8 +335,10 @@ impl Caller {
                 .lock()
                 .ok()
                 .is_some_and(|principals| {
-                    principals.get(&channel).is_some_and(|(bound, principal)| {
-                        *bound == epoch && principal == &self.principal
+                    principals.get(&channel).is_some_and(|bound| {
+                        bound.epoch == epoch
+                            && bound.label == self.principal
+                            && (!require_own || bound.own)
                     })
                 })
                 && crate::route_scope_authority(channel, epoch) == self.scope_authority
@@ -466,7 +480,13 @@ pub(crate) async fn serve_request(
                 };
                 #[cfg(test)]
                 let before = probe.as_ref().map(|_| deps.store.stage_timing());
-                let reply = answer(&method, &params, &caller, deps).await;
+                // The pool check must reject repeated keys before a JSON map
+                // can silently replace one model or provider with another.
+                let reply = if method == ops::ROUTE_POOL_BLOCK {
+                    pool_block::read(&frame.body, &caller, deps)
+                } else {
+                    answer(&method, &params, &caller, deps).await
+                };
                 #[cfg(test)]
                 if let (Some((injected, expected)), Some(before)) = (probe, before) {
                     // Account handlers are synchronous. These store-wide deltas
@@ -583,7 +603,7 @@ pub(crate) fn record_call(
     store: &striatum_store::SqliteRouteStateStore,
 ) -> Result<(), ModuleError> {
     if let Some(method) = request.get("method").and_then(Value::as_str) {
-        if method == crate::ROUTE_WHAT_IF_OP {
+        if matches!(method, crate::ROUTE_WHAT_IF_OP | ops::ROUTE_POOL_BLOCK) {
             return Ok(());
         }
         let params = request.get("params").unwrap_or(&Value::Null);

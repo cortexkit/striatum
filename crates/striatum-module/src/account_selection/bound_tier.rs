@@ -72,37 +72,36 @@ impl BoundTier {
                         .iter()
                         .find(|row| row.id == id)
                     {
-                        if !crate::service_tiers::model_offers_for_credential(
+                        let covered = classes.subscription_covers(fact, &id);
+                        match crate::service_tiers::level_charge(
                             credentials,
                             fact,
                             row,
-                            level,
-                            classes.now_ms.max(0) as u64,
-                        ) {
-                            Some("model_tier_unavailable")
-                        } else if crate::service_tiers::plan_rate(
-                            &credentials.plan_prices,
-                            row,
-                            (provider, &fact.model_id),
+                            covered,
                             level,
                             false,
                             classes.now_ms.max(0) as u64,
-                        )
-                        .is_none()
-                        {
-                            Some("plan_tier_unavailable")
-                        } else if !registry.get(&runner).is_some_and(|runner| {
-                            crate::service_tiers::runner_supports(
-                                credentials,
-                                runner,
-                                fact,
-                                row,
-                                level,
-                            )
-                        }) {
-                            Some("runner_tier_unavailable")
-                        } else {
-                            None
+                        ) {
+                            Err(crate::service_tiers::LevelGap::Model) => {
+                                Some("model_tier_unavailable")
+                            }
+                            Err(crate::service_tiers::LevelGap::Plan) => {
+                                Some("plan_tier_unavailable")
+                            }
+                            Ok(_)
+                                if !registry.get(&runner).is_some_and(|runner| {
+                                    crate::service_tiers::runner_supports(
+                                        credentials,
+                                        runner,
+                                        fact,
+                                        row,
+                                        level,
+                                    )
+                                }) =>
+                            {
+                                Some("runner_tier_unavailable")
+                            }
+                            Ok(_) => None,
                         }
                     } else {
                         Some("credential_not_listed")

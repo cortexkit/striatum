@@ -285,7 +285,7 @@ pub struct CredentialData {
         BTreeMap<String, crate::routing_v1::runners::enrollment::Identity>,
     pub(crate) runner_catalog_wake: Arc<tokio::sync::Notify>,
     pub(crate) runner_service_tiers:
-        BTreeMap<String, cortexkit_role_llm_runner::service_tier::ServiceTiers>,
+        BTreeMap<String, crate::routing_v1::runners::RunnerServiceTiers>,
     pub(crate) runner_routed_accounts: BTreeMap<String, Vec<String>>,
     pub(crate) runner_serves: BTreeMap<String, crate::routing_v1::runners::RunnerServes>,
     pub(crate) runner_describe_connected: BTreeSet<String>,
@@ -687,6 +687,33 @@ impl CredentialData {
                 &self.priced_targets,
                 &key,
             ))
+    }
+
+    /// The catalog's rates for one service level of `fact` on `auth_method`,
+    /// keyed without the level suffix. They are read under the same catalog
+    /// key [`Self::price_for_method`] prices Standard by, so an aliased
+    /// provider reads its target provider's published levels.
+    pub(crate) fn level_rates(
+        &self,
+        fact: &ModelFact,
+        auth_method: Option<&str>,
+        tier: &str,
+    ) -> BTreeMap<String, striatum_core::BillingRate> {
+        self.billing_catalog
+            .mode_rates(&self.catalog_route_key(fact), auth_method, tier)
+    }
+
+    /// The catalog key (`provider/model`) whose rates price `fact`'s route.
+    pub(crate) fn catalog_route_key(&self, fact: &ModelFact) -> String {
+        let key = format!("{}/{}", fact.provider_id, fact.model_id);
+        striatum_core::score_alias::catalog_key(&self.priced_targets, &key)
+    }
+
+    /// The catalog provider whose rows `provider` borrows, when it has none of
+    /// its own. Such a provider's logins bill their own metered rates and are
+    /// never plan-covered through the borrowed rows.
+    pub(crate) fn catalog_target(&self, provider: &str) -> Option<&str> {
+        striatum_core::score_alias::alias_target(&self.priced_targets, provider)
     }
 
     /// The vault listing of one credential, reduced to the fields that could

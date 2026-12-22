@@ -40,11 +40,11 @@ pub use pools::{
     AllowedAccountClass, BlockEnd, PoolKey, PoolScope, PoolWindowReading, POOL_NAME_MAX_LEN,
 };
 pub use types::{
-    AccountRef, AccountRequest, AccountView, AdmissionDemand, AdmissionState, AllocatorPolicy,
-    AllocatorState, CallerKind, CandidateRef, ConfirmationSource, ConversationAffinity,
-    ConversationKeySource, CredentialRecord, EpochMs, Fence, FenceScope, GeneralWindow,
-    ModelFamily, ModelReach, ObservationSource, OperatorOverride, PrincipalExclusion, QuotaReading,
-    QuotaWindow, ResetTime, Roster, RunnerCandidates, ScopeIdMapping, ScopedList, ScopedWindow,
-    StaleDisclosure,
+    is_month_window, AccountRef, AccountRequest, AccountView, AdmissionDemand, AdmissionState,
+    AllocatorPolicy, AllocatorState, CallerKind, CandidateRef, ConfirmationSource,
+    ConversationAffinity, ConversationKeySource, CredentialRecord, EpochMs, Fence, FenceScope,
+    GeneralWindow, ModelFamily, ModelReach, ObservationSource, OperatorOverride,
+    PrincipalExclusion, QuotaReading, QuotaWindow, ResetTime, Roster, RunnerCandidates,
+    ScopeIdMapping, ScopedList, ScopedWindow, StaleDisclosure, MONTH_WINDOW_MINUTES,
 };
 pub use unmetered::{UnmeteredCharge, UnmeteredPoolReading};

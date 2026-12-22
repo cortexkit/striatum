@@ -766,7 +766,7 @@ fn broca_head_selection_v2_routing_tier_discovery() {
         for reply in [&raw, &raw["result"]] {
             let tiers = super::runners::service_tiers_from_describe(reply)
                 .expect("served role.describe must retain service-tier discovery");
-            assert_eq!(serde_json::to_value(tiers).unwrap(), expected);
+            assert_eq!(serde_json::to_value(tiers.legacy).unwrap(), expected);
         }
     }
 }

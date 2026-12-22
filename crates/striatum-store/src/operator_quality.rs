@@ -629,7 +629,7 @@ mod tests {
         let adequacy = striatum_core::score_adequacy(
             &graded,
             &striatum_core::ModelRequirements { iq: 10.0, eq: 0.0 },
-            striatum_core::TopRoutableScores {
+            striatum_core::routing_config::QualityScale {
                 elo: 2000.0,
                 eq: 2000.0,
             },

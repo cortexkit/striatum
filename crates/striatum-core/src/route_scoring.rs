@@ -1,14 +1,15 @@
 //! Quality adequacy scoring for open Elo facts.
 //!
 //! Caller demand remains 0..100. Each quality axis is mapped to an absolute bar
-//! against the strongest statically routable fact for the request, then scored as
-//! a capped score-to-bar ratio. Exceeding a bar gives no bonus.
+//! on the request's quality scale (the strongest statically routable fact, unless
+//! the operator fixed the score that demand 100 stands for), then scored as a
+//! capped score-to-bar ratio. Exceeding a bar gives no bonus.
 
 use std::collections::BTreeMap;
 
 use crate::model_facts::{Confidence, ModelFact, ModelMetric, ModelRequirements};
 use crate::routing_config::{
-    demand_bar, fit_ratio, RoutingConfig, TopRoutableScores, ADEQUACY_FLOOR,
+    demand_bar, fit_ratio, QualityScale, RoutingConfig, ADEQUACY_FLOOR,
     UNKNOWN_FACT_CONFIDENCE_PENALTY,
 };
 
@@ -54,10 +55,10 @@ impl AdequacyScore {
 pub fn score_adequacy(
     fact: &ModelFact,
     requirements: &ModelRequirements,
-    top_routable: TopRoutableScores,
+    scale: QualityScale,
     config: &RoutingConfig,
 ) -> AdequacyScore {
-    measure_adequacy(fact, requirements, top_routable, config, true)
+    measure_adequacy(fact, requirements, scale, config, true)
 }
 
 /// [`score_adequacy`], leaving `explanation` empty unless `explain` is set. A
@@ -66,7 +67,7 @@ pub fn score_adequacy(
 pub(crate) fn measure_adequacy(
     fact: &ModelFact,
     requirements: &ModelRequirements,
-    top_routable: TopRoutableScores,
+    scale: QualityScale,
     config: &RoutingConfig,
     explain: bool,
 ) -> AdequacyScore {
@@ -81,12 +82,12 @@ pub(crate) fn measure_adequacy(
             continue;
         }
         let fact_score = fact.scores.get(metric);
-        let top_score = match metric {
-            ModelMetric::Elo => top_routable.elo,
-            ModelMetric::Eq => top_routable.eq,
+        let score_at_100 = match metric {
+            ModelMetric::Elo => scale.elo,
+            ModelMetric::Eq => scale.eq,
             ModelMetric::Speed => unreachable!("speed is not a quality gate"),
         };
-        let target = demand_bar(top_score, requirement, config.demand_exponent);
+        let target = demand_bar(score_at_100, requirement, config.demand_exponent);
         let fit = fit_ratio(fact_score, target);
         numerator += fit * requirement;
         denominator += requirement;

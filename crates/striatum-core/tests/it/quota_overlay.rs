@@ -59,6 +59,7 @@ fn fact(provider: &str, model: &str, cost: f64) -> ModelFact {
         model_type: None,
         model_kind: None,
         mode_of: None,
+        named_only: false,
     }
 }
 

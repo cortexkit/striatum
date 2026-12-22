@@ -947,6 +947,25 @@ async fn pin_only_distinguishes_pins_from_automatic_head_routes() {
 }
 
 #[tokio::test]
+async fn pin_only_follows_automatic_for_when_it_names_heads() {
+    let (harness, _) = fixture();
+    // The key-backed model is pin-only by the built-in rule, the other by its
+    // own setting. A list for another consumer changes neither.
+    for (names, pin_only) in [(json!(["mason"]), true), (json!(["head"]), false)] {
+        harness.edit_config(|config| {
+            config["models"]["openai/pinned"] = json!({"pin_only":true, "automatic_for":names});
+            config["models"]["xai/metered"] = json!({"automatic_for":names});
+        });
+        let reply = query(&harness, RUNNER).await;
+        assert_eq!(ids(&reply), ["openai/a-head", "openai/pinned"]);
+        assert_eq!(reply["models"][1]["pin_only"], pin_only, "{reply}");
+        let reply = query(&harness, API_KEY_RUNNER).await;
+        assert_eq!(ids(&reply), ["xai/metered"]);
+        assert_eq!(reply["models"][0]["pin_only"], pin_only, "{reply}");
+    }
+}
+
+#[tokio::test]
 async fn pin_only_uses_automatic_variants_reachable_on_the_runner() {
     let (harness, _) = fixture();
     harness.edit_config(|config| {

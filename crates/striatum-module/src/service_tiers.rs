@@ -3,7 +3,9 @@
 use std::sync::{Mutex, OnceLock};
 
 use cortexkit_claustrum_client::ListedCredential;
+use cortexkit_role_routing::service_tier::ServiceTier;
 use serde_json::Value;
+use striatum_core::billing::BillingPlane;
 use striatum_core::{BillingRate, ModelFact};
 
 use crate::broca_credentials::BrocaCredentials;
@@ -200,7 +202,12 @@ pub(crate) fn runner_supports(
     credentials
         .runner_service_tiers
         .get(&runner.policy.module)
-        .and_then(|map| map.get(wire))
+        .and_then(|tiers| match &tiers.by_provider {
+            // A gateway can borrow catalog prices and a wire family, but not
+            // the runner's permission for the catalog provider.
+            Some(providers) => providers.get(&fact.provider_id)?.get(wire),
+            None => tiers.legacy.get(wire),
+        })
         .is_some_and(|support| support.levels.iter().any(|level| level.as_str() == tier))
 }
 
@@ -250,10 +257,139 @@ fn model_offers_for_method(
 ) -> bool {
     tier == "standard"
         || credentials.billing_catalog.offers_tier(
-            &format!("{}/{}", fact.provider_id, fact.model_id),
+            &credentials.catalog_route_key(fact),
             auth_method,
             tier,
         )
+}
+
+/// A pay-per-token login can use a level only when the catalog publishes both
+/// its input and output rate for that level on the login's method. A partial
+/// quote is not a price: Standard never fills the missing dimension.
+fn metered_level_published(
+    credentials: &BrocaCredentials,
+    fact: &ModelFact,
+    row: &ListedCredential,
+    tier: &str,
+) -> bool {
+    let Some(method) = row.auth_method.as_deref() else {
+        return false;
+    };
+    let level = BillingPlane {
+        provider_id: fact.provider_id.clone(),
+        auth_method: method.into(),
+        kind: "service level".into(),
+        selection_reason: "service level price check".into(),
+        rates: credentials.level_rates(fact, Some(method), tier),
+    };
+    level.rate("rate.input").is_some() && level.rate("rate.output").is_some()
+}
+
+/// How one account pays for a service level.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum LevelCharge {
+    /// A plan-covered account draws its included allowance at this multiple
+    /// of Standard.
+    Plan(f64),
+    /// A pay-per-token account pays the catalog's published rates for the level.
+    Metered,
+}
+
+impl LevelCharge {
+    /// The multiple of the route's Standard draw used to compare accounts.
+    /// Pay-per-token accounts on one route share the level's published rates.
+    pub(crate) fn draw(self) -> f64 {
+        match self {
+            Self::Plan(rate) => rate,
+            Self::Metered => 1.0,
+        }
+    }
+}
+
+/// Which check keeps an account off a service level.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LevelGap {
+    /// The model does not offer the level to this login.
+    Model,
+    /// The login's plan has no established rate for the level.
+    Plan,
+}
+
+/// Whether the model offers `tier` to `row`. `covered` is the account's plan
+/// coverage as `crate::plan_coverage` classes it: a plan-covered login needs
+/// the level offered on its plane or plan, while a pay-per-token login needs
+/// the level's published input and output rates.
+pub(crate) fn level_offered(
+    credentials: &BrocaCredentials,
+    fact: &ModelFact,
+    row: &ListedCredential,
+    covered: bool,
+    tier: &str,
+    now_ms: u64,
+) -> bool {
+    if tier == "standard" {
+        true
+    } else if covered {
+        model_offers_for_credential(credentials, fact, row, tier, now_ms)
+    } else {
+        metered_level_published(credentials, fact, row, tier)
+    }
+}
+
+/// What `row` pays for `tier`, or `None` when no price is established. A
+/// plan-covered login is priced by its plan, never by API list rates; a
+/// pay-per-token login needs no plan, only the level's published rates.
+pub(crate) fn level_price(
+    credentials: &BrocaCredentials,
+    fact: &ModelFact,
+    row: &ListedCredential,
+    covered: bool,
+    tier: &str,
+    credits: bool,
+    now_ms: u64,
+) -> Option<LevelCharge> {
+    if !covered {
+        return (tier == "standard" || metered_level_published(credentials, fact, row, tier))
+            .then_some(LevelCharge::Metered);
+    }
+    plan_rate(
+        &credentials.plan_prices,
+        row,
+        (&fact.provider_id, &fact.model_id),
+        tier,
+        credits,
+        now_ms,
+    )
+    .map(LevelCharge::Plan)
+}
+
+/// The shared eligibility rule for one account and level, apart from the
+/// runner's permission ([`runner_supports`]): the model must offer the level
+/// and the account must have an established price for it.
+pub(crate) fn level_charge(
+    credentials: &BrocaCredentials,
+    fact: &ModelFact,
+    row: &ListedCredential,
+    covered: bool,
+    tier: &str,
+    credits: bool,
+    now_ms: u64,
+) -> Result<LevelCharge, LevelGap> {
+    if !level_offered(credentials, fact, row, covered, tier, now_ms) {
+        return Err(LevelGap::Model);
+    }
+    level_price(credentials, fact, row, covered, tier, credits, now_ms).ok_or(LevelGap::Plan)
+}
+
+/// The level whose rates price a request before the provider reports the
+/// level it served. Flex and Spot can be served at another level, so they
+/// reserve and estimate at Standard; callers must first check that the
+/// requested level itself has a published price.
+pub(crate) fn unreported_price_level(level: ServiceTier) -> ServiceTier {
+    match level {
+        ServiceTier::Flex | ServiceTier::Spot => ServiceTier::Standard,
+        level => level,
+    }
 }
 
 /// Credits pay only after included quota is exhausted. A balance alone is not
@@ -288,20 +424,24 @@ pub(crate) fn price_fact(
     if tier == "standard" {
         return;
     }
-    if let Some(plane) = &mut fact.billing_plane {
-        if subscription {
+    if subscription {
+        if let Some(plane) = &mut fact.billing_plane {
             for rate in plane.rates.values_mut() {
                 if let BillingRate::Priced { rate } = rate {
                     *rate *= multiplier;
                 }
             }
-        } else {
-            // A mode does not inherit missing dimensions from standard.
-            plane.rates = credentials.billing_catalog.mode_rates(
-                &format!("{}/{}", fact.provider_id, fact.model_id),
-                Some(&plane.auth_method),
-                tier,
-            );
+        }
+    } else if let Some(method) = fact
+        .billing_plane
+        .as_ref()
+        .map(|plane| plane.auth_method.clone())
+    {
+        // A mode does not inherit missing dimensions from standard. An aliased
+        // route reads the level's rates under the catalog provider it borrows.
+        let rates = credentials.level_rates(fact, Some(&method), tier);
+        if let Some(plane) = &mut fact.billing_plane {
+            plane.rates = rates;
         }
     }
 }

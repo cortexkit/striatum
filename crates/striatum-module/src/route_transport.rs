@@ -11,9 +11,25 @@ pub(super) type RouteEpochs = HashMap<u16, u32>;
 /// admissions and affinity by it and accept a report only for an admission
 /// they issued to the same identity; consumer admission also reads it. It is a
 /// process global so the shared request handler keeps its signature.
-static ROUTE_PRINCIPALS: OnceLock<Mutex<HashMap<u16, (u32, String)>>> = OnceLock::new();
+static ROUTE_PRINCIPALS: OnceLock<Mutex<HashMap<u16, BoundPrincipal>>> = OnceLock::new();
 
-pub(super) fn route_principals() -> &'static Mutex<HashMap<u16, (u32, String)>> {
+pub(crate) struct BoundPrincipal {
+    pub(crate) epoch: u32,
+    pub(crate) label: String,
+    // Helpers and relays can have the same reserved principal as their owner.
+    pub(crate) own: bool,
+}
+
+#[cfg(test)]
+pub(crate) fn test_principal(epoch: u32, label: String) -> BoundPrincipal {
+    BoundPrincipal {
+        epoch,
+        label,
+        own: false,
+    }
+}
+
+pub(super) fn route_principals() -> &'static Mutex<HashMap<u16, BoundPrincipal>> {
     ROUTE_PRINCIPALS.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
@@ -25,8 +41,8 @@ pub(super) fn route_principal(channel: u16, epoch: u32) -> String {
         .ok()
         .and_then(|map| {
             map.get(&channel)
-                .filter(|(bound_epoch, _)| *bound_epoch == epoch)
-                .map(|(_, label)| label.clone())
+                .filter(|bound| bound.epoch == epoch)
+                .map(|bound| bound.label.clone())
         })
         .unwrap_or_else(|| account_selection::principal_label(None))
 }
@@ -165,7 +181,7 @@ pub(super) fn clear_route_epoch(route_epochs: &mut RouteEpochs, channel: u16, ep
         if let Ok(mut principals) = route_principals().lock() {
             if principals
                 .get(&channel)
-                .is_some_and(|(bound, _)| *bound == epoch)
+                .is_some_and(|bound| bound.epoch == epoch)
             {
                 principals.remove(&channel);
             }
@@ -472,13 +488,18 @@ pub(super) async fn handle_control_request_with_readiness(
         } => {
             // The daemon puts optional peer keys beside the bind fields. As
             // in the SDK, malformed peer keys confer no peer attestation.
-            let operator_app = match serde_json::from_slice::<subc_protocol::peer::RouteBindPeer>(
-                &frame.body,
-            ) {
-                Ok(peer) => peer.operator_app.map(|stamp| stamp.app),
+            let (operator_app, own) = match serde_json::from_slice::<
+                subc_protocol::peer::RouteBindPeer,
+            >(&frame.body)
+            {
+                Ok(peer) => (
+                    peer.operator_app.map(|stamp| stamp.app),
+                    peer.caller
+                        .is_some_and(|c| c.claim == subc_protocol::peer::CallerClaim::Own),
+                ),
                 Err(error) => {
                     tracing::warn!(route_channel, epoch, %error, "ignoring malformed route.bind peer keys");
-                    None
+                    (None, false)
                 }
             };
             if let Ok(mut map) = route_operator_apps().lock() {
@@ -499,10 +520,11 @@ pub(super) async fn handle_control_request_with_readiness(
             if let Ok(mut map) = route_principals().lock() {
                 map.insert(
                     route_channel,
-                    (
+                    BoundPrincipal {
                         epoch,
-                        account_selection::principal_label(principal.as_ref()),
-                    ),
+                        label: account_selection::principal_label(principal.as_ref()),
+                        own,
+                    },
                 );
             }
             remember_route_scope(

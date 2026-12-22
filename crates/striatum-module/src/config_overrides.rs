@@ -49,6 +49,8 @@ pub(crate) mod settings_shape;
 pub(crate) use model_limits::ModelLimits;
 pub(crate) use new_shape::SelectionPolicyMemo;
 #[cfg(test)]
+mod automatic_for_tests;
+#[cfg(test)]
 mod new_shape_tests;
 
 /// A complete, validated document held for the lifetime of one selection. Model
@@ -85,6 +87,9 @@ struct CompiledPolicy {
     model_pools: Vec<striatum_core::quota_extract::ModelPool>,
     runner_routes: BTreeMap<Vec<String>, Arc<striatum_core::provider_model_spec::CompiledSpecs>>,
     metered_fallback: std::collections::BTreeSet<String>,
+    /// Whether any rule sets `automatic_for`. Without one the shared pin-only
+    /// list is right for every consumer.
+    has_automatic_for: bool,
 }
 
 #[cfg(all(test, feature = "heap-measure"))]
@@ -166,6 +171,7 @@ impl CompiledPolicy {
                 .map(|(id, _)| id.clone())
                 .collect(),
             model_pools,
+            has_automatic_for: config.has_automatic_for(),
         }
     }
 }
@@ -181,6 +187,7 @@ impl Default for LiveConfig {
 pub(crate) struct ModelPolicyPatch {
     pub pin_only_for: Option<Vec<String>>,
     pub pin_only: Option<bool>,
+    pub automatic_for: Option<Vec<String>>,
     pub not_for: Option<Vec<String>>,
     pub only_for: Option<Vec<String>>,
 }
@@ -921,6 +928,12 @@ fn validate_live_config(
     {
         return Err("model_routing.demand_exponent must be positive".into());
     }
+    if section
+        .quality_at_100
+        .is_some_and(|value| !value.is_finite() || value <= 0.0)
+    {
+        return Err("quality_at_100 must be a finite number greater than 0".into());
+    }
     section.overqualification.resolve()?;
     if let Some(value) = section.min_best_effort_adequacy {
         validate_min_best_effort_adequacy(value)?;
@@ -1327,6 +1340,7 @@ impl LiveConfig {
         SelectionOverrideOutcome {
             routing_config: RoutingConfig {
                 demand_exponent: section.demand_exponent.unwrap_or(DEFAULT_DEMAND_EXPONENT),
+                quality_at_100: section.quality_at_100,
                 overqualification: section
                     .overqualification
                     .resolve()
@@ -2008,6 +2022,11 @@ struct ModelRoutingSection {
     #[schemars(transform = positive_number)]
     #[schemars(title = "How quickly the reasoning target rises")]
     demand_exponent: Option<f64>,
+    /// Set the quality score that counts as difficulty 100, or leave it unset to follow the strongest model a request may use.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(transform = positive_number)]
+    #[schemars(title = "Quality score for difficulty 100")]
+    quality_at_100: Option<f64>,
     /// How much to discourage using a stronger model than a request needs.
     #[serde(default)]
     #[schemars(title = "Penalty for using stronger models")]
@@ -2824,6 +2843,7 @@ fn apply_overrides<S: RouteStateStore>(
                 model_type: None,
                 model_kind: None,
                 mode_of: None,
+                named_only: false,
             });
         // Score provenance does not distinguish config from route.model_upsert.
         // Preserving absent score fields avoids erasing an upsert placement on restart;
@@ -2946,6 +2966,7 @@ mod tests {
             model_type: None,
             model_kind: None,
             mode_of: None,
+            named_only: false,
         };
         let ov = ModelFactOverride {
             vision: Some(true),

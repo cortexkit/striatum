@@ -218,7 +218,7 @@ impl Scoring {
         let shortlist = ProfileShortlist::new(&input, &variants);
         let routes = RoutePreview::new(
             input,
-            selection.pass().routing_config(),
+            selection.attempt_config(pinned, recovery_key),
             selection.consumer_exclude,
             &rejections,
             selection.classifier_order.is_some(),
@@ -265,6 +265,7 @@ impl Scoring {
                     selection.recovery_input(pinned, explicit_variant, recovery_key, &recoveries);
                 striatum_core::model_router::recovery_candidates(
                     &input,
+                    &selection.attempt_config(pinned, recovery_key),
                     selection.consumer_exclude,
                     &rejections,
                     &resets,

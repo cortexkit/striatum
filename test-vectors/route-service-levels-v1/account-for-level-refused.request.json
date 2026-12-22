@@ -1,0 +1,1 @@
+{"method":"route.account_for","params":{"admission_id":"flex-call","conversation_key":"flex-call","model":"accounts/fireworks/routers/deepseek-v4p1-flash-1214-flex-spot","provider":"fireworks-ai","service_tier":"flex"}}

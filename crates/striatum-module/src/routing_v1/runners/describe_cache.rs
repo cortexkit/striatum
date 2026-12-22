@@ -198,7 +198,9 @@ impl DescribeCache {
             credentials.runner_serves.remove(module);
             true
         };
-        if (has("service_tier") && super::service_tiers_from_describe(describe).is_none())
+        let tiers = super::service_tiers_from_describe(describe);
+        if ((has("service_tier") || describe.get("service_tiers_by_provider").is_some())
+            && tiers.is_none())
             || (has("routed_accounts") && super::routed_accounts_from_describe(describe).is_none())
         {
             self.missed(module, "describe", credentials, now);
@@ -210,7 +212,7 @@ impl DescribeCache {
         credentials
             .runner_describe_observed
             .insert(module.to_owned(), now);
-        if let Some(tiers) = super::service_tiers_from_describe(describe) {
+        if let Some(tiers) = tiers {
             credentials
                 .runner_service_tiers
                 .insert(module.to_owned(), tiers);

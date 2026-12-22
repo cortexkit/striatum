@@ -102,6 +102,7 @@ fn harness_of(route_keys: &[&str], plan_prices: Value) -> Arc<Harness> {
                     model_type: None,
                     model_kind: None,
                     mode_of: None,
+                    named_only: false,
                     lineage: None,
                 }],
                 FusiformCatalogCursor {

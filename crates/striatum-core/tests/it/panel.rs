@@ -11,8 +11,10 @@ use striatum_core::{
     SelectPanelInput, DEFAULT_DEMAND_EXPONENT, DEFAULT_ROUTING_CONFIG,
 };
 
+mod named_only;
 mod policy_pipeline;
 mod policy_records;
+mod quality_scale_tests;
 mod shortfall_diagnostics;
 
 fn fact(model: &str, elo: f64, family: Option<&str>) -> ModelFact {
@@ -54,6 +56,7 @@ fn fact(model: &str, elo: f64, family: Option<&str>) -> ModelFact {
         model_type: None,
         model_kind: None,
         mode_of: None,
+        named_only: false,
     }
 }
 

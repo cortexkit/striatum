@@ -20,7 +20,7 @@ use striatum_core::ModelFact;
 use super::accounts::AdmissionError;
 use super::Caller;
 use crate::account_selection::OpReply;
-use crate::fusiform_catalog::RouteTimeWindows;
+use crate::fusiform_catalog::{PlaneCatalog, RouteTimeWindows};
 use crate::route_transport::AttributedAgent;
 
 pub(crate) type Key = (String, String);
@@ -124,7 +124,7 @@ enum Phase {
         proposal: Proposal,
         hold: Option<BudgetHold>,
         estimate: Estimate,
-        changed: Arc<AtomicBool>,
+        changed: Arc<Mutex<Option<Refusal>>>,
     },
     Hold(SpendLimitReached),
 }
@@ -135,6 +135,7 @@ struct Proposal {
     credential_id: String,
     account_id: String,
     fingerprint: String,
+    chosen_tier: Option<String>,
     admission_body: Option<String>,
     select_id: Option<String>,
     fact: Option<ModelFact>,
@@ -160,6 +161,23 @@ fn moved() -> Refusal {
     Refusal::new(
         RefusalCode::parse("account_selection_unavailable"),
         "The chosen login changed while routing was checking the spending limit. Retry the admission.",
+    )
+}
+
+fn tier_moved() -> Refusal {
+    Refusal::new(
+        RefusalCode::parse("account_selection_unavailable"),
+        "The chosen service tier changed while routing was checking the spending limit. Retry the admission.",
+    )
+}
+
+fn missing_quote(tier: &str) -> Refusal {
+    Refusal::with(
+        RefusalCode::parse("account_selection_unavailable"),
+        format!(
+            "Routing has no complete {tier} price quote for the chosen login. Retry the admission."
+        ),
+        &json!({"service_tier":tier}),
     )
 }
 
@@ -208,7 +226,7 @@ impl Pass {
     pub(crate) fn rolled_back(&self) -> bool {
         match &self.phase {
             Phase::Propose { output, .. } => output.lock().unwrap().is_some(),
-            Phase::Commit { changed, .. } => changed.load(Ordering::Relaxed),
+            Phase::Commit { changed, .. } => changed.lock().unwrap().is_some(),
             Phase::Hold(_) => false,
         }
     }
@@ -264,13 +282,18 @@ impl Pass {
         Some(hold)
     }
 
-    pub(crate) fn check(
+    pub(crate) fn check<'a>(
         &self,
         result: &Value,
         fingerprint: &str,
         select_id: Option<&str>,
         subscription_covers: impl FnOnce(&str) -> bool,
-        price_inputs: impl FnOnce() -> (Option<ModelFact>, u64, RouteTimeWindows),
+        price_inputs: impl FnOnce() -> (
+            Option<ModelFact>,
+            u64,
+            RouteTimeWindows,
+            Option<&'a PlaneCatalog>,
+        ),
     ) -> Result<(), AdmissionError> {
         // A replay didn't run the allocator, and its standing answer needs
         // neither another verdict nor a new ledger entry.
@@ -280,6 +303,7 @@ impl Pass {
         let account = &result["account"];
         let credential_id = account["credential_id"].as_str().unwrap_or_default();
         let account_id = account["account_id"].as_str().unwrap_or_default();
+        let chosen_tier = result["service_tier_chosen"].as_str();
         match &self.phase {
             Phase::Propose {
                 output,
@@ -298,15 +322,21 @@ impl Pass {
                 {
                     return Ok(());
                 }
-                let (fact, input_tokens, time_windows) = price_inputs();
-                if fact.as_ref().is_some_and(estimate::is_explicitly_free) {
+                let (mut fact, input_tokens, time_windows, catalog) = price_inputs();
+                if matches!(chosen_tier, None | Some("standard"))
+                    && fact.as_ref().is_some_and(estimate::is_explicitly_free)
+                {
                     return Ok(());
+                }
+                if let (Some(tier), Some(fact), Some(catalog)) = (chosen_tier, &mut fact, catalog) {
+                    estimate::attach_mode_rates(fact, catalog, tier);
                 }
                 *output.lock().unwrap() = Some(Proposal {
                     decision_id: self.decision_id.clone(),
                     credential_id: credential_id.into(),
                     account_id: account_id.into(),
                     fingerprint: fingerprint.into(),
+                    chosen_tier: chosen_tier.map(str::to_owned),
                     admission_body: admission_body.get().cloned(),
                     select_id: select_id.map(str::to_owned),
                     fact,
@@ -318,14 +348,22 @@ impl Pass {
             Phase::Commit {
                 proposal, changed, ..
             } => {
-                let matches_proposal = credential_id == proposal.credential_id
-                    && account_id == proposal.account_id
-                    && fingerprint == proposal.fingerprint;
-                changed.store(!matches_proposal, Ordering::Relaxed);
-                if matches_proposal {
-                    Ok(())
+                let refusal = if credential_id != proposal.credential_id
+                    || account_id != proposal.account_id
+                    || fingerprint != proposal.fingerprint
+                {
+                    Some(moved())
+                } else if chosen_tier != proposal.chosen_tier.as_deref() {
+                    Some(tier_moved())
                 } else {
+                    None
+                };
+                let rejected = refusal.is_some();
+                *changed.lock().unwrap() = refusal;
+                if rejected {
                     Err(AdmissionError::Budget)
+                } else {
+                    Ok(())
                 }
             }
             Phase::Hold(_) => Err(AdmissionError::Budget),
@@ -486,12 +524,16 @@ impl Budget {
             if continuation {
                 proposal.credential_id = prior.proposal.credential_id;
                 proposal.account_id = prior.proposal.account_id;
+                proposal.chosen_tier = prior.proposal.chosen_tier;
             } else {
                 proposal = prior.proposal;
             }
             (prior.request, prior.estimate)
         } else {
-            let estimate = self.estimate(&proposal, store, now);
+            let estimate = match self.estimate(&proposal, store, now) {
+                Ok(estimate) => estimate,
+                Err(tier) => return R::refused(missing_quote(tier)),
+            };
             // Budget matches priced spend to the original run id. Under
             // budget/v1's repeat rule, a no-hold allow is checked again, but
             // an allow that placed a hold (even if we timed out) replays it.
@@ -614,7 +656,7 @@ impl Budget {
             }) => Some(BudgetHold::new(id, expires)),
             _ => None,
         };
-        let changed = Arc::new(AtomicBool::new(false));
+        let changed = Arc::new(Mutex::new(None));
         let answer = allocate(Pass {
             decision_id: proposal.decision_id.clone(),
             phase: Phase::Commit {
@@ -632,13 +674,9 @@ impl Budget {
                     self.1.release(endpoint, &hold.hold_id).await;
                 }
             }
-            // A new credential cannot reuse this verdict's request id safely:
-            // the owner may replay the first credential's verdict after release.
-            return if changed.load(Ordering::Relaxed) {
-                R::refused(moved())
-            } else {
-                answer
-            };
+            // A changed placement cannot reuse this verdict's request id safely:
+            // the owner may replay the first placement's verdict after release.
+            return changed.lock().unwrap().take().map_or(answer, R::refused);
         }
         let mut state = self.0.lock().unwrap();
         if continuation {

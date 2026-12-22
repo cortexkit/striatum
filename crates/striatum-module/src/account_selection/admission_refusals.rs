@@ -8,15 +8,19 @@ pub(super) fn tier_candidate_matches(
     account: &AccountView,
     credential: &CredentialRecord,
 ) -> bool {
-    parsed.offers_pair(&account.account_id, &credential.credential_id)
+    tier_pair_matches(parsed, &account.account_id, &credential.credential_id)
+}
+
+fn tier_pair_matches(parsed: &AccountForParams, account_id: &str, credential_id: &str) -> bool {
+    parsed.offers_pair(account_id, credential_id)
         && parsed.requested_account.as_ref().is_none_or(|pin| {
             pin.account_id.as_ref().map_or_else(
                 || {
                     pin.credential_id
                         .as_ref()
-                        .is_none_or(|id| *id == credential.credential_id)
+                        .is_none_or(|id| id == credential_id)
                 },
-                |id| *id == account.account_id,
+                |id| id == account_id,
             )
         })
 }
@@ -64,6 +68,16 @@ pub(super) fn disjoint_candidates_refusal(
     roster: &RosterBuild,
     class: striatum_core::accounts::AllowedAccountClass,
 ) -> Option<OpReply> {
+    disjoint_candidates_refusal_scoped(params, ctx, roster, class, |_| true)
+}
+
+fn disjoint_candidates_refusal_scoped(
+    params: &AccountForParams,
+    ctx: &Ctx<'_>,
+    roster: &RosterBuild,
+    class: striatum_core::accounts::AllowedAccountClass,
+    in_scope: impl Fn(&str) -> bool,
+) -> Option<OpReply> {
     let candidates = params.candidates.as_ref()?;
     if roster
         .roster
@@ -99,6 +113,7 @@ pub(super) fn disjoint_candidates_refusal(
                 fact,
             )
         })
+        .filter(|row| in_scope(&row.id))
         .collect();
     let eligible: BTreeSet<_> = eligible_rows.iter().map(|row| row.id.clone()).collect();
     // Temporary exclusions are not a disagreement with the runner's list.
@@ -156,7 +171,8 @@ pub(super) fn prepare_service_tier(
     roster: &mut RosterBuild,
     class: striatum_core::accounts::AllowedAccountClass,
     held_until: Option<i64>,
-    route_fenced: &BTreeMap<String, i64>,
+    route_fenced: &mut BTreeMap<String, i64>,
+    continuing: bool,
 ) -> Result<Option<cortexkit_role_routing::service_tier::ServiceTier>, OpReply> {
     use cortexkit_role_routing::service_tier::{fallback, ServiceTier};
     let bound = parsed
@@ -203,6 +219,23 @@ pub(super) fn prepare_service_tier(
     let Some(requested) = parsed.service_tier else {
         return Ok(None);
     };
+    if requested.is_exact_only() {
+        if parsed.model_decision_id.is_some() {
+            // A decision without a stored non-Standard level cannot start
+            // using a new exact level at admission time.
+            return Err(bound_service_tier_refusal(parsed));
+        }
+        return prepare_exact_service_tier(
+            parsed,
+            ctx,
+            roster,
+            class,
+            route_fenced,
+            requested,
+            continuing,
+        )
+        .map(Some);
+    }
     for tier in fallback(requested).filter(|tier| !tier.is_standard()) {
         let Some(mut classes) = ctx.classes.clone() else {
             continue;
@@ -264,6 +297,119 @@ pub(super) fn prepare_service_tier(
         }
     }
     Ok(Some(ServiceTier::Standard))
+}
+
+fn prepare_exact_service_tier(
+    params: &AccountForParams,
+    ctx: &Ctx<'_>,
+    roster: &mut RosterBuild,
+    class: striatum_core::accounts::AllowedAccountClass,
+    fenced: &mut BTreeMap<String, i64>,
+    tier: cortexkit_role_routing::service_tier::ServiceTier,
+    continuing: bool,
+) -> Result<cortexkit_role_routing::service_tier::ServiceTier, OpReply> {
+    use cortexkit_role_routing::errors::AccountUnservableReason;
+
+    let Some(classes) = ctx.classes.as_ref().filter(|classes| {
+        crate::service_tiers::unobserved_account_input(&classes.credentials).is_none()
+            && !crate::routing_v1::runners::tier_view_unknown(
+                &classes.credentials,
+                &params.caller.runner,
+                ctx.now_ms,
+            )
+    }) else {
+        return Err(because("service_tier_input_unobserved", OpReply::typed(
+            "account_selection_unavailable",
+            "Routing hasn't loaded the inputs needed to judge this service tier. Retry in 3 seconds.",
+            service_tier_refusal_detail(params, "service_tier_inputs_unobserved", Some(3_000)),
+        )));
+    };
+    let provider = normalize(&params.provider);
+    let model = normalize(&params.model);
+    let priced = class == striatum_core::accounts::AllowedAccountClass::PricedPerTokenOnly;
+    let supported = classes
+        .fact_for(&provider, &model)
+        .map_or_else(BTreeSet::new, |fact| {
+            classes.accounts_supporting_tier(fact, tier.as_str(), &params.caller.runner, priced)
+        });
+    let offered = |account: &AccountView| {
+        account
+            .credentials
+            .iter()
+            .any(|credential| tier_candidate_matches(params, account, credential))
+    };
+
+    if !supported.is_empty() {
+        // Only a supporting credential can justify a retry for an exact tier.
+        let offered_supporting_accounts: BTreeSet<_> = classes
+            .credentials
+            .listed_credentials()
+            .iter()
+            .filter(|row| {
+                supported.contains(&row.id)
+                    && tier_pair_matches(params, classes.account_id(row), &row.id)
+            })
+            .map(|row| classes.account_id(row).to_owned())
+            .collect();
+        fenced.retain(|account, _| offered_supporting_accounts.contains(account));
+        if let Some(roster) = &mut roster.roster {
+            for account in &mut roster.accounts {
+                account
+                    .credentials
+                    .retain(|credential| supported.contains(&credential.credential_id));
+            }
+            roster
+                .accounts
+                .retain(|account| !account.credentials.is_empty());
+        }
+        if roster
+            .roster
+            .iter()
+            .flat_map(|roster| &roster.accounts)
+            .any(offered)
+        {
+            return Ok(tier);
+        }
+    } else if roster
+        .roster
+        .iter()
+        .flat_map(|roster| &roster.accounts)
+        .any(|account| !fenced.contains_key(&account.account_id) && offered(account))
+    {
+        if continuing {
+            return Err(bound_service_tier_refusal(params));
+        }
+        return Err(unservable_refusal(
+            AccountUnservableReason::RequestedTierUnavailable,
+            vec![],
+            vec![],
+        ));
+    }
+
+    let in_scope = |id: &str| supported.is_empty() || supported.contains(id);
+    if let Some(reply) = route_fence_refusal(roster, fenced, params, ctx.now_ms, Some(classes)) {
+        return Err(reply);
+    }
+    if let Some(reply) = empty_roster_refusal_scoped(
+        classes,
+        &provider,
+        &model,
+        priced,
+        fenced,
+        ctx.now_ms,
+        Some(params),
+        in_scope,
+    ) {
+        return Err(reply);
+    }
+    if let Some(reply) = disjoint_candidates_refusal_scoped(params, ctx, roster, class, in_scope) {
+        return Err(reply);
+    }
+    Err(unservable_refusal(
+        AccountUnservableReason::NoEligibleAccount,
+        vec![],
+        vec![],
+    ))
 }
 
 /// The refusal for a request every account it could use is route-fenced on:
@@ -436,6 +582,28 @@ pub(super) fn empty_roster_refusal(
     fenced: &BTreeMap<String, i64>,
     now: i64,
     params: Option<&AccountForParams>,
+) -> Option<OpReply> {
+    empty_roster_refusal_scoped(
+        classes,
+        provider,
+        model,
+        priced,
+        fenced,
+        now,
+        params,
+        |_| true,
+    )
+}
+
+fn empty_roster_refusal_scoped(
+    classes: &ClassContext,
+    provider: &str,
+    model: &str,
+    priced: bool,
+    fenced: &BTreeMap<String, i64>,
+    now: i64,
+    params: Option<&AccountForParams>,
+    in_scope: impl Fn(&str) -> bool,
 ) -> Option<OpReply> {
     let untimed = |code: &str, message: String, exclusions: &[Value]| {
         Some(OpReply::typed(
@@ -613,13 +781,14 @@ pub(super) fn empty_roster_refusal(
     let rows: Vec<_> = rows
         .into_iter()
         .filter(|row| {
-            params.is_none_or(|params| {
-                params.offers_pair(classes.account_id(row), &row.id)
-                    && params
-                        .bound_tier
-                        .as_ref()
-                        .is_none_or(|bound| bound.supports(&row.id))
-            })
+            in_scope(&row.id)
+                && params.is_none_or(|params| {
+                    params.offers_pair(classes.account_id(row), &row.id)
+                        && params
+                            .bound_tier
+                            .as_ref()
+                            .is_none_or(|bound| bound.supports(&row.id))
+                })
         })
         .collect();
     if rows.is_empty() {

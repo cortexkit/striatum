@@ -384,6 +384,7 @@ fn panel_canonical_ids_follow_score_alias_rows_to_their_target() {
             model_type: None,
             model_kind: None,
             mode_of: None,
+            named_only: false,
             lineage: None,
         };
     store

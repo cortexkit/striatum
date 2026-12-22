@@ -337,15 +337,23 @@ pub(super) async fn what_if_with_profile_lookup(
             .excluded
             .into_iter()
             .map(|rejected| {
+                // No setting causes or lifts the catalog's variant mark. Only a
+                // rule that also refuses pins is worth naming instead of it.
+                let named_only = rejected.is_named_only();
                 let refusal = operator.route_policy_refusal_with_pin_and_setting(
                     &params.consumer,
                     &rejected.route_key,
-                    pinned_ladder,
+                    pinned_ladder || named_only,
                 );
                 let reason = refusal
                     .as_ref()
                     .map(|(detail, _)| detail.clone())
-                    .unwrap_or(rejected.reason);
+                    .unwrap_or_else(|| {
+                        rejected
+                            .detail
+                            .filter(|_| named_only)
+                            .unwrap_or(rejected.reason)
+                    });
                 // Preserve the wire reason, including its legacy prose, and
                 // expose the operator rule independently for clients. When the
                 // prose comes from a settings rule, the setting names that
@@ -353,7 +361,11 @@ pub(super) async fn what_if_with_profile_lookup(
                 let mut entry = json!({"route": rejected.route_key, "reason": reason});
                 if let Some((_, setting)) = refusal {
                     entry["setting"] = json!(setting);
-                } else if let Some(setting) = evidence.settings.get(&rejected.route_key) {
+                } else if let Some(setting) = evidence
+                    .settings
+                    .get(&rejected.route_key)
+                    .filter(|_| !named_only)
+                {
                     entry["setting"] = json!(setting);
                 }
                 entry
@@ -362,6 +374,9 @@ pub(super) async fn what_if_with_profile_lookup(
         excluded.extend(effort_diagnostics.exclusions());
         let mut row = json!({"iq": iq, "bar": evidence.scoring.bar, "top_routable": evidence.scoring.top_routable,
             "adequate": evidence.scoring.adequate, "pick": null, "excluded": excluded});
+        if let Some(scale) = evidence.scoring.quality_scale {
+            row["quality_scale"] = json!(scale);
+        }
         row["minimum_unverified_count"] = json!(minimum_unverified_count);
         match result {
             Ok(pick) => row["pick"] = pick,

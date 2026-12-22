@@ -250,6 +250,61 @@ async fn speed_twin_is_not_a_media_candidate_even_when_pinned() {
 }
 
 #[tokio::test]
+async fn media_variant_runs_only_for_a_pin_or_the_settings_ladder() {
+    super::super::super::describe::with_candidate_capabilities(
+        &["select_kind", "select_media"],
+        async {
+            let h = setup(vec![engine("base", false), engine("spot", false)]);
+            let row = |grade: u32, price: u32| {
+                json!({"existence":"present", "model.type":"transcription",
+                "quality.grade.transcription":grade,
+                "rate.input_audio.per_second":{"state":"priced","currency":"USD","units":price,"exponent":0,"per":1}})
+            };
+            // The variant's grade would put the base below the quality bar.
+            let mut models = json!({"media-vendor/base":row(40, 10), "media-vendor/spot":row(100, 1)});
+            models["media-vendor/spot"]["model.variant_of"] =
+                json!({"model_id":"base", "levels":["spot"], "region":null});
+            catalog(&h, models);
+            ranking::measure(&h, "base", 0.8);
+            ranking::measure(&h, "spot", 0.9);
+            h.edit_config(|config| {
+                config["models"]["media-vendor/spot"] = json!({"pin_only":false});
+            });
+            let route = h.bind(reserved("colliculus"), None).await;
+            let mut params = request();
+            params["requirements"]["iq"] = json!(100);
+            assert_eq!(select(&route, &params).await["engine"]["model"], "base");
+
+            let operator = h.bind(json!({"kind":"direct"}), None).await;
+            let mut preview = params.clone();
+            preview["requirements"].as_object_mut().unwrap().remove("iq");
+            preview["iqs"] = json!([100]);
+            let (ty, reply) = operator.call("route.what_if", &preview).await;
+            assert_eq!(ty, FrameType::Response, "{reply}");
+            let evidence = &reply["result"]["results"][0];
+            assert_eq!(evidence["top_routable"], json!({"grade":40.0}), "{evidence}");
+            assert!(
+                evidence["excluded"].as_array().unwrap().contains(&json!({
+                    "route":"media-vendor/spot",
+                    "reason":striatum_core::model_router::NAMED_ONLY_DETAIL
+                })),
+                "{evidence}"
+            );
+
+            let mut pinned = params.clone();
+            pinned["pin"] = json!("media-vendor/spot");
+            assert_eq!(select(&route, &pinned).await["engine"]["model"], "spot");
+            h.edit_config(|config| {
+                config["consumers"]["colliculus"]["mode"] = json!("ladder");
+                config["consumers"]["colliculus"]["ladder"] = json!(["media-vendor/spot"]);
+            });
+            assert_eq!(select(&route, &params).await["engine"]["model"], "spot");
+        },
+    )
+    .await;
+}
+
+#[tokio::test]
 async fn quantity_free_media_compares_matching_unit_rates_without_inventing_an_estimate() {
     super::super::super::describe::with_candidate_capabilities(
         &["select_kind", "select_media"],

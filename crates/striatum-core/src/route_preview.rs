@@ -28,7 +28,9 @@ use crate::model_router::{
 };
 use crate::provider_model_spec::ExclusionPolicy;
 use crate::route_scoring::measure_adequacy;
-use crate::routing_config::{RoutingConfig, TopRoutableScores, MIN_BEST_EFFORT_ADEQUACY};
+use crate::routing_config::{
+    QualityScale, QualityScaleRecord, RoutingConfig, TopRoutableScores, MIN_BEST_EFFORT_ADEQUACY,
+};
 use crate::task_profile::TaskProfile;
 use crate::usage_facts::{CLASS_PRODUCER, COUNTERS_PRODUCER};
 
@@ -80,7 +82,7 @@ type RoutePrices = Vec<OnceCell<ObjectiveBreakdown>>;
 /// A candidate that would be alone in its selection.
 #[derive(PartialEq)]
 struct Alone {
-    top_routable: TopRoutableScores,
+    quality_scale: QualityScale,
     /// Grade and concurrency of the routes its key admits.
     routes: Vec<(usize, bool)>,
 }
@@ -94,6 +96,7 @@ pub struct RoutePreview<'a> {
     admitted: Vec<PreviewRoute>,
     rejected: Vec<RejectedRoute>,
     top_routable: TopRoutableScores,
+    quality_scale: QualityScale,
     fleet_vector: Option<ClassVector>,
     /// One fact for each distinct grade: routes with equal scores fit every
     /// demand equally, and catalogs repeat a model under many providers.
@@ -147,6 +150,7 @@ impl<'a> RoutePreview<'a> {
             admitted,
             mut rejected,
             top_routable,
+            quality_scale,
         } = admit_without_demand(
             &input.facts,
             input.runtime_snapshot.as_ref(),
@@ -157,6 +161,7 @@ impl<'a> RoutePreview<'a> {
             operator_group,
             input.required_capabilities,
             &input.available_models,
+            &config,
             availability_rejections,
             allow_unscored_decisions,
         );
@@ -188,6 +193,7 @@ impl<'a> RoutePreview<'a> {
             admitted: kept,
             rejected,
             top_routable,
+            quality_scale,
             fleet_vector,
             grades,
             profiles: Default::default(),
@@ -228,13 +234,8 @@ impl<'a> RoutePreview<'a> {
         ProfileSet(index)
     }
 
-    fn fit(
-        &self,
-        grade: &ModelFact,
-        requirements: &ModelRequirements,
-        top: TopRoutableScores,
-    ) -> Fit {
-        let score = measure_adequacy(grade, requirements, top, &self.config, false);
+    fn fit(&self, grade: &ModelFact, requirements: &ModelRequirements, scale: QualityScale) -> Fit {
+        let score = measure_adequacy(grade, requirements, scale, &self.config, false);
         Fit {
             adequacy: score.adequacy,
             raw_adequacy: score.raw_adequacy,
@@ -332,7 +333,7 @@ impl<'a> RoutePreview<'a> {
         let fits: Vec<Fit> = self
             .grades
             .iter()
-            .map(|grade| self.fit(grade, &requirements, self.top_routable))
+            .map(|grade| self.fit(grade, &requirements, self.quality_scale))
             .collect();
         let gate = self.gate(&fits, self.admitted.iter().map(|route| route.grade));
         if let Some(reason) = gate.refusal {
@@ -366,7 +367,7 @@ impl<'a> RoutePreview<'a> {
                         objective,
                         &route.route.fact,
                         &requirements,
-                        self.top_routable,
+                        self.quality_scale,
                         &self.config,
                     )
                     .map_or(0.0, |term| term.surcharge)
@@ -421,6 +422,7 @@ impl<'a> RoutePreview<'a> {
                         PricingMode::OutputOnly
                     },
                     pricing_fallback: None,
+                    quality_scale: QualityScaleRecord::for_config(self.quality_scale, &self.config),
                 },
                 prompt_params: prompt_params(&chosen.route.fact),
                 rejected: Vec::new(),
@@ -454,6 +456,7 @@ impl<'a> RoutePreview<'a> {
                 &self.operator_group,
                 self.input.required_capabilities,
                 available,
+                &self.config,
                 &self.availability_rejections,
                 self.allow_unscored_decisions,
             )
@@ -494,7 +497,7 @@ impl<'a> RoutePreview<'a> {
                 })
                 .collect();
             let candidate = Alone {
-                top_routable,
+                quality_scale: QualityScale::for_request(top_routable, &self.config),
                 routes,
             };
             if !candidate.routes.is_empty() && !found.contains(&candidate) {
@@ -520,7 +523,7 @@ impl<'a> RoutePreview<'a> {
                         self.fit(
                             &candidates.grades[*grade],
                             requirements,
-                            candidate.top_routable,
+                            candidate.quality_scale,
                         )
                     })
                     .collect();
@@ -531,9 +534,14 @@ impl<'a> RoutePreview<'a> {
             })
     }
 
+    /// The strongest scores among the routes the request could receive, and the
+    /// scale its bars are drawn on.
+    pub fn scale(&self) -> (TopRoutableScores, QualityScale) {
+        (self.top_routable, self.quality_scale)
+    }
+
     /// The highest whole demand on each axis, 0 to 100, whose bar this grade
-    /// clears against the task's strongest reachable model. `None` without a
-    /// score.
+    /// clears on the quality scale in force. `None` without a score.
     pub fn reach(&self, fact: &ModelFact) -> Option<(u8, u8)> {
         if fact.score_provenance == ScoreProvenance::Unscored {
             return None;
@@ -546,7 +554,7 @@ impl<'a> RoutePreview<'a> {
                 if measure_adequacy(
                     fact,
                     &demand(f64::from(middle)),
-                    self.top_routable,
+                    self.quality_scale,
                     &self.config,
                     false,
                 )
@@ -577,7 +585,7 @@ impl<'a> RoutePreview<'a> {
         let fits: Vec<Fit> = self
             .grades
             .iter()
-            .map(|grade| self.fit(grade, requirements, self.top_routable))
+            .map(|grade| self.fit(grade, requirements, self.quality_scale))
             .collect();
         let gate = self.gate(&fits, self.admitted.iter().map(|route| route.grade));
         let shortlist = if gate.shortlist.is_empty() {
@@ -669,8 +677,8 @@ impl<'a> RoutePreview<'a> {
     ) -> Option<(f64, String)> {
         recoveries
             .0
-            .earliest(|fact, top| {
-                measure_adequacy(fact, requirements, top, &self.config, false)
+            .earliest(|fact, scale| {
+                measure_adequacy(fact, requirements, scale, &self.config, false)
                     .clears_adequacy_floor()
             })
             .map(|(at, route)| (at, route.to_owned()))
@@ -722,5 +730,6 @@ fn refused(reason: RouteFailureReason, requirements: ModelRequirements) -> NoRou
         earliest_reset: None,
         earliest_reset_route: None,
         adequate_blockers: Default::default(),
+        quality_scale: None,
     }
 }

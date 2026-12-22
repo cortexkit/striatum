@@ -310,6 +310,9 @@ impl FamilySource {
 pub enum SpeedTwinMode {
     Fast,
     Ultrafast,
+    Priority,
+    Flex,
+    Spot,
 }
 
 impl SpeedTwinMode {
@@ -317,6 +320,9 @@ impl SpeedTwinMode {
         match mode {
             "fast" => Some(Self::Fast),
             "ultrafast" => Some(Self::Ultrafast),
+            "priority" => Some(Self::Priority),
+            "flex" => Some(Self::Flex),
+            "spot" => Some(Self::Spot),
             _ => None,
         }
     }
@@ -325,6 +331,9 @@ impl SpeedTwinMode {
         match self {
             Self::Fast => "fast",
             Self::Ultrafast => "ultrafast",
+            Self::Priority => "priority",
+            Self::Flex => "flex",
+            Self::Spot => "spot",
         }
     }
 }
@@ -441,6 +450,11 @@ pub struct ModelFact {
     /// Fusiform's `model.mode_of`: this row names a tier of a same-provider model.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mode_of: Option<SpeedTwin>,
+    /// Whether the catalog marks this model (`model.variant_of`) as an
+    /// interruptible or regional variant. A run on it can stop mid-reply or be
+    /// processed in another region, so routing uses it only when it is named.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub named_only: bool,
 }
 
 /// Catalog kinds served by the `classifier/v1` role.

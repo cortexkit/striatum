@@ -33,6 +33,7 @@ pub(super) const CAPABILITIES: &[&str] = &[
     "explain",
     "budget_quote",
     "account_status",
+    cortexkit_role_routing::capabilities::POOL_BLOCK,
     "head_choices",
     "report_outcomes",
     cortexkit_role_routing::capabilities::REPORT_ATTEMPT_OUTCOMES,
