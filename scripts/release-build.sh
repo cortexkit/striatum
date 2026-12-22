@@ -15,6 +15,12 @@ if [[ -n "$dirty" ]]; then
 fi
 
 echo "building at $revision"
+suffix=""
+python_cmd=python3
+case "$(uname -s)" in
+    MINGW*|MSYS*|CYGWIN*) suffix=.exe; python_cmd=python ;;
+esac
+
 artifact_dir="${CARGO_TARGET_DIR:-target}"
 build=(build --locked --release)
 case "${1:-}" in
@@ -31,6 +37,14 @@ case "${1:-}" in
         ;;
     *) echo "unsupported release target: $1" >&2; exit 1 ;;
 esac
+if [[ -n "${1:-}" ]]; then
+    # A published program must not name the folders of the computer that built
+    # it. Only a build for a named target is published; plain builds stay as is.
+    mkdir -p "$artifact_dir"
+    paths_config="$artifact_dir/release-paths.toml"
+    "$python_cmd" scripts/release/release_paths.py config "$1" > "$paths_config"
+    build+=(--config "$paths_config")
+fi
 CK_BUILD_GIT_SHA="$revision" CK_BUILD_GIT_DIRTY=false \
     cargo "${build[@]}" -p striatum-module --bin ck-striatum
 
@@ -58,13 +72,11 @@ on_exit() {
 }
 trap on_exit EXIT
 
-suffix=""
-python_cmd=python3
-case "$(uname -s)" in
-    MINGW*|MSYS*|CYGWIN*) suffix=.exe; python_cmd=python ;;
-esac
 artifact_dir="$artifact_dir/release"
 binary="ck-striatum$suffix"
+if [[ -n "${1:-}" ]]; then
+    "$python_cmd" scripts/release/release_paths.py check "$artifact_dir/$binary"
+fi
 probe="$probe_dir/ckdev-striatum$suffix"
 ln "$artifact_dir/$binary" "$probe" 2>/dev/null || cp "$artifact_dir/$binary" "$probe"
 if ! provenance=$("$probe" --print-manifest | "$python_cmd" -c '
