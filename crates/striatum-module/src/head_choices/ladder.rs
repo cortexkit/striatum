@@ -3,6 +3,7 @@ use cortexkit_role_routing::select::{Requirements, RouteRef};
 
 use crate::config_policy::ConsumerPolicy;
 use crate::routing_v1::runners::{Registry, RunnerPolicies};
+use crate::routing_v1::{classifier, consumers};
 
 #[cfg(test)]
 #[path = "ladder_tests.rs"]
@@ -49,8 +50,9 @@ pub(crate) fn ladder_choices(
     config: &config_overrides::LiveConfig,
     credentials: &BrocaCredentials,
     consumer: &str,
-    policy: &ConsumerPolicy,
+    consumers: &consumers::Registry,
 ) -> Result<serde_json::Value, ErrorBody> {
+    let policy = config.consumer_policy(consumer, &ConsumerPolicy::default(), &consumers.policies);
     let catalog = ready_catalog(credentials)?;
     let serving_catalog = store.get_selection_catalog().map_err(store_error)?;
     let reasoning = serving_catalog.reasoning.as_deref().ok_or_else(not_ready)?;
@@ -68,21 +70,20 @@ pub(crate) fn ladder_choices(
         .map_err(store_error)?
         .overlay_model_retirements(&mut facts);
 
-    let classifier = crate::config_policy::consumer_matches("broca.classifier", consumer);
+    let classifier = classifier::matches_consumer(consumer);
     let registry = if classifier {
-        // This inventory describes Broca's registered classifier consumer; it
-        // does not attest that the reader can select on Broca's behalf.
-        Registry::classifier_for_consumer(
-            crate::legacy_wire::BROCA,
+        Registry::classifier_for_preview(
+            consumers,
+            consumer,
             config,
-            policy,
+            &policy,
             credentials,
             &facts,
             now,
         )
     } else {
         Registry::build_for_task(
-            RunnerPolicies::for_consumer(config, policy),
+            RunnerPolicies::for_consumer(config, &policy),
             credentials,
             &facts,
             now,

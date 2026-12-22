@@ -94,8 +94,8 @@ impl Fixture {
     }
 
     fn choices(&self, config: &config_overrides::LiveConfig, consumer: &str) -> Value {
-        let policy = config.consumer_policy(consumer, &ConsumerPolicy::default(), &BTreeMap::new());
-        ladder_choices(&self.store, config, &self.credentials, consumer, &policy).unwrap()
+        let consumers = consumers::Catalog::default().effective(config);
+        ladder_choices(&self.store, config, &self.credentials, consumer, &consumers).unwrap()
     }
 }
 
@@ -332,7 +332,10 @@ fn decision_models_are_only_offered_to_the_dedicated_classifier_consumer() {
         }]))
         .unwrap(),
     );
-    let config = fixture.config(json!({"runners":[{"module":VAULT_RUNNER}]}));
+    let config = fixture.config(json!({
+        "runners":[{"module":VAULT_RUNNER}],
+        "consumers":{"broca.classifier":{"owner":crate::legacy_wire::BROCA}}
+    }));
     assert_eq!(fixture.choices(&config, TASK), json!({"models":[]}));
     assert_eq!(
         fixture.choices(&config, "broca.classifier.other"),
