@@ -37,6 +37,32 @@ fn largest_user() -> RequestFixture {
             .unwrap();
     }
     furnish(harness, 7, 22, 5);
+    // Current runners say what each of their harnesses can do, and routing then
+    // looks at every harness on its own.
+    let runner = &fixture.catalog.runners[0];
+    let starts = json!({"starts_sessions": true, "capabilities": ["one_off"]});
+    let limits: serde_json::Map<_, _> = runner
+        .harnesses
+        .iter()
+        .flatten()
+        .map(|name| (name.clone(), starts.clone()))
+        .collect();
+    let declaration = json!({"runner": {
+        "harnesses": runner.harnesses,
+        "default_harness": runner.default_harness,
+        "harness_limits": limits,
+    }});
+    harness
+        .credentials()
+        .lock()
+        .unwrap()
+        .runner_declarations
+        .insert(
+            runner.module.clone(),
+            super::super::super::runners::parse_declaration(&declaration)
+                .unwrap()
+                .unwrap(),
+        );
     fixture
 }
 

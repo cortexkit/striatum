@@ -28,7 +28,7 @@ use crate::model_router::{
     SelectedRouteScore,
 };
 use crate::provider_model_spec::ExclusionPolicy;
-use crate::route_scoring::measure_adequacy;
+use crate::route_scoring::{DemandBars, Fit};
 use crate::routing_config::{
     QualityScale, QualityScaleRecord, RoutingConfig, TopRoutableScores, MIN_BEST_EFFORT_ADEQUACY,
 };
@@ -49,13 +49,6 @@ struct PreviewRoute {
     full: bool,
     /// Index into the preview's distinct grades.
     grade: usize,
-}
-
-#[derive(Clone, Copy)]
-struct Fit {
-    adequacy: f64,
-    raw_adequacy: f64,
-    clears: bool,
 }
 
 /// Task profiles for one iq, in the order of the preview's routes.
@@ -288,13 +281,8 @@ impl<'a> RoutePreview<'a> {
         ProfileSet(index)
     }
 
-    fn fit(&self, grade: &ModelFact, requirements: &ModelRequirements, scale: QualityScale) -> Fit {
-        let score = measure_adequacy(grade, requirements, scale, &self.config, false);
-        Fit {
-            adequacy: score.adequacy,
-            raw_adequacy: score.raw_adequacy,
-            clears: score.clears_adequacy_floor(),
-        }
+    fn bars(&self, requirements: &ModelRequirements) -> DemandBars {
+        DemandBars::new(requirements, self.quality_scale, &self.config)
     }
 
     fn gate(&self, fits: &[Fit], grades: impl Iterator<Item = usize> + Clone) -> QualityGate {
@@ -384,11 +372,8 @@ impl<'a> RoutePreview<'a> {
                 requirements,
             ));
         }
-        let fits: Vec<Fit> = self
-            .grades
-            .iter()
-            .map(|grade| self.fit(grade, &requirements, self.quality_scale))
-            .collect();
+        let bars = self.bars(&requirements);
+        let fits: Vec<Fit> = self.grades.iter().map(|grade| bars.fit(grade)).collect();
         let gate = self.gate(&fits, self.admitted.iter().map(|route| route.grade));
         if let Some(reason) = gate.refusal {
             return Err(refused(reason, requirements));
@@ -571,16 +556,11 @@ impl<'a> RoutePreview<'a> {
     ) -> bool {
         self.demand_is_valid(requirements)
             && candidates.found.iter().any(|candidate| {
+                let bars = DemandBars::new(requirements, candidate.quality_scale, &self.config);
                 let fits: Vec<Fit> = candidate
                     .routes
                     .iter()
-                    .map(|(grade, _)| {
-                        self.fit(
-                            &candidates.grades[*grade],
-                            requirements,
-                            candidate.quality_scale,
-                        )
-                    })
+                    .map(|(grade, _)| bars.fit(&candidates.grades[*grade]))
                     .collect();
                 self.gate(&fits, 0..fits.len())
                     .shortlist
@@ -603,7 +583,7 @@ impl<'a> RoutePreview<'a> {
 
     /// Whether this grade clears the bar of a demand on the scale in force.
     pub fn clears(&self, fact: &ModelFact, requirements: &ModelRequirements) -> bool {
-        self.fit(fact, requirements, self.quality_scale).clears
+        self.bars(requirements).fit(fact).clears
     }
 
     /// Highest clearing IQ for each grade selection can actually run, without
@@ -699,11 +679,8 @@ impl<'a> RoutePreview<'a> {
         others: &RouteTaskProfiles,
     ) -> HashMap<String, PreviewCost> {
         let profiles = self.profiles.borrow()[set.0].clone();
-        let fits: Vec<Fit> = self
-            .grades
-            .iter()
-            .map(|grade| self.fit(grade, requirements, self.quality_scale))
-            .collect();
+        let bars = self.bars(requirements);
+        let fits: Vec<Fit> = self.grades.iter().map(|grade| bars.fit(grade)).collect();
         let gate = self.gate(&fits, self.admitted.iter().map(|route| route.grade));
         let shortlist = if gate.shortlist.is_empty() {
             (0..self.admitted.len()).collect()
@@ -795,8 +772,9 @@ impl<'a> RoutePreview<'a> {
         recoveries
             .0
             .earliest(|fact, scale| {
-                measure_adequacy(fact, requirements, scale, &self.config, false)
-                    .clears_adequacy_floor()
+                DemandBars::new(requirements, scale, &self.config)
+                    .fit(fact)
+                    .clears
             })
             .map(|(at, route)| (at, route.to_owned()))
     }

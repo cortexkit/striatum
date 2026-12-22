@@ -2713,10 +2713,12 @@ impl ClassContext {
         model: &str,
         priced_per_token: bool,
     ) -> (RosterBuild, BTreeMap<String, i64>) {
-        let (mut roster, fenced) =
-            self.build_route_roster(provider, model, priced_per_token, false);
-        roster.skip_route_fenced(&fenced);
-        (roster, fenced)
+        self.shared_roster(provider, model, priced_per_token, || {
+            let (mut roster, fenced) =
+                self.build_route_roster(provider, model, priced_per_token, false);
+            roster.skip_route_fenced(&fenced);
+            (roster, fenced)
+        })
     }
 
     /// Admission applies the condition gate after the decision's tier, size,
@@ -3609,6 +3611,16 @@ impl ClassContext {
     }
 
     pub(super) fn allocation_context(
+        &self,
+        provider: &str,
+        model: &str,
+    ) -> striatum_core::accounts::AllocationContext {
+        self.shared_allocation(provider, model, || {
+            self.find_allocation_context(provider, model)
+        })
+    }
+
+    fn find_allocation_context(
         &self,
         provider: &str,
         model: &str,

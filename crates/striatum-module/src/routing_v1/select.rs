@@ -54,7 +54,7 @@ mod eligible_routes;
 #[cfg(test)]
 mod eligible_routes_tests;
 pub(super) mod keyless;
-mod prepared;
+pub(super) mod prepared;
 pub(super) mod preview;
 mod price_answer;
 #[cfg(test)]
@@ -641,8 +641,10 @@ fn record_pinned_refusal(
 }
 
 /// Catalog/configuration data shared by a tier fallback or all seats of a panel.
-/// Account evidence and route state are deliberately not retained here: an
-/// earlier seat can consume a probe or add an in-flight request.
+/// The account evidence and route state of a live selection are deliberately
+/// not retained here: an earlier seat can consume a probe or add an in-flight
+/// request. The evaluations of one page change nothing for each other, so they
+/// share theirs in `preparations`.
 #[derive(Clone)]
 pub(super) struct RequestInputs {
     pub(super) live_config: std::sync::Arc<config_overrides::LiveConfig>,
@@ -1460,6 +1462,10 @@ async fn select_at_tier_attempt(
         panel_seat && evaluation.is_some() && service_tier.is_none() && unpriceable.is_empty();
     let common = inputs.common.clone().filter(|_| shares_attempt);
     let mut prepare = || {
+        #[cfg(test)]
+        if panel_seat && evaluation.is_some() {
+            prepared::count_page_build(&shared.operator_config, 2);
+        }
         attempt::prepare(
             params,
             caller,
@@ -3183,8 +3189,7 @@ impl<'a> Selection<'a> {
         self.check_eligible_pin(pin, &selected, variant)?;
         // Hard pin admission remains shared with legacy selection. Reprice only
         // the admitted route, retaining its real demand's profile bucket.
-        let mut input = self.pass().input(available, snapshot.clone());
-        let mut fact = input
+        let mut fact = self
             .facts
             .iter()
             .find(|fact| {
@@ -3193,14 +3198,14 @@ impl<'a> Selection<'a> {
                     && fact.variant == selected.prompt_params.variant
             })
             .or_else(|| {
-                input.facts.iter().find(|fact| {
+                self.facts.iter().find(|fact| {
                     fact.provider_id == selected.model.provider_id
                         && fact.model_id == selected.model.model_id
                         && fact.variant.is_none()
                 })
             })
             .or_else(|| {
-                input.facts.iter().find(|fact| {
+                self.facts.iter().find(|fact| {
                     fact.provider_id == selected.model.provider_id
                         && fact.model_id == selected.model.model_id
                 })
@@ -3208,7 +3213,11 @@ impl<'a> Selection<'a> {
             .expect("pin admission selected a catalog fact")
             .clone();
         fact.variant = selected.prompt_params.variant.clone();
-        input.facts = vec![fact];
+        let mut input = select_policy::SelectionPass {
+            facts: &[fact],
+            ..self.pass()
+        }
+        .input(available, snapshot.clone());
         input.operator_exclude_keys.clear();
         input.requirements = ModelRequirements { iq: 0.0, eq: 0.0 };
         input

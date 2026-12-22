@@ -13,6 +13,7 @@ use super::attempt::Attempt;
 use super::*;
 use crate::account_selection::Sweep;
 use crate::account_state::AccountState;
+use crate::routing_v1::panels::Field;
 use crate::routing_v1::runners::Registry;
 
 /// The inputs of one selection, which it may change.
@@ -26,6 +27,21 @@ pub(in crate::routing_v1) struct PricedInputs {
 }
 
 impl PricedInputs {
+    /// What a new panel chooses from. The panels of a task ask for the same
+    /// and differ only in their class.
+    pub fn panel_field(
+        self,
+        request: &cortexkit_role_routing::panel::SelectPanelRequest,
+        find: impl FnOnce(Self) -> Result<Field, Refusal>,
+    ) -> Result<Arc<Field>, Refusal> {
+        let Some(common) = self.common.clone() else {
+            return find(self).map(Arc::new);
+        };
+        let mut key = serde_json::to_value(request).map_err(store_refusal)?;
+        without(&mut key, "class");
+        common.fields.get(key, || find(self))
+    }
+
     /// The registry that `build` makes from these facts. `key` names what else
     /// it depends on.
     fn registry(
@@ -123,6 +139,12 @@ impl<K: PartialEq, V> Once<K, V> {
     }
 }
 
+fn without(request: &mut Value, member: &str) {
+    if let Some(members) = request.as_object_mut() {
+        members.remove(member);
+    }
+}
+
 /// The state of the accounts and the payment that a preparation starts from.
 #[derive(PartialEq)]
 struct Start {
@@ -156,6 +178,8 @@ pub(super) struct Common {
     registries: Once<RegistryKey, Registry>,
     /// By the seat's request without its pin.
     attempts: Once<Value, Attempt>,
+    /// By the panel's request without its class.
+    fields: Once<Value, Field>,
 }
 
 impl Common {
@@ -178,9 +202,7 @@ impl Common {
         find: impl FnOnce() -> Result<Attempt, Refusal>,
     ) -> Result<Arc<Attempt>, Refusal> {
         let mut key = params.clone();
-        if let Some(members) = key.as_object_mut() {
-            members.remove("pin");
-        }
+        without(&mut key, "pin");
         self.attempts.get(key, find)
     }
 }
@@ -211,8 +233,6 @@ impl RequestInputs {
             purchased_credit_provider: purchased_credit_provider.map(str::to_owned),
         };
         let common = preparations.0.get(start, || {
-            #[cfg(test)]
-            count_page_build(&self.operator_config, 0);
             let inputs = self.price(
                 deps,
                 Some(accounts),
@@ -234,6 +254,7 @@ impl RequestInputs {
                 accounts: after,
                 registries: Default::default(),
                 attempts: Default::default(),
+                fields: Default::default(),
             })
         })?;
         Ok(common.inputs(accounts))
@@ -246,6 +267,10 @@ impl RequestInputs {
         priced_per_token: bool,
         purchased_credit_provider: Option<&str>,
     ) -> Result<PricedInputs, Refusal> {
+        #[cfg(test)]
+        if accounts.is_some() {
+            count_page_build(&self.operator_config, 0);
+        }
         let crate::PreparedSelectionInputs {
             catalog_snapshot,
             now,
@@ -282,14 +307,17 @@ impl RequestInputs {
     }
 }
 
-/// How often the evaluations under one configuration priced the facts, built
-/// a registry and worked out the candidates of panel seats.
+/// How often the evaluations under one configuration priced the facts,
+/// built a registry, and worked out what panel seats and panels choose from.
 #[cfg(test)]
-static PAGE_BUILDS: Mutex<std::collections::BTreeMap<usize, [usize; 3]>> =
+static PAGE_BUILDS: Mutex<std::collections::BTreeMap<usize, [usize; 4]>> =
     Mutex::new(std::collections::BTreeMap::new());
 
 #[cfg(test)]
-pub(super) fn count_page_build(config: &Arc<config_overrides::LiveConfig>, stage: usize) {
+pub(in crate::routing_v1) fn count_page_build(
+    config: &Arc<config_overrides::LiveConfig>,
+    stage: usize,
+) {
     PAGE_BUILDS
         .lock()
         .unwrap()
@@ -300,7 +328,7 @@ pub(super) fn count_page_build(config: &Arc<config_overrides::LiveConfig>, stage
 #[cfg(test)]
 pub(in crate::routing_v1) fn take_page_builds(
     config: &Arc<config_overrides::LiveConfig>,
-) -> [usize; 3] {
+) -> [usize; 4] {
     let key = Arc::as_ptr(config) as usize;
     PAGE_BUILDS.lock().unwrap().remove(&key).unwrap_or_default()
 }

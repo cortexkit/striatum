@@ -51,6 +51,77 @@ impl AdequacyScore {
     }
 }
 
+/// The quality bars that one demand sets. A preview judges hundreds of facts
+/// by each of its demands, and the bars are the costly part.
+pub(crate) struct DemandBars([Option<Bar>; QUALITY_METRICS.len()]);
+
+struct Bar {
+    metric: ModelMetric,
+    requirement: f64,
+    target: f64,
+}
+
+/// How a fact fits the bars, without the audit of an [`AdequacyScore`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Fit {
+    pub adequacy: f64,
+    pub raw_adequacy: f64,
+    /// See [`AdequacyScore::clears_adequacy_floor`].
+    pub clears: bool,
+}
+
+impl DemandBars {
+    pub fn new(
+        requirements: &ModelRequirements,
+        scale: QualityScale,
+        config: &RoutingConfig,
+    ) -> Self {
+        Self(QUALITY_METRICS.map(|metric| {
+            let requirement = requirements.get(metric);
+            let score_at_100 = match metric {
+                ModelMetric::Elo => scale.elo,
+                ModelMetric::Eq => scale.eq,
+                ModelMetric::Speed => unreachable!("speed is not a quality gate"),
+            };
+            (requirement != 0.0).then(|| Bar {
+                metric,
+                requirement,
+                target: demand_bar(score_at_100, requirement, config.demand_exponent),
+            })
+        }))
+    }
+
+    pub fn fit(&self, fact: &ModelFact) -> Fit {
+        let mut numerator = 0.0;
+        let mut denominator = 0.0;
+        let mut each_clears = true;
+        for bar in self.0.iter().flatten() {
+            let fit = fit_ratio(fact.scores.get(bar.metric), bar.target);
+            numerator += fit * bar.requirement;
+            denominator += bar.requirement;
+            each_clears &= fit >= ADEQUACY_FLOOR;
+        }
+        if denominator == 0.0 {
+            return Fit {
+                adequacy: 1.0,
+                raw_adequacy: 1.0,
+                clears: true,
+            };
+        }
+        let raw_adequacy = numerator / denominator;
+        let adequacy = if fact.confidence == Confidence::Unknown {
+            (raw_adequacy - UNKNOWN_FACT_CONFIDENCE_PENALTY).max(0.0)
+        } else {
+            raw_adequacy
+        };
+        Fit {
+            adequacy,
+            raw_adequacy,
+            clears: adequacy >= ADEQUACY_FLOOR && each_clears,
+        }
+    }
+}
+
 /// Score how well a fact clears this request's quality bars.
 pub fn score_adequacy(
     fact: &ModelFact,
@@ -58,51 +129,26 @@ pub fn score_adequacy(
     scale: QualityScale,
     config: &RoutingConfig,
 ) -> AdequacyScore {
-    measure_adequacy(fact, requirements, scale, config, true)
-}
-
-/// [`score_adequacy`], leaving `explanation` empty unless `explain` is set. A
-/// preview scores the same routes for hundreds of demands and never shows the
-/// text, which costs far more than the numbers.
-pub(crate) fn measure_adequacy(
-    fact: &ModelFact,
-    requirements: &ModelRequirements,
-    scale: QualityScale,
-    config: &RoutingConfig,
-    explain: bool,
-) -> AdequacyScore {
+    let bars = DemandBars::new(requirements, scale, config);
+    let Fit {
+        adequacy,
+        raw_adequacy,
+        ..
+    } = bars.fit(fact);
     let mut metrics: BTreeMap<ModelMetric, MetricFit> = BTreeMap::new();
     let mut explanation: Vec<String> = Vec::new();
-    let mut numerator = 0.0;
-    let mut denominator = 0.0;
-
-    for metric in QUALITY_METRICS {
-        let requirement = requirements.get(metric);
-        if requirement == 0.0 {
-            continue;
-        }
-        let fact_score = fact.scores.get(metric);
-        let score_at_100 = match metric {
-            ModelMetric::Elo => scale.elo,
-            ModelMetric::Eq => scale.eq,
-            ModelMetric::Speed => unreachable!("speed is not a quality gate"),
-        };
-        let target = demand_bar(score_at_100, requirement, config.demand_exponent);
-        let fit = fit_ratio(fact_score, target);
-        numerator += fit * requirement;
-        denominator += requirement;
+    for bar in bars.0.iter().flatten() {
+        let fact_score = fact.scores.get(bar.metric);
+        let fit = fit_ratio(fact_score, bar.target);
         metrics.insert(
-            metric,
+            bar.metric,
             MetricFit {
-                requirement,
+                requirement: bar.requirement,
                 fact: fact_score,
-                target,
+                target: bar.target,
                 fit,
             },
         );
-        if !explain {
-            continue;
-        }
         let tail = if fit >= 1.0 {
             "clears".to_string()
         } else {
@@ -110,41 +156,28 @@ pub(crate) fn measure_adequacy(
         };
         explanation.push(format!(
             "{}: need {}/100 (bar {:.0}), have {:.0} → {}",
-            metric.as_str(),
-            fmt_num(requirement),
-            target,
+            bar.metric.as_str(),
+            fmt_num(bar.requirement),
+            bar.target,
             fact_score,
             tail,
         ));
     }
-
-    if denominator == 0.0 {
-        explanation.extend(explain.then(|| {
-            "capability-only: no quality bar (differentiated by cost/speed objective)".to_string()
-        }));
-        return AdequacyScore {
-            adequacy: 1.0,
-            raw_adequacy: 1.0,
-            metrics,
-            capability_only: true,
-            explanation,
-        };
-    }
-
-    let raw_adequacy = numerator / denominator;
-    let mut adequacy = raw_adequacy;
-    if fact.confidence == Confidence::Unknown {
-        adequacy = (adequacy - UNKNOWN_FACT_CONFIDENCE_PENALTY).max(0.0);
-        explanation.extend(
-            explain.then(|| format!("unknown-fact penalty −{UNKNOWN_FACT_CONFIDENCE_PENALTY:.2}")),
+    let capability_only = metrics.is_empty();
+    if capability_only {
+        explanation.push(
+            "capability-only: no quality bar (differentiated by cost/speed objective)".to_string(),
         );
+    } else if fact.confidence == Confidence::Unknown {
+        explanation.push(format!(
+            "unknown-fact penalty −{UNKNOWN_FACT_CONFIDENCE_PENALTY:.2}"
+        ));
     }
-
     AdequacyScore {
         adequacy,
         raw_adequacy,
         metrics,
-        capability_only: false,
+        capability_only,
         explanation,
     }
 }

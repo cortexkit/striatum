@@ -20,6 +20,7 @@ const PLAN: &str = "example-subscription";
 
 mod draft_effects_tests;
 mod live_page_tests;
+mod sharing_tests;
 mod timing_tests;
 mod vectors_tests;
 

@@ -763,59 +763,39 @@ struct CatalogSeats {
     diagnostics: super::effort_preview::Diagnostics,
 }
 
-async fn candidates(
+/// What the panels of one task choose from, before the panel's class matters.
+#[derive(Clone)]
+pub(super) struct Field {
+    facts: Vec<striatum_core::ModelFact>,
+    snapshot: striatum_core::ModelRouteStateSnapshot,
+    rejected: Vec<PanelRejectedCandidate>,
+    stored_ids: HashMap<String, String>,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn field(
     request: &SelectPanelRequest,
-    extra_exclude: &[String],
-    served_history: &BTreeSet<String>,
     standing: &[&PanelSeat],
-    caller: &Caller,
+    prepared: super::select::PricedInputs,
+    policy: &crate::config_policy::ConsumerPolicy,
+    metered: bool,
+    layers: &crate::tier_settings::Layers,
     deps: &Deps<'_>,
     dry: Option<&DryRun<'_>>,
     shared: &super::select::RequestInputs,
-) -> Result<
-    (
-        scoring::SelectedPanel,
-        bool,
-        Vec<PanelRejectedCandidate>,
-        HashMap<String, String>,
-        CatalogSeats,
-    ),
-    Refusal,
-> {
-    let config = &shared.operator_config;
-    let live = &shared.live_config;
-    // Validate the requested project id against the caller's daemon-stamped
-    // project before reading candidates, even if the panel will be empty.
-    let (layers, _) = super::scoped_settings(
-        request.settings.as_ref(),
-        caller,
-        deps,
-        config,
-        Some(&shared.project_views),
-    )
-    .await?;
-    let aliases = &shared.catalog_targets;
-    let consumers = shared.consumers();
-    let mut policy =
-        config.consumer_policy(&request.consumer, &Default::default(), &consumers.policies);
-    let project_runners = layers.runners(&request.consumer, config, policy.runners.as_deref());
-    if let Some(runners) = project_runners {
-        policy.runners = Some(runners);
-        policy.runner = None;
+) -> Result<Field, Refusal> {
+    #[cfg(test)]
+    if dry.is_some() {
+        super::select::prepared::count_page_build(&shared.operator_config, 3);
     }
-    let metered = crate::select_policy::priced_per_token(
-        &policy,
-        crate::select_policy::Consumer::from_id(&request.consumer),
-    );
-    // A dry run reads and repairs its private account state and grants no
-    // probe, exactly as select's evaluation path does.
-    let prepared = shared.priced(deps, dry.map(|dry| dry.accounts), metered, None)?;
+    let config = &shared.operator_config;
+    let aliases = &shared.catalog_targets;
     let registry = {
         let credentials = deps.broca_credentials.lock().map_err(store_refusal)?;
         shared.task_registry(
             &prepared,
             &credentials,
-            &policy,
+            policy,
             super::now_ms(),
             request.harness.as_deref(),
             &request.seat_request(&[]).requirements,
@@ -870,7 +850,7 @@ async fn candidates(
         .unwrap_or(&request.consumer);
     super::select::keyless::clear_account_state(&keyless, &mut facts, &mut snapshot);
     if let Some(classes) = &mut priced.classes {
-        let tiers = layers.tier_resolver(&config, tier_consumer);
+        let tiers = layers.tier_resolver(config, tier_consumer);
         classes.apply_configured_service_tiers(
             &mut facts,
             |fact| {
@@ -1001,6 +981,79 @@ async fn candidates(
             fact.max_output_tokens = None;
         }
     }
+    Ok(Field {
+        facts,
+        snapshot,
+        rejected,
+        stored_ids,
+    })
+}
+
+async fn candidates(
+    request: &SelectPanelRequest,
+    extra_exclude: &[String],
+    served_history: &BTreeSet<String>,
+    standing: &[&PanelSeat],
+    caller: &Caller,
+    deps: &Deps<'_>,
+    dry: Option<&DryRun<'_>>,
+    shared: &super::select::RequestInputs,
+) -> Result<
+    (
+        scoring::SelectedPanel,
+        bool,
+        Vec<PanelRejectedCandidate>,
+        HashMap<String, String>,
+        CatalogSeats,
+    ),
+    Refusal,
+> {
+    let config = &shared.operator_config;
+    let live = &shared.live_config;
+    // Validate the requested project id against the caller's daemon-stamped
+    // project before reading candidates, even if the panel will be empty.
+    let (layers, _) = super::scoped_settings(
+        request.settings.as_ref(),
+        caller,
+        deps,
+        config,
+        Some(&shared.project_views),
+    )
+    .await?;
+    let aliases = &shared.catalog_targets;
+    let consumers = shared.consumers();
+    let mut policy =
+        config.consumer_policy(&request.consumer, &Default::default(), &consumers.policies);
+    let project_runners = layers.runners(&request.consumer, config, policy.runners.as_deref());
+    if let Some(runners) = project_runners {
+        policy.runners = Some(runners);
+        policy.runner = None;
+    }
+    let metered = crate::select_policy::priced_per_token(
+        &policy,
+        crate::select_policy::Consumer::from_id(&request.consumer),
+    );
+    // A dry run reads and repairs its private account state and grants no
+    // probe, exactly as select's evaluation path does.
+    let prepared = shared.priced(deps, dry.map(|dry| dry.accounts), metered, None)?;
+    let find = |prepared| {
+        field(
+            request, standing, prepared, &policy, metered, &layers, deps, dry, shared,
+        )
+    };
+    let field = if standing.is_empty() {
+        prepared.panel_field(request, find)?
+    } else {
+        Arc::new(find(prepared)?)
+    };
+    let Field {
+        mut facts,
+        snapshot,
+        mut rejected,
+        stored_ids,
+    } = Arc::unwrap_or_clone(field);
+    let canonical_id =
+        |key: &str| stored_ids.get(&striatum_core::score_alias::catalog_key(aliases, key));
     let class = class(request)?;
     let panel_policy = crate::panel_policy::class_policy(config.panels(), class);
     let class_consumer = if class == scoring::PanelClass::Lab {

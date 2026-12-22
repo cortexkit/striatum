@@ -6,13 +6,15 @@
 //! with its private [`Sweep`](super::Sweep). They live as long as the sweep and
 //! its forks. A live selection has no sweep, so it never reads or adds one.
 //!
-//! Only answers that are pure readings of a [`ClassContext`] are kept. Every
-//! task still builds its own context, because building one also repairs the
-//! sweep's private account state.
+//! Only answers that are pure readings of a [`ClassContext`] are kept here.
+//! Building a context also repairs the sweep's private account state, so a
+//! context is reused only together with the state it leaves behind (see
+//! `routing_v1::select::prepared`).
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
+use striatum_core::accounts::AllocationContext;
 use striatum_core::{CredentialRefusalMark, ModelFact};
 
 use super::class_context::ProbeHoldKey;
@@ -78,6 +80,8 @@ impl SharedAnswers {
             tiers: Default::default(),
             blocks: Default::default(),
             fence_resets: Default::default(),
+            rosters: Default::default(),
+            allocations: Default::default(),
         });
         groups.push(Arc::clone(&group));
         group
@@ -92,7 +96,12 @@ pub(super) struct Group {
     tiers: Answers<BTreeSet<Option<String>>>,
     blocks: Answers<Option<AccountBlock>>,
     fence_resets: Answers<Option<i64>>,
+    rosters: Answers<FencedRoster>,
+    allocations: Answers<AllocationContext>,
 }
+
+/// A route's roster and the accounts its fences took out of it.
+type FencedRoster = (RosterBuild, BTreeMap<String, i64>);
 
 /// The inputs that belong to one question.
 #[derive(Clone, PartialEq, Eq, Hash)]
@@ -254,14 +263,29 @@ impl ClassContext {
                 Err(self.blocked_account(provider, model, priced_per_token))
             }
         };
-        let Some(group) = self.group() else {
-            return find();
-        };
-        group.admission.get(
-            self.route_key(provider, model, priced_per_token),
-            self.fact_for(provider, model),
+        self.shared(
+            |group| &group.admission,
+            (provider, model, priced_per_token),
             find,
         )
+    }
+
+    /// The answer for one route from the group's `answers`, or worked out anew
+    /// for a context that shares none.
+    fn shared<T: Clone>(
+        &self,
+        answers: impl Fn(&Group) -> &Answers<T>,
+        (provider, model, priced_per_token): (&str, &str, bool),
+        find: impl FnOnce() -> T,
+    ) -> T {
+        match self.group() {
+            Some(group) => answers(group).get(
+                self.route_key(provider, model, priced_per_token),
+                self.fact_for(provider, model),
+                find,
+            ),
+            None => find(),
+        }
     }
 
     pub(super) fn shared_mark(
@@ -283,11 +307,7 @@ impl ClassContext {
         model: &str,
         find: impl FnOnce() -> BTreeSet<Option<String>>,
     ) -> BTreeSet<Option<String>> {
-        let Some(group) = self.group() else {
-            return find();
-        };
-        let key = self.route_key(provider, model, false);
-        group.tiers.get(key, self.fact_for(provider, model), find)
+        self.shared(|group| &group.tiers, (provider, model, false), find)
     }
 
     pub(super) fn shared_block(
@@ -297,16 +317,15 @@ impl ClassContext {
         priced_per_token: bool,
         find: impl FnOnce() -> Option<AccountBlock>,
     ) -> Option<AccountBlock> {
-        let find = || {
-            #[cfg(test)]
-            count_block(&self.config);
-            find()
-        };
-        let Some(group) = self.group() else {
-            return find();
-        };
-        let key = self.route_key(provider, model, priced_per_token);
-        group.blocks.get(key, self.fact_for(provider, model), find)
+        self.shared(
+            |group| &group.blocks,
+            (provider, model, priced_per_token),
+            || {
+                #[cfg(test)]
+                count_block(&self.config);
+                find()
+            },
+        )
     }
 
     pub(super) fn shared_fence_reset(
@@ -316,13 +335,34 @@ impl ClassContext {
         priced_per_token: bool,
         find: impl FnOnce() -> Option<i64>,
     ) -> Option<i64> {
-        let Some(group) = self.group() else {
-            return find();
-        };
-        let key = self.route_key(provider, model, priced_per_token);
-        group
-            .fence_resets
-            .get(key, self.fact_for(provider, model), find)
+        self.shared(
+            |group| &group.fence_resets,
+            (provider, model, priced_per_token),
+            find,
+        )
+    }
+
+    pub(super) fn shared_roster(
+        &self,
+        provider: &str,
+        model: &str,
+        priced_per_token: bool,
+        find: impl FnOnce() -> FencedRoster,
+    ) -> FencedRoster {
+        self.shared(
+            |group| &group.rosters,
+            (provider, model, priced_per_token),
+            find,
+        )
+    }
+
+    pub(super) fn shared_allocation(
+        &self,
+        provider: &str,
+        model: &str,
+        find: impl FnOnce() -> AllocationContext,
+    ) -> AllocationContext {
+        self.shared(|group| &group.allocations, (provider, model, false), find)
     }
 
     fn route_key(&self, provider: &str, model: &str, priced_per_token: bool) -> RouteKey {

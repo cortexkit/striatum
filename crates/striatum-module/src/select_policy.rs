@@ -321,25 +321,31 @@ pub(crate) fn prepare_candidates(
             catalog_providers
                 .providers
                 .retain(|provider| !catalog_targets.contains_key(provider));
+            // Which providers a login serves doesn't depend on the model.
+            let provider_logins: Vec<_> = rows
+                .iter()
+                .filter(|row| {
+                    row.state == "active"
+                        && row.categories.iter().any(|category| {
+                            matches!(category.as_str(), "llm-provider" | "llm-gateway")
+                        })
+                })
+                .map(|row| {
+                    let providers =
+                        crate::broca_credentials::credential_providers(row, &catalog_providers);
+                    (row, providers)
+                })
+                .collect();
             let mut metered_accounts = std::collections::HashSet::new();
             for fact in facts {
                 let route = fact_route_keys(fact);
                 if keyless_routes.is_some_and(|routes| routes.contains(&route.route_key)) {
                     continue;
                 }
-                let provider_rows: Vec<_> = rows
+                let provider_rows: Vec<_> = provider_logins
                     .iter()
-                    .filter(|row| {
-                        row.state == "active"
-                            && row.categories.iter().any(|category| {
-                                matches!(category.as_str(), "llm-provider" | "llm-gateway")
-                            })
-                            && crate::broca_credentials::credential_providers(
-                                row,
-                                &catalog_providers,
-                            )
-                            .contains(&fact.provider_id)
-                    })
+                    .filter(|(_, providers)| providers.contains(&fact.provider_id))
+                    .map(|(row, _)| *row)
                     .collect();
                 let serving: Vec<_> = provider_rows
                     .iter()
