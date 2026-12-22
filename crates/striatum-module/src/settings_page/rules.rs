@@ -566,12 +566,26 @@ impl Rules<'_> {
             }
         }
         let next = config.with_rules_at(key, rules);
-        self.tidy(
+        let tidied = self.tidy(
             &next,
             key,
             Some(task),
             matches!(way, Way::Inherited | Way::InheritedRules(_)),
-        )
+        );
+        self.keep_decision(config, tidied, key)
+    }
+
+    /// An empty `automatic_for` on a plan changes no state, so it looks like
+    /// one that can go. But it records that a person decided against automatic
+    /// use of a paid key, and a click on another rule must not undo that.
+    fn keep_decision(&self, before: &LiveConfig, after: LiveConfig, key: &str) -> LiveConfig {
+        let list = |config: &LiveConfig| config.rules_at(key)?.automatic_for.clone();
+        if key.contains('/') || list(&after).is_some() || list(before) != Some(Vec::new()) {
+            return after;
+        }
+        let mut rules = after.rules_at(key).cloned().unwrap_or_default();
+        rules.automatic_for = Some(Vec::new());
+        after.with_rules_at(key, rules)
     }
 
     /// Whether two values of a list have the same effect on every known name. A

@@ -457,7 +457,7 @@ Overrides by model, keyed `provider/model` or `provider/model/variant`. A field 
 
 ### `/models/automatic_for`
 
-Consumers, with their dotted names, that may choose this model automatically although `pin_only` (on the model or its provider) or the billing rule for pay-per-use models otherwise requires naming it. All other consumers still have to name it. It never overrides `only_for`, `not_for`, `pin_only_for` or the provider's `models` list. Omit it to inherit the provider's list.
+Consumers, with their dotted names, that may choose this model automatically although `pin_only` (on the model or its provider) or the billing rule for pay-per-use models otherwise requires naming it. All other consumers still have to name it. It never overrides `only_for`, `not_for`, `pin_only_for` or the provider's `models` list. Omit it to inherit the provider's list. An empty list lets nobody, and records that decision.
 
 ### `/models/cost_per_mtok_out`
 
@@ -777,7 +777,7 @@ This provider's weekly quota reserve, from 0 to 100 percent. Omit it to use `/ac
 
 ### `/providers/automatic_for`
 
-Consumers, with their dotted names, that may choose this provider's models automatically although `pin_only` or the billing rule for pay-per-use providers otherwise requires naming them. All other consumers still have to name a model. It never overrides `only_for`, `not_for`, `pin_only_for` or `/providers/models`, and it doesn't lift a `pin_only: true` set on a model.
+Consumers, with their dotted names, that may choose this provider's models automatically although `pin_only` or the billing rule for pay-per-use providers otherwise requires naming them. All other consumers still have to name a model. It never overrides `only_for`, `not_for`, `pin_only_for` or `/providers/models`, and it doesn't lift a `pin_only: true` set on a model. An empty list lets nobody, and records that decision.
 
 ### `/providers/banked_resets`
 

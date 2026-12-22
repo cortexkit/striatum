@@ -459,11 +459,15 @@ fn plan_wide_changes_reach_the_models_that_followed_the_plan() {
             let included = mark.unwrap_or(plan == "covered");
             assert_eq!(on.is_none(), included, "{plan}\n{text}");
             let mut cases = vec![(reset, None)];
+            let answer = |on: bool| change(json!({"kind": "paid_choice", "plan": plan, "on": on}));
             if let Some(on) = on.map(|setting| setting.value) {
                 cases.push((paid(!on), Some((paid(on), !on))));
+                cases.extend([(answer(true), None), (answer(false), None)]);
             } else {
-                let refused = draft.change(&subjects, &paid(false));
-                assert_eq!(reason(refused), ChangeProblem::NotPaid, "{plan}\n{text}");
+                for change in [paid(false), answer(false), answer(true)] {
+                    let refused = draft.change(&subjects, &change);
+                    assert_eq!(reason(refused), ChangeProblem::NotPaid, "{plan}\n{text}");
+                }
             }
             for (value, undo) in cases {
                 let next = match draft.change(&subjects, &value) {
@@ -512,5 +516,86 @@ fn plan_wide_changes_reach_the_models_that_followed_the_plan() {
     assert!(
         switched > 80 && followed > 200 && kept > 100,
         "{switched} {followed} {kept}"
+    );
+}
+
+/// Random clicks of every kind that touches rules, with answers about the paid
+/// plan in between. A "no" stays until a click changes the list it is saved in,
+/// and neither answer depends on what was pressed before.
+#[test]
+fn answers_about_a_paid_plan_hold_through_random_clicks() {
+    let subjects = world();
+    let mut random = Random(0x70_11ed);
+    let targets = targets();
+    let toll = Target::Plan("toll".into());
+    let (mut allowed, mut declined, mut kept) = (0, 0, 0);
+    for _ in 0..120 {
+        let text = settings(&mut random).to_string();
+        let mut draft = draft(&text);
+        for _ in 0..12 {
+            let task = TASKS[random.below(TASKS.len())];
+            let target = targets[random.below(targets.len())].clone();
+            let on = random.one_in(2);
+            let click = match random.below(6) {
+                0 | 1 => change(json!({"kind": "paid_choice", "plan": "toll", "on": on})),
+                2 => change(json!({"kind": "paid_automatic", "plan": "toll", "on": on})),
+                3 => change(json!({"kind": "keep_free", "plan": "toll", "percent": 7})),
+                _ => rule(
+                    &target,
+                    task,
+                    ["automatic", "named", "never"][random.below(3)],
+                ),
+            };
+            let case = || format!("{click:?} on {}\n{text}", edits(&draft));
+            let next = match draft.change(&subjects, &click) {
+                Ok(next) => next,
+                Err(Refusal::InvalidChange { .. }) => continue,
+                Err(other) => panic!("{other:?} {}", case()),
+            };
+            let own = |draft: &Draft| {
+                let config = delivered(Some(&text), None, draft.edits());
+                let rules = config.rules_at("toll").cloned().unwrap_or_default();
+                (rules.pin_only, rules.automatic_for)
+            };
+            let (before, after) = (own(&draft), own(&next));
+            match &click {
+                Change::PaidChoice { on: true, .. } => {
+                    allowed += 1;
+                    assert_eq!(after.0, Some(false), "{}", case());
+                    let switch = json!({"kind": "paid_automatic", "plan": "toll", "on": true});
+                    let switched = draft.change(&subjects, &change(switch)).unwrap();
+                    assert_eq!(edits(&next), edits(&switched), "{}", case());
+                }
+                Change::PaidChoice { on: false, .. } => {
+                    declined += 1;
+                    assert_eq!(after.1, Some(vec![]), "{}", case());
+                    assert_ne!(after.0, Some(false), "{}", case());
+                    let config = delivered(Some(&text), None, next.edits());
+                    for task in TASKS {
+                        assert_ne!(
+                            selected(&config, &subjects, &toll, task),
+                            CellState::Automatic,
+                            "{task} {}",
+                            case()
+                        );
+                    }
+                }
+                Change::Rule {
+                    target,
+                    state: super::rules::RuleChoice::Automatic,
+                    ..
+                } if *target == toll => {}
+                _ if before.1 == Some(vec![]) => {
+                    kept += 1;
+                    assert_eq!(after.1, Some(vec![]), "{}", case());
+                }
+                _ => {}
+            }
+            draft = next;
+        }
+    }
+    assert!(
+        allowed > 80 && declined > 80 && kept > 100,
+        "{allowed} {declined} {kept}"
     );
 }

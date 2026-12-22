@@ -18,7 +18,9 @@ use super::{provider_refusal, refuse_unknown_members, select, store_refusal, Cal
 #[cfg(test)]
 use crate::catalog_trust::page_catalog;
 use crate::catalog_trust::{PageCatalog, PageState};
-use crate::settings_page::{open_draft, Base, Change, Choice, Draft, Edit, Locked, Setting, View};
+use crate::settings_page::{
+    open_draft, Base, Change, Choice, Draft, Edit, Locked, PaidChoice, Setting, View,
+};
 
 mod capture;
 mod comparison;
@@ -43,6 +45,9 @@ struct Page<'a> {
     models: Vec<models::Row>,
     notices: Vec<notices::Notice>,
     quick_setup: Option<crate::settings_page::Answers>,
+    /// There only while its question is open.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    paid_choice: Option<PaidChoice>,
     #[serde(skip_serializing_if = "Option::is_none")]
     changes: Option<comparison::Comparison>,
 }
@@ -166,6 +171,7 @@ async fn page(params: &Value, caller: &Caller, deps: &Deps<'_>) -> Result<Value,
         models: models::rows(&shown, &view, &answers),
         notices,
         quick_setup,
+        paid_choice: paid_choice(&shown, &view),
         changes,
     };
     let reply = serde_json::to_value(page).map_err(store_refusal)?;
@@ -264,6 +270,20 @@ impl Shown {
             PageState::Withdrawn => Some("catalog_withdrawn"),
         }
     }
+}
+
+/// Whether a person still has to decide about a paid key. Before the catalog is
+/// there, nobody knows yet which models that key could run.
+fn paid_choice(shown: &Shown, view: &View<'_>) -> Option<PaidChoice> {
+    if !shown.ready() {
+        return None;
+    }
+    let tasks = shown
+        .tasks
+        .iter()
+        .filter(|task| matches!(task.kind, tasks::Kind::Work | tasks::Kind::Panel))
+        .map(|task| task.id.as_str());
+    view.paid_choice(tasks, &shown.known.pickable())
 }
 
 /// The scale and the models on it: those some automatic task may pick.

@@ -174,10 +174,13 @@ fn settings(saved: &Draft, draft: &Draft, subjects: &Subjects, names: &Names) ->
         );
         record(
             "paid_automatic",
-            subject,
+            subject.clone(),
             json!(a.paid_automatic(plan).map(|s| s.value)),
             json!(b.paid_automatic(plan).map(|s| s.value)),
         );
+        if let Some((before, after)) = b.declined_since(&a, plan) {
+            record("paid_choice", subject, json!(before), json!(after));
+        }
     }
     effects
 }

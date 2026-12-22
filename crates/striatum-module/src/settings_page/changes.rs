@@ -65,6 +65,12 @@ pub(crate) enum Change {
         plan: String,
         on: bool,
     },
+    /// The answer to the page's question about a paid key. Unlike the switch
+    /// above, it is saved also when it changes nothing for any task.
+    PaidChoice {
+        plan: String,
+        on: bool,
+    },
     PanelSeats {
         task: String,
         class: String,
@@ -312,7 +318,12 @@ impl Editor<'_> {
                     |view| view.account_order(plan).value == *account_ids,
                 )
             }
-            Change::PaidAutomatic { plan, on } => self.paid_automatic(plan, *on),
+            Change::PaidAutomatic { plan, on }
+            | Change::PaidChoice {
+                plan,
+                on: on @ true,
+            } => self.paid_automatic(plan, *on),
+            Change::PaidChoice { plan, on: false } => self.decline_paid(plan),
             Change::PanelSeats {
                 task,
                 class,
@@ -636,6 +647,41 @@ impl Editor<'_> {
             }
         }
         Err(ChangeProblem::CannotApply.into())
+    }
+
+    /// Save that no task may use a paid plan by itself.
+    ///
+    /// An empty `automatic_for` says that and leaves the built-in rule in
+    /// force. `pin_only: true` would also stop what that rule allows: models of
+    /// the same provider that run without a login, and a key that a
+    /// subscription covers later.
+    fn decline_paid(&self, plan: &str) -> Result<Draft, Refusal> {
+        self.known_plan(plan)?;
+        self.editable("providers")?;
+        self.view()
+            .paid_automatic(plan)
+            .ok_or(ChangeProblem::NotPaid)?;
+        let before = self.draft.config();
+        let mut rules = before.rules_at(plan).cloned().unwrap_or_default();
+        if rules.pin_only == Some(false) {
+            // A "yes", from this draft or saved. Only a saved `true` is a rule
+            // that this answer has to bring back.
+            rules.pin_only = self
+                .saved
+                .config()
+                .rules_at(plan)
+                .and_then(|rules| rules.pin_only)
+                .filter(|named_only| *named_only);
+        }
+        rules.automatic_for = Some(Vec::new());
+        let after = self
+            .rules()
+            .carry(before, before.with_rules_at(plan, rules.clone()), plan)?;
+        self.write_rules(&Target::Plan(plan.into()), &after, &[], |config| {
+            config.rules_at(plan).is_some_and(|written| {
+                written.automatic_for == rules.automatic_for && written.pin_only == rules.pin_only
+            })
+        })
     }
 
     pub(super) fn reset_rules(

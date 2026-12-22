@@ -115,17 +115,25 @@ pub(super) fn plan_of(entry: &str) -> &str {
     entry.split_once('/').map_or(entry, |(plan, _)| plan)
 }
 
-/// Whether routing may pick a model of `plan` by itself for some task. For a
-/// chat a person always picks.
+/// Whether routing may pick `target` by itself for some task. For a chat a
+/// person always picks.
+pub(super) fn picked(
+    config: &LiveConfig,
+    subjects: &Subjects,
+    names: &Names,
+    target: &Target,
+) -> bool {
+    let billing = subjects.billing(target.key());
+    names
+        .tasks
+        .iter()
+        .filter(|task| *task != HEAD)
+        .any(|task| state(config, target, task, billing) == CellState::Automatic)
+}
+
+/// Whether routing may pick a model of `plan` by itself for some task.
 fn picks(config: &LiveConfig, subjects: &Subjects, names: &Names, plan: &str) -> bool {
-    let picked = |target: &Target| {
-        let billing = subjects.billing(target.key());
-        names
-            .tasks
-            .iter()
-            .filter(|task| *task != HEAD)
-            .any(|task| state(config, target, task, billing) == CellState::Automatic)
-    };
+    let picked = |target: &Target| picked(config, subjects, names, target);
     let mut models = subjects
         .models
         .keys()
@@ -195,15 +203,21 @@ impl View<'_> {
             .filter(|plan| self.paid_automatic(plan).is_none())
     }
 
-    /// The plans that some task uses without anybody naming a model.
-    pub(super) fn plans_on(&self, names: &Names) -> BTreeSet<String> {
-        let ordered: BTreeSet<String> = names
+    /// The plans with a model in an order that some task follows now.
+    pub(super) fn ordered_plans(&self, names: &Names) -> BTreeSet<String> {
+        names
             .tasks
             .iter()
             .filter_map(|task| self.followed_order(task))
             .flatten()
             .map(|entry| plan_of(&entry).to_owned())
-            .collect();
+            .collect()
+    }
+
+    /// The subscription and free plans that some task uses without anybody
+    /// naming a model.
+    pub(super) fn plans_on(&self, names: &Names) -> BTreeSet<String> {
+        let ordered = self.ordered_plans(names);
         self.quick_plans()
             .filter(|plan| {
                 ordered.contains(*plan) || picks(self.draft.config(), self.subjects, names, plan)

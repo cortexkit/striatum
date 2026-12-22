@@ -14,6 +14,7 @@ use subc_protocol::ErrorBody;
 mod changes;
 mod draft;
 mod effects;
+mod paid_choice;
 mod quick_setup;
 mod request;
 mod rules;
@@ -22,6 +23,7 @@ mod settings;
 
 pub(crate) use changes::Change;
 pub(crate) use draft::{Draft, Edit};
+pub(crate) use paid_choice::{waits_for_answer, PaidChoice, Pickable};
 pub(crate) use request::open_draft;
 pub(crate) use rules::{Cell, CellState, Target};
 pub(crate) use saved::{held, hold};
@@ -38,6 +40,8 @@ use saved::Saved;
 mod changes_tests;
 #[cfg(test)]
 mod draft_tests;
+#[cfg(test)]
+mod paid_choice_tests;
 #[cfg(test)]
 mod property_tests;
 #[cfg(test)]
@@ -132,7 +136,7 @@ pub(crate) enum ChangeProblem {
     ModelRules,
     /// Only a model can inherit; nothing is broader than a plan.
     NothingToInherit,
-    /// The plan isn't pay-per-use, so there is no paid use to allow.
+    /// The plan isn't pay-per-use, so there is no paid use to decide about.
     NotPaid,
     /// A panel seats one to eight models, and at least one more than its
     /// additional models.

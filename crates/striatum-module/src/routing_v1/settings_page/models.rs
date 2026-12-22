@@ -6,7 +6,7 @@ use super::*;
 use crate::account_selection::ClassContext;
 use crate::config_overrides::LiveConfig;
 use crate::routing_v1::task_preview::Reach;
-use crate::settings_page::{Billing, CellState, Source, Subjects, Target};
+use crate::settings_page::{Billing, CellState, Pickable, Source, Subjects, Target};
 use cortexkit_role_routing::select::RouteRef;
 use striatum_core::billing::RouteBilling;
 use striatum_core::{ModelFact, ScoreProvenance};
@@ -102,6 +102,12 @@ impl Model {
 
     pub fn runs(&self) -> bool {
         self.fixed(false).is_none()
+    }
+
+    /// The catalog marks interruptible and regional variants. They run only
+    /// when named, and no setting changes that.
+    fn only_named(&self) -> bool {
+        self.fact.as_ref().is_some_and(|fact| fact.named_only)
     }
 
     fn billing(&self) -> Billing {
@@ -294,6 +300,18 @@ impl Known {
         read_entry(value, &self.facts)
     }
 
+    /// The models a chat task can pick by itself as soon as its rules allow it.
+    pub fn pickable(&self) -> Vec<Pickable<'_>> {
+        self.models
+            .iter()
+            .filter(|(_, model)| model.runs() && !model.only_named())
+            .map(|(id, model)| Pickable {
+                id,
+                keyless: model.keyless,
+            })
+            .collect()
+    }
+
     /// The models of one plan that chat tasks can run.
     pub fn running<'a>(&'a self, plan: &'a str) -> impl Iterator<Item = &'a str> {
         self.models.iter().filter_map(move |(id, known)| {
@@ -420,9 +438,7 @@ pub(super) fn rows(shown: &Shown, view: &View<'_>, answers: &Answers) -> Vec<Row
         .iter()
         .map(|(id, model)| {
             let target = Target::Model(id.clone());
-            // The catalog marks interruptible and regional variants. They run
-            // only when named, and no setting changes that.
-            let only_named = model.fact.as_ref().is_some_and(|fact| fact.named_only);
+            let only_named = model.only_named();
             let tasks = shown
                 .tasks
                 .iter()
