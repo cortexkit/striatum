@@ -1,0 +1,181 @@
+//! The plans on the page: one row per provider with a sign-in or key here.
+
+use super::models::{Account, Plan};
+use super::*;
+use crate::account_selection::Ctx;
+use crate::settings_page::{Cell, Source, Target};
+use striatum_core::accounts::AccountStrategy;
+use striatum_core::billing::RouteBilling;
+
+#[derive(Serialize)]
+pub(super) struct Row {
+    id: String,
+    billing: RouteBilling,
+    accounts: Vec<AccountRow>,
+    keep_free_percent: Setting<f64>,
+    strategy: Setting<AccountStrategy>,
+    account_order: AccountOrder,
+    /// Null unless the plan is pay-per-use.
+    paid_automatic: Option<Setting<bool>>,
+    tasks: BTreeMap<String, Cell>,
+}
+
+#[derive(Serialize)]
+struct AccountRow {
+    account_id: String,
+    label: Option<String>,
+    /// The most used window. Null when routing has no reading it trusts.
+    used_percent: Option<f64>,
+    window: Option<String>,
+    resets_at_ms: Option<i64>,
+    /// `ready`, `out_of_quota`, `unavailable`, or the vault's reason why the
+    /// login can't be used.
+    state: String,
+}
+
+#[derive(Serialize)]
+struct AccountOrder {
+    source: Source,
+    locked: Option<Locked>,
+    account_ids: Vec<String>,
+}
+
+pub(super) fn rows(shown: &Shown, view: &View<'_>, deps: &Deps<'_>) -> Vec<Row> {
+    shown
+        .known
+        .plans
+        .iter()
+        .map(|(id, plan)| {
+            let target = Target::Plan(id.clone());
+            let order = view.account_order(id);
+            Row {
+                billing: plan.billing,
+                accounts: accounts(id, plan, shown, deps),
+                keep_free_percent: view.keep_free(id),
+                strategy: view.strategy(Some(id)),
+                account_order: AccountOrder {
+                    source: order.source,
+                    locked: order.locked,
+                    account_ids: order.value,
+                },
+                paid_automatic: view.paid_automatic(id),
+                tasks: shown
+                    .tasks
+                    .iter()
+                    .map(|task| (task.id.clone(), view.cell(&target, &task.id)))
+                    .collect(),
+                id: id.clone(),
+            }
+        })
+        .collect()
+}
+
+fn accounts(plan_id: &str, plan: &Plan, shown: &Shown, deps: &Deps<'_>) -> Vec<AccountRow> {
+    let usable = usable(plan_id, plan, shown);
+    plan.accounts
+        .iter()
+        .map(|account| {
+            let usage = Usage::read(plan_id, account, shown, deps);
+            let state = if let Some(condition) = &account.condition {
+                condition.clone()
+            } else if usable.contains(&account.id) {
+                "ready".into()
+            } else if usage.limited || fenced(plan_id, &account.id, shown) {
+                "out_of_quota".into()
+            } else {
+                "unavailable".into()
+            };
+            AccountRow {
+                account_id: account.id.clone(),
+                label: account.label.clone(),
+                used_percent: usage.percent,
+                window: usage.window,
+                resets_at_ms: usage.resets_at_ms,
+                state,
+            }
+        })
+        .collect()
+}
+
+/// The accounts that could take new work for some model of the plan.
+fn usable(plan_id: &str, plan: &Plan, shown: &Shown) -> BTreeSet<String> {
+    let mut usable = BTreeSet::new();
+    for model in shown.known.running(plan_id) {
+        // Subscription accounts and paid keys form separate classes.
+        for priced_per_token in [false, true] {
+            usable.extend(shown.known.classes.select_eligible_accounts(
+                plan_id,
+                model,
+                priced_per_token,
+            ));
+        }
+        if plan
+            .accounts
+            .iter()
+            .all(|account| usable.contains(&account.id))
+        {
+            break;
+        }
+    }
+    usable
+}
+
+/// Whether a confirmed usage limit blocks the whole account.
+fn fenced(plan_id: &str, account: &str, shown: &Shown) -> bool {
+    shown
+        .known
+        .classes
+        .fences
+        .get(plan_id)
+        .is_some_and(|fences| fences.iter().any(|fence| fence.account_id == account))
+}
+
+#[derive(Default)]
+struct Usage {
+    limited: bool,
+    percent: Option<f64>,
+    window: Option<String>,
+    resets_at_ms: Option<i64>,
+}
+
+impl Usage {
+    /// The account's windows as `route.account_status` reports them. A reading
+    /// that is missing, stale or malformed there is not known here.
+    fn read(plan_id: &str, account: &Account, shown: &Shown, deps: &Deps<'_>) -> Self {
+        let policy = shown.config.allocator_policy(plan_id);
+        let ctx = Ctx {
+            store: deps.store.as_ref(),
+            accounts: crate::ACCOUNT_QUOTA.get(),
+            flags: shown.config.account_flags(),
+            policy: &policy,
+            now_ms: shown.known.classes.now_ms,
+            classes: None,
+        };
+        let status = super::super::reads::account_key_status(
+            &json!({"provider": plan_id, "account_id": account.id}),
+            plan_id,
+            &account.id,
+            &ctx,
+            deps,
+        )
+        .unwrap_or_default();
+        let limited = status["limit_state"] == "limited";
+        if !limited && status["limit_state"] != "available" {
+            return Self::default();
+        }
+        let used = |window: &Value| window["used_percent"].as_f64();
+        let window = status["windows"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .max_by(|a, b| used(a).unwrap_or(0.0).total_cmp(&used(b).unwrap_or(0.0)));
+        Self {
+            limited,
+            percent: window.and_then(used),
+            window: window.and_then(|window| Some(window["kind"].as_str()?.to_owned())),
+            resets_at_ms: window
+                .and_then(|window| window["resets_at"].as_str())
+                .and_then(crate::account_quota::parse_rfc3339_ms),
+        }
+    }
+}

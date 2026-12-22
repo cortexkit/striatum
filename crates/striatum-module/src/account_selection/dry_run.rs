@@ -12,6 +12,8 @@ use striatum_store::DryRunRepair;
 pub(crate) struct Sweep {
     pub(crate) initial: Arc<AccountState>,
     state: Mutex<AccountState>,
+    /// Account answers that the tasks evaluated on this copy share.
+    pub(super) shared: Option<Arc<shared_answers::SharedAnswers>>,
     /// Set once this copy holds limits that nobody reported.
     assumed: AtomicBool,
     #[cfg(test)]
@@ -23,6 +25,7 @@ impl Sweep {
         let initial = crate::account_state::snapshot(store)?;
         Ok(Self {
             state: Mutex::new((*initial).clone()),
+            shared: None,
             initial,
             assumed: AtomicBool::new(false),
             #[cfg(test)]
@@ -36,11 +39,20 @@ impl Sweep {
         })
     }
 
+    /// Let the tasks evaluated on this copy and its forks share the account
+    /// answers they have in common. All of them then see one moment: the quota
+    /// readings and the clock of the first.
+    pub(crate) fn sharing_answers(mut self) -> Self {
+        self.shared = Some(Default::default());
+        self
+    }
+
     /// Another private copy at this copy's present state.
     pub(crate) fn fork(&self) -> Self {
         Self {
             initial: self.initial.clone(),
             state: Mutex::new(self.state.lock().unwrap().clone()),
+            shared: self.shared.clone(),
             assumed: AtomicBool::new(self.assumes_limits()),
             #[cfg(test)]
             oracle: self.oracle.clone(),
@@ -72,7 +84,12 @@ impl Sweep {
         providers: &BTreeSet<String>,
     ) -> Result<(), String> {
         self.assumed.store(true, Ordering::Relaxed);
+        // On a shared clock, so the limits aren't in the future of later readers.
         let now = crate::account_selection::now_ms();
+        let now = self
+            .shared
+            .as_ref()
+            .map_or(now, |shared| shared.now_ms(now));
         let context = ClassContext::read_for_sweep(
             store,
             credentials,

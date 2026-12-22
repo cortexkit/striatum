@@ -12,8 +12,10 @@ use subc_protocol::FrameType;
 use super::conformance_tests::{install_head_snapshot, reserved, Harness, Route};
 use super::dispatch_tests::configured;
 use super::request_cpu_bench::FIXTURE_NOW;
+use super::settings_simulate::{Request, Simulation};
 use super::task_preview_tests::{exhaust, register_consumers, steps, varied_production, vary};
 use super::what_if_tests::{panel_harness, rows};
+use crate::account_selection::Sweep;
 use crate::catalog_trust::{
     tests::{sample, RECOVERED, VERIFIED},
     CatalogTrust,
@@ -794,4 +796,61 @@ async fn a_production_sized_catalog_gets_the_picks_of_what_if() {
         size = size.max(reply.to_string().len());
     }
     assert!(size < 1_000_000, "{size} bytes");
+}
+
+/// A simulation replies the same whether or not it reuses account answers, for
+/// tasks that differ in how they pay and how fast they run.
+#[tokio::test]
+async fn sharing_account_answers_changes_no_simulation() {
+    let _clock = crate::InjectedClock::set(FIXTURE_NOW);
+    let fixture = varied_production();
+    let harness = &fixture.harness;
+    super::settings_page::tests::differing_tasks(harness);
+    let page = Page::open(Arc::clone(harness)).await;
+    let path = harness.config_path_for_test();
+    let credentials = harness.credentials();
+    let deps = super::Deps {
+        quota_cache: harness.quota_cache_for_test(),
+        store: harness.store(),
+        routing_config_path: &path,
+        operator_config_path: &path,
+        broca_credentials: &credentials,
+    };
+    let caller = page.route.caller_for_test();
+    let reserved = edit(
+        "/providers/cpu-provider-0/accounts",
+        json!({"weekly_reserve_percent": 100}),
+    );
+    let mut answers = std::collections::BTreeSet::new();
+    for task in [
+        fixture::SUMMARY,
+        "tasks.metered",
+        "tasks.fast",
+        "tasks.list",
+        "prefrontal.athena",
+    ] {
+        for extra in [
+            json!({}),
+            json!({"out_of_quota": ["cpu-provider-0", "cpu-provider-1"]}),
+            json!({"edits": [reserved]}),
+        ] {
+            let mut params = page.request(task, (70, 20), extra);
+            if task == "prefrontal.athena" {
+                params["class"] = json!("audit");
+            }
+            let draft = open_draft(&params, &path, true).unwrap();
+            let request = Request::parse(&params).unwrap();
+            let accounts = Sweep::capture(deps.store).unwrap();
+            let mut replies = Vec::new();
+            for accounts in [accounts.fork().sharing_answers(), accounts] {
+                let simulation =
+                    Simulation::new(&request, draft.config(), accounts, &caller, &deps).unwrap();
+                replies.push(json!(simulation.run().await.unwrap()));
+            }
+            assert_eq!(replies[0], replies[1], "{params}");
+            assert!(!replies[0].is_null(), "{params}");
+            answers.insert(replies[0].to_string());
+        }
+    }
+    assert!(answers.len() > 10, "the cases hardly differ");
 }

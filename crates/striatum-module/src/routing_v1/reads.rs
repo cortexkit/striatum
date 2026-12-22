@@ -266,7 +266,7 @@ pub(super) fn head_choices_with_config(
     .map_err(choice_error)
 }
 
-pub(super) fn choice_error(error: crate::ErrorBody) -> Refusal {
+fn choice_error(error: crate::ErrorBody) -> Refusal {
     let mut refusal = provider_refusal(&error.code, error.message);
     if let Some(Value::Object(detail)) = error.detail {
         refusal.detail = detail;
@@ -357,7 +357,7 @@ pub(super) fn account_status(
 }
 
 /// `route.account_status` for one routing account key.
-fn account_key_status(
+pub(super) fn account_key_status(
     params: &Value,
     provider: &str,
     account_id: &str,

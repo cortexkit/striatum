@@ -57,6 +57,7 @@ pub(super) mod preview;
 mod price_answer;
 #[cfg(test)]
 mod price_answer_tests;
+mod priced_routes;
 mod refusals;
 mod speed_twin_pin;
 mod tier_catalog;
@@ -1696,26 +1697,14 @@ async fn select_at_tier_attempt(
             if keyless_routes.contains(&fact_to_route(fact).route_key) {
                 continue;
             }
-            if !matches!(
-                classes
-                    .probe(
-                        &fact.provider_id,
-                        &fact.model_id,
-                        priced_per_token,
-                        false,
-                        None,
-                        "demand-preflight"
-                    )
-                    .outcome,
-                striatum_core::accounts::Outcome::Admit(_)
-            ) {
+            if let Err(block) =
+                classes.admission(&fact.provider_id, &fact.model_id, priced_per_token)
+            {
                 let key = fact_to_route(fact).route_key;
                 if usable.remove(&key) && !rejections.contains_key(&key) {
                     runtime_unavailable.insert(key);
                 }
-                if let Some(block) =
-                    classes.blocked_account(&fact.provider_id, &fact.model_id, priced_per_token)
-                {
+                if let Some(block) = block {
                     account_blocks.insert(striatum_core::fact_to_route(fact).route_key, block);
                 }
             }

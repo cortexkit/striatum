@@ -80,6 +80,7 @@ mod service_level_samples_tests;
 mod service_tier_tests;
 #[cfg(test)]
 mod settings_consumer_samples_tests;
+mod settings_page;
 #[cfg(test)]
 mod settings_samples_tests;
 mod settings_simulate;
@@ -612,7 +613,10 @@ pub(crate) fn record_call(
     if let Some(method) = request.get("method").and_then(Value::as_str) {
         if matches!(
             method,
-            crate::ROUTE_WHAT_IF_OP | crate::ROUTE_SETTINGS_SIMULATE_OP | ops::ROUTE_POOL_BLOCK
+            crate::ROUTE_WHAT_IF_OP
+                | crate::ROUTE_SETTINGS_PAGE_OP
+                | crate::ROUTE_SETTINGS_SIMULATE_OP
+                | ops::ROUTE_POOL_BLOCK
         ) {
             return Ok(());
         }
@@ -690,6 +694,7 @@ async fn answer_inner(
         ops::ROUTE_HEAD_CHOICES => reads::head_choices(params, deps),
         crate::ROUTE_ACCOUNT_CHOICES_OP => account_choices::list(params, caller, deps),
         crate::ROUTE_LADDER_CHOICES_OP => reads::ladder_choices(params, caller, deps),
+        crate::ROUTE_SETTINGS_PAGE_OP => settings_page::serve(params, caller, deps).await,
         crate::ROUTE_SETTINGS_SIMULATE_OP => {
             settings_simulate::simulate(params, caller, deps).await
         }

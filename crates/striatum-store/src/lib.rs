@@ -106,6 +106,8 @@ mod continuation_migration_tests;
 #[cfg(test)]
 mod last_observation_tests;
 mod reasoning_catalog;
+mod recorded_demands;
+pub use recorded_demands::{RecordedDemand, NAMED_MODEL_EXPLANATION, RECORDED_DEMAND_DAYS};
 mod retention;
 mod routing_v1;
 mod task_usage;
@@ -951,6 +953,7 @@ pub struct SqliteRouteStateStore {
     /// Inventory metadata shares the catalog-change key and keeps withdrawn
     /// rows, but does not apply operator grades used only for selection.
     catalog_facts: Mutex<Option<(CatalogFingerprintKey, Vec<CatalogFact>)>>,
+    recorded_demands: Mutex<recorded_demands::DemandCounts>,
     #[cfg(any(test, feature = "test-support"))]
     account_write_transactions: std::sync::Arc<AtomicU64>,
     #[cfg(any(test, feature = "test-support"))]

@@ -25,6 +25,25 @@ fn live(now: i64) -> std::sync::MutexGuard<'static, Vec<Reservation>> {
     reservations
 }
 
+/// One reservation: provider, credential, owner and end.
+pub(super) type Held = (String, String, String, i64);
+
+/// Every reservation of one credentials view.
+pub(super) fn held(scope: &Weak<Mutex<BrocaCredentials>>, now: i64) -> Vec<Held> {
+    live(now)
+        .iter()
+        .filter(|entry| entry.scope.ptr_eq(scope))
+        .map(|entry| {
+            (
+                entry.provider.clone(),
+                entry.credential.clone(),
+                entry.owner.clone(),
+                entry.expires_at,
+            )
+        })
+        .collect()
+}
+
 pub(super) fn blocked_until(
     scope: &Weak<Mutex<BrocaCredentials>>,
     provider: &str,

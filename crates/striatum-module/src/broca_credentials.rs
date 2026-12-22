@@ -123,6 +123,11 @@ impl BrocaCredentials {
         }
     }
 
+    /// Whether nothing changed between two views.
+    pub(crate) fn same_snapshot(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.inner, &other.inner)
+    }
+
     pub(crate) fn restore_catalog_cursor(
         &mut self,
         store: &striatum_store::SqliteRouteStateStore,
@@ -152,7 +157,8 @@ impl BrocaCredentials {
         }
     }
 
-    /// The version of the same model list.
+    /// The version of the loaded model list, or of the stored copy until this
+    /// process has read a list.
     pub(crate) fn loaded_catalog_version(&self) -> Option<i64> {
         match &self.catalog_snapshot {
             Some(snapshot) => Some(snapshot.version()),

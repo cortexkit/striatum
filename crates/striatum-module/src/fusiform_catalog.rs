@@ -355,6 +355,8 @@ pub(crate) struct CatalogSnapshot {
     media_rates: BTreeMap<String, BTreeMap<String, MediaRate>>,
     media_choice_facts: BTreeMap<String, Arc<MediaChoiceFacts>>,
     video_facts: BTreeMap<String, VideoFacts>,
+    /// Display names, for screens that list models.
+    names: BTreeMap<String, String>,
     quality_scores: Option<QualityScores>,
     grades: BTreeMap<String, striatum_store::OperatorQuality>,
     decommissioned: BTreeMap<String, String>,
@@ -384,6 +386,11 @@ pub(crate) struct MediaChoiceFacts {
     pub(crate) name: Option<String>,
     pub(crate) prices: serde_json::Map<String, Value>,
     pub(crate) facts: serde_json::Map<String, Value>,
+}
+
+fn model_name(entry: &Value) -> Option<String> {
+    let name = entry.get("model.name").and_then(Value::as_str)?;
+    (!name.trim().is_empty()).then(|| name.to_owned())
 }
 
 impl MediaChoiceFacts {
@@ -458,6 +465,11 @@ impl VideoFacts {
 impl CatalogSnapshot {
     pub(crate) fn media_choice_facts(&self, route: &str) -> Option<&MediaChoiceFacts> {
         self.media_choice_facts.get(route).map(Arc::as_ref)
+    }
+
+    /// The display name of a `provider/model`, when the catalog states one.
+    pub(crate) fn model_name(&self, route: &str) -> Option<&str> {
+        self.names.get(route).map(String::as_str)
     }
 
     pub(crate) fn speed_twin_ids(&self) -> impl Iterator<Item = (&str, &str)> {
@@ -1159,6 +1171,7 @@ fn decode_catalog_get_legacy(bytes: &[u8]) -> Result<CatalogSnapshot, FusiformCa
     let mut media_rates = BTreeMap::new();
     let mut media_choice_facts = BTreeMap::new();
     let mut video_facts = BTreeMap::new();
+    let mut names = BTreeMap::new();
     let mut grades = BTreeMap::new();
     let mut decommissioned = BTreeMap::new();
     // (served key, reason) for every entry left out of this snapshot.
@@ -1222,6 +1235,9 @@ fn decode_catalog_get_legacy(bytes: &[u8]) -> Result<CatalogSnapshot, FusiformCa
                 fact.login_methods_documented = documented.contains(&served_key);
                 if let Some(modalities) = modalities {
                     input_modalities.insert(served_key.clone(), modalities);
+                }
+                if let Some(name) = model_name(&entry) {
+                    names.insert(served_key.clone(), name);
                 }
                 if entry.get("model.type").and_then(Value::as_str) == Some("video") {
                     video_facts.insert(served_key.clone(), VideoFacts::decode(&served_key, &entry));
@@ -1291,6 +1307,7 @@ fn decode_catalog_get_legacy(bytes: &[u8]) -> Result<CatalogSnapshot, FusiformCa
         media_rates,
         media_choice_facts,
         video_facts,
+        names,
         quality_scores: reply.quality_scores,
         grades,
         decommissioned,

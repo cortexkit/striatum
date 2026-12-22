@@ -14,7 +14,7 @@ use subc_client_rs::config::{
 use super::*;
 use crate::config_overrides::{compile_unpublished, LiveConfig};
 
-pub(super) const MODULE: &str = "striatum";
+pub(crate) const MODULE: &str = "striatum";
 
 /// The shape of a real settings file, with invented providers and tasks.
 pub(super) const FIXTURE: &str = r#"{
@@ -122,7 +122,7 @@ fn user_layer(text: Option<&str>) -> ConfigLayerSnapshot {
     )
 }
 
-pub(super) fn view(generation: u64, user: Option<&str>, fleet: Option<&Value>) -> ConfigView {
+pub(crate) fn view(generation: u64, user: Option<&str>, fleet: Option<&Value>) -> ConfigView {
     let (effective, sources) = merged(user, fleet);
     let mut layers = vec![user_layer(user)];
     if let Some(fleet) = fleet {
@@ -248,7 +248,7 @@ pub(super) fn reason(result: Result<Draft, Refusal>) -> ChangeProblem {
     }
 }
 
-pub(super) fn set_edit(path: &str, value: Value) -> Edit {
+pub(crate) fn set_edit(path: &str, value: Value) -> Edit {
     serde_json::from_value(
         json!({"module_id": MODULE, "layer": "user", "path": path, "set": value}),
     )

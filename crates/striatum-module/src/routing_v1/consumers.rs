@@ -539,6 +539,16 @@ impl Registry {
         self.owners_for(consumer).is_some()
     }
 
+    /// The one module that owns `consumer`, directly or through the nearest
+    /// registered name above it. `None` when no module does.
+    pub(crate) fn owner(&self, consumer: &str) -> Option<&str> {
+        let owners = self.owners_for(consumer)?;
+        owners
+            .first()
+            .filter(|_| owners.len() == 1)
+            .map(String::as_str)
+    }
+
     /// The title `consumer` itself declared, if any. Exact names only: a
     /// dotted child or a name only settings list has no title of its own, and
     /// titles never pass from a parent to its children.

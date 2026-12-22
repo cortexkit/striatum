@@ -11,48 +11,40 @@ use serde::{Deserialize, Serialize};
 use striatum_core::billing::BillingPlane;
 use subc_protocol::ErrorBody;
 
-#[allow(
-    dead_code,
-    reason = "only the page itself, not a simulation, changes settings"
-)]
 mod changes;
 mod draft;
 #[allow(
     dead_code,
-    reason = "only the page itself, not a simulation, lists changes"
+    reason = "only the `changes` member of route.settings_page reads it, which isn't served yet"
 )]
 mod effects;
 #[allow(
     dead_code,
-    reason = "only the page itself, not a simulation, offers quick setup"
+    reason = "only the `quick_setup` member of route.settings_page reads it, which isn't served yet"
 )]
 mod quick_setup;
 mod request;
-#[allow(
-    dead_code,
-    reason = "only the page itself, not a simulation, shows rules"
-)]
 mod rules;
 mod saved;
-#[allow(
-    dead_code,
-    reason = "only the page itself, not a simulation, shows settings"
-)]
 mod settings;
 
+pub(crate) use changes::Change;
 pub(crate) use draft::{Draft, Edit};
 pub(crate) use request::open_draft;
+pub(crate) use rules::{Cell, CellState, Target};
 pub(crate) use saved::{held, hold};
-pub(crate) use settings::panel_classes;
-#[allow(unused_imports, reason = "for the page itself")]
+pub(crate) use settings::{panel_classes, Choice, Locked, Setting, Source, View};
+#[allow(
+    unused_imports,
+    reason = "for the `changes` and `quick_setup` members of route.settings_page, which aren't served yet"
+)]
 pub(crate) use {
-    changes::Change,
     effects::Changes,
     quick_setup::{Answers, QuickSetup},
-    rules::{Cell, CellState, Target},
-    saved::Saved,
-    settings::{Choice, Locked, Setting, Source, View},
 };
+
+#[cfg(test)]
+use saved::Saved;
 
 #[cfg(test)]
 mod changes_tests;
@@ -63,7 +55,7 @@ mod property_tests;
 #[cfg(test)]
 mod quick_setup_tests;
 #[cfg(test)]
-mod test_support_tests;
+pub(crate) mod test_support_tests;
 
 /// The settings a draft was made from. `digest` is null when this computer has
 /// no user settings file.
