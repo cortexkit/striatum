@@ -64,6 +64,40 @@ impl Drop for Bus {
     }
 }
 
+pub(crate) struct Hints {
+    bus: Bus,
+    received: broadcast::Receiver<()>,
+}
+
+impl Hints {
+    pub(crate) async fn start() -> Self {
+        let bus = Bus::start(ConnectionState::Connected).await;
+        let received = bus.delivered.subscribe();
+        Self { bus, received }
+    }
+
+    pub(crate) fn wake(&self) -> Wake {
+        self.bus.change.clone()
+    }
+
+    pub(crate) async fn next(&mut self, reason: &str) {
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(5), self.received.recv()).await,
+            Ok(Ok(())),
+            "no supply hint for {reason}",
+        );
+    }
+
+    pub(crate) async fn none(&mut self) {
+        assert!(
+            tokio::time::timeout(2 * QUIET, self.received.recv())
+                .await
+                .is_err(),
+            "unexpected supply hint"
+        );
+    }
+}
+
 async fn tick(duration: Duration) {
     advance(duration).await;
     yield_now().await;

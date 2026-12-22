@@ -6,6 +6,7 @@ use serde_json::Value;
 
 use crate::broca_credentials::BrocaCredentials;
 use crate::config_policy::RunnerPolicy;
+use crate::supply_changed::Runners;
 
 pub(super) const LAST_GOOD_MS: i64 = 5 * 60_000;
 
@@ -21,9 +22,23 @@ pub(crate) struct DescribeCache {
     modules: BTreeSet<String>,
     failed: BTreeSet<String>,
     auto_enrolled: BTreeSet<String>,
+    supply: Option<Runners>,
 }
 
 impl DescribeCache {
+    pub(super) fn with_supply(wake: crate::preferences_changed::Wake) -> Self {
+        Self {
+            supply: Some(Runners::new(wake)),
+            ..Self::default()
+        }
+    }
+
+    pub(super) fn complete_pass(&mut self) {
+        if let Some(supply) = &mut self.supply {
+            supply.complete_pass();
+        }
+    }
+
     pub(crate) fn catalog(
         &mut self,
         modules: &Value,
@@ -31,6 +46,9 @@ impl DescribeCache {
         credentials: &mut BrocaCredentials,
         now: i64,
     ) -> BTreeSet<String> {
+        if let Some(supply) = &mut self.supply {
+            supply.expire(now);
+        }
         let previous = std::mem::replace(
             &mut credentials.runner_declarations,
             super::declarations_from_catalog(modules),
@@ -238,10 +256,16 @@ impl DescribeCache {
             };
             view_event(credentials, module, cause, now);
         }
+        if let Some(supply) = self.supply.as_mut().filter(|_| accepts_serves) {
+            supply.publish(module, credentials.runner_serves.get(module), now);
+        }
         accepts_serves
     }
 
     pub(crate) fn missed_all(&mut self, credentials: &mut BrocaCredentials, now: i64) {
+        if let Some(supply) = &mut self.supply {
+            supply.expire(now);
+        }
         for module in self.modules.clone() {
             self.missed(&module, "catalog", credentials, now);
         }

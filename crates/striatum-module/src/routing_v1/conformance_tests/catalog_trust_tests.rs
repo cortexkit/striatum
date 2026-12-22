@@ -45,6 +45,7 @@ struct Served {
     raw: HashMap<&'static str, (FrameType, Vec<u8>)>,
     models: Value,
     calls: Vec<&'static str>,
+    closed: usize,
     hold: Option<(&'static str, Arc<Semaphore>, Arc<Semaphore>)>,
 }
 
@@ -153,6 +154,14 @@ impl Producer {
     }
 
     fn run_loop(&self, harness: &Harness) -> Loop {
+        self.run_loop_with_supply(harness, Default::default())
+    }
+
+    fn run_loop_with_supply(
+        &self,
+        harness: &Harness,
+        wake: crate::preferences_changed::Wake,
+    ) -> Loop {
         let config = harness.config_path_for_test();
         Loop(tokio::spawn(catalog_refresh_loop(
             self.path.clone(),
@@ -161,6 +170,7 @@ impl Producer {
             config.clone(),
             crate::winner_ladder::LadderSources::live(&config, &config),
             harness.credentials(),
+            wake,
         )))
     }
 }
@@ -188,6 +198,7 @@ async fn serve(mut stream: TcpStream, served: Arc<Mutex<Served>>) {
     }
     while let Ok(Some(call)) = crate::test_daemon::read_application_frame(&mut stream).await {
         if call.header.ty == FrameType::Goodbye {
+            served.lock().unwrap().closed += 1;
             return;
         }
         let request: Value = serde_json::from_slice(&call.body).unwrap();

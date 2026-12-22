@@ -367,6 +367,10 @@ fn age_band_with_bound(fetched_at_ms: Option<i64>, now_ms: i64, excluded_ms: i64
 
 impl AccountEntry {
     fn has_usable_windows(&self) -> bool {
+        self.has_window_matching(|_| true)
+    }
+
+    fn has_window_matching(&self, usable: impl Fn(&RateWindow) -> bool) -> bool {
         self.usage.as_ref().is_some_and(|usage| {
             [
                 usage.primary.as_ref(),
@@ -386,6 +390,7 @@ impl AccountEntry {
                 window.used_percent.is_finite()
                     && (0.0..=100.0).contains(&window.used_percent)
                     && window.window_minutes.is_some_and(|minutes| minutes > 0)
+                    && usable(window)
             })
         })
     }
@@ -469,6 +474,23 @@ pub struct StoredReading {
 }
 
 impl StoredReading {
+    pub(crate) fn usable_for_supply(&self, now: i64) -> bool {
+        serde_json::from_value::<AccountEntry>(self.entry.clone()).is_ok_and(|entry| {
+            !entry.has_error()
+                && entry.understood_stale()
+                && entry.age(now).factor > 0.0
+                && (entry.has_unmetered_pools()
+                    || entry.has_window_matching(|window| {
+                        entry.stale.is_none()
+                            || window
+                                .resets_at
+                                .as_deref()
+                                .and_then(parse_rfc3339_ms)
+                                .is_none_or(|reset| reset > now)
+                    }))
+        })
+    }
+
     /// Only the producer's catalog vendor can name a routing provider.
     pub fn routing_provider(&self) -> Option<&str> {
         self.entry
@@ -2173,6 +2195,7 @@ pub async fn account_quota_loop(
     resolver: Arc<dyn CredentialResolver>,
     broca_credentials: crate::broca_credentials::SharedBrocaCredentials,
     routing_config_path: PathBuf,
+    wake: crate::preferences_changed::Wake,
 ) {
     let project_root =
         std::env::temp_dir().join(format!("{}-account-quota", crate::DEFAULT_MODULE_ID));
@@ -2187,6 +2210,11 @@ pub async fn account_quota_loop(
             .and_then(listing::persisted_view);
     let persisted_view = Arc::new(tokio::sync::Mutex::new(persisted_view));
     let latest_listing = Arc::new(Mutex::new(None));
+    let mut logins = crate::supply_changed::Logins::new(wake);
+    if let Ok(state) = state.lock() {
+        logins.publish(&state);
+    }
+    let logins = Arc::new(Mutex::new(logins));
     let maintenance_wake = Arc::new(tokio::sync::Notify::new());
     let apply = {
         let maintenance_wake = Arc::clone(&maintenance_wake);
@@ -2200,6 +2228,7 @@ pub async fn account_quota_loop(
         );
         move |listing| {
             let maintenance_wake = Arc::clone(&maintenance_wake);
+            let logins = Arc::clone(&logins);
             let (state, store, credentials, config, persisted_view, latest_listing) = (
                 Arc::clone(&state),
                 Arc::clone(&store),
@@ -2210,18 +2239,17 @@ pub async fn account_quota_loop(
             );
             async move {
                 striatum_store::job_timing::run("vault_listing_refresh", async {
-                    let view = apply_live_listing(
+                    let view = apply_live_listing_and_refresh(
                         listing,
                         &state,
                         &store,
                         &credentials,
                         &persisted_view,
                         &latest_listing,
-                        #[cfg(test)]
-                        || {},
+                        &config,
+                        &logins,
                     )
                     .await;
-                    refresh_derived_views(&state, &store, &credentials, &config).await;
                     // Plan and account edits also change the economics inputs.
                     // Wake their independent job without holding up the watch.
                     maintenance_wake.notify_one();
@@ -2260,6 +2288,38 @@ pub async fn account_quota_loop(
         ),
         maintenance,
     );
+}
+
+pub(crate) async fn apply_live_listing_and_refresh(
+    listing: Result<ScopedCredentialListing, CredentialResolverError>,
+    state: &SharedAccountQuota,
+    store: &Arc<SqliteRouteStateStore>,
+    credentials: &crate::broca_credentials::SharedBrocaCredentials,
+    persisted_view: &tokio::sync::Mutex<Option<String>>,
+    latest_listing: &Mutex<Option<ScopedCredentialListing>>,
+    config: &std::path::Path,
+    logins: &Mutex<crate::supply_changed::Logins>,
+) -> Option<String> {
+    let view = apply_live_listing(
+        listing,
+        state,
+        store,
+        credentials,
+        persisted_view,
+        latest_listing,
+        #[cfg(test)]
+        || {},
+    )
+    .await;
+    refresh_derived_views(state, store, credentials, config).await;
+    if view.is_some() {
+        // Callers can retry as soon as preferences_changed arrives. Publish it
+        // only after the new roster and its authentication methods are visible.
+        if let (Ok(state), Ok(mut logins)) = (state.lock(), logins.lock()) {
+            logins.publish(&state);
+        }
+    }
+    view
 }
 
 /// Polls and watch-triggered reads share this single live apply/persist path.

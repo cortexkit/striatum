@@ -1,9 +1,12 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+};
 
 use striatum_core::model_facts::llm_classification_rejection;
 use striatum_core::route_state_store::{CredentialEntitlementFence, SIGNED_OUT_FENCE_CODE};
 use striatum_core::{make_capacity_key, make_route_key, ScoreProvenance};
-use striatum_store::{ReachableModelSighting, SqliteRouteStateStore};
+use striatum_store::{CatalogFactsSnapshot, ReachableModelSighting, SqliteRouteStateStore};
 
 use crate::broca_credentials::SharedBrocaCredentials;
 use crate::config_overrides::LiveConfig;
@@ -21,7 +24,13 @@ fn current_routes(
     credentials: &SharedBrocaCredentials,
     fences: &[CredentialEntitlementFence],
     now_ms: u64,
-) -> Result<BTreeMap<String, BTreeSet<String>>, String> {
+) -> Result<
+    (
+        BTreeMap<String, BTreeSet<String>>,
+        Arc<CatalogFactsSnapshot>,
+    ),
+    String,
+> {
     let catalog = store
         .get_selection_catalog()
         .map_err(|error| error.to_string())?;
@@ -82,7 +91,7 @@ fn current_routes(
         }
     }
     reachable.retain(|model, _| !graded.contains(model));
-    Ok(reachable)
+    Ok((reachable, catalog))
 }
 
 pub(crate) fn findings(
@@ -100,6 +109,7 @@ pub(crate) fn findings(
     }
     Ok(
         current_routes(store, config, credentials, fences, now_ms as u64)?
+            .0
             .into_iter()
             .filter_map(|(model, routes)| {
                 let sighting = sightings.remove(&model)?;
@@ -120,13 +130,13 @@ pub(crate) fn refresh(
     config: &LiveConfig,
     credentials: &SharedBrocaCredentials,
     now_ms: i64,
-) -> Result<(), String> {
+) -> Result<Arc<CatalogFactsSnapshot>, String> {
     let fences = store
         .credential_entitlement_fences()
         .map_err(|error| error.to_string())?;
-    let reachable = current_routes(store, config, credentials, &fences, now_ms as u64)?;
+    let (reachable, catalog) = current_routes(store, config, credentials, &fences, now_ms as u64)?;
     if reachable.is_empty() {
-        return Ok(());
+        return Ok(catalog);
     }
     let sightings = store
         .unscored_reachable_model_sightings()
@@ -141,8 +151,9 @@ pub(crate) fn refresh(
         .map(String::as_str)
         .collect();
     if due.is_empty() {
-        return Ok(());
+        return Ok(catalog);
     }
     crate::account_writer::observe_unscored_reachable_models(store, &due, now_ms)
-        .map_err(|error| error.to_string())
+        .map_err(|error| error.to_string())?;
+    Ok(catalog)
 }

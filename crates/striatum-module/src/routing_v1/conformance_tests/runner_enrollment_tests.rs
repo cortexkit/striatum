@@ -146,6 +146,7 @@ async fn open_peer(target: Value, settings: bool, should_send: bool) {
         harness.credentials(),
         harness.config_path.lock().unwrap().clone(),
         harness.quota_cache.clone(),
+        Default::default(),
     ));
     let result = tokio::time::timeout(Duration::from_secs(5), &mut peer).await;
     poller.abort();

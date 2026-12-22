@@ -280,6 +280,7 @@ impl Peer {
             config,
             ladder,
             credentials,
+            Default::default(),
         ));
         Self {
             loop_task,

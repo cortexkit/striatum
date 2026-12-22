@@ -215,6 +215,7 @@ pub(super) async fn start(
                 config_path: config.config_path.clone(),
             },
             bus_slot,
+            wake.clone(),
         ),
     );
     loops.spawn(
@@ -224,6 +225,7 @@ pub(super) async fn start(
             Arc::clone(&broca_credentials),
             config.config_path.clone(),
             Arc::clone(quota_cache),
+            wake.clone(),
         ),
     );
     // Derive serving methods from the restored listing before the first catalog poll.
@@ -258,6 +260,7 @@ pub(super) async fn start(
                 roster_resolver,
                 Arc::clone(&broca_credentials),
                 config.config_path.clone(),
+                wake.clone(),
             ),
         );
     }
@@ -279,7 +282,7 @@ pub(super) async fn start(
         config_overrides::config_refresh_loop(
             override_path.clone(),
             Arc::clone(&broca_credentials),
-            wake,
+            wake.clone(),
         ),
     );
 
@@ -298,6 +301,7 @@ pub(super) async fn start(
             config.config_path.clone(),
             ladder_sources.clone(),
             Arc::clone(&broca_credentials),
+            wake,
         ),
     );
     // Compares a ladder when a config file the ladder reads changed or live
@@ -750,6 +754,7 @@ mod tests {
                     Arc::new(SlowEmptyResolver),
                     credentials,
                     config_path,
+                    Default::default(),
                 ))
             },
         );

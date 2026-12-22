@@ -139,6 +139,7 @@ struct Known {
     /// routing dies before the loop's write and the file is gone at the next
     /// start.
     withdrawn: bool,
+    withdrawals: u64,
     stored_withdrawn: bool,
     /// A call saw `withdrawn` change and the loop hasn't been woken to store it.
     unannounced: bool,
@@ -150,6 +151,7 @@ pub(crate) struct CatalogTrust {
     /// `None` only in tests that do not install a data folder.
     path: Option<PathBuf>,
     known: Mutex<Known>,
+    supply: Mutex<Option<crate::supply_changed::Catalog>>,
     asking: Arc<tokio::sync::Mutex<()>>,
     /// The threads that read the file, for the test that none is a runtime
     /// worker.
@@ -172,6 +174,7 @@ impl Default for CatalogTrust {
                 older: true,
                 ..Default::default()
             }),
+            supply: Default::default(),
             asking: Default::default(),
             read_on: Default::default(),
         }
@@ -184,6 +187,7 @@ impl CatalogTrust {
         Self {
             path: Some(catalog_trust_path(data)),
             known: Default::default(),
+            supply: Default::default(),
             asking: Default::default(),
             #[cfg(test)]
             read_on: Default::default(),
@@ -231,6 +235,54 @@ impl CatalogTrust {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
+    pub(crate) fn track_supply(&self, wake: crate::preferences_changed::Wake) {
+        if let Ok(mut supply) = self.supply.lock() {
+            *supply = Some(crate::supply_changed::Catalog::new(wake));
+        }
+    }
+
+    pub(crate) fn withdraw_supply(&self) {
+        let withdrawals = {
+            let known = self.known();
+            // A stale status can refuse the refresh even though the trust file
+            // already permits requests. Only an observed withdrawal clears supply.
+            if !known.withdrawn {
+                return;
+            }
+            known.withdrawals
+        };
+        if let Ok(mut supply) = self.supply.lock() {
+            if let Some(supply) = supply.as_mut() {
+                supply.withdrawn(withdrawals);
+            }
+        }
+    }
+
+    pub(crate) fn publish_supply(
+        &self,
+        catalog: &striatum_store::CatalogFactsSnapshot,
+        credentials: &BrocaCredentials,
+    ) {
+        let Ok(mut supply) = self.supply.lock() else {
+            return;
+        };
+        let Some(supply) = supply.as_mut() else {
+            return;
+        };
+        let known = self.known();
+        if known.withdrawn
+            || known
+                .recent
+                .as_ref()
+                .is_some_and(|(_, finding)| verdict(finding, &credentials.loaded_trust()).is_err())
+        {
+            return;
+        }
+        let withdrawals = known.withdrawals;
+        drop(known);
+        supply.publish(catalog, credentials, withdrawals);
+    }
+
     fn recent(&self) -> Option<Finding> {
         self.known()
             .recent
@@ -274,8 +326,7 @@ impl CatalogTrust {
             return;
         }
         let mut known = self.known();
-        known.unannounced |= !known.withdrawn;
-        known.withdrawn = true;
+        set_withdrawn(&mut known, true);
         remember(&mut known, Instant::now(), Finding::StillWithdrawn);
     }
 
@@ -439,10 +490,19 @@ fn remember(known: &mut Known, at: Instant, finding: Finding) {
                 State::Withdrawn => true,
                 State::FirstReleasePending => known.withdrawn,
             };
-            known.unannounced |= known.withdrawn != withdrawn;
-            known.withdrawn = withdrawn;
+            set_withdrawn(known, withdrawn);
         }
         known.recent = Some((at, finding));
+    }
+}
+
+fn set_withdrawn(known: &mut Known, withdrawn: bool) {
+    if known.withdrawn != withdrawn {
+        known.unannounced = true;
+        known.withdrawn = withdrawn;
+        if withdrawn {
+            known.withdrawals = known.withdrawals.wrapping_add(1);
+        }
     }
 }
 
