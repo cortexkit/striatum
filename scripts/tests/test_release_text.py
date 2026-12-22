@@ -1,16 +1,21 @@
 """Exercise the shared release text script on small module pages."""
 
+import io
 import json
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 
 SCRIPT = Path(__file__).resolve().parents[1] / "release" / "release_text.py"
 ROOT = SCRIPT.parents[2]
 DOCS = "https://docs.example.com/sample/"
+sys.path.insert(0, str(SCRIPT.parent))
+# The line above makes this import possible, so it can't move to the top (E402).
+import release_text  # noqa: E402
 
 
 class ReleaseTextTests(unittest.TestCase):
@@ -71,6 +76,24 @@ class ReleaseTextTests(unittest.TestCase):
                 result = self.run_script(version=version)
                 self.assertNotEqual(result.returncode, 0)
                 self.assertIn(reason, result.stderr)
+
+    def test_a_dead_docs_link_stops_the_release(self):
+        def answers(*statuses):
+            replies = []
+            for status in statuses:
+                if status == 200:
+                    reply = mock.MagicMock()
+                    reply.__enter__.return_value.status = 200
+                else:
+                    reply = release_text.urllib.error.HTTPError(DOCS, status, "", {}, io.BytesIO())
+                replies.append(reply)
+            return mock.patch.object(release_text.urllib.request, "urlopen", side_effect=replies)
+
+        with mock.patch.object(release_text.time, "sleep"):
+            with answers(503, 200):
+                release_text.check_docs(DOCS)
+            with answers(404, 404, 404), self.assertRaisesRegex(ValueError, "answers 404, not 200"):
+                release_text.check_docs(DOCS)
 
     def test_routings_own_page_gives_its_public_sentence(self):
         self.page((ROOT / "docs" / "module" / "striatum.md").read_text(encoding="utf-8"))

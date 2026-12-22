@@ -285,11 +285,17 @@ jobs:
             --page docs/module/striatum.md "${flags[@]}"
 
       - name: Write the release's title and text
+        shell: bash
         env:
           RELEASE_VERSION: ${{ needs.verify.outputs.version }}
         run: |
+          flags=()
+          # A rehearsal can run before the docs page is public; a release can't.
+          if [[ "$GITHUB_EVENT_NAME" == push ]]; then
+            flags+=(--check-docs)
+          fi
           python3 scripts/release/release_text.py release-assets --module Striatum \
-            --version "$RELEASE_VERSION" --docs "$STRIATUM_DOCS_URL" --output release-text
+            --version "$RELEASE_VERSION" --docs "$STRIATUM_DOCS_URL" --output release-text "${flags[@]}"
 
       - uses: actions/upload-artifact@v4
         with:

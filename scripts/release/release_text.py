@@ -1,14 +1,17 @@
 #!/usr/bin/env python3
 """Write the title and text of a CortexKit module's GitHub release.
 
-    release_text.py ASSETS --module Striatum --version 0.1.0 --docs URL --output FOLDER [--changes FILE]
+    release_text.py ASSETS --module Striatum --version 0.1.0 --docs URL --output FOLDER
+        [--changes FILE] [--check-docs]
 
 ASSETS is the folder with the prepared release files. The plain name and the
 sentence about what the module does come from its docs page there
 (`module-*.md`: the first heading and the first sentence of text), and the
 oldest supported core from `release-manifest.json`, so neither is typed twice.
 FOLDER receives `title.txt` and `text.md`. FILE holds the changes of this
-version as Markdown; leave it out for the first release.
+version as Markdown; leave it out for the first release. `--check-docs` opens
+the docs address and stops unless it answers 200; use it when a tag is built,
+because a rehearsal can run before the page is public.
 
 The same script works for every module; it needs nothing but Python.
 """
@@ -17,6 +20,9 @@ import argparse
 import json
 import re
 import sys
+import time
+import urllib.error
+import urllib.request
 from pathlib import Path
 
 TEXT = """{sentence}
@@ -61,6 +67,24 @@ def read_page(page):
     return blocks[0][2:], re.sub(r"\[([^\]]+)\]\([^)]*\)", r"\1", sentence)
 
 
+def check_docs(address):
+    """Refuse a release whose text would carry a dead link."""
+    request = urllib.request.Request(address, headers={"User-Agent": "cortexkit-release"})
+    for attempt in range(3):
+        if attempt:
+            time.sleep(5)
+        try:
+            with urllib.request.urlopen(request, timeout=20) as answer:
+                status = answer.status
+        except urllib.error.HTTPError as error:
+            status = error.code
+        except OSError as error:
+            status = error
+        if status == 200:
+            return
+    raise ValueError(f"the docs page {address} answers {status}, not 200")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("assets", type=Path)
@@ -69,6 +93,7 @@ def main():
     parser.add_argument("--docs", required=True, help="public address of the module's docs page")
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--changes", type=Path, help="Markdown lines with the changes of this version")
+    parser.add_argument("--check-docs", action="store_true", help="stop unless the docs address answers 200")
     args = parser.parse_args()
     try:
         if not re.fullmatch(r"\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?", args.version):
@@ -86,6 +111,8 @@ def main():
             if not changes:
                 raise ValueError(f"{args.changes}: no changes given")
             text += f"\n## What's new\n\n{changes}\n"
+        if args.check_docs:
+            check_docs(args.docs)
         args.output.mkdir(parents=True, exist_ok=True)
         (args.output / "title.txt").write_text(f"{name} ({args.module}) {args.version}\n", encoding="utf-8")
         (args.output / "text.md").write_text(text, encoding="utf-8")
