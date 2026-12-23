@@ -1,0 +1,1772 @@
+{
+  "account-in-each-state": {
+    "reply": {
+      "result": {
+        "base": {
+          "digest": "sha256:bfe665c57b30f8f78f234d4cc773d451fa33649aadb9d06a2a06e33d34e15797",
+          "generation": 26
+        },
+        "catalog": {
+          "id": "example-live-page-catalog",
+          "state": "ready",
+          "version": "42"
+        },
+        "edits": [],
+        "models": [
+          {
+            "id": "example-ai/nova",
+            "name": null,
+            "plan": "example-ai",
+            "scores": {
+              "eq": 1700.0,
+              "iq": 1600.0
+            },
+            "tasks": {
+              "athena": {
+                "fixed": null,
+                "locked": null,
+                "reach": {
+                  "eq": 100,
+                  "iq": 100
+                },
+                "source": {
+                  "from": "built_in"
+                },
+                "state": "automatic"
+              },
+              "codemode": {
+                "fixed": null,
+                "locked": null,
+                "reach": {
+                  "eq": 100,
+                  "iq": 100
+                },
+                "source": {
+                  "from": "built_in"
+                },
+                "state": "automatic"
+              },
+              "core": {
+                "fixed": null,
+                "locked": null,
+                "reach": {
+                  "eq": 100,
+                  "iq": 100
+                },
+                "source": {
+                  "from": "built_in"
+                },
+                "state": "automatic"
+              },
+              "flow": {
+                "fixed": null,
+                "locked": null,
+                "reach": {
+                  "eq": 100,
+                  "iq": 100
+                },
+                "source": {
+                  "from": "built_in"
+                },
+                "state": "automatic"
+              },
+              "head": {
+                "fixed": null,
+                "locked": null,
+                "reach": null,
+                "source": {
+                  "from": "built_in"
+                },
+                "state": "named"
+              },
+              "lab": {
+                "fixed": null,
+                "locked": null,
+                "reach": {
+                  "eq": 100,
+                  "iq": 100
+                },
+                "source": {
+                  "from": "built_in"
+                },
+                "state": "automatic"
+              },
+              "mason": {
+                "fixed": null,
+                "locked": null,
+                "reach": {
+                  "eq": 100,
+                  "iq": 100
+                },
+                "source": {
+                  "from": "built_in"
+                },
+                "state": "automatic"
+              },
+              "mc_dream": {
+                "fixed": null,
+                "locked": null,
+                "reach": {
+                  "eq": 100,
+                  "iq": 100
+                },
+                "source": {
+                  "from": "built_in"
+                },
+                "state": "automatic"
+              },
+              "mc_dream_classify": {
+                "fixed": null,
+                "locked": null,
+                "reach": {
+                  "eq": 100,
+                  "iq": 100
+                },
+                "source": {
+                  "from": "built_in"
+                },
+                "state": "automatic"
+              },
+              "mc_dream_compress_cues": {
+                "fixed": null,
+                "locked": null,
+                "reach": {
+                  "eq": 100,
+                  "iq": 100
+                },
+                "source": {
+                  "from": "built_in"
+                },
+                "state": "automatic"
+              },
+              "mc_dream_curate": {
+                "fixed": null,
+                "locked": null,
+                "reach": {
+                  "eq": 100,
+                  "iq": 100
+                },
+                "source": {
+                  "from": "built_in"
+                },
+                "state": "automatic"
+              },
+              "mc_dream_docs": {
+                "fixed": null,
+                "locked": null,
+                "reach": {
+                  "eq": 100,
+                  "iq": 100
+                },
+                "source": {
+                  "from": "built_in"
+                },
+                "state": "automatic"
+              },
+              "mc_dream_map": {
+                "fixed": null,
+                "locked": null,
+                "reach": {
+                  "eq": 100,
+                  "iq": 100
+                },
+                "source": {
+                  "from": "built_in"
+                },
+                "state": "automatic"
+              },
+              "mc_dream_primers": {
+                "fixed": null,
+                "locked": null,
+                "reach": {
+                  "eq": 100,
+                  "iq": 100
+                },
+                "source": {
+                  "from": "built_in"
+                },
+                "state": "automatic"
+              },
+              "mc_dream_retrospective": {
+                "fixed": null,
+                "locked": null,
+                "reach": {
+                  "eq": 100,
+                  "iq": 100
+                },
+                "source": {
+                  "from": "built_in"
+                },
+                "state": "automatic"
+              },
+              "mc_dream_review_user": {
+                "fixed": null,
+                "locked": null,
+                "reach": {
+                  "eq": 100,
+                  "iq": 100
+                },
+                "source": {
+                  "from": "built_in"
+                },
+                "state": "automatic"
+              },
+              "mc_dream_verify": {
+                "fixed": null,
+                "locked": null,
+                "reach": {
+                  "eq": 100,
+                  "iq": 100
+                },
+                "source": {
+                  "from": "built_in"
+                },
+                "state": "automatic"
+              },
+              "mc_summary": {
+                "fixed": null,
+                "locked": null,
+                "reach": {
+                  "eq": 100,
+                  "iq": 100
+                },
+                "source": {
+                  "from": "built_in"
+                },
+                "state": "automatic"
+              },
+              "sidekick": {
+                "fixed": null,
+                "locked": null,
+                "reach": {
+                  "eq": 100,
+                  "iq": 100
+                },
+                "source": {
+                  "from": "built_in"
+                },
+                "state": "automatic"
+              }
+            },
+            "variants": []
+          }
+        ],
+        "notices": [],
+        "paid_keys": {
+          "locked": null,
+          "options": [
+            "after_plans",
+            "by_price"
+          ],
+          "source": {
+            "from": "own"
+          },
+          "value": "by_price"
+        },
+        "plans": [
+          {
+            "account_order": {
+              "account_ids": [],
+              "locked": null,
+              "source": {
+                "from": "built_in"
+              }
+            },
+            "accounts": [
+              {
+                "account_id": "example-no-credit",
+                "label": "no-credit@example.com",
+                "reason": "no_credit",
+                "resets_at_ms": null,
+                "state": "unavailable",
+                "used_percent": null,
+                "window": null
+              },
+              {
+                "account_id": "example-open",
+                "label": "open@example.com",
+                "resets_at_ms": 1800086400000,
+                "state": "ready",
+                "used_percent": 40.0,
+                "window": "weekly"
+              },
+              {
+                "account_id": "example-paused",
+                "label": "paused@example.com",
+                "reason": "paused",
+                "resets_at_ms": null,
+                "state": "unavailable",
+                "used_percent": null,
+                "window": null
+              },
+              {
+                "account_id": "example-refused",
+                "label": "refused@example.com",
+                "reason": "refused",
+                "resets_at_ms": null,
+                "state": "unavailable",
+                "used_percent": null,
+                "window": null
+              },
+              {
+                "account_id": "example-signed-out",
+                "label": "signed-out@example.com",
+                "resets_at_ms": null,
+                "state": "needs_reauth",
+                "used_percent": null,
+                "window": null
+              },
+              {
+                "account_id": "example-spent",
+                "label": "spent@example.com",
+                "resets_at_ms": 1800086400000,
+                "state": "out_of_quota",
+                "used_percent": 100.0,
+                "window": "weekly"
+              }
+            ],
+            "billing": "subscription",
+            "id": "example-ai",
+            "keep_free_percent": {
+              "locked": null,
+              "max": 100.0,
+              "min": 0.0,
+              "source": {
+                "from": "built_in"
+              },
+              "value": 0.0
+            },
+            "paid_automatic": null,
+            "strategy": {
+              "locked": null,
+              "options": [
+                "sticky",
+                "hybrid",
+                "round_robin",
+                "ordered"
+              ],
+              "source": {
+                "from": "built_in"
+              },
+              "value": "sticky"
+            },
+            "tasks": {
+              "athena": {
+                "locked": null,
+                "source": {
+                  "from": "built_in"
+                },
+                "state": "automatic"
+              },
+              "codemode": {
+                "locked": null,
+                "source": {
+                  "from": "built_in"
+                },
+                "state": "automatic"
+              },
+              "core": {
+                "locked": null,
+                "source": {
+                  "from": "built_in"
+                },
+                "state": "automatic"
+              },
+              "flow": {
+                "locked": null,
+                "source": {
+                  "from": "built_in"
+                },
+                "state": "automatic"
+              },
+              "head": {
+                "locked": null,
+                "source": {
+                  "from": "built_in"
+                },
+                "state": "named"
+              },
+              "lab": {
+                "locked": null,
+                "source": {
+                  "from": "built_in"
+                },
+                "state": "automatic"
+              },
+              "mason": {
+                "locked": null,
+                "source": {
+                  "from": "built_in"
+                },
+                "state": "automatic"
+              },
+              "mc_dream": {
+                "locked": null,
+                "source": {
+                  "from": "built_in"
+                },
+                "state": "automatic"
+              },
+              "mc_dream_classify": {
+                "locked": null,
+                "source": {
+                  "from": "built_in"
+                },
+                "state": "automatic"
+              },
+              "mc_dream_compress_cues": {
+                "locked": null,
+                "source": {
+                  "from": "built_in"
+                },
+                "state": "automatic"
+              },
+              "mc_dream_curate": {
+                "locked": null,
+                "source": {
+                  "from": "built_in"
+                },
+                "state": "automatic"
+              },
+              "mc_dream_docs": {
+                "locked": null,
+                "source": {
+                  "from": "built_in"
+                },
+                "state": "automatic"
+              },
+              "mc_dream_map": {
+                "locked": null,
+                "source": {
+                  "from": "built_in"
+                },
+                "state": "automatic"
+              },
+              "mc_dream_primers": {
+                "locked": null,
+                "source": {
+                  "from": "built_in"
+                },
+                "state": "automatic"
+              },
+              "mc_dream_retrospective": {
+                "locked": null,
+                "source": {
+                  "from": "built_in"
+                },
+                "state": "automatic"
+              },
+              "mc_dream_review_user": {
+                "locked": null,
+                "source": {
+                  "from": "built_in"
+                },
+                "state": "automatic"
+              },
+              "mc_dream_verify": {
+                "locked": null,
+                "source": {
+                  "from": "built_in"
+                },
+                "state": "automatic"
+              },
+              "mc_summary": {
+                "locked": null,
+                "source": {
+                  "from": "built_in"
+                },
+                "state": "automatic"
+              },
+              "sidekick": {
+                "locked": null,
+                "source": {
+                  "from": "built_in"
+                },
+                "state": "automatic"
+              }
+            }
+          }
+        ],
+        "quality_scale": {
+          "marks": [
+            {
+              "model": "example-ai/nova",
+              "score": 1600.0
+            }
+          ],
+          "max": 1600.0,
+          "min": 1600.0,
+          "strongest_score": 1600.0,
+          "top_score": {
+            "locked": null,
+            "max": 1600.0,
+            "min": 1600.0,
+            "source": {
+              "from": "built_in"
+            },
+            "value": null
+          }
+        },
+        "quick_setup": {
+          "keep_free": {
+            "locked": null,
+            "max": 80,
+            "min": 0,
+            "value": 0
+          },
+          "level": {
+            "options": [
+              {
+                "top_score": 1456,
+                "value": "save_quota"
+              },
+              {
+                "top_score": 1520,
+                "value": "balanced"
+              },
+              {
+                "top_score": 1600,
+                "value": "best"
+              }
+            ],
+            "value": "best"
+          },
+          "plans": [
+            {
+              "id": "example-ai",
+              "locked": null,
+              "on": true
+            }
+          ]
+        },
+        "tasks": [
+          {
+            "below_bar": null,
+            "children": [],
+            "choice": {
+              "locked": "chosen_in_chat",
+              "options": [
+                "chat"
+              ],
+              "source": {
+                "from": "built_in"
+              },
+              "value": "chat"
+            },
+            "demand": null,
+            "description": "The conversations you have with Fonsos",
+            "id": "head",
+            "jobs": null,
+            "mix": null,
+            "module": "striatum",
+            "order": {
+              "entries": [],
+              "locked": "chosen_in_chat",
+              "source": {
+                "from": "built_in"
+              }
+            },
+            "panels": null,
+            "ranges": [],
+            "refused": null,
+            "speed": null,
+            "title": "Fonso chats",
+            "typical_eq": 0
+          },
+          {
+            "below_bar": {
+              "locked": null,
+              "options": [
+                "refuse",
+                "best_effort"
+              ],
+              "source": {
+                "from": "built_in"
+              },
+              "value": "best_effort"
+            },
+            "children": [],
+            "choice": {
+              "locked": null,
+              "options": [
+                "automatic"
+              ],
+              "source": {
+                "from": "built_in"
+              },
+              "value": "automatic"
+            },
+            "demand": [],
+            "description": null,
+            "id": "athena",
+            "jobs": {
+              "days": 14,
+              "total": 0
+            },
+            "mix": [],
+            "module": "example-consumer",
+            "order": {
+              "entries": [],
+              "locked": null,
+              "source": {
+                "from": "built_in"
+              }
+            },
+            "panels": null,
+            "ranges": [
+              {
+                "from_iq": 0,
+                "model": "example-ai/nova",
+                "to_iq": 100
+              }
+            ],
+            "refused": {
+              "jobs": 0,
+              "percent": 0.0
+            },
+            "speed": {
+              "locked": null,
+              "options": [
+                "standard",
+                "fast",
+                "ultrafast"
+              ],
+              "source": {
+                "from": "built_in"
+              },
+              "value": "standard"
+            },
+            "title": null,
+            "typical_eq": 0
+          },
+          {
+            "below_bar": {
+              "locked": null,
+              "options": [
+                "refuse",
+                "best_effort"
+              ],
+              "source": {
+                "from": "built_in"
+              },
+              "value": "best_effort"
+            },
+            "children": [],
+            "choice": {
+              "locked": null,
+              "options": [
+                "automatic"
+              ],
+              "source": {
+                "from": "built_in"
+              },
+              "value": "automatic"
+            },
+            "demand": [],
+            "description": null,
+            "id": "codemode",
+            "jobs": {
+              "days": 14,
+              "total": 0
+            },
+            "mix": [],
+            "module": "example-consumer",
+            "order": {
+              "entries": [],
+              "locked": null,
+              "source": {
+                "from": "built_in"
+              }
+            },
+            "panels": null,
+            "ranges": [
+              {
+                "from_iq": 0,
+                "model": "example-ai/nova",
+                "to_iq": 100
+              }
+            ],
+            "refused": {
+              "jobs": 0,
+              "percent": 0.0
+            },
+            "speed": {
+              "locked": null,
+              "options": [
+                "standard",
+                "fast",
+                "ultrafast"
+              ],
+              "source": {
+                "from": "built_in"
+              },
+              "value": "standard"
+            },
+            "title": null,
+            "typical_eq": 0
+          },
+          {
+            "below_bar": {
+              "locked": null,
+              "options": [
+                "refuse",
+                "best_effort"
+              ],
+              "source": {
+                "from": "built_in"
+              },
+              "value": "best_effort"
+            },
+            "children": [],
+            "choice": {
+              "locked": null,
+              "options": [
+                "automatic"
+              ],
+              "source": {
+                "from": "built_in"
+              },
+              "value": "automatic"
+            },
+            "demand": [],
+            "description": null,
+            "id": "core",
+            "jobs": {
+              "days": 14,
+              "total": 0
+            },
+            "mix": [],
+            "module": "example-consumer",
+            "order": {
+              "entries": [],
+              "locked": null,
+              "source": {
+                "from": "built_in"
+              }
+            },
+            "panels": null,
+            "ranges": [
+              {
+                "from_iq": 0,
+                "model": "example-ai/nova",
+                "to_iq": 100
+              }
+            ],
+            "refused": {
+              "jobs": 0,
+              "percent": 0.0
+            },
+            "speed": {
+              "locked": null,
+              "options": [
+                "standard",
+                "fast",
+                "ultrafast"
+              ],
+              "source": {
+                "from": "built_in"
+              },
+              "value": "standard"
+            },
+            "title": null,
+            "typical_eq": 0
+          },
+          {
+            "below_bar": {
+              "locked": null,
+              "options": [
+                "refuse",
+                "best_effort"
+              ],
+              "source": {
+                "from": "built_in"
+              },
+              "value": "best_effort"
+            },
+            "children": [],
+            "choice": {
+              "locked": null,
+              "options": [
+                "automatic"
+              ],
+              "source": {
+                "from": "built_in"
+              },
+              "value": "automatic"
+            },
+            "demand": [],
+            "description": null,
+            "id": "flow",
+            "jobs": {
+              "days": 14,
+              "total": 0
+            },
+            "mix": [],
+            "module": "example-consumer",
+            "order": {
+              "entries": [],
+              "locked": null,
+              "source": {
+                "from": "built_in"
+              }
+            },
+            "panels": null,
+            "ranges": [
+              {
+                "from_iq": 0,
+                "model": "example-ai/nova",
+                "to_iq": 100
+              }
+            ],
+            "refused": {
+              "jobs": 0,
+              "percent": 0.0
+            },
+            "speed": {
+              "locked": null,
+              "options": [
+                "standard",
+                "fast",
+                "ultrafast"
+              ],
+              "source": {
+                "from": "built_in"
+              },
+              "value": "standard"
+            },
+            "title": null,
+            "typical_eq": 0
+          },
+          {
+            "below_bar": {
+              "locked": null,
+              "options": [
+                "refuse",
+                "best_effort"
+              ],
+              "source": {
+                "from": "built_in"
+              },
+              "value": "best_effort"
+            },
+            "children": [],
+            "choice": {
+              "locked": null,
+              "options": [
+                "automatic"
+              ],
+              "source": {
+                "from": "built_in"
+              },
+              "value": "automatic"
+            },
+            "demand": [],
+            "description": null,
+            "id": "lab",
+            "jobs": {
+              "days": 14,
+              "total": 0
+            },
+            "mix": [],
+            "module": "example-consumer",
+            "order": {
+              "entries": [],
+              "locked": null,
+              "source": {
+                "from": "built_in"
+              }
+            },
+            "panels": null,
+            "ranges": [
+              {
+                "from_iq": 0,
+                "model": "example-ai/nova",
+                "to_iq": 100
+              }
+            ],
+            "refused": {
+              "jobs": 0,
+              "percent": 0.0
+            },
+            "speed": {
+              "locked": null,
+              "options": [
+                "standard",
+                "fast",
+                "ultrafast"
+              ],
+              "source": {
+                "from": "built_in"
+              },
+              "value": "standard"
+            },
+            "title": null,
+            "typical_eq": 0
+          },
+          {
+            "below_bar": {
+              "locked": null,
+              "options": [
+                "refuse",
+                "best_effort"
+              ],
+              "source": {
+                "from": "built_in"
+              },
+              "value": "best_effort"
+            },
+            "children": [],
+            "choice": {
+              "locked": null,
+              "options": [
+                "automatic"
+              ],
+              "source": {
+                "from": "built_in"
+              },
+              "value": "automatic"
+            },
+            "demand": [],
+            "description": null,
+            "id": "mason",
+            "jobs": {
+              "days": 14,
+              "total": 0
+            },
+            "mix": [],
+            "module": "example-consumer",
+            "order": {
+              "entries": [],
+              "locked": null,
+              "source": {
+                "from": "built_in"
+              }
+            },
+            "panels": null,
+            "ranges": [
+              {
+                "from_iq": 0,
+                "model": "example-ai/nova",
+                "to_iq": 100
+              }
+            ],
+            "refused": {
+              "jobs": 0,
+              "percent": 0.0
+            },
+            "speed": {
+              "locked": null,
+              "options": [
+                "standard",
+                "fast",
+                "ultrafast"
+              ],
+              "source": {
+                "from": "built_in"
+              },
+              "value": "standard"
+            },
+            "title": null,
+            "typical_eq": 0
+          },
+          {
+            "below_bar": {
+              "locked": null,
+              "options": [
+                "refuse",
+                "best_effort"
+              ],
+              "source": {
+                "from": "built_in"
+              },
+              "value": "best_effort"
+            },
+            "children": [],
+            "choice": {
+              "locked": null,
+              "options": [
+                "automatic"
+              ],
+              "source": {
+                "from": "built_in"
+              },
+              "value": "automatic"
+            },
+            "demand": [],
+            "description": null,
+            "id": "mc_dream",
+            "jobs": {
+              "days": 14,
+              "total": 0
+            },
+            "mix": [],
+            "module": "example-consumer",
+            "order": {
+              "entries": [],
+              "locked": null,
+              "source": {
+                "from": "built_in"
+              }
+            },
+            "panels": null,
+            "ranges": [
+              {
+                "from_iq": 0,
+                "model": "example-ai/nova",
+                "to_iq": 100
+              }
+            ],
+            "refused": {
+              "jobs": 0,
+              "percent": 0.0
+            },
+            "speed": {
+              "locked": null,
+              "options": [
+                "standard",
+                "fast",
+                "ultrafast"
+              ],
+              "source": {
+                "from": "built_in"
+              },
+              "value": "standard"
+            },
+            "title": null,
+            "typical_eq": 0
+          },
+          {
+            "below_bar": {
+              "locked": null,
+              "options": [
+                "refuse",
+                "best_effort"
+              ],
+              "source": {
+                "from": "built_in"
+              },
+              "value": "best_effort"
+            },
+            "children": [],
+            "choice": {
+              "locked": null,
+              "options": [
+                "automatic"
+              ],
+              "source": {
+                "from": "built_in"
+              },
+              "value": "automatic"
+            },
+            "demand": [],
+            "description": null,
+            "id": "mc_dream_classify",
+            "jobs": {
+              "days": 14,
+              "total": 0
+            },
+            "mix": [],
+            "module": "example-consumer",
+            "order": {
+              "entries": [],
+              "locked": null,
+              "source": {
+                "from": "built_in"
+              }
+            },
+            "panels": null,
+            "ranges": [
+              {
+                "from_iq": 0,
+                "model": "example-ai/nova",
+                "to_iq": 100
+              }
+            ],
+            "refused": {
+              "jobs": 0,
+              "percent": 0.0
+            },
+            "speed": {
+              "locked": null,
+              "options": [
+                "standard",
+                "fast",
+                "ultrafast"
+              ],
+              "source": {
+                "from": "built_in"
+              },
+              "value": "standard"
+            },
+            "title": null,
+            "typical_eq": 0
+          },
+          {
+            "below_bar": {
+              "locked": null,
+              "options": [
+                "refuse",
+                "best_effort"
+              ],
+              "source": {
+                "from": "built_in"
+              },
+              "value": "best_effort"
+            },
+            "children": [],
+            "choice": {
+              "locked": null,
+              "options": [
+                "automatic"
+              ],
+              "source": {
+                "from": "built_in"
+              },
+              "value": "automatic"
+            },
+            "demand": [],
+            "description": null,
+            "id": "mc_dream_compress_cues",
+            "jobs": {
+              "days": 14,
+              "total": 0
+            },
+            "mix": [],
+            "module": "example-consumer",
+            "order": {
+              "entries": [],
+              "locked": null,
+              "source": {
+                "from": "built_in"
+              }
+            },
+            "panels": null,
+            "ranges": [
+              {
+                "from_iq": 0,
+                "model": "example-ai/nova",
+                "to_iq": 100
+              }
+            ],
+            "refused": {
+              "jobs": 0,
+              "percent": 0.0
+            },
+            "speed": {
+              "locked": null,
+              "options": [
+                "standard",
+                "fast",
+                "ultrafast"
+              ],
+              "source": {
+                "from": "built_in"
+              },
+              "value": "standard"
+            },
+            "title": null,
+            "typical_eq": 0
+          },
+          {
+            "below_bar": {
+              "locked": null,
+              "options": [
+                "refuse",
+                "best_effort"
+              ],
+              "source": {
+                "from": "built_in"
+              },
+              "value": "best_effort"
+            },
+            "children": [],
+            "choice": {
+              "locked": null,
+              "options": [
+                "automatic"
+              ],
+              "source": {
+                "from": "built_in"
+              },
+              "value": "automatic"
+            },
+            "demand": [],
+            "description": null,
+            "id": "mc_dream_curate",
+            "jobs": {
+              "days": 14,
+              "total": 0
+            },
+            "mix": [],
+            "module": "example-consumer",
+            "order": {
+              "entries": [],
+              "locked": null,
+              "source": {
+                "from": "built_in"
+              }
+            },
+            "panels": null,
+            "ranges": [
+              {
+                "from_iq": 0,
+                "model": "example-ai/nova",
+                "to_iq": 100
+              }
+            ],
+            "refused": {
+              "jobs": 0,
+              "percent": 0.0
+            },
+            "speed": {
+              "locked": null,
+              "options": [
+                "standard",
+                "fast",
+                "ultrafast"
+              ],
+              "source": {
+                "from": "built_in"
+              },
+              "value": "standard"
+            },
+            "title": null,
+            "typical_eq": 0
+          },
+          {
+            "below_bar": {
+              "locked": null,
+              "options": [
+                "refuse",
+                "best_effort"
+              ],
+              "source": {
+                "from": "built_in"
+              },
+              "value": "best_effort"
+            },
+            "children": [],
+            "choice": {
+              "locked": null,
+              "options": [
+                "automatic"
+              ],
+              "source": {
+                "from": "built_in"
+              },
+              "value": "automatic"
+            },
+            "demand": [],
+            "description": null,
+            "id": "mc_dream_docs",
+            "jobs": {
+              "days": 14,
+              "total": 0
+            },
+            "mix": [],
+            "module": "example-consumer",
+            "order": {
+              "entries": [],
+              "locked": null,
+              "source": {
+                "from": "built_in"
+              }
+            },
+            "panels": null,
+            "ranges": [
+              {
+                "from_iq": 0,
+                "model": "example-ai/nova",
+                "to_iq": 100
+              }
+            ],
+            "refused": {
+              "jobs": 0,
+              "percent": 0.0
+            },
+            "speed": {
+              "locked": null,
+              "options": [
+                "standard",
+                "fast",
+                "ultrafast"
+              ],
+              "source": {
+                "from": "built_in"
+              },
+              "value": "standard"
+            },
+            "title": null,
+            "typical_eq": 0
+          },
+          {
+            "below_bar": {
+              "locked": null,
+              "options": [
+                "refuse",
+                "best_effort"
+              ],
+              "source": {
+                "from": "built_in"
+              },
+              "value": "best_effort"
+            },
+            "children": [],
+            "choice": {
+              "locked": null,
+              "options": [
+                "automatic"
+              ],
+              "source": {
+                "from": "built_in"
+              },
+              "value": "automatic"
+            },
+            "demand": [],
+            "description": null,
+            "id": "mc_dream_map",
+            "jobs": {
+              "days": 14,
+              "total": 0
+            },
+            "mix": [],
+            "module": "example-consumer",
+            "order": {
+              "entries": [],
+              "locked": null,
+              "source": {
+                "from": "built_in"
+              }
+            },
+            "panels": null,
+            "ranges": [
+              {
+                "from_iq": 0,
+                "model": "example-ai/nova",
+                "to_iq": 100
+              }
+            ],
+            "refused": {
+              "jobs": 0,
+              "percent": 0.0
+            },
+            "speed": {
+              "locked": null,
+              "options": [
+                "standard",
+                "fast",
+                "ultrafast"
+              ],
+              "source": {
+                "from": "built_in"
+              },
+              "value": "standard"
+            },
+            "title": null,
+            "typical_eq": 0
+          },
+          {
+            "below_bar": {
+              "locked": null,
+              "options": [
+                "refuse",
+                "best_effort"
+              ],
+              "source": {
+                "from": "built_in"
+              },
+              "value": "best_effort"
+            },
+            "children": [],
+            "choice": {
+              "locked": null,
+              "options": [
+                "automatic"
+              ],
+              "source": {
+                "from": "built_in"
+              },
+              "value": "automatic"
+            },
+            "demand": [],
+            "description": null,
+            "id": "mc_dream_primers",
+            "jobs": {
+              "days": 14,
+              "total": 0
+            },
+            "mix": [],
+            "module": "example-consumer",
+            "order": {
+              "entries": [],
+              "locked": null,
+              "source": {
+                "from": "built_in"
+              }
+            },
+            "panels": null,
+            "ranges": [
+              {
+                "from_iq": 0,
+                "model": "example-ai/nova",
+                "to_iq": 100
+              }
+            ],
+            "refused": {
+              "jobs": 0,
+              "percent": 0.0
+            },
+            "speed": {
+              "locked": null,
+              "options": [
+                "standard",
+                "fast",
+                "ultrafast"
+              ],
+              "source": {
+                "from": "built_in"
+              },
+              "value": "standard"
+            },
+            "title": null,
+            "typical_eq": 0
+          },
+          {
+            "below_bar": {
+              "locked": null,
+              "options": [
+                "refuse",
+                "best_effort"
+              ],
+              "source": {
+                "from": "built_in"
+              },
+              "value": "best_effort"
+            },
+            "children": [],
+            "choice": {
+              "locked": null,
+              "options": [
+                "automatic"
+              ],
+              "source": {
+                "from": "built_in"
+              },
+              "value": "automatic"
+            },
+            "demand": [],
+            "description": null,
+            "id": "mc_dream_retrospective",
+            "jobs": {
+              "days": 14,
+              "total": 0
+            },
+            "mix": [],
+            "module": "example-consumer",
+            "order": {
+              "entries": [],
+              "locked": null,
+              "source": {
+                "from": "built_in"
+              }
+            },
+            "panels": null,
+            "ranges": [
+              {
+                "from_iq": 0,
+                "model": "example-ai/nova",
+                "to_iq": 100
+              }
+            ],
+            "refused": {
+              "jobs": 0,
+              "percent": 0.0
+            },
+            "speed": {
+              "locked": null,
+              "options": [
+                "standard",
+                "fast",
+                "ultrafast"
+              ],
+              "source": {
+                "from": "built_in"
+              },
+              "value": "standard"
+            },
+            "title": null,
+            "typical_eq": 0
+          },
+          {
+            "below_bar": {
+              "locked": null,
+              "options": [
+                "refuse",
+                "best_effort"
+              ],
+              "source": {
+                "from": "built_in"
+              },
+              "value": "best_effort"
+            },
+            "children": [],
+            "choice": {
+              "locked": null,
+              "options": [
+                "automatic"
+              ],
+              "source": {
+                "from": "built_in"
+              },
+              "value": "automatic"
+            },
+            "demand": [],
+            "description": null,
+            "id": "mc_dream_review_user",
+            "jobs": {
+              "days": 14,
+              "total": 0
+            },
+            "mix": [],
+            "module": "example-consumer",
+            "order": {
+              "entries": [],
+              "locked": null,
+              "source": {
+                "from": "built_in"
+              }
+            },
+            "panels": null,
+            "ranges": [
+              {
+                "from_iq": 0,
+                "model": "example-ai/nova",
+                "to_iq": 100
+              }
+            ],
+            "refused": {
+              "jobs": 0,
+              "percent": 0.0
+            },
+            "speed": {
+              "locked": null,
+              "options": [
+                "standard",
+                "fast",
+                "ultrafast"
+              ],
+              "source": {
+                "from": "built_in"
+              },
+              "value": "standard"
+            },
+            "title": null,
+            "typical_eq": 0
+          },
+          {
+            "below_bar": {
+              "locked": null,
+              "options": [
+                "refuse",
+                "best_effort"
+              ],
+              "source": {
+                "from": "built_in"
+              },
+              "value": "best_effort"
+            },
+            "children": [],
+            "choice": {
+              "locked": null,
+              "options": [
+                "automatic"
+              ],
+              "source": {
+                "from": "built_in"
+              },
+              "value": "automatic"
+            },
+            "demand": [],
+            "description": null,
+            "id": "mc_dream_verify",
+            "jobs": {
+              "days": 14,
+              "total": 0
+            },
+            "mix": [],
+            "module": "example-consumer",
+            "order": {
+              "entries": [],
+              "locked": null,
+              "source": {
+                "from": "built_in"
+              }
+            },
+            "panels": null,
+            "ranges": [
+              {
+                "from_iq": 0,
+                "model": "example-ai/nova",
+                "to_iq": 100
+              }
+            ],
+            "refused": {
+              "jobs": 0,
+              "percent": 0.0
+            },
+            "speed": {
+              "locked": null,
+              "options": [
+                "standard",
+                "fast",
+                "ultrafast"
+              ],
+              "source": {
+                "from": "built_in"
+              },
+              "value": "standard"
+            },
+            "title": null,
+            "typical_eq": 0
+          },
+          {
+            "below_bar": {
+              "locked": null,
+              "options": [
+                "refuse",
+                "best_effort"
+              ],
+              "source": {
+                "from": "built_in"
+              },
+              "value": "best_effort"
+            },
+            "children": [],
+            "choice": {
+              "locked": null,
+              "options": [
+                "automatic"
+              ],
+              "source": {
+                "from": "built_in"
+              },
+              "value": "automatic"
+            },
+            "demand": [],
+            "description": null,
+            "id": "mc_summary",
+            "jobs": {
+              "days": 14,
+              "total": 0
+            },
+            "mix": [],
+            "module": "example-consumer",
+            "order": {
+              "entries": [],
+              "locked": null,
+              "source": {
+                "from": "built_in"
+              }
+            },
+            "panels": null,
+            "ranges": [
+              {
+                "from_iq": 0,
+                "model": "example-ai/nova",
+                "to_iq": 100
+              }
+            ],
+            "refused": {
+              "jobs": 0,
+              "percent": 0.0
+            },
+            "speed": {
+              "locked": null,
+              "options": [
+                "standard",
+                "fast",
+                "ultrafast"
+              ],
+              "source": {
+                "from": "built_in"
+              },
+              "value": "standard"
+            },
+            "title": null,
+            "typical_eq": 0
+          },
+          {
+            "below_bar": {
+              "locked": null,
+              "options": [
+                "refuse",
+                "best_effort"
+              ],
+              "source": {
+                "from": "built_in"
+              },
+              "value": "best_effort"
+            },
+            "children": [],
+            "choice": {
+              "locked": null,
+              "options": [
+                "automatic"
+              ],
+              "source": {
+                "from": "built_in"
+              },
+              "value": "automatic"
+            },
+            "demand": [],
+            "description": null,
+            "id": "sidekick",
+            "jobs": {
+              "days": 14,
+              "total": 0
+            },
+            "mix": [],
+            "module": "example-consumer",
+            "order": {
+              "entries": [],
+              "locked": null,
+              "source": {
+                "from": "built_in"
+              }
+            },
+            "panels": null,
+            "ranges": [
+              {
+                "from_iq": 0,
+                "model": "example-ai/nova",
+                "to_iq": 100
+              }
+            ],
+            "refused": {
+              "jobs": 0,
+              "percent": 0.0
+            },
+            "speed": {
+              "locked": null,
+              "options": [
+                "standard",
+                "fast",
+                "ultrafast"
+              ],
+              "source": {
+                "from": "built_in"
+              },
+              "value": "standard"
+            },
+            "title": null,
+            "typical_eq": 0
+          }
+        ]
+      }
+    },
+    "request": {
+      "method": "route.settings_page",
+      "params": {}
+    }
+  }
+}

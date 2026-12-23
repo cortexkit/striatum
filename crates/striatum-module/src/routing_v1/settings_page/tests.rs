@@ -18,6 +18,7 @@ const OP: &str = "route.settings_page";
 const PAID: &str = "example-provider";
 const PLAN: &str = "example-subscription";
 
+mod account_states_tests;
 mod draft_effects_tests;
 mod live_page_tests;
 mod paid_choice_tests;

@@ -472,4 +472,4 @@ mod tests;
 #[cfg(test)]
 mod unmetered_override_tests;
 
-pub(crate) use class_context::{ClassContext, ProbeBinding};
+pub(crate) use class_context::{ClassContext, ProbeBinding, UnusableReason};

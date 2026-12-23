@@ -2,7 +2,7 @@
 
 use super::models::Plan;
 use super::*;
-use crate::account_selection::Ctx;
+use crate::account_selection::{Ctx, UnusableReason};
 use crate::routing_v1::account_choices::grouped;
 use crate::settings_page::{Cell, Source, Target};
 use striatum_core::accounts::AccountStrategy;
@@ -33,6 +33,9 @@ struct AccountRow {
     /// `ready`, `out_of_quota`, `unavailable`, or the vault's reason why the
     /// login can't be used.
     state: String,
+    /// Why the account is `unavailable`, where routing knows it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reason: Option<UnusableReason>,
 }
 
 #[derive(Serialize)]
@@ -98,6 +101,9 @@ fn accounts(
             } else {
                 "unavailable".into()
             };
+            let reason = (state == "unavailable")
+                .then(|| shown.known.classes.unusable_reason(plan_id, &account.id))
+                .flatten();
             AccountRow {
                 account_id: account.id.clone(),
                 label: account.label.clone(),
@@ -105,6 +111,7 @@ fn accounts(
                 window: usage.window,
                 resets_at_ms: usage.resets_at_ms,
                 state,
+                reason,
             }
         })
         .collect()

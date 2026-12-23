@@ -92,7 +92,7 @@ async fn a_local_preview_can_place_work_on_either_caller_runner() {
     .await;
 }
 
-fn fact(provider: &str, model: &str, rate: f64) -> ModelFact {
+pub(super) fn fact(provider: &str, model: &str, rate: f64) -> ModelFact {
     let mut fact = crate::tests::fact(provider, model);
     fact.scores.elo = 1600.0;
     fact.input_rate = Some(rate);
@@ -100,7 +100,7 @@ fn fact(provider: &str, model: &str, rate: f64) -> ModelFact {
     fact
 }
 
-fn ready_catalog(harness: &Harness, facts: &[ModelFact]) {
+pub(super) fn ready_catalog(harness: &Harness, facts: &[ModelFact]) {
     let models: serde_json::Map<_, _> = facts
         .iter()
         .map(|fact| {

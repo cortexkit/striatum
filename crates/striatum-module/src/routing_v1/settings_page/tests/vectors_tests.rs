@@ -153,6 +153,19 @@ async fn built_in_samples() -> BTreeMap<String, Value> {
     cases
 }
 
+/// A computer with one account of a plan in each state.
+async fn account_state_samples() -> BTreeMap<String, Value> {
+    let mut cases = BTreeMap::new();
+    let harness = super::account_states_tests::computer();
+    let path = harness.config_path_for_test();
+    let text = std::fs::read_to_string(&path).unwrap();
+    hold_sample(&path, 26, &text, None);
+    let person = direct(&harness).await;
+    let name = "account-in-each-state";
+    sample(&mut cases, name, &person, OP, json!({}), None).await;
+    cases
+}
+
 /// What the settings schema says about `paid_keys`.
 fn paid_keys_schema() -> BTreeMap<String, Value> {
     let schema: Value =
@@ -424,6 +437,10 @@ async fn settings_page_frames_match_the_desktop_samples() {
             ("page.json", built_in_samples().await),
             ("simulate.json", used_up_week_samples().await),
         ],
+    );
+    record_set(
+        "route-settings-page-v1.3",
+        [("page.json", account_state_samples().await)],
     );
 }
 

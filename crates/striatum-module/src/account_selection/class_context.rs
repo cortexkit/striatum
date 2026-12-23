@@ -721,7 +721,50 @@ pub(crate) fn resolve_class<'a>(
     }
 }
 
+/// Why routing doesn't use an account of a plan, apart from used-up quota and
+/// the vault's own marks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum UnusableReason {
+    /// The provider refused it because its paid balance is empty.
+    NoCredit,
+    /// The provider refused the login for another reason.
+    Refused,
+    /// Requests failed several times, and routing tries again soon.
+    Paused,
+}
+
 impl ClassContext {
+    pub(crate) fn unusable_reason(&self, provider: &str, account: &str) -> Option<UnusableReason> {
+        let logins: BTreeSet<_> = self
+            .credentials
+            .listed_credentials()
+            .iter()
+            .filter(|row| self.account_id(row) == account)
+            .map(|row| row.id.as_str())
+            .collect();
+        let refusal = self
+            .refusals
+            .iter()
+            .filter(|refusal| {
+                refusal.provider_id == provider && logins.contains(refusal.credential_id.as_str())
+            })
+            .max_by_key(|refusal| refusal.observed_at_ms);
+        if let Some(refusal) = refusal {
+            return Some(if refusal.code == "billing_exhausted" {
+                UnusableReason::NoCredit
+            } else {
+                UnusableReason::Refused
+            });
+        }
+        self.transient_route_fences
+            .iter()
+            .any(|pause| {
+                pause.provider == provider && logins.contains(pause.credential_id.as_str())
+            })
+            .then_some(UnusableReason::Paused)
+    }
+
     pub(super) fn account_id<'a>(
         &'a self,
         row: &'a cortexkit_claustrum_client::ListedCredential,
