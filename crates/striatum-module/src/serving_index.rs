@@ -242,8 +242,9 @@ impl ServingIndex {
             runner_catalog,
         });
         cache.push_front(Arc::clone(&index));
-        // Every token refresh publishes new credentials. Only requests already
-        // running can still ask for the index before, never an older one.
+        // Every token refresh publishes new credentials and needs a new index.
+        // A request that started before it can still ask for the index that one
+        // replaced, but none asks for an index older than that.
         let mut same_config = 0;
         cache.retain(|kept| {
             same_config += usize::from(Arc::ptr_eq(&kept.config, config));

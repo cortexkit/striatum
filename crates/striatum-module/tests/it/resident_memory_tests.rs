@@ -1,7 +1,8 @@
 //! Resident memory of the real program after starts on an empty store, with a
-//! stand-in Model Catalog that serves a live-sized model list. Linux only and
-//! opt-in: `cargo test --release --test it resident_memory -- --ignored
-//! --nocapture`. It prints figures and asserts none.
+//! stand-in Model Catalog that serves 12,193 models, as many as the real one
+//! did when this was written. Linux only and opt-in:
+//! `cargo test --release --test it resident_memory -- --ignored --nocapture`.
+//! It prints figures and asserts none.
 //!
 //! `STRIATUM_MEASURED_BINARY` measures another build of `ck-striatum`, and
 //! `STRIATUM_MEASURED_ENV` (`NAME=value`, comma separated) sets its variables,

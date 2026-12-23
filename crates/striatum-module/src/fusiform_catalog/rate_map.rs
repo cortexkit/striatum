@@ -27,7 +27,7 @@ impl RateMap {
         self.iter().map(|(key, _)| key)
     }
 
-    /// An owned map, for a billing plane that adds its own rates.
+    /// An owned map, for a caller that adds or replaces rates.
     pub(super) fn to_map(&self) -> BTreeMap<String, BillingRate> {
         self.iter()
             .map(|(key, rate)| (key.to_owned(), rate.clone()))

@@ -1877,9 +1877,9 @@ async fn apply_and_report(
         }),
     )
     .await?;
-    // This frees the reply, its decoded pages and the replaced catalog. Every
-    // full refresh of the billing planes comes just before an apply, so one
-    // trim here covers both.
+    // This frees the reply, its decoded pages and the replaced catalog. A cycle
+    // that reads the prices of every login method again does so just before this
+    // apply, so one trim here covers both.
     crate::memory_trim::schedule();
     Ok(())
 }
