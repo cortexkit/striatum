@@ -189,9 +189,9 @@ demand 100 stood for in this row, which `bar` is drawn from instead. Its `elo` i
 the setting or the strongest score, whichever is lower; its `eq` is always the
 strongest score. Without the setting the field is absent.
 
-`anchor_version` identifies the evaluation's scoring formula: `5` for additive
-(including the default) and `7` for cost-scaled, whether selected by persistent
-settings or this call's `pricing_patch`. It describes both the sweep and panels;
+`anchor_version` identifies the evaluation's scoring formula: `7` for
+cost-scaled (including the default) and `5` for additive, whether selected by
+persistent settings or this call's `pricing_patch`. It describes both the sweep and panels;
 no decision is written. A banked-reset patch changes the pressure input rather
 than score semantics, so it does not change the anchor by itself.
 
@@ -292,7 +292,7 @@ the enforcement switch:
 ```
 
 `enforcement_enabled` is the captured `concurrency.enforcement_enabled` setting
-(default `false`). The report shows counts and caps, not a refusal; it never
+(default `true`). The report shows counts and caps, not a refusal; it never
 refuses a caller for concurrency.
 
 With enforcement on, a count that live waiters wait on also carries
@@ -442,10 +442,10 @@ calls may see different live quota, catalog or configuration refreshes.
 The concurrency report uses the separate immutable module-owned account-state
 and cap snapshots described above, not SQL reads for counts.
 
-## Compare dormant pricing
+## Compare other pricing
 
-Both changes are dormant by default: `overqualification.mode` is `"additive"`
-and `providers.<id>.banked_resets` is `"emergency"`. To compare live inputs
+By default, `overqualification.mode` is `"cost_scaled"` and
+`providers.<id>.banked_resets` is `"emergency"`. To compare live inputs
 without switching live picks, send an ordinary sweep, then the same request
 with the following patch (each call takes its own isolated snapshot):
 

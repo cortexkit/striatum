@@ -275,6 +275,7 @@ async fn an_allowed_paid_key_comes_after_the_plans() {
     settings(&harness, |config| {
         allow(config);
         config["paid_keys"] = json!("by_price");
+        config["overqualification"] = json!({"mode": "additive"});
     });
     let pick = picked(asked.clone()).await;
     assert_eq!(pick["route"]["provider"], NOVA, "it is cheaper: {pick}");

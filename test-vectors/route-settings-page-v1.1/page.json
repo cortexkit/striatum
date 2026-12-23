@@ -1,0 +1,1877 @@
+{
+  "built-in": {
+    "reply": {
+      "result": {
+        "base": {
+          "digest": "sha256:3ab348a900dddf082c0e9dfe4a2c4894d364627c2e51c4f21c8d76332a3a9b4c",
+          "generation": 25
+        },
+        "catalog": {
+          "id": "example-paid-catalog",
+          "state": "ready",
+          "version": "7"
+        },
+        "edits": [],
+        "models": [
+          {
+            "id": "example-ai/nova",
+            "name": "Example nova",
+            "plan": "example-ai",
+            "scores": {
+              "eq": 1800.0,
+              "iq": 1800.0
+            },
+            "tasks": {
+              "head": {
+                "fixed": null,
+                "locked": null,
+                "reach": null,
+                "source": {
+                  "from": "built_in"
+                },
+                "state": "named"
+              },
+              "prefrontal.mason": {
+                "fixed": null,
+                "locked": null,
+                "reach": {
+                  "eq": 85,
+                  "iq": 85
+                },
+                "source": {
+                  "from": "built_in"
+                },
+                "state": "named"
+              },
+              "prefrontal.sidekick": {
+                "fixed": null,
+                "locked": null,
+                "reach": {
+                  "eq": 85,
+                  "iq": 85
+                },
+                "source": {
+                  "from": "built_in"
+                },
+                "state": "named"
+              }
+            },
+            "variants": []
+          },
+          {
+            "id": "example-ai/nova-mini",
+            "name": "Example nova-mini",
+            "plan": "example-ai",
+            "scores": {
+              "eq": 1600.0,
+              "iq": 1600.0
+            },
+            "tasks": {
+              "head": {
+                "fixed": null,
+                "locked": null,
+                "reach": null,
+                "source": {
+                  "from": "built_in"
+                },
+                "state": "named"
+              },
+              "prefrontal.mason": {
+                "fixed": null,
+                "locked": null,
+                "reach": {
+                  "eq": 61,
+                  "iq": 61
+                },
+                "source": {
+                  "from": "built_in"
+                },
+                "state": "named"
+              },
+              "prefrontal.sidekick": {
+                "fixed": null,
+                "locked": null,
+                "reach": {
+                  "eq": 61,
+                  "iq": 61
+                },
+                "source": {
+                  "from": "built_in"
+                },
+                "state": "named"
+              }
+            },
+            "variants": []
+          },
+          {
+            "id": "example-free/nimbus",
+            "name": "Example nimbus",
+            "plan": "example-free",
+            "scores": {
+              "eq": 1400.0,
+              "iq": 1400.0
+            },
+            "tasks": {
+              "head": {
+                "fixed": null,
+                "locked": null,
+                "reach": null,
+                "source": {
+                  "from": "built_in"
+                },
+                "state": "named"
+              },
+              "prefrontal.mason": {
+                "fixed": null,
+                "locked": null,
+                "reach": {
+                  "eq": 41,
+                  "iq": 41
+                },
+                "source": {
+                  "from": "built_in"
+                },
+                "state": "named"
+              },
+              "prefrontal.sidekick": {
+                "fixed": null,
+                "locked": null,
+                "reach": {
+                  "eq": 41,
+                  "iq": 41
+                },
+                "source": {
+                  "from": "built_in"
+                },
+                "state": "named"
+              }
+            },
+            "variants": []
+          },
+          {
+            "id": "openai/gpt-6.2-sol",
+            "name": "Example gpt-6.2-sol",
+            "plan": "openai",
+            "scores": {
+              "eq": 2000.0,
+              "iq": 2000.0
+            },
+            "tasks": {
+              "head": {
+                "fixed": null,
+                "locked": null,
+                "reach": null,
+                "source": {
+                  "from": "built_in"
+                },
+                "state": "named"
+              },
+              "prefrontal.mason": {
+                "fixed": null,
+                "locked": null,
+                "reach": {
+                  "eq": 100,
+                  "iq": 100
+                },
+                "source": {
+                  "from": "built_in"
+                },
+                "state": "automatic"
+              },
+              "prefrontal.sidekick": {
+                "fixed": null,
+                "locked": null,
+                "reach": {
+                  "eq": 100,
+                  "iq": 100
+                },
+                "source": {
+                  "from": "built_in"
+                },
+                "state": "automatic"
+              }
+            },
+            "variants": []
+          }
+        ],
+        "notices": [],
+        "paid_keys": {
+          "locked": null,
+          "options": [
+            "after_plans",
+            "by_price"
+          ],
+          "source": {
+            "from": "built_in"
+          },
+          "value": "after_plans"
+        },
+        "plans": [
+          {
+            "account_order": {
+              "account_ids": [],
+              "locked": null,
+              "source": {
+                "from": "built_in"
+              }
+            },
+            "accounts": [
+              {
+                "account_id": "account-example-ai",
+                "label": "Personal",
+                "resets_at_ms": 1800259200000,
+                "state": "ready",
+                "used_percent": 20.0,
+                "window": "weekly"
+              }
+            ],
+            "billing": "pay_per_token",
+            "id": "example-ai",
+            "keep_free_percent": {
+              "locked": null,
+              "max": 100.0,
+              "min": 0.0,
+              "source": {
+                "from": "built_in"
+              },
+              "value": 0.0
+            },
+            "paid_automatic": {
+              "locked": null,
+              "options": [
+                true,
+                false
+              ],
+              "source": {
+                "from": "built_in"
+              },
+              "value": false
+            },
+            "strategy": {
+              "locked": null,
+              "options": [
+                "sticky",
+                "hybrid",
+                "round_robin",
+                "ordered"
+              ],
+              "source": {
+                "from": "built_in"
+              },
+              "value": "sticky"
+            },
+            "tasks": {
+              "head": {
+                "locked": null,
+                "source": {
+                  "from": "built_in"
+                },
+                "state": "named"
+              },
+              "prefrontal.mason": {
+                "locked": null,
+                "source": {
+                  "from": "built_in"
+                },
+                "state": "named"
+              },
+              "prefrontal.sidekick": {
+                "locked": null,
+                "source": {
+                  "from": "built_in"
+                },
+                "state": "named"
+              }
+            }
+          },
+          {
+            "account_order": {
+              "account_ids": [],
+              "locked": null,
+              "source": {
+                "from": "built_in"
+              }
+            },
+            "accounts": [
+              {
+                "account_id": "account-openai",
+                "label": "Personal",
+                "resets_at_ms": 1800259200000,
+                "state": "ready",
+                "used_percent": 20.0,
+                "window": "weekly"
+              }
+            ],
+            "billing": "subscription",
+            "id": "openai",
+            "keep_free_percent": {
+              "locked": null,
+              "max": 100.0,
+              "min": 0.0,
+              "source": {
+                "from": "built_in"
+              },
+              "value": 0.0
+            },
+            "paid_automatic": null,
+            "strategy": {
+              "locked": null,
+              "options": [
+                "sticky",
+                "hybrid",
+                "round_robin",
+                "ordered"
+              ],
+              "source": {
+                "from": "built_in"
+              },
+              "value": "sticky"
+            },
+            "tasks": {
+              "head": {
+                "locked": null,
+                "source": {
+                  "from": "built_in"
+                },
+                "state": "named"
+              },
+              "prefrontal.mason": {
+                "locked": null,
+                "source": {
+                  "from": "built_in"
+                },
+                "state": "automatic"
+              },
+              "prefrontal.sidekick": {
+                "locked": null,
+                "source": {
+                  "from": "built_in"
+                },
+                "state": "automatic"
+              }
+            }
+          }
+        ],
+        "quality_scale": {
+          "marks": [
+            {
+              "model": "openai/gpt-6.2-sol",
+              "score": 2000.0
+            }
+          ],
+          "max": 2000.0,
+          "min": 2000.0,
+          "strongest_score": 2000.0,
+          "top_score": {
+            "locked": null,
+            "max": 2000.0,
+            "min": 2000.0,
+            "source": {
+              "from": "built_in"
+            },
+            "value": null
+          }
+        },
+        "quick_setup": {
+          "keep_free": {
+            "locked": null,
+            "max": 80,
+            "min": 0,
+            "value": 0
+          },
+          "level": {
+            "options": [
+              {
+                "top_score": 1820,
+                "value": "save_quota"
+              },
+              {
+                "top_score": 1900,
+                "value": "balanced"
+              },
+              {
+                "top_score": 2000,
+                "value": "best"
+              }
+            ],
+            "value": "best"
+          },
+          "plans": [
+            {
+              "id": "openai",
+              "locked": null,
+              "on": true
+            }
+          ]
+        },
+        "tasks": [
+          {
+            "below_bar": null,
+            "children": [],
+            "choice": {
+              "locked": "chosen_in_chat",
+              "options": [
+                "chat"
+              ],
+              "source": {
+                "from": "built_in"
+              },
+              "value": "chat"
+            },
+            "demand": null,
+            "description": "The conversations you have with Fonsos",
+            "id": "head",
+            "jobs": null,
+            "mix": null,
+            "module": "striatum",
+            "order": {
+              "entries": [],
+              "locked": "chosen_in_chat",
+              "source": {
+                "from": "built_in"
+              }
+            },
+            "panels": null,
+            "ranges": [],
+            "refused": null,
+            "speed": null,
+            "title": "Fonso chats",
+            "typical_eq": 0
+          },
+          {
+            "below_bar": {
+              "locked": null,
+              "options": [
+                "refuse",
+                "best_effort"
+              ],
+              "source": {
+                "from": "built_in"
+              },
+              "value": "refuse"
+            },
+            "children": [],
+            "choice": {
+              "locked": null,
+              "options": [
+                "automatic"
+              ],
+              "source": {
+                "from": "built_in"
+              },
+              "value": "automatic"
+            },
+            "demand": [],
+            "description": "Work handed off by a Fonso",
+            "id": "prefrontal.mason",
+            "jobs": {
+              "days": 14,
+              "total": 0
+            },
+            "mix": [],
+            "module": "prefrontal",
+            "order": {
+              "entries": [],
+              "locked": null,
+              "source": {
+                "from": "built_in"
+              }
+            },
+            "panels": null,
+            "ranges": [
+              {
+                "from_iq": 0,
+                "model": "openai/gpt-6.2-sol",
+                "to_iq": 100
+              }
+            ],
+            "refused": {
+              "jobs": 0,
+              "percent": 0.0
+            },
+            "speed": {
+              "locked": null,
+              "options": [
+                "standard",
+                "fast",
+                "ultrafast"
+              ],
+              "source": {
+                "from": "built_in"
+              },
+              "value": "standard"
+            },
+            "title": "Delegated work",
+            "typical_eq": 20
+          },
+          {
+            "below_bar": {
+              "locked": null,
+              "options": [
+                "refuse",
+                "best_effort"
+              ],
+              "source": {
+                "from": "built_in"
+              },
+              "value": "best_effort"
+            },
+            "children": [],
+            "choice": {
+              "locked": null,
+              "options": [
+                "automatic"
+              ],
+              "source": {
+                "from": "built_in"
+              },
+              "value": "automatic"
+            },
+            "demand": [],
+            "description": "Short questions about the code",
+            "id": "prefrontal.sidekick",
+            "jobs": {
+              "days": 14,
+              "total": 0
+            },
+            "mix": [],
+            "module": "prefrontal",
+            "order": {
+              "entries": [],
+              "locked": null,
+              "source": {
+                "from": "built_in"
+              }
+            },
+            "panels": null,
+            "ranges": [
+              {
+                "from_iq": 0,
+                "model": "openai/gpt-6.2-sol",
+                "to_iq": 100
+              }
+            ],
+            "refused": {
+              "jobs": 0,
+              "percent": 0.0
+            },
+            "speed": {
+              "locked": null,
+              "options": [
+                "standard",
+                "fast",
+                "ultrafast"
+              ],
+              "source": {
+                "from": "built_in"
+              },
+              "value": "standard"
+            },
+            "title": "Lookups",
+            "typical_eq": 0
+          }
+        ]
+      }
+    },
+    "request": {
+      "method": "route.settings_page",
+      "params": {}
+    }
+  },
+  "free-model-automatic": {
+    "reply": {
+      "result": {
+        "base": {
+          "digest": "sha256:3ab348a900dddf082c0e9dfe4a2c4894d364627c2e51c4f21c8d76332a3a9b4c",
+          "generation": 25
+        },
+        "catalog": {
+          "id": "example-paid-catalog",
+          "state": "ready",
+          "version": "7"
+        },
+        "changes": {
+          "chat": {
+            "added": [],
+            "removed": []
+          },
+          "complete": true,
+          "other": [],
+          "panels": [],
+          "rules": [
+            {
+              "after": "automatic",
+              "before": "named",
+              "kind": "rule",
+              "target": {
+                "model": "example-free/nimbus"
+              },
+              "task": "prefrontal.mason"
+            }
+          ],
+          "settings": [],
+          "tasks": [
+            {
+              "after": {
+                "mix": [],
+                "ranges": [
+                  {
+                    "from_iq": 0,
+                    "model": "openai/gpt-6.2-sol",
+                    "to_iq": 0
+                  },
+                  {
+                    "from_iq": 1,
+                    "model": "example-free/nimbus",
+                    "to_iq": 36
+                  },
+                  {
+                    "from_iq": 37,
+                    "model": "openai/gpt-6.2-sol",
+                    "to_iq": 100
+                  }
+                ],
+                "refused": {
+                  "jobs": 0,
+                  "percent": 0.0
+                }
+              },
+              "before": {
+                "mix": [],
+                "ranges": [
+                  {
+                    "from_iq": 0,
+                    "model": "openai/gpt-6.2-sol",
+                    "to_iq": 100
+                  }
+                ],
+                "refused": {
+                  "jobs": 0,
+                  "percent": 0.0
+                }
+              },
+              "id": "prefrontal.mason"
+            }
+          ],
+          "unknown": [],
+          "warnings": []
+        },
+        "edits": [
+          {
+            "layer": "user",
+            "module_id": "striatum",
+            "path": "/models/example-free~1nimbus/automatic_for",
+            "set": [
+              "prefrontal.mason"
+            ]
+          }
+        ],
+        "models": [
+          {
+            "id": "example-ai/nova",
+            "name": "Example nova",
+            "plan": "example-ai",
+            "scores": {
+              "eq": 1800.0,
+              "iq": 1800.0
+            },
+            "tasks": {
+              "head": {
+                "fixed": null,
+                "locked": null,
+                "reach": null,
+                "source": {
+                  "from": "built_in"
+                },
+                "state": "named"
+              },
+              "prefrontal.mason": {
+                "fixed": null,
+                "locked": null,
+                "reach": {
+                  "eq": 85,
+                  "iq": 85
+                },
+                "source": {
+                  "from": "built_in"
+                },
+                "state": "named"
+              },
+              "prefrontal.sidekick": {
+                "fixed": null,
+                "locked": null,
+                "reach": {
+                  "eq": 85,
+                  "iq": 85
+                },
+                "source": {
+                  "from": "built_in"
+                },
+                "state": "named"
+              }
+            },
+            "variants": []
+          },
+          {
+            "id": "example-ai/nova-mini",
+            "name": "Example nova-mini",
+            "plan": "example-ai",
+            "scores": {
+              "eq": 1600.0,
+              "iq": 1600.0
+            },
+            "tasks": {
+              "head": {
+                "fixed": null,
+                "locked": null,
+                "reach": null,
+                "source": {
+                  "from": "built_in"
+                },
+                "state": "named"
+              },
+              "prefrontal.mason": {
+                "fixed": null,
+                "locked": null,
+                "reach": {
+                  "eq": 61,
+                  "iq": 61
+                },
+                "source": {
+                  "from": "built_in"
+                },
+                "state": "named"
+              },
+              "prefrontal.sidekick": {
+                "fixed": null,
+                "locked": null,
+                "reach": {
+                  "eq": 61,
+                  "iq": 61
+                },
+                "source": {
+                  "from": "built_in"
+                },
+                "state": "named"
+              }
+            },
+            "variants": []
+          },
+          {
+            "id": "example-free/nimbus",
+            "name": "Example nimbus",
+            "plan": "example-free",
+            "scores": {
+              "eq": 1400.0,
+              "iq": 1400.0
+            },
+            "tasks": {
+              "head": {
+                "fixed": null,
+                "locked": null,
+                "reach": null,
+                "source": {
+                  "from": "built_in"
+                },
+                "state": "named"
+              },
+              "prefrontal.mason": {
+                "fixed": null,
+                "locked": null,
+                "reach": {
+                  "eq": 41,
+                  "iq": 41
+                },
+                "source": {
+                  "from": "own"
+                },
+                "state": "automatic"
+              },
+              "prefrontal.sidekick": {
+                "fixed": null,
+                "locked": null,
+                "reach": {
+                  "eq": 41,
+                  "iq": 41
+                },
+                "source": {
+                  "from": "built_in"
+                },
+                "state": "named"
+              }
+            },
+            "variants": []
+          },
+          {
+            "id": "openai/gpt-6.2-sol",
+            "name": "Example gpt-6.2-sol",
+            "plan": "openai",
+            "scores": {
+              "eq": 2000.0,
+              "iq": 2000.0
+            },
+            "tasks": {
+              "head": {
+                "fixed": null,
+                "locked": null,
+                "reach": null,
+                "source": {
+                  "from": "built_in"
+                },
+                "state": "named"
+              },
+              "prefrontal.mason": {
+                "fixed": null,
+                "locked": null,
+                "reach": {
+                  "eq": 100,
+                  "iq": 100
+                },
+                "source": {
+                  "from": "built_in"
+                },
+                "state": "automatic"
+              },
+              "prefrontal.sidekick": {
+                "fixed": null,
+                "locked": null,
+                "reach": {
+                  "eq": 100,
+                  "iq": 100
+                },
+                "source": {
+                  "from": "built_in"
+                },
+                "state": "automatic"
+              }
+            },
+            "variants": []
+          }
+        ],
+        "notices": [],
+        "paid_keys": {
+          "locked": null,
+          "options": [
+            "after_plans",
+            "by_price"
+          ],
+          "source": {
+            "from": "built_in"
+          },
+          "value": "after_plans"
+        },
+        "plans": [
+          {
+            "account_order": {
+              "account_ids": [],
+              "locked": null,
+              "source": {
+                "from": "built_in"
+              }
+            },
+            "accounts": [
+              {
+                "account_id": "account-example-ai",
+                "label": "Personal",
+                "resets_at_ms": 1800259200000,
+                "state": "ready",
+                "used_percent": 20.0,
+                "window": "weekly"
+              }
+            ],
+            "billing": "pay_per_token",
+            "id": "example-ai",
+            "keep_free_percent": {
+              "locked": null,
+              "max": 100.0,
+              "min": 0.0,
+              "source": {
+                "from": "built_in"
+              },
+              "value": 0.0
+            },
+            "paid_automatic": {
+              "locked": null,
+              "options": [
+                true,
+                false
+              ],
+              "source": {
+                "from": "built_in"
+              },
+              "value": false
+            },
+            "strategy": {
+              "locked": null,
+              "options": [
+                "sticky",
+                "hybrid",
+                "round_robin",
+                "ordered"
+              ],
+              "source": {
+                "from": "built_in"
+              },
+              "value": "sticky"
+            },
+            "tasks": {
+              "head": {
+                "locked": null,
+                "source": {
+                  "from": "built_in"
+                },
+                "state": "named"
+              },
+              "prefrontal.mason": {
+                "locked": null,
+                "source": {
+                  "from": "built_in"
+                },
+                "state": "named"
+              },
+              "prefrontal.sidekick": {
+                "locked": null,
+                "source": {
+                  "from": "built_in"
+                },
+                "state": "named"
+              }
+            }
+          },
+          {
+            "account_order": {
+              "account_ids": [],
+              "locked": null,
+              "source": {
+                "from": "built_in"
+              }
+            },
+            "accounts": [
+              {
+                "account_id": "account-openai",
+                "label": "Personal",
+                "resets_at_ms": 1800259200000,
+                "state": "ready",
+                "used_percent": 20.0,
+                "window": "weekly"
+              }
+            ],
+            "billing": "subscription",
+            "id": "openai",
+            "keep_free_percent": {
+              "locked": null,
+              "max": 100.0,
+              "min": 0.0,
+              "source": {
+                "from": "built_in"
+              },
+              "value": 0.0
+            },
+            "paid_automatic": null,
+            "strategy": {
+              "locked": null,
+              "options": [
+                "sticky",
+                "hybrid",
+                "round_robin",
+                "ordered"
+              ],
+              "source": {
+                "from": "built_in"
+              },
+              "value": "sticky"
+            },
+            "tasks": {
+              "head": {
+                "locked": null,
+                "source": {
+                  "from": "built_in"
+                },
+                "state": "named"
+              },
+              "prefrontal.mason": {
+                "locked": null,
+                "source": {
+                  "from": "built_in"
+                },
+                "state": "automatic"
+              },
+              "prefrontal.sidekick": {
+                "locked": null,
+                "source": {
+                  "from": "built_in"
+                },
+                "state": "automatic"
+              }
+            }
+          }
+        ],
+        "quality_scale": {
+          "marks": [
+            {
+              "model": "openai/gpt-6.2-sol",
+              "score": 2000.0
+            },
+            {
+              "model": "example-free/nimbus",
+              "score": 1400.0
+            }
+          ],
+          "max": 2000.0,
+          "min": 1400.0,
+          "strongest_score": 2000.0,
+          "top_score": {
+            "locked": null,
+            "max": 2000.0,
+            "min": 1400.0,
+            "source": {
+              "from": "built_in"
+            },
+            "value": null
+          }
+        },
+        "quick_setup": {
+          "keep_free": {
+            "locked": null,
+            "max": 80,
+            "min": 0,
+            "value": 0
+          },
+          "level": {
+            "options": [
+              {
+                "top_score": 1820,
+                "value": "save_quota"
+              },
+              {
+                "top_score": 1900,
+                "value": "balanced"
+              },
+              {
+                "top_score": 2000,
+                "value": "best"
+              }
+            ],
+            "value": "best"
+          },
+          "plans": [
+            {
+              "id": "openai",
+              "locked": null,
+              "on": true
+            }
+          ]
+        },
+        "tasks": [
+          {
+            "below_bar": null,
+            "children": [],
+            "choice": {
+              "locked": "chosen_in_chat",
+              "options": [
+                "chat"
+              ],
+              "source": {
+                "from": "built_in"
+              },
+              "value": "chat"
+            },
+            "demand": null,
+            "description": "The conversations you have with Fonsos",
+            "id": "head",
+            "jobs": null,
+            "mix": null,
+            "module": "striatum",
+            "order": {
+              "entries": [],
+              "locked": "chosen_in_chat",
+              "source": {
+                "from": "built_in"
+              }
+            },
+            "panels": null,
+            "ranges": [],
+            "refused": null,
+            "speed": null,
+            "title": "Fonso chats",
+            "typical_eq": 0
+          },
+          {
+            "below_bar": {
+              "locked": null,
+              "options": [
+                "refuse",
+                "best_effort"
+              ],
+              "source": {
+                "from": "built_in"
+              },
+              "value": "refuse"
+            },
+            "children": [],
+            "choice": {
+              "locked": null,
+              "options": [
+                "automatic"
+              ],
+              "source": {
+                "from": "built_in"
+              },
+              "value": "automatic"
+            },
+            "demand": [],
+            "description": "Work handed off by a Fonso",
+            "id": "prefrontal.mason",
+            "jobs": {
+              "days": 14,
+              "total": 0
+            },
+            "mix": [],
+            "module": "prefrontal",
+            "order": {
+              "entries": [],
+              "locked": null,
+              "source": {
+                "from": "built_in"
+              }
+            },
+            "panels": null,
+            "ranges": [
+              {
+                "from_iq": 0,
+                "model": "openai/gpt-6.2-sol",
+                "to_iq": 0
+              },
+              {
+                "from_iq": 1,
+                "model": "example-free/nimbus",
+                "to_iq": 36
+              },
+              {
+                "from_iq": 37,
+                "model": "openai/gpt-6.2-sol",
+                "to_iq": 100
+              }
+            ],
+            "refused": {
+              "jobs": 0,
+              "percent": 0.0
+            },
+            "speed": {
+              "locked": null,
+              "options": [
+                "standard",
+                "fast",
+                "ultrafast"
+              ],
+              "source": {
+                "from": "built_in"
+              },
+              "value": "standard"
+            },
+            "title": "Delegated work",
+            "typical_eq": 20
+          },
+          {
+            "below_bar": {
+              "locked": null,
+              "options": [
+                "refuse",
+                "best_effort"
+              ],
+              "source": {
+                "from": "built_in"
+              },
+              "value": "best_effort"
+            },
+            "children": [],
+            "choice": {
+              "locked": null,
+              "options": [
+                "automatic"
+              ],
+              "source": {
+                "from": "built_in"
+              },
+              "value": "automatic"
+            },
+            "demand": [],
+            "description": "Short questions about the code",
+            "id": "prefrontal.sidekick",
+            "jobs": {
+              "days": 14,
+              "total": 0
+            },
+            "mix": [],
+            "module": "prefrontal",
+            "order": {
+              "entries": [],
+              "locked": null,
+              "source": {
+                "from": "built_in"
+              }
+            },
+            "panels": null,
+            "ranges": [
+              {
+                "from_iq": 0,
+                "model": "openai/gpt-6.2-sol",
+                "to_iq": 100
+              }
+            ],
+            "refused": {
+              "jobs": 0,
+              "percent": 0.0
+            },
+            "speed": {
+              "locked": null,
+              "options": [
+                "standard",
+                "fast",
+                "ultrafast"
+              ],
+              "source": {
+                "from": "built_in"
+              },
+              "value": "standard"
+            },
+            "title": "Lookups",
+            "typical_eq": 0
+          }
+        ]
+      }
+    },
+    "request": {
+      "method": "route.settings_page",
+      "params": {
+        "base": {
+          "digest": "sha256:3ab348a900dddf082c0e9dfe4a2c4894d364627c2e51c4f21c8d76332a3a9b4c",
+          "generation": 25
+        },
+        "change": {
+          "kind": "rule",
+          "state": "automatic",
+          "target": "example-free/nimbus",
+          "task": "prefrontal.mason"
+        },
+        "edits": []
+      }
+    }
+  },
+  "paid-keys-by-price": {
+    "reply": {
+      "result": {
+        "base": {
+          "digest": "sha256:3ab348a900dddf082c0e9dfe4a2c4894d364627c2e51c4f21c8d76332a3a9b4c",
+          "generation": 25
+        },
+        "catalog": {
+          "id": "example-paid-catalog",
+          "state": "ready",
+          "version": "7"
+        },
+        "changes": {
+          "chat": {
+            "added": [],
+            "removed": []
+          },
+          "complete": true,
+          "other": [],
+          "panels": [],
+          "rules": [],
+          "settings": [
+            {
+              "after": "by_price",
+              "before": "after_plans",
+              "kind": "paid_keys"
+            }
+          ],
+          "tasks": [],
+          "unknown": [],
+          "warnings": []
+        },
+        "edits": [
+          {
+            "layer": "user",
+            "module_id": "striatum",
+            "path": "/paid_keys",
+            "set": "by_price"
+          }
+        ],
+        "models": [
+          {
+            "id": "example-ai/nova",
+            "name": "Example nova",
+            "plan": "example-ai",
+            "scores": {
+              "eq": 1800.0,
+              "iq": 1800.0
+            },
+            "tasks": {
+              "head": {
+                "fixed": null,
+                "locked": null,
+                "reach": null,
+                "source": {
+                  "from": "built_in"
+                },
+                "state": "named"
+              },
+              "prefrontal.mason": {
+                "fixed": null,
+                "locked": null,
+                "reach": {
+                  "eq": 85,
+                  "iq": 85
+                },
+                "source": {
+                  "from": "built_in"
+                },
+                "state": "named"
+              },
+              "prefrontal.sidekick": {
+                "fixed": null,
+                "locked": null,
+                "reach": {
+                  "eq": 85,
+                  "iq": 85
+                },
+                "source": {
+                  "from": "built_in"
+                },
+                "state": "named"
+              }
+            },
+            "variants": []
+          },
+          {
+            "id": "example-ai/nova-mini",
+            "name": "Example nova-mini",
+            "plan": "example-ai",
+            "scores": {
+              "eq": 1600.0,
+              "iq": 1600.0
+            },
+            "tasks": {
+              "head": {
+                "fixed": null,
+                "locked": null,
+                "reach": null,
+                "source": {
+                  "from": "built_in"
+                },
+                "state": "named"
+              },
+              "prefrontal.mason": {
+                "fixed": null,
+                "locked": null,
+                "reach": {
+                  "eq": 61,
+                  "iq": 61
+                },
+                "source": {
+                  "from": "built_in"
+                },
+                "state": "named"
+              },
+              "prefrontal.sidekick": {
+                "fixed": null,
+                "locked": null,
+                "reach": {
+                  "eq": 61,
+                  "iq": 61
+                },
+                "source": {
+                  "from": "built_in"
+                },
+                "state": "named"
+              }
+            },
+            "variants": []
+          },
+          {
+            "id": "example-free/nimbus",
+            "name": "Example nimbus",
+            "plan": "example-free",
+            "scores": {
+              "eq": 1400.0,
+              "iq": 1400.0
+            },
+            "tasks": {
+              "head": {
+                "fixed": null,
+                "locked": null,
+                "reach": null,
+                "source": {
+                  "from": "built_in"
+                },
+                "state": "named"
+              },
+              "prefrontal.mason": {
+                "fixed": null,
+                "locked": null,
+                "reach": {
+                  "eq": 41,
+                  "iq": 41
+                },
+                "source": {
+                  "from": "built_in"
+                },
+                "state": "named"
+              },
+              "prefrontal.sidekick": {
+                "fixed": null,
+                "locked": null,
+                "reach": {
+                  "eq": 41,
+                  "iq": 41
+                },
+                "source": {
+                  "from": "built_in"
+                },
+                "state": "named"
+              }
+            },
+            "variants": []
+          },
+          {
+            "id": "openai/gpt-6.2-sol",
+            "name": "Example gpt-6.2-sol",
+            "plan": "openai",
+            "scores": {
+              "eq": 2000.0,
+              "iq": 2000.0
+            },
+            "tasks": {
+              "head": {
+                "fixed": null,
+                "locked": null,
+                "reach": null,
+                "source": {
+                  "from": "built_in"
+                },
+                "state": "named"
+              },
+              "prefrontal.mason": {
+                "fixed": null,
+                "locked": null,
+                "reach": {
+                  "eq": 100,
+                  "iq": 100
+                },
+                "source": {
+                  "from": "built_in"
+                },
+                "state": "automatic"
+              },
+              "prefrontal.sidekick": {
+                "fixed": null,
+                "locked": null,
+                "reach": {
+                  "eq": 100,
+                  "iq": 100
+                },
+                "source": {
+                  "from": "built_in"
+                },
+                "state": "automatic"
+              }
+            },
+            "variants": []
+          }
+        ],
+        "notices": [],
+        "paid_keys": {
+          "locked": null,
+          "options": [
+            "after_plans",
+            "by_price"
+          ],
+          "source": {
+            "from": "own"
+          },
+          "value": "by_price"
+        },
+        "plans": [
+          {
+            "account_order": {
+              "account_ids": [],
+              "locked": null,
+              "source": {
+                "from": "built_in"
+              }
+            },
+            "accounts": [
+              {
+                "account_id": "account-example-ai",
+                "label": "Personal",
+                "resets_at_ms": 1800259200000,
+                "state": "ready",
+                "used_percent": 20.0,
+                "window": "weekly"
+              }
+            ],
+            "billing": "pay_per_token",
+            "id": "example-ai",
+            "keep_free_percent": {
+              "locked": null,
+              "max": 100.0,
+              "min": 0.0,
+              "source": {
+                "from": "built_in"
+              },
+              "value": 0.0
+            },
+            "paid_automatic": {
+              "locked": null,
+              "options": [
+                true,
+                false
+              ],
+              "source": {
+                "from": "built_in"
+              },
+              "value": false
+            },
+            "strategy": {
+              "locked": null,
+              "options": [
+                "sticky",
+                "hybrid",
+                "round_robin",
+                "ordered"
+              ],
+              "source": {
+                "from": "built_in"
+              },
+              "value": "sticky"
+            },
+            "tasks": {
+              "head": {
+                "locked": null,
+                "source": {
+                  "from": "built_in"
+                },
+                "state": "named"
+              },
+              "prefrontal.mason": {
+                "locked": null,
+                "source": {
+                  "from": "built_in"
+                },
+                "state": "named"
+              },
+              "prefrontal.sidekick": {
+                "locked": null,
+                "source": {
+                  "from": "built_in"
+                },
+                "state": "named"
+              }
+            }
+          },
+          {
+            "account_order": {
+              "account_ids": [],
+              "locked": null,
+              "source": {
+                "from": "built_in"
+              }
+            },
+            "accounts": [
+              {
+                "account_id": "account-openai",
+                "label": "Personal",
+                "resets_at_ms": 1800259200000,
+                "state": "ready",
+                "used_percent": 20.0,
+                "window": "weekly"
+              }
+            ],
+            "billing": "subscription",
+            "id": "openai",
+            "keep_free_percent": {
+              "locked": null,
+              "max": 100.0,
+              "min": 0.0,
+              "source": {
+                "from": "built_in"
+              },
+              "value": 0.0
+            },
+            "paid_automatic": null,
+            "strategy": {
+              "locked": null,
+              "options": [
+                "sticky",
+                "hybrid",
+                "round_robin",
+                "ordered"
+              ],
+              "source": {
+                "from": "built_in"
+              },
+              "value": "sticky"
+            },
+            "tasks": {
+              "head": {
+                "locked": null,
+                "source": {
+                  "from": "built_in"
+                },
+                "state": "named"
+              },
+              "prefrontal.mason": {
+                "locked": null,
+                "source": {
+                  "from": "built_in"
+                },
+                "state": "automatic"
+              },
+              "prefrontal.sidekick": {
+                "locked": null,
+                "source": {
+                  "from": "built_in"
+                },
+                "state": "automatic"
+              }
+            }
+          }
+        ],
+        "quality_scale": {
+          "marks": [
+            {
+              "model": "openai/gpt-6.2-sol",
+              "score": 2000.0
+            }
+          ],
+          "max": 2000.0,
+          "min": 2000.0,
+          "strongest_score": 2000.0,
+          "top_score": {
+            "locked": null,
+            "max": 2000.0,
+            "min": 2000.0,
+            "source": {
+              "from": "built_in"
+            },
+            "value": null
+          }
+        },
+        "quick_setup": {
+          "keep_free": {
+            "locked": null,
+            "max": 80,
+            "min": 0,
+            "value": 0
+          },
+          "level": {
+            "options": [
+              {
+                "top_score": 1820,
+                "value": "save_quota"
+              },
+              {
+                "top_score": 1900,
+                "value": "balanced"
+              },
+              {
+                "top_score": 2000,
+                "value": "best"
+              }
+            ],
+            "value": "best"
+          },
+          "plans": [
+            {
+              "id": "openai",
+              "locked": null,
+              "on": true
+            }
+          ]
+        },
+        "tasks": [
+          {
+            "below_bar": null,
+            "children": [],
+            "choice": {
+              "locked": "chosen_in_chat",
+              "options": [
+                "chat"
+              ],
+              "source": {
+                "from": "built_in"
+              },
+              "value": "chat"
+            },
+            "demand": null,
+            "description": "The conversations you have with Fonsos",
+            "id": "head",
+            "jobs": null,
+            "mix": null,
+            "module": "striatum",
+            "order": {
+              "entries": [],
+              "locked": "chosen_in_chat",
+              "source": {
+                "from": "built_in"
+              }
+            },
+            "panels": null,
+            "ranges": [],
+            "refused": null,
+            "speed": null,
+            "title": "Fonso chats",
+            "typical_eq": 0
+          },
+          {
+            "below_bar": {
+              "locked": null,
+              "options": [
+                "refuse",
+                "best_effort"
+              ],
+              "source": {
+                "from": "built_in"
+              },
+              "value": "refuse"
+            },
+            "children": [],
+            "choice": {
+              "locked": null,
+              "options": [
+                "automatic"
+              ],
+              "source": {
+                "from": "built_in"
+              },
+              "value": "automatic"
+            },
+            "demand": [],
+            "description": "Work handed off by a Fonso",
+            "id": "prefrontal.mason",
+            "jobs": {
+              "days": 14,
+              "total": 0
+            },
+            "mix": [],
+            "module": "prefrontal",
+            "order": {
+              "entries": [],
+              "locked": null,
+              "source": {
+                "from": "built_in"
+              }
+            },
+            "panels": null,
+            "ranges": [
+              {
+                "from_iq": 0,
+                "model": "openai/gpt-6.2-sol",
+                "to_iq": 100
+              }
+            ],
+            "refused": {
+              "jobs": 0,
+              "percent": 0.0
+            },
+            "speed": {
+              "locked": null,
+              "options": [
+                "standard",
+                "fast",
+                "ultrafast"
+              ],
+              "source": {
+                "from": "built_in"
+              },
+              "value": "standard"
+            },
+            "title": "Delegated work",
+            "typical_eq": 20
+          },
+          {
+            "below_bar": {
+              "locked": null,
+              "options": [
+                "refuse",
+                "best_effort"
+              ],
+              "source": {
+                "from": "built_in"
+              },
+              "value": "best_effort"
+            },
+            "children": [],
+            "choice": {
+              "locked": null,
+              "options": [
+                "automatic"
+              ],
+              "source": {
+                "from": "built_in"
+              },
+              "value": "automatic"
+            },
+            "demand": [],
+            "description": "Short questions about the code",
+            "id": "prefrontal.sidekick",
+            "jobs": {
+              "days": 14,
+              "total": 0
+            },
+            "mix": [],
+            "module": "prefrontal",
+            "order": {
+              "entries": [],
+              "locked": null,
+              "source": {
+                "from": "built_in"
+              }
+            },
+            "panels": null,
+            "ranges": [
+              {
+                "from_iq": 0,
+                "model": "openai/gpt-6.2-sol",
+                "to_iq": 100
+              }
+            ],
+            "refused": {
+              "jobs": 0,
+              "percent": 0.0
+            },
+            "speed": {
+              "locked": null,
+              "options": [
+                "standard",
+                "fast",
+                "ultrafast"
+              ],
+              "source": {
+                "from": "built_in"
+              },
+              "value": "standard"
+            },
+            "title": "Lookups",
+            "typical_eq": 0
+          }
+        ]
+      }
+    },
+    "request": {
+      "method": "route.settings_page",
+      "params": {
+        "base": {
+          "digest": "sha256:3ab348a900dddf082c0e9dfe4a2c4894d364627c2e51c4f21c8d76332a3a9b4c",
+          "generation": 25
+        },
+        "change": {
+          "kind": "paid_keys",
+          "value": "by_price"
+        },
+        "edits": []
+      }
+    }
+  }
+}

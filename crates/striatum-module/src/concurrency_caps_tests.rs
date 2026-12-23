@@ -63,9 +63,9 @@ fn selection_cap_cache_shares_snapshots_and_invalidates_publications_and_reload(
 }
 
 #[test]
-fn concurrency_enforcement_switch_defaults_off_and_preserves_resolved_caps() {
+fn concurrency_enforcement_switch_defaults_on_and_preserves_resolved_caps() {
     let defaults = serde_json::to_value(CapSettings::default()).unwrap();
-    assert_eq!(defaults["enforcement_enabled"], json!(false));
+    assert_eq!(defaults["enforcement_enabled"], json!(true));
     let off = inputs("account_model", json!({"enforcement_enabled":false}));
     let on = inputs("account_model", json!({"enforcement_enabled":true}));
     assert_eq!(off.resolved, on.resolved);

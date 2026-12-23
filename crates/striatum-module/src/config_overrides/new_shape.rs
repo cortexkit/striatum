@@ -605,7 +605,7 @@ impl LiveConfig {
         let mut patched = self.clone();
         if let Some(mode) = patch.overqualification {
             let section = &mut patched.config.model_routing.overqualification;
-            section.mode = mode;
+            section.mode = Some(mode);
             // A mode-only preview chooses the fixed cost-scaled curve without
             // reinterpreting any legacy additive tuning in the live settings.
             if mode == super::OverqualificationMode::CostScaled {

@@ -735,13 +735,18 @@ impl RoutingRoute for Route {
 }
 
 /// A route principal the daemon verified as `module`.
-/// The defaults that the recordings and most expected picks were made with,
-/// stated in the settings because the built-in ones changed since. Tests of the
-/// built-in defaults use [`Harness::without_settings`] or remove these.
-pub(super) const RECORDED_DEFAULTS: [&str; 1] = ["paid_keys"];
-
+/// State the defaults that the recordings and most expected picks were made
+/// with, because the built-in ones changed since. Tests of the built-in defaults
+/// use [`Harness::without_settings`] or [`without_recorded_defaults`].
 pub(super) fn with_recorded_defaults(mut config: Value) -> Value {
-    config["paid_keys"] = json!("by_price");
+    for (name, value) in [
+        ("paid_keys", json!("by_price")),
+        ("overqualification", json!({"mode": "additive"})),
+        ("concurrency", json!({"enforcement_enabled": false})),
+    ] {
+        assert!(config.get(name).is_none(), "{name} is already stated");
+        config[name] = value;
+    }
     config
 }
 
@@ -774,9 +779,20 @@ pub(super) fn with_recorded_digests(text: String) -> String {
 }
 
 pub(super) fn without_recorded_defaults(config: &mut Value) {
-    for name in RECORDED_DEFAULTS {
-        config.as_object_mut().unwrap().remove(name);
+    let stated = with_recorded_defaults(json!({}));
+    let config = config.as_object_mut().unwrap();
+    // A test may have added limits beside the stated switch.
+    if let Some(limits) = config
+        .get_mut("concurrency")
+        .and_then(Value::as_object_mut)
+        .filter(|limits| limits.get("enforcement_enabled") == Some(&json!(false)))
+    {
+        limits.remove("enforcement_enabled");
+        if limits.is_empty() {
+            config.remove("concurrency");
+        }
     }
+    config.retain(|name, value| stated.get(name) != Some(value));
 }
 
 pub(super) fn reserved(module: &str) -> Value {

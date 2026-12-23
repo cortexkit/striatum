@@ -107,7 +107,7 @@ To allow it for some callers only, name them in `automatic_for` instead. Every o
 
 **Stop drawing on credit balances.** When every subscription account for a provider has used up its quota, routing may let new work draw on credits held on those accounts. Turn that off with `"accounts": { "paid_credits": false }`, for all providers or under one provider's `accounts`.
 
-**Cap parallel requests.** Set limits under `concurrency`, then turn on `concurrency.enforcement_enabled`. While enforcement is off, routing only counts requests against the limits.
+**Cap parallel requests.** Set limits under `concurrency`. To count requests against the limits without blocking any, set `concurrency.enforcement_enabled` to `false`.
 
 **See what routing is doing.** Run `ck health striatum` to see whether routing is healthy, and why if not.
 
@@ -161,7 +161,7 @@ Retention settings decide how long most records stay (see `/retention`). The fil
 - The pay-per-use rule above covers language models. Remote speech and transcription engines for Voice and Media are chosen automatically even when they are billed per use, because they have no subscription alternative; a provider's `pin_only` doesn't stop them. To keep one out, set `not_for` on its provider or model, or `pin_only: true` on the model.
 - Classification requests (short labelling calls that Model Runner makes) don't get the built-in rule that pay-per-use models must be named, so routing can choose a per-token classification model by itself. A classification model that costs nothing still has to be named or allowed. Setting `pin_only: true` on the provider or model, or `not_for`, still keeps it out.
 - Quota readings come from Usage Limits and can be minutes old, so a run can still reach a provider's limit. Routing stops using an account once the provider refuses it, but it can't stop the provider from charging credits you allowed.
-- Concurrency limits are only counted, not enforced, until you turn on `/concurrency/enforcement_enabled`.
+- Concurrency limits hold back requests by default, including limits that a plan's provider publishes. To only count them, set `/concurrency/enforcement_enabled` to `false`.
 
 ## Settings
 
@@ -266,7 +266,7 @@ How to count requests for this limit: `account` counts all requests on the accou
 
 ### `/concurrency/enforcement_enabled`
 
-Block requests over these limits (`true`), or only count them (`false`). Default: `false`.
+Block requests over these limits (`true`), or only count them (`false`). Default: `true`.
 
 ### `/concurrency/models`
 
@@ -514,7 +514,7 @@ Whether the model can read images. Omit it to use the catalog's answer.
 
 ### `/overqualification`
 
-How much to discourage using a stronger model than a request needs. In `additive` mode (the default) routing adds a penalty that you tune with `threshold`, `doubling` and `base`. In `cost_scaled` mode it instead multiplies a model's cost by a built-in curve: the further the model's quality exceeds the target, the larger the multiplier, from 1 up to 20. In `cost_scaled` mode, `threshold`, `doubling` and `base` are refused.
+How much to discourage using a stronger model than a request needs. In `cost_scaled` mode (the default) routing multiplies a model's cost by a built-in curve: the further the model's quality exceeds the target, the larger the multiplier, from 1 up to 20. In `additive` mode it instead adds a penalty that you tune with `threshold`, `doubling` and `base`. Setting any of those three without a mode means `additive`; `cost_scaled` refuses them.
 
 ### `/overqualification/base`
 
@@ -526,7 +526,7 @@ Extra reasoning score that doubles the penalty. Additive mode only; a number gre
 
 ### `/overqualification/mode`
 
-`additive` adds a penalty on a fixed scale; `cost_scaled` multiplies the estimated cost. Default: `additive`.
+`additive` adds a penalty on a fixed scale; `cost_scaled` multiplies the estimated cost. Default: `cost_scaled`, or `additive` when `threshold`, `doubling` or `base` is set.
 
 ### `/overqualification/threshold`
 

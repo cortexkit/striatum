@@ -197,7 +197,7 @@
           ]
         },
         "enforcement_enabled": {
-          "default": false,
+          "default": true,
           "description": "Choose whether requests over these limits are blocked or only counted.",
           "title": "Enforce request limits",
           "type": "boolean",
@@ -1208,8 +1208,8 @@
           "x-ck-required": false
         },
         "mode": {
-          "default": "additive",
-          "description": "Add a fixed-scale penalty (`additive`) or multiply the estimated cost (`cost_scaled`).",
+          "default": "cost_scaled",
+          "description": "Add a fixed-scale penalty (`additive`) or multiply the estimated cost (`cost_scaled`). Omit to use `cost_scaled`, or `additive` when `threshold`, `doubling` or `base` is set.",
           "enum": [
             "additive",
             "cost_scaled"
@@ -2095,7 +2095,7 @@
       "$ref": "#/$defs/CapSettings",
       "default": {
         "accounts": {},
-        "enforcement_enabled": false,
+        "enforcement_enabled": true,
         "models": {},
         "plans": {},
         "providers": {}
@@ -2274,7 +2274,7 @@
     "overqualification": {
       "$ref": "#/$defs/OverqualificationSection",
       "default": {
-        "mode": "additive"
+        "mode": "cost_scaled"
       },
       "description": "How much to discourage using a stronger model than a request needs.",
       "title": "Penalty for using stronger models",

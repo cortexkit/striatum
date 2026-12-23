@@ -1,6 +1,8 @@
 //! Record the actual frames consumed by the desktop settings page.
 
-use super::super::super::conformance_tests::{note_settings, with_recorded_digests};
+use super::super::super::conformance_tests::{
+    note_settings, with_recorded_digests, without_recorded_defaults,
+};
 use super::draft_effects_tests::*;
 use super::paid_choice_tests::{answer, computer, job, save, ATLAS, NOVA, PAID_ONE, PAID_TWO};
 use super::plan_quota_tests::{simulated_job, use_up_the_week, ONLY_PLAN, RESET};
@@ -122,6 +124,41 @@ async fn used_up_week_samples() -> BTreeMap<String, Value> {
     .await;
     assert_eq!(refused["refused"]["resets_at_ms"], RESET);
     cases
+}
+
+/// A computer that states no setting, with a plan, a key with a price per use
+/// and a provider whose model needs no login.
+async fn built_in_samples() -> BTreeMap<String, Value> {
+    const FREE: &str = "example-free/nimbus";
+    let mut cases = BTreeMap::new();
+    let (provider, model) = FREE.split_once('/').unwrap();
+    let (harness, person, _) = computer(&[ONLY_PLAN, PAID_ONE], &[(provider, model)]).await;
+    harness.edit_config(without_recorded_defaults);
+    let path = harness.config_path_for_test();
+    let text = std::fs::read_to_string(&path).unwrap();
+    hold_sample(&path, 25, &text, None);
+    let page = sample(&mut cases, "built-in", &person, OP, json!({}), None).await;
+    assert_eq!(page["paid_keys"]["source"], json!({"from": "built_in"}));
+    let free = cell(&page, FREE, MASON);
+    assert_eq!(free["state"], "named");
+    assert_eq!(free["source"], json!({"from": "built_in"}));
+    let by_price = json!({"kind": "paid_keys", "value": "by_price"});
+    let changed = click(&page, by_price);
+    let changed = sample(&mut cases, "paid-keys-by-price", &person, OP, changed, None).await;
+    assert_eq!(changed["paid_keys"]["value"], "by_price");
+    let allow = json!({"kind": "rule", "task": MASON, "target": FREE, "state": "automatic"});
+    let allow = click(&page, allow);
+    let allowed = sample(&mut cases, "free-model-automatic", &person, OP, allow, None).await;
+    assert_eq!(cell(&allowed, FREE, MASON)["state"], "automatic");
+    cases
+}
+
+/// What the settings schema says about `paid_keys`.
+fn paid_keys_schema() -> BTreeMap<String, Value> {
+    let schema: Value =
+        serde_json::from_str(include_str!("../../../../routing-config.schema.json")).unwrap();
+    let entry = schema.pointer("/properties/paid_keys").unwrap();
+    BTreeMap::from([("/properties/paid_keys".into(), entry.clone())])
 }
 
 #[tokio::test]
@@ -382,7 +419,11 @@ async fn settings_page_frames_match_the_desktop_samples() {
     );
     record_set(
         "route-settings-page-v1.1",
-        [("simulate.json", used_up_week_samples().await)],
+        [
+            ("config-schema.json", paid_keys_schema()),
+            ("page.json", built_in_samples().await),
+            ("simulate.json", used_up_week_samples().await),
+        ],
     );
 }
 

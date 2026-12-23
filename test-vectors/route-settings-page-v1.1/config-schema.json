@@ -1,0 +1,18 @@
+{
+  "/properties/paid_keys": {
+    "default": "after_plans",
+    "description": "Whether routing uses a pay-per-use key by itself only when no plan can do the job (`after_plans`), or whenever it is cheaper (`by_price`).",
+    "enum": [
+      "after_plans",
+      "by_price"
+    ],
+    "title": "When to use pay-per-use keys",
+    "type": "string",
+    "x-ck-apply": "live",
+    "x-ck-fleet": true,
+    "x-ck-layers": [
+      "user"
+    ],
+    "x-ck-level": "advanced"
+  }
+}

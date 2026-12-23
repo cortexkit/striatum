@@ -138,7 +138,7 @@ async fn what_if_reports_ledger_cap_counts_with_either_switch_without_writes() {
         let answer = evaluate(&direct, json!({"iqs":[0]})).await;
         assert_eq!(
             answer["concurrency"]["enforcement_enabled"],
-            enabled.unwrap_or(false)
+            enabled.unwrap_or(true)
         );
         assert_eq!(
             cap_counts(&answer, "shared"),

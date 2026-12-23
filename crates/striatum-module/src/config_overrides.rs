@@ -192,10 +192,9 @@ pub(crate) struct ModelPolicyPatch {
     pub only_for: Option<Vec<String>>,
 }
 
-#[derive(Debug, Deserialize, Serialize, Default, Clone, Copy, JsonSchema, PartialEq)]
+#[derive(Debug, Deserialize, Serialize, Clone, Copy, JsonSchema, PartialEq)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum OverqualificationMode {
-    #[default]
     Additive,
     CostScaled,
 }
@@ -2126,13 +2125,17 @@ impl Default for ModelRoutingSection {
 }
 
 /// Discourage models with more reasoning quality than the request needs.
-#[derive(Debug, Deserialize, Serialize, Default, Clone, Copy, JsonSchema)]
+#[derive(Debug, Deserialize, Serialize, Clone, Copy, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct OverqualificationSection {
-    /// Add a fixed-scale penalty (`additive`) or multiply the estimated cost (`cost_scaled`).
-    #[serde(default)]
+    /// Add a fixed-scale penalty (`additive`) or multiply the estimated cost (`cost_scaled`). Omit to use `cost_scaled`, or `additive` when `threshold`, `doubling` or `base` is set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(
+        with = "OverqualificationMode",
+        default = "default_overqualification_mode"
+    )]
     #[schemars(title = "Penalty method")]
-    mode: OverqualificationMode,
+    mode: Option<OverqualificationMode>,
     /// Allow this much reasoning quality above the target before adding a penalty.
     #[schemars(range(min = 0))]
     #[schemars(title = "Extra reasoning score allowed without penalty")]
@@ -2147,15 +2150,36 @@ struct OverqualificationSection {
     base: Option<f64>,
 }
 
+fn default_overqualification_mode() -> Option<OverqualificationMode> {
+    Some(OverqualificationMode::CostScaled)
+}
+
+impl Default for OverqualificationSection {
+    fn default() -> Self {
+        Self {
+            mode: default_overqualification_mode(),
+            threshold: None,
+            doubling: None,
+            base: None,
+        }
+    }
+}
+
 impl OverqualificationSection {
     fn resolve(self) -> Result<OverqualificationConfig, String> {
-        if self.mode == OverqualificationMode::CostScaled
-            && (self.threshold.is_some() || self.doubling.is_some() || self.base.is_some())
-        {
+        let tuned = self.threshold.is_some() || self.doubling.is_some() || self.base.is_some();
+        // Settings written while additive was the default tune it without naming
+        // the mode.
+        let mode = self.mode.unwrap_or(if tuned {
+            OverqualificationMode::Additive
+        } else {
+            OverqualificationMode::CostScaled
+        });
+        if mode == OverqualificationMode::CostScaled && tuned {
             return Err("overqualification.mode cost_scaled uses a fixed curve; threshold, doubling and base are allowed only in additive mode".into());
         }
         let config = OverqualificationConfig {
-            mode: match self.mode {
+            mode: match mode {
                 OverqualificationMode::Additive => {
                     striatum_core::routing_config::OverqualificationMode::Additive
                 }
@@ -2538,7 +2562,7 @@ pub fn default_policy_revision() -> String {
         "sha256:{:x}",
         Sha256::digest(
             format!(
-                "model-routing-default:{DEFAULT_DEMAND_EXPONENT}:overqualification:{}:{}:{}",
+                "model-routing-default:{DEFAULT_DEMAND_EXPONENT}:overqualification:cost_scaled:{}:{}:{}:paid_keys:after_plans",
                 DEFAULT_OVERQUALIFICATION.threshold,
                 DEFAULT_OVERQUALIFICATION.doubling,
                 DEFAULT_OVERQUALIFICATION.base
@@ -3839,23 +3863,27 @@ mod overqualification_config_tests {
 
     #[test]
     fn overqualification_defaults_apply_when_the_file_or_the_section_is_absent() {
-        assert_eq!(
-            apply(None).unwrap().overqualification,
-            DEFAULT_OVERQUALIFICATION
-        );
+        use striatum_core::routing_config::OverqualificationMode::{Additive, CostScaled};
+        let mode = |section: &str| {
+            let document = format!(r#"{{ "overqualification": {section} }}"#);
+            apply(Some(&document)).unwrap().overqualification.mode
+        };
+        assert_eq!(apply(None).unwrap().overqualification.mode, CostScaled);
         assert_eq!(
             apply(Some(r#"{ "model_routing": { "demand_exponent": 0.35 } }"#))
                 .unwrap()
-                .overqualification,
-            DEFAULT_OVERQUALIFICATION
+                .overqualification
+                .mode,
+            CostScaled
         );
+        assert_eq!(mode("{}"), CostScaled);
+        // Tuning from before the default changed still means the additive mode.
+        for tuned in ["threshold", "doubling", "base"] {
+            assert_eq!(mode(&format!(r#"{{ "{tuned}": 30 }}"#)), Additive);
+        }
         assert_eq!(DEFAULT_OVERQUALIFICATION.threshold, 40.0);
         assert_eq!(DEFAULT_OVERQUALIFICATION.doubling, 10.0);
         assert_eq!(DEFAULT_OVERQUALIFICATION.base, 0.05);
-        assert_eq!(
-            DEFAULT_OVERQUALIFICATION.mode,
-            striatum_core::routing_config::OverqualificationMode::Additive
-        );
     }
 
     #[test]
@@ -3893,7 +3921,7 @@ mod overqualification_config_tests {
     }
 
     #[test]
-    fn overqualification_mode_defaults_to_additive_and_cost_scaled_refuses_tuning() {
+    fn overqualification_cost_scaled_refuses_tuning() {
         let config = parse_config(r#"{"overqualification":{"mode":"cost_scaled"}}"#).unwrap();
         assert_eq!(
             config

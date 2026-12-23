@@ -64,7 +64,7 @@ Limits by provider/account.
 
 ## concurrency.enforcement_enabled
 
-Enforce the limits. When disabled, counts are visible but requests are not blocked by these limits.
+Enforce the limits (the default). When set to `false`, counts are visible but requests are not blocked by these limits.
 
 ## concurrency.models
 
@@ -126,7 +126,7 @@ One per-model override. Every field is optional. A field set here replaces the v
 
 How much to discourage using a stronger model than a request needs.
 
-Additive mode (the default) adds a penalty you tune with `threshold`, `doubling` and `base`. Cost-scaled mode instead multiplies a model's selection cost by a curve built into routing: the further a model's quality exceeds the request's target, the larger the multiplier, from 1 up to 20. In cost-scaled mode, custom `threshold`, `doubling` and `base` values are refused.
+Cost-scaled mode (the default) multiplies a model's selection cost by a curve built into routing: the further a model's quality exceeds the request's target, the larger the multiplier, from 1 up to 20. Additive mode instead adds a penalty you tune with `threshold`, `doubling` and `base`. Settings with any of those three and no `mode` use additive mode; together with `mode: "cost_scaled"` they are refused.
 
 ## overqualification.base
 
@@ -138,7 +138,7 @@ Extra reasoning score needed to double the penalty. In additive mode only; use a
 
 ## overqualification.mode
 
-Add a fixed-scale penalty (`additive`) or multiply the estimated cost (`cost_scaled`).
+Add a fixed-scale penalty (`additive`) or multiply the estimated cost (`cost_scaled`). If omitted, uses `cost_scaled`, or `additive` when `threshold`, `doubling` or `base` is set.
 
 ## overqualification.threshold
 

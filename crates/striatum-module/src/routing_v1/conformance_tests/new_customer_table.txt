@@ -23,13 +23,13 @@ Claude sign-in
 Google Antigravity sign-in
   worker, difficulty 10  google/antigravity-claude-sonnet-5-5:low | the lowest-cost route that meets the requirements.
   worker, difficulty 50  google/antigravity-claude-sonnet-5-5:low | the lowest-cost route that meets the requirements.
-  worker, difficulty 70  google/antigravity-claude-opus-5-5:low | the lowest-cost route that meets the requirements.
+  worker, difficulty 70  google/antigravity-gemini-4-carbon:medium | the lowest-cost route that meets the requirements.
   worker, difficulty 90  google/antigravity-claude-opus-5-5:low | the lowest-cost route that meets the requirements.
   lookup                 google/antigravity-claude-sonnet-5-5:low | the lowest-cost route that meets the requirements.
   chat summary           google/antigravity-claude-sonnet-5-5:low | the lowest-cost route that meets the requirements.
   night work             google/antigravity-claude-sonnet-5-5:low | the lowest-cost route that meets the requirements.
   panel's writer         google/antigravity-claude-opus-5-5:low | the lowest-cost route that meets the requirements.
-  one-shot call          google/antigravity-claude-opus-5-5:low | the lowest-cost route that meets the requirements.
+  one-shot call          google/antigravity-gemini-4-carbon:medium | the lowest-cost route that meets the requirements.
   audit panel            1 seats: google/antigravity-claude-opus-5-5:low | floor_unmeetable
 xAI sign-in
   worker, difficulty 10  xai/grok-build-0.1 | the lowest-cost route that meets the requirements.
