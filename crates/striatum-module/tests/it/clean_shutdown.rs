@@ -15,6 +15,7 @@ use subc_protocol::{Flags, Frame, FrameType, ModuleHelloAckBody, Priority};
 use subc_transport::{authenticate_server, read_frame, write_frame};
 use tokio::{io::AsyncWriteExt, net::TcpListener, process::Command, time::timeout};
 
+use super::managed_settings::wait_until_serving;
 use super::routing_child_tests::{trace_child_startup, RoutingChild, StartupTrace};
 
 #[tokio::test]
@@ -117,7 +118,6 @@ async fn assert_store_closed(stop: Stop) {
         .await
         .map_err(io::Error::other)?;
         startup.mark("HELLO_ACK sent");
-        // The module answers PING only once the store and all serving loops are up.
         write_frame(&mut peer, &control_frame(ver, FrameType::Ping, vec![]))
             .await
             .map_err(io::Error::other)?;
@@ -127,6 +127,8 @@ async fn assert_store_closed(stop: Stop) {
             .map_err(io::Error::other)?
             .ok_or_else(|| io::Error::other("expected module PONG"))?;
         assert_eq!(pong.header.ty, FrameType::Pong);
+        // A goodbye before this point ends the process without closing the store.
+        wait_until_serving(&mut peer, ver).await;
         Ok::<_, io::Error>((peer, ver))
     });
     let result = tokio::select! {

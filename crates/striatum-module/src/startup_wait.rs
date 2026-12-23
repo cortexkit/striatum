@@ -1,0 +1,340 @@
+//! Answers the service from HELLO_ACK until routing can serve requests.
+//!
+//! Loading the saved state, waiting for the first settings and starting the
+//! background loops can each take many seconds. The service gives up on a bind
+//! after about twelve seconds, and counts unanswered health checks as a dead
+//! module, so frames are read and answered all the way through. Nothing here may
+//! use the store: it does not exist yet, and later it may be busy.
+
+use std::{
+    collections::VecDeque,
+    future::Future,
+    pin::Pin,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+
+use serde_json::Value;
+use tokio::{io::AsyncRead, sync::mpsc, time::Instant};
+
+use crate::{
+    background::read_next_frame,
+    managed_settings::{is_settings_frame, Session, WAITING},
+    registration_session::ClaimSession,
+    route_transport::{
+        clear_route_epoch, handle_control_request_with_readiness, send_pong, send_route_error_body,
+        RouteEpochs,
+    },
+    BrocaCredentials, ErrorBody, Frame, FrameType, ModuleError, SharedBrocaCredentials,
+    SharedCatalogHealth, SharedQuotaCache,
+};
+
+type FrameRead<R> = (R, Result<Option<Frame>, ModuleError>);
+type NextFrame<'r, R> = Pin<Box<dyn Future<Output = FrameRead<R>> + Send + 'r>>;
+type HeldRequest = (Instant, Frame);
+
+const STARTUP_HOLD_TIME: Duration = Duration::from_secs(3);
+const STARTUP_HOLD_LIMIT: usize = 256;
+
+/// What requests are waiting for, as health checks and refusals name it.
+#[derive(Clone, Copy)]
+enum WaitingFor {
+    State,
+    Settings,
+}
+
+impl WaitingFor {
+    fn health_detail(self) -> &'static str {
+        match self {
+            Self::State => "loading routing's saved state",
+            Self::Settings => WAITING,
+        }
+    }
+}
+
+/// The connection while routing starts. It outlives each step of the start, so
+/// a request keeps the deadline it got when it was read, and a frame read
+/// halfway when a step ends is finished in the next one.
+pub(super) struct StartupWait<'c, 'r, R> {
+    next: NextFrame<'r, R>,
+    writer: &'c mpsc::Sender<Frame>,
+    claims: Option<&'c ClaimSession>,
+    managed_settings: bool,
+    catalog_health: &'c SharedCatalogHealth,
+    quota_cache: &'c SharedQuotaCache,
+    credentials: SharedBrocaCredentials,
+    waiting_for: WaitingFor,
+    epochs: RouteEpochs,
+    held: VecDeque<HeldRequest>,
+    /// Settings frames that came before the settings session, which starts only
+    /// after the load because checking settings needs the stored catalog.
+    early_settings: Vec<Frame>,
+}
+
+/// What serving takes over: requests in the order they came, then the frame
+/// that may be partly read.
+pub(super) struct Ready<'r, R> {
+    pub(super) next: NextFrame<'r, R>,
+    pub(super) held: VecDeque<Frame>,
+    pub(super) epochs: RouteEpochs,
+}
+
+enum Event<T> {
+    Done(T),
+    Frame(Frame),
+    Closed,
+}
+
+async fn read_owned<R: AsyncRead + Unpin>(mut reader: R) -> FrameRead<R> {
+    let frame = read_next_frame(&mut reader).await;
+    (reader, frame)
+}
+
+impl<'c, 'r, R: AsyncRead + Unpin + Send + 'r> StartupWait<'c, 'r, R> {
+    pub(super) fn new(
+        reader: R,
+        writer: &'c mpsc::Sender<Frame>,
+        claims: Option<&'c ClaimSession>,
+        managed_settings: bool,
+        catalog_health: &'c SharedCatalogHealth,
+        quota_cache: &'c SharedQuotaCache,
+    ) -> Self {
+        Self {
+            next: Box::pin(read_owned(reader)),
+            writer,
+            claims,
+            managed_settings,
+            catalog_health,
+            quota_cache,
+            credentials: Arc::new(Mutex::new(BrocaCredentials::default())),
+            waiting_for: WaitingFor::State,
+            epochs: RouteEpochs::new(),
+            held: VecDeque::new(),
+            early_settings: Vec::new(),
+        }
+    }
+
+    /// Answer frames until `work` is done. `None` means that the service said
+    /// goodbye or closed the connection first; `work` is dropped then.
+    ///
+    /// `work` and the reading of frames take turns in one task, so `work` may
+    /// itself wait for a frame, such as the reply to a claim.
+    pub(super) async fn until<T>(
+        &mut self,
+        work: impl Future<Output = T>,
+        session: Option<&Session>,
+    ) -> Result<Option<T>, ModuleError> {
+        self.waiting_for = WaitingFor::State;
+        tokio::pin!(work);
+        loop {
+            match self.next_event(work.as_mut()).await? {
+                Event::Done(output) => return Ok(Some(output)),
+                Event::Frame(frame) => {
+                    if !self.answer(frame, session).await? {
+                        return Ok(None);
+                    }
+                }
+                Event::Closed => return Ok(None),
+            }
+        }
+    }
+
+    /// Answer frames until the first settings apply. `false` means that the
+    /// service said goodbye or closed the connection first.
+    pub(super) async fn until_settings(
+        &mut self,
+        session: &mut Session,
+    ) -> Result<bool, ModuleError> {
+        self.waiting_for = WaitingFor::Settings;
+        for frame in std::mem::take(&mut self.early_settings) {
+            self.answer(frame, Some(session)).await?;
+        }
+        loop {
+            match self.next_event(session.ready()).await? {
+                Event::Done(ready) => return ready.map(|()| true),
+                Event::Frame(frame) => {
+                    if !self.answer(frame, Some(session)).await? {
+                        return Ok(false);
+                    }
+                }
+                Event::Closed => return Ok(false),
+            }
+        }
+    }
+
+    pub(super) fn finish(self) -> Ready<'r, R> {
+        Ready {
+            next: self.next,
+            held: self.held.into_iter().map(|(_, frame)| frame).collect(),
+            epochs: self.epochs,
+        }
+    }
+
+    /// Wait for a frame, the end of `work` or the end of the connection, and
+    /// refuse held requests as their time runs out.
+    ///
+    /// The read stays in `self.next` when `work` ends first. Cancelling a
+    /// stream read after consuming its header would corrupt the next frame.
+    async fn next_event<T>(
+        &mut self,
+        work: impl Future<Output = T>,
+    ) -> Result<Event<T>, ModuleError> {
+        tokio::pin!(work);
+        loop {
+            let deadline = self.held.front().map(|(deadline, _)| *deadline);
+            tokio::select! {
+                biased;
+                () = self.writer.closed() => return Ok(Event::Closed),
+                () = wait_for_hold_deadline(deadline) => {
+                    let (_, frame) =
+                        self.held.pop_front().expect("only a held request has a deadline");
+                    refuse_unready_request(self.writer, frame, self.waiting_for).await?;
+                }
+                output = &mut work => return Ok(Event::Done(output)),
+                (reader, frame) = &mut self.next => {
+                    let Some(frame) = frame? else {
+                        return Ok(Event::Closed);
+                    };
+                    self.next = Box::pin(read_owned(reader));
+                    return Ok(Event::Frame(frame));
+                }
+            }
+        }
+    }
+
+    /// Handle one frame. `false` means the service said goodbye.
+    async fn answer(
+        &mut self,
+        frame: Frame,
+        session: Option<&Session>,
+    ) -> Result<bool, ModuleError> {
+        let frame = match self.claims {
+            Some(claims) => match claims.dispatch(frame) {
+                Some(frame) => frame,
+                None => return Ok(true),
+            },
+            None => frame,
+        };
+        match session {
+            Some(session) if session.dispatch(&frame) => return Ok(true),
+            None if self.managed_settings && is_settings_frame(&frame) => {
+                self.early_settings.push(frame);
+                return Ok(true);
+            }
+            _ => {}
+        }
+        let header = frame.header;
+        match header.ty {
+            FrameType::Goodbye if header.channel == 0 => return Ok(false),
+            FrameType::Goodbye => {
+                clear_route_epoch(&mut self.epochs, header.channel, header.epoch);
+                self.drop_unbound_requests();
+            }
+            FrameType::Ping if header.channel == 0 => send_pong(self.writer, &frame).await?,
+            FrameType::Request if header.channel == 0 => {
+                handle_control_request_with_readiness(
+                    frame,
+                    self.writer,
+                    &mut self.epochs,
+                    self.catalog_health,
+                    &self.credentials,
+                    self.quota_cache,
+                    Some(self.waiting_for.health_detail()),
+                )
+                .await?;
+                self.drop_unbound_requests();
+            }
+            FrameType::Request if self.epochs.get(&header.channel) == Some(&header.epoch) => {
+                if self.held.len() == STARTUP_HOLD_LIMIT {
+                    refuse_unready_request(self.writer, frame, self.waiting_for).await?;
+                } else {
+                    self.held
+                        .push_back((Instant::now() + STARTUP_HOLD_TIME, frame));
+                }
+            }
+            _ => {}
+        }
+        Ok(true)
+    }
+
+    fn drop_unbound_requests(&mut self) {
+        let epochs = &self.epochs;
+        self.held
+            .retain(|(_, frame)| epochs.get(&frame.header.channel) == Some(&frame.header.epoch));
+    }
+}
+
+async fn wait_for_hold_deadline(deadline: Option<Instant>) {
+    match deadline {
+        Some(deadline) => tokio::time::sleep_until(deadline).await,
+        None => std::future::pending().await,
+    }
+}
+
+async fn refuse_unready_request(
+    writer: &mpsc::Sender<Frame>,
+    frame: Frame,
+    waiting_for: WaitingFor,
+) -> Result<(), ModuleError> {
+    let request = crate::routing_v1::parse_route_body(&frame.body).unwrap_or(Value::Null);
+    let body = if request["method"] == crate::account_selection::ACCOUNT_FOR_OP {
+        let (cause, message, reason) = match waiting_for {
+            WaitingFor::State => (
+                "state_not_loaded",
+                "Routing is loading its saved state; retry shortly.",
+                "routing just started and is still loading its saved state",
+            ),
+            WaitingFor::Settings => (
+                "settings_not_loaded",
+                "Routing is awaiting its first settings view; retry shortly.",
+                "routing just started and hasn't received its settings yet",
+            ),
+        };
+        let params = &request["params"];
+        let exclusions: Vec<_> = params["candidates"]["accounts"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|candidate| {
+                serde_json::json!({
+                    "account_id": candidate["account_id"],
+                    "reason": reason
+                })
+            })
+            .collect();
+        let code = "account_selection_unavailable";
+        ErrorBody {
+            code: code.into(),
+            message: message.into(),
+            detail: Some(serde_json::json!({
+                "code": code, "retry_after_s": 1, "retry_after_ms": 1000,
+                "cause": cause, "decision_id": params["decision_id"],
+                "exclusions": exclusions
+            })),
+        }
+    } else {
+        let mut detail = serde_json::json!({"retryable": true, "retry_after_ms": 1000});
+        if let WaitingFor::State = waiting_for {
+            detail["cause"] = "state_not_loaded".into();
+        }
+        ErrorBody {
+            code: "routing_not_ready".into(),
+            message: format!("{}; retry shortly", waiting_for.health_detail()),
+            detail: Some(detail),
+        }
+    };
+    let header = frame.header;
+    send_route_error_body(
+        writer,
+        header.ver,
+        header.channel,
+        header.epoch,
+        header.corr,
+        body,
+    )
+    .await
+}
+
+#[cfg(test)]
+#[path = "startup_wait_tests.rs"]
+mod tests;

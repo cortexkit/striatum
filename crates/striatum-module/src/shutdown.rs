@@ -1,7 +1,10 @@
 use std::{
     fmt,
     panic::Location,
-    sync::{mpsc, Arc, Mutex, OnceLock},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc, Arc, Mutex, OnceLock,
+    },
     time::{Duration, Instant},
 };
 
@@ -22,6 +25,16 @@ pub(super) fn run_main() -> Result<(), ModuleError> {
     let heavy = heavy_jobs_runtime().map_err(|error| ModuleError::Message(error.to_string()))?;
     let _ = HEAVY_JOBS.set(heavy.handle().clone());
     let result = runtime.block_on(async_main(&shutdown, &mut store));
+    if shutdown.is_loading() {
+        // Joining the runtime would wait for the load, which can take a minute.
+        // Nothing is lost by ending the process under it: a migration that has
+        // not committed is rolled back by the next open, the operating system
+        // frees the store's lease, and no request has written anything yet.
+        crate::info_operator("[striatum] stopped before the saved state was loaded".into());
+        runtime.shutdown_background();
+        heavy.shutdown_background();
+        return result;
+    }
     // Aborting an async task does not stop its in-flight blocking job. Join
     // the runtime before closing SQLite, while main still owns the store.
     shutdown.waiting_for("Tokio runtime shutdown");
@@ -44,9 +57,36 @@ pub(super) struct Shutdown {
     completed: OnceLock<mpsc::Sender<()>>,
     phase: Arc<Mutex<Option<(&'static str, Instant)>>>,
     store_close: StoreCloseProgress,
+    loading: Arc<AtomicBool>,
 }
 
 impl Shutdown {
+    /// Run the load of the saved state on the blocking pool. While it runs, the
+    /// process may end without waiting for it (see [`run_main`]).
+    #[track_caller]
+    pub(super) fn spawn_load<F, T>(&self, load: F) -> tokio::task::JoinHandle<T>
+    where
+        F: FnOnce() -> T + Send + 'static,
+        T: Send + 'static,
+    {
+        struct Loading(Arc<AtomicBool>);
+        impl Drop for Loading {
+            fn drop(&mut self) {
+                self.0.store(false, Ordering::Release);
+            }
+        }
+        self.loading.store(true, Ordering::Release);
+        let loading = Loading(Arc::clone(&self.loading));
+        spawn_blocking(move || {
+            let _loading = loading;
+            load()
+        })
+    }
+
+    fn is_loading(&self) -> bool {
+        self.loading.load(Ordering::Acquire)
+    }
+
     pub(super) fn begin(&self) {
         self.completed.get_or_init(|| {
             let deadline = Instant::now() + CLOSE_LIMIT;

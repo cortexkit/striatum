@@ -1,7 +1,17 @@
 use super::*;
+use crate::{
+    startup_wait::{Ready, StartupWait},
+    Frame,
+};
 use cortexkit_role_routing::refusals::{retry_class, RetryClass};
+use std::sync::Mutex;
 use subc_transport::write_frame;
-use tokio::{io::DuplexStream, task::JoinHandle, time::advance};
+use tokio::{
+    io::DuplexStream,
+    sync::mpsc,
+    task::JoinHandle,
+    time::{advance, Instant},
+};
 
 const CHANNEL: u16 = 427;
 
@@ -31,16 +41,9 @@ impl Daemon {
         let waiting = tokio::spawn(async move {
             let health = Arc::new(Mutex::new(crate::CatalogReachHealth::new(60_000)));
             let quota = Arc::new(Mutex::new(crate::QuotaCache::default()));
-            wait_until_ready(
-                &mut session,
-                reader,
-                &writer,
-                &mut RouteEpochs::new(),
-                &health,
-                &quota,
-            )
-            .await
-            .unwrap()
+            let mut wait = StartupWait::new(reader, &writer, None, true, &health, &quota);
+            let ready = wait.until_settings(&mut session).await.unwrap();
+            ready.then(|| wait.finish())
         });
         let mut daemon = Self {
             wire,
