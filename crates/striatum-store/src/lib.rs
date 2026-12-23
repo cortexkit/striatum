@@ -339,7 +339,7 @@ const MIGRATION_068: &str = include_str!("../migrations/068_account_demand_by_ac
 const MIGRATION_069: &str = include_str!("../migrations/069_task_workload.sql");
 const MIGRATION_071: &str = include_str!("../migrations/071_service_tiers.sql");
 
-fn route_state_migrations() -> [Migration; 109] {
+fn route_state_migrations() -> [Migration; 110] {
     [
         Migration {
             version: 1,
@@ -773,6 +773,10 @@ fn route_state_migrations() -> [Migration; 109] {
         Migration {
             version: 110,
             statements: include_str!("../migrations/110_catalog_trust.sql"),
+        },
+        Migration {
+            version: 111,
+            statements: include_str!("../migrations/111_admission_load_indexes.sql"),
         },
     ]
 }
