@@ -1,6 +1,6 @@
 //! The plans on the page: one row per provider with a sign-in or key here.
 
-use super::models::{Account, Plan};
+use super::models::Plan;
 use super::*;
 use crate::account_selection::Ctx;
 use crate::routing_v1::account_choices::grouped;

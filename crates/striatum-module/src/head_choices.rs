@@ -372,6 +372,13 @@ fn picker_models(
         config,
         providers: facts.iter().collect(),
     };
+    // The same rule as `plan_coverage::free_routes`, one model at a time: a
+    // plan that lists all its models at zero says nothing about one of them.
+    let priced: std::collections::HashSet<&str> = facts
+        .iter()
+        .filter(|fact| fact.states_a_price())
+        .map(|fact| fact.provider_id.as_str())
+        .collect();
     let mut models = Vec::new();
     for ((provider, model), mut rows) in group_models(&facts) {
         // Match pin resolution's preference for the unqualified fact row.
@@ -418,9 +425,18 @@ fn picker_models(
             }
             (class.subscription, class.rows)
         };
+        let cost = if keyless
+            || (fact.states_free_rates() && (!subscription || priced.contains(provider)))
+        {
+            config_overrides::RouteCost::Free
+        } else if subscription {
+            config_overrides::RouteCost::Covered
+        } else {
+            config_overrides::RouteCost::PayPerUse
+        };
         let allowed = |variant: Option<&str>, pinned: bool| {
             let route = striatum_core::make_route_key(provider, model, variant);
-            config.route_allowed_with_default("head", &route, pinned, !keyless && !subscription)
+            config.route_allowed_with_default("head", &route, pinned, cost)
                 && registry.runs(module, &route, &capacity)
         };
         let published = variant_policy::published(reasoning, &aliases, provider, model);

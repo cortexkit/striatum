@@ -36,6 +36,7 @@ use striatum_store::V1Decision;
 
 use super::effort_preview;
 use super::{now_ms, operator_config, provider_refusal, store_refusal, Caller, Deps};
+use crate::config_overrides::RouteCost;
 use crate::config_policy::RunnerPolicy;
 use crate::{
     account_selection, config_overrides, key_pool, select_policy, work_model_pin,
@@ -1507,6 +1508,7 @@ async fn select_at_tier_attempt(
         priced,
         configured_tiers,
         keyless_routes,
+        free_routes,
         other_harness_routes,
         statically_available,
         available,
@@ -1595,33 +1597,57 @@ async fn select_at_tier_attempt(
             caller: &exclude,
         })
         .with_operator_group(&consumer_exclude);
+        // A paid decision model needs no permission, but one that costs nothing
+        // follows the same rule as other free models: only a person's settings
+        // let it run without being named.
+        let not_allowed = |key: &str| {
+            free_routes.contains(key)
+                && !operator_config.route_allowed_on_plane(
+                    &consumer,
+                    key,
+                    false,
+                    RouteCost::Free,
+                    false,
+                )
+        };
         let eligible: Vec<_> = facts
             .iter()
-            .filter(|fact| available.contains(&fact_route_key(fact)))
+            .filter(|fact| {
+                let key = fact_route_key(fact);
+                available.contains(&key) && !not_allowed(&key)
+            })
+            .collect();
+        let named = consumer_policy.operator_ladder();
+        let ladder = consumer_policy
+            .ladder
+            .iter()
+            .flatten()
+            .filter(|entry| {
+                named
+                    || !facts.iter().any(|fact| {
+                        let key = fact_route_key(fact);
+                        key == **entry && not_allowed(&key)
+                    })
+            })
+            .cloned()
             .collect();
         // Only policy- and requirement-eligible grades set the threshold.
         // A temporary route or key block must not lower the required grade.
         let credentials = deps.broca_credentials.lock().ok();
-        super::classifier::ordered_routes(
-            credentials.as_deref(),
-            eligible,
-            consumer_policy.ladder.iter().flatten().cloned().collect(),
-            iq,
-            |fact| {
-                let key = fact_route_key(fact);
-                !fact.decommissioned
-                    && !fact.is_deprecated_upstream()
-                    && fact.mode_of.is_none()
-                    && !fact.named_only
-                    && !exclusions.excludes(&key)
-                    && !rejections.contains_key(&key)
-                    && operator_config.route_allowed(&consumer, &key, false)
-                    && !snapshot
-                        .by_route
-                        .get(&key)
-                        .is_some_and(|state| state.statically_routable == Some(false))
-            },
-        )
+        super::classifier::ordered_routes(credentials.as_deref(), eligible, ladder, iq, |fact| {
+            let key = fact_route_key(fact);
+            !fact.decommissioned
+                && !fact.is_deprecated_upstream()
+                && fact.mode_of.is_none()
+                && !fact.named_only
+                && !exclusions.excludes(&key)
+                && !rejections.contains_key(&key)
+                && operator_config.route_allowed(&consumer, &key, false)
+                && !snapshot
+                    .by_route
+                    .get(&key)
+                    .is_some_and(|state| state.statically_routable == Some(false))
+        })
     };
     let classifier_order = classifier.then(|| order_classifiers(f64::from(requirements.iq)));
     let recoverable = |order: Option<&super::classifier::RankedRoutes>| {
@@ -1748,6 +1774,7 @@ async fn select_at_tier_attempt(
         account_flags: live_config.account_flags(),
         classes: priced.classes.as_ref(),
         keyless_routes,
+        free_routes,
         scope: caller.scope.clone(),
         now,
         hold_ok: params
@@ -1783,6 +1810,7 @@ async fn select_at_tier_attempt(
             &consumer,
             facts,
             keyless_routes,
+            free_routes,
             key_plan_covered,
         );
     }
@@ -2319,6 +2347,7 @@ struct Selection<'a> {
     account_flags: config_overrides::AccountSelectionFlags,
     classes: Option<&'a account_selection::ClassContext>,
     keyless_routes: &'a HashSet<String>,
+    free_routes: &'a HashSet<String>,
     /// The scope the selecting route is bound under, recorded with a refusal
     /// the same way a decision records it.
     scope: Option<crate::DecisionScope>,
@@ -3011,6 +3040,7 @@ impl<'a> Selection<'a> {
             required_capabilities: self.required_capabilities,
             subscription_keys: self.subscription_keys,
             key_plan_covered: self.key_plan_covered,
+            free_routes: self.free_routes,
             priced_per_token: self.priced_per_token,
             min_band: self.min_band,
             prefer_prompt_cache: self.prefer_prompt_cache,

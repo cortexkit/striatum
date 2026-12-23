@@ -75,7 +75,7 @@ impl Selection<'_> {
                     self.consumer,
                     &key,
                     false,
-                    fact.billing_plane.as_ref(),
+                    self.cost(fact, &key),
                     self.key_plan_covered.contains(&key),
                 )
                 && subscription(fact)
@@ -116,6 +116,12 @@ impl Selection<'_> {
                 .flat_map(|step| step.routes)
                 .collect::<HashSet<String>>()
         });
+        let free = |model: &str| {
+            self.facts.iter().any(|fact| {
+                format!("{}/{}", fact.provider_id, fact.model_id) == model
+                    && self.cost(fact, &fact_route_key(fact)) == RouteCost::Free
+            })
+        };
         let waiting: HashSet<String> = self
             .facts
             .iter()
@@ -132,10 +138,11 @@ impl Selection<'_> {
                 let billing = Billing {
                     plane: fact.billing_plane.clone(),
                     key_plan_covered: self.key_plan_covered.contains(&key),
+                    free: self.cost(fact, &key) == RouteCost::Free,
                     plan_class: None,
                 };
                 let config = self.sources.operator_config;
-                waits_for_answer(config, self.consumer, &key, &billing).then_some(key)
+                waits_for_answer(config, self.consumer, &key, &billing, &free).then_some(key)
             })
             .collect();
         if waiting.is_empty() {

@@ -25,6 +25,12 @@ use crate::settings_page::test_support_tests::{view, MODULE};
 const NOW: u64 = 1_800_000_000_000;
 const RUNNER: &str = "broca";
 const WORKER: &str = "prefrontal.mason";
+/// A plan whose fee includes the usage, so the catalog lists every model at
+/// zero. The recorded catalog shows the Kimi plan like that.
+const ZERO_PLAN: &str = "example-zero-plan";
+/// A plan with one model that costs nothing beside the ones that use it up.
+const MIXED_PLAN: &str = "example-mixed-plan";
+const FREE_MODEL: &str = "k3-contributor";
 const PANEL: &str = "prefrontal.athena";
 
 struct Customer {
@@ -32,6 +38,8 @@ struct Customer {
     /// Provider, login method and the providers whose models the login serves.
     login: Option<(&'static str, &'static str, &'static str)>,
     basis: (ChargeBasis, ChargeBasisSource),
+    /// Whether the catalog has a price page for the login.
+    priced: bool,
 }
 
 const UNKNOWN: (ChargeBasis, ChargeBasisSource) =
@@ -48,6 +56,7 @@ const fn customer(
         name,
         login: Some((provider, method, serves)),
         basis,
+        priced: true,
     }
 }
 
@@ -60,7 +69,7 @@ const PLAN_BY_PERSON: (ChargeBasis, ChargeBasisSource) = (
 const METERED: (ChargeBasis, ChargeBasisSource) =
     (ChargeBasis::MeteredApi, ChargeBasisSource::Method);
 
-const CUSTOMERS: [Customer; 9] = [
+const CUSTOMERS: [Customer; 11] = [
     customer("ChatGPT sign-in", "openai", "chatgpt", "openai", UNKNOWN),
     customer("Claude sign-in", "anthropic", "oauth", "anthropic", UNKNOWN),
     customer(
@@ -92,6 +101,23 @@ const CUSTOMERS: [Customer; 9] = [
         "ollama-cloud",
         PLAN_BY_PERSON,
     ),
+    Customer {
+        priced: false,
+        ..customer(
+            "plan listed at zero",
+            ZERO_PLAN,
+            "apikey",
+            ZERO_PLAN,
+            PLAN_BY_METHOD,
+        )
+    },
+    customer(
+        "plan with a free model",
+        MIXED_PLAN,
+        "apikey",
+        MIXED_PLAN,
+        PLAN_BY_METHOD,
+    ),
     customer(
         "OpenAI pay-per-use key",
         "openai",
@@ -103,6 +129,7 @@ const CUSTOMERS: [Customer; 9] = [
         name: "no credential",
         login: None,
         basis: UNKNOWN,
+        priced: false,
     },
 ];
 
@@ -238,6 +265,23 @@ fn catalog() -> Value {
             add(key.clone(), row.clone(), output, &json!(["antigravity"]));
         }
     }
+    // The two example plans take the grades and limits of the Kimi plan.
+    let zero = json!({"state": "stated_zero"});
+    for (provider, name, of, free) in [
+        (ZERO_PLAN, "k3", "k3", true),
+        (ZERO_PLAN, "k3.1-pro", "k3.1-pro", true),
+        (MIXED_PLAN, "k3", "k3", false),
+        (MIXED_PLAN, FREE_MODEL, "k3.1-pro", true),
+    ] {
+        let mut row = models[&format!("kimi-code-plan-global/{of}")].clone();
+        if free {
+            row["rate.input"] = zero.clone();
+            row["rate.output"] = zero.clone();
+        }
+        let key = format!("{provider}/{name}");
+        methods.push(json!({"model": key, "auth_methods": ["apikey"]}));
+        models.insert(key, row);
+    }
     json!({
         "catalog_version": 1, "resolved_at_ms": NOW, "models": models,
         "quality_scores": {"graded_by": "operator", "graded_at_ms": NOW},
@@ -318,7 +362,7 @@ fn computer(customer: &Customer) -> Arc<Harness> {
         &harness.config_path_for_test(),
     );
     let mut credentials = shared.lock().unwrap();
-    if let Some((provider, method, _)) = customer.login {
+    if let Some((provider, method, _)) = customer.login.filter(|_| customer.priced) {
         let plane = plane(&catalog, provider, method, customer.basis.0);
         let billing = credentials
             .billing_catalog
@@ -349,7 +393,13 @@ fn enroll_runner(credentials: &mut BrocaCredentials) {
         "../../../fixtures/broca-one-harness-1203/role-describe-serves.json"
     ))
     .unwrap();
-    for provider in ["xai", "kimi-code-plan-global", "ollama-cloud"] {
+    for provider in [
+        "xai",
+        "kimi-code-plan-global",
+        "ollama-cloud",
+        ZERO_PLAN,
+        MIXED_PLAN,
+    ] {
         push_served(&mut serves, json!({"provider": provider, "models": "all"}));
     }
     let free = json!({"provider": "opencode", "models": ["big-pickle"], "login": "none"});
@@ -492,6 +542,14 @@ async fn the_page_tells_a_new_customer_what_selection_does() {
             );
         }
         assert_eq!(page["paid_choice"].is_object(), paid, "{}", customer.name);
+        if customer.name == "plan with a free model" {
+            let free = format!("{MIXED_PLAN}/{FREE_MODEL}");
+            let models = page["models"].as_array().unwrap();
+            let row = models.iter().find(|row| row["id"] == free).unwrap();
+            let cell = &row["tasks"][WORKER];
+            assert_eq!(cell["state"], "named", "{cell}");
+            assert_eq!(cell["source"], json!({"from": "built_in"}), "{cell}");
+        }
 
         for (job, module, consumer, (iq, eq)) in JOBS {
             let (frame, simulated) = person

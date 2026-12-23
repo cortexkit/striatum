@@ -152,7 +152,7 @@ fn state_within(
             key,
             limit,
             pinned,
-            billing.plane.as_ref(),
+            billing.cost(),
             billing.key_plan_covered,
         )
     };
@@ -182,7 +182,7 @@ pub(super) fn state(
             task,
             route,
             pinned,
-            billing.plane.as_ref(),
+            billing.cost(),
             billing.key_plan_covered,
         )
     };
@@ -277,6 +277,7 @@ impl Subjects {
         static UNKNOWN: Billing = Billing {
             plane: None,
             key_plan_covered: false,
+            free: false,
             plan_class: None,
         };
         self.models
@@ -366,7 +367,7 @@ impl Rules<'_> {
             .filter_map(|level| config.rules_at(level)?.pin_only)
             .last()
             .unwrap_or_else(|| {
-                config.pin_only_by_default(key, billing.plane.as_ref(), billing.key_plan_covered)
+                config.pin_only_by_default(key, billing.cost(), billing.key_plan_covered)
             })
     }
 

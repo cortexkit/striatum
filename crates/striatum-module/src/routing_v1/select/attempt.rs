@@ -21,6 +21,8 @@ pub(super) struct Attempt {
     pub account_blocks: HashMap<String, AccountBlock>,
     pub subscription_keys: HashSet<String>,
     pub key_plan_covered: HashSet<String>,
+    /// The routes that cost nothing, see [`crate::plan_coverage::free_routes`].
+    pub free_routes: HashSet<String>,
 }
 
 /// Give back the account view that a live attempt took from its selection.
@@ -428,7 +430,16 @@ pub(super) fn prepare(
         }
         priced.provenance = priced.provenance.with_account_snapshot(&account_snapshot);
     }
+    let free_routes = crate::plan_coverage::free_routes(&facts, &keyless_routes, |fact| {
+        let key = fact_route_key(fact);
+        striatum_core::billing::plan_pays(
+            fact.billing_plane.as_ref(),
+            candidates.subscription_keys.contains(&key)
+                || candidates.key_plan_covered.contains(&key),
+        )
+    });
     Ok(Attempt {
+        free_routes,
         facts,
         snapshot,
         priced,

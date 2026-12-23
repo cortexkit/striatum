@@ -18,6 +18,8 @@ pub(in crate::routing_v1) struct PricedRoute {
     /// The same for the runner of decision tasks.
     pub served_for_decisions: bool,
     pub keyless: bool,
+    /// It costs nothing, see [`crate::plan_coverage::free_routes`].
+    pub free: bool,
 }
 
 pub(in crate::routing_v1) struct PricedRoutes {
@@ -94,6 +96,12 @@ impl RequestInputs {
             &facts,
             &self.catalog_targets,
         );
+        let free = crate::plan_coverage::free_routes(&facts, &keyless, |fact| {
+            plan_pays(
+                fact.billing_plane.as_ref(),
+                classes.class(fact, false).subscription,
+            )
+        });
         let routes = facts
             .into_iter()
             .map(|mut fact| {
@@ -120,6 +128,7 @@ impl RequestInputs {
                     served: keyless || (signed_in && served(&chat, &runners[0], key, model)),
                     served_for_decisions: served(&decisions, &runners[1], key, model),
                     keyless,
+                    free: free.contains(key),
                     fact,
                 }
             })

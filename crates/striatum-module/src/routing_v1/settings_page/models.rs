@@ -45,6 +45,7 @@ pub(super) struct Model {
     billing: RouteBilling,
     key_plan_covered: bool,
     keyless: bool,
+    free: bool,
     /// A sign-in or key for the provider is here.
     signed_in: bool,
     served: bool,
@@ -117,6 +118,7 @@ impl Model {
                 .as_ref()
                 .and_then(|fact| fact.billing_plane.clone()),
             key_plan_covered: self.key_plan_covered,
+            free: self.free,
             plan_class: None,
         }
     }
@@ -184,6 +186,7 @@ impl Known {
                     billing: route.billing,
                     key_plan_covered: route.key_plan_covered,
                     keyless: route.keyless,
+                    free: route.free,
                     signed_in: grouped.contains_key(&fact.provider_id),
                     served: route.served,
                     served_for_decisions: route.served_for_decisions,
@@ -211,6 +214,7 @@ impl Known {
                 billing: RouteBilling::PayPerToken,
                 key_plan_covered: false,
                 keyless: false,
+                free: false,
                 signed_in,
                 served: false,
                 served_for_decisions: false,

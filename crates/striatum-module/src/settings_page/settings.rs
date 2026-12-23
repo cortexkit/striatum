@@ -414,7 +414,7 @@ impl<'a> View<'a> {
             || {
                 self.draft.config().pin_only_by_default(
                     plan,
-                    billing.plane.as_ref(),
+                    billing.cost(),
                     billing.key_plan_covered,
                 )
             },

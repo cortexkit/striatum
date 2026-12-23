@@ -98,6 +98,41 @@ pub(crate) fn key_plan_covered_routes(
         .collect()
 }
 
+/// The route keys in `facts` that cost nothing: the `keyless` ones, which need
+/// no login, and those whose published input and output prices are both zero.
+///
+/// A zero behind a login that a plan covers needs a second look. Some plans have
+/// every model listed at zero, because the plan's fee includes the usage. There
+/// the zero says nothing about a model, so it counts only when the provider
+/// states a price for another one.
+pub(crate) fn free_routes(
+    facts: &[ModelFact],
+    keyless: &HashSet<String>,
+    plan_covered: impl Fn(&ModelFact) -> bool,
+) -> HashSet<String> {
+    let priced = std::cell::OnceCell::<HashSet<&str>>::new();
+    let provider_states_a_price = |provider: &str| {
+        priced
+            .get_or_init(|| {
+                facts
+                    .iter()
+                    .filter(|fact| fact.states_a_price())
+                    .map(|fact| fact.provider_id.as_str())
+                    .collect()
+            })
+            .contains(provider)
+    };
+    let mut free = keyless.clone();
+    free.extend(
+        facts
+            .iter()
+            .filter(|fact| fact.states_free_rates())
+            .filter(|fact| provider_states_a_price(&fact.provider_id) || !plan_covered(fact))
+            .map(|fact| striatum_core::fact_route_key(fact)),
+    );
+    free
+}
+
 #[cfg(test)]
 #[path = "plan_coverage_tests.rs"]
 mod tests;

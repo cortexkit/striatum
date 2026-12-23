@@ -334,7 +334,7 @@ This provider's weekly quota reserve, from 0 to 100 percent. Omit it to use `acc
 
 ## providers.*.automatic_for
 
-Consumers that may choose this provider's models automatically although `pin_only`, or the built-in rule for pay-per-use billing, otherwise requires a request to name them. Names include their dotted children. Every other consumer, including one installed later, still has to name the model. It never overrides `only_for`, `not_for`, `pin_only_for` or the provider's `models` list. A model's own `automatic_for` replaces this list, and a model's own `pin_only: true` is not lifted by it. An empty list lets nobody, and records that decision.
+Consumers that may choose this provider's models automatically although `pin_only`, or the built-in rule for pay-per-use billing and for models that cost nothing, otherwise requires a request to name them. Names include their dotted children. Every other consumer, including one installed later, still has to name the model. It never overrides `only_for`, `not_for`, `pin_only_for` or the provider's `models` list. A model's own `automatic_for` replaces this list, and a model's own `pin_only: true` is not lifted by it. An empty list lets nobody, and records that decision.
 
 ## providers.*.subscription
 

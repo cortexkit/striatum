@@ -810,6 +810,10 @@ impl Selection<'_> {
             && !crate::select_concurrency::head(self.sources.operator_config, self.consumer)
     }
 
+    pub(super) fn cost(&self, fact: &ModelFact, route_key: &str) -> RouteCost {
+        RouteCost::of(fact, self.free_routes.contains(route_key))
+    }
+
     /// What keeps a model out of automatic picks.
     fn refused_by(&self, fact: &ModelFact, route_key: &str) -> Option<RefusedBy> {
         let settings = self.sources.operator_config;
@@ -828,7 +832,7 @@ impl Selection<'_> {
             .exclusion_setting(
                 self.consumer,
                 route_key,
-                fact.billing_plane.as_ref(),
+                self.cost(fact, route_key),
                 self.key_plan_covered.contains(route_key),
             )
             .map(RefusedBy::Setting)

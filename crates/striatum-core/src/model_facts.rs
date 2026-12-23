@@ -606,6 +606,15 @@ impl ModelFact {
         }
     }
 
+    /// True when the same rate source states an input or output price above zero.
+    pub fn states_a_price(&self) -> bool {
+        let (input, output) = match &self.billing_plane {
+            Some(plane) => (plane.rate("rate.input"), plane.rate("rate.output")),
+            None => (self.input_rate, self.cost_per_m_tok_out),
+        };
+        [input, output].into_iter().flatten().any(|rate| rate > 0.0)
+    }
+
     /// The catalog rate ($/Mtok) for one basket dimension. Reasoning tokens fall
     /// back to the output rate, and cache-write tokens to the input rate, when no
     /// separate rate is stated.

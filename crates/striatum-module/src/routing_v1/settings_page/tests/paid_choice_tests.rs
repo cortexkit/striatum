@@ -317,6 +317,22 @@ async fn no_to_a_paid_key_keeps_the_free_models_of_its_provider() {
     let _clock = crate::InjectedClock::set(NOW);
     let (harness, person, module) = computer(&[PAID_ONE], &[(NOVA, "nova-free")]).await;
     let free = format!("{NOVA}/nova-free");
+    // Without a word from a person, a free model does no job by itself. It is no
+    // paid model either, so it isn't part of the question.
+    let page = call(&person, json!({})).await;
+    assert_eq!(page["paid_choice"], question(&[NOVA], true));
+    let shown = cell(&page, &free, MASON);
+    assert_eq!(shown["state"], "named");
+    assert_eq!(shown["source"], json!({"from": "built_in"}));
+    let reply = refused(&module, job(MASON)).await;
+    assert_eq!(reply["detail"]["paid_choice"], json!({"plans": [NOVA]}));
+    let allow = json!({"kind": "rule", "task": MASON, "target": free, "state": "automatic"});
+    let allowed = call(&person, click(&page, allow)).await;
+    assert_eq!(cell(&allowed, &free, MASON)["state"], "automatic");
+
+    settings(&harness, |config| {
+        config["models"] = json!({&free: {"pin_only": false}});
+    });
     let page = call(&person, json!({})).await;
     assert_eq!(find(&page["plans"], NOVA)["billing"], "pay_per_token");
     assert_eq!(page["paid_choice"], question(&[NOVA], false));

@@ -9,6 +9,7 @@ use serde_json::{json, Value};
 use striatum_core::{fact_route_key, fact_route_keys, make_capacity_key, panel as scoring};
 
 use super::{operator_config, store_refusal, Caller, Deps};
+use crate::config_overrides::RouteCost;
 
 // Replacement reads and writes the whole history. Only replacements of the
 // same panel must wait for one another; creation and unrelated panels proceed.
@@ -770,6 +771,8 @@ pub(super) struct Field {
     snapshot: striatum_core::ModelRouteStateSnapshot,
     rejected: Vec<PanelRejectedCandidate>,
     stored_ids: HashMap<String, String>,
+    /// Routes that cost nothing.
+    free: HashSet<String>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -981,11 +984,21 @@ fn field(
             fact.max_output_tokens = None;
         }
     }
+    let free = crate::plan_coverage::free_routes(&facts, &keyless, |fact| {
+        striatum_core::billing::plan_pays(
+            fact.billing_plane.as_ref(),
+            priced
+                .classes
+                .as_ref()
+                .is_some_and(|classes| classes.class(fact, metered).subscription),
+        )
+    });
     Ok(Field {
         facts,
         snapshot,
         rejected,
         stored_ids,
+        free,
     })
 }
 
@@ -1051,6 +1064,7 @@ async fn candidates(
         snapshot,
         mut rejected,
         stored_ids,
+        free,
     } = Arc::unwrap_or_clone(field);
     let canonical_id =
         |key: &str| stored_ids.get(&striatum_core::score_alias::catalog_key(aliases, key));
@@ -1085,7 +1099,7 @@ async fn candidates(
                     &request.consumer,
                     &route,
                     false,
-                    f.billing_plane.as_ref(),
+                    RouteCost::of(f, free.contains(&route)),
                     key_covered,
                 )
             })

@@ -455,10 +455,8 @@ async fn keyless_selection_does_not_admit_an_account_even_when_a_login_appears()
     install_head_snapshot(&harness);
     harness.edit_config(|config| {
         config["runners"] = json!([{"module":MODULE,"via_vault":true}]);
-        config["providers"]
-            .as_object_mut()
-            .unwrap()
-            .remove("opencode");
+        // A model without a login is free, so a person has to allow it.
+        config["providers"]["opencode"] = json!({"pin_only": false});
     });
     harness.publish_runner_serves(
         MODULE,

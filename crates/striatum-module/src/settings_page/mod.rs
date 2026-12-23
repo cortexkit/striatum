@@ -11,6 +11,8 @@ use serde::{Deserialize, Serialize};
 use striatum_core::billing::BillingPlane;
 use subc_protocol::ErrorBody;
 
+use crate::config_overrides::RouteCost;
+
 mod changes;
 mod draft;
 mod effects;
@@ -64,8 +66,20 @@ pub(crate) struct Base {
 pub(crate) struct Billing {
     pub plane: Option<BillingPlane>,
     pub key_plan_covered: bool,
+    /// The model costs nothing, or every model of the plan does.
+    pub free: bool,
     /// The live settings page classifies plans across their runnable models.
     pub plan_class: Option<striatum_core::billing::RouteBilling>,
+}
+
+impl Billing {
+    pub(crate) fn cost(&self) -> RouteCost {
+        if self.free {
+            RouteCost::Free
+        } else {
+            self.plane.as_ref().into()
+        }
+    }
 }
 
 /// What the settings can't tell about the tasks, models and plans on the page.

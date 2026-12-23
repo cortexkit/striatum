@@ -35,7 +35,7 @@ pub(crate) struct OpenPlan {
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Pickable<'a> {
     pub id: &'a str,
-    /// It runs without a login, so it costs nothing and may have no plan.
+    /// It runs without a login, so it may have no plan here.
     pub keyless: bool,
 }
 
@@ -47,15 +47,16 @@ fn concerns(task: &str) -> bool {
 
 /// Whether the settings say if tasks may use `plan` by themselves. An empty
 /// `automatic_for` is an answer, too: nobody may. So is a rule for one model,
-/// because whoever wrote it knows that these rules exist.
-fn decided(config: &LiveConfig, plan: &str) -> bool {
+/// because whoever wrote it knows that these rules exist. A rule for a model
+/// that costs nothing says nothing about paying, so `free` tells those apart.
+fn decided(config: &LiveConfig, plan: &str, free: &dyn Fn(&str) -> bool) -> bool {
     config
         .rules_at(plan)
         .into_iter()
         .chain(
             config
                 .model_keys()
-                .filter(|key| plan_of(key) == plan)
+                .filter(|key| plan_of(key) == plan && !free(key))
                 .filter_map(|key| config.rules_at(key)),
         )
         .any(|rules| rules.pin_only.is_some() || rules.automatic_for.is_some())
@@ -69,17 +70,19 @@ pub(crate) fn waits_for_answer(
     task: &str,
     route: &str,
     billing: &Billing,
+    free: &dyn Fn(&str) -> bool,
 ) -> bool {
     concerns(task)
+        && !billing.free
         && !config.route_allowed_on_plane(
             task,
             route,
             false,
-            billing.plane.as_ref(),
+            billing.cost(),
             billing.key_plan_covered,
         )
         && config.route_allowed(task, route, false)
-        && !decided(config, plan_of(route))
+        && !decided(config, plan_of(route), free)
 }
 
 /// Whether the settings hold the answer "no" for exactly this plan.
@@ -103,6 +106,7 @@ impl View<'_> {
             .filter(|task| concerns(task))
             .map(str::to_owned)
             .collect();
+        let free = |model: &str| self.subjects.billing(model).free;
         let open: BTreeSet<&str> = models
             .iter()
             .filter(|model| self.paid_automatic(plan_of(model.id)).is_some())
@@ -110,7 +114,7 @@ impl View<'_> {
                 let billing = self.subjects.billing(model.id);
                 tasks
                     .iter()
-                    .any(|task| waits_for_answer(config, task, model.id, billing))
+                    .any(|task| waits_for_answer(config, task, model.id, billing, &free))
             })
             .map(|model| plan_of(model.id))
             .collect();
@@ -165,11 +169,12 @@ impl View<'_> {
             return None;
         }
         let config = self.draft.config();
+        let free = |model: &str| self.subjects.billing(model).free;
         match (declined(saved.draft.config(), plan), declined(config, plan)) {
             (false, true) => Some((None, Some(false))),
             // Without this, taking the answer back would change nothing the
             // reply names.
-            (true, false) if !decided(config, plan) => Some((Some(false), None)),
+            (true, false) if !decided(config, plan, &free) => Some((Some(false), None)),
             _ => None,
         }
     }
