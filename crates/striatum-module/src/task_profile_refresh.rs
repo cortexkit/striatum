@@ -376,7 +376,7 @@ pub(crate) async fn refresh_loop(
         )
         .await;
         match next {
-            Ok(Ok(())) => {}
+            Ok(Ok(())) => crate::memory_trim::schedule(),
             Ok(Err(error)) => crate::warn_operator(format!(
                 "[striatum] task profile refresh failed; keeping last snapshot: {error}"
             )),

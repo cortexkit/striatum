@@ -1870,7 +1870,12 @@ async fn apply_and_report(
             Ok(())
         }),
     )
-    .await
+    .await?;
+    // This frees the reply, its decoded pages and the replaced catalog. Every
+    // full refresh of the billing planes comes just before an apply, so one
+    // trim here covers both.
+    crate::memory_trim::schedule();
+    Ok(())
 }
 
 async fn bootstrap_cycle<C: CatalogWire>(
