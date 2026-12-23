@@ -384,7 +384,7 @@ Days to keep usage records for individual requests. Minimum 7 days.
 
 ## runners
 
-Explicit settings for modules that can run models, in order of preference. A module is enrolled automatically when the daemon started and verified it and it declares a `routing/v1` runner slot. An explicit entry takes precedence for that module. Catalog enrollment adds no tool capabilities and does not require a Vault credential; it does not grant access to logins.
+Explicit settings for modules that can run models, in order of preference. A module is enrolled automatically when the CortexKit service started and verified it and it declares a `routing/v1` runner slot. An explicit entry takes precedence for that module. Catalog enrollment adds no tool capabilities and does not require a Vault credential; it does not grant access to logins.
 
 ## runners.*
 
