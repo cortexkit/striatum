@@ -26,9 +26,9 @@ Routing reads its facts from other modules and owns none of them:
 
 ## How to use it
 
-Routing is installed and run by the CortexKit daemon with the rest of CortexKit. It works with no settings at all: it learns models from the Model Catalog and logins from the Credential Vault, and serves requests as soon as those have loaded.
+Routing is installed and run by the CortexKit service with the rest of CortexKit. It works with no settings at all: it learns models from the Model Catalog and logins from the Credential Vault, and serves requests as soon as those have loaded.
 
-You can change routing's settings in the desktop app's Settings screen, or in the settings file (see [Settings](#settings)). After editing the file, check that the CortexKit daemon accepted it:
+You can change routing's settings in the desktop app's Settings screen, or in the settings file (see [Settings](#settings)). After editing the file, check that the CortexKit service accepted it:
 
 ```sh
 ck config status
@@ -83,7 +83,7 @@ To allow it for some callers only, name them in `automatic_for` instead. Every o
 }
 ```
 
-**Choose which runner a project uses.** Runner placement and service speed are the only settings a workspace or project may change. Put them in `.cortexkit/striatum.jsonc` at the workspace or project root. The runner must either be listed in your own settings or be enrolled automatically from the daemon's catalog. A workspace file counts only when the workspace's folder is approved in Agents and Projects (`ck workspaces root` approves it after you confirm); an unapproved workspace's file is ignored:
+**Choose which runner a project uses.** Runner placement and service speed are the only settings a workspace or project may change. Put them in `.cortexkit/striatum.jsonc` at the workspace or project root. The runner must either be listed in your own settings or be enrolled automatically from the CortexKit service's list of modules. A workspace file counts only when the workspace's folder is approved in Agents and Projects (`ck workspaces root` approves it after you confirm); an unapproved workspace's file is ignored:
 
 ```jsonc
 {
@@ -134,7 +134,7 @@ The features are the same on macOS, Linux and Windows. Only file locations diffe
 
 ## Security
 
-**What it can reach.** Routing makes no network connections of its own and never calls an AI provider; the runners send the requests. It talks only to other CortexKit modules, through the CortexKit daemon, and it reads only its own settings and store files.
+**What it can reach.** Routing makes no network connections of its own and never calls an AI provider; the runners send the requests. It talks only to other CortexKit modules, through the CortexKit service, and it reads only its own settings and store files.
 
 **Credentials.** Routing reads the Credential Vault's list of logins it is allowed to see: login IDs, the providers each serves, the sign-in method, and plan and display labels. It never asks the vault for a key or token, so a secret never passes through routing.
 
@@ -151,7 +151,7 @@ The features are the same on macOS, Linux and Windows. Only file locations diffe
 
 Retention settings decide how long most records stay (see `/retention`). The files aren't encrypted; anyone who can read your user account's files can read them.
 
-**Who can change what.** Your own settings file can change everything. A workspace or project settings file can change only a consumer's runners and service speeds; if it sets anything else, the CortexKit daemon refuses the whole file for that project. A request can't pick a project for itself: routing uses the project the CortexKit daemon attaches to the caller. Previewing decisions and clearing recorded login refusals are available only to you, from this computer or your phone. Only the callers listed in `/pin_origin_callers` can mark a model choice as made by you.
+**Who can change what.** Your own settings file can change everything. A workspace or project settings file can change only a consumer's runners and service speeds; if it sets anything else, the CortexKit service refuses the whole file for that project. A request can't pick a project for itself: routing uses the project the CortexKit service attaches to the caller. Previewing decisions and clearing recorded login refusals are available only to you, from this computer or your phone. Only the callers listed in `/pin_origin_callers` can mark a model choice as made by you.
 
 **Approvals.** Routing asks for no approvals. It runs nothing and sends nothing to providers; it only answers which model and account to use.
 
@@ -164,7 +164,7 @@ Retention settings decide how long most records stay (see `/retention`). The fil
 
 ## Settings
 
-Change these settings in the desktop app's Settings screen, or in the settings file: `~/.config/cortexkit/striatum.jsonc` on macOS and Linux, `%APPDATA%\cortexkit\striatum.jsonc` on Windows (see [Features](#features)). The file is JSON with comments. A workspace or project can add `.cortexkit/striatum.jsonc` at its root, but only for `/consumers/runners`, `/consumers/service_tier` and `/consumers/service_tiers`. A workspace file counts only when the workspace's folder is approved in Agents and Projects; an unapproved workspace's file is ignored. The CortexKit daemon merges defaults, your file, the workspace file and the project file, in that order; lists replace each other whole and objects merge key by key.
+Change these settings in the desktop app's Settings screen, or in the settings file: `~/.config/cortexkit/striatum.jsonc` on macOS and Linux, `%APPDATA%\cortexkit\striatum.jsonc` on Windows (see [Features](#features)). The file is JSON with comments. A workspace or project can add `.cortexkit/striatum.jsonc` at its root, but only for `/consumers/runners`, `/consumers/service_tier` and `/consumers/service_tiers`. A workspace file counts only when the workspace's folder is approved in Agents and Projects; an unapproved workspace's file is ignored. The CortexKit service merges defaults, your file, the workspace file and the project file, in that order; lists replace each other whole and objects merge key by key.
 
 Every setting applies live: routing picks up a saved change without a restart and uses it from the next request. A decision already made keeps the values it was made with.
 
@@ -381,7 +381,7 @@ Limit this entry to one of the runner's named execution environments.
 
 ### `/consumers/runners/module`
 
-Name of the runner module. Required in each entry. In a workspace or project file, the module must either be in your global `/runners` list or be enrolled automatically from the daemon's catalog.
+Name of the runner module. Required in each entry. In a workspace or project file, the module must either be in your global `/runners` list or be enrolled automatically from the CortexKit service's list of modules.
 
 ### `/consumers/runners/routes`
 
@@ -705,7 +705,7 @@ Number of leading models to select, from 1 to 8. Required when `/panels/spec` is
 
 ### `/pin_origin_callers`
 
-The callers allowed to mark a model choice as made by you, each written as the caller's full identity as the CortexKit daemon reports it. A choice marked this way is treated as your own pick rather than an automatic one. An empty list allows nobody. Default: Agent Coordination only.
+The callers allowed to mark a model choice as made by you, each written as the caller's full identity as the CortexKit service reports it. A choice marked this way is treated as your own pick rather than an automatic one. An empty list allows nobody. Default: Agent Coordination only.
 
 ### `/providers`
 
@@ -873,7 +873,7 @@ Days to keep usage records for individual requests. At least 7. Default: `30`.
 
 ### `/runners`
 
-Explicit settings for modules that can run models, in order of preference. Routing automatically enrolls modules the daemon started and verified that declare a `routing/v1` runner slot. An entry here takes precedence for the same module. Automatically enrolled runners follow the listed runners, with no tool capabilities or requirement for a Vault credential. Routing does not give runners secrets; the Credential Vault decides which modules can read a login. Each entry has the fields below. Default: empty.
+Explicit settings for modules that can run models, in order of preference. Routing automatically enrolls modules the CortexKit service started and verified that declare a `routing/v1` runner slot. An entry here takes precedence for the same module. Automatically enrolled runners follow the listed runners, with no tool capabilities or requirement for a Vault credential. Routing does not give runners secrets; the Credential Vault decides which modules can read a login. Each entry has the fields below. Default: empty.
 
 ### `/runners/harness`
 
@@ -907,7 +907,7 @@ You can set a fleet-wide value for each of these routing settings:
 - Subscription cost multipliers, quota model pools, agents allowed to use reserved quota, and consumer scheduling priorities.
 - Overqualification rules, the demand exponent, the minimum best-effort adequacy, and the threshold for consecutive terminal failures.
 
-If a computer sets any part of one of these settings locally, its own value wins for that whole setting. The daemon does not mix in any part of the fleet value. Remove the local setting to use the fleet value again.
+If a computer sets any part of one of these settings locally, its own value wins for that whole setting. The CortexKit service does not mix in any part of the fleet value. Remove the local setting to use the fleet value again.
 
 ## Commands
 
@@ -924,7 +924,7 @@ Routing adds no commands to `ck`. Its program, `ck-striatum`, is in CortexKit's 
 
 `ck doctor` checks routing's settings file and whether `store.db` or `history.db` was upgraded by a newer routing build; `ck upgrade` installs the newest release in that case. Run `ck-striatum --check-config` to see why a settings file was rejected. `ck doctor --full` also checks both databases for damage; use Backup & Restore in the Alfonso Desktop app to recover a damaged file.
 
-The version and integrity checks need routing stopped. If either database is in use, `ck doctor` reports which one it skipped. Checks are read-only and offer no automatic fixes. Routing writes logs to stderr, which the daemon captures in `run/logs/striatum.stderr.log`; `ck doctor` reads that file for routing's log lines.
+The version and integrity checks need routing stopped. If either database is in use, `ck doctor` reports which one it skipped. Checks are read-only and offer no automatic fixes. Routing writes logs to stderr, which the CortexKit service captures in `run/logs/striatum.stderr.log`; `ck doctor` reads that file for routing's log lines.
 
 ### Live health
 
@@ -949,6 +949,6 @@ The health details also show whether the Model Catalog has been reached, how man
 - **A new model is never chosen automatically.** Routing chooses a model automatically only once it has a quality score from the Model Catalog or from `/models/elo`. Models the catalog marks as deprecated are refused.
 - **A model or provider is skipped for a while.** After `/consecutive_terminal_failure_threshold` failed sends in a row, routing avoids the route for ten minutes, doubling up to one hour. A successful run resets the count.
 - **A conversation stays on a nearly full account.** This is intended: routing moves a conversation only when the provider refuses the account for a limit, to keep its prompt cache. Use `/accounts/floors` or `/accounts/soft_quota_remaining_percent` to steer new conversations away from accounts earlier.
-- **A workspace or project settings file has no effect.** Those files may set only `/consumers/runners`, `/consumers/service_tier` and `/consumers/service_tiers`. If one sets anything else, the CortexKit daemon refuses the whole file for that project; `ck config status` shows the refusal.
-- **Your settings file is rejected.** Run `ck config status`: the CortexKit daemon names the setting at fault.
+- **A workspace or project settings file has no effect.** Those files may set only `/consumers/runners`, `/consumers/service_tier` and `/consumers/service_tiers`. If one sets anything else, the CortexKit service refuses the whole file for that project; `ck config status` shows the refusal.
+- **Your settings file is rejected.** Run `ck config status`: the CortexKit service names the setting at fault.
 - **More detail in the logs.** Routing writes warnings and errors to its error output. Set `STRIATUM_LOG` (or `RUST_LOG`) to a level such as `info` or `debug` for more.

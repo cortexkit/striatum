@@ -1083,11 +1083,29 @@ pub(crate) const DISPLAY_NAME: &str = "AI Model Routing";
 /// phone-only.
 /// Connected Devices owns this entry's shape; the daemon only checks its size.
 fn phone_declarations() -> subc_protocol::provider_declarations::ProviderDeclarations {
+    // The title and description are what the person reads on the page that
+    // switches off what a paired device may do.
     let operations = [
-        json!({ "surface": "management", "name": ROUTE_HEAD_CHOICES_OP, "audience": ["app", "phone"] }),
-        json!({ "surface": "management", "name": ROUTE_ACCOUNT_CHOICES_OP, "audience": ["app"] }),
-        json!({ "surface": "management", "name": ROUTE_SELECT_OP, "audience": ["phone"] }),
-        json!({ "surface": "management", "name": cortexkit_role_routing::ops::ROUTE_SELECT_ENGINE, "audience": ["phone"] }),
+        json!({
+            "surface": "management", "name": ROUTE_HEAD_CHOICES_OP, "audience": ["app", "phone"],
+            "title": "See which models a chat can use",
+            "description": "The models on this computer that a chat can use, and how each one is paid.",
+        }),
+        json!({
+            "surface": "management", "name": ROUTE_ACCOUNT_CHOICES_OP, "audience": ["app"],
+            "title": "See your accounts for each AI service",
+            "description": "The accounts that models can run on, by name and plan. Never a key or a password.",
+        }),
+        json!({
+            "surface": "management", "name": ROUTE_SELECT_OP, "audience": ["phone"],
+            "title": "Pick a model for a job",
+            "description": "Picks the model and the account, by your settings, the difficulty and the price.",
+        }),
+        json!({
+            "surface": "management", "name": cortexkit_role_routing::ops::ROUTE_SELECT_ENGINE, "audience": ["phone"],
+            "title": "Pick a service for voice",
+            "description": "Picks the service that writes down what you say or speaks a text.",
+        }),
     ];
     let mut entry = serde_json::Map::new();
     entry.insert("version".to_owned(), json!(1));
@@ -1161,6 +1179,9 @@ pub(crate) fn manifest(module_id: &str) -> ModuleManifest {
                 subc_protocol::scope::WORKER_RUNS_CAPABILITY.to_string(),
                 subc_protocol::scope::AGENT_RUN_SCOPES_CAPABILITY.to_string(),
                 "doctor/v1".to_string(),
+                // The desktop app shows its routing page only where this is
+                // announced, and the plain settings list otherwise.
+                "route-settings-page/v1".to_string(),
             ],
             requires: Vec::new(),
             must_never_reach: Vec::new(),

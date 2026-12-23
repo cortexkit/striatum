@@ -371,10 +371,25 @@ fn manifest_declares_the_phone_operations_connected_devices_supplied() {
             serde_json::json!({"surface":"management","name":ROUTE_ACCOUNT_CHOICES_OP,"audience":["app"]}),
         );
     let manifest = serde_json::to_value(manifest(DEFAULT_MODULE_ID)).unwrap();
-    assert_eq!(
-        manifest["provider_declarations"],
-        supplied["provider_declarations"]
-    );
+    // The person reads a title and a description for each operation; the
+    // permissions themselves are the supplied ones.
+    let mut permissions = manifest["provider_declarations"].clone();
+    for operation in permissions["callosum"]["phone_operations"]
+        .as_array_mut()
+        .unwrap()
+    {
+        for (text, limit) in [("title", 60), ("description", 120)] {
+            let shown = operation.as_object_mut().unwrap().remove(text);
+            assert!(
+                shown
+                    .as_ref()
+                    .and_then(|text| text.as_str())
+                    .is_some_and(|text| { !text.is_empty() && text.chars().count() <= limit }),
+                "{text} of {operation}"
+            );
+        }
+    }
+    assert_eq!(permissions, supplied["provider_declarations"]);
     assert_eq!(
         manifest["hosts_third_party_code"],
         supplied["hosts_third_party_code"]
