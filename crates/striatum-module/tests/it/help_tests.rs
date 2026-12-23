@@ -152,11 +152,10 @@ fn manifest_prints_the_registered_manifest_object() {
     let manifest: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(manifest["module_id"], "striatum");
     assert_eq!(manifest["module_name"], "Striatum");
-    assert!(manifest["capabilities"]["provides"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .any(|id| id == "doctor/v1"));
+    let provides = manifest["capabilities"]["provides"].as_array().unwrap();
+    for announced in ["doctor/v1", "route-settings-page/v1"] {
+        assert!(provides.iter().any(|id| id == announced), "{announced}");
+    }
     // The same object HELLO registers: `--print-manifest` wraps it in a
     // `manifest` member, `--manifest` prints it bare.
     let wrapped = run(&["--print-manifest"]);

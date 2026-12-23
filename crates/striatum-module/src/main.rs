@@ -1179,6 +1179,9 @@ pub(crate) fn manifest(module_id: &str) -> ModuleManifest {
                 subc_protocol::scope::WORKER_RUNS_CAPABILITY.to_string(),
                 subc_protocol::scope::AGENT_RUN_SCOPES_CAPABILITY.to_string(),
                 "doctor/v1".to_string(),
+                // The desktop app shows its routing page only where this is
+                // announced, and the plain settings list otherwise.
+                "route-settings-page/v1".to_string(),
             ],
             requires: Vec::new(),
             must_never_reach: Vec::new(),
