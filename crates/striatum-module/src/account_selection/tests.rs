@@ -483,6 +483,67 @@ fn affinity_retention_grace_still_suppresses_import_preference() {
     assert!(decision["explanation"]["import"].is_null());
 }
 
+/// With the shortest history window, an idle conversation's affinity and its
+/// newest admission reach their limits almost together. The affinity has to
+/// lapse first: a request on a live conversation still asks whether its pin
+/// has served.
+#[test]
+fn the_newest_admission_outlives_its_affinity_with_the_shortest_window() {
+    let rig = fixture("newest-admission-window");
+    result(rig.call(
+        &rig.ctx(true, NOW),
+        ACCOUNT_FOR_OP,
+        BROCA,
+        admit_params("newest", "idle-conversation", "broca"),
+    ));
+    result(rig.call(
+        &rig.ctx(true, NOW),
+        ACCOUNT_OBSERVE_OP,
+        BROCA,
+        json!({"event_id":"started","caller":{"runner":"broca"},"kind":"admission_started",
+                "admission_id":"newest","run_id":"run-newest"}),
+    ));
+    let (windows, _) =
+        crate::retention::retention_windows_from_value(Some(&json!({"account_selection_days": 0})));
+    let pass = |now| {
+        crate::retention::run_retention_pass(
+            rig.store(),
+            &windows,
+            now,
+            &crate::retention::PassBudget {
+                pause: std::time::Duration::ZERO,
+                ..Default::default()
+            },
+        )
+        .account_admissions
+    };
+    let read = || {
+        rig.store()
+            .account_transaction(|tx| {
+                let salt = tx.existing_salt()?.unwrap();
+                let hash = conversation_hash(&salt, BROCA, "idle-conversation");
+                let affinity = tx.affinity(BROCA, &hash, "anthropic")?.unwrap();
+                let started = tx.pin_has_started(&affinity)?;
+                Ok((affinity, tx.admission(BROCA, "newest")?, started))
+            })
+            .unwrap()
+    };
+    let (affinity, admission, _) = read();
+    let lease_end = admission.unwrap().lease_valid_until;
+    assert_eq!(pass(affinity.expires_at), 0);
+    let (_, admission, started) = read();
+    assert!(admission.is_some() && started);
+
+    let window = windows.account_selection_days as i64 * 24 * 60 * 60_000;
+    assert!(lease_end + window > affinity.expires_at);
+    assert_eq!(pass(lease_end + window), 0);
+    assert_eq!(pass(lease_end + window + 1), 1);
+    assert!(
+        read().1.is_none(),
+        "the lapsed affinity keeps its grace hour"
+    );
+}
+
 fn result(reply: OpReply) -> Value {
     match reply {
         OpReply::Result(value) => value,

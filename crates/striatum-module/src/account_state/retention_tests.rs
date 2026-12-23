@@ -314,3 +314,181 @@ fn retention_prunes_offer_chains_last_first_without_changing_a_later_hold() {
         counts(&store, &owner, NOW, [1, 0, 0]);
     }
 }
+
+/// One conversation that never ends: a live affinity on one pin, and an
+/// admission in each state an agent's chat leaves behind, at several ages.
+#[test]
+fn a_pass_deletes_the_old_admissions_of_a_conversation_still_in_use() {
+    let (_scratch, store, owner) = fixture("retention-permanent-conversation");
+    let _clock = crate::InjectedClock::set(NOW as u64);
+    let decision = |id: String, created_at| striatum_store::AccountDecisionRecord {
+        decision_id: id,
+        mode: striatum_store::DECISION_MODE_SERVE.into(),
+        trigger: "request".into(),
+        principal: "p".into(),
+        admission_id: None,
+        request_mode: Some("admit".into()),
+        provider: "provider".into(),
+        model: "m1".into(),
+        family: "m1".into(),
+        outcome: "admit".into(),
+        code: "cold_scored".into(),
+        account_id: None,
+        credential_id: None,
+        policy_version: 2,
+        decision_json: "{}".into(),
+        context_json: None,
+        created_at,
+    };
+    let mut rows = Vec::new();
+    for days in [90, 60, 31, 20, 2] {
+        for state in ["finished", "released", "started", "expired"] {
+            let at = NOW - days * DAY;
+            let mut row = row(&format!("{state}-{days}"), at);
+            row.state = state.into();
+            if matches!(state, "finished" | "started") {
+                row.run_id = Some(row.admission_id.clone());
+                row.started_at = Some(at);
+                row.last_observed_at = Some(at);
+            }
+            row.finished_at = (state == "finished").then_some(at);
+            row.released_at = (state == "released").then_some(at);
+            rows.push(row);
+        }
+    }
+    let mut running = row("running", NOW - 40 * DAY);
+    running.state = "started".into();
+    running.run_id = Some("running".into());
+    running.started_at = Some(NOW - 40 * DAY);
+    running.last_observed_at = Some(NOW - MINUTE);
+    rows.push(running);
+    for row in &mut rows {
+        row.conversation_hash = "permanent".into();
+        row.pin_id = "pin-permanent".into();
+    }
+    let first = rows[0].clone();
+    let pin = AccountPinRow {
+        pin_id: first.pin_id.clone(),
+        principal: first.principal.clone(),
+        conversation_hash: first.conversation_hash.clone(),
+        provider: first.provider.clone(),
+        pin_generation: 1,
+        affinity_model: first.model.clone(),
+        account_id: first.account_id.clone(),
+        credential_id: first.credential_id.clone(),
+        pin_mode: "conversation_lease".into(),
+        previous_pin_id: None,
+        decision_id: "decision-pin".into(),
+        created_at: first.committed_at,
+    };
+    let affinity = AccountAffinityRow {
+        principal: first.principal.clone(),
+        conversation_hash: first.conversation_hash.clone(),
+        provider: first.provider.clone(),
+        affinity_model: first.model.clone(),
+        pin_id: first.pin_id.clone(),
+        pin_generation: 1,
+        account_id: first.account_id.clone(),
+        credential_id: first.credential_id.clone(),
+        credential_binding_revision: 1,
+        policy_version: 2,
+        initial_demand_bytes: 1,
+        created_at: first.committed_at,
+        last_used_at: NOW - 2 * DAY,
+        expires_at: NOW + 5 * DAY,
+        lease_valid_until: Some(NOW - 2 * DAY),
+    };
+    run(&store, NOW, move |tx| {
+        tx.insert_pin(&pin)?;
+        tx.insert_decision(&decision("decision-pin".into(), pin.created_at))?;
+        tx.put_affinity(&affinity, None)?;
+        for row in &rows {
+            tx.insert_decision(&decision(row.decision_id.clone(), row.committed_at))?;
+            tx.insert_admission(row)?;
+        }
+        Ok(())
+    })
+    .unwrap();
+    assert_fresh_load_for_test(&store, NOW, "before the pass");
+
+    let pass = || {
+        crate::retention::run_retention_pass(
+            &store,
+            &crate::retention::RetentionWindows::default(),
+            NOW,
+            &crate::retention::PassBudget {
+                pause: std::time::Duration::ZERO,
+                ..Default::default()
+            },
+        )
+    };
+    let report = pass();
+    assert_eq!(report.account_admissions, 12);
+    assert_eq!(report.account_decisions, 12, "gone in the same pass");
+    assert_eq!((report.account_affinities, report.account_pins), (0, 0));
+
+    let mut kept = vec!["running".to_owned()];
+    for state in ["finished", "released", "started", "expired"] {
+        for days in [90, 60, 31] {
+            assert!(
+                !exists(&store, &format!("{state}-{days}")),
+                "{state}-{days}"
+            );
+        }
+        kept.extend([20, 2].map(|days| format!("{state}-{days}")));
+    }
+    for id in &kept {
+        assert!(exists(&store, id), "{id}");
+    }
+    let mut decisions: Vec<_> = store
+        .account_decisions(striatum_store::DECISION_MODE_SERVE, 100)
+        .unwrap()
+        .into_iter()
+        .map(|row| row.decision_id)
+        .collect();
+    decisions.sort();
+    // The live pin still names the decision that made it, however old.
+    let mut wanted = vec!["decision-pin".to_owned()];
+    wanted.extend(kept.iter().map(|id| format!("decision-{id}")));
+    wanted.sort();
+    assert_eq!(decisions, wanted);
+
+    let state = owner.published_snapshot().unwrap();
+    let mut open: Vec<_> = state
+        .admissions
+        .open
+        .iter()
+        .map(|((_, id), _)| id.as_str())
+        .collect();
+    open.sort();
+    assert_eq!(
+        open,
+        [
+            "expired-2",
+            "expired-20",
+            "running",
+            "started-2",
+            "started-20"
+        ]
+    );
+    assert_eq!(
+        state.admissions.demand("provider", "a", None).len(),
+        7,
+        "every kept admission but the two released ones"
+    );
+    assert_eq!(
+        state
+            .admissions
+            .pin_started
+            .iter()
+            .map(|(_, count)| *count)
+            .sum::<u64>(),
+        5,
+        "the finished, started and running rows left on the current pin"
+    );
+    counts(&store, &owner, NOW, [1, 0, 0]);
+    assert_fresh_load_for_test(&store, NOW, "after the pass");
+
+    let again = pass();
+    assert_eq!((again.account_admissions, again.account_decisions), (0, 0));
+}

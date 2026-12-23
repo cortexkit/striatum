@@ -6,7 +6,10 @@
 //!   its `account_pin` generations, `account_hold`, and serve
 //!   `account_decision` rows): admissions are read back for a duplicate
 //!   request, a runner's report and pending demand, all within minutes of the
-//!   commit; affinity is live for seven idle days, followed by a one-hour
+//!   commit, and for a fork until an hour after the parent's own pin lapsed.
+//!   So an old admission goes even while its conversation is in use: some
+//!   conversations never end, and would keep every admission they ever made.
+//!   Affinity is live for seven idle days, followed by a one-hour
 //!   grace period and any remaining lease; holds lapse within minutes.
 //!   Affinity and its pins go after that grace once no admission or hold
 //!   references them. Other history uses the `account_selection_days` window
@@ -241,6 +244,7 @@ const WINDOW_KEYS: [WindowKey; 6] = [
     WindowKey {
         // A frozen run can report its finish days after its admission, and a
         // conversation stays pinned for seven idle days; a week is the floor.
+        // It also keeps the newest admission of every live conversation.
         key: "account_selection_days",
         minimum: 7,
         field: |w| &mut w.account_selection_days,
