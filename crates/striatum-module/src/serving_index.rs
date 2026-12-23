@@ -65,6 +65,38 @@ mod tests {
     }
 
     #[test]
+    fn at_most_two_indexes_are_kept_for_one_configuration() {
+        let _clock = crate::InjectedClock::set(bench::FIXTURE_NOW);
+        let fixture = bench::representative_fixture(bench::FixtureCounts {
+            subscription_rules: 1,
+            exclusion_rules: 1,
+            runner_route_rules: 0,
+            catalog_facts: 3,
+            listed_credentials: 2,
+        });
+        let config = fixture.operator_config();
+        let mut credentials = fixture.credentials().lock().unwrap().snapshot();
+        let facts = fixture.store().get_facts_with_generation().unwrap();
+        let mut newest = Vec::new();
+        for round in 0..4 {
+            credentials
+                .wire_apis
+                .insert(format!("provider/model-{round}"), "family".into());
+            newest.push(ServingIndex::get(&config, &credentials, &facts));
+        }
+        let kept: Vec<_> = cache()
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|index| Arc::ptr_eq(&index.config, &config))
+            .cloned()
+            .collect();
+        assert_eq!(kept.len(), 2);
+        assert!(Arc::ptr_eq(&kept[0], &newest[3]));
+        assert!(Arc::ptr_eq(&kept[1], &newest[2]));
+    }
+
+    #[test]
     fn reader_catalog_commit_between_key_and_facts_cannot_poison_serving_index() {
         let _clock = crate::InjectedClock::set(bench::FIXTURE_NOW);
         let fixture = bench::representative_fixture(bench::FixtureCounts {
@@ -210,6 +242,13 @@ impl ServingIndex {
             runner_catalog,
         });
         cache.push_front(Arc::clone(&index));
+        // Every token refresh publishes new credentials. Only requests already
+        // running can still ask for the index before, never an older one.
+        let mut same_config = 0;
+        cache.retain(|kept| {
+            same_config += usize::from(Arc::ptr_eq(&kept.config, config));
+            !Arc::ptr_eq(&kept.config, config) || same_config <= 2
+        });
         // Keep config identities alive while cached, preventing address reuse.
         cache.truncate(8);
         index
