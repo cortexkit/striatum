@@ -692,7 +692,7 @@ pub(crate) fn continue_account_with_call(
                 let wanted = !bound || head
                     || params.call.as_ref().is_some_and(|call| call.declares_wanted_work(&classes.config));
                 let asker = saved_reset::Asker {
-                    owner: &request.admission_id,
+                    owner: Some(&request.admission_id),
                     // Each switch copies the selection with its explanation.
                     may_ask: wanted && (!bound || head || saved_reset::model_was_pinned(
                         tx.selection_explanation(&request.previous_decision_id)?.as_deref(),

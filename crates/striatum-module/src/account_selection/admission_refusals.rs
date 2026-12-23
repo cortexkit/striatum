@@ -269,6 +269,7 @@ pub(super) fn prepare_service_tier(
             &registry,
             class == striatum_core::accounts::AllowedAccountClass::PricedPerTokenOnly,
             None,
+            false,
         );
         let allowed =
             classes.service_tier_accounts(&normalize(&parsed.provider), &normalize(&parsed.model));

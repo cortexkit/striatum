@@ -3,6 +3,19 @@
 use super::*;
 use std::sync::{Arc, Mutex};
 
+/// Whether the consumer declares work that somebody waits for, or a person
+/// said so in the settings. Work that nobody declared counts as background.
+pub(crate) fn is_wanted_work(
+    config: &std::sync::Arc<crate::config_overrides::LiveConfig>,
+    consumer: &str,
+) -> bool {
+    use cortexkit_role_routing::declarations::ConsumerPriority;
+    matches!(
+        crate::routing_v1::consumers::effective(config).declared_priority(consumer),
+        Some(ConsumerPriority::Interactive | ConsumerPriority::Blocking | ConsumerPriority::Worker)
+    )
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct AccountCall {
     surface: &'static str,
@@ -251,17 +264,9 @@ impl AccountCall {
         &self,
         config: &std::sync::Arc<crate::config_overrides::LiveConfig>,
     ) -> bool {
-        use cortexkit_role_routing::declarations::ConsumerPriority;
-        self.consumer.as_deref().is_some_and(|consumer| {
-            matches!(
-                crate::routing_v1::consumers::effective(config).declared_priority(consumer),
-                Some(
-                    ConsumerPriority::Interactive
-                        | ConsumerPriority::Blocking
-                        | ConsumerPriority::Worker
-                )
-            )
-        })
+        self.consumer
+            .as_deref()
+            .is_some_and(|consumer| is_wanted_work(config, consumer))
     }
 
     fn pressure(&self, ctx: &CommandContext, model: &str, accounts: Vec<Value>) -> Value {

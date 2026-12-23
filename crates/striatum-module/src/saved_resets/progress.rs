@@ -286,11 +286,12 @@ impl Progress {
     /// After "an account has room": send the request `owner` to one of the
     /// accounts that only their reading closes, or let it wait for another
     /// request that is on its way to one. An account gets the next request only
-    /// when the last one had the time to be refused.
+    /// when the last one had the time to be refused. Without an owner nothing is
+    /// taken: a selection only asks whether its request could go.
     pub(super) fn let_through(
         &mut self,
         candidate: &Candidate,
-        owner: &str,
+        owner: Option<&str>,
         now_ms: i64,
     ) -> Option<Help> {
         let Some(Phase::Resting {
@@ -310,12 +311,16 @@ impl Progress {
                 continue;
             }
             match room.let_through.get(account) {
-                Some((other, at)) if other != owner && now_ms.saturating_sub(*at) < WAIT_MS => {
+                Some((other, at))
+                    if Some(other.as_str()) != owner && now_ms.saturating_sub(*at) < WAIT_MS =>
+                {
                     waiting = true;
                 }
                 _ => {
-                    room.let_through
-                        .insert(account.clone(), (owner.to_owned(), now_ms));
+                    if let Some(owner) = owner {
+                        room.let_through
+                            .insert(account.clone(), (owner.to_owned(), now_ms));
+                    }
                     return Some(Help::LetThrough(account.clone()));
                 }
             }

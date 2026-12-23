@@ -1,5 +1,6 @@
-//! A request waits for a saved reset instead of ending: `route.account_for` in
-//! its modes and in the middle of a run, through the real handlers.
+//! A request waits for a saved reset instead of ending: `route.select`,
+//! `route.account_for` in its modes and in the middle of a run, through the
+//! real handlers.
 
 use super::*;
 use crate::saved_resets::Asked;
@@ -8,6 +9,7 @@ mod forbidden_tests;
 mod limit_tests;
 mod run_tests;
 mod samples_tests;
+mod select_tests;
 
 const NOW: u64 = 1_798_000_000_000;
 const MINUTE: u64 = 60_000;
@@ -17,9 +19,22 @@ const PROVIDER: &str = "anthropic";
 const MODEL: &str = "claude-haiku-5-5";
 const FIRST: &str = "first";
 const SECOND: &str = "second";
+/// An account of the other provider that gives saved resets.
+const THIRD: &str = "third";
+const OTHER_PROVIDER: &str = "openai";
+const OTHER_MODEL: &str = "gpt-5-9-mini";
+
+/// The provider in Usage Limits' name and in routing's, and its model.
+fn home(account: &str) -> (&'static str, &'static str, &'static str) {
+    if account == THIRD {
+        ("codex", OTHER_PROVIDER, OTHER_MODEL)
+    } else {
+        ("claude", PROVIDER, MODEL)
+    }
+}
 
 fn credential(account: &str) -> String {
-    format!("oauth:anthropic:{account}")
+    format!("oauth:{}:{account}", home(account).1)
 }
 
 /// One reading of an account; `saved` is its number of saved resets.
@@ -57,7 +72,8 @@ impl Reading {
             window
         };
         let mut entry = json!({
-            "provider":"claude", "apiProvider":PROVIDER, "account":self.account,
+            "provider":home(self.account).0, "apiProvider":home(self.account).1,
+            "account":self.account,
             "credentialRef":credential(self.account), "source":"vault",
             "fetchedAt":account_selection::rfc3339(self.at as i64),
             "savedResets":{"availableCount":self.saved}, "spend":self.spend,
@@ -92,6 +108,11 @@ impl Rig {
     /// Accounts with 20 % of the week used, on a provider whose saved resets
     /// are used when work would stop.
     async fn new(accounts: &[&'static str]) -> Self {
+        Self::with_models(accounts, |_| ()).await
+    }
+
+    /// The same beside other models. The provider of [`THIRD`] has its own.
+    async fn with_models(accounts: &[&'static str], change: impl FnOnce(&mut Catalog)) -> Self {
         let subject = KitSubject {
             observe_blocks: Mutex::new(false),
             media: Mutex::new(Default::default()),
@@ -107,7 +128,19 @@ impl Rig {
             .runners
             .retain(|runner| runner.module == fixture::RUNNER_ONE);
         catalog.runners[0].module = "broca".into();
-        catalog.runners[0].route_keys = vec![catalog.models[0].route_key()];
+        if accounts.contains(&THIRD) {
+            let mut other = catalog.models[0].clone();
+            other.provider = OTHER_PROVIDER.into();
+            other.model = OTHER_MODEL.into();
+            other.family = Some("gpt".into());
+            catalog.models.push(other);
+        }
+        change(&mut catalog);
+        catalog.runners[0].route_keys = catalog
+            .models
+            .iter()
+            .map(|model| model.route_key())
+            .collect();
         let template = catalog
             .accounts
             .iter()
@@ -118,8 +151,8 @@ impl Rig {
             .iter()
             .map(|account| {
                 let mut row = template.clone();
-                row.provider = PROVIDER.into();
-                row.serves = vec![PROVIDER.into()];
+                row.provider = home(account).1.into();
+                row.serves = vec![home(account).1.into()];
                 row.account_id = (*account).into();
                 row.credential_id = credential(account);
                 row
@@ -152,13 +185,13 @@ impl Rig {
     }
 
     fn switch(&self, value: &str) {
-        resets().observe_usage(&json!({"savedResetUse":{"claude":value}}));
+        resets().observe_usage(&json!({"savedResetUse":{"claude":value, "codex":value}}));
     }
 
     fn read(&self, reading: Reading) {
         account_quota::apply_provider_reply(
             &mut crate::ACCOUNT_QUOTA.get().unwrap().lock().unwrap(),
-            "claude",
+            home(reading.account).0,
             &serde_json::to_vec(&json!({"result":[reading.entry()]})).unwrap(),
             reading.at as i64,
         )
@@ -170,6 +203,13 @@ impl Rig {
             "candidates":{"view_digest":"runner-vault", "accounts":self.accounts.iter()
                 .map(|account| json!({"account_id":account,"credential_id":credential(account)}))
                 .collect::<Vec<_>>()}})
+    }
+
+    fn request_on(&self, account: &str, id: &str) -> Value {
+        let mut request = self.request(id);
+        request["provider"] = json!(home(account).1);
+        request["model"] = json!(home(account).2);
+        request
     }
 
     async fn ask(&self, request: &Value) -> (FrameType, Value) {
@@ -206,7 +246,7 @@ impl Rig {
     /// The provider refuses a request on `account` for `window`.
     async fn use_up(&self, account: &'static str, window: &str) {
         let id = format!("used-up-{account}-{window}");
-        let mut request = self.request(&id);
+        let mut request = self.request_on(account, &id);
         request["candidates"] = json!({"view_digest":id,
             "accounts":[{"account_id":account,"credential_id":credential(account)}]});
         given(&self.ask(&request).await, account);
@@ -217,7 +257,7 @@ impl Rig {
     /// The same with a reading that shows the limit already.
     async fn use_up_as_read(&self, account: &'static str) {
         let id = format!("used-up-{account}");
-        let mut request = self.request(&id);
+        let mut request = self.request_on(account, &id);
         request["candidates"] = json!({"view_digest":id,
             "accounts":[{"account_id":account,"credential_id":credential(account)}]});
         given(&self.ask(&request).await, account);

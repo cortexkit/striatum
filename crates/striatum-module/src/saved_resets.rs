@@ -122,11 +122,16 @@ impl SavedResets {
             .any(|flag| flag.load(Ordering::Relaxed))
     }
 
-    /// The request `owner` would stop, and only limits of `candidates` are in
+    /// The request `owner` (`None` for a selection) would stop, and only limits of `candidates` are in
     /// the way. Returns what it does instead, or `None` when it gets its
     /// refusal. Asks at most one question, about the first candidate that
     /// neither waits already nor rests after an answer.
-    pub(crate) fn help(&self, candidates: &[Candidate], owner: &str, now_ms: i64) -> Option<Help> {
+    pub(crate) fn help(
+        &self,
+        candidates: &[Candidate],
+        owner: Option<&str>,
+        now_ms: i64,
+    ) -> Option<Help> {
         let asker = self.asker.get()?;
         let mut progress = self.progress();
         for candidate in candidates {

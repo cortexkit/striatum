@@ -22,6 +22,21 @@ pub(crate) struct Opened {
     place: Option<(String, String)>,
 }
 
+impl Opened {
+    /// The accounts opened although they stand at 100 %.
+    pub(crate) fn at_limit(&self) -> &BTreeSet<String> {
+        &self.at_limit
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.last_percent.is_empty() && self.at_limit.is_empty()
+    }
+
+    pub(crate) fn contains(&self, account: &str) -> bool {
+        self.last_percent.contains(account) || self.at_limit.contains(account)
+    }
+}
+
 #[derive(Debug)]
 pub(crate) enum Next {
     /// The refusal stands.
@@ -33,9 +48,11 @@ pub(crate) enum Next {
 }
 
 /// Who asks, and what it may cause.
-pub(super) struct Asker<'a> {
-    /// The same for every repetition of one request.
-    pub owner: &'a str,
+pub(crate) struct Asker<'a> {
+    /// The same for every repetition of one request. `None` for a selection:
+    /// it only looks whether a request could be let through, and the request
+    /// for an account that follows takes the place.
+    pub owner: Option<&'a str>,
     pub may_ask: bool,
     pub may_be_let_through: bool,
     /// The account whose limit the provider reported with this very request.
@@ -117,6 +134,64 @@ pub(crate) fn instead_of<T, E>(
     }
 }
 
+/// One route that a request could take, with the logins it may use there.
+/// Logins that waiting can't bring back are left out.
+pub(crate) struct Route<'a> {
+    model: String,
+    logins: Vec<Login<'a>>,
+}
+
+impl Route<'_> {
+    /// No login is left that a reset could open.
+    pub(crate) fn is_lost(&self) -> bool {
+        self.logins.is_empty()
+    }
+}
+
+/// The logins of one route. `size` is the class of the request's input, where
+/// it's known, and `just_refused` the account whose limit the provider reported
+/// with this very request.
+fn route<'a>(
+    classes: &'a ClassContext,
+    fact: &striatum_core::ModelFact,
+    priced: bool,
+    size: Option<u32>,
+    just_refused: Option<&str>,
+    usable: impl Fn(&ListedCredential) -> bool,
+) -> Route<'a> {
+    let policy = classes.config.allocator_policy(&fact.provider_id);
+    Route {
+        model: fact.model_id.clone(),
+        logins: classes
+            .class(fact, priced)
+            .rows
+            .into_iter()
+            .filter(|row| usable(row) && !cannot_come_back(classes, size, fact, row))
+            .map(|row| {
+                let refused = just_refused == Some(classes.account_id(row));
+                login(classes, fact, &policy, row, refused)
+            })
+            .collect(),
+    }
+}
+
+/// The same for a selection, which knows neither the size of the input nor a
+/// single account.
+pub(crate) fn route_for_selection<'a>(
+    classes: &'a ClassContext,
+    fact: &striatum_core::ModelFact,
+    priced: bool,
+) -> Route<'a> {
+    let key = format!("{}/{}", fact.provider_id, fact.model_id);
+    route(classes, fact, priced, None, None, |row| {
+        classes.tier_accounts.as_ref().is_none_or(|accounts| {
+            accounts
+                .get(&key)
+                .is_some_and(|logins| logins.contains(&row.id))
+        })
+    })
+}
+
 /// The request for `params` got no account. `usable` says which of the route's
 /// logins it may use, beside the restrictions that `params` itself names.
 pub(super) fn next(
@@ -126,122 +201,200 @@ pub(super) fn next(
     asker: &Asker<'_>,
     usable: impl Fn(&ListedCredential) -> bool,
 ) -> Next {
-    let resets = &classes.quota.saved_resets;
-    if let Some((provider, credential)) = &params.opened.place {
-        // Let through, and still no account: something else is in the way.
-        resets.not_sent(provider, credential, asker.owner);
+    let (provider, model) = (normalize(&params.provider), normalize(&params.model));
+    let Some(fact) = classes.fact_for(&provider, &model) else {
         return Next::Refuse;
+    };
+    let size = striatum_core::accounts::input_size_class(
+        params
+            .request_input_tokens
+            .unwrap_or_else(|| params.initial_input_bytes.div_ceil(4)),
+    );
+    let find = || {
+        vec![route(
+            classes,
+            fact,
+            priced,
+            Some(size),
+            asker.refused_account,
+            |row| {
+                tier_pair_matches(params, classes.account_id(row), &row.id)
+                    && params
+                        .bound_tier
+                        .as_ref()
+                        .is_none_or(|bound| bound.supports(&row.id))
+                    && usable(row)
+            },
+        )]
+    };
+    next_for(classes, find, &params.opened, asker)
+}
+
+/// The routes of one provider of saved resets that stand in a request's way.
+struct Group<'a> {
+    provider: &'a str,
+    routes: Vec<&'a Route<'a>>,
+    entries: BTreeMap<&'a str, &'a Value>,
+}
+
+impl<'a> Group<'a> {
+    fn logins(&self) -> impl Iterator<Item = &'a Login<'a>> + '_ {
+        self.routes.iter().flat_map(|route| &route.logins)
     }
-    if !resets.can_help() {
-        return Next::Refuse;
+
+    fn has_saved_reset(&self) -> bool {
+        self.entries.values().any(|entry| shows_saved_reset(entry))
     }
-    let (route_provider, model) = (normalize(&params.provider), normalize(&params.model));
-    let Some(fact) = classes.fact_for(&route_provider, &model) else {
-        return Next::Refuse;
-    };
-    let policy = classes.config.allocator_policy(&route_provider);
-    let rows = classes.class(fact, priced).rows;
-    let logins: Vec<_> = rows
-        .into_iter()
-        .filter(|row| {
-            tier_pair_matches(params, classes.account_id(row), &row.id)
-                && params
-                    .bound_tier
-                    .as_ref()
-                    .is_none_or(|bound| bound.supports(&row.id))
-                && usable(row)
-                && !cannot_come_back(classes, params, &route_provider, &model, row)
-        })
-        .map(|row| {
-            let refused = asker.refused_account == Some(classes.account_id(row));
-            login(classes, fact, &policy, row, refused)
-        })
-        .collect();
-    let reading = |account: &str| {
-        crate::credential_fences::latest_reading_for_account(&classes.quota, account)
-            .filter(|reading| resets.used_when_work_stops(&reading.provider))
-    };
-    let Some(provider) = logins
-        .iter()
-        .find_map(|login| Some(reading(login.account)?.provider.clone()))
-    else {
-        return Next::Refuse;
-    };
-    let entries: BTreeMap<&str, &Value> = logins
-        .iter()
-        .filter_map(|login| Some((login.account, &reading(login.account)?.entry)))
-        .collect();
-    let has_saved_reset = entries.values().any(|entry| shows_saved_reset(entry));
-    // At its limit such an account goes on and charges the bought credit.
-    let buys = |account: &str| {
-        entries
+
+    /// At its limit such an account goes on and charges the bought credit.
+    fn buys(&self, account: &str) -> bool {
+        self.entries
             .get(account)
             .is_some_and(|entry| open_credit(entry).is_some_and(|credit| credit.spendable))
-    };
-    let last_percent: BTreeSet<_> = logins
-        .iter()
-        .filter(|login| login.standing == Standing::LastPercent)
-        .map(|login| login.account)
-        .filter(|account| !buys(account))
-        .map(str::to_owned)
-        .collect();
-    if has_saved_reset
-        && !last_percent.is_empty()
-        && !last_percent.is_subset(&params.opened.last_percent)
+    }
+
+    fn candidate(&self, asker: &Asker<'_>) -> Candidate {
+        let mut credential_refs: Vec<String> = Vec::new();
+        let mut unconfirmed: Vec<String> = Vec::new();
+        let mut states = AccountStates::new();
+        let refused = |id: &str| {
+            self.logins()
+                .any(|login| login.row.id == id && login.refused)
+        };
+        for login in self.logins() {
+            let id = &login.row.id;
+            if asker.may_be_let_through
+                && login.at_limit_by_reading
+                && !refused(id)
+                && !self.buys(login.account)
+                && !unconfirmed.contains(id)
+            {
+                unconfirmed.push(id.clone());
+            }
+            if credential_refs.contains(id) {
+                continue;
+            }
+            credential_refs.push(id.clone());
+            let mut state = self
+                .entries
+                .get(login.account)
+                .map(|entry| used_percents(entry))
+                .unwrap_or_default();
+            state.insert("refused".into(), u64::from(refused(id)));
+            states.insert(id.clone(), state);
+        }
+        let windows: BTreeSet<_> = self
+            .routes
+            .iter()
+            .flat_map(|route| model_windows(self.entries.values().copied(), &route.model))
+            .collect();
+        Candidate {
+            question: Question {
+                provider: self.provider.to_owned(),
+                credential_refs,
+                model_window_ids: windows.into_iter().collect(),
+            },
+            has_saved_reset: self.has_saved_reset(),
+            may_ask: asker.may_ask,
+            unconfirmed,
+            states,
+        }
+    }
+}
+
+/// What a request does when it could take one of these routes, best first, and
+/// none has an account for it. `opened` is what its last evaluation opened.
+pub(crate) fn next_for<'a>(
+    classes: &'a ClassContext,
+    routes: impl FnOnce() -> Vec<Route<'a>>,
+    opened: &Opened,
+    asker: &Asker<'_>,
+) -> Next {
+    let resets = &classes.quota.saved_resets;
+    if let Some((provider, credential, owner)) = opened
+        .place
+        .as_ref()
+        .and_then(|(provider, credential)| Some((provider, credential, asker.owner?)))
     {
+        resets.not_sent(provider, credential, owner);
+    }
+    if !opened.at_limit.is_empty() || !resets.can_help() {
+        // Let through, and still no account: something else is in the way.
+        return Next::Refuse;
+    }
+    let routes = routes();
+    let mut groups: Vec<Group<'_>> = Vec::new();
+    for route in &routes {
+        let readings: Vec<_> = route
+            .logins
+            .iter()
+            .filter_map(|login| {
+                crate::credential_fences::latest_reading_for_account(&classes.quota, login.account)
+                    .filter(|reading| resets.used_when_work_stops(&reading.provider))
+                    .map(|reading| (login.account, reading))
+            })
+            .collect();
+        let Some((_, first)) = readings.first() else {
+            continue;
+        };
+        let at = groups
+            .iter()
+            .position(|group| group.provider == first.provider)
+            .unwrap_or_else(|| {
+                groups.push(Group {
+                    provider: &first.provider,
+                    routes: Vec::new(),
+                    entries: BTreeMap::new(),
+                });
+                groups.len() - 1
+            });
+        groups[at].routes.push(route);
+        groups[at].entries.extend(
+            readings
+                .iter()
+                .map(|(account, reading)| (*account, &reading.entry)),
+        );
+    }
+    let last_percent: BTreeSet<_> = groups
+        .iter()
+        .filter(|group| group.has_saved_reset())
+        .flat_map(|group| {
+            group
+                .logins()
+                .filter(|login| login.standing == Standing::LastPercent)
+                .filter(|login| !group.buys(login.account))
+                .map(|login| login.account.to_owned())
+        })
+        .collect();
+    if !last_percent.is_empty() && !last_percent.is_subset(&opened.last_percent) {
         return Next::Retry(Opened {
             last_percent,
             ..Opened::default()
         });
     }
-    if logins
+    if routes
         .iter()
+        .flat_map(|route| &route.logins)
         .any(|login| login.standing != Standing::AtLimit)
     {
         return Next::Refuse;
     }
-    let candidate = Candidate {
-        question: Question {
-            provider: provider.clone(),
-            credential_refs: logins.iter().map(|login| login.row.id.clone()).collect(),
-            model_window_ids: model_windows(entries.values().copied(), &model),
-        },
-        has_saved_reset,
-        may_ask: asker.may_ask,
-        unconfirmed: logins
-            .iter()
-            .filter(|login| {
-                asker.may_be_let_through
-                    && login.at_limit_by_reading
-                    && !login.refused
-                    && !buys(login.account)
-            })
-            .map(|login| login.row.id.clone())
-            .collect(),
-        states: logins
-            .iter()
-            .map(|login| {
-                let mut state = entries
-                    .get(login.account)
-                    .map(|entry| used_percents(entry))
-                    .unwrap_or_default();
-                state.insert("refused".into(), u64::from(login.refused));
-                (login.row.id.clone(), state)
-            })
-            .collect::<AccountStates>(),
-    };
-    match resets.help(&[candidate], asker.owner, classes.now_ms) {
+    let candidates: Vec<_> = groups.iter().map(|group| group.candidate(asker)).collect();
+    match resets.help(&candidates, asker.owner, classes.now_ms) {
         None => Next::Refuse,
         Some(Help::Wait(wait)) => Next::Wait(wait.retry_at_ms),
         Some(Help::LetThrough(credential)) => {
-            let account = logins
-                .iter()
-                .find(|login| login.row.id == credential)
-                .map(|login| login.account.to_owned());
+            let found = groups.iter().find_map(|group| {
+                let login = group.logins().find(|login| login.row.id == credential)?;
+                Some((group.provider.to_owned(), login.account.to_owned()))
+            });
+            let Some((provider, account)) = found else {
+                return Next::Refuse;
+            };
             Next::Retry(Opened {
                 last_percent: BTreeSet::new(),
-                at_limit: account.into_iter().collect(),
-                place: Some((provider, credential)),
+                at_limit: BTreeSet::from([account]),
+                place: asker.owner.map(|_| (provider, credential)),
             })
         }
     }
@@ -251,22 +404,17 @@ pub(super) fn next(
 /// refused, an empty credit, or an account that never serves this request.
 fn cannot_come_back(
     classes: &ClassContext,
-    params: &AccountForParams,
-    provider: &str,
-    model: &str,
+    size: Option<u32>,
+    fact: &striatum_core::ModelFact,
     row: &ListedCredential,
 ) -> bool {
+    let (provider, model) = (&fact.provider_id, &fact.model_id);
     let account = classes.account_id(row);
-    let size = striatum_core::accounts::input_size_class(
-        params
-            .request_input_tokens
-            .unwrap_or_else(|| params.initial_input_bytes.div_ceil(4)),
-    );
     let refused_for_good = || {
         classes
             .refusals
             .iter()
-            .any(|fence| fence.provider_id == provider && fence.credential_id == row.id)
+            .any(|fence| fence.provider_id == *provider && fence.credential_id == row.id)
             && !classes
                 .indexed_origins(provider, account, &row.id, model)
                 .any(|origin| {
@@ -279,15 +427,15 @@ fn cannot_come_back(
         || row.condition.is_some()
         || refused_for_good()
         || classes.eligibility.iter().any(|fact| {
-            fact.provider == provider
+            fact.provider == *provider
                 && fact.credential_id == row.id
-                && (fact.model.is_empty() || fact.model == model)
+                && (fact.model.is_empty() || fact.model == *model)
         })
         || classes.size_refusals.iter().any(|fact| {
-            fact.provider == provider
-                && fact.model == model
+            fact.provider == *provider
+                && fact.model == *model
                 && fact.credential_id == row.id
-                && fact.size_class == size
+                && Some(fact.size_class) == size
         })
 }
 
@@ -457,7 +605,7 @@ pub(crate) fn after_refusal(mut params: AccountForParams, ctx: &Ctx<'_>) -> Next
         &params,
         class == striatum_core::accounts::AllowedAccountClass::PricedPerTokenOnly,
         &Asker {
-            owner: &owner,
+            owner: Some(&owner),
             // A model that routing picked by itself isn't the only one that
             // could do the work: its caller selects again.
             may_ask: wanted && (!bound || head || params.model_pinned),

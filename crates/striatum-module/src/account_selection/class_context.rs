@@ -65,6 +65,8 @@ pub(crate) struct ClassContext {
     pub(super) selection_probes: Option<std::sync::Arc<probe_reservations::Selection>>,
     /// Only in an evaluation of several tasks.
     pub(super) shared_answers: Option<std::sync::Arc<shared_answers::SharedAnswers>>,
+    /// Accounts that a live selection uses beyond their readings.
+    pub(crate) opened: saved_reset::Opened,
 }
 
 pub(crate) enum ProbeBinding {
@@ -932,6 +934,7 @@ impl ClassContext {
                     registry,
                     priced,
                     None,
+                    false,
                 );
                 let eligible = self.service_tier_accounts(&fact.provider_id, &fact.model_id);
                 if !eligible.is_empty() {
@@ -998,6 +1001,7 @@ impl ClassContext {
         registry: &crate::routing_v1::runners::Registry,
         priced: bool,
         sticky_credential: Option<&str>,
+        keep_used_up: bool,
     ) -> Vec<Value> {
         let mut allowed = BTreeMap::new();
         let mut rejections = Vec::new();
@@ -1037,7 +1041,7 @@ impl ClassContext {
                         continue;
                     }
                     if sticky_credential.is_some_and(|id| id != row.id)
-                        || !self.usable_candidate(row, fact, true)
+                        || !(keep_used_up || self.usable_candidate(row, fact, true))
                     {
                         rejections.push(reject("account", Some(row)));
                         continue;
@@ -1541,6 +1545,7 @@ impl ClassContext {
             media_route: false,
             probe_scope,
             probe_owner: None,
+            opened: Default::default(),
             selection_probes: None,
             shared_answers,
         };
@@ -3674,9 +3679,14 @@ impl ClassContext {
         provider: &str,
         model: &str,
     ) -> striatum_core::accounts::AllocationContext {
-        self.shared_allocation(provider, model, || {
+        let mut context = self.shared_allocation(provider, model, || {
             self.find_allocation_context(provider, model)
-        })
+        });
+        if !self.opened.is_empty() {
+            context.last_percent.clone_from(&self.opened.last_percent);
+            context.at_limit.clone_from(&self.opened.at_limit);
+        }
+        context
     }
 
     fn find_allocation_context(
@@ -3730,6 +3740,19 @@ impl ClassContext {
             }
         }
         context
+    }
+
+    /// Whether one of these opened accounts serves the model.
+    pub(crate) fn serves_with(
+        &self,
+        fact: &striatum_core::ModelFact,
+        priced_per_token: bool,
+        opened: &saved_reset::Opened,
+    ) -> bool {
+        self.class(fact, priced_per_token)
+            .rows
+            .iter()
+            .any(|row| opened.contains(self.account_id(row)))
     }
 
     pub(super) fn restrict_size(

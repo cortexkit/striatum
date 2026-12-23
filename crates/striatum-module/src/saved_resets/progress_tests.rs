@@ -182,7 +182,7 @@ fn has_room() -> (Progress, Candidate) {
     both.states.extend(used("b", 100.0));
     both.unconfirmed = vec!["a".into(), "b".into()];
     let number = asked(&mut progress, &both, NOW);
-    assert_eq!(progress.let_through(&both, "first", NOW), None);
+    assert_eq!(progress.let_through(&both, Some("first"), NOW), None);
     let answer = Answer::None {
         reason: "account_has_room".into(),
         retry_after_ms: None,
@@ -196,16 +196,28 @@ fn has_room() -> (Progress, Candidate) {
 fn after_account_has_room_one_request_goes_to_each_account() {
     let (mut progress, both) = has_room();
     let at = NOW + 1_000;
-    assert_eq!(progress.let_through(&both, "first", at), let_through("a"));
-    assert_eq!(progress.let_through(&both, "first", at), let_through("a"));
-    assert_eq!(progress.let_through(&both, "second", at), let_through("b"));
+    assert_eq!(
+        progress.let_through(&both, Some("first"), at),
+        let_through("a")
+    );
+    assert_eq!(
+        progress.let_through(&both, Some("first"), at),
+        let_through("a")
+    );
+    assert_eq!(
+        progress.let_through(&both, Some("second"), at),
+        let_through("b")
+    );
     // The others wait for what happens to these two, until the question's end.
-    assert_eq!(progress.let_through(&both, "third", at), wait_at(at));
-    assert_eq!(progress.let_through(&both, "third", NOW + WAIT_MS), None);
+    assert_eq!(progress.let_through(&both, Some("third"), at), wait_at(at));
+    assert_eq!(
+        progress.let_through(&both, Some("third"), NOW + WAIT_MS),
+        None
+    );
     // Nobody refused the first one, so the account takes another.
     let later = at + WAIT_MS;
     assert_eq!(
-        progress.let_through(&both, "third", later),
+        progress.let_through(&both, Some("third"), later),
         let_through("a")
     );
 }
@@ -214,7 +226,10 @@ fn after_account_has_room_one_request_goes_to_each_account() {
 fn a_refused_account_gets_no_other_request_and_the_next_question_is_asked() {
     let (mut progress, mut both) = has_room();
     let at = NOW + 1_000;
-    assert_eq!(progress.let_through(&both, "first", at), let_through("a"));
+    assert_eq!(
+        progress.let_through(&both, Some("first"), at),
+        let_through("a")
+    );
     both.unconfirmed = vec!["b".into()];
     both.states
         .get_mut("a")
@@ -226,10 +241,13 @@ fn a_refused_account_gets_no_other_request_and_the_next_question_is_asked() {
         ..both.clone()
     };
     refuses(&mut progress, &picked, at);
-    assert_eq!(progress.let_through(&picked, "other", at), let_through("b"));
+    assert_eq!(
+        progress.let_through(&picked, Some("other"), at),
+        let_through("b")
+    );
     // The refusal is the confirmed limit that the next question needs.
     asked(&mut progress, &both, at + 1);
-    assert_eq!(progress.let_through(&both, "other", at + 1), None);
+    assert_eq!(progress.let_through(&both, Some("other"), at + 1), None);
 }
 
 #[test]
@@ -237,11 +255,17 @@ fn a_request_that_got_no_account_leaves_the_place_to_another() {
     let (mut progress, mut both) = has_room();
     both.unconfirmed = vec!["a".into()];
     let at = NOW + 1_000;
-    assert_eq!(progress.let_through(&both, "first", at), let_through("a"));
+    assert_eq!(
+        progress.let_through(&both, Some("first"), at),
+        let_through("a")
+    );
     progress.not_sent("codex", "a", "somebody else");
-    assert_eq!(progress.let_through(&both, "second", at), wait_at(at));
+    assert_eq!(progress.let_through(&both, Some("second"), at), wait_at(at));
     progress.not_sent("codex", "a", "first");
-    assert_eq!(progress.let_through(&both, "second", at), let_through("a"));
+    assert_eq!(
+        progress.let_through(&both, Some("second"), at),
+        let_through("a")
+    );
 }
 
 #[test]
@@ -257,7 +281,7 @@ fn only_account_has_room_lets_a_request_through() {
         };
         progress.answered("codex", number, &answer, NOW);
         refuses(&mut progress, &candidate, NOW);
-        assert_eq!(progress.let_through(&candidate, "first", NOW), None);
+        assert_eq!(progress.let_through(&candidate, Some("first"), NOW), None);
     }
 }
 
@@ -285,17 +309,17 @@ fn two_providers_are_asked_in_a_row_the_second_only_after_a_no() {
         candidate("codex", "chatgpt:openai:example-a"),
         candidate("claude", "oauth:anthropic:example-a"),
     ];
-    assert!(resets.help(&order, "request", NOW).is_some());
+    assert!(resets.help(&order, Some("request"), NOW).is_some());
     let first = questions.try_recv().unwrap();
     assert_eq!(first.question.provider, "codex");
-    assert!(resets.help(&order, "request", NOW + 5_000).is_some());
+    assert!(resets.help(&order, Some("request"), NOW + 5_000).is_some());
     assert!(questions.try_recv().is_err(), "the first is still running");
     resets.answer_for_test(
         &first,
         &json!({"result":{"outcome":"none","reason":"no_fitting_reset"}}),
         NOW + 6_000,
     );
-    assert!(resets.help(&order, "request", NOW + 10_000).is_some());
+    assert!(resets.help(&order, Some("request"), NOW + 10_000).is_some());
     let second = questions.try_recv().unwrap();
     assert_eq!(second.question.provider, "claude");
     resets.answer_for_test(
@@ -303,7 +327,7 @@ fn two_providers_are_asked_in_a_row_the_second_only_after_a_no() {
         &json!({"result":{"outcome":"none","reason":"declined"}}),
         NOW + 11_000,
     );
-    assert_eq!(resets.help(&order, "request", NOW + 15_000), None);
+    assert_eq!(resets.help(&order, Some("request"), NOW + 15_000), None);
     assert!(questions.try_recv().is_err());
 }
 
@@ -315,7 +339,7 @@ fn many_requests_at_once_send_one_question() {
         for _ in 0..32 {
             scope.spawn(|| {
                 assert!(resets
-                    .help(std::slice::from_ref(&candidate), "request", NOW)
+                    .help(std::slice::from_ref(&candidate), Some("request"), NOW)
                     .is_some());
             });
         }
@@ -328,7 +352,7 @@ fn many_requests_at_once_send_one_question() {
 fn switched_off_counts_at_once_until_the_next_usage_answer() {
     let (resets, mut questions) = switched_on();
     let candidates = [candidate("claude", "a")];
-    assert!(resets.help(&candidates, "request", NOW).is_some());
+    assert!(resets.help(&candidates, Some("request"), NOW).is_some());
     let asked = questions.try_recv().unwrap();
     resets.answer_for_test(
         &asked,
@@ -337,11 +361,14 @@ fn switched_off_counts_at_once_until_the_next_usage_answer() {
     );
     assert!(!resets.used_when_work_stops("claude"));
     assert!(resets.used_when_work_stops("codex"));
-    assert_eq!(resets.help(&candidates, "request", NOW + REST_MS * 2), None);
+    assert_eq!(
+        resets.help(&candidates, Some("request"), NOW + REST_MS * 2),
+        None
+    );
     resets.observe_usage(&json!({"savedResetUse":{"claude":"when_work_stops"}}));
     assert!(resets.used_when_work_stops("claude"));
     assert!(resets
-        .help(&candidates, "request", NOW + REST_MS * 2)
+        .help(&candidates, Some("request"), NOW + REST_MS * 2)
         .is_some());
 }
 
@@ -350,7 +377,7 @@ fn without_the_background_task_nothing_waits() {
     let resets = SavedResets::default();
     resets.observe_usage(&json!({"savedResetUse":{"claude":"when_work_stops"}}));
     assert_eq!(
-        resets.help(&[candidate("claude", "a")], "request", NOW),
+        resets.help(&[candidate("claude", "a")], Some("request"), NOW),
         None
     );
 }

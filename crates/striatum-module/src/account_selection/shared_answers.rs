@@ -406,6 +406,8 @@ impl ClassContext {
             // Only live selections reserve probes. The owner that lets one use
             // its own reservation is `probe_owner`.
             selection_probes: _,
+            // Only live selections open accounts beyond their readings.
+            opened: _,
             rechecks,
             probe_authorizations,
             account_ids,

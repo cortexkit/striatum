@@ -15,6 +15,18 @@ async fn capture(stem: &str) -> (Vec<u8>, Vec<u8>) {
     let _ids = striatum_store::replay::Inputs::new(NOW as i64).install();
     let rig = Rig::new(&[FIRST]).await;
     let params = match stem {
+        "select" => {
+            rig.use_up_all().await;
+            rig.harness.edit_config(|config| {
+                config["consumer_priorities"] = json!({fixture::SUMMARY:"worker"});
+            });
+            let frame = rig.owner.request_frame(
+                "route.select",
+                &json!({"consumer":fixture::SUMMARY,"requirements":{"iq":50}}),
+            );
+            let request = frame.body.clone();
+            return (request, rig.harness.handle(frame).await.body);
+        }
         "account-for" => {
             rig.use_up_all().await;
             rig.request("sample-turn")
@@ -43,7 +55,7 @@ async fn handler_samples_regenerate_byte_for_byte() {
     let folder = std::path::Path::new(FOLDER);
     let update = std::env::var_os("UPDATE_SAVED_RESET_WAIT_V1_SAMPLES").is_some();
     let mut files = Vec::new();
-    for stem in ["account-continue", "account-for"] {
+    for stem in ["account-continue", "account-for", "select"] {
         let (request, reply) = capture(stem).await;
         files.push((format!("{stem}.reply.json"), reply));
         files.push((format!("{stem}.request.json"), request));
@@ -91,16 +103,18 @@ async fn the_contract_reads_the_samples_as_waits() {
         serde_json::from_slice(&std::fs::read(std::path::Path::new(FOLDER).join(name)).unwrap())
             .unwrap()
     };
-    let mut refusal = read("account-for.reply.json");
-    for _ in 0..2 {
-        assert!(matches!(
-            retry_class(refusal["code"].as_str().unwrap(), &refusal["detail"]),
-            RetryClass::RetryAt(at) if at == NOW + 5_000
-        ));
-        refusal["detail"]
-            .as_object_mut()
-            .unwrap()
-            .remove("waiting_for");
+    for stem in ["account-for", "select"] {
+        let mut refusal = read(&format!("{stem}.reply.json"));
+        for _ in 0..2 {
+            assert!(matches!(
+                retry_class(refusal["code"].as_str().unwrap(), &refusal["detail"]),
+                RetryClass::RetryAt(at) if at == NOW + 5_000
+            ));
+            refusal["detail"]
+                .as_object_mut()
+                .unwrap()
+                .remove("waiting_for");
+        }
     }
     let hold = read("account-continue.reply.json")["result"].clone();
     let parsed: cortexkit_role_routing::account_continue::ContinueAnswer =

@@ -11,6 +11,7 @@ five seconds.
 
 | Pair | Result |
 | --- | --- |
+| `select` | A selection (`route.select`) found no model, and only confirmed limits stand in the way. The refusal has the form of a full place, like `account-for`. The caller selects again at `reset_at_ms`. |
 | `account-for` | A turn or a run starts. The refusal has the form of a full place, `no_route` with `concurrency_full`, and `waiting_for: "saved_reset"`. The same question may be repeated with the same `admission_id`. |
 | `account-continue` | A run's own account has just reported its limit (`route.account_for` with `mode: "continue"`). The answer is a `hold` with `detail.waiting_for`. The runner asks again at `until_ms` with a new `selection_id`. |
 

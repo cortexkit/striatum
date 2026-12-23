@@ -63,6 +63,7 @@ mod price_answer;
 mod price_answer_tests;
 mod priced_routes;
 mod refusals;
+mod saved_reset;
 mod speed_twin_pin;
 mod tier_catalog;
 use attempt::Attempt;
@@ -440,6 +441,8 @@ async fn select_with_profile_lookup_kind(
     if let Err(refusal) = &result {
         if (effective_request.pin.is_some() || effective_request.pin_slot.is_some())
             && effective_request.pin_fallback != Some(PinFallback::Route)
+            // A wait isn't the end of the request.
+            && !refusal.detail.contains_key("waiting_for")
             && (matches!(
                 refusal.code,
                 RefusalCode::NoRoute
@@ -571,6 +574,35 @@ async fn select_with_tier_fallback(
                 last = Some(error);
             }
             Err(error) => return Err(error),
+        }
+    }
+    if evaluation.is_none()
+        && !panel_seat
+        && inputs
+            .priced
+            .classes
+            .as_ref()
+            .is_some_and(|classes| classes.quota.saved_resets.can_help())
+    {
+        inputs.judges_used_up = true;
+        let judged = select_at_tier(
+            params,
+            caller,
+            deps,
+            profile_lookup,
+            Some(requested.min(ServiceTier::Standard)),
+            None,
+            &mut trace,
+            settings_layers,
+            panel_seat,
+            evaluation,
+            shared,
+            inputs,
+        )
+        .await;
+        match judged {
+            Err(refusal) if !refusal.detail.contains_key("waiting_for") => {}
+            judged => return judged,
         }
     }
     Err(last.unwrap_or_else(|| Refusal::no_route(NoRouteReason::NoAvailableModel, None)))
@@ -901,6 +933,12 @@ struct SelectionInputs {
     runners: Vec<RunnerPolicy>,
     consumer_policy: crate::config_policy::ConsumerPolicy,
     priced_per_token: bool,
+    /// Accounts that this selection uses beyond their readings, after it found
+    /// no model without them.
+    opened: account_selection::saved_reset::Opened,
+    /// A service level leaves out accounts that can't serve now, before the
+    /// choice. Set after every level failed, to look at those accounts as well.
+    judges_used_up: bool,
 }
 
 fn parse_admitted_request(
@@ -1344,6 +1382,8 @@ async fn prepare_selection(
         runners,
         consumer_policy,
         priced_per_token,
+        opened: Default::default(),
+        judges_used_up: false,
     })
 }
 
@@ -1351,6 +1391,8 @@ enum SelectionAttempt {
     Selected(Value),
     ProbeLost(i64),
     PriceUnknown(String),
+    /// Try once more with these accounts open.
+    Opened(account_selection::saved_reset::Opened),
 }
 
 async fn select_at_tier(
@@ -1405,6 +1447,7 @@ async fn select_at_tier(
                     return Err(price_answer::unknown_refusal());
                 }
             }
+            Ok(SelectionAttempt::Opened(opened)) => inputs.opened = opened,
             Ok(SelectionAttempt::ProbeLost(until)) => {
                 lost_until = Some(lost_until.map_or(until, |prior| prior.min(until)));
                 lost += 1;
@@ -1738,6 +1781,10 @@ async fn select_at_tier_attempt(
             .map_or(&live_effort_diagnostics, |view| &view.effort_diagnostics),
         marks_lifted: Default::default(),
         panel_seat,
+        opened: (evaluation.is_none()
+            && !panel_seat
+            && (service_tier.is_none() || inputs.judges_used_up))
+            .then_some(&inputs.opened),
         policy_memo: &shared.policy_memo,
         concurrency: &concurrency,
         use_concurrency: &use_concurrency,
@@ -1820,7 +1867,10 @@ async fn select_at_tier_attempt(
         record_evidence(view);
     }
 
-    let decided = selection.decide(evaluation.is_none().then_some(&priced.provenance));
+    let decided = selection.decide(
+        // The refusal of the last service level is recorded already.
+        (evaluation.is_none() && !inputs.judges_used_up).then_some(&priced.provenance),
+    );
     if let Some(view) = evaluation.filter(|_| !panel_seat && selection.marks_lifted.get()) {
         // Show the candidates that this answer was chosen from.
         record_evidence(view);
@@ -1832,7 +1882,16 @@ async fn select_at_tier_attempt(
         request_pin,
         pin_reason,
         pin_outcome,
-    } = decided.map_err(|failure| selection.refusal(failure))?;
+    } = match decided {
+        Ok(decided) => decided,
+        Err(choose::Undecided::Instead(saved_reset::Instead::Open(opened))) => {
+            if service_tier.is_none() {
+                inputs.priced.classes = attempt::take_classes(&mut attempt);
+            }
+            return Ok(SelectionAttempt::Opened(opened));
+        }
+        Err(failure) => return Err(selection.refusal(failure)),
+    };
     if consumer_policy.operator_ladder() {
         selection.check_ladder_variant(&selected, explicit_variant.as_deref())?;
     }
@@ -2319,6 +2378,10 @@ struct Selection<'a> {
     /// workload marks were lifted. See [`Selection::decide`].
     marks_lifted: std::cell::Cell<bool>,
     panel_seat: bool,
+    /// Accounts opened beyond their readings, `None` where a refusal must not
+    /// lead to a saved reset: in previews, for a panel's seat, and while other
+    /// service levels are still to be tried.
+    opened: Option<&'a account_selection::saved_reset::Opened>,
     policy_memo: &'a config_overrides::SelectionPolicyMemo,
     concurrency: &'a striatum_core::concurrency_availability::ConcurrencyAvailability,
     use_concurrency: &'a std::cell::Cell<bool>,

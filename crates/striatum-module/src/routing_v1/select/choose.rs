@@ -37,6 +37,9 @@ pub(super) struct Decided {
 pub(super) enum Undecided {
     Refused(Refusal),
     Score(ScoreRefusal, NoRouteError),
+    /// Only limits that a saved reset could take away stand in the way of a
+    /// live selection. It says what happens instead of a refusal.
+    Instead(saved_reset::Instead),
 }
 
 pub(super) enum ScoreRefusal {
@@ -65,6 +68,7 @@ impl Undecided {
             }
             Self::Score(ScoreRefusal::AccountsBlocked, _) => no_route(accounts_blocked()),
             Self::Score(ScoreRefusal::NoRoute, error) => no_route(no_route_reason(error)),
+            Self::Instead(_) => no_route(NoRouteReason::ConcurrencyFull),
         }
     }
 }
@@ -375,6 +379,12 @@ impl Selection<'_> {
                 selected.explanation.push(MARKS_LIFTED_EXPLANATION.into());
             }
         }
+        if let Err(failure) = &choice.0 {
+            // Before anything records the refusal: this one may not be answered.
+            if let Some(instead) = self.instead_of_refusing(failure) {
+                return Err(Undecided::Instead(instead));
+            }
+        }
         let (ordered, request_pin, pin_reason, pin_outcome, ladder_variant, preferred) = choice;
         let (selected, basis, explicit_variant) = match ordered {
             Ok((selected, order)) => {
@@ -580,6 +590,7 @@ impl Selection<'_> {
     pub(super) fn refusal(&self, failure: Undecided) -> Refusal {
         let (cause, no_route) = match failure {
             Undecided::Refused(refusal) => return refusal,
+            Undecided::Instead(instead) => return instead.refusal(),
             Undecided::Score(cause, no_route) => (cause, no_route),
         };
         let refusal = match cause {
