@@ -36,6 +36,7 @@ use striatum_store::V1Decision;
 
 use super::effort_preview;
 use super::{now_ms, operator_config, provider_refusal, store_refusal, Caller, Deps};
+use crate::config_overrides::RouteCost;
 use crate::config_policy::RunnerPolicy;
 use crate::{
     account_selection, config_overrides, key_pool, select_policy, work_model_pin,
@@ -725,7 +726,7 @@ impl RequestInputs {
             project_views: Default::default(),
             efforts: effort_preview::Efforts {
                 models: catalog_snapshot.efforts.clone(),
-                workloads: Default::default(),
+                ..Default::default()
             },
             catalog_snapshot,
             fusiform_catalog,
@@ -1507,6 +1508,7 @@ async fn select_at_tier_attempt(
         priced,
         configured_tiers,
         keyless_routes,
+        free_routes,
         other_harness_routes,
         statically_available,
         available,
@@ -1595,33 +1597,57 @@ async fn select_at_tier_attempt(
             caller: &exclude,
         })
         .with_operator_group(&consumer_exclude);
+        // A paid decision model needs no permission, but one that costs nothing
+        // follows the same rule as other free models: only a person's settings
+        // let it run without being named.
+        let not_allowed = |key: &str| {
+            free_routes.contains(key)
+                && !operator_config.route_allowed_on_plane(
+                    &consumer,
+                    key,
+                    false,
+                    RouteCost::Free,
+                    false,
+                )
+        };
         let eligible: Vec<_> = facts
             .iter()
-            .filter(|fact| available.contains(&fact_route_key(fact)))
+            .filter(|fact| {
+                let key = fact_route_key(fact);
+                available.contains(&key) && !not_allowed(&key)
+            })
+            .collect();
+        let named = consumer_policy.operator_ladder();
+        let ladder = consumer_policy
+            .ladder
+            .iter()
+            .flatten()
+            .filter(|entry| {
+                named
+                    || !facts.iter().any(|fact| {
+                        let key = fact_route_key(fact);
+                        key == **entry && not_allowed(&key)
+                    })
+            })
+            .cloned()
             .collect();
         // Only policy- and requirement-eligible grades set the threshold.
         // A temporary route or key block must not lower the required grade.
         let credentials = deps.broca_credentials.lock().ok();
-        super::classifier::ordered_routes(
-            credentials.as_deref(),
-            eligible,
-            consumer_policy.ladder.iter().flatten().cloned().collect(),
-            iq,
-            |fact| {
-                let key = fact_route_key(fact);
-                !fact.decommissioned
-                    && !fact.is_deprecated_upstream()
-                    && fact.mode_of.is_none()
-                    && !fact.named_only
-                    && !exclusions.excludes(&key)
-                    && !rejections.contains_key(&key)
-                    && operator_config.route_allowed(&consumer, &key, false)
-                    && !snapshot
-                        .by_route
-                        .get(&key)
-                        .is_some_and(|state| state.statically_routable == Some(false))
-            },
-        )
+        super::classifier::ordered_routes(credentials.as_deref(), eligible, ladder, iq, |fact| {
+            let key = fact_route_key(fact);
+            !fact.decommissioned
+                && !fact.is_deprecated_upstream()
+                && fact.mode_of.is_none()
+                && !fact.named_only
+                && !exclusions.excludes(&key)
+                && !rejections.contains_key(&key)
+                && operator_config.route_allowed(&consumer, &key, false)
+                && !snapshot
+                    .by_route
+                    .get(&key)
+                    .is_some_and(|state| state.statically_routable == Some(false))
+        })
     };
     let classifier_order = classifier.then(|| order_classifiers(f64::from(requirements.iq)));
     let recoverable = |order: Option<&super::classifier::RankedRoutes>| {
@@ -1710,6 +1736,7 @@ async fn select_at_tier_attempt(
         workload: inputs.workload,
         effort_diagnostics: evaluation
             .map_or(&live_effort_diagnostics, |view| &view.effort_diagnostics),
+        marks_lifted: Default::default(),
         panel_seat,
         policy_memo: &shared.policy_memo,
         concurrency: &concurrency,
@@ -1748,6 +1775,7 @@ async fn select_at_tier_attempt(
         account_flags: live_config.account_flags(),
         classes: priced.classes.as_ref(),
         keyless_routes,
+        free_routes,
         scope: caller.scope.clone(),
         now,
         hold_ok: params
@@ -1774,8 +1802,9 @@ async fn select_at_tier_attempt(
     // route.select_panel pins each member to an already ranked route; it never
     // reads the quality bar, adequate routes, or exclusions from this scorer.
     // Ordinary route.what_if model previews still return all three diagnostics.
-    if let Some(view) = evaluation.filter(|_| !panel_seat) {
+    let record_evidence = |view: &Evaluation<'_>| {
         let mut evidence = view.evidence.lock().unwrap();
+        *evidence = Default::default();
         let scoring = Some(&mut evidence.scoring);
         let _ = selection.score_candidates_evaluated(usable, false, None, None, scoring);
         evidence.annotate(
@@ -1783,10 +1812,19 @@ async fn select_at_tier_attempt(
             &consumer,
             facts,
             keyless_routes,
+            free_routes,
             key_plan_covered,
         );
+    };
+    if let Some(view) = evaluation.filter(|_| !panel_seat) {
+        record_evidence(view);
     }
 
+    let decided = selection.decide(evaluation.is_none().then_some(&priced.provenance));
+    if let Some(view) = evaluation.filter(|_| !panel_seat && selection.marks_lifted.get()) {
+        // Show the candidates that this answer was chosen from.
+        record_evidence(view);
+    }
     let Decided {
         mut selected,
         basis,
@@ -1794,9 +1832,7 @@ async fn select_at_tier_attempt(
         request_pin,
         pin_reason,
         pin_outcome,
-    } = selection
-        .decide(evaluation.is_none().then_some(&priced.provenance))
-        .map_err(|failure| selection.refusal(failure))?;
+    } = decided.map_err(|failure| selection.refusal(failure))?;
     if consumer_policy.operator_ladder() {
         selection.check_ladder_variant(&selected, explicit_variant.as_deref())?;
     }
@@ -2279,6 +2315,9 @@ struct Selection<'a> {
     efforts: &'a effort_preview::Efforts,
     workload: Option<effort_preview::Workload>,
     effort_diagnostics: &'a std::sync::Mutex<effort_preview::Diagnostics>,
+    /// Whether the demand being decided found no model until the catalog's own
+    /// workload marks were lifted. See [`Selection::decide`].
+    marks_lifted: std::cell::Cell<bool>,
     panel_seat: bool,
     policy_memo: &'a config_overrides::SelectionPolicyMemo,
     concurrency: &'a striatum_core::concurrency_availability::ConcurrencyAvailability,
@@ -2319,6 +2358,7 @@ struct Selection<'a> {
     account_flags: config_overrides::AccountSelectionFlags,
     classes: Option<&'a account_selection::ClassContext>,
     keyless_routes: &'a HashSet<String>,
+    free_routes: &'a HashSet<String>,
     /// The scope the selecting route is bound under, recorded with a refusal
     /// the same way a decision records it.
     scope: Option<crate::DecisionScope>,
@@ -2328,7 +2368,7 @@ struct Selection<'a> {
 impl<'a> Selection<'a> {
     fn requested_harness_emptied_routes(&self) -> bool {
         // Static admission reads no demand, so one answer holds for a preview.
-        match self.preview {
+        match self.prepared() {
             Some(preview) => preview.harness_emptied(|| self.harness_emptied_routes()),
             None => self.harness_emptied_routes(),
         }
@@ -2557,7 +2597,7 @@ impl<'a> Selection<'a> {
                 .entry(self.sources.operator_config_path.to_path_buf())
                 .or_default() += 1;
         }
-        if let Some(preview) = self.preview {
+        if let Some(preview) = self.prepared() {
             return preview.score(self, available, pinned, explicit_variant, recovery_key);
         }
         let (input, keep_free_exempt) =
@@ -2944,12 +2984,13 @@ impl<'a> Selection<'a> {
         pinned: bool,
         explicit: Option<&str>,
     ) -> Result<effort_preview::Choice, effort_preview::Rejection> {
-        self.efforts.resolve(
+        self.efforts.resolve_lifting(
             fact,
             self.sources.catalog_targets,
             self.workload,
             pinned,
             explicit,
+            self.efforts.marks_lifted || self.marks_lifted.get(),
         )
     }
 
@@ -3011,6 +3052,7 @@ impl<'a> Selection<'a> {
             required_capabilities: self.required_capabilities,
             subscription_keys: self.subscription_keys,
             key_plan_covered: self.key_plan_covered,
+            free_routes: self.free_routes,
             priced_per_token: self.priced_per_token,
             min_band: self.min_band,
             prefer_prompt_cache: self.prefer_prompt_cache,
@@ -3036,6 +3078,12 @@ impl<'a> Selection<'a> {
     fn attempt_config(&self, pinned: bool, route: Option<&str>) -> RoutingConfig {
         RoutingConfig {
             admit_named_only: self.names_model(pinned, route),
+            // A pin or an order already says which model comes first, and
+            // decision tasks may use a paid key like any other.
+            paid_after_plans: self.routing_config.paid_after_plans
+                && !pinned
+                && !self.laddered()
+                && self.classifier_order.is_none(),
             ..self.pass().routing_config()
         }
     }

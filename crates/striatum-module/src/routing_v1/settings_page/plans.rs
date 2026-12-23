@@ -1,8 +1,9 @@
 //! The plans on the page: one row per provider with a sign-in or key here.
 
-use super::models::{Account, Plan};
+use super::models::Plan;
 use super::*;
 use crate::account_selection::Ctx;
+use crate::routing_v1::account_choices::grouped;
 use crate::settings_page::{Cell, Source, Target};
 use striatum_core::accounts::AccountStrategy;
 use striatum_core::billing::RouteBilling;
@@ -86,7 +87,8 @@ fn accounts(
         .iter()
         .map(|account| {
             let ready = account.condition.is_none() && usable.contains(&account.id);
-            let usage = Usage::read(plan_id, account, shown, deps, quota, ready);
+            let (config, now_ms) = (&shown.config, shown.known.classes.now_ms);
+            let usage = Usage::read(plan_id, &account.id, config, now_ms, deps, quota, ready);
             let state = if let Some(condition) = &account.condition {
                 condition.clone()
             } else if ready {
@@ -141,6 +143,47 @@ fn fenced(plan_id: &str, account: &str, shown: &Shown) -> bool {
         .is_some_and(|fences| fences.iter().any(|fence| fence.account_id == account))
 }
 
+/// When the first account of a plan without usable quota has quota again, from
+/// the limits the provider reported. `assumed` says that the plan only counts as
+/// used up for a simulation, so an account that really has quota names no time.
+pub(in crate::routing_v1) fn quota_returns_at(
+    plan_id: &str,
+    assumed: bool,
+    classes: &crate::account_selection::ClassContext,
+    config: &crate::config_overrides::LiveConfig,
+    deps: &Deps<'_>,
+) -> Option<i64> {
+    let quota = Arc::new(std::sync::Mutex::new(classes.quota.as_ref().clone()));
+    let mut accounts = grouped(&classes.credentials, &classes.quota);
+    let fences = classes.fences.get(plan_id);
+    accounts
+        .remove(plan_id)?
+        .into_iter()
+        .filter(|(_, logins)| logins.iter().any(|row| row.condition.is_none()))
+        .filter_map(|(account, _)| {
+            let now = classes.now_ms;
+            let usage = Usage::read(plan_id, &account, config, now, deps, &quota, false);
+            // A limit of one model group doesn't matter for an account whose
+            // whole quota is used up.
+            let mut confirmed = fences
+                .into_iter()
+                .flatten()
+                .filter(|fence| fence.account_id == account)
+                .filter(|fence| fence.pool.is_none() || !usage.limited)
+                .map(|fence| fence.reset.at_ms())
+                .peekable();
+            if confirmed.peek().is_none() {
+                return usage.resets_at_ms.filter(|_| usage.limited || !assumed);
+            }
+            let window = usage.limited.then_some(usage.resets_at_ms);
+            confirmed
+                .chain(window)
+                .try_fold(now, |latest, reset| Some(latest.max(reset?)))
+        })
+        .filter(|reset| *reset > classes.now_ms)
+        .min()
+}
+
 #[derive(Default)]
 struct Usage {
     limited: bool,
@@ -154,24 +197,25 @@ impl Usage {
     /// that is missing, stale or malformed there is not known here.
     fn read(
         plan_id: &str,
-        account: &Account,
-        shown: &Shown,
+        account: &str,
+        config: &crate::config_overrides::LiveConfig,
+        now_ms: i64,
         deps: &Deps<'_>,
         quota: &crate::account_quota::SharedAccountQuota,
         ready: bool,
     ) -> Self {
-        let policy = shown.config.allocator_policy(plan_id);
+        let policy = config.allocator_policy(plan_id);
         let ctx = Ctx {
             store: deps.store.as_ref(),
             accounts: Some(quota),
-            flags: shown.config.account_flags(),
+            flags: config.account_flags(),
             policy: &policy,
-            now_ms: shown.known.classes.now_ms,
+            now_ms,
             classes: None,
         };
         let crate::account_selection::OpReply::Result(status) =
             crate::account_selection::status::account_status_with_windows(
-                &json!({"provider": plan_id, "account_id": account.id}),
+                &json!({"provider": plan_id, "account_id": account}),
                 &ctx,
                 ready,
             )

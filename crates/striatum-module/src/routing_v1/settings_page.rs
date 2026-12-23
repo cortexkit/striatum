@@ -29,6 +29,7 @@ pub(crate) use jobs::keep_recorded_demands_warm;
 mod models;
 mod notices;
 mod plans;
+pub(super) use plans::quota_returns_at;
 mod tasks;
 
 #[cfg(all(test, any(target_os = "linux", target_os = "macos", windows)))]
@@ -40,6 +41,7 @@ struct Page<'a> {
     edits: &'a [Edit],
     catalog: PageCatalog,
     quality_scale: QualityScale,
+    paid_keys: Setting<crate::config_overrides::PaidKeys>,
     tasks: Vec<tasks::Row>,
     plans: Vec<plans::Row>,
     models: Vec<models::Row>,
@@ -166,6 +168,7 @@ async fn page(params: &Value, caller: &Caller, deps: &Deps<'_>) -> Result<Value,
         edits: draft.edits(),
         catalog: capture.catalog.clone(),
         quality_scale,
+        paid_keys: view.paid_keys(),
         tasks,
         plans: plans::rows(&shown, &view, deps),
         models: models::rows(&shown, &view, &answers),

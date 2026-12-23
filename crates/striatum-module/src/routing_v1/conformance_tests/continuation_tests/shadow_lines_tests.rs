@@ -27,7 +27,7 @@ async fn account_shadow_continue_counts_full_replacements_once_but_not_head_or_r
             .await
             .unwrap();
         harness.edit_config(|config| {
-            config["concurrency"] = json!({"providers":{
+            config["concurrency"] = json!({"enforcement_enabled":false,"providers":{
                 fixture::SUBSCRIPTION_PROVIDER:{"limit":1}
             }});
         });

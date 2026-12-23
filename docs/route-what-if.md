@@ -187,9 +187,9 @@ demand 100 stood for in this row, which `bar` is drawn from instead. Its `elo` i
 the setting or the strongest score, whichever is lower; its `eq` is always the
 strongest score. Without the setting the field is absent.
 
-`anchor_version` identifies the evaluation's scoring formula: `5` for additive
-(including the default) and `7` for cost-scaled, whether selected by persistent
-settings or this call's `pricing_patch`. It describes both the sweep and panels;
+`anchor_version` identifies the evaluation's scoring formula: `7` for
+cost-scaled (including the default) and `5` for additive, whether selected by
+persistent settings or this call's `pricing_patch`. It describes both the sweep and panels;
 no decision is written.
 
 Numbers above are illustrative. `fit` is the scorer's metric audit, with no
@@ -215,6 +215,12 @@ accounts, the marker describes the billing plane used to price the route in
 this evaluation, not every account that could run it. Missing task pricing
 does not imply free service, and a subscription stays `subscription` when its
 quota has no marginal cost before reset.
+
+A `pick` with `workload_mark_lifted: true` is a model that the public model store
+keeps from this kind of work. Routing picks one only when no model without such a
+mark can do the job and none of them returns shortly. `adequate` and `excluded`
+then describe the choice with those marks lifted. A mark that a person set on this
+computer is never lifted.
 
 `cost_usd` is the scorer's estimated economic **dollars per task**, including
 subscription value (the configured dollar value of consumed subscription quota)
@@ -283,7 +289,7 @@ the enforcement switch:
 ```
 
 `enforcement_enabled` is the captured `concurrency.enforcement_enabled` setting
-(default `false`). The report shows counts and caps, not a refusal; it never
+(default `true`). The report shows counts and caps, not a refusal; it never
 refuses a caller for concurrency.
 
 With enforcement on, a count that live waiters wait on also carries
@@ -433,10 +439,9 @@ calls may see different live quota, catalog or configuration refreshes.
 The concurrency report uses the separate immutable module-owned account-state
 and cap snapshots described above, not SQL reads for counts.
 
-## Compare dormant pricing
+## Compare other pricing
 
-Cost scaling is dormant by default: `overqualification.mode` is `"additive"`.
-To compare live inputs
+By default, `overqualification.mode` is `"cost_scaled"`. To compare live inputs
 without switching live picks, send an ordinary sweep, then the same request
 with the following patch (each call takes its own isolated snapshot):
 

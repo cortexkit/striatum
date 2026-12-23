@@ -4,7 +4,7 @@
 use super::*;
 use crate::account_selection::{ClassContext, Sweep};
 use crate::routing_v1::runners::{Registry, RunnerPolicies};
-use striatum_core::billing::RouteBilling;
+use striatum_core::billing::{plan_pays, RouteBilling};
 
 pub(in crate::routing_v1) struct PricedRoute {
     pub fact: ModelFact,
@@ -18,6 +18,8 @@ pub(in crate::routing_v1) struct PricedRoute {
     /// The same for the runner of decision tasks.
     pub served_for_decisions: bool,
     pub keyless: bool,
+    /// It costs nothing, see [`crate::plan_coverage::free_routes`].
+    pub free: bool,
 }
 
 pub(in crate::routing_v1) struct PricedRoutes {
@@ -94,6 +96,12 @@ impl RequestInputs {
             &facts,
             &self.catalog_targets,
         );
+        let free = crate::plan_coverage::free_routes(&facts, &keyless, |fact| {
+            plan_pays(
+                fact.billing_plane.as_ref(),
+                classes.class(fact, false).subscription,
+            )
+        });
         let routes = facts
             .into_iter()
             .map(|mut fact| {
@@ -105,7 +113,10 @@ impl RequestInputs {
                 let billing = if keyless {
                     RouteBilling::Free
                 } else {
-                    RouteBilling::from_priced_fact(&fact, class.subscription)
+                    RouteBilling::from_priced_fact(
+                        &fact,
+                        plan_pays(fact.billing_plane.as_ref(), class.subscription),
+                    )
                 };
                 if keyless {
                     // Without a login there is no account to bill.
@@ -117,6 +128,7 @@ impl RequestInputs {
                     served: keyless || (signed_in && served(&chat, &runners[0], key, model)),
                     served_for_decisions: served(&decisions, &runners[1], key, model),
                     keyless,
+                    free: free.contains(key),
                     fact,
                 }
             })

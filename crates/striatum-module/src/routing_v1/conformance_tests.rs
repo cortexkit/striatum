@@ -60,12 +60,14 @@ pub(super) mod continuation_tests;
 mod first_release_pending_tests;
 #[path = "media_conformance.rs"]
 mod media_conformance;
+mod new_customer_tests;
 mod pinned_platform_key_tests;
 mod project_runner_tests;
 mod quota_binding_tests;
 mod runner_enrollment_tests;
 mod saved_reset_tests;
 mod warm_credential_tests;
+mod workload_marks_tests;
 mod zero_config_tests;
 
 /// The provider id the account allocator's quota readings are filed under
@@ -186,12 +188,12 @@ impl Harness {
             ))),
             catalog_health: Arc::new(Mutex::new(CatalogReachHealth::new(600_000))),
             config_path: Mutex::new(dir.join("routing-0.jsonc")),
-            config: Mutex::new(
+            config: Mutex::new(with_recorded_defaults(
                 crate::config_convert::convert_value(json!({
                     "model_routing": {}, "account_selection": {"enabled": true},
                 }))
                 .unwrap(),
-            ),
+            )),
             config_generation: AtomicU64::new(0),
             route_epochs: tokio::sync::Mutex::new(RouteEpochs::new()),
             next_channel: AtomicU16::new(100),
@@ -274,6 +276,10 @@ impl Harness {
         edit(&mut config);
         let generation = self.config_generation.fetch_add(1, Ordering::Relaxed) + 1;
         let path = self.dir.join(format!("routing-{generation}.jsonc"));
+        let written = |config: &Value| {
+            crate::test_config::document(&serde_json::to_string_pretty(config).unwrap())
+        };
+        note_settings(&config, written);
         crate::test_config::write(&path, serde_json::to_vec_pretty(&*config).unwrap()).unwrap();
         // Reading it once here refuses an invalid document before any
         // request does.
@@ -730,6 +736,66 @@ impl RoutingRoute for Route {
 }
 
 /// A route principal the daemon verified as `module`.
+/// State the defaults that the recordings and most expected picks were made
+/// with, because the built-in ones changed since. Tests of the built-in defaults
+/// use [`Harness::without_settings`] or [`without_recorded_defaults`].
+pub(super) fn with_recorded_defaults(mut config: Value) -> Value {
+    for (name, value) in [
+        ("paid_keys", json!("by_price")),
+        ("overqualification", json!({"mode": "additive"})),
+        ("concurrency", json!({"enforcement_enabled": false})),
+    ] {
+        assert!(config.get(name).is_none(), "{name} is already stated");
+        config[name] = value;
+    }
+    config
+}
+
+thread_local! {
+    static SETTINGS_DIGESTS: std::cell::RefCell<BTreeMap<String, String>> =
+        const { std::cell::RefCell::new(BTreeMap::new()) };
+}
+
+/// Recordings name the digest of settings that didn't have to state the defaults
+/// of their time. Remember which recorded digest stands for `config`, given how
+/// the settings are written out.
+pub(super) fn note_settings(config: &Value, written: impl Fn(&Value) -> String) {
+    use sha2::{Digest, Sha256};
+    let mut recorded = config.clone();
+    without_recorded_defaults(&mut recorded);
+    let digest = |config: &Value| format!("sha256:{:x}", Sha256::digest(written(config)));
+    SETTINGS_DIGESTS.with(|known| {
+        known.borrow_mut().insert(digest(config), digest(&recorded));
+    });
+}
+
+/// `text` with the settings digests a recording has.
+pub(super) fn with_recorded_digests(text: String) -> String {
+    SETTINGS_DIGESTS.with(|known| {
+        known
+            .borrow()
+            .iter()
+            .fold(text, |text, (now, recorded)| text.replace(now, recorded))
+    })
+}
+
+pub(super) fn without_recorded_defaults(config: &mut Value) {
+    let stated = with_recorded_defaults(json!({}));
+    let config = config.as_object_mut().unwrap();
+    // A test may have added limits beside the stated switch.
+    if let Some(limits) = config
+        .get_mut("concurrency")
+        .and_then(Value::as_object_mut)
+        .filter(|limits| limits.get("enforcement_enabled") == Some(&json!(false)))
+    {
+        limits.remove("enforcement_enabled");
+        if limits.is_empty() {
+            config.remove("concurrency");
+        }
+    }
+    config.retain(|name, value| stated.get(name) != Some(value));
+}
+
 pub(super) fn reserved(module: &str) -> Value {
     json!({ "kind": "reserved", "module_id": module.trim_start_matches("reserved:") })
 }

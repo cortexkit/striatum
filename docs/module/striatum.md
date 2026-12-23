@@ -108,7 +108,7 @@ To allow it for some callers only, name them in `automatic_for` instead. Every o
 
 **Stop drawing on credit balances.** When every subscription account for a provider has used up its quota, routing may let new work draw on credits held on those accounts. Turn that off with `"accounts": { "paid_credits": false }`, for all providers or under one provider's `accounts`.
 
-**Cap parallel requests.** Set limits under `concurrency`, then turn on `concurrency.enforcement_enabled`. While enforcement is off, routing only counts requests against the limits.
+**Cap parallel requests.** Set limits under `concurrency`. To count requests against the limits without blocking any, set `concurrency.enforcement_enabled` to `false`.
 
 **See what routing is doing.** Run `ck health striatum` to see whether routing is healthy, and why if not.
 
@@ -144,6 +144,7 @@ The features are the same on macOS, Linux and Windows. Only file locations diffe
 - Subscription quota is used automatically.
 - Credit balances on a subscription account are used automatically only when every usable subscription account for that provider has used up its quota, or is held back by routing's reserve. Turn this off with `/accounts/paid_credits`.
 - Pay-per-use billing (an API key or a gateway billed per token) is used only when a caller names the model, or when you allow it: `pin_only: false` or `subscription: true` on the provider or model, `automatic_for` naming the caller on the provider or model, or `providers.<id>.accounts.metered_fallback` set to `true` for that provider. Speech engines and classification requests are exceptions; see the known limits below. Set per-sign-in spending limits on the Spending page.
+- A model that costs nothing is used only when a caller names it, or when you allow it with `pin_only: false` or `automatic_for`, because some free models train on the texts they get. That means a model that needs no login, or one whose published input and output prices are both zero. If a plan covers the login, a zero counts only when the same provider states a price for another model: some plans list every model at zero because the fee includes the usage.
 
 **What it stores.** Routing keeps two SQLite files in its data folder (see [Features](#features) for the folder on each platform):
 
@@ -159,9 +160,9 @@ Retention settings decide how long most records stay (see `/retention`). The fil
 **Known limits.**
 
 - The pay-per-use rule above covers language models. Remote speech and transcription engines for Voice and Media are chosen automatically even when they are billed per use, because they have no subscription alternative; a provider's `pin_only` doesn't stop them. To keep one out, set `not_for` on its provider or model, or `pin_only: true` on the model.
-- Classification requests (short labelling calls that Model Runner makes) don't get the built-in rule that pay-per-use models must be named, so routing can choose a per-token classification model by itself. Setting `pin_only: true` on the provider or model, or `not_for`, still keeps it out.
+- Classification requests (short labelling calls that Model Runner makes) don't get the built-in rule that pay-per-use models must be named, so routing can choose a per-token classification model by itself. A classification model that costs nothing still has to be named or allowed. Setting `pin_only: true` on the provider or model, or `not_for`, still keeps it out.
 - Quota readings come from Usage Limits and can be minutes old, so a run can still reach a provider's limit. Routing stops using an account once the provider refuses it, but it can't stop the provider from charging credits you allowed.
-- Concurrency limits are only counted, not enforced, until you turn on `/concurrency/enforcement_enabled`.
+- Concurrency limits hold back requests by default, including limits that a plan's provider publishes. To only count them, set `/concurrency/enforcement_enabled` to `false`.
 
 ## Settings
 
@@ -266,7 +267,7 @@ How to count requests for this limit: `account` counts all requests on the accou
 
 ### `/concurrency/enforcement_enabled`
 
-Block requests over these limits (`true`), or only count them (`false`). Default: `false`.
+Block requests over these limits (`true`), or only count them (`false`). Default: `true`.
 
 ### `/concurrency/models`
 
@@ -410,7 +411,7 @@ Tools the chosen runner must provide, as a list of capability tags. Default: non
 
 ### `/consumers/workload`
 
-Name of the kind of work this consumer does, used with the Model Catalog's per-workload advice (for example which reasoning level to use). Omit it when the consumer declares no workload. An unknown name is treated as none.
+Name of the kind of work this consumer does, used with the Model Catalog's per-workload advice (for example which reasoning level to use). The catalog can also mark a model as unsuitable for a kind of work, for example a large model for lookups. Routing then picks it only when no other model can do the job and none is about to be available again. A mark that you set yourself in the Model Catalog always holds. Omit it when the consumer declares no workload. An unknown name is treated as none.
 
 ### `/demand_exponent`
 
@@ -418,7 +419,7 @@ How quickly the reasoning quality target rises as a request asks for more. The t
 
 ### `/head_agents`
 
-Names of the agents you talk to directly that may use reserved subscription quota. Case is ignored. Default: empty.
+Names of the agents you talk to directly that may use reserved subscription quota. Case is ignored. A list here replaces the default, and an empty list means no agent. Default: `alfonso`, `head`, `opencode`, `pi` and `claude-code`.
 
 ### `/min_best_effort_adequacy`
 
@@ -486,7 +487,7 @@ Generation speed in output tokens per second, 0 or more. Omit it to use the meas
 
 ### `/models/pin_only`
 
-`true` makes routing use this model only when a caller names it; `false` lets routing choose it automatically, including a pay-per-use model. Omit it to follow the provider's setting or the billing rule. A model's value overrides its provider's.
+`true` makes routing use this model only when a caller names it; `false` lets routing choose it automatically, including a pay-per-use model or one that costs nothing. Omit it to follow the provider's setting or the billing rule. A model's value overrides its provider's.
 
 ### `/models/pin_only_for`
 
@@ -514,7 +515,7 @@ Whether the model can read images. Omit it to use the catalog's answer.
 
 ### `/overqualification`
 
-How much to discourage using a stronger model than a request needs. In `additive` mode (the default) routing adds a penalty that you tune with `threshold`, `doubling` and `base`. In `cost_scaled` mode it instead multiplies a model's cost by a built-in curve: the further the model's quality exceeds the target, the larger the multiplier, from 1 up to 20. In `cost_scaled` mode, `threshold`, `doubling` and `base` are refused.
+How much to discourage using a stronger model than a request needs. In `cost_scaled` mode (the default) routing multiplies a model's cost by a built-in curve: the further the model's quality exceeds the target, the larger the multiplier, from 1 up to 20. In `additive` mode it instead adds a penalty that you tune with `threshold`, `doubling` and `base`. Setting any of those three without a mode means `additive`; `cost_scaled` refuses them.
 
 ### `/overqualification/base`
 
@@ -526,11 +527,15 @@ Extra reasoning score that doubles the penalty. Additive mode only; a number gre
 
 ### `/overqualification/mode`
 
-`additive` adds a penalty on a fixed scale; `cost_scaled` multiplies the estimated cost. Default: `additive`.
+`additive` adds a penalty on a fixed scale; `cost_scaled` multiplies the estimated cost. Default: `cost_scaled`, or `additive` when `threshold`, `doubling` or `base` is set.
 
 ### `/overqualification/threshold`
 
 How far a model's reasoning score may exceed the target before the penalty starts. Additive mode only; 0 or more. Default in additive mode: `40`.
+
+### `/paid_keys`
+
+When routing uses a pay-per-use key by itself, if you allowed that at all. `after_plans` uses it only when no plan can do the job at that moment: none has a model that is good enough, or every one is out of quota, held back by its keep-free share, blocked or full. `by_price` compares pay-per-use keys with plans and takes the cheaper one. Panels fill their seats from plans first and use pay-per-use keys for the seats left over. A caller that names a model and an order in `/consumers/ladder` aren't affected. Default: `after_plans`.
 
 ### `/panels`
 
@@ -798,7 +803,7 @@ Consumers that alone may use this provider, with their dotted names. Omit it to 
 
 ### `/providers/pin_only`
 
-`true` makes routing use this provider's models only when a caller names them; `false` lets routing choose them automatically, including pay-per-use billing. Omit it to follow the billing rule: pay-per-use providers are used only when named, subscriptions automatically.
+`true` makes routing use this provider's models only when a caller names them; `false` lets routing choose them automatically, including pay-per-use billing. Omit it to follow the billing rule: pay-per-use providers and models that cost nothing are used only when named, subscriptions automatically.
 
 ### `/providers/pin_only_for`
 
@@ -943,6 +948,7 @@ The health details also show whether the Model Catalog has been reached, how man
 **Common problems.**
 
 - **A pay-per-use model is never chosen.** Models billed per token are used only when named. Set `pin_only: false` on the model or provider, list the caller in its `automatic_for`, or name the model in the request.
+- **A free model is never chosen.** Models that cost nothing are used only when named, because some of them train on the texts they get. Allow one in the same way.
 - **A new model is never chosen automatically.** Routing chooses a model automatically only once it has a quality score from the Model Catalog or from `/models/elo`. Models the catalog marks as deprecated are refused.
 - **A model or provider is skipped for a while.** After `/consecutive_terminal_failure_threshold` failed sends in a row, routing avoids the route for ten minutes, doubling up to one hour. A successful run resets the count.
 - **A conversation stays on a nearly full account.** This is intended: routing moves a conversation only when the provider refuses the account for a limit, to keep its prompt cache. Use `/accounts/floors` or `/accounts/soft_quota_remaining_percent` to steer new conversations away from accounts earlier.

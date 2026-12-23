@@ -39,6 +39,17 @@ pub(super) fn consumer_models(
         let credentials = deps.broca_credentials.lock().map_err(store_refusal)?;
         crate::plan_coverage::key_plan_covered_routes(&credentials, &facts, &aliases)
     };
+    let keyless = {
+        let credentials = deps.broca_credentials.lock().map_err(store_refusal)?;
+        super::select::keyless::chat_routes(&config, &credentials, &facts, crate::now_ms())
+    };
+    let free = crate::plan_coverage::free_routes(&facts, &keyless, |fact| {
+        let route = striatum_core::fact_route_key(fact);
+        striatum_core::billing::plan_pays(
+            fact.billing_plane.as_ref(),
+            subscriptions.contains(&route) || key_plan_covered.contains(&route),
+        )
+    });
     // Inventory is model-level, like the available-models list: sibling variants
     // contribute their best score without producing duplicate model rows.
     let mut models = std::collections::BTreeMap::new();
@@ -55,7 +66,8 @@ pub(super) fn consumer_models(
     );
     for ((provider, model), fact) in models {
         let model_key = format!("{provider}/{model}");
-        let key_covered = key_plan_covered.contains(&striatum_core::fact_route_key(fact));
+        let route = striatum_core::fact_route_key(fact);
+        let key_covered = key_plan_covered.contains(&route);
         let mut entry = ConsumerModel::new(
             &provider,
             &model,
@@ -64,7 +76,7 @@ pub(super) fn consumer_models(
                     &request.consumer,
                     &model_key,
                     false,
-                    fact.billing_plane.as_ref(),
+                    crate::config_overrides::RouteCost::of(fact, free.contains(&route)),
                     key_covered,
                 ),
         );

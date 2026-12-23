@@ -80,11 +80,20 @@ pub(in crate::routing_v1) struct PickedRoute {
 pub(in crate::routing_v1) struct PreviewRefusal {
     pub code: String,
     pub reason: Option<String>,
+    /// The reason names no available model, although the settings allow a route
+    /// for the job whose accounts are only in the way for now. `route.select`
+    /// explains such a refusal with those accounts before the settings that
+    /// leave no other route.
+    pub temporary: bool,
 }
 
 impl From<(String, Option<String>)> for PreviewRefusal {
     fn from((code, reason): (String, Option<String>)) -> Self {
-        Self { code, reason }
+        Self {
+            code,
+            reason,
+            temporary: false,
+        }
     }
 }
 
@@ -97,6 +106,7 @@ impl From<&Refusal> for PreviewRefusal {
                 .get("reason")
                 .and_then(serde_json::Value::as_str)
                 .map(str::to_owned),
+            temporary: refusal.wait_until_ms().is_some(),
         }
     }
 }

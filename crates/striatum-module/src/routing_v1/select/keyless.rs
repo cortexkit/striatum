@@ -68,6 +68,28 @@ pub(in crate::routing_v1) fn routes(
         .collect()
 }
 
+/// The routes a runner of ordinary chat work serves without a login.
+pub(in crate::routing_v1) fn chat_routes(
+    config: &crate::config_overrides::LiveConfig,
+    credentials: &crate::broca_credentials::BrocaCredentials,
+    facts: &[ModelFact],
+    now_ms: u64,
+) -> HashSet<String> {
+    let policy = crate::config_policy::ConsumerPolicy::default();
+    let registry = Registry::build_for_task(
+        crate::routing_v1::runners::RunnerPolicies::for_consumer(config, &policy),
+        credentials,
+        facts,
+        now_ms,
+        None,
+        &cortexkit_role_routing::select::Requirements::iq(0),
+    );
+    let runners = registry.task_policies();
+    routes(facts, &registry, &runners, None, |runner, route, model| {
+        registry.can_run(runner, route, model)
+    })
+}
+
 pub(in crate::routing_v1) fn clear_account_state(
     routes: &HashSet<String>,
     facts: &mut [ModelFact],
@@ -76,6 +98,7 @@ pub(in crate::routing_v1) fn clear_account_state(
     if routes.is_empty() {
         return;
     }
+    snapshot.keyless_routes = routes.clone();
     let shared: HashSet<_> = facts
         .iter()
         .map(fact_route_keys)

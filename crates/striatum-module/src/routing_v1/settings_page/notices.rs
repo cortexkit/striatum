@@ -192,7 +192,7 @@ fn for_task(
         let Some(reason) = preview.at(usize::from(from)).as_ref().err() else {
             return Ok(None);
         };
-        let Some(reason) = refused_code(&reason.code, reason.reason.as_deref())? else {
+        let Some(reason) = refused_code(reason)? else {
             return Ok(None);
         };
         (Code::NoModelLeft, from, Some(reason), None)

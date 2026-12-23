@@ -19,13 +19,13 @@ use crate::model_facts::{
 };
 use crate::model_router::{
     admit_without_demand, all_zero, classify_empty_admission, cost_basis, fleet_ephemeral_vector,
-    merged_runtime_state, normalized_metered_cost, overqualification, price_route, pricing_unit,
-    prompt_params, quality_gate, rank_shortlist, requirements_are_valid, reserve_rejection,
-    route_basket_vector, route_is_uncached, selected_model, subscription_route_covered,
-    surplus_term, wall_rejection, HardAdmission, NoRouteError, ObjectiveBreakdown, PricingMode,
-    PricingUnit, QualityGate, RankCandidate, RecoveryCandidates, RejectedRoute, RouteFailureReason,
-    RouteRuntimeState, RouteTaskProfiles, SelectModelRouteInput, SelectedModelRoute,
-    SelectedRouteScore,
+    hold_back_paid, merged_runtime_state, normalized_metered_cost, overqualification, price_route,
+    pricing_unit, prompt_params, quality_gate, rank_shortlist, requirements_are_valid,
+    reserve_rejection, route_basket_vector, route_is_paid, route_is_uncached, selected_model,
+    subscription_route_covered, surplus_term, wall_rejection, HardAdmission, NoRouteError,
+    ObjectiveBreakdown, PricingMode, PricingUnit, QualityGate, RankCandidate, RecoveryCandidates,
+    RejectedRoute, RouteFailureReason, RouteRuntimeState, RouteTaskProfiles, SelectModelRouteInput,
+    SelectedModelRoute, SelectedRouteScore,
 };
 use crate::provider_model_spec::ExclusionPolicy;
 use crate::route_scoring::{DemandBars, Fit};
@@ -42,6 +42,7 @@ struct PreviewRoute {
     route: ModelRoute,
     runtime: RouteRuntimeState,
     covered: bool,
+    paid: bool,
     uncached: bool,
     metered_cost: f64,
     has_vector: bool,
@@ -220,8 +221,11 @@ impl<'a> RoutePreview<'a> {
                 rejected.push(held_back);
                 continue;
             }
+            let covered =
+                subscription_route_covered(&route, input.is_subscription_route.as_deref());
             kept.push(PreviewRoute {
-                covered: subscription_route_covered(&route, input.is_subscription_route.as_deref()),
+                covered,
+                paid: route_is_paid(&route, covered, input.runtime_snapshot.as_ref()),
                 uncached: route_is_uncached(&input, &route),
                 metered_cost: normalized_metered_cost(&route.fact),
                 has_vector: route_basket_vector(&route.fact, fleet_vector.as_ref()).is_some(),
@@ -374,10 +378,15 @@ impl<'a> RoutePreview<'a> {
         }
         let bars = self.bars(&requirements);
         let fits: Vec<Fit> = self.grades.iter().map(|grade| bars.fit(grade)).collect();
-        let gate = self.gate(&fits, self.admitted.iter().map(|route| route.grade));
+        let mut gate = self.gate(&fits, self.admitted.iter().map(|route| route.grade));
         if let Some(reason) = gate.refusal {
             return Err(refused(reason, requirements));
         }
+        hold_back_paid(&mut gate, &self.config, |idx| {
+            let route = &self.admitted[idx];
+            let full = enforce_concurrency.is_some() && route.full;
+            (route.covered && !full, route.paid)
+        });
         let profiles = self.profiles.borrow()[set.0].clone();
         let unit = self.unit(&gate.shortlist, &profiles);
         let basis = price_basis(&unit, set);
@@ -584,6 +593,21 @@ impl<'a> RoutePreview<'a> {
     /// Whether this grade clears the bar of a demand on the scale in force.
     pub fn clears(&self, fact: &ModelFact, requirements: &ModelRequirements) -> bool {
         self.bars(requirements).fit(fact).clears
+    }
+
+    /// Whether a route would be good enough for this demand, if nothing held it
+    /// back.
+    pub fn could_serve(&self, route_key: &str, requirements: &ModelRequirements) -> bool {
+        self.demand_is_valid(requirements)
+            && self
+                .input
+                .facts
+                .iter()
+                .filter(|fact| fact_route_keys(fact).route_key == route_key)
+                .any(|fact| {
+                    let fits = [self.bars(requirements).fit(fact)];
+                    !self.gate(&fits, 0..1).shortlist.is_empty()
+                })
     }
 
     /// Highest clearing IQ for each grade selection can actually run, without

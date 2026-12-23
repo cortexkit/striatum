@@ -11,13 +11,13 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use striatum_core::billing::RouteBilling;
 use striatum_core::model_router::{
-    RouteEvaluation, SelectedModelRoute, REASON_EXCLUDED_BY_OPERATOR,
+    RouteEvaluation, SelectedModelRoute, REASON_AFTER_PLANS, REASON_EXCLUDED_BY_OPERATOR,
 };
 use striatum_core::panel::{ClassPanelPolicy, PanelExtraOrder};
 use striatum_core::{make_route_key, ModelFact};
 
 use super::{operator_config, provider_refusal, select, store_refusal, Caller, Deps};
-use crate::config_overrides::LiveConfig;
+use crate::config_overrides::{LiveConfig, RouteCost};
 
 #[path = "concurrency_snapshot.rs"]
 mod concurrency;
@@ -37,11 +37,18 @@ impl SweepEvidence {
         consumer: &str,
         facts: &[ModelFact],
         keyless: &HashSet<String>,
+        free: &HashSet<String>,
         key_plan_covered: &HashSet<String>,
     ) {
         for route in &mut self.scoring.adequate {
             if keyless.contains(&route.route) {
                 route.billing = RouteBilling::Free;
+            }
+        }
+        for entry in &self.scoring.excluded {
+            if entry.reason == REASON_AFTER_PLANS {
+                self.settings
+                    .insert(entry.route_key.clone(), "/paid_keys".into());
             }
         }
         if !self
@@ -60,13 +67,14 @@ impl SweepEvidence {
             .map(|(index, fact)| {
                 let key =
                     make_route_key(&fact.provider_id, &fact.model_id, fact.variant.as_deref());
-                (key, (index, fact.billing_plane.as_ref()))
+                let cost = RouteCost::of(fact, free.contains(&key));
+                (key, (index, cost))
             })
             .collect();
         let source = |key| {
-            let (index, plane) = *by_route.get(key)?;
+            let (index, cost) = *by_route.get(key)?;
             operator
-                .exclusion_setting(consumer, key, plane, key_plan_covered.contains(key))
+                .exclusion_setting(consumer, key, cost, key_plan_covered.contains(key))
                 .map(|setting| (index, setting))
         };
         for rejected in &self.scoring.excluded {

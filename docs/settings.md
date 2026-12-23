@@ -64,7 +64,7 @@ Limits by provider/account.
 
 ## concurrency.enforcement_enabled
 
-Enforce the limits. When disabled, counts are visible but requests are not blocked by these limits.
+Enforce the limits (the default). When set to `false`, counts are visible but requests are not blocked by these limits.
 
 ## concurrency.models
 
@@ -108,7 +108,7 @@ Set how quickly the reasoning quality target rises as a request asks for more. U
 
 ## head_agents
 
-Names of operator-facing agents allowed to use reserved subscription quota. Case is ignored.
+Names of operator-facing agents allowed to use reserved subscription quota. Case is ignored. Without this setting they are `alfonso`, `head`, `opencode`, `pi` and `claude-code`. A list here replaces those names, and an empty list means no agent.
 
 ## min_best_effort_adequacy
 
@@ -126,7 +126,7 @@ One per-model override. Every field is optional. A field set here replaces the v
 
 How much to discourage using a stronger model than a request needs.
 
-Additive mode (the default) adds a penalty you tune with `threshold`, `doubling` and `base`. Cost-scaled mode instead multiplies a model's selection cost by a curve built into routing: the further a model's quality exceeds the request's target, the larger the multiplier, from 1 up to 20. In cost-scaled mode, custom `threshold`, `doubling` and `base` values are refused.
+Cost-scaled mode (the default) multiplies a model's selection cost by a curve built into routing: the further a model's quality exceeds the request's target, the larger the multiplier, from 1 up to 20. Additive mode instead adds a penalty you tune with `threshold`, `doubling` and `base`. Settings with any of those three and no `mode` use additive mode; together with `mode: "cost_scaled"` they are refused.
 
 ## overqualification.base
 
@@ -138,11 +138,15 @@ Extra reasoning score needed to double the penalty. In additive mode only; use a
 
 ## overqualification.mode
 
-Add a fixed-scale penalty (`additive`) or multiply the estimated cost (`cost_scaled`).
+Add a fixed-scale penalty (`additive`) or multiply the estimated cost (`cost_scaled`). If omitted, uses `cost_scaled`, or `additive` when `threshold`, `doubling` or `base` is set.
 
 ## overqualification.threshold
 
 How far the model's reasoning score may exceed the target before adding a penalty. In additive mode only; use 0 or more. If omitted in additive mode, uses 40.
+
+## paid_keys
+
+Whether routing uses a pay-per-use key by itself only when no plan can do the job (`after_plans`), or whenever it is cheaper than a plan (`by_price`).
 
 ## panels
 
@@ -334,7 +338,7 @@ This provider's weekly quota reserve, from 0 to 100 percent. Omit it to use `acc
 
 ## providers.*.automatic_for
 
-Consumers that may choose this provider's models automatically although `pin_only`, or the built-in rule for pay-per-use billing, otherwise requires a request to name them. Names include their dotted children. Every other consumer, including one installed later, still has to name the model. It never overrides `only_for`, `not_for`, `pin_only_for` or the provider's `models` list. A model's own `automatic_for` replaces this list, and a model's own `pin_only: true` is not lifted by it. An empty list lets nobody, and records that decision.
+Consumers that may choose this provider's models automatically although `pin_only`, or the built-in rule for pay-per-use billing and for models that cost nothing, otherwise requires a request to name them. Names include their dotted children. Every other consumer, including one installed later, still has to name the model. It never overrides `only_for`, `not_for`, `pin_only_for` or the provider's `models` list. A model's own `automatic_for` replaces this list, and a model's own `pin_only: true` is not lifted by it. An empty list lets nobody, and records that decision.
 
 ## providers.*.subscription
 

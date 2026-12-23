@@ -1,6 +1,9 @@
 //! Persist the vault's non-secret wire metadata, not resolved credentials.
 
-use cortexkit_claustrum_client::{decode_list_scoped_reply, ScopedCredentialListing};
+use cortexkit_claustrum_client::{
+    decode_list_scoped_reply, ChargeBasis, ChargeBasisSource, ListedCredential, ListedGitHubApp,
+    ScopedCredentialListing,
+};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 
@@ -26,31 +29,9 @@ pub(super) fn encode_with_orgs(
 ) -> Value {
     json!({
         "view": listing.view,
-        "credentials": listing.credentials.iter().map(|row| {
-            let mut value = json!({
-                "id": row.id, "categories": row.categories, "type": row.credential_type,
-                "serves": row.serves, "provider_ids": row.provider_ids,
-                "auth_method": row.auth_method, "refresh_adapter": row.refresh_adapter,
-                "state": row.state, "record_version": row.record_version,
-                "operations": row.operations,
-                "account_id": row.account_id.as_deref().map(|id| seats.vault_account(id)),
-                "email": row.email, "org_name": row.org_name, "plan_tier": row.plan_tier,
-                "plan_tier_source": row.plan_tier_source,
-            });
-            if let Some(condition) = &row.condition {
-                value["condition"] = condition_json(condition);
-            }
-            if let Some(org_id) = orgs.get(&row.id) {
-                value["org_id"] = json!(org_id);
-            }
-            if let Some(incarnation) = &row.incarnation {
-                value["incarnation"] = json!(incarnation);
-            }
-            if let Some(person) = crate::seat_accounts::listed_person_id(row) {
-                value["person_id"] = json!(person);
-            }
-            value
-        }).collect::<Vec<_>>(),
+        "credentials": listing.credentials.iter()
+            .map(|row| encode_row(row, orgs, seats))
+            .collect::<Vec<_>>(),
         "grant_tuples": listing.grant_tuples.iter().map(|grant| json!({
             "selector_kind": grant.selector_kind, "selector": grant.selector,
             "operation": grant.operation,
@@ -58,6 +39,133 @@ pub(super) fn encode_with_orgs(
         "undecodable_credentials": listing.undecodable_credentials,
         "undecodable_grants": listing.undecodable_grants,
     })
+}
+
+/// Names every field of the client's row, so that this stops compiling when the
+/// client adds one. A field left out here comes back as "unknown" after a
+/// restart, and the vault's unchanged list then never corrects it. Save the new
+/// field and raise [`LISTING_FORMAT`].
+fn encode_row(
+    row: &ListedCredential,
+    orgs: &BTreeMap<String, String>,
+    seats: &crate::seat_accounts::SeatAccounts,
+) -> Value {
+    let ListedCredential {
+        provider,
+        fusiform_provider_id,
+        hosts,
+        resource,
+        scopes,
+        incarnation,
+        plan_tier_observed_at_ms,
+        plan_tier_since_ms,
+        token_ends_at_ms,
+        id,
+        categories,
+        credential_type,
+        serves,
+        provider_ids,
+        auth_method,
+        refresh_adapter,
+        state,
+        record_version,
+        operations,
+        account_id,
+        email,
+        org_name,
+        // Rows of one credential can disagree; `orgs` holds the settled value.
+        org_id: _,
+        // Every reader goes through `listed_person_id`.
+        person_id: _,
+        plan_tier,
+        plan_tier_source,
+        charge_basis,
+        charge_basis_source,
+        condition,
+        github_app,
+    } = row;
+    let mut value = json!({
+        "id": id, "categories": categories, "type": credential_type,
+        "serves": serves, "provider_ids": provider_ids,
+        "auth_method": auth_method, "refresh_adapter": refresh_adapter,
+        "state": state, "record_version": record_version,
+        "operations": operations,
+        "account_id": account_id.as_deref().map(|id| seats.vault_account(id)),
+        "email": email, "org_name": org_name, "plan_tier": plan_tier,
+        "plan_tier_source": plan_tier_source,
+    });
+    for (name, known) in [
+        ("condition", condition.as_ref().map(condition_json)),
+        ("org_id", orgs.get(id).map(|org| json!(org))),
+        ("incarnation", incarnation.as_ref().map(|it| json!(it))),
+        (
+            "person_id",
+            crate::seat_accounts::listed_person_id(row).map(|it| json!(it)),
+        ),
+        ("charge_basis", charge_basis_name(*charge_basis)),
+        (
+            "charge_basis_source",
+            charge_basis_source_name(*charge_basis_source),
+        ),
+        ("provider", provider.as_ref().map(|it| json!(it))),
+        (
+            "fusiform_provider_id",
+            fusiform_provider_id.as_ref().map(|it| json!(it)),
+        ),
+        ("hosts", hosts.as_ref().map(|it| json!(it))),
+        ("resource", resource.as_ref().map(|it| json!(it))),
+        ("scopes", scopes.as_ref().map(|it| json!(it))),
+        (
+            "plan_tier_observed_at_ms",
+            plan_tier_observed_at_ms.map(|at| json!(at)),
+        ),
+        ("plan_tier_since_ms", plan_tier_since_ms.map(|at| json!(at))),
+        ("token_ends_at_ms", token_ends_at_ms.map(|at| json!(at))),
+        ("github_app", github_app.as_ref().map(github_app_json)),
+    ] {
+        if let Some(known) = known {
+            value[name] = known;
+        }
+    }
+    value
+}
+
+fn charge_basis_name(basis: ChargeBasis) -> Option<Value> {
+    match basis {
+        ChargeBasis::MeteredApi => Some(json!("metered_api")),
+        ChargeBasis::SubscriptionIncluded => Some(json!("subscription_included")),
+        ChargeBasis::Unknown => None,
+    }
+}
+
+fn charge_basis_source_name(source: ChargeBasisSource) -> Option<Value> {
+    match source {
+        ChargeBasisSource::Override => Some(json!("override")),
+        ChargeBasisSource::Plan => Some(json!("plan")),
+        ChargeBasisSource::Method => Some(json!("method")),
+        ChargeBasisSource::Unknown => None,
+    }
+}
+
+fn github_app_json(app: &ListedGitHubApp) -> Value {
+    let ListedGitHubApp {
+        app_id,
+        slug,
+        created_by,
+        created_at_ms,
+        agent,
+    } = app;
+    let mut value = json!({"app_id": app_id, "slug": slug});
+    if let Some(created_by) = created_by {
+        value["created_by"] = json!(created_by);
+    }
+    if let Some(created_at_ms) = created_at_ms {
+        value["created_at_ms"] = json!(created_at_ms);
+    }
+    if let Some(agent) = agent {
+        value["agent"] = json!(agent);
+    }
+    value
 }
 
 pub(crate) fn condition_json(
@@ -68,13 +176,35 @@ pub(crate) fn condition_json(
 
 pub(super) fn persisted_view(row: striatum_store::PersistedVaultRoster) -> Option<String> {
     let roster: Value = serde_json::from_str(&row.roster_json).ok()?;
-    // An older router may have saved the same view without listing metadata
-    // it did not yet understand. Replace that snapshot on the first live read.
-    (roster["listing_includes_conditions"] == true
-        && roster["listing"].is_object()
-        && roster["listing_includes_org_ids"] == true
-        && roster["listing_includes_incarnation"] == true)
-        .then_some(row.view)
+    complete(&roster).then_some(row.view)
+}
+
+/// The set of row fields a saved listing holds. Raise it whenever
+/// [`encode_row`] saves another one, or listings saved before would keep
+/// passing for complete.
+const LISTING_FORMAT: u64 = 2;
+
+/// What versions before [`LISTING_FORMAT`] look for instead of it.
+const OLDER_MARKS: [&str; 3] = [
+    "listing_includes_conditions",
+    "listing_includes_org_ids",
+    "listing_includes_incarnation",
+];
+
+pub(super) fn mark_complete(roster: &mut Value) {
+    roster["listing_format"] = json!(LISTING_FORMAT);
+    for mark in OLDER_MARKS {
+        roster[mark] = json!(true);
+    }
+}
+
+/// Whether the snapshot holds everything this version reads from a listing. An
+/// older router may have saved the same view without listing metadata it did
+/// not yet understand. The first live read then replaces that snapshot.
+fn complete(roster: &Value) -> bool {
+    roster["listing"].is_object()
+        && roster["listing_format"] == LISTING_FORMAT
+        && OLDER_MARKS.iter().all(|mark| roster[mark] == true)
 }
 
 pub(crate) fn restore_credential_listing(
@@ -124,6 +254,9 @@ pub(crate) fn restore_credential_listing(
                 );
             }
             credentials.apply_listing(&listing, row.fetched_at.max(0) as u64);
+            if !complete(&roster) {
+                credentials.reread_listing();
+            }
         }
         _ => tracing::warn!("persisted credential listing invalid; awaiting a live listing"),
     }
@@ -131,6 +264,7 @@ pub(crate) fn restore_credential_listing(
 
 #[cfg(test)]
 mod tests {
+    use super::super::SharedAccountQuota;
     use super::*;
 
     fn encode(listing: &ScopedCredentialListing) -> Value {
@@ -183,6 +317,123 @@ mod tests {
         old_row.roster_json = old_wire.to_string();
         assert_eq!(persisted_view(row).as_deref(), Some("same-digest"));
         assert_eq!(persisted_view(old_row), None);
+    }
+
+    /// One login with a value in every field the client decodes.
+    fn full_row() -> Value {
+        json!({
+            "id": "apikey:example-plan", "categories": ["llm-provider", "web-search"],
+            "type": "apikey", "serves": ["example"], "provider_ids": ["example-plan"],
+            "auth_method": "apikey", "refresh_adapter": "example", "state": "active",
+            "record_version": 3, "operations": ["get", "list"], "account_id": "account-1",
+            "email": "person@example.com", "org_name": "Example", "org_id": "org-1",
+            "person_id": "person-1", "plan_tier": "free", "plan_tier_source": "operator",
+            "plan_tier_observed_at_ms": 1_800_000_000_000_i64,
+            "plan_tier_since_ms": 1_800_000_000_001_i64,
+            "token_ends_at_ms": 1_800_000_000_002_i64,
+            "charge_basis": "subscription_included", "charge_basis_source": "override",
+            "condition": {"reason": "needs_reauth", "since_ms": 1_800_000_000_003_i64},
+            "incarnation": "00000000000000000000000000000001",
+            "provider": "example", "fusiform_provider_id": "example-plan",
+            "hosts": ["api.example.com"], "resource": "https://mcp.example.com",
+            "scopes": ["read"],
+            "github_app": {"app_id": "1", "slug": "example", "created_by": "vault",
+                "created_at_ms": 1_800_000_000_004_i64, "agent": "agent_example"}
+        })
+    }
+
+    fn listing_of(row: Value) -> ScopedCredentialListing {
+        let reply = json!({"result": {"view": "same-digest", "credentials": [row],
+            "grant_tuples": []}});
+        let listing = decode_list_scoped_reply(reply).unwrap();
+        assert_eq!(listing.undecodable_credentials, Vec::<String>::new());
+        listing
+    }
+
+    #[test]
+    fn every_field_of_a_login_survives_a_restart() {
+        let listing = listing_of(full_row());
+        let default = format!("{:?}", ListedCredential::default());
+        for field in format!("{:?}", listing.credentials[0]).split(", ") {
+            assert!(
+                !field.ends_with(": None"),
+                "{field} is not filled in this test's row; the empty row is {default}"
+            );
+        }
+        let saved = encode(&listing);
+        assert_eq!(saved["credentials"], json!([full_row()]));
+        let restored = decode_list_scoped_reply(json!({ "result": saved })).unwrap();
+        assert_eq!(restored.credentials, listing.credentials);
+        // Listings that were saved without a new field must not pass for complete.
+        let fields: Vec<_> = saved["credentials"][0]
+            .as_object()
+            .unwrap()
+            .keys()
+            .cloned()
+            .collect();
+        assert_eq!(
+            (LISTING_FORMAT, fields.len()),
+            (2, 30),
+            "raise LISTING_FORMAT together with the saved fields: {fields:?}"
+        );
+    }
+
+    /// The digest covers the vault's list, not what an older version saved of it.
+    #[test]
+    fn a_listing_saved_without_its_charge_basis_is_replaced_by_the_same_digest() {
+        let scratch = cortexkit_test_support::ScratchDir::new("listing-charge-basis");
+        let store = striatum_store::SqliteRouteStateStore::open(&striatum_store::dev_descriptor(
+            "striatum",
+            scratch.join("store.db").to_string_lossy().into_owned(),
+        ))
+        .unwrap();
+        let live = listing_of(full_row());
+        let state = SharedAccountQuota::default();
+        let basis = |credentials: &crate::BrocaCredentials| {
+            credentials.listed_credentials()[0].charge_basis
+        };
+        let restart = || {
+            let mut credentials = crate::BrocaCredentials::default();
+            restore_credential_listing(&store, &mut credentials);
+            credentials
+        };
+
+        // What a version before the format mark wrote for the same list.
+        let mut old =
+            super::super::apply_roster_listing(&mut Default::default(), &live, 1).unwrap();
+        let mut wire: Value = serde_json::from_str(&old.roster_json).unwrap();
+        wire.as_object_mut().unwrap().remove("listing_format");
+        for field in ["charge_basis", "charge_basis_source"] {
+            wire["listing"]["credentials"][0]
+                .as_object_mut()
+                .unwrap()
+                .remove(field);
+        }
+        old.roster_json = wire.to_string();
+        crate::account_writer::put_account_vault_roster(&store, &old).unwrap();
+
+        let mut credentials = restart();
+        assert_eq!(basis(&credentials), ChargeBasis::Unknown);
+        assert!(
+            credentials.apply_listing(&live, 2),
+            "the first live read counts"
+        );
+        assert_eq!(basis(&credentials), ChargeBasis::SubscriptionIncluded);
+        assert!(
+            !credentials.apply_listing(&live, 3),
+            "the next one is no news"
+        );
+
+        // That read is also saved, and the next restart is complete.
+        let mut view = store
+            .account_vault_roster()
+            .unwrap()
+            .and_then(persisted_view);
+        assert_eq!(view, None);
+        super::super::reconcile::apply_listing(&store, &state, &live, 2, &mut view).unwrap();
+        let mut credentials = restart();
+        assert_eq!(basis(&credentials), ChargeBasis::SubscriptionIncluded);
+        assert!(!credentials.apply_listing(&live, 4));
     }
 
     #[test]

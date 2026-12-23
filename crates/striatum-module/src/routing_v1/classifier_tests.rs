@@ -1154,3 +1154,34 @@ async fn broca_declares_classification_for_computers_without_settings() {
     harness.edit_config(|config| config["consumers"][CONSUMER] = json!({"owner": "broca"}));
     assert_eq!(picks(&broca).await, from_settings);
 }
+
+/// Decision models follow the same rule as chat models: one that costs nothing
+/// runs by itself only after a person allowed it.
+#[tokio::test]
+async fn a_free_decision_model_waits_for_a_persons_permission() {
+    let harness = rig(
+        |catalog| catalog["models"][JEV]["rate.input"] = json!({"state":"stated_zero"}),
+        |_| {},
+    );
+    let route = harness.bind(reserved("broca"), None).await;
+    let ask = json!({"iq":0,"input_tokens":1000});
+    assert_eq!(route_key(&selected(&route, ask.clone()).await), JEV);
+
+    let provider = JEV.split('/').next().unwrap();
+    harness.edit_config(|config| {
+        config["providers"][provider] = json!({});
+    });
+    assert_eq!(route_key(&selected(&route, ask.clone()).await), FLASH);
+    let mut pinned = request(ask.clone());
+    pinned["pin"] = json!(JEV);
+    assert_eq!(
+        route_key(&result(route.call("route.select", &pinned).await)),
+        JEV
+    );
+    // An order in the settings names it, too.
+    harness.edit_config(|config| {
+        config["consumers"][CONSUMER]["mode"] = json!("ladder");
+        config["consumers"][CONSUMER]["ladder"] = json!([JEV]);
+    });
+    assert_eq!(route_key(&selected(&route, ask).await), JEV);
+}

@@ -60,7 +60,9 @@ fn settings() -> Value {
 }
 
 fn prepare(harness: &Harness) {
-    harness.edit_config(|config| *config = settings());
+    harness.edit_config(|config| {
+        *config = super::conformance_tests::with_recorded_defaults(settings())
+    });
     let fact = |provider: &str, model: &str, iq, priced_per_token| {
         catalog_fact(
             &CatalogModel {

@@ -891,7 +891,7 @@ mod tests {
         );
         let efforts = crate::routing_v1::effort_preview::Efforts {
             models: rig.store.get_selection_catalog().unwrap().efforts.clone(),
-            workloads: Default::default(),
+            ..Default::default()
         };
         let workload = efforts.workload("mason", &Default::default(), Some("code"), None);
         let choice = efforts

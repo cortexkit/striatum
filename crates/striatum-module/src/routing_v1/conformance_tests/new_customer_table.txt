@@ -1,0 +1,143 @@
+ChatGPT sign-in
+  worker, difficulty 10  openai/gpt-6-luna | the lowest-cost route that meets the requirements.
+  worker, difficulty 50  openai/gpt-6-luna | the lowest-cost route that meets the requirements.
+  worker, difficulty 70  openai/gpt-6-luna | the lowest-cost route that meets the requirements.
+  worker, difficulty 90  openai/gpt-6.1-sol | the lowest-cost route that meets the requirements.
+  lookup                 openai/gpt-6-luna | the lowest-cost route that meets the requirements.
+  chat summary           openai/gpt-6-luna | the lowest-cost route that meets the requirements.
+  night work             openai/gpt-6-luna | the lowest-cost route that meets the requirements.
+  panel's writer         openai/gpt-6.1-sol | the lowest-cost route that meets the requirements.
+  one-shot call          openai/gpt-6-luna | the lowest-cost route that meets the requirements.
+  audit panel            1 seats: openai/gpt-6-astra | diversity_unmeetable
+Claude sign-in
+  worker, difficulty 10  anthropic/claude-haiku-5-5 | the lowest-cost route that meets the requirements.
+  worker, difficulty 50  anthropic/claude-haiku-5-5 | the lowest-cost route that meets the requirements.
+  worker, difficulty 70  anthropic/claude-haiku-5-5 | the lowest-cost route that meets the requirements.
+  worker, difficulty 90  anthropic/claude-sonnet-5-5 | the lowest-cost route that meets the requirements.
+  lookup                 anthropic/claude-haiku-5-5 | the lowest-cost route that meets the requirements.
+  chat summary           anthropic/claude-haiku-5-5 | the lowest-cost route that meets the requirements.
+  night work             anthropic/claude-haiku-5-5 | the lowest-cost route that meets the requirements.
+  panel's writer         anthropic/claude-sonnet-5-5 | the lowest-cost route that meets the requirements.
+  one-shot call          anthropic/claude-haiku-5-5 | the lowest-cost route that meets the requirements.
+  audit panel            1 seats: anthropic/claude-opus-5-5 | diversity_unmeetable
+Google Antigravity sign-in
+  worker, difficulty 10  google/antigravity-claude-sonnet-5-5:low | the lowest-cost route that meets the requirements.
+  worker, difficulty 50  google/antigravity-claude-sonnet-5-5:low | the lowest-cost route that meets the requirements.
+  worker, difficulty 70  google/antigravity-gemini-4-carbon:medium | the lowest-cost route that meets the requirements.
+  worker, difficulty 90  google/antigravity-claude-opus-5-5:low | the lowest-cost route that meets the requirements.
+  lookup                 google/antigravity-claude-sonnet-5-5:low | the lowest-cost route that meets the requirements.
+  chat summary           google/antigravity-claude-sonnet-5-5:low | the lowest-cost route that meets the requirements.
+  night work             google/antigravity-claude-sonnet-5-5:low | the lowest-cost route that meets the requirements.
+  panel's writer         google/antigravity-claude-opus-5-5:low | the lowest-cost route that meets the requirements.
+  one-shot call          google/antigravity-gemini-4-carbon:medium | the lowest-cost route that meets the requirements.
+  audit panel            1 seats: google/antigravity-claude-opus-5-5:low | floor_unmeetable
+xAI sign-in
+  worker, difficulty 10  xai/grok-build-0.1 | the lowest-cost route that meets the requirements.
+  worker, difficulty 50  xai/grok-build-0.1 | the lowest-cost route that meets the requirements.
+  worker, difficulty 70  xai/grok-build-0.1 | the lowest-cost route that meets the requirements.
+  worker, difficulty 90  xai/grok-build-0.1 | the lowest-cost route that meets the requirements.
+  lookup                 xai/grok-build-0.1 | the lowest-cost route that meets the requirements.
+  chat summary           xai/grok-build-0.1 | the lowest-cost route that meets the requirements.
+  night work             xai/grok-build-0.1 | the lowest-cost route that meets the requirements.
+  panel's writer         xai/grok-build-0.1 | the lowest-cost route that meets the requirements.
+  one-shot call          xai/grok-build-0.1 | the lowest-cost route that meets the requirements.
+  audit panel            1 seats: xai/grok-4.7 | diversity_unmeetable
+Kimi plan key
+  worker, difficulty 10  kimi-code-plan-global/k3 | the lowest-cost route that meets the requirements.
+  worker, difficulty 50  kimi-code-plan-global/k3 | the lowest-cost route that meets the requirements.
+  worker, difficulty 70  kimi-code-plan-global/k3 | the lowest-cost route that meets the requirements.
+  worker, difficulty 90  kimi-code-plan-global/k3 | the lowest-cost route that meets the requirements.
+  lookup                 kimi-code-plan-global/k3 | the lowest-cost route that meets the requirements.
+  chat summary           kimi-code-plan-global/k3 | the lowest-cost route that meets the requirements.
+  night work             kimi-code-plan-global/k3 | the lowest-cost route that meets the requirements.
+  panel's writer         kimi-code-plan-global/k3 | the lowest-cost route that meets the requirements.
+  one-shot call          kimi-code-plan-global/k3 | the lowest-cost route that meets the requirements.
+  audit panel            1 seats: kimi-code-plan-global/k3.1-pro | diversity_unmeetable
+OpenCode Go key
+  worker, difficulty 10  opencode-go/deepseek-v4.1-flash | the lowest-cost route that meets the requirements.
+  worker, difficulty 50  opencode-go/deepseek-v4.1-flash | the lowest-cost route that meets the requirements.
+  worker, difficulty 70  opencode-go/deepseek-v4.1-flash | the lowest-cost route that meets the requirements.
+  worker, difficulty 90  opencode-go/deepseek-v4.1-flash | the lowest-cost route that meets the requirements.
+  lookup                 opencode-go/deepseek-v4.1-flash | the lowest-cost route that meets the requirements.
+  chat summary           opencode-go/deepseek-v4.1-flash | the lowest-cost route that meets the requirements.
+  night work             opencode-go/deepseek-v4.1-flash | the lowest-cost route that meets the requirements.
+  panel's writer         opencode-go/deepseek-v4.1-flash | the lowest-cost route that meets the requirements.
+  one-shot call          opencode-go/deepseek-v4.1-flash | the lowest-cost route that meets the requirements.
+  audit panel            1 seats: opencode-go/deepseek-v4.1-flash | diversity_unmeetable
+Ollama Cloud key
+  worker, difficulty 10  ollama-cloud/glm-5.2 | the lowest-cost route that meets the requirements.
+  worker, difficulty 50  ollama-cloud/glm-5.2 | the lowest-cost route that meets the requirements.
+  worker, difficulty 70  ollama-cloud/glm-5.2 | the lowest-cost route that meets the requirements.
+  worker, difficulty 90  ollama-cloud/glm-5.2 | the lowest-cost route that meets the requirements.
+  lookup                 ollama-cloud/glm-5.2 | the lowest-cost route that meets the requirements.
+  chat summary           ollama-cloud/glm-5.2 | the lowest-cost route that meets the requirements.
+  night work             ollama-cloud/glm-5.2 | the lowest-cost route that meets the requirements.
+  panel's writer         ollama-cloud/glm-5.2 | the lowest-cost route that meets the requirements.
+  one-shot call          ollama-cloud/glm-5.2 | the lowest-cost route that meets the requirements.
+  audit panel            1 seats: ollama-cloud/glm-5.2 | diversity_unmeetable
+plan listed at zero
+  worker, difficulty 10  example-zero-plan/k3 | the lowest-cost route that meets the requirements.
+  worker, difficulty 50  example-zero-plan/k3 | the lowest-cost route that meets the requirements.
+  worker, difficulty 70  example-zero-plan/k3 | the lowest-cost route that meets the requirements.
+  worker, difficulty 90  example-zero-plan/k3 | the lowest-cost route that meets the requirements.
+  lookup                 example-zero-plan/k3 | the lowest-cost route that meets the requirements.
+  chat summary           example-zero-plan/k3 | the lowest-cost route that meets the requirements.
+  night work             example-zero-plan/k3 | the lowest-cost route that meets the requirements.
+  panel's writer         example-zero-plan/k3 | the lowest-cost route that meets the requirements.
+  one-shot call          example-zero-plan/k3 | the lowest-cost route that meets the requirements.
+  audit panel            1 seats: example-zero-plan/k3.1-pro | diversity_unmeetable
+plan with a free model
+  worker, difficulty 10  example-mixed-plan/k3 | the lowest-cost route that meets the requirements.
+  worker, difficulty 50  example-mixed-plan/k3 | the lowest-cost route that meets the requirements.
+  worker, difficulty 70  example-mixed-plan/k3 | the lowest-cost route that meets the requirements.
+  worker, difficulty 90  example-mixed-plan/k3 | the lowest-cost route that meets the requirements.
+  lookup                 example-mixed-plan/k3 | the lowest-cost route that meets the requirements.
+  chat summary           example-mixed-plan/k3 | the lowest-cost route that meets the requirements.
+  night work             example-mixed-plan/k3 | the lowest-cost route that meets the requirements.
+  panel's writer         example-mixed-plan/k3 | the lowest-cost route that meets the requirements.
+  one-shot call          example-mixed-plan/k3 | the lowest-cost route that meets the requirements.
+  audit panel            1 seats: example-mixed-plan/k3 | diversity_unmeetable
+OpenAI pay-per-use key
+  worker, difficulty 10  refused: no_route (no_available_model); asks about the paid key of openai
+  worker, difficulty 50  refused: no_route (no_available_model); asks about the paid key of openai
+  worker, difficulty 70  refused: no_route (no_available_model); asks about the paid key of openai
+  worker, difficulty 90  refused: no_route (no_available_model); asks about the paid key of openai
+  lookup                 refused: no_route (no_available_model); asks about the paid key of openai
+  chat summary           refused: no_route (no_available_model); asks about the paid key of openai
+  night work             refused: no_route (no_available_model); asks about the paid key of openai
+  panel's writer         refused: no_route (no_available_model); asks about the paid key of openai
+  one-shot call          refused: no_route (no_available_model); asks about the paid key of openai
+  audit panel            0 seats:  | size_reduced
+no credential
+  worker, difficulty 10  refused: no_route (no_available_model)
+  worker, difficulty 50  refused: no_route (no_available_model)
+  worker, difficulty 70  refused: no_route (no_available_model)
+  worker, difficulty 90  refused: no_route (no_available_model)
+  lookup                 refused: no_route (no_available_model)
+  chat summary           refused: no_route (no_available_model)
+  night work             refused: no_route (no_available_model)
+  panel's writer         refused: no_route (no_available_model)
+  one-shot call          refused: no_route (no_available_model)
+  audit panel            0 seats:  | size_reduced
+Kimi plan key and an allowed OpenAI key
+  worker, difficulty 10  kimi-code-plan-global/k3 | the lowest-cost route that meets the requirements.
+  worker, difficulty 50  kimi-code-plan-global/k3 | the lowest-cost route that meets the requirements.
+  worker, difficulty 70  kimi-code-plan-global/k3 | the lowest-cost route that meets the requirements.
+  worker, difficulty 90  kimi-code-plan-global/k3 | the lowest-cost route that meets the requirements.
+  lookup                 kimi-code-plan-global/k3 | the lowest-cost route that meets the requirements.
+  chat summary           kimi-code-plan-global/k3 | the lowest-cost route that meets the requirements.
+  night work             kimi-code-plan-global/k3 | the lowest-cost route that meets the requirements.
+  panel's writer         kimi-code-plan-global/k3 | the lowest-cost route that meets the requirements.
+  one-shot call          kimi-code-plan-global/k3 | the lowest-cost route that meets the requirements.
+  audit panel            2 seats: kimi-code-plan-global/k3.1-pro, openai/gpt-6-astra | diversity_unmeetable
+the same, compared by price
+  worker, difficulty 10  openai/gpt-6-luna | the lowest-cost route that meets the requirements.
+  worker, difficulty 50  openai/gpt-6-luna | the lowest-cost route that meets the requirements.
+  worker, difficulty 70  openai/gpt-6-luna | the lowest-cost route that meets the requirements.
+  worker, difficulty 90  kimi-code-plan-global/k3 | the lowest-cost route that meets the requirements.
+  lookup                 openai/gpt-6-luna | the lowest-cost route that meets the requirements.
+  chat summary           openai/gpt-6-luna | the lowest-cost route that meets the requirements.
+  night work             openai/gpt-6-luna | the lowest-cost route that meets the requirements.
+  panel's writer         kimi-code-plan-global/k3 | the lowest-cost route that meets the requirements.
+  one-shot call          openai/gpt-6-luna | the lowest-cost route that meets the requirements.
+  audit panel            2 seats: openai/gpt-6-astra, kimi-code-plan-global/k3.1-pro | diversity_unmeetable

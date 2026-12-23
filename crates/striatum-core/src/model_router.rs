@@ -133,6 +133,8 @@ pub struct ModelRouteStateSnapshot {
     /// Keyless routes sharing a capacity with a login-requiring sibling.
     /// The shared account state remains available for those siblings only.
     pub keyless_mixed_routes: HashSet<String>,
+    /// Every route that a runner serves without a login.
+    pub keyless_routes: HashSet<String>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, serde::Deserialize, serde::Serialize)]
@@ -1858,12 +1860,10 @@ pub(crate) fn subscription_route_covered(
     route: &ModelRoute,
     predicate: Option<&dyn Fn(&ModelRoute) -> bool>,
 ) -> bool {
-    route
-        .fact
-        .billing_plane
-        .as_ref()
-        .is_some_and(|plane| plane.kind == "quota_proxy")
-        || predicate.is_some_and(|pred| pred(route))
+    crate::billing::plan_pays(
+        route.fact.billing_plane.as_ref(),
+        predicate.is_some_and(|pred| pred(route)),
+    )
 }
 
 /// Everything in the objective after the cost line: quota terms, abundance,
@@ -2177,6 +2177,42 @@ pub(crate) fn quality_gate(
     }
 }
 
+/// The rejection of a pay-per-use route that could do the job but isn't
+/// needed, because a plan covers it.
+pub const REASON_AFTER_PLANS: &str = "after_plans";
+
+/// Whether each request to the route costs money. A route without a login, or
+/// one whose prices are stated as zero, costs nothing.
+pub(crate) fn route_is_paid(
+    route: &ModelRoute,
+    covered: bool,
+    snapshot: Option<&ModelRouteStateSnapshot>,
+) -> bool {
+    !covered
+        && !route.fact.states_free_rates()
+        && !snapshot.is_some_and(|snapshot| snapshot.keyless_routes.contains(&route.route_key))
+}
+
+/// Take the pay-per-use routes out of a shortlist while a plan covers another
+/// route on it, and return them. `billing` says for a route whether a plan
+/// covers it and has room now, and whether it is paid.
+pub(crate) fn hold_back_paid(
+    gate: &mut QualityGate,
+    config: &RoutingConfig,
+    billing: impl Fn(usize) -> (bool, bool),
+) -> Vec<usize> {
+    // Below the bar, no plan does the job well enough either.
+    if !config.paid_after_plans
+        || gate.best_effort
+        || !gate.shortlist.iter().any(|&idx| billing(idx).0)
+    {
+        return Vec::new();
+    }
+    let (held, kept) = gate.shortlist.iter().partition(|&&idx| billing(idx).1);
+    gate.shortlist = kept;
+    held
+}
+
 /// The unit one shortlist is priced in, the same for all of its routes.
 pub(crate) struct PricingUnit {
     pub use_profiles: bool,
@@ -2313,6 +2349,8 @@ fn admit_and_price_shortlist(
     availability_rejections: &HashMap<String, String>,
     profiles: &RouteTaskProfiles,
     mut evaluation: Option<&mut RouteEvaluation>,
+    slots: Option<&ConcurrencySlots>,
+    concurrency: Option<&crate::concurrency_availability::ConcurrencyAvailability>,
     allow_unscored_decisions: bool,
 ) -> Result<PricedAdmission, NoRouteError> {
     let requirements = input.requirements;
@@ -2449,19 +2487,37 @@ fn admit_and_price_shortlist(
     let min_band = input
         .min_best_effort_adequacy
         .unwrap_or(MIN_BEST_EFFORT_ADEQUACY);
-    let QualityGate {
-        shortlist,
-        best_effort,
-        cleared_count,
-        max_adequacy,
-        refusal,
-    } = quality_gate(
+    let mut gate = quality_gate(
         admissible
             .iter()
             .map(|a| (a.adequacy.adequacy, a.adequacy.clears_adequacy_floor())),
         config.allow_best_effort,
         min_band,
     );
+    let covered = |route: &ModelRoute| {
+        subscription_route_covered(route, input.is_subscription_route.as_deref())
+    };
+    let held_back = hold_back_paid(&mut gate, config, |idx| {
+        let route = &admissible[idx].route;
+        let covered = covered(route);
+        let full = concurrency.is_some_and(|c| c.accounts(&route.route_key).is_some())
+            || slots.is_some_and(|slots| slots.saturated(&route.capacity_key).is_some());
+        (
+            covered && !full,
+            route_is_paid(route, covered, input.runtime_snapshot.as_ref()),
+        )
+    });
+    let held_back: Vec<String> = held_back
+        .into_iter()
+        .map(|idx| admissible[idx].route.route_key.clone())
+        .collect();
+    let QualityGate {
+        shortlist,
+        best_effort,
+        cleared_count,
+        max_adequacy,
+        refusal,
+    } = gate;
     if let Some(reason) = refusal {
         let refuse_below_bar = reason == RouteFailureReason::NoAdequateRoute;
         // Find the highest-adequacy survivor rejected by the quality policy.
@@ -2551,8 +2607,7 @@ fn admit_and_price_shortlist(
         .into_iter()
         .map(|idx| {
             let a = &admissible[idx];
-            let is_sub =
-                subscription_route_covered(&a.route, input.is_subscription_route.as_deref());
+            let is_sub = covered(&a.route);
             let basis = cost_basis(
                 &a.route,
                 use_basket,
@@ -2601,7 +2656,17 @@ fn admit_and_price_shortlist(
         })
         .collect();
 
+    let after_plans: Vec<RejectedRoute> = held_back
+        .into_iter()
+        .map(|route_key| RejectedRoute {
+            route_key,
+            reason: REASON_AFTER_PLANS.into(),
+            detail: Some("a plan covers this job, and paid use comes after plans".into()),
+            credential_ids: Vec::new(),
+        })
+        .collect();
     if let Some(view) = evaluation {
+        view.excluded.extend(after_plans.iter().cloned());
         view.adequate = scored
             .iter()
             .filter_map(|s| {
@@ -2639,6 +2704,7 @@ fn admit_and_price_shortlist(
             })
             .collect();
     }
+    rejected.extend(after_plans);
     Ok(PricedAdmission {
         admissible,
         rejected,
@@ -2697,6 +2763,8 @@ pub fn price_selection_shortlist_with_profiles(
         &[],
         &HashMap::new(),
         profiles,
+        None,
+        None,
         None,
         false,
     )?;
@@ -2851,6 +2919,8 @@ pub fn evaluate_model_route_with_concurrency(
         availability_rejections,
         profiles,
         evaluation,
+        slots,
+        concurrency,
         allow_unscored_decisions,
     )?;
 
@@ -3005,6 +3075,17 @@ pub fn evaluate_model_route_with_concurrency(
                 )
             }),
     );
+    let passed_over: Vec<&str> = rejected
+        .iter()
+        .filter(|route| route.reason == REASON_AFTER_PLANS)
+        .map(|route| route.route_key.as_str())
+        .collect();
+    if !passed_over.is_empty() {
+        explanation.push(format!(
+            "pay-per-use routes not compared, because a plan covers this job (paid_keys: after_plans): {}",
+            passed_over.join(", ")
+        ));
+    }
     if let Some(saturation) = &slot_saturation {
         explanation.extend(saturation.explanation_lines());
         rejected.extend(saturation.skipped.iter().map(|skipped| RejectedRoute {
@@ -4835,3 +4916,7 @@ mod availability_credential_tests {
         assert!(unavailable.credential_ids.is_empty());
     }
 }
+
+#[cfg(test)]
+#[path = "paid_after_plans_tests.rs"]
+mod paid_after_plans_tests;

@@ -197,7 +197,7 @@
           ]
         },
         "enforcement_enabled": {
-          "default": false,
+          "default": true,
           "description": "Choose whether requests over these limits are blocked or only counted.",
           "title": "Enforce request limits",
           "type": "boolean",
@@ -1208,8 +1208,8 @@
           "x-ck-required": false
         },
         "mode": {
-          "default": "additive",
-          "description": "Add a fixed-scale penalty (`additive`) or multiply the estimated cost (`cost_scaled`).",
+          "default": "cost_scaled",
+          "description": "Add a fixed-scale penalty (`additive`) or multiply the estimated cost (`cost_scaled`). Omit to use `cost_scaled`, or `additive` when `threshold`, `doubling` or `base` is set.",
           "enum": [
             "additive",
             "cost_scaled"
@@ -2081,7 +2081,7 @@
       "$ref": "#/$defs/CapSettings",
       "default": {
         "accounts": {},
-        "enforcement_enabled": false,
+        "enforcement_enabled": true,
         "models": {},
         "plans": {},
         "providers": {}
@@ -2179,8 +2179,14 @@
       "x-ck-level": "expert"
     },
     "head_agents": {
-      "default": [],
-      "description": "Names of operator-facing agents allowed to use reserved subscription quota, ignoring case.",
+      "default": [
+        "alfonso",
+        "head",
+        "opencode",
+        "pi",
+        "claude-code"
+      ],
+      "description": "Names of operator-facing agents allowed to use reserved subscription quota, ignoring case. A list here replaces the built-in names; an empty list means no agent.",
       "items": {
         "description": "Name of one agent allowed to use reserved quota.",
         "type": "string",
@@ -2254,7 +2260,7 @@
     "overqualification": {
       "$ref": "#/$defs/OverqualificationSection",
       "default": {
-        "mode": "additive"
+        "mode": "cost_scaled"
       },
       "description": "How much to discourage using a stronger model than a request needs.",
       "title": "Penalty for using stronger models",
@@ -2264,6 +2270,22 @@
         "user"
       ],
       "x-ck-level": "expert"
+    },
+    "paid_keys": {
+      "default": "after_plans",
+      "description": "Whether routing uses a pay-per-use key by itself only when no plan can do the job (`after_plans`), or whenever it is cheaper (`by_price`).",
+      "enum": [
+        "after_plans",
+        "by_price"
+      ],
+      "title": "When to use pay-per-use keys",
+      "type": "string",
+      "x-ck-apply": "live",
+      "x-ck-fleet": true,
+      "x-ck-layers": [
+        "user"
+      ],
+      "x-ck-level": "advanced"
     },
     "panels": {
       "$ref": "#/$defs/PanelPolicies",

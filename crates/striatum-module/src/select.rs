@@ -1499,7 +1499,7 @@ async fn handle_select_panel(
     };
     let efforts = routing_v1::effort_preview::Efforts {
         models: prepared.catalog_snapshot.efforts.clone(),
-        workloads: Default::default(),
+        ..Default::default()
     };
     let workload = efforts.workload(panel_consumer.id(), &operator_config, None, None);
     let mut choices = HashMap::new();

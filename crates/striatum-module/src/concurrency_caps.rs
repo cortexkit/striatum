@@ -68,7 +68,7 @@ pub(crate) struct ModelCapOverride {
     pub(crate) limit: CapLimit,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
 #[serde(default, deny_unknown_fields)]
 pub(crate) struct CapSettings {
     /// Choose whether requests over these limits are blocked or only counted.
@@ -86,6 +86,18 @@ pub(crate) struct CapSettings {
     /// Limits by provider/account.
     #[schemars(title = "Limits by account")]
     pub(crate) accounts: BTreeMap<String, CapOverride>,
+}
+
+impl Default for CapSettings {
+    fn default() -> Self {
+        Self {
+            enforcement_enabled: true,
+            providers: Default::default(),
+            plans: Default::default(),
+            models: Default::default(),
+            accounts: Default::default(),
+        }
+    }
 }
 
 impl CapSettings {

@@ -47,7 +47,7 @@ mod new_shape;
 mod settings_schema;
 pub(crate) mod settings_shape;
 pub(crate) use model_limits::ModelLimits;
-pub(crate) use new_shape::SelectionPolicyMemo;
+pub(crate) use new_shape::{RouteCost, SelectionPolicyMemo};
 #[cfg(test)]
 mod automatic_for_tests;
 #[cfg(test)]
@@ -192,12 +192,21 @@ pub(crate) struct ModelPolicyPatch {
     pub only_for: Option<Vec<String>>,
 }
 
-#[derive(Debug, Deserialize, Serialize, Default, Clone, Copy, JsonSchema, PartialEq)]
+#[derive(Debug, Deserialize, Serialize, Clone, Copy, JsonSchema, PartialEq)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum OverqualificationMode {
-    #[default]
     Additive,
     CostScaled,
+}
+
+/// When an automatic pick may use a route that costs money per request. It says
+/// nothing about whether it may at all: that takes a permission of its own.
+#[derive(Debug, Deserialize, Serialize, Default, Clone, Copy, JsonSchema, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum PaidKeys {
+    #[default]
+    AfterPlans,
+    ByPrice,
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -239,6 +248,10 @@ impl LiveConfig {
             .iter()
             .map(|(name, class)| (name.clone(), (*class).into()))
             .collect()
+    }
+
+    pub(crate) fn paid_keys(&self) -> PaidKeys {
+        self.config.model_routing.paid_keys
     }
 
     pub(crate) fn concurrency_caps(&self) -> &crate::concurrency_caps::CapSettings {
@@ -1344,6 +1357,7 @@ impl LiveConfig {
                     .overqualification
                     .resolve()
                     .expect("validated config"),
+                paid_after_plans: section.paid_keys == PaidKeys::AfterPlans,
                 ..Default::default()
             },
             applied,
@@ -1644,8 +1658,8 @@ struct RoutingConfigFile {
     #[serde(default = "default_pin_origin_callers")]
     #[schemars(title = "Callers allowed to mark user choices")]
     pin_origin_callers: Vec<String>,
-    /// Names of operator-facing agents allowed to use reserved subscription quota, ignoring case.
-    #[serde(default)]
+    /// Names of operator-facing agents allowed to use reserved subscription quota, ignoring case. A list here replaces the built-in names; an empty list means no agent.
+    #[serde(default = "default_head_agents")]
     #[schemars(title = "Agents allowed to use reserved quota")]
     head_agents: Vec<String>,
     /// Tasks whose pinned runs may spend a provider's bought API credit, by provider ID.
@@ -1683,6 +1697,20 @@ fn default_pin_origin_callers() -> Vec<String> {
     vec!["reserved:prefrontal".to_owned()]
 }
 
+/// The agents a person talks to directly. Without them, a computer with no
+/// settings would hold the person's own chats back like background work as soon
+/// as a plan keeps quota free. The converter writes the same names, and they are
+/// data because some are also the names of runners, which code never states.
+fn default_head_agents() -> Vec<String> {
+    static NAMES: OnceLock<Vec<String>> = OnceLock::new();
+    NAMES
+        .get_or_init(|| {
+            serde_json::from_value(crate::config_convert::defaults()["head_agents"].take())
+                .expect("the built-in head agents are a list of names")
+        })
+        .clone()
+}
+
 impl Default for RoutingConfigFile {
     fn default() -> Self {
         Self {
@@ -1694,7 +1722,7 @@ impl Default for RoutingConfigFile {
             consumers: Default::default(),
             runners: Default::default(),
             pin_origin_callers: default_pin_origin_callers(),
-            head_agents: Default::default(),
+            head_agents: default_head_agents(),
             purchased_credit_for: Default::default(),
             quota_model_pools: Default::default(),
             catalog: Default::default(),
@@ -2027,6 +2055,10 @@ struct ModelRoutingSection {
     #[schemars(transform = positive_number)]
     #[schemars(title = "Quality score for difficulty 100")]
     quality_at_100: Option<f64>,
+    /// Whether routing uses a pay-per-use key by itself only when no plan can do the job (`after_plans`), or whenever it is cheaper (`by_price`).
+    #[serde(default)]
+    #[schemars(title = "When to use pay-per-use keys")]
+    paid_keys: PaidKeys,
     /// How much to discourage using a stronger model than a request needs.
     #[serde(default)]
     #[schemars(title = "Penalty for using stronger models")]
@@ -2085,13 +2117,17 @@ impl Default for ModelRoutingSection {
 }
 
 /// Discourage models with more reasoning quality than the request needs.
-#[derive(Debug, Deserialize, Serialize, Default, Clone, Copy, JsonSchema)]
+#[derive(Debug, Deserialize, Serialize, Clone, Copy, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct OverqualificationSection {
-    /// Add a fixed-scale penalty (`additive`) or multiply the estimated cost (`cost_scaled`).
-    #[serde(default)]
+    /// Add a fixed-scale penalty (`additive`) or multiply the estimated cost (`cost_scaled`). Omit to use `cost_scaled`, or `additive` when `threshold`, `doubling` or `base` is set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(
+        with = "OverqualificationMode",
+        default = "default_overqualification_mode"
+    )]
     #[schemars(title = "Penalty method")]
-    mode: OverqualificationMode,
+    mode: Option<OverqualificationMode>,
     /// Allow this much reasoning quality above the target before adding a penalty.
     #[schemars(range(min = 0))]
     #[schemars(title = "Extra reasoning score allowed without penalty")]
@@ -2106,15 +2142,36 @@ struct OverqualificationSection {
     base: Option<f64>,
 }
 
+fn default_overqualification_mode() -> Option<OverqualificationMode> {
+    Some(OverqualificationMode::CostScaled)
+}
+
+impl Default for OverqualificationSection {
+    fn default() -> Self {
+        Self {
+            mode: default_overqualification_mode(),
+            threshold: None,
+            doubling: None,
+            base: None,
+        }
+    }
+}
+
 impl OverqualificationSection {
     fn resolve(self) -> Result<OverqualificationConfig, String> {
-        if self.mode == OverqualificationMode::CostScaled
-            && (self.threshold.is_some() || self.doubling.is_some() || self.base.is_some())
-        {
+        let tuned = self.threshold.is_some() || self.doubling.is_some() || self.base.is_some();
+        // Settings written while additive was the default tune it without naming
+        // the mode.
+        let mode = self.mode.unwrap_or(if tuned {
+            OverqualificationMode::Additive
+        } else {
+            OverqualificationMode::CostScaled
+        });
+        if mode == OverqualificationMode::CostScaled && tuned {
             return Err("overqualification.mode cost_scaled uses a fixed curve; threshold, doubling and base are allowed only in additive mode".into());
         }
         let config = OverqualificationConfig {
-            mode: match self.mode {
+            mode: match mode {
                 OverqualificationMode::Additive => {
                     striatum_core::routing_config::OverqualificationMode::Additive
                 }
@@ -2497,7 +2554,7 @@ pub fn default_policy_revision() -> String {
         "sha256:{:x}",
         Sha256::digest(
             format!(
-                "model-routing-default:{DEFAULT_DEMAND_EXPONENT}:overqualification:{}:{}:{}",
+                "model-routing-default:{DEFAULT_DEMAND_EXPONENT}:overqualification:cost_scaled:{}:{}:{}:paid_keys:after_plans",
                 DEFAULT_OVERQUALIFICATION.threshold,
                 DEFAULT_OVERQUALIFICATION.doubling,
                 DEFAULT_OVERQUALIFICATION.base
@@ -3798,23 +3855,27 @@ mod overqualification_config_tests {
 
     #[test]
     fn overqualification_defaults_apply_when_the_file_or_the_section_is_absent() {
-        assert_eq!(
-            apply(None).unwrap().overqualification,
-            DEFAULT_OVERQUALIFICATION
-        );
+        use striatum_core::routing_config::OverqualificationMode::{Additive, CostScaled};
+        let mode = |section: &str| {
+            let document = format!(r#"{{ "overqualification": {section} }}"#);
+            apply(Some(&document)).unwrap().overqualification.mode
+        };
+        assert_eq!(apply(None).unwrap().overqualification.mode, CostScaled);
         assert_eq!(
             apply(Some(r#"{ "model_routing": { "demand_exponent": 0.35 } }"#))
                 .unwrap()
-                .overqualification,
-            DEFAULT_OVERQUALIFICATION
+                .overqualification
+                .mode,
+            CostScaled
         );
+        assert_eq!(mode("{}"), CostScaled);
+        // Tuning from before the default changed still means the additive mode.
+        for tuned in ["threshold", "doubling", "base"] {
+            assert_eq!(mode(&format!(r#"{{ "{tuned}": 30 }}"#)), Additive);
+        }
         assert_eq!(DEFAULT_OVERQUALIFICATION.threshold, 40.0);
         assert_eq!(DEFAULT_OVERQUALIFICATION.doubling, 10.0);
         assert_eq!(DEFAULT_OVERQUALIFICATION.base, 0.05);
-        assert_eq!(
-            DEFAULT_OVERQUALIFICATION.mode,
-            striatum_core::routing_config::OverqualificationMode::Additive
-        );
     }
 
     #[test]
@@ -3852,7 +3913,7 @@ mod overqualification_config_tests {
     }
 
     #[test]
-    fn overqualification_mode_defaults_to_additive_and_cost_scaled_refuses_tuning() {
+    fn overqualification_cost_scaled_refuses_tuning() {
         let config = parse_config(r#"{"overqualification":{"mode":"cost_scaled"}}"#).unwrap();
         assert_eq!(
             config

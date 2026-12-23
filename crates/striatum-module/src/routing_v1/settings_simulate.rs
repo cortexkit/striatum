@@ -14,6 +14,7 @@ use cortexkit_role_routing::errors::Refusal;
 use serde::Serialize;
 use serde_json::{json, Value};
 
+use super::settings_page::quota_returns_at;
 use super::task_preview::{
     preview, without_quota, Candidate, DemandPoint, Fit, PointOutcome, PreviewRefusal, Reach,
     Readiness, RouteChoice, TaskPreview, TaskRequest,
@@ -143,6 +144,18 @@ struct Applies {
 #[derive(Serialize)]
 struct Refused {
     code: String,
+    /// When the first model that is only out of quota can take the job again.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    resets_at_ms: Option<u64>,
+}
+
+impl From<String> for Refused {
+    fn from(code: String) -> Self {
+        Self {
+            code,
+            resets_at_ms: None,
+        }
+    }
 }
 
 #[derive(Serialize)]
@@ -250,13 +263,14 @@ pub(super) async fn simulate(
         catalog.state = PageState::NotLoaded;
     }
     let answer = answer.unwrap_or_else(|| Reply {
-        refused: Some(Refused {
-            code: match catalog.state {
+        refused: Some(
+            match catalog.state {
                 PageState::Withdrawn => "catalog_withdrawn",
                 _ => "catalog_not_loaded",
             }
+            .to_owned()
             .into(),
-        }),
+        ),
         ..Default::default()
     });
     let mut reply = serde_json::to_value(answer).map_err(store_refusal)?;
@@ -400,8 +414,13 @@ impl<'a> Simulation<'a> {
                     why: picked.why,
                 });
             }
-            Err(refusal) => match refused_code(&refusal.code, refusal.reason.as_deref())? {
-                Some(code) => reply.refused = Some(Refused { code }),
+            Err(refusal) => match refused_code(refusal)? {
+                Some(code) => {
+                    reply.refused = Some(Refused {
+                        resets_at_ms: self.reset(&code, &answer, outcome)?,
+                        code,
+                    });
+                }
                 None => return Ok(None),
             },
         }
@@ -458,27 +477,28 @@ impl<'a> Simulation<'a> {
                     })
                     .collect();
                 if let Some(shortfall) = panel.shortfall.filter(|_| seats.is_empty()) {
-                    reply.refused = Some(Refused {
-                        code: empty_panel_code(&json!(shortfall))?,
-                    });
+                    reply.refused = Some(empty_panel_code(&json!(shortfall))?.into());
                 }
                 reply.seats = Some(seats);
             }
             Err(refusal) => {
-                let PreviewRefusal { code, reason } = PreviewRefusal::from(&refusal);
-                let Some(code) = refused_code(&code, reason.as_deref())? else {
+                let Some(code) = refused_code(&PreviewRefusal::from(&refusal))? else {
                     return Ok(None);
                 };
-                reply.refused = Some(Refused { code });
+                reply.refused = Some(code.into());
                 reply.seats = Some(Vec::new());
             }
         }
         Ok(Some(reply))
     }
 
-    /// One row for each model the task could use, cheapest first. A task that
-    /// follows an order uses only the models it names.
-    fn candidates(&self, answer: &TaskPreview, outcome: &PointOutcome) -> Vec<Row> {
+    /// The models the task could use, each by the route that says most about it.
+    /// A task that follows an order uses only the models it names.
+    fn judged<'p>(
+        &self,
+        answer: &'p TaskPreview,
+        outcome: &PointOutcome,
+    ) -> BTreeMap<String, Judged<'p>> {
         let picked = outcome.as_ref().ok().map(|picked| &picked.route);
         let pinned = self
             .config
@@ -519,6 +539,57 @@ impl<'a> Simulation<'a> {
             }
         }
         by_model.retain(|_, judged| judged.is_pick || !never_runs(judged.readiness));
+        by_model
+    }
+
+    /// When the first model that is good enough for the job gets quota again.
+    /// Selection's own refusal can only name the next time to check an account,
+    /// which comes much earlier.
+    fn reset(
+        &self,
+        code: &str,
+        answer: &TaskPreview,
+        outcome: &PointOutcome,
+    ) -> Result<Option<u64>, Refusal> {
+        if code != OUT_OF_QUOTA {
+            return Ok(None);
+        }
+        let models = self.judged(answer, outcome);
+        let mut waiting: Vec<_> = models
+            .iter()
+            .filter(|(_, model)| matches!(model.readiness, Readiness::OutOfQuota { .. }))
+            .collect();
+        // Without a model that is good enough, the task accepts weaker ones.
+        if waiting
+            .iter()
+            .any(|(_, model)| model.fit.iq && model.fit.eq)
+        {
+            waiting.retain(|(_, model)| model.fit.iq && model.fit.eq);
+        }
+        let plans: BTreeSet<&str> = waiting
+            .iter()
+            .filter_map(|(name, _)| Some(name.split_once('/')?.0))
+            .collect();
+        if plans.is_empty() {
+            return Ok(None);
+        }
+        let classes = self
+            .inputs
+            .priced_routes(self.deps, &self.accounts)?
+            .classes;
+        Ok(plans
+            .into_iter()
+            .filter_map(|plan| {
+                let assumed = self.request.out_of_quota.contains(plan);
+                quota_returns_at(plan, assumed, &classes, self.config, self.deps)
+            })
+            .min()
+            .and_then(|reset| u64::try_from(reset).ok()))
+    }
+
+    /// One row for each model the task could use, cheapest first.
+    fn candidates(&self, answer: &TaskPreview, outcome: &PointOutcome) -> Vec<Row> {
+        let by_model = self.judged(answer, outcome);
         let dearest = by_model
             .values()
             .filter_map(|judged| judged.cost)
@@ -686,9 +757,9 @@ const NO_MODEL_ALLOWED: &str = "no_model_allowed";
 
 /// The page's name for a refusal, or routing's own where the page has none.
 /// `None` means selection still waits for its first prices.
-pub(super) fn refused_code(code: &str, reason: Option<&str>) -> Result<Option<String>, Refusal> {
+pub(super) fn refused_code(refusal: &PreviewRefusal) -> Result<Option<String>, Refusal> {
     Ok(Some(
-        match (code, reason) {
+        match (refusal.code.as_str(), refusal.reason.as_deref()) {
             ("routing_not_ready", _) => return Ok(None),
             ("store_error", _) => {
                 return Err(store_refusal("the simulation could not read its inputs"))
@@ -700,6 +771,9 @@ pub(super) fn refused_code(code: &str, reason: Option<&str>) -> Result<Option<St
                 "pin_unavailable",
                 Some("quota_exhausted" | "backoff" | "cooldown" | "concurrency_full"),
             ) => OUT_OF_QUOTA,
+            // The settings allow a model that is only out of quota or paused, so
+            // they are not what the person has to change.
+            ("no_route", Some("no_available_model")) if refusal.temporary => OUT_OF_QUOTA,
             ("no_route", Some("no_available_model")) => NO_MODEL_ALLOWED,
             ("no_route", Some(reason)) => reason,
             (code, _) => code,
@@ -718,11 +792,16 @@ fn empty_panel_code(shortfall: &Value) -> Result<String, Refusal> {
     {
         let reason = cause["reason"].as_str().unwrap_or_default();
         // A member that lost its seat to a refusal carries the refusal.
-        let refusal = cause["detail"]["detail"]["reason"].as_str();
+        let detail = &cause["detail"]["detail"];
+        let refusal = PreviewRefusal {
+            code: reason.to_owned(),
+            reason: detail["reason"].as_str().map(str::to_owned),
+            temporary: detail["reset_at_ms"].is_u64(),
+        };
         if matches!(
             reason,
             "quota_exhausted" | "cooldown_active" | "backoff_active" | "concurrency_full"
-        ) || refused_code(reason, refusal)?.as_deref() == Some(OUT_OF_QUOTA)
+        ) || refused_code(&refusal)?.as_deref() == Some(OUT_OF_QUOTA)
         {
             return Ok(OUT_OF_QUOTA.into());
         }

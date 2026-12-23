@@ -49,6 +49,14 @@ impl RouteBilling {
     }
 }
 
+/// Whether a plan pays for a route: `plane` holds the prices of the login that
+/// serves it, and `account_covered` says whether that login's account counts as
+/// a subscription. A quota-proxy plane prices plan quota, so it identifies a
+/// subscription even when the login's own details don't.
+pub fn plan_pays(plane: Option<&BillingPlane>, account_covered: bool) -> bool {
+    account_covered || plane.is_some_and(|plane| plane.kind == "quota_proxy")
+}
+
 /// Gateway credentials use the upstream API's metered rates, not subscription quota.
 pub fn is_api_metered_auth_method(method: &str) -> bool {
     matches!(method, "apikey" | "gateway")

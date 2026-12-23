@@ -15,7 +15,8 @@ fn events() -> (Vec<Value>, Vec<Value>) {
 
 fn caps(harness: &Harness) {
     harness.edit_config(|config| {
-        config["concurrency"] = json!({"providers":{"synthetic":{"limit":1}}});
+        config["concurrency"] =
+            json!({"enforcement_enabled":false,"providers":{"synthetic":{"limit":1}}});
     });
 }
 

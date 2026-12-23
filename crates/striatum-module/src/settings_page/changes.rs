@@ -26,6 +26,9 @@ pub(crate) enum Change {
         #[serde(deserialize_with = "required")]
         top_score: Option<Number>,
     },
+    PaidKeys {
+        value: String,
+    },
     Rule {
         target: Target,
         task: String,
@@ -235,6 +238,12 @@ impl Editor<'_> {
                 let wanted = score.as_f64();
                 self.set(&[(field, Some(json!(score)))], true, |view| {
                     view.quality_scale().value == wanted
+                })
+            }
+            Change::PaidKeys { value } => {
+                let wanted: crate::config_overrides::PaidKeys = known_value(value)?;
+                self.set(&[(&["paid_keys"], Some(json!(wanted)))], true, |view| {
+                    view.paid_keys().value == wanted
                 })
             }
             Change::Rule {

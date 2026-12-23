@@ -86,8 +86,51 @@ pub(super) struct CatalogPage {
     curated: Vec<CatalogCuratedModel>,
     login_methods: Vec<CatalogCuratedModel>,
     quality_scores: Option<QualityScores>,
+    overrides: Vec<LocalOverride>,
     /// Time-of-day price schedules served beside the models, decoded per page.
     time_windows: Vec<striatum_core::time_windows::TimeWindowSchedule>,
+}
+
+/// A judgment set on this computer in place of the published one. Model Catalog
+/// lists it once under the model's canonical id.
+#[derive(Debug, Deserialize)]
+struct LocalOverride {
+    key: String,
+    fact: String,
+    #[serde(default)]
+    local: Option<Value>,
+}
+
+/// Tell the exclusions a person set on this computer from the published ones.
+fn note_user_exclusions(facts: &mut [FusiformFactUpdate], overrides: &[LocalOverride]) {
+    for (mark, workload) in overrides.iter().filter_map(|mark| {
+        let workload = mark
+            .fact
+            .strip_prefix("workload.")?
+            .strip_suffix(".excluded")?;
+        (mark.local == Some(Value::Bool(true))).then_some((mark, workload))
+    }) {
+        for fact in facts.iter_mut() {
+            let model = fact
+                .canonical_id
+                .as_deref()
+                .filter(|id| !id.trim().is_empty())
+                .map_or_else(
+                    || format!("{}/{}", fact.provider_id, fact.model_id).into(),
+                    std::borrow::Cow::Borrowed,
+                );
+            if model != mark.key {
+                continue;
+            }
+            if let Some(rules) = fact
+                .catalog_efforts
+                .as_mut()
+                .and_then(|efforts| efforts.workloads.get_mut(workload))
+            {
+                rules.excluded_by_user = rules.excluded;
+            }
+        }
+    }
 }
 
 // These disclosures are validated on every page, but routing does not use them.
@@ -271,6 +314,7 @@ impl CatalogPage {
         let curated = optional(&fields, "curated")?;
         let login_methods = optional(&fields, "login_methods")?;
         let quality_scores = optional(&fields, "quality_scores")?;
+        let overrides = optional(&fields, "overrides")?;
         // A malformed schedule is dropped on its own; it never fails the read.
         let time_windows = striatum_core::time_windows::decode_time_windows(
             fields
@@ -289,6 +333,7 @@ impl CatalogPage {
             curated,
             login_methods,
             quality_scores,
+            overrides,
             time_windows,
         })
     }
@@ -320,6 +365,7 @@ impl CatalogPage {
         self.models.0.append(&mut page.models.0);
         self.curated.append(&mut page.curated);
         self.login_methods.append(&mut page.login_methods);
+        self.overrides.append(&mut page.overrides);
         // Pages may repeat the same schedules; keep one copy of each.
         for schedule in page.time_windows {
             if !self.time_windows.contains(&schedule) {
@@ -462,6 +508,7 @@ impl CatalogPage {
         }
         report_unreadable_entries_once(self.catalog_version, &unreadable);
         super::speed_twins::validate_bases(&mut snapshot.facts);
+        note_user_exclusions(&mut snapshot.facts, &self.overrides);
         snapshot.pack();
         Ok(Arc::new(snapshot))
     }

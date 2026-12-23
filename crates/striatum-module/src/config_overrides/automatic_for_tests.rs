@@ -39,13 +39,23 @@ fn the_built_in_rule_for_paid_keys_is_lifted_only_for_the_named_consumers() {
         };
         for consumer in ["mason", "mason.review"] {
             assert!(allowed(consumer, false), "{consumer}");
-            assert!(config.route_allowed_with_default(consumer, ROUTE, false, true));
+            assert!(config.route_allowed_with_default(
+                consumer,
+                ROUTE,
+                false,
+                RouteCost::PayPerUse
+            ));
         }
         // Names match whole dotted segments, and a consumer added later is not
         // in anybody's list.
         for consumer in ["masonry", "installed-later", "head"] {
             assert!(!allowed(consumer, false), "{consumer}");
-            assert!(!config.route_allowed_with_default(consumer, ROUTE, false, true));
+            assert!(!config.route_allowed_with_default(
+                consumer,
+                ROUTE,
+                false,
+                RouteCost::PayPerUse
+            ));
             assert!(allowed(consumer, true), "{consumer} may still name it");
             assert_eq!(
                 config.exclusion_setting(consumer, ROUTE, Some(&paid), false),

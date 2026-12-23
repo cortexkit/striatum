@@ -22,6 +22,8 @@ pub(crate) struct SelectionPass<'a> {
     pub subscription_keys: &'a std::collections::HashSet<String>,
     /// Routes an API key serves whose vault cost setting makes it plan-covered.
     pub key_plan_covered: &'a std::collections::HashSet<String>,
+    /// Routes that cost nothing.
+    pub free_routes: &'a std::collections::HashSet<String>,
     pub priced_per_token: bool,
     pub classifier: bool,
     pub config: &'a RoutingConfig,
@@ -82,6 +84,7 @@ impl SelectionPass<'_> {
                 self.facts,
                 pinned,
                 self.key_plan_covered,
+                self.free_routes,
             ));
         }
         SelectModelRouteInput {

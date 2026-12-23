@@ -6,6 +6,9 @@
 
 use super::*;
 
+const MARKS_LIFTED_EXPLANATION: &str =
+    "the catalog keeps this model from this kind of work, but no other model could do it";
+
 type Choice = (
     Result<
         (SelectedModelRoute, select_policy::OrderBasis),
@@ -290,16 +293,13 @@ impl Selection<'_> {
         ))
     }
 
-    /// Choose a route for this selection's demand. `provenance` is present for a
-    /// live selection, whose refusals are recorded, and absent for a preview.
-    pub(super) fn decide(
-        &self,
-        provenance: Option<&DecisionProvenance>,
-    ) -> Result<Decided, Undecided> {
+    /// [`Self::choose`] with the accounts that have room for another request,
+    /// then with the full ones where the settings or the caller allow that.
+    fn choose_with_room(&self, provenance: Option<&DecisionProvenance>) -> Result<Choice, Refusal> {
         let operator_config = self.sources.operator_config;
         self.use_concurrency
             .set(!self.concurrency.full_routes.is_empty());
-        let mut choice = self.choose().map_err(Undecided::Refused)?;
+        let mut choice = self.choose()?;
         let concurrency_failure = match &choice.0 {
             Err(select_policy::OrderFailure::Score(error)) => {
                 error.reason == RouteFailureReason::ConcurrencyFull
@@ -344,7 +344,36 @@ impl Selection<'_> {
                 }
             }
             self.use_concurrency.set(false);
-            choice = self.choose().map_err(Undecided::Refused)?;
+            choice = self.choose()?;
+        }
+        Ok(choice)
+    }
+
+    /// Choose a route for this selection's demand. `provenance` is present for a
+    /// live selection, whose refusals are recorded, and absent for a preview.
+    pub(super) fn decide(
+        &self,
+        provenance: Option<&DecisionProvenance>,
+    ) -> Result<Decided, Undecided> {
+        let operator_config = self.sources.operator_config;
+        self.marks_lifted.set(false);
+        let mut choice = self
+            .choose_with_room(provenance)
+            .map_err(Undecided::Refused)?;
+        if matches!(&choice.0, Err(select_policy::OrderFailure::Score(error)) if self.lifts_marks(error))
+        {
+            self.marks_lifted.set(true);
+            self.effort_diagnostics
+                .lock()
+                .unwrap()
+                .rejected
+                .retain(|_, reason| !reason.can_be_lifted());
+            choice = self
+                .choose_with_room(provenance)
+                .map_err(Undecided::Refused)?;
+            if let Ok((selected, _)) = &mut choice.0 {
+                selected.explanation.push(MARKS_LIFTED_EXPLANATION.into());
+            }
         }
         let (ordered, request_pin, pin_reason, pin_outcome, ladder_variant, preferred) = choice;
         let (selected, basis, explicit_variant) = match ordered {
@@ -471,7 +500,7 @@ impl Selection<'_> {
         };
         // Login conditions reject routes before any demand is applied, so one
         // answer holds for every demand of a preview.
-        match self.preview {
+        match self.prepared() {
             Some(preview) => preview.login_conditions(find),
             None => find(),
         }
@@ -498,7 +527,7 @@ impl Selection<'_> {
             self.count_account_block_check();
             return true;
         }
-        if let Some(preview) = self.preview.filter(|_| !self.laddered()) {
+        if let Some(preview) = self.prepared().filter(|_| !self.laddered()) {
             return preview.any_blocked_serves(self);
         }
         self.account_blocks.keys().any(|key| {
@@ -530,7 +559,7 @@ impl Selection<'_> {
 
     /// Whether a ladder consumer lists this route. Every other consumer may use
     /// any route.
-    fn ladder_names(&self, key: &str) -> bool {
+    pub(super) fn ladder_names(&self, key: &str) -> bool {
         !self.laddered()
             || self.consumer_policy.ladder.iter().flatten().any(|entry| {
                 work_model_pin::parse_pin(entry, self.facts)

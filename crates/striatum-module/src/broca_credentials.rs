@@ -356,6 +356,8 @@ pub struct CredentialData {
     // A held watch confirms the applied digest without extending the age limit
     // after disconnect. Never restore this evidence from a saved listing.
     watch_confirmed: bool,
+    /// See [`Self::reread_listing`].
+    listing_incomplete: bool,
     providers: HashSet<String>,
     active: usize,
     unmapped: usize,
@@ -1047,6 +1049,13 @@ impl CredentialData {
         credentials
     }
 
+    /// The listing in use comes from a snapshot that an older version saved
+    /// without everything this one reads. The vault's next answer then counts as
+    /// new even when its view is the same.
+    pub(crate) fn reread_listing(&mut self) {
+        self.listing_incomplete = true;
+    }
+
     /// Every successful poll renews freshness. Only a changed view rebuilds the
     /// join, even if tokens refreshed or the previous call failed.
     pub fn apply_listing(&mut self, listing: &ScopedCredentialListing, at_ms: u64) -> bool {
@@ -1073,7 +1082,8 @@ impl CredentialData {
                 && grant.selector == "media-provider"
                 && grant.operation == "list"
         });
-        if self.view.as_deref() == Some(&listing.view) {
+        let incomplete = std::mem::take(&mut self.listing_incomplete);
+        if !incomplete && self.view.as_deref() == Some(&listing.view) {
             return false;
         }
         // Derive seat keys before any account join reads the rows.

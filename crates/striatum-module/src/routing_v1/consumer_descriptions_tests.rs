@@ -41,7 +41,9 @@ fn settings() -> Value {
 }
 
 fn prepare(harness: &Harness) {
-    harness.edit_config(|config| *config = settings());
+    harness.edit_config(|config| {
+        *config = super::conformance_tests::with_recorded_defaults(settings())
+    });
     consumers::replace_catalog(&catalog());
 }
 

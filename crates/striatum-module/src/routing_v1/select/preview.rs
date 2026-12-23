@@ -67,6 +67,11 @@ pub(super) struct Prepared {
     harness_emptied: OnceCell<bool>,
     login_conditions: OnceCell<Option<LoginConditions>>,
     blocked: OnceCell<AloneCandidates>,
+    /// The routes an automatic pick may use whose accounts are out of quota,
+    /// with the scores they would run at.
+    out_of_quota: OnceCell<Vec<ModelFact>>,
+    /// The same state with the catalog's own workload marks lifted.
+    lifted: OnceCell<Box<Prepared>>,
 }
 
 impl Prepared {
@@ -332,6 +337,7 @@ impl<'a> TaskQuery<'a> {
         let mut answer = TaskPreview::default();
         let mut decided: HashMap<DemandKey, usize> = HashMap::new();
         let mut routes = RouteChoices::default();
+        let mut marks_lifted = false;
         for point in self.points {
             let demand = demand_for(point.iq, point.eq);
             let key = if pinned {
@@ -348,6 +354,7 @@ impl<'a> TaskQuery<'a> {
                     selection.recovery_available = recovery;
                 }
                 let outcome = selection.outcome(&mut routes);
+                marks_lifted |= selection.marks_lifted.get();
                 let known = answer.outcomes.iter().position(|known| *known == outcome);
                 known.unwrap_or_else(|| {
                     answer.outcomes.push(outcome);
@@ -356,7 +363,11 @@ impl<'a> TaskQuery<'a> {
             });
             answer.points.push(outcome);
         }
+        // Describe the candidates as the answers saw them: once a mark is lifted
+        // for one demand, it no longer keeps the model from the task.
+        selection.marks_lifted.set(marks_lifted);
         if !classifier {
+            let prepared = selection.prepared().expect("only classifiers have none");
             let fixed_eq = self.typical_eq.filter(|_| !pinned).map(|eq| {
                 let at_zero = demand_for(0.0, Some(f64::from(eq)));
                 let at_top = demand_for(100.0, Some(f64::from(eq)));
@@ -375,7 +386,7 @@ impl<'a> TaskQuery<'a> {
                         .map(|entry| {
                             let state = selection.ladder_entry_state(entry, &scoring.routes);
                             let (model, quality, fixed_eq) = selection
-                                .ladder_entry_quality(entry, &prepared, judged_at, fixed_eq);
+                                .ladder_entry_quality(entry, prepared, judged_at, fixed_eq);
                             LadderEntry {
                                 value: entry.clone(),
                                 state,
@@ -394,7 +405,7 @@ impl<'a> TaskQuery<'a> {
             let (strongest, scale) = prepared.automatic(&selection).routes.scale();
             answer.quality = Some(Quality { strongest, scale });
             answer.candidates = selection.candidates(
-                &prepared,
+                prepared,
                 self.cost_at.is_some(),
                 fixed_eq.filter(|_| answer.ladder.is_none()),
             );
@@ -429,14 +440,86 @@ fn fit(
 #[derive(Default)]
 struct RouteChoices(HashMap<(String, Option<String>), Option<RouteChoice>>);
 
-impl Selection<'_> {
+impl<'a> Selection<'a> {
+    /// What a preview prepared for the marks in force.
+    pub(super) fn prepared(&self) -> Option<&'a Prepared> {
+        self.preview.map(|prepared| {
+            if self.marks_lifted.get() {
+                &**prepared.lifted.get_or_init(Default::default)
+            } else {
+                prepared
+            }
+        })
+    }
+
+    /// Whether the marks that the catalog's publisher set are lifted for this
+    /// demand: no model without one could do the job, and none of those is about
+    /// to return.
+    pub(super) fn lifts_marks(&self, no_route: &NoRouteError) -> bool {
+        !matches!(
+            no_route.reason,
+            RouteFailureReason::ConcurrencyFull | RouteFailureReason::InvalidRequirements
+        ) && !self.efforts.marks_lifted
+            && self.facts.iter().any(|fact| {
+                let key = fact_route_key(fact);
+                self.effort(fact, false, None)
+                    .is_err_and(|reason| reason.can_be_lifted())
+                    && self.available.contains(&key)
+                    && self.ladder_names(&key)
+                    && self.refused_by(fact, &key).is_none()
+            })
+            && !self.requested_harness_emptied_routes()
+            && !self.unmarked_model_returns_soon()
+    }
+
+    /// Whether a model that could do the job is only paused after a rate limit
+    /// or a failure, or being tested. One that is out of quota can be gone for
+    /// days, so it isn't waited for.
+    fn unmarked_model_returns_soon(&self) -> bool {
+        let local;
+        let prepared = match self.prepared() {
+            Some(prepared) => prepared,
+            None => {
+                local = Prepared::default();
+                &local
+            }
+        };
+        let routes = &prepared.automatic(self).routes;
+        routes.rejected().iter().any(|row| {
+            matches!(row.reason.as_str(), "cooldown_active" | "backoff_active")
+                && self.ladder_names(&row.route_key)
+                && routes.could_serve(&row.route_key, &self.demand)
+        }) || {
+            let paused: Vec<_> = self
+                .facts
+                .iter()
+                .filter_map(|fact| {
+                    let key = fact_route_key(fact);
+                    let block = self.account_blocks.get(&key)?;
+                    let pauses = self
+                        .classes?
+                        .pauses_briefly(fact, block, self.priced_per_token);
+                    (pauses && self.available.contains(&key) && self.ladder_names(&key))
+                        .then_some(key)
+                })
+                .collect();
+            let paused = routes.alone(paused.iter().map(String::as_str), self.concurrency);
+            routes.any_alone_serves(&paused, &self.demand, false)
+        }
+    }
+
     fn outcome(&self, routes: &mut RouteChoices) -> PointOutcome {
-        if let Some(preview) = self.preview {
+        if let Some(preview) = self.prepared() {
             preview.following.borrow_mut().clear();
         }
-        let decided = self
-            .decide(None)
-            .map_err(|failure: Undecided| PreviewRefusal::from(failure.code_and_reason()))?;
+        let decided = self.decide(None).map_err(|failure: Undecided| {
+            let mut refusal = PreviewRefusal::from(failure.code_and_reason());
+            if let Undecided::Score(_, error) = &failure {
+                refusal.temporary = error.reason == RouteFailureReason::NoAvailableModel
+                    && (error.earliest_reset.is_some() || self.allowed_route_out_of_quota());
+            }
+            refusal
+        })?;
         let mut resolve = |selected: &SelectedModelRoute, basis, explicit: Option<&str>| {
             routes
                 .0
@@ -467,7 +550,7 @@ impl Selection<'_> {
                 .collect()
         } else {
             let keys = self
-                .preview
+                .prepared()
                 .map(|preview| preview.following.borrow().clone())
                 .unwrap_or_default();
             keys.into_iter()
@@ -482,7 +565,10 @@ impl Selection<'_> {
         };
         let why = if decided.basis != Basis::Automatic || self.laddered() {
             Why::FirstInOrder
-        } else if self.preview.is_some_and(|preview| preview.below_bar.get()) {
+        } else if self
+            .prepared()
+            .is_some_and(|preview| preview.below_bar.get())
+        {
             Why::ClosestBelowBar
         } else {
             Why::CheapestGoodEnough
@@ -492,6 +578,53 @@ impl Selection<'_> {
             why,
             following,
         })
+    }
+
+    /// Whether the task could use a route whose accounts are only out of quota,
+    /// also when nobody knows until when. A route's own quota reading can wall
+    /// it off as well as its accounts, and then the refusal names neither: such
+    /// a route is just not available.
+    fn allowed_route_out_of_quota(&self) -> bool {
+        let Some(preview) = self.prepared() else {
+            return false;
+        };
+        let scoring = preview.automatic(self);
+        let below_bar = self.attempt_config(false, None).allow_best_effort;
+        if self.laddered() {
+            return self.consumer_policy.ladder.iter().flatten().any(|entry| {
+                matches!(
+                    self.ladder_entry_state(entry, &scoring.routes),
+                    Readiness::OutOfQuota { .. }
+                ) && (below_bar
+                    || self
+                        .ladder_entry_quality(entry, preview, Some(self.demand), None)
+                        .1
+                        .and_then(|(_, fit)| fit)
+                        .is_some_and(|fit| fit.iq && fit.eq))
+            });
+        }
+        preview
+            .out_of_quota
+            .get_or_init(|| {
+                self.facts
+                    .iter()
+                    .filter(|fact| fact.mode_of.is_none())
+                    .filter_map(|fact| {
+                        let mut graded = fact.clone();
+                        self.effort(fact, false, None)
+                            .ok()?
+                            .apply_scores(&mut graded);
+                        let waits = matches!(
+                            self.readiness(fact, &scoring.routes),
+                            Readiness::OutOfQuota { .. }
+                        );
+                        (waits && self.refused_by(fact, &fact_route_key(fact)).is_none())
+                            .then_some(graded)
+                    })
+                    .collect()
+            })
+            .iter()
+            .any(|fact| below_bar || scoring.routes.clears(fact, &self.demand))
     }
 
     fn route_choice(
@@ -516,7 +649,7 @@ impl Selection<'_> {
     }
 
     fn automatic_choice(&self, route_key: &str) -> Option<RouteChoice> {
-        let scoring = self.preview?.automatic(self);
+        let scoring = self.prepared()?.automatic(self);
         let fact = self
             .facts
             .iter()
@@ -755,6 +888,10 @@ impl Selection<'_> {
             && !crate::select_concurrency::head(self.sources.operator_config, self.consumer)
     }
 
+    pub(super) fn cost(&self, fact: &ModelFact, route_key: &str) -> RouteCost {
+        RouteCost::of(fact, self.free_routes.contains(route_key))
+    }
+
     /// What keeps a model out of automatic picks.
     fn refused_by(&self, fact: &ModelFact, route_key: &str) -> Option<RefusedBy> {
         let settings = self.sources.operator_config;
@@ -773,7 +910,7 @@ impl Selection<'_> {
             .exclusion_setting(
                 self.consumer,
                 route_key,
-                fact.billing_plane.as_ref(),
+                self.cost(fact, route_key),
                 self.key_plan_covered.contains(route_key),
             )
             .map(RefusedBy::Setting)

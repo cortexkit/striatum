@@ -50,6 +50,9 @@ pub(crate) fn seed_for_test(path: impl AsRef<std::path::Path>, route: &str, fact
 pub(crate) struct Efforts {
     pub models: std::sync::Arc<BTreeMap<String, CatalogEfforts>>,
     pub workloads: BTreeMap<String, String>,
+    /// Ignore the marks that the catalog's publisher set to keep a model from a
+    /// kind of work. Set for a request that would end without a model otherwise.
+    pub marks_lifted: bool,
 }
 
 impl Efforts {
@@ -91,6 +94,29 @@ impl Efforts {
         pinned: bool,
         explicit: Option<&str>,
     ) -> Result<Choice, Rejection> {
+        self.resolve_lifting(fact, targets, workload, pinned, explicit, self.marks_lifted)
+    }
+
+    /// [`Self::resolve`], but `lifted` says whether the publisher's marks hold.
+    pub fn resolve_lifting(
+        &self,
+        fact: &ModelFact,
+        targets: &BTreeMap<String, String>,
+        workload: Option<Workload>,
+        pinned: bool,
+        explicit: Option<&str>,
+        lifted: bool,
+    ) -> Result<Choice, Rejection> {
+        let mark = workload.filter(|_| !pinned).and_then(|workload| {
+            let rules = self.model(fact, targets)?.workloads.get(workload.name)?;
+            rules.excluded.then_some((workload, rules.excluded_by_user))
+        });
+        if let Some((workload, by_user)) = mark.filter(|(_, by_user)| *by_user || !lifted) {
+            return Err(Rejection::WorkloadExcluded {
+                workload: workload.name.to_owned(),
+                by_user,
+            });
+        }
         let mut choice = resolve(
             self.model(fact, targets),
             workload.map(|w| w.name),
@@ -100,6 +126,7 @@ impl Efforts {
             fact.scores.eq,
         )?;
         choice.workload_source = workload.map(|w| w.source);
+        choice.workload_mark_lifted = mark.is_some();
         Ok(choice)
     }
 
@@ -204,6 +231,10 @@ pub(crate) struct Choice {
     pub grade: Grade,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub minimum_unverified: Option<String>,
+    /// The catalog's publisher keeps this model from the workload, but no other
+    /// model was left.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub workload_mark_lifted: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -260,6 +291,8 @@ impl Choice {
 pub(crate) enum Rejection {
     WorkloadExcluded {
         workload: String,
+        #[serde(skip)]
+        by_user: bool,
     },
     WorkloadMinimumUnreachable {
         workload: String,
@@ -269,6 +302,11 @@ pub(crate) enum Rejection {
 }
 
 impl Rejection {
+    /// Whether the model may still do the work when no other model is left.
+    pub fn can_be_lifted(&self) -> bool {
+        matches!(self, Self::WorkloadExcluded { by_user: false, .. })
+    }
+
     pub fn code(&self) -> &'static str {
         match self {
             Self::WorkloadExcluded { .. } => "workload_excluded",
@@ -284,6 +322,10 @@ pub(super) struct Diagnostics {
 }
 
 impl Diagnostics {
+    pub fn any_can_be_lifted(&self) -> bool {
+        self.rejected.values().any(Rejection::can_be_lifted)
+    }
+
     pub fn unverified_models(&self, blocked: &BTreeSet<&str>) -> usize {
         self.minimum_unverified
             .iter()
@@ -311,11 +353,6 @@ fn resolve(
     plain_eq: f64,
 ) -> Result<Choice, Rejection> {
     let rules = model.and_then(|model| workload.and_then(|workload| model.workloads.get(workload)));
-    if !pinned && rules.is_some_and(|rules| rules.excluded) {
-        return Err(Rejection::WorkloadExcluded {
-            workload: workload.unwrap().to_owned(),
-        });
-    }
     let graded = model.and_then(|model| model.graded.as_deref());
     let (mut variant, mut effort_source) = if let Some(explicit) = explicit {
         (Some(explicit), Source::Pin)
@@ -377,5 +414,6 @@ fn resolve(
             eq_effort: eq_effort.to_owned(),
         },
         minimum_unverified,
+        workload_mark_lifted: false,
     })
 }
