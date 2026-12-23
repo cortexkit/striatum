@@ -158,6 +158,35 @@ const OPEN_STATES: &str = "('reserved', 'started', 'expired')";
 const LATEST_COLUMNS: &str = "principal, conversation_hash, provider, admission_id, committed_at, \
      rowid, pin_id, pin_generation, state, admission_valid_until, lease_valid_until, account_id";
 
+/// Every open admission with all its columns, in rowid order. The inner select
+/// repeats the predicate of the partial index `account_admission_open` and needs
+/// only what that index holds, so SQLite finds the rows there without reading a
+/// closed admission. It sorts the few rowids rather than the wide rows, and the
+/// outer select then reads the table in rowid order.
+///
+/// Neither load statement names its index with `INDEXED BY`. Reading everything
+/// is still correct without the index, only slower, but a pinned statement fails
+/// outright when the index is missing or no longer fits, and routing can't start
+/// without this load. The plan tests below notice when SQLite stops using them.
+fn open_admissions_sql(scope: &str) -> String {
+    format!(
+        "SELECT {ADMISSION_COLUMNS}, {scope}, rowid FROM account_admission \
+         WHERE rowid IN (SELECT rowid FROM account_admission WHERE state IN {OPEN_STATES}) \
+         ORDER BY rowid"
+    )
+}
+
+/// The narrow columns of every admission. The index `account_admission_history`
+/// holds all of them, so SQLite reads that index and not the wide table. A
+/// column added here without a new index that also holds it sends the load back
+/// to the table.
+fn admission_history_sql() -> String {
+    format!(
+        "SELECT {LATEST_COLUMNS}, charged, request_bytes, started_at IS NOT NULL \
+         FROM account_admission"
+    )
+}
+
 fn latest_from_row(row: &Row<'_>) -> rusqlite::Result<LatestAdmissionRow> {
     Ok(LatestAdmissionRow {
         principal: row.get(0)?,
@@ -283,40 +312,24 @@ impl AccountTx<'_> {
             } else {
                 "NULL, NULL"
             };
-            let open = collect(
-                conn,
-                &format!(
-                    "SELECT {ADMISSION_COLUMNS}, {scope}, rowid FROM account_admission \
-                     WHERE state IN {OPEN_STATES} ORDER BY rowid"
-                ),
-                [],
-                |row| {
-                    Ok(AdmissionStateRow {
-                        row: admission_from_row(row)?,
-                        input_size_class: row
-                            .get::<_, Option<i64>>(ADMISSION_COLUMN_COUNT)?
-                            .map(|size| u32::try_from(size).unwrap_or(u32::MAX)),
-                        model_decision_id: row.get(ADMISSION_COLUMN_COUNT + 1)?,
-                        rowid: row.get(ADMISSION_COLUMN_COUNT + 2)?,
-                    })
-                },
-            )?;
-            let admissions = collect(
-                conn,
-                &format!(
-                    "SELECT {LATEST_COLUMNS}, charged, request_bytes, started_at IS NOT NULL \
-                     FROM account_admission"
-                ),
-                [],
-                |row| {
-                    Ok(AdmissionScanRow {
-                        latest: latest_from_row(row)?,
-                        charged: row.get::<_, i64>(12)? == 1,
-                        request_bytes: to_u64(row.get(13)?),
-                        started: row.get(14)?,
-                    })
-                },
-            )?;
+            let open = collect(conn, &open_admissions_sql(scope), [], |row| {
+                Ok(AdmissionStateRow {
+                    row: admission_from_row(row)?,
+                    input_size_class: row
+                        .get::<_, Option<i64>>(ADMISSION_COLUMN_COUNT)?
+                        .map(|size| u32::try_from(size).unwrap_or(u32::MAX)),
+                    model_decision_id: row.get(ADMISSION_COLUMN_COUNT + 1)?,
+                    rowid: row.get(ADMISSION_COLUMN_COUNT + 2)?,
+                })
+            })?;
+            let admissions = collect(conn, &admission_history_sql(), [], |row| {
+                Ok(AdmissionScanRow {
+                    latest: latest_from_row(row)?,
+                    charged: row.get::<_, i64>(12)? == 1,
+                    request_bytes: to_u64(row.get(13)?),
+                    started: row.get(14)?,
+                })
+            })?;
             let affinities = collect(
                 conn,
                 &format!("SELECT {AFFINITY_COLUMNS} FROM account_affinity"),
@@ -460,6 +473,9 @@ fn latest_admission_for_conversation_sql() -> String {
 const LATEST_USED_CONTINUATION_SQL: &str = "SELECT rowid, reservation_id FROM account_continue \
      WHERE principal = ?1 AND admission_id = ?2 AND used_at_ms IS NOT NULL \
      ORDER BY rowid DESC LIMIT 1";
+
+#[cfg(test)]
+mod load_tests;
 
 #[cfg(test)]
 mod lookup_plan_tests {

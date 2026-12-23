@@ -1588,3 +1588,88 @@ fn a_probe_release_leaves_a_started_admission_and_its_authorization_alone() {
         .unwrap();
     assert_eq!((authorizations, state.as_str()), (1, "started"));
 }
+
+/// The load reads the narrow columns of all admissions from an index, in commit
+/// order. Before that index existed it read the table, in rowid order. Both
+/// must build the same state, over admissions in every state, charged and not,
+/// started and not, several per conversation with equal commit times, on the
+/// current pin, on an older one, and in a conversation without a current pin.
+#[test]
+fn the_state_loaded_through_the_indexes_equals_one_loaded_from_the_table() {
+    let (_scratch, store) = fixture("admission-state-load-order");
+    store
+        .with_writer_for_test(|conn| {
+            conn.execute_batch(
+                "WITH RECURSIVE c(i) AS (SELECT 0 UNION ALL SELECT i+1 FROM c WHERE i<19),
+                      g(generation) AS (VALUES (1),(2))
+                 INSERT INTO account_pin (pin_id, principal, conversation_hash, provider,
+                   pin_generation, affinity_model, account_id, credential_id, pin_mode, decision_id,
+                   created_at)
+                 SELECT 'pin-'||i||'-'||generation, 'p'||(i%3), 'h'||i, 'prov', generation, 'model',
+                   'a'||(i%4), 'key'||(i%4), 'conversation_lease', 'd', 1 FROM c, g;
+                 INSERT INTO account_affinity (principal, conversation_hash, provider,
+                   affinity_model, pin_id, pin_generation, account_id, credential_id,
+                   credential_binding_revision, policy_version, initial_demand_bytes, created_at,
+                   last_used_at, expires_at, lease_valid_until)
+                 SELECT principal, conversation_hash, provider, 'model', pin_id, 2, account_id,
+                   credential_id, 1, 1, 10, 1, 1, 100, 100
+                 FROM account_pin
+                 WHERE pin_generation=2 AND CAST(substr(conversation_hash,2) AS INT)<15;
+                 WITH RECURSIVE n(i) AS (SELECT 0 UNION ALL SELECT i+1 FROM n WHERE i<399)
+                 INSERT INTO account_admission (principal, admission_id, request_fingerprint,
+                   request_mode, decision_id, conversation_hash, provider, model, account_id,
+                   credential_id, pin_id, pin_generation, state, charged, request_bytes,
+                   request_bytes_estimated, committed_at, admission_valid_until, lease_valid_until,
+                   reply_json, run_id, started_at)
+                 SELECT 'p'||(i%20%3), 'adm-'||i, 'fp', 'admit', 'd-'||i, 'h'||(i%20), 'prov',
+                   'model', 'a'||(i%4), 'key'||(i%4), 'pin-'||(i%20)||'-'||(1+(i/20)%2),
+                   1+(i/20)%2,
+                   CASE i%7%5 WHEN 0 THEN 'reserved' WHEN 1 THEN 'started' WHEN 2 THEN 'expired'
+                     WHEN 3 THEN 'finished' ELSE 'released' END,
+                   (i/3)%2, i, 0, (i*7919)%23, 1000+i, 2000+i, '{}', 'run-'||i,
+                   CASE WHEN (i/2)%3=0 THEN NULL ELSE 50+i END
+                 FROM n;
+                 INSERT INTO account_continue (principal, selection_id, request_json, answer_json,
+                   run_id, admission_id, previous_decision_id, decision_id, reservation_id,
+                   valid_until_ms, used_at_ms)
+                 SELECT a.principal, 's-'||a.admission_id, '{}', '{}', a.run_id, a.admission_id,
+                   a.decision_id, 'offer-'||a.admission_id, r.admission_id, 5000,
+                   CASE WHEN a.rowid%2=0 THEN 60 END
+                 FROM account_admission a JOIN account_admission r
+                   ON r.rowid=a.rowid+60 WHERE a.rowid<=40;",
+            )
+        })
+        .unwrap();
+    let load = || {
+        store
+            .account_transaction(|tx| {
+                let order: Vec<i64> = tx
+                    .load_admission_group()?
+                    .admissions
+                    .iter()
+                    .map(|row| row.latest.rowid)
+                    .collect();
+                let state = AccountState::load_at(tx, 100)?;
+                Ok((order, state.admissions, state.inflight))
+            })
+            .unwrap()
+    };
+    let (index_order, admissions, inflight) = load();
+    store
+        .with_writer_for_test(|conn| {
+            conn.execute_batch(
+                "DROP INDEX account_admission_history; DROP INDEX account_admission_open;",
+            )
+        })
+        .unwrap();
+    let (table_order, table_admissions, table_inflight) = load();
+    assert_eq!(table_order, (1..=400).collect::<Vec<_>>());
+    assert_ne!(
+        index_order, table_order,
+        "the first load must have used the index"
+    );
+    assert_eq!(admissions, table_admissions);
+    assert_eq!(inflight, table_inflight);
+    assert_eq!(admissions.latest.len(), 20);
+    assert!(admissions.offers.len() > 0 && admissions.open.len() > 0);
+}

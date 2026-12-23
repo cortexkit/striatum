@@ -77,6 +77,9 @@ impl SqliteRouteStateStore {
         }
         // Changing temp_store discards existing TEMP objects, so configure it
         // before installing the catalog write counter and its TEMP triggers.
+        // It also has to stay behind the migrations: building an index sorts all
+        // of its entries in temporary storage, well over a hundred megabytes on
+        // a large store, and that belongs in a temporary file, not in memory.
         store
             .with_conn_mut(|conn| {
                 conn.pragma_update(None, "wal_autocheckpoint", 0)?;
@@ -256,6 +259,34 @@ pub(super) mod tests {
 
         drop(store);
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// A migration may sort over a hundred megabytes to build an index. SQLite
+    /// keeps that in a temporary file unless `temp_store` says memory (2).
+    #[test]
+    fn migrations_sort_in_a_file_and_only_the_open_store_uses_memory() {
+        let scratch = cortexkit_test_support::ScratchDir::new("migration-temp-store");
+        let descriptor = dev_descriptor(
+            "migration-temp-store",
+            scratch.path().join("store.db").to_string_lossy(),
+        );
+        let mut chain = Vec::from(route_state_migrations());
+        chain.push(Migration {
+            version: chain.last().unwrap().version + 1,
+            statements: "CREATE TABLE seen_temp_store AS SELECT * FROM pragma_temp_store;",
+        });
+        let store = SqliteRouteStateStore::open_with_migrations(&descriptor, &chain).unwrap();
+        store
+            .store
+            .with_conn(|conn| {
+                let during: i64 =
+                    conn.query_row("SELECT * FROM seen_temp_store", [], |row| row.get(0))?;
+                let after: i64 = conn.query_row("PRAGMA temp_store", [], |row| row.get(0))?;
+                assert_ne!(during, 2, "migrations must not sort in memory");
+                assert_eq!(after, 2);
+                Ok(())
+            })
+            .unwrap();
     }
 
     #[test]
