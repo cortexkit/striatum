@@ -46,6 +46,9 @@ pub struct RoutePricing {
     /// Percentage of each provider's subscription quota kept free, keyed by
     /// provider. A provider with no entry keeps nothing free.
     pub keep_free_percent: HashMap<String, f64>,
+    /// Providers whose saved resets always count as full windows in the price,
+    /// because a person uses them by hand and said so in the settings.
+    pub banked_resets_capacity: std::collections::HashSet<String>,
 }
 
 impl RoutePricing {

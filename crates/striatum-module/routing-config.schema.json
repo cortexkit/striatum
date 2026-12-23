@@ -1638,6 +1638,20 @@
           ],
           "x-ck-required": false
         },
+        "banked_resets": {
+          "default": "automatic",
+          "description": "Count saved quota resets as extra weekly quota where Usage Limits uses them by itself when work would stop (`automatic`), or always (`capacity`).",
+          "enum": [
+            "automatic",
+            "capacity"
+          ],
+          "title": "When to count saved quota resets",
+          "type": "string",
+          "x-ck-apply": "live",
+          "x-ck-layers": [
+            "user"
+          ]
+        },
         "keep_free_percent": {
           "default": 0.0,
           "description": "Reserve this percentage of weekly quota for operator-facing sessions, from 0 to 100.",

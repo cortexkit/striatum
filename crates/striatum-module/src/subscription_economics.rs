@@ -973,7 +973,8 @@ fn overlay_economics(
     for (provider, name) in &economics.saved_reset_providers {
         if let Some(pool) = pools.get_mut(provider) {
             // Read here, not at the last refresh: "switched off" counts at once.
-            pool.banked_as_capacity = economics.saved_resets.used_when_work_stops(name);
+            pool.banked_as_capacity = pricing.banked_resets_capacity.contains(provider)
+                || economics.saved_resets.used_when_work_stops(name);
         }
     }
     overlay_pools_with_values(pools, &economics.plan_values, snapshot, facts, now, pricing);
@@ -2939,21 +2940,16 @@ mod tests {
         .unwrap()
     }
 
-    /// A saved reset is a week that's there only while it's used by itself
-    /// when work would stop. The switch counts at once, without a refresh.
+    /// A saved reset is a week that's there while it's used by itself when
+    /// work would stop, or where a person who uses it by hand says so. The
+    /// switch counts at once, without a refresh.
     #[test]
     fn a_saved_reset_counts_in_the_price_only_when_work_would_use_it() {
         let state = state(95.0, None);
         let economics = build(&state, &report(), &prices(), NOW);
-        let applied = || {
+        let applied_with = |pricing: &RoutePricing| {
             let mut snapshot = ModelRouteStateSnapshot::default();
-            overlay_economics(
-                &economics,
-                &mut snapshot,
-                &[claude_fact()],
-                NOW,
-                &RoutePricing::default(),
-            );
+            overlay_economics(&economics, &mut snapshot, &[claude_fact()], NOW, pricing);
             let pool = snapshot.by_capacity["anthropic/claude-opus-5-5"]
                 .subscription_pool
                 .clone()
@@ -2962,7 +2958,16 @@ mod tests {
                 .unwrap()
                 .banked_resets_applied
         };
+        let applied = || applied_with(&RoutePricing::default());
+        let always = |provider: &str| {
+            applied_with(&RoutePricing {
+                banked_resets_capacity: [provider.to_owned()].into(),
+                ..Default::default()
+            })
+        };
         assert_eq!(applied(), 0, "absent means by hand");
+        assert_eq!(always("anthropic"), 3, "a person counts them");
+        assert_eq!(always("openai"), 0, "another provider's setting");
         for (value, resets) in [
             ("by_hand", 0),
             ("before_expiry", 0),

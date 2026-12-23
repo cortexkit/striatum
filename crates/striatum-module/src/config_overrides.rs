@@ -381,7 +381,15 @@ impl LiveConfig {
                 );
             }
         }
-        let pricing = route_pricing(&config.model_routing);
+        let mut pricing = route_pricing(&config.model_routing);
+        pricing.banked_resets_capacity = config
+            .providers
+            .iter()
+            .filter(|(_, policy)| {
+                policy.banked_resets == crate::config_policy::BankedResets::Capacity
+            })
+            .map(|(provider, _)| provider.clone())
+            .collect();
         Self {
             compiled: Arc::new(CompiledPolicy::compile(&config)),
             revision: document

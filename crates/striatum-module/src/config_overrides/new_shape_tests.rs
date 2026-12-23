@@ -791,6 +791,26 @@ fn a_keys_cost_setting_decides_the_metered_default_unless_a_subscription_mark_do
     ));
 }
 #[test]
+fn saved_resets_count_always_only_for_the_providers_that_a_person_named() {
+    for (setting, always) in [
+        ("", false),
+        (r#", "banked_resets":"automatic""#, false),
+        (r#", "banked_resets":"capacity""#, true),
+    ] {
+        let document =
+            format!(r#"{{"providers":{{"openai":{{"keep_free_percent":5{setting}}}}}}}"#);
+        let config = parse_config(&document).unwrap();
+        let live = LiveConfig::new(config, Some(document));
+        assert_eq!(
+            live.pricing().banked_resets_capacity.contains("openai"),
+            always
+        );
+        assert!(!live.pricing().banked_resets_capacity.contains("anthropic"));
+    }
+    assert!(parse_config(r#"{"providers":{"openai":{"banked_resets":"emergency"}}}"#).is_err());
+}
+
+#[test]
 fn module_consumer_policy_inherits_without_legacy_aliases() {
     let config = config(json!({"consumers": {
         "prefrontal.sidekick": {
