@@ -96,6 +96,12 @@ fn settings(saved: &Draft, draft: &Draft, subjects: &Subjects, names: &Names) ->
         json!(b.quality_scale().value),
     );
     record(
+        "paid_keys",
+        json!({}),
+        json!(a.paid_keys().value),
+        json!(b.paid_keys().value),
+    );
+    record(
         "strategy",
         json!({"plan": null}),
         json!(a.strategy(None).value),

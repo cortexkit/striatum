@@ -297,6 +297,11 @@ pub(super) fn assert_or_record_with_fingerprint(
             }
         }
         builtin_grades_delta::apply(file, &mut expected);
+        // The replayed settings state the defaults of the recording's time.
+        observed = serde_json::from_str(&super::conformance_tests::with_recorded_digests(
+            observed.to_string(),
+        ))
+        .unwrap();
         assert!(
             observed == expected,
             "routing replay differs: {file}: {}",

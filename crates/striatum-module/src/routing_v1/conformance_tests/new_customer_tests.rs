@@ -1,8 +1,9 @@
 //! What a new customer gets: no settings file and one login.
 //!
 //! The people who build routing have long settings files, which hide what the
-//! built-in defaults do. Each customer here has exactly one credential, and the
-//! same jobs are asked for through the real handlers. [`EXPECTED`] holds every
+//! built-in defaults do. Each customer here has at most one credential, and the
+//! same jobs are asked for through the real handlers. The last two customers
+//! have a second one, a pay-per-use key that they allowed. [`EXPECTED`] holds every
 //! answer, so changing a default shows up as changed lines.
 //!
 //! Grades, prices, limits and login methods come from recorded catalog rows:
@@ -40,6 +41,9 @@ struct Customer {
     basis: (ChargeBasis, ChargeBasisSource),
     /// Whether the catalog has a price page for the login.
     priced: bool,
+    /// Settings of a customer who allowed a pay-per-use OpenAI key and has it
+    /// beside the login. Empty for a customer without a settings file.
+    allows_paid_key: &'static str,
 }
 
 const UNKNOWN: (ChargeBasis, ChargeBasisSource) =
@@ -57,6 +61,7 @@ const fn customer(
         login: Some((provider, method, serves)),
         basis,
         priced: true,
+        allows_paid_key: "",
     }
 }
 
@@ -69,7 +74,7 @@ const PLAN_BY_PERSON: (ChargeBasis, ChargeBasisSource) = (
 const METERED: (ChargeBasis, ChargeBasisSource) =
     (ChargeBasis::MeteredApi, ChargeBasisSource::Method);
 
-const CUSTOMERS: [Customer; 11] = [
+const CUSTOMERS: [Customer; 13] = [
     customer("ChatGPT sign-in", "openai", "chatgpt", "openai", UNKNOWN),
     customer("Claude sign-in", "anthropic", "oauth", "anthropic", UNKNOWN),
     customer(
@@ -130,6 +135,27 @@ const CUSTOMERS: [Customer; 11] = [
         login: None,
         basis: UNKNOWN,
         priced: false,
+        allows_paid_key: "",
+    },
+    Customer {
+        allows_paid_key: r#"{"providers": {"openai": {"pin_only": false}}}"#,
+        ..customer(
+            "Kimi plan key and an allowed OpenAI key",
+            "kimi-code-plan-global",
+            "apikey",
+            "kimi-code-plan-global",
+            PLAN_BY_METHOD,
+        )
+    },
+    Customer {
+        allows_paid_key: r#"{"providers": {"openai": {"pin_only": false}}, "paid_keys": "by_price"}"#,
+        ..customer(
+            "the same, compared by price",
+            "kimi-code-plan-global",
+            "apikey",
+            "kimi-code-plan-global",
+            PLAN_BY_METHOD,
+        )
     },
 ];
 
@@ -229,7 +255,7 @@ fn catalog() -> Value {
             json!({"state": "priced", "currency": "USD", "units": units, "exponent": 6})
         };
         let mut facts = json!({
-            "existence": "present", "model.type": "chat", "model.family": row["family"],
+            "existence": "present", "model.type": "chat", "model.lineage": row["family"],
             "quality.elo": row["elo"], "quality.eq": row["eq"],
             "capability.tool_call": row["supports_tool_use"],
             "capability.structured_output": true,
@@ -310,12 +336,28 @@ fn plane(catalog: &Value, provider: &str, method: &str, basis: ChargeBasis) -> V
     })
 }
 
+const PAID_KEY: ((&str, &str, &str), (ChargeBasis, ChargeBasisSource)) =
+    (("openai", "apikey", "openai"), METERED);
+
 fn computer(customer: &Customer) -> Arc<Harness> {
     let harness = Harness::without_settings("new-customer");
     assert!(!harness.config_path_for_test().exists());
-    let credentials = customer
+    let mut settings = None;
+    let mut logins: Vec<_> = customer
         .login
-        .map(|(provider, method, serves)| ListedCredential {
+        .map(|login| (login, customer.basis))
+        .into_iter()
+        .collect();
+    if !customer.allows_paid_key.is_empty() {
+        harness.edit_config(|config| {
+            *config = serde_json::from_str(customer.allows_paid_key).unwrap();
+        });
+        settings = Some(std::fs::read_to_string(harness.config_path_for_test()).unwrap());
+        logins.push(PAID_KEY);
+    }
+    let credentials = logins
+        .iter()
+        .map(|&((provider, method, serves), basis)| ListedCredential {
             id: format!("{method}:{provider}"),
             credential_type: if method == "apikey" {
                 "apikey"
@@ -330,13 +372,13 @@ fn computer(customer: &Customer) -> Arc<Harness> {
             provider_ids: vec![provider.into()],
             serves: vec![serves.into()],
             state: "active".into(),
-            charge_basis: customer.basis.0,
-            charge_basis_source: customer.basis.1,
+            charge_basis: basis.0,
+            charge_basis_source: basis.1,
             ..Default::default()
         });
     let listing = ScopedCredentialListing {
         view: format!("example-vault-{}", customer.name),
-        credentials: credentials.into_iter().collect(),
+        credentials: credentials.collect(),
         ..Default::default()
     };
     crate::account_quota::apply_roster_listing(
@@ -362,8 +404,8 @@ fn computer(customer: &Customer) -> Arc<Harness> {
         &harness.config_path_for_test(),
     );
     let mut credentials = shared.lock().unwrap();
-    if let Some((provider, method, _)) = customer.login.filter(|_| customer.priced) {
-        let plane = plane(&catalog, provider, method, customer.basis.0);
+    for &((provider, method, _), basis) in logins.iter().filter(|_| customer.priced) {
+        let plane = plane(&catalog, provider, method, basis.0);
         let billing = credentials
             .billing_catalog
             .clone()
@@ -373,7 +415,7 @@ fn computer(customer: &Customer) -> Arc<Harness> {
     credentials.stamp_trust(Some("example-catalog"));
     drop(credentials);
     let path = harness.config_path_for_test();
-    crate::settings_page::hold(&path, MODULE, &view(1, None, None));
+    crate::settings_page::hold(&path, MODULE, &view(1, settings.as_deref(), None));
     harness
 }
 
@@ -498,7 +540,10 @@ async fn every_new_customer_gets_the_answers_of_the_table() {
         for (job, answer) in answers(&harness).await {
             table.push_str(&format!("  {job:<22} {answer}\n"));
         }
-        assert!(!harness.config_path_for_test().exists());
+        assert_eq!(
+            harness.config_path_for_test().exists(),
+            !customer.allows_paid_key.is_empty()
+        );
     }
     if table != EXPECTED {
         println!("{table}");

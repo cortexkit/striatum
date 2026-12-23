@@ -1,9 +1,9 @@
 //! Plans whose accounts say little about them: one that only its price page marks
 //! as a plan, and one whose weekly quota is used up.
 
-use super::super::super::conformance_tests::Harness;
+use super::super::super::conformance_tests::{without_recorded_defaults, Harness};
 use super::draft_effects_tests::{MASON, NOW};
-use super::paid_choice_tests::{computer, Login, NOVA, PAID_ONE};
+use super::paid_choice_tests::{computer, job, Login, NOVA, PAID_ONE};
 use super::*;
 
 const SIMULATE: &str = "route.settings_simulate";
@@ -198,4 +198,105 @@ async fn a_used_up_week_is_named_before_the_settings() {
         json!({"code": "no_model_allowed"}),
         "{simulated}"
     );
+}
+
+/// A paid key that tasks may use by themselves still waits for the plans, also
+/// when it is cheaper, until none of them can do the job.
+#[tokio::test]
+async fn an_allowed_paid_key_comes_after_the_plans() {
+    let _clock = crate::InjectedClock::set(NOW);
+    let (harness, person, module) = computer(&[PAID_ONE, ONLY_PLAN], &[]).await;
+    let allow = |config: &mut Value| {
+        without_recorded_defaults(config);
+        config["providers"] = json!({NOVA: {"pin_only": false}});
+    };
+    settings(&harness, allow);
+    let picked = |params: Value| {
+        let module = &module;
+        async move {
+            let (frame, reply) = module.call("route.select", &params).await;
+            assert_eq!(frame, FrameType::Response, "{reply}");
+            reply["result"].clone()
+        }
+    };
+    let mut asked = job(MASON);
+    asked["detail"] = json!(true);
+    let pick = picked(asked.clone()).await;
+    assert_eq!(pick["route"]["provider"], ONLY_PLAN.provider, "{pick}");
+    let decision = harness
+        .store()
+        .get_decision_by_id(pick["decision_id"].as_str().unwrap())
+        .unwrap()
+        .unwrap();
+    let why = decision.explanation_json.unwrap();
+    assert!(
+        why.contains("paid_keys: after_plans): example-ai/nova"),
+        "{why}"
+    );
+
+    let what_if = json!({"consumer": MASON, "iqs": [40], "eq": 20});
+    let (_, reply) = person.call("route.what_if", &what_if).await;
+    let row = &reply["result"]["results"][0];
+    let passed = row["excluded"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["route"] == format!("{NOVA}/nova"))
+        .unwrap_or_else(|| panic!("{row}"));
+    assert_eq!(passed["reason"], "after_plans");
+    assert_eq!(passed["setting"], "/paid_keys");
+
+    // The page, its simulation and its switch show the same.
+    let page = call(&person, json!({})).await;
+    assert_eq!(
+        page["paid_keys"],
+        json!({"value": "after_plans", "source": {"from": "built_in"},
+            "options": ["after_plans", "by_price"], "locked": null})
+    );
+    let simulated = simulate(&person, &page).await;
+    assert_eq!(simulated["pick"]["plan"], ONLY_PLAN.provider, "{simulated}");
+    assert_eq!(simulated["if_plan_runs_out"]["plan"], NOVA, "{simulated}");
+    let change = json!({"base": page["base"], "edits": [],
+        "change": {"kind": "paid_keys", "value": "by_price"}});
+    let changed = call(&person, change).await;
+    assert_eq!(
+        changed["edits"],
+        json!([set_edit("/paid_keys", json!("by_price"))])
+    );
+    assert_eq!(
+        changed["changes"]["settings"],
+        json!([{"kind": "paid_keys", "before": "after_plans", "after": "by_price"}])
+    );
+    assert_ne!(
+        task(&changed, MASON)["ranges"],
+        task(&page, MASON)["ranges"]
+    );
+
+    settings(&harness, |config| {
+        allow(config);
+        config["paid_keys"] = json!("by_price");
+    });
+    let pick = picked(asked.clone()).await;
+    assert_eq!(pick["route"]["provider"], NOVA, "it is cheaper: {pick}");
+
+    // An order and a named model are a person's own choice.
+    settings(&harness, |config| {
+        allow(config);
+        config["consumers"] = json!({MASON: {"mode": "ladder",
+            "ladder": ["example-ai/nova", "openai/gpt-6.2-sol"]}});
+    });
+    let pick = picked(asked.clone()).await;
+    assert_eq!(pick["route"]["provider"], NOVA, "{pick}");
+    settings(&harness, |config| {
+        allow(config);
+        config["consumers"] = json!({});
+    });
+    let mut named = asked.clone();
+    named["pin"] = json!("example-ai/nova");
+    assert_eq!(picked(named).await["route"]["provider"], NOVA);
+
+    // Without quota in the plan, the paid key does the job.
+    exhaust(&harness, ONLY_PLAN.provider, NOW as i64);
+    let pick = picked(asked).await;
+    assert_eq!(pick["route"]["provider"], NOVA, "{pick}");
 }

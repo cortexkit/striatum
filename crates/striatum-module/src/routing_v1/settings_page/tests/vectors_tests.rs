@@ -1,11 +1,37 @@
 //! Record the actual frames consumed by the desktop settings page.
 
+use super::super::super::conformance_tests::{note_settings, with_recorded_digests};
 use super::draft_effects_tests::*;
 use super::paid_choice_tests::{answer, computer, job, save, ATLAS, NOVA, PAID_ONE, PAID_TWO};
 use super::plan_quota_tests::{simulated_job, use_up_the_week, ONLY_PLAN, RESET};
 use super::*;
 use sha2::{Digest, Sha256};
 use std::path::Path;
+
+const FIRST_SET: &str = "route-settings-page-v1";
+
+fn hold_sample(path: &Path, generation: u64, text: &str, fleet: Option<&Value>) {
+    // The harness noted the settings files it wrote; others are plain JSON.
+    let config: Value = serde_json::from_str(text).unwrap();
+    if config.to_string() == text {
+        note_settings(&config, Value::to_string);
+    }
+    crate::settings_page::hold(path, MODULE, &view(generation, Some(text), fleet));
+}
+
+/// The samples as an app of the first version reads them: without what the page
+/// says since, and with the digests of the published settings.
+fn as_published(mut samples: BTreeMap<String, Value>) -> String {
+    for sample in samples.values_mut() {
+        if let Some(page) = sample
+            .pointer_mut("/reply/result")
+            .and_then(Value::as_object_mut)
+        {
+            page.remove("paid_keys");
+        }
+    }
+    with_recorded_digests(serde_json::to_string_pretty(&samples).unwrap() + "\n")
+}
 
 async fn sample(
     cases: &mut BTreeMap<String, Value>,
@@ -42,7 +68,7 @@ async fn paid_choice_samples() -> BTreeMap<String, Value> {
     let hold_at = |harness: &Harness, generation| {
         let path = harness.config_path_for_test();
         let text = std::fs::read_to_string(&path).unwrap();
-        crate::settings_page::hold(&path, MODULE, &view(generation, Some(&text), None));
+        hold_sample(&path, generation, &text, None);
     };
     let (harness, person, module) = computer(&[PAID_ONE], &[]).await;
     hold_at(&harness, 21);
@@ -83,7 +109,7 @@ async fn used_up_week_samples() -> BTreeMap<String, Value> {
     use_up_the_week(&harness, ONLY_PLAN.provider);
     let path = harness.config_path_for_test();
     let text = std::fs::read_to_string(&path).unwrap();
-    crate::settings_page::hold(&path, MODULE, &view(24, Some(&text), None));
+    hold_sample(&path, 24, &text, None);
     let page = super::call(&person, json!({})).await;
     let refused = sample(
         &mut cases,
@@ -110,7 +136,7 @@ async fn settings_page_frames_match_the_desktop_samples() {
     // Keep the sample generation independent of other harnesses in this test.
     let path = harness.config_path_for_test();
     let text = std::fs::read_to_string(&path).unwrap();
-    crate::settings_page::hold(&path, MODULE, &view(17, Some(&text), None));
+    hold_sample(&path, 17, &text, None);
     let saved = sample(&mut pages, "as-saved", &route, OP, json!({}), None).await;
     assert_eq!(
         find(&saved["plans"], COVERED)["paid_automatic"],
@@ -327,11 +353,7 @@ async fn settings_page_frames_match_the_desktop_samples() {
     let mut user: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
     let providers = user.as_object_mut().unwrap().remove("providers").unwrap();
     let fleet = json!({"providers": providers});
-    crate::settings_page::hold(
-        &path,
-        MODULE,
-        &view(18, Some(&user.to_string()), Some(&fleet)),
-    );
+    hold_sample(&path, 18, &user.to_string(), Some(&fleet));
     let route = direct(&locked).await;
     let locked = sample(&mut pages, "locked", &route, OP, json!({}), None).await;
     assert_eq!(
@@ -350,7 +372,7 @@ async fn settings_page_frames_match_the_desktop_samples() {
     .await;
 
     record_set(
-        "route-settings-page-v1",
+        FIRST_SET,
         [
             ("page.json", pages),
             ("paid-choice.json", paid_choice_samples().await),
@@ -372,7 +394,11 @@ fn record_set<const N: usize>(set: &str, files: [(&str, BTreeMap<String, Value>)
     let readme = std::fs::read(directory.join("README.md")).unwrap();
     let mut sums = format!("{:x}  README.md\n", Sha256::digest(readme));
     for (name, samples) in files {
-        let bytes = serde_json::to_string_pretty(&samples).unwrap() + "\n";
+        let bytes = if set == FIRST_SET {
+            as_published(samples)
+        } else {
+            serde_json::to_string_pretty(&samples).unwrap() + "\n"
+        };
         record(&directory.join(name), &bytes, update);
         sums.push_str(&format!("{:x}  {name}\n", Sha256::digest(bytes)));
     }
@@ -380,15 +406,32 @@ fn record_set<const N: usize>(set: &str, files: [(&str, BTreeMap<String, Value>)
 }
 
 fn record(path: &Path, expected: &str, update: bool) {
-    // Rewrite only what changed: a published sample may be read-only.
-    if update && std::fs::read_to_string(path).ok().as_deref() != Some(expected) {
-        std::fs::write(path, expected).unwrap();
-    } else {
-        assert_eq!(
-            std::fs::read_to_string(path).unwrap_or_default(),
-            expected,
-            "{} changed; see the fixture README",
-            path.display()
-        );
+    let recorded = std::fs::read_to_string(path).unwrap_or_default();
+    if recorded == expected {
+        return;
     }
+    // A published sample stays as it is, so an update never rewrites the first set.
+    if update && !path.parent().unwrap().ends_with(FIRST_SET) {
+        std::fs::write(path, expected).unwrap();
+        return;
+    }
+    let line = recorded
+        .lines()
+        .zip(expected.lines())
+        .position(|(recorded, now)| recorded != now)
+        .unwrap_or_default();
+    let around = |text: &str| -> Vec<String> {
+        text.lines()
+            .skip(line.saturating_sub(3))
+            .take(8)
+            .map(str::to_owned)
+            .collect()
+    };
+    panic!(
+        "{} changed at line {}; see the fixture README\nrecorded: {:#?}\nnow: {:#?}",
+        path.display(),
+        line + 1,
+        around(&recorded),
+        around(expected)
+    );
 }

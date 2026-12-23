@@ -124,6 +124,10 @@ pub struct RoutingConfig {
     /// interruptible or regional variant. Off by default, so an automatic
     /// choice can't pick one by accident.
     pub admit_named_only: bool,
+    /// Whether a pay-per-use route may only be picked when no route that a plan
+    /// covers can do the job right now. Off in this library, so that a caller
+    /// without settings compares routes by price alone; the module turns it on.
+    pub paid_after_plans: bool,
 }
 
 impl Default for RoutingConfig {
@@ -138,6 +142,7 @@ pub const DEFAULT_ROUTING_CONFIG: RoutingConfig = RoutingConfig {
     overqualification: DEFAULT_OVERQUALIFICATION,
     allow_best_effort: true,
     admit_named_only: false,
+    paid_after_plans: false,
 };
 
 /// The default configuration with the over-qualification term switched off, for
@@ -151,6 +156,7 @@ pub(crate) const ROUTING_CONFIG_WITHOUT_OVERQUALIFICATION: RoutingConfig = Routi
     quality_at_100: None,
     allow_best_effort: true,
     admit_named_only: false,
+    paid_after_plans: false,
     overqualification: OverqualificationConfig {
         mode: OverqualificationMode::Additive,
         threshold: DEFAULT_OVERQUALIFICATION_THRESHOLD,

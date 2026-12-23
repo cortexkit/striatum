@@ -392,7 +392,7 @@ fn page_only(at: &mut Vec<String>, value: &Value) -> bool {
 pub(super) fn is_page_field(keys: &[String]) -> bool {
     let keys: Vec<&str> = keys.iter().map(String::as_str).collect();
     match keys[..] {
-        ["quality_at_100"] => true,
+        ["quality_at_100" | "paid_keys"] => true,
         ["models" | "providers", _, field] if super::rules::is_rule_field(field) => true,
         ["providers", _, "keep_free_percent"] => true,
         ["accounts", field] | ["providers", _, "accounts", field] => {

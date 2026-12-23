@@ -3066,6 +3066,12 @@ impl<'a> Selection<'a> {
     fn attempt_config(&self, pinned: bool, route: Option<&str>) -> RoutingConfig {
         RoutingConfig {
             admit_named_only: self.names_model(pinned, route),
+            // A pin or an order already says which model comes first, and
+            // decision tasks may use a paid key like any other.
+            paid_after_plans: self.routing_config.paid_after_plans
+                && !pinned
+                && !self.laddered()
+                && self.classifier_order.is_none(),
             ..self.pass().routing_config()
         }
     }

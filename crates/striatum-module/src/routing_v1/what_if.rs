@@ -11,7 +11,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use striatum_core::billing::RouteBilling;
 use striatum_core::model_router::{
-    RouteEvaluation, SelectedModelRoute, REASON_EXCLUDED_BY_OPERATOR,
+    RouteEvaluation, SelectedModelRoute, REASON_AFTER_PLANS, REASON_EXCLUDED_BY_OPERATOR,
 };
 use striatum_core::panel::{ClassPanelPolicy, PanelExtraOrder};
 use striatum_core::{make_route_key, ModelFact};
@@ -43,6 +43,12 @@ impl SweepEvidence {
         for route in &mut self.scoring.adequate {
             if keyless.contains(&route.route) {
                 route.billing = RouteBilling::Free;
+            }
+        }
+        for entry in &self.scoring.excluded {
+            if entry.reason == REASON_AFTER_PLANS {
+                self.settings
+                    .insert(entry.route_key.clone(), "/paid_keys".into());
             }
         }
         if !self

@@ -98,6 +98,7 @@ pub(in crate::routing_v1) fn clear_account_state(
     if routes.is_empty() {
         return;
     }
+    snapshot.keyless_routes = routes.clone();
     let shared: HashSet<_> = facts
         .iter()
         .map(fact_route_keys)

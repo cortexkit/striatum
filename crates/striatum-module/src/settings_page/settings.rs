@@ -8,6 +8,7 @@ use striatum_core::panel::{ClassPanelPolicy, PanelClass};
 
 use super::draft::Draft;
 use super::{Subjects, HEAD};
+use crate::config_overrides::PaidKeys;
 use crate::config_policy::{
     consumer_matches, BelowBarPolicy, ConsumerLadderSource, ConsumerMode, ConsumerPolicy,
 };
@@ -185,6 +186,20 @@ impl<'a> View<'a> {
             Source::BuiltIn
         };
         Setting::new(value, source)
+    }
+
+    /// Whether paid keys wait until no plan can do a job.
+    pub(crate) fn paid_keys(&self) -> Setting<PaidKeys> {
+        const FIELD: &str = "paid_keys";
+        let source = if self.is_own(&[FIELD]) {
+            Source::Own
+        } else if self.draft.from_fleet(FIELD) {
+            Source::AllComputers
+        } else {
+            Source::BuiltIn
+        };
+        Setting::new(self.draft.config().paid_keys(), source)
+            .options([PaidKeys::AfterPlans, PaidKeys::ByPrice])
     }
 
     pub(super) fn policy(&self, task: &str) -> ConsumerPolicy {

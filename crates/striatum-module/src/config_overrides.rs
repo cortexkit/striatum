@@ -200,6 +200,16 @@ pub(crate) enum OverqualificationMode {
     CostScaled,
 }
 
+/// When an automatic pick may use a route that costs money per request. It says
+/// nothing about whether it may at all: that takes a permission of its own.
+#[derive(Debug, Deserialize, Serialize, Default, Clone, Copy, JsonSchema, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum PaidKeys {
+    #[default]
+    AfterPlans,
+    ByPrice,
+}
+
 #[derive(Debug, Deserialize, Default)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct PricingPatch {
@@ -240,6 +250,10 @@ impl LiveConfig {
             .iter()
             .map(|(name, class)| (name.clone(), (*class).into()))
             .collect()
+    }
+
+    pub(crate) fn paid_keys(&self) -> PaidKeys {
+        self.config.model_routing.paid_keys
     }
 
     pub(crate) fn concurrency_caps(&self) -> &crate::concurrency_caps::CapSettings {
@@ -1353,6 +1367,7 @@ impl LiveConfig {
                     .overqualification
                     .resolve()
                     .expect("validated config"),
+                paid_after_plans: section.paid_keys == PaidKeys::AfterPlans,
                 ..Default::default()
             },
             applied,
@@ -2049,6 +2064,10 @@ struct ModelRoutingSection {
     #[schemars(transform = positive_number)]
     #[schemars(title = "Quality score for difficulty 100")]
     quality_at_100: Option<f64>,
+    /// Whether routing uses a pay-per-use key by itself only when no plan can do the job (`after_plans`), or whenever it is cheaper (`by_price`).
+    #[serde(default)]
+    #[schemars(title = "When to use pay-per-use keys")]
+    paid_keys: PaidKeys,
     /// How much to discourage using a stronger model than a request needs.
     #[serde(default)]
     #[schemars(title = "Penalty for using stronger models")]

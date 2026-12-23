@@ -9,7 +9,9 @@ use striatum_core::{task_profile::iq_bucket, ModelFact};
 use striatum_store::{ClosedTaskUsage, TaskTokenTotals};
 use subc_protocol::FrameType;
 
-use super::conformance_tests::{catalog_fact, Harness, Route};
+use super::conformance_tests::{
+    catalog_fact, with_recorded_defaults, without_recorded_defaults, Harness, Route,
+};
 
 const NOW: u64 = 1_800_000_000_000;
 const SUBSCRIPTION: &str = "fixture-subscription";
@@ -319,6 +321,7 @@ async fn live_handlers_match_route_settings_samples() {
     harness.edit_config(|config| {
         config["providers"][METERED]["pin_only"] = json!(true);
         settings = config.clone();
+        without_recorded_defaults(&mut settings);
     });
     let params = json!({"consumer":SIDEKICK,"iqs":[30],"eq":40});
     let reply = preview(&operator, &params).await;
@@ -402,6 +405,7 @@ async fn live_handlers_match_route_settings_v13_samples() {
     harness.edit_config(|config| {
         config["providers"][METERED]["pin_only"] = json!(true);
         settings = config.clone();
+        without_recorded_defaults(&mut settings);
     });
     let params = json!({"consumer": MASON, "iqs": [50]});
     let reply = preview(&operator, &params).await;
@@ -451,7 +455,7 @@ async fn preview(operator: &Route, params: &Value) -> Value {
 
 fn prepare_preview(harness: &Harness) -> [ModelFact; 2] {
     harness.edit_config(|config| {
-        *config = json!({
+        *config = with_recorded_defaults(json!({
             "providers": {
                 (SUBSCRIPTION): {"subscription":true},
                 (METERED): {"subscription":false},
@@ -461,7 +465,7 @@ fn prepare_preview(harness: &Harness) -> [ModelFact; 2] {
                 (MASON): {"mode":"demand", "workload":"code"},
             },
             "runners":[{"module":"fixture-runner"}],
-        });
+        }));
     });
     let make_fact = |provider: &str, model: &str, iq, priced_per_token| {
         catalog_fact(

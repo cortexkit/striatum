@@ -533,6 +533,7 @@ fn routing_settings_schema_declares_exact_fleet_settings() {
             "/model_limits",
             "/models",
             "/overqualification",
+            "/paid_keys",
             "/panels",
             "/providers",
             "/quality_at_100",

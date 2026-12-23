@@ -532,6 +532,10 @@ Extra reasoning score that doubles the penalty. Additive mode only; a number gre
 
 How far a model's reasoning score may exceed the target before the penalty starts. Additive mode only; 0 or more. Default in additive mode: `40`.
 
+### `/paid_keys`
+
+When routing uses a pay-per-use key by itself, if you allowed that at all. `after_plans` uses it only when no plan can do the job at that moment: none has a model that is good enough, or every one is out of quota, held back by its keep-free share, blocked or full. `by_price` compares pay-per-use keys with plans and takes the cheaper one. Panels fill their seats from plans first and use pay-per-use keys for the seats left over. A caller that names a model and an order in `/consumers/ladder` aren't affected. Default: `after_plans`.
+
 ### `/panels`
 
 How many models to choose, and how to rank them, for each kind of panel. A panel asks several models the same question. Each panel kind below is optional; omit it to use that kind's built-in policy. A panel can seat at most 8 models.

@@ -291,6 +291,8 @@ pub enum PanelCauseReason {
     /// serves it, so it is never seated.
     DeprecatedUpstream,
     Decommissioned,
+    /// Pay-per-use, and routes that a plan covers took the seats.
+    AfterPlans,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -441,6 +443,8 @@ pub struct SelectedPanel {
 pub struct InvalidPanelRequest(pub String);
 
 struct Candidate {
+    /// Each request costs money, and plans come first.
+    paid: bool,
     price_unknown: bool,
     route: ModelRoute,
     prompt_params: Map<String, Value>,
@@ -1026,6 +1030,12 @@ fn select_panel_admitted_inner(
                 .unwrap_or_default(),
             PanelSelection::NPick => fact_prompt_params(&admitted.route.fact),
         };
+        let paid = config.paid_after_plans
+            && crate::model_router::route_is_paid(
+                &admitted.route,
+                is_subscription,
+                input.runtime_snapshot.as_ref(),
+            );
         let (objective, _) = compute_objective(
             &admitted.route,
             &admitted.runtime,
@@ -1035,6 +1045,7 @@ fn select_panel_admitted_inner(
             true,
         );
         candidates.push(Candidate {
+            paid,
             price_unknown: objective.price_unknown,
             metered_cost: normalized_metered_cost(&admitted.route.fact),
             route: admitted.route,
@@ -1071,6 +1082,9 @@ fn select_panel_admitted_inner(
 
     if automatic {
         order_candidates(&mut candidates, class_policy.by);
+        // Plans fill the seats first. A stable sort keeps the class's order
+        // among them and among the paid routes that take the seats left over.
+        candidates.sort_by_key(|candidate| candidate.paid);
     } else {
         candidates.sort_by(iq_cost_order);
     }
@@ -1146,6 +1160,7 @@ fn select_panel_admitted_inner(
         if random {
             extras = draw_extras(extras, &candidates, &context.seed);
         }
+        extras.sort_by_key(|index| candidates[*index].paid);
         let mut seated_extras = 0;
         for (rank, &index) in extras.iter().enumerate() {
             if seated_extras == class_policy.extra {
@@ -1190,6 +1205,16 @@ fn select_panel_admitted_inner(
                     reason: PanelCauseReason::FamilyDuplicate,
                     reset_at_ms: None,
                     detail: Some(format!("same model as a seated route (canonical id {id})")),
+                });
+            } else if candidate.paid
+                && clears_bar(candidate)
+                && selected.iter().any(|&index| !candidates[index].paid)
+            {
+                causes.push(PanelCause {
+                    model: candidate.route.capacity_key.clone(),
+                    reason: PanelCauseReason::AfterPlans,
+                    reset_at_ms: None,
+                    detail: Some("plans filled the seats, and paid use comes after plans".into()),
                 });
             }
         }

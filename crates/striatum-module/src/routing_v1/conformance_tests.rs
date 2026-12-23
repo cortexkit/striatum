@@ -186,12 +186,12 @@ impl Harness {
             ))),
             catalog_health: Arc::new(Mutex::new(CatalogReachHealth::new(600_000))),
             config_path: Mutex::new(dir.join("routing-0.jsonc")),
-            config: Mutex::new(
+            config: Mutex::new(with_recorded_defaults(
                 crate::config_convert::convert_value(json!({
                     "model_routing": {}, "account_selection": {"enabled": true},
                 }))
                 .unwrap(),
-            ),
+            )),
             config_generation: AtomicU64::new(0),
             route_epochs: tokio::sync::Mutex::new(RouteEpochs::new()),
             next_channel: AtomicU16::new(100),
@@ -274,6 +274,10 @@ impl Harness {
         edit(&mut config);
         let generation = self.config_generation.fetch_add(1, Ordering::Relaxed) + 1;
         let path = self.dir.join(format!("routing-{generation}.jsonc"));
+        let written = |config: &Value| {
+            crate::test_config::document(&serde_json::to_string_pretty(config).unwrap())
+        };
+        note_settings(&config, written);
         crate::test_config::write(&path, serde_json::to_vec_pretty(&*config).unwrap()).unwrap();
         // Reading it once here refuses an invalid document before any
         // request does.
@@ -730,6 +734,50 @@ impl RoutingRoute for Route {
 }
 
 /// A route principal the daemon verified as `module`.
+/// The defaults that the recordings and most expected picks were made with,
+/// stated in the settings because the built-in ones changed since. Tests of the
+/// built-in defaults use [`Harness::without_settings`] or remove these.
+pub(super) const RECORDED_DEFAULTS: [&str; 1] = ["paid_keys"];
+
+pub(super) fn with_recorded_defaults(mut config: Value) -> Value {
+    config["paid_keys"] = json!("by_price");
+    config
+}
+
+thread_local! {
+    static SETTINGS_DIGESTS: std::cell::RefCell<BTreeMap<String, String>> =
+        const { std::cell::RefCell::new(BTreeMap::new()) };
+}
+
+/// Recordings name the digest of settings that didn't have to state the defaults
+/// of their time. Remember which recorded digest stands for `config`, given how
+/// the settings are written out.
+pub(super) fn note_settings(config: &Value, written: impl Fn(&Value) -> String) {
+    use sha2::{Digest, Sha256};
+    let mut recorded = config.clone();
+    without_recorded_defaults(&mut recorded);
+    let digest = |config: &Value| format!("sha256:{:x}", Sha256::digest(written(config)));
+    SETTINGS_DIGESTS.with(|known| {
+        known.borrow_mut().insert(digest(config), digest(&recorded));
+    });
+}
+
+/// `text` with the settings digests a recording has.
+pub(super) fn with_recorded_digests(text: String) -> String {
+    SETTINGS_DIGESTS.with(|known| {
+        known
+            .borrow()
+            .iter()
+            .fold(text, |text, (now, recorded)| text.replace(now, recorded))
+    })
+}
+
+pub(super) fn without_recorded_defaults(config: &mut Value) {
+    for name in RECORDED_DEFAULTS {
+        config.as_object_mut().unwrap().remove(name);
+    }
+}
+
 pub(super) fn reserved(module: &str) -> Value {
     json!({ "kind": "reserved", "module_id": module.trim_start_matches("reserved:") })
 }

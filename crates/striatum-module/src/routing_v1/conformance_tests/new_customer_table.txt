@@ -119,3 +119,25 @@ no credential
   panel's writer         refused: no_route (no_available_model)
   one-shot call          refused: no_route (no_available_model)
   audit panel            0 seats:  | size_reduced
+Kimi plan key and an allowed OpenAI key
+  worker, difficulty 10  kimi-code-plan-global/k3 | the lowest-cost route that meets the requirements.
+  worker, difficulty 50  kimi-code-plan-global/k3 | the lowest-cost route that meets the requirements.
+  worker, difficulty 70  kimi-code-plan-global/k3 | the lowest-cost route that meets the requirements.
+  worker, difficulty 90  kimi-code-plan-global/k3 | the lowest-cost route that meets the requirements.
+  lookup                 kimi-code-plan-global/k3 | the lowest-cost route that meets the requirements.
+  chat summary           kimi-code-plan-global/k3 | the lowest-cost route that meets the requirements.
+  night work             kimi-code-plan-global/k3 | the lowest-cost route that meets the requirements.
+  panel's writer         kimi-code-plan-global/k3 | the lowest-cost route that meets the requirements.
+  one-shot call          kimi-code-plan-global/k3 | the lowest-cost route that meets the requirements.
+  audit panel            2 seats: kimi-code-plan-global/k3.1-pro, openai/gpt-6-astra | diversity_unmeetable
+the same, compared by price
+  worker, difficulty 10  openai/gpt-6-luna | the lowest-cost route that meets the requirements.
+  worker, difficulty 50  openai/gpt-6-luna | the lowest-cost route that meets the requirements.
+  worker, difficulty 70  openai/gpt-6-luna | the lowest-cost route that meets the requirements.
+  worker, difficulty 90  kimi-code-plan-global/k3 | the lowest-cost route that meets the requirements.
+  lookup                 openai/gpt-6-luna | the lowest-cost route that meets the requirements.
+  chat summary           openai/gpt-6-luna | the lowest-cost route that meets the requirements.
+  night work             openai/gpt-6-luna | the lowest-cost route that meets the requirements.
+  panel's writer         kimi-code-plan-global/k3 | the lowest-cost route that meets the requirements.
+  one-shot call          openai/gpt-6-luna | the lowest-cost route that meets the requirements.
+  audit panel            2 seats: openai/gpt-6-astra, kimi-code-plan-global/k3.1-pro | diversity_unmeetable

@@ -144,6 +144,10 @@ Add a fixed-scale penalty (`additive`) or multiply the estimated cost (`cost_sca
 
 How far the model's reasoning score may exceed the target before adding a penalty. In additive mode only; use 0 or more. If omitted in additive mode, uses 40.
 
+## paid_keys
+
+Whether routing uses a pay-per-use key by itself only when no plan can do the job (`after_plans`), or whenever it is cheaper than a plan (`by_price`).
+
 ## panels
 
 How many models to choose and how to rank them for each panel type.
