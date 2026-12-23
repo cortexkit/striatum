@@ -1,4 +1,4 @@
-# AI Model Routing settings page samples 1.1
+# AI Model Routing settings page samples 1.2
 
 These samples extend [`route-settings-page-v1`](../route-settings-page-v1), whose
 files stay as published. `page.json` and `simulate.json` contain requests and the
