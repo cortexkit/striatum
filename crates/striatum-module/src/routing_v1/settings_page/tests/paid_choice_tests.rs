@@ -43,7 +43,7 @@ pub(super) async fn computer(
     let mut catalog = fixture::catalog();
     let (model, account) = (catalog.models[0].clone(), catalog.accounts[0].clone());
     let keyed = logins.iter().flat_map(|login| {
-        let paid = login.method == "apikey";
+        let paid = login.method != "oauth";
         login
             .models
             .iter()
@@ -193,6 +193,27 @@ async fn refused(module: &Route, params: Value) -> Value {
     assert_eq!(frame, FrameType::Error, "{reply}");
     assert_eq!(reply["code"], "no_route", "{reply}");
     reply
+}
+
+/// A company's gateway is paid per use like an API key, so a person whose only
+/// login it is gets the same question and the same sentence.
+#[tokio::test]
+async fn a_company_gateway_key_waits_for_the_same_answer() {
+    let _clock = crate::InjectedClock::set(NOW);
+    let gateway = Login {
+        provider: "example-gw-acme",
+        method: "gateway",
+        models: &["nova"],
+    };
+    let (_harness, person, module) = computer(&[gateway], &[]).await;
+    let page = call(&person, json!({})).await;
+    assert_eq!(page["paid_choice"], question(&["example-gw-acme"], true));
+    let reply = refused(&module, job(MASON)).await;
+    assert_eq!(
+        reply["detail"]["paid_choice"],
+        json!({"plans": ["example-gw-acme"]}),
+        "{reply}"
+    );
 }
 
 #[tokio::test]
