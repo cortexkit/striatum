@@ -4,7 +4,7 @@
 use super::*;
 use crate::account_selection::{ClassContext, Sweep};
 use crate::routing_v1::runners::{Registry, RunnerPolicies};
-use striatum_core::billing::RouteBilling;
+use striatum_core::billing::{plan_pays, RouteBilling};
 
 pub(in crate::routing_v1) struct PricedRoute {
     pub fact: ModelFact,
@@ -105,7 +105,10 @@ impl RequestInputs {
                 let billing = if keyless {
                     RouteBilling::Free
                 } else {
-                    RouteBilling::from_priced_fact(&fact, class.subscription)
+                    RouteBilling::from_priced_fact(
+                        &fact,
+                        plan_pays(fact.billing_plane.as_ref(), class.subscription),
+                    )
                 };
                 if keyless {
                     // Without a login there is no account to bill.

@@ -1858,12 +1858,10 @@ pub(crate) fn subscription_route_covered(
     route: &ModelRoute,
     predicate: Option<&dyn Fn(&ModelRoute) -> bool>,
 ) -> bool {
-    route
-        .fact
-        .billing_plane
-        .as_ref()
-        .is_some_and(|plane| plane.kind == "quota_proxy")
-        || predicate.is_some_and(|pred| pred(route))
+    crate::billing::plan_pays(
+        route.fact.billing_plane.as_ref(),
+        predicate.is_some_and(|pred| pred(route)),
+    )
 }
 
 /// Everything in the objective after the cost line: quota terms, abundance,

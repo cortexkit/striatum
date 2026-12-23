@@ -195,7 +195,11 @@ impl Known {
         }
         let plan_billing = grouped
             .iter()
-            .map(|(provider, logins)| (provider.clone(), plan_class(provider, logins, &models)))
+            .map(|(provider, logins)| {
+                let borrows = inputs.catalog_targets.contains_key(provider);
+                let class = plan_class(provider, logins, &models, config, borrows);
+                (provider.clone(), class)
+            })
             .collect::<BTreeMap<_, _>>();
         let named = named(config, tasks, &models, &facts);
         models.retain(|id, model| named.contains(id) || model.listed(decisions));
@@ -372,11 +376,14 @@ fn named(
 
 /// A subscription takes precedence, then metered use, then free use. Include
 /// decision models even if no installed task uses them or they can't run chat.
-/// Individual models keep their own billing.
+/// Individual models keep their own billing. Without a model that a task could
+/// use, the logins decide, as they do for a route no setting names.
 fn plan_class(
     provider: &str,
     logins: &BTreeMap<String, Vec<&cortexkit_claustrum_client::ListedCredential>>,
     models: &BTreeMap<String, Model>,
+    config: &LiveConfig,
+    borrows_models: bool,
 ) -> (RouteBilling, Billing) {
     let rank = |billing: RouteBilling| match billing {
         RouteBilling::Subscription => 0,
@@ -393,11 +400,13 @@ fn plan_class(
     if let Some(model) = typical {
         return (model.billing, model.billing());
     }
-    let signed_in = logins
-        .values()
-        .flatten()
-        .any(|row| super::super::account_choices::kind(row) == "sign_in");
-    let billing = if signed_in {
+    let specs = &config.compiled_routing_policy().subscription;
+    let covered = !borrows_models
+        && logins
+            .values()
+            .flatten()
+            .any(|row| crate::plan_coverage::row_plan_covered(specs, provider, row));
+    let billing = if covered {
         RouteBilling::Subscription
     } else {
         RouteBilling::PayPerToken

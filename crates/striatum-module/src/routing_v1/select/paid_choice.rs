@@ -1,6 +1,6 @@
 //! Say in a refused job that a paid key is waiting for a person's decision.
 
-use striatum_core::billing::RouteBilling;
+use striatum_core::billing::{plan_pays, RouteBilling};
 
 use super::*;
 use crate::settings_page::{waits_for_answer, Billing};
@@ -60,7 +60,10 @@ impl Selection<'_> {
         }
         let subscription = |fact: &ModelFact| {
             !self.keyless_routes.contains(&fact_route_key(fact))
-                && classes.class(fact, false).subscription
+                && plan_pays(
+                    fact.billing_plane.as_ref(),
+                    classes.class(fact, false).subscription,
+                )
         };
         let subscription_allowed = self.facts.iter().any(|fact| {
             let key = fact_route_key(fact);
