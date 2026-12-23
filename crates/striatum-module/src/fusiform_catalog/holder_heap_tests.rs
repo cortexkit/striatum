@@ -10,12 +10,20 @@ use crate::memory_measurements::{profiler, release};
 const MODELS: usize = 12_193;
 const PAGE: usize = 1_000;
 
-/// One page of a live-shaped reply. Rows are written as text, so building the
-/// input leaves no large freed JSON trees in the memory being measured.
-fn page(row: &str, first: usize) -> Vec<u8> {
+/// One page of a live-shaped reply, one model in eight a media model. Rows are
+/// written as text, so building the input leaves no large freed JSON trees in
+/// the memory being measured.
+fn page(chat: &str, media: &[String], first: usize) -> Vec<u8> {
     let last = (first + PAGE).min(MODELS);
     let rows = (first..last)
-        .map(|i| format!("\"provider-{}/claude-sonnet-4-5-{i}\":{row}", i % 120))
+        .map(|i| {
+            let row = if i % 8 == 0 {
+                &media[i / 8 % media.len()]
+            } else {
+                chat
+            };
+            format!("\"provider-{}/claude-sonnet-4-5-{i}\":{row}", i % 120)
+        })
         .collect::<Vec<_>>()
         .join(",");
     let next = (last < MODELS)
@@ -29,10 +37,10 @@ fn page(row: &str, first: usize) -> Vec<u8> {
     .into_bytes()
 }
 
-fn row() -> String {
+fn samples() -> (String, Vec<String>) {
     let samples: Value =
         serde_json::from_str(include_str!("../../fixtures/served-payloads.json")).unwrap();
-    let mut row = samples["catalog.get — one model, current"]["response"]["models"]
+    let mut chat = samples["catalog.get — one model, current"]["response"]["models"]
         .as_object()
         .unwrap()
         .values()
@@ -40,16 +48,31 @@ fn row() -> String {
         .unwrap()
         .clone();
     // Withdrawal marks are rare in the served catalog; the sample row has one.
-    row.as_object_mut()
+    chat.as_object_mut()
         .unwrap()
         .remove("quality.decommissioned");
-    row.to_string()
+    let media = samples
+        .as_object()
+        .unwrap()
+        .values()
+        .filter_map(|case| case["response"]["models"].as_object())
+        .flat_map(|models| models.values())
+        .filter(|row| {
+            row["existence"] == "present"
+                && matches!(
+                    row["model.type"].as_str(),
+                    Some("image" | "video" | "speech" | "transcription")
+                )
+        })
+        .map(Value::to_string)
+        .collect();
+    (chat.to_string(), media)
 }
 
-fn read(row: &str) -> Arc<CatalogSnapshot> {
+fn read(chat: &str, media: &[String]) -> Arc<CatalogSnapshot> {
     let mut whole: Option<decode::CatalogPage> = None;
     for first in (0..MODELS).step_by(PAGE) {
-        let bytes = page(row, first);
+        let bytes = page(chat, media, first);
         let next = decode::CatalogPage::read(&bytes, true).unwrap();
         match whole.as_mut() {
             Some(whole) => whole.append(next).unwrap(),
@@ -85,7 +108,8 @@ async fn empty_store_start_holders() {
             resident(stage)
         }
     };
-    let row = row();
+    let (chat, media) = samples();
+    println!("COUNTS models={MODELS} media_samples={}", media.len());
     let scratch = cortexkit_test_support::ScratchDir::new("empty-start-holders");
     let config = scratch.join("striatum.jsonc");
     std::fs::write(&config, "{}").unwrap();
@@ -123,7 +147,7 @@ async fn empty_store_start_holders() {
     // Two applies: the second is what a new catalog version costs while the
     // previous list is still held.
     for round in ["first", "second"] {
-        let snapshot = read(&row);
+        let snapshot = read(&chat, &media);
         live("snapshot decoded");
         resident("snapshot decoded");
         {
@@ -154,6 +178,10 @@ async fn empty_store_start_holders() {
         resident(&format!("{round} apply"));
     }
     if native {
+        while !striatum_store::trim_memory() {
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        resident("second apply, trimmed");
         return;
     }
     // Each figure is what the process gets back when that holder goes, in this
@@ -203,5 +231,6 @@ impl CatalogSnapshot {
         release("snapshot.grades", self.grades);
         release("snapshot.media_choice_facts", self.media_choice_facts);
         release("snapshot.model_kinds", self.model_kinds);
+        release("snapshot.video_facts", self.video_facts);
     }
 }
