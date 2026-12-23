@@ -205,15 +205,29 @@ impl Rig {
     }
 }
 
+pub(super) const KEY: [u8; 32] = [7; 32];
+pub(super) const DAEMON_ID: [u8; 16] = [0; 16];
+
 pub(super) async fn launch_with_ack(
+    root: &Path,
+    command: std::process::Command,
+    capabilities: Vec<String>,
+    startup: &mut StartupTrace,
+) -> (RoutingChild, TcpStream, Frame) {
+    let (child, peer, hello, _) = launch_with_listener(root, command, capabilities, startup).await;
+    (child, peer, hello)
+}
+
+/// Like [`launch_with_ack`], and keeps the daemon's listener for the
+/// connections the module opens to reach other modules.
+pub(super) async fn launch_with_listener(
     root: &Path,
     mut command: std::process::Command,
     capabilities: Vec<String>,
     startup: &mut StartupTrace,
-) -> (RoutingChild, TcpStream, Frame) {
+) -> (RoutingChild, TcpStream, Frame, TcpListener) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let key = [7_u8; 32];
-    let daemon = [0_u8; 16];
+    let (key, daemon) = (KEY, DAEMON_ID);
     static NEXT_CONNECTION: AtomicU64 = AtomicU64::new(0);
     let seq = NEXT_CONNECTION.fetch_add(1, Ordering::Relaxed);
     let connection = root.join(format!("connection-{seq}.json"));
@@ -290,7 +304,7 @@ pub(super) async fn launch_with_ack(
     .unwrap();
     write_frame(&mut peer, &ack).await.unwrap();
     startup.mark("HELLO_ACK sent");
-    (child, peer, hello)
+    (child, peer, hello, listener)
 }
 
 fn expect_frame<E: std::fmt::Display>(
