@@ -566,6 +566,14 @@ mod tests {
         let expected = build_snapshot(&expected_rows, &facts);
         let actual = refresh(&rig.store, &rig.config, NOW, None).unwrap();
         assert_eq!(expected.cells.len(), 22);
+        let routes = &actual.cells.values().next().unwrap().routes;
+        for cell in actual.cells.values() {
+            assert!(
+                Arc::ptr_eq(&cell.routes, routes),
+                "cells share the route index"
+            );
+            assert!(cell.profiles.len() <= routes.len());
+        }
         assert_eq!(actual.cells, expected.cells);
         assert_eq!(
             actual.providers_without_cache_write_reports,
