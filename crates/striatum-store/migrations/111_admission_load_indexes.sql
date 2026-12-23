@@ -13,9 +13,9 @@ CREATE INDEX account_admission_open
 -- instead of the table. Such a read stays complete only while the index holds
 -- each selected column: a load that selects another one needs a new index.
 -- committed_at comes first because it grows: new rows go to the end, and a
--- change to a recent admission rewrites a page near the end. started_at is
--- stored as it is, although the load only asks whether it is set, because
--- SQLite doesn't reliably match an indexed expression to a selected one.
+-- change to a recent admission rewrites a page near the end. The load only asks
+-- whether started_at is set, but the index holds the plain column: SQLite then
+-- needs no matching expression to answer from the index.
 CREATE INDEX account_admission_history
   ON account_admission (committed_at, principal, conversation_hash, provider, admission_id,
     pin_id, pin_generation, state, admission_valid_until, lease_valid_until, account_id,

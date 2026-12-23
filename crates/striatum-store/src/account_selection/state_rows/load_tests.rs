@@ -14,9 +14,9 @@ fn descriptor(scratch: &cortexkit_test_support::ScratchDir) -> crate::StorageDes
 
 /// `count` admissions over 40 conversations, one in `open_every` of them open.
 /// Between them they cover each state, charged and not, started and not, with
-/// and without the probe columns, on the conversation's current pin, on an
-/// older one, and in a conversation that no longer has a current pin. Commit
-/// times are not in rowid order and repeat.
+/// and without `input_size_class` and `model_decision_id`, on the
+/// conversation's current pin, on an older one, and in a conversation that no
+/// longer has a current pin. Commit times are not in rowid order and repeat.
 fn seed(conn: &Connection, count: usize, open_every: usize) -> rusqlite::Result<()> {
     conn.execute_batch(&format!(
         "WITH RECURSIVE c(i) AS (SELECT 0 UNION ALL SELECT i+1 FROM c WHERE i<39),

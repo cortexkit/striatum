@@ -78,8 +78,8 @@ impl SqliteRouteStateStore {
         // Changing temp_store discards existing TEMP objects, so configure it
         // before installing the catalog write counter and its TEMP triggers.
         // It also has to stay behind the migrations: building an index sorts all
-        // of its entries in temporary storage, a few hundred megabytes on a
-        // large store, and that belongs in a temporary file, not in memory.
+        // of its entries in temporary storage, well over a hundred megabytes on
+        // a large store, and that belongs in a temporary file, not in memory.
         store
             .with_conn_mut(|conn| {
                 conn.pragma_update(None, "wal_autocheckpoint", 0)?;
@@ -261,7 +261,7 @@ pub(super) mod tests {
         let _ = std::fs::remove_dir_all(root);
     }
 
-    /// A migration may sort hundreds of megabytes to build an index. SQLite
+    /// A migration may sort over a hundred megabytes to build an index. SQLite
     /// keeps that in a temporary file unless `temp_store` says memory (2).
     #[test]
     fn migrations_sort_in_a_file_and_only_the_open_store_uses_memory() {
