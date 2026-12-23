@@ -54,6 +54,7 @@ pub(crate) use logging::{
 };
 #[cfg(all(test, feature = "heap-measure"))]
 mod memory_measurements;
+mod memory_trim;
 mod operator_commands;
 mod panel_policy;
 mod plan_coverage;
@@ -81,6 +82,7 @@ mod select_policy;
 mod service_tiers;
 mod serving_index;
 mod settings_page;
+mod shared;
 mod shutdown;
 #[cfg(test)]
 mod slow_route_select_timing_tests;
@@ -470,7 +472,8 @@ where
     // writer stays up, and each account request or Tick loads again.
     let loading = Arc::clone(store);
     match shutdown::spawn_blocking(move || account_state::initialize(loading.as_ref())).await {
-        Ok(Ok(())) => {}
+        // A large load frees all the rows it read.
+        Ok(Ok(())) => memory_trim::schedule(),
         Ok(Err(error)) => tracing::error!(
             %error,
             "account state did not load; account requests retry the load"

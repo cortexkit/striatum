@@ -8,11 +8,12 @@ use cortexkit_role_routing::{
     select::is_plain_route_key,
 };
 use serde::Serialize;
-use serde_json::{Map, Value};
+use serde_json::Value;
 
 use super::{consumers, engines, operator_config, store_refusal, Caller, Deps};
+use crate::fusiform_catalog::JsonObject;
 
-// Borrow the raw maps until serialization creates the reply. The contract's
+// Borrow the stored objects until serialization creates the reply. The contract's
 // decoded answer owns these maps for the caller.
 #[derive(Serialize)]
 struct Choice<'a> {
@@ -22,8 +23,8 @@ struct Choice<'a> {
     name: Option<&'a str>,
     local: bool,
     billing: MediaBilling,
-    prices: &'a Map<String, Value>,
-    facts: &'a Map<String, Value>,
+    prices: &'a JsonObject,
+    facts: &'a JsonObject,
 }
 
 pub(super) fn list(params: &Value, caller: &Caller, deps: &Deps<'_>) -> Result<Value, Refusal> {
@@ -85,7 +86,7 @@ pub(super) fn list(params: &Value, caller: &Caller, deps: &Deps<'_>) -> Result<V
     )
     .map_err(store_refusal)?;
     let mut accounts = None;
-    let empty = Map::new();
+    let empty = JsonObject::new(&Default::default());
     let mut choices = BTreeMap::new();
     for route in routes {
         let engine = &route.engine;

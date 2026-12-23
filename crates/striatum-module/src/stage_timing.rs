@@ -28,6 +28,26 @@ where
     }
 }
 
+/// Like [`spawn_job_blocking`], on the one thread for heavy background jobs
+/// (see [`crate::shutdown::spawn_heavy_at`]). Never for work a request awaits.
+#[track_caller]
+pub(crate) fn spawn_heavy_job<F, T>(
+    f: F,
+) -> impl std::future::Future<Output = Result<T, tokio::task::JoinError>>
+where
+    F: FnOnce() -> T + Send + 'static,
+    T: Send + 'static,
+{
+    let caller = std::panic::Location::caller();
+    async move {
+        let (result, work) =
+            crate::shutdown::spawn_heavy_at(caller, striatum_store::job_timing::blocking(f))
+                .await?;
+        striatum_store::job_timing::record(work);
+        Ok(result)
+    }
+}
+
 #[cfg(test)]
 pub(crate) fn serialization_ns() -> u64 {
     SERIALIZATION_NS.load(Ordering::Relaxed)

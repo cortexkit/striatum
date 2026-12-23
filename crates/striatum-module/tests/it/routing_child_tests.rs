@@ -99,7 +99,7 @@ impl RoutingChild {
         self.stderr.clone()
     }
 
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     pub(super) fn id(&self) -> Option<u32> {
         self.child.id()
     }

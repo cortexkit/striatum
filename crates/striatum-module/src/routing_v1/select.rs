@@ -3755,7 +3755,7 @@ mod tests {
                 )
                 .with_wire_apis(&wires),
         );
-        credentials.wire_apis = wires;
+        credentials.wire_apis = wires.into();
         credentials.publish_plan_prices(&served["plan.prices — every curated row"]["response"]);
         credentials.runner_declarations.insert(
             "tier-runner".into(),

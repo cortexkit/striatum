@@ -963,7 +963,7 @@ fn fixture_plane(name: &str, model: &str) -> BillingPlane {
         auth_method: page.plane.auth_method,
         kind: page.plane.kind,
         selection_reason: "roster".into(),
-        rates: page.rates[model].rates.clone(),
+        rates: page.rates[model].rates.to_map(),
     }
 }
 
@@ -1529,6 +1529,7 @@ async fn refusals_decode_without_failing_poll_and_version_change_refreshes_plane
         route_channel: 1,
         route_epoch: 1,
         next_corr: 1,
+        background: false,
     };
     let mut snapshot = decode_catalog_get(&get_reply("catalog.get — one model, current")).unwrap();
     client.refresh_planes(Some(&snapshot)).await.unwrap();

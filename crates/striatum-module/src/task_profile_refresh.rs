@@ -7,15 +7,77 @@ use std::time::Duration;
 
 use striatum_core::model_router::RouteTaskProfiles;
 use striatum_core::task_profile::{
-    iq_bucket, ClosedTask, TaskProfileIndex, TokenVector, IQ_BUCKET_WIDTH, PROFILE_REFRESH_MS,
+    iq_bucket, ClosedTask, TaskProfile, TaskProfileIndex, TokenVector, IQ_BUCKET_WIDTH,
+    PROFILE_REFRESH_MS,
 };
 use striatum_core::{make_route_key, ModelFact, RouteStateStore};
 use striatum_store::{ClosedTaskUsage, PublishedEfforts, ReasoningCatalog, SqliteRouteStateStore};
 
 #[derive(Default)]
 pub(crate) struct ProfileSnapshot {
-    cells: HashMap<(String, u8), RouteTaskProfiles>,
+    cells: HashMap<(String, u8), Cell>,
     pub(crate) providers_without_cache_write_reports: HashSet<String>,
+}
+
+/// The profiles of one workload and requested capability level. There can be
+/// about a hundred cells, each covering every route with every effort, so a map
+/// of owned profiles per cell takes tens of megabytes. The cells share one index
+/// of the routes, and routes served by the same population share its profile.
+#[derive(Debug)]
+struct Cell {
+    routes: Arc<HashMap<String, usize>>,
+    /// Position in `profiles` for each route in `routes`; `NO_PROFILE` when the
+    /// cell has none for it.
+    by_route: Box<[u32]>,
+    profiles: Box<[TaskProfile]>,
+}
+
+const NO_PROFILE: u32 = u32::MAX;
+
+impl Cell {
+    fn get(&self, route: &str) -> Option<&TaskProfile> {
+        let profile = self.by_route[*self.routes.get(route)?];
+        (profile != NO_PROFILE).then(|| &self.profiles[profile as usize])
+    }
+
+    /// `None` when no route has a profile here. `columns` names each fact's
+    /// position in `routes`; when two facts share a route, the later one's wins.
+    fn build(
+        routes: &Arc<HashMap<String, usize>>,
+        columns: &[usize],
+        profiles: impl Iterator<Item = Option<TaskProfile>>,
+    ) -> Option<Self> {
+        let mut by_route = vec![NO_PROFILE; routes.len()].into_boxed_slice();
+        let mut distinct: Vec<TaskProfile> = Vec::new();
+        for (column, profile) in columns.iter().zip(profiles) {
+            let Some(profile) = profile else { continue };
+            // Few populations serve one cell, so a scan finds an equal profile.
+            let at = distinct
+                .iter()
+                .position(|known| *known == profile)
+                .unwrap_or_else(|| {
+                    distinct.push(profile);
+                    distinct.len() - 1
+                });
+            by_route[*column] = u32::try_from(at).expect("fewer profiles than routes");
+        }
+        (!distinct.is_empty()).then(|| Self {
+            routes: Arc::clone(routes),
+            by_route,
+            profiles: distinct.into_boxed_slice(),
+        })
+    }
+}
+
+/// Equal when both answer every route alike.
+#[cfg(test)]
+impl PartialEq for Cell {
+    fn eq(&self, other: &Self) -> bool {
+        self.routes
+            .keys()
+            .chain(other.routes.keys())
+            .all(|route| self.get(route) == other.get(route))
+    }
 }
 
 #[derive(Default)]
@@ -153,28 +215,28 @@ fn closed_tasks<'a>(rows: &'a [ClosedTaskUsage], facts: &'a [ModelFact]) -> Vec<
 fn build_cells(
     tasks: &[ClosedTask<'_>],
     facts: &[ModelFact],
-    profile: impl Fn(&ModelFact, &str, u8) -> Option<striatum_core::task_profile::TaskProfile>,
+    profile: impl Fn(&ModelFact, &str, u8) -> Option<TaskProfile>,
 ) -> ProfileSnapshot {
     let workloads: HashSet<_> = tasks.iter().map(|task| task.workload).collect();
     let mut snapshot = ProfileSnapshot::default();
+    if workloads.is_empty() {
+        return snapshot;
+    }
+    let mut routes = HashMap::new();
+    let columns: Vec<usize> = facts
+        .iter()
+        .map(|fact| {
+            let route = make_route_key(&fact.provider_id, &fact.model_id, fact.variant.as_deref());
+            let next = routes.len();
+            *routes.entry(route).or_insert(next)
+        })
+        .collect();
+    routes.shrink_to_fit();
+    let routes = Arc::new(routes);
     for workload in workloads {
         for bucket in 0..=100 / IQ_BUCKET_WIDTH {
-            let cell: RouteTaskProfiles = facts
-                .iter()
-                .filter_map(|fact| {
-                    profile(fact, workload, bucket).map(|profile| {
-                        (
-                            make_route_key(
-                                &fact.provider_id,
-                                &fact.model_id,
-                                fact.variant.as_deref(),
-                            ),
-                            profile,
-                        )
-                    })
-                })
-                .collect();
-            if !cell.is_empty() {
+            let profiles = facts.iter().map(|fact| profile(fact, workload, bucket));
+            if let Some(cell) = Cell::build(&routes, &columns, profiles) {
                 snapshot.cells.insert((workload.to_owned(), bucket), cell);
             }
         }
@@ -302,7 +364,7 @@ pub(crate) async fn refresh_loop(
         // SQLite reads and statistics never occupy the async request workers.
         let next = striatum_store::job_timing::run(
             "task_profile_refresh",
-            crate::stage_timing::spawn_job_blocking(move || {
+            crate::stage_timing::spawn_heavy_job(move || {
                 refresh_cache(
                     cache(),
                     &store,
@@ -314,7 +376,7 @@ pub(crate) async fn refresh_loop(
         )
         .await;
         match next {
-            Ok(Ok(())) => {}
+            Ok(Ok(())) => crate::memory_trim::schedule(),
             Ok(Err(error)) => crate::warn_operator(format!(
                 "[striatum] task profile refresh failed; keeping last snapshot: {error}"
             )),
@@ -504,6 +566,14 @@ mod tests {
         let expected = build_snapshot(&expected_rows, &facts);
         let actual = refresh(&rig.store, &rig.config, NOW, None).unwrap();
         assert_eq!(expected.cells.len(), 22);
+        let routes = &actual.cells.values().next().unwrap().routes;
+        for cell in actual.cells.values() {
+            assert!(
+                Arc::ptr_eq(&cell.routes, routes),
+                "cells share the route index"
+            );
+            assert!(cell.profiles.len() <= routes.len());
+        }
         assert_eq!(actual.cells, expected.cells);
         assert_eq!(
             actual.providers_without_cache_write_reports,

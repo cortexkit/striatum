@@ -634,7 +634,7 @@ fn gemini_live_golden_preserves_prior_catalog_facts_except_published_additions()
                     let snapshot = Arc::make_mut(&mut actual);
                     let route = "openai/gpt-6.1-sol";
                     let rates = Arc::make_mut(snapshot.rates.get_mut(route).unwrap());
-                    let media = snapshot.media_rates.get_mut(route).unwrap();
+                    let media = Arc::make_mut(snapshot.media_rates.get_mut(route).unwrap());
                     for (dimension, amounts) in [
                         ("input", [8.0, 2.0, 24.0]),
                         ("cache_read", [0.4, 0.1, 1.2]),
