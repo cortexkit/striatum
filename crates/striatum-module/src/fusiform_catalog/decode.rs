@@ -225,6 +225,28 @@ impl ModelRow {
     }
 }
 
+/// A map filled in key order splits its nodes and leaves them about half empty.
+/// Collecting it again fills every node.
+fn pack<M: Default + IntoIterator + FromIterator<M::Item>>(map: &mut M) {
+    *map = std::mem::take(map).into_iter().collect();
+}
+
+impl CatalogSnapshot {
+    /// The snapshot is kept until the next catalog version and has a map entry
+    /// for each of thousands of models, so it gives back its spare room.
+    fn pack(&mut self) {
+        self.facts.shrink_to_fit();
+        pack(&mut *self.rates);
+        pack(&mut *self.wire_apis);
+        pack(&mut *self.wire_api_models);
+        pack(&mut self.media_rates);
+        pack(&mut self.input_modalities);
+        pack(&mut self.names);
+        pack(&mut self.model_kinds);
+        pack(&mut self.media_choice_facts);
+    }
+}
+
 impl CatalogPage {
     pub(super) fn read(bytes: &[u8], paged: bool) -> Result<Self, FusiformCatalogError> {
         // The old Value map accepted repeated top-level keys with last-wins
@@ -358,6 +380,7 @@ impl CatalogPage {
             .is_some_and(|scores| media_grades::is_person_grade_source(&scores.graded_by));
         let mut unreadable = Vec::new();
         let mut token_rates = TokenRateLists::default();
+        let mut modality_lists: BTreeSet<Arc<Vec<String>>> = BTreeSet::new();
         for (key, row) in self.models.0 {
             let mut row = *row;
             // Each page shared its own lists; share them across pages too.
@@ -369,7 +392,9 @@ impl CatalogPage {
                 if let Some(grade) = row.grade {
                     snapshot.grades.insert(key.clone(), grade);
                 }
-                snapshot.media_grades.insert(key.clone(), row.media_grade);
+                if !row.media_grade.is_empty() {
+                    snapshot.media_grades.insert(key.clone(), row.media_grade);
+                }
             }
             match row.decoded {
                 Ok(DecodedModelEntry {
@@ -385,13 +410,25 @@ impl CatalogPage {
                     snapshot.facts.push(fact);
                     snapshot.rates.insert(key.clone(), Arc::new(rates));
                     if let Some(modalities) = input_modalities {
-                        snapshot.input_modalities.insert(key.clone(), modalities);
+                        // The whole catalog has a handful of distinct lists.
+                        let shared = match modality_lists.get(&modalities) {
+                            Some(shared) => Arc::clone(shared),
+                            None => {
+                                let shared = Arc::new(modalities);
+                                modality_lists.insert(Arc::clone(&shared));
+                                shared
+                            }
+                        };
+                        snapshot.input_modalities.insert(key.clone(), shared);
                     }
                     snapshot.media_rates.insert(key.clone(), row.media_rates);
                     if let Some(fields) = row.media_choice_facts {
                         snapshot.media_choice_facts.insert(key.clone(), fields);
                     }
-                    if let Some(audio) = row.audio {
+                    if let Some(audio) = row
+                        .audio
+                        .filter(|audio| *audio != AudioInputPrice::default())
+                    {
                         snapshot.audio_input_prices.insert(key.clone(), audio);
                     }
                     if let Some(video) = row.video {
@@ -425,6 +462,7 @@ impl CatalogPage {
         }
         report_unreadable_entries_once(self.catalog_version, &unreadable);
         super::speed_twins::validate_bases(&mut snapshot.facts);
+        snapshot.pack();
         Ok(Arc::new(snapshot))
     }
 }

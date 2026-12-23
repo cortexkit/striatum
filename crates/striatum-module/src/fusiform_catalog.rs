@@ -355,8 +355,10 @@ pub(crate) struct CatalogSnapshot {
     /// Rows serving an endpoint in `wire.api`, distinct from `wire_apis`' wire families.
     pub(crate) wire_api_models: Shared<BTreeSet<String>>,
     pub(crate) model_kinds: BTreeMap<String, String>,
-    input_modalities: BTreeMap<String, Vec<String>>,
+    input_modalities: BTreeMap<String, Arc<Vec<String>>>,
+    /// Only rows that price or measure input audio.
     audio_input_prices: BTreeMap<String, AudioInputPrice>,
+    /// Only rows with a grade.
     media_grades: BTreeMap<String, MediaGrade>,
     local_grades: media_grades::LocalGrades,
     media_rates: BTreeMap<String, Arc<MediaRates>>,
@@ -524,7 +526,9 @@ impl CatalogSnapshot {
     }
 
     pub(crate) fn input_modalities(&self, route: &str) -> Option<&[String]> {
-        self.input_modalities.get(route).map(Vec::as_slice)
+        self.input_modalities
+            .get(route)
+            .map(|modalities| modalities.as_slice())
     }
 
     /// A row can carry independent grades for several media tasks.
@@ -1226,7 +1230,10 @@ fn decode_catalog_get_legacy(bytes: &[u8]) -> Result<CatalogSnapshot, FusiformCa
             .as_ref()
             .is_some_and(|scores| media_grades::is_person_grade_source(&scores.graded_by))
         {
-            media_grades.insert(served_key.clone(), media_grades::catalog_row(&entry));
+            let media_grade = media_grades::catalog_row(&entry);
+            if !media_grade.is_empty() {
+                media_grades.insert(served_key.clone(), media_grade);
+            }
             if let (Some(elo), Some(eq)) = (
                 entry.get("quality.elo").and_then(Value::as_f64),
                 entry.get("quality.eq").and_then(Value::as_f64),
@@ -1267,7 +1274,7 @@ fn decode_catalog_get_legacy(bytes: &[u8]) -> Result<CatalogSnapshot, FusiformCa
             }) => {
                 fact.login_methods_documented = documented.contains(&served_key);
                 if let Some(modalities) = modalities {
-                    input_modalities.insert(served_key.clone(), modalities);
+                    input_modalities.insert(served_key.clone(), Arc::new(modalities));
                 }
                 if let Some(name) = model_name(&entry) {
                     names.insert(served_key.clone(), name);
@@ -1292,10 +1299,10 @@ fn decode_catalog_get_legacy(bytes: &[u8]) -> Result<CatalogSnapshot, FusiformCa
                             .collect::<MediaRates>(),
                     ),
                 );
-                audio_input_prices.insert(
-                    served_key.clone(),
-                    AudioInputPrice::decode(&served_key, &entry),
-                );
+                let audio = AudioInputPrice::decode(&served_key, &entry);
+                if audio != AudioInputPrice::default() {
+                    audio_input_prices.insert(served_key.clone(), audio);
+                }
                 if let Some(kind) = entry.get("model.kind").and_then(Value::as_str) {
                     model_kinds.insert(served_key.clone(), kind.to_owned());
                 }
