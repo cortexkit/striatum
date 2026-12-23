@@ -491,6 +491,13 @@ pub(crate) struct AccountForParams {
     pub(crate) call: Option<call_log::AccountCall>,
     #[serde(skip)]
     pub(crate) budget: Option<crate::routing_v1::budget::Pass>,
+    /// Accounts opened beyond their readings, after the ordinary evaluation of
+    /// this request found none.
+    #[serde(skip)]
+    pub(crate) opened: saved_reset::Opened,
+    /// A pin fixed the model of the decision that this request is bound to.
+    #[serde(skip)]
+    pub(crate) model_pinned: bool,
     #[serde(default)]
     pub(super) service_tier: Option<cortexkit_role_routing::service_tier::ServiceTier>,
     #[serde(skip)]
@@ -597,6 +604,8 @@ impl AccountForParams {
             head_turn: request.head_turn,
             call: None,
             budget: None,
+            opened: Default::default(),
+            model_pinned: false,
             service_tier: request.service_tier,
             service_tier_chosen: None,
             bound_tier: None,
@@ -825,9 +834,10 @@ pub(super) fn account_for(
         return <OpReply as crate::routing_v1::budget::AllocationReply>::refused(refusal);
     }
     parsed.budget = budget;
+    let (parsed_call, parsed_budget) = (parsed.call.clone(), parsed.budget.clone());
     // Legacy callers keep their context; admission sets this request's probe
     // owner on its own copy.
-    let ctx = Ctx {
+    let own_ctx = || Ctx {
         store: ctx.store,
         accounts: ctx.accounts,
         flags: ctx.flags.clone(),
@@ -837,7 +847,38 @@ pub(super) fn account_for(
     };
     let admission_id = parsed.admission_id.clone();
     let mode = parsed.mode;
-    let reply = account_for_parsed(parsed, principal, ctx, None, limits);
+    let repeat = |opened: saved_reset::Opened| {
+        let mut again = parse_account_for(params)?;
+        again.call.clone_from(&parsed_call);
+        again.budget.clone_from(&parsed_budget);
+        again.opened = opened;
+        Ok::<_, OpReply>(again)
+    };
+    let reply = account_for_parsed(parsed, principal, own_ctx(), None, limits);
+    let reply = saved_reset::instead_of(
+        reply.outcome(),
+        |refusal| refusal.code().is_some_and(saved_reset::concerns),
+        || {
+            ctx.classes
+                .as_ref()
+                .is_some_and(|classes| classes.quota.saved_resets.can_help())
+        },
+        |opened| {
+            repeat(opened).map_or(saved_reset::Next::Refuse, |mut again| {
+                again.model_pinned = again
+                    .model_decision_id
+                    .as_deref()
+                    .and_then(|id| ctx.store.get_decision_by_id(id).ok().flatten())
+                    .is_some_and(|decision| {
+                        saved_reset::model_was_pinned(&decision.requirements_json)
+                    });
+                saved_reset::after_refusal(again, ctx)
+            })
+        },
+        |opened| account_for_parsed(repeat(opened)?, principal, own_ctx(), None, limits).outcome(),
+        |retry_at_ms| saved_reset::wait_reply(retry_at_ms, ctx.now_ms),
+    )
+    .unwrap_or_else(|refusal| refusal);
     match (limits, reply) {
         (Some(_), OpReply::Result(result)) => crate::routing_v1::accounts::caller_bearing_answer(
             &result,
@@ -2000,6 +2041,8 @@ pub(super) fn serve_with_details(
         });
     inputs.hold_ok = params.hold_ok;
     inputs.continuation_pin_view = continuation_pin_view;
+    inputs.last_percent.clone_from(&params.opened.last_percent);
+    inputs.at_limit.clone_from(&params.opened.at_limit);
     if let (Some(classes), Some(roster)) = (&ctx.classes, &roster.roster) {
         inputs.credit_expiry_by_credential = classes.expiring_org_credits(roster);
     }

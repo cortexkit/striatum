@@ -54,6 +54,9 @@ pub(super) fn quota_window(window: &RateWindow) -> Option<QuotaWindow> {
     };
     Some(QuotaWindow {
         used_percent: window.used_percent,
+        measured_percent: window
+            .raw_used_percent
+            .filter(|raw| *raw != window.used_percent),
         // Insula's `rawUsedPercent` is the poll's percent before the account's
         // saved (banked) resets are applied, not the unrounded utilization an
         // upstream response header carries. Only that header value may
@@ -137,6 +140,9 @@ pub(super) fn quota_reading_from_entry(
                             stated.unwrap_or(0)
                         },
                         used_percent: window.used_percent,
+                        measured_percent: window
+                            .raw_used_percent
+                            .filter(|raw| *raw != window.used_percent),
                         resets_at: reset_time(window.resets_at.as_deref()),
                     })
                 })
@@ -181,7 +187,7 @@ pub(super) fn quota_reading_from_entry(
                         window_minutes: u32::try_from(window.window_minutes?)
                             .ok()
                             .filter(|minutes| *minutes > 0)?,
-                        used_percent: window.used_percent,
+                        used_percent: window.measured_percent(),
                     })
                 })
                 .collect(),

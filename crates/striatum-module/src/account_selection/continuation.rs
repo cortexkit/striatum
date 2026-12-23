@@ -492,7 +492,17 @@ pub(crate) fn continue_account_with_call(
                 }).filter_map(|fence| fence.reset.at_ms().filter(|at| *at > reported_at)).max()
             } else { None };
             let own_reset = reported_reset.or(observed_reset);
-            let still_exhausted = own_reset.is_none_or(|at| at > ctx.now_ms);
+            let reported_pool = striatum_core::accounts::PoolKey::for_report(
+                Some(&request.exhausted.limit_window), request.exhausted.pool.as_deref(), family,
+            ).filter(|pool| pool.window_minutes.is_some());
+            // A later reading with the window at most half used proves that the
+            // limit was set back, by a saved reset or by itself. With a single
+            // account it's this one that the run waits for.
+            let set_back = request.exhausted.limit_window != "signed_out"
+                && roster_facts.get(provider).and_then(|facts| facts.readings.get(&current.account_id)).is_some_and(|reading| {
+                    striatum_core::accounts::pools::shows_reset(reported_pool.as_ref(), same_refusal_at, reading, ctx.now_ms, &policy)
+                });
+            let still_exhausted = !set_back && own_reset.is_none_or(|at| at > ctx.now_ms);
             let mut signed_out = tx.signed_out_credentials(principal, &request.admission_id, &request.run_id)?;
             // The stored admission authenticates this sign-in signal. It is not
             // quota exhaustion or a provider's refusal of a key for every use.
@@ -530,7 +540,7 @@ pub(crate) fn continue_account_with_call(
             let Some(method) = committed["account"]["method"].as_str().filter(|method|*method!="unknown") else {
                 return Ok(refuse("unknown_decision", "previous authentication method is unknown"));
             };
-            let (mut roster, route_fenced, _) = match prepared.clone() {
+            let (mut roster, route_fenced, class) = match prepared.clone() {
                 Some(Ok(prepared)) => prepared,
                 Some(Err(OpReply::Error { code, detail, .. })) if RoutingRefusalCode::parse(&code).is_known() => {
                     let detail = detail.unwrap_or_else(|| json!({}));
@@ -641,13 +651,56 @@ pub(crate) fn continue_account_with_call(
             // Class/service-tier restrictions were prepared using the previous decision.
             // Bind the offered account only after creating its model decision, so the
             // previous decision keeps the credential and account that actually served it.
-            let select_id = params.model_decision_id.take();
-            let result = serve_with_details(
-                tx, &scoped, principal, params, provider, &roster, None, None,
-                continuation_pin_view.clone(), &fingerprint(params), &mut ServeDetails::default(),
-            )?;
-            params.model_decision_id = select_id;
-            let result = admission::budget_checked(result, params, &scoped, &fingerprint(params))?;
+            let mut serve = |params: &mut AccountForParams, opened: saved_reset::Opened| {
+                params.opened = opened;
+                let select_id = params.model_decision_id.take();
+                let result = serve_with_details(
+                    tx, &scoped, principal, params, provider, &roster, None, None,
+                    continuation_pin_view.clone(), &fingerprint(params), &mut ServeDetails::default(),
+                )?;
+                params.model_decision_id = select_id;
+                admission::budget_checked(result, params, &scoped, &fingerprint(params))
+            };
+            let mut result = serve(params, Default::default())?;
+            // A roster that this run's own refusal emptied has another code.
+            let used_up = |reply: &OpReply| reply.code().is_some_and(|code| saved_reset::concerns(code)
+                || (all_held && matches!(code, "auth_required" | "account_selection_unavailable")));
+            if used_up(&result) && classes.quota.saved_resets.can_help() {
+                let bound = previous.selection.is_some();
+                let head = params.call.as_ref().is_some_and(|call| call.head_call);
+                let wanted = !bound || head
+                    || params.call.as_ref().is_some_and(|call| call.declares_wanted_work(&classes.config));
+                let asker = saved_reset::Asker {
+                    owner: &request.admission_id,
+                    may_ask: wanted && (!bound || head || input.as_ref().is_some_and(|input| input.model_pinned)),
+                    may_be_let_through: wanted,
+                    refused_account: (still_exhausted
+                        && saved_reset::is_usage_window(Some(&request.exhausted.limit_window), reported_pool.as_ref()))
+                        .then_some(current.account_id.as_str()),
+                };
+                let priced = class == striatum_core::accounts::AllowedAccountClass::PricedPerTokenOnly;
+                loop {
+                    let next = saved_reset::next(classes, params, priced, &asker, |row| {
+                        classes.method(&row.id) == method && !signed_out.contains(&row.id)
+                            && input.as_ref().is_none_or(|input| input.compatible(classes, &row.id))
+                    });
+                    match next {
+                        saved_reset::Next::Refuse => break,
+                        saved_reset::Next::Wait(retry_at_ms) => {
+                            let mut hold = ContinueHold::new("account_pool_exhausted", json!({"waiting_for":crate::saved_resets::WAITING_FOR}));
+                            hold.until_ms = Some(retry_at_ms.max(0) as u64);
+                            return Ok(ContinueAnswer::Hold(hold));
+                        }
+                        saved_reset::Next::Retry(opened) => {
+                            let again = serve(params, opened)?;
+                            if !used_up(&again) {
+                                result = again;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
             match result {
                 OpReply::Result(result) => {
                     let id = result["reason"]["decision_id"].as_str().unwrap();

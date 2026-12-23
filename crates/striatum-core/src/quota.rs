@@ -46,6 +46,15 @@ pub struct RateWindow {
     pub window_kind: Option<String>,
 }
 
+impl RateWindow {
+    /// What the provider itself reports as used. The effective percent can be
+    /// zeroed for an account with saved resets, so it never proves that the
+    /// provider would serve a request that it has refused.
+    pub fn measured_percent(&self) -> f64 {
+        self.raw_used_percent.unwrap_or(self.used_percent)
+    }
+}
+
 /// A scoped window bundled under one account: a per-model window, or one of
 /// Antigravity's pooled windows (`gemini-5h`, `3p-weekly`, ...).
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]

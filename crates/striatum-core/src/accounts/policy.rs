@@ -54,6 +54,12 @@ pub struct AllocationContext {
     pub hold_ok: Option<bool>,
     pub parent_account_id: Option<String>,
     pub credits: BTreeMap<String, CreditReading>,
+    /// Accounts that work which would otherwise stop may use up to the
+    /// provider's own limit: routing's built-in reserves don't count there.
+    pub last_percent: BTreeSet<String>,
+    /// Accounts whose reading stands at the limit without a refusal of the
+    /// provider. The one request let through finds out whether it's true.
+    pub at_limit: BTreeSet<String>,
     /// Credit expiry priority keyed by credential, separate from quota and eligibility.
     pub credit_expiry_by_credential: BTreeMap<String, CreditExpiry>,
 }

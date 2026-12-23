@@ -40,6 +40,9 @@ pub(crate) struct Inputs {
     initial_input_bytes: u64,
     initial_input_estimated: bool,
     request_input_tokens: Option<u64>,
+    /// A pin fixed the model of the run's decision.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(super) model_pinned: bool,
 }
 
 /// The module that owns an admission made without a routing decision, from
@@ -102,6 +105,7 @@ impl Inputs {
             initial_input_bytes: params.initial_input_bytes,
             initial_input_estimated: params.initial_input_estimated,
             request_input_tokens: params.request_input_tokens,
+            model_pinned: params.model_pinned,
         }
     }
 

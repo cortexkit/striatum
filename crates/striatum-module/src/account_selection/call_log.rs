@@ -244,6 +244,28 @@ impl AccountCall {
             .unwrap_or_default()
     }
 
+    /// Whether the consumer on the decision this call is bound to declares
+    /// itself as work that somebody waits for. Upkeep declares `background`,
+    /// and a consumer that declares no class isn't taken for more than that.
+    pub(super) fn declares_wanted_work(
+        &self,
+        config: &std::sync::Arc<crate::config_overrides::LiveConfig>,
+    ) -> bool {
+        use cortexkit_role_routing::declarations::ConsumerPriority;
+        self.consumer.as_deref().is_some_and(|consumer| {
+            matches!(
+                crate::routing_v1::consumers::effective(config)
+                    .defaults_for(consumer)
+                    .priority,
+                Some(
+                    ConsumerPriority::Interactive
+                        | ConsumerPriority::Blocking
+                        | ConsumerPriority::Worker
+                )
+            )
+        })
+    }
+
     fn pressure(&self, ctx: &CommandContext, model: &str, accounts: Vec<Value>) -> Value {
         let class = self.class(ctx);
         json!({

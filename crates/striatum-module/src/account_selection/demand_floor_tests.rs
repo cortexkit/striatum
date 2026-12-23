@@ -12,6 +12,7 @@ const NOW: i64 = 1_800_000_000_000;
 
 fn reading(observed_at_ms: i64, used: f64) -> QuotaReading {
     let window = |minutes, reset: i64| QuotaWindow {
+        measured_percent: None,
         used_percent: used,
         raw_utilization: None,
         source: ObservationSource::Poll,

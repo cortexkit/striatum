@@ -3729,11 +3729,31 @@ fn add_credit_inputs(
     {
         return;
     }
+    if let Some(credit) = open_credit(entry) {
+        context.credits.insert(
+            account.to_owned(),
+            CreditReading {
+                observed_at_ms: at,
+                spendable: credit.spendable,
+                prepaid: credit.prepaid,
+            },
+        );
+    }
+}
+
+/// What a reading says about bought credit and paid overage.
+#[derive(Default)]
+pub(super) struct OpenCredit {
+    pub(super) spendable: bool,
+    prepaid: bool,
+}
+
+pub(super) fn open_credit(entry: &Value) -> Option<OpenCredit> {
     // A reading may list both credit pools: prepaid `credits` and metered
     // `extra_usage`. Merge them, so their order can't decide the account's
     // reading: it can spend when either pool can, and counts as prepaid when a
     // spendable pool is the prepaid one.
-    let mut credit: Option<CreditReading> = None;
+    let mut credit: Option<OpenCredit> = None;
     for pool in entry
         .get("spend")
         .and_then(Value::as_array)
@@ -3757,17 +3777,11 @@ fn add_credit_inputs(
         let spendable =
             pool.get("spendable").and_then(Value::as_bool) != Some(false) && remaining > 0.0;
         let prepaid = spendable && pool_id == Some("credits");
-        let merged = credit.get_or_insert(CreditReading {
-            observed_at_ms: at,
-            spendable: false,
-            prepaid: false,
-        });
+        let merged = credit.get_or_insert_with(OpenCredit::default);
         merged.spendable |= spendable;
         merged.prepaid |= prepaid;
     }
-    if let Some(credit) = credit {
-        context.credits.insert(account.to_owned(), credit);
-    }
+    credit
 }
 
 #[cfg(test)]

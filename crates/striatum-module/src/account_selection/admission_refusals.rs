@@ -11,7 +11,11 @@ pub(super) fn tier_candidate_matches(
     tier_pair_matches(parsed, &account.account_id, &credential.credential_id)
 }
 
-fn tier_pair_matches(parsed: &AccountForParams, account_id: &str, credential_id: &str) -> bool {
+pub(super) fn tier_pair_matches(
+    parsed: &AccountForParams,
+    account_id: &str,
+    credential_id: &str,
+) -> bool {
     parsed.offers_pair(account_id, credential_id)
         && parsed.requested_account.as_ref().is_none_or(|pin| {
             pin.account_id.as_ref().map_or_else(

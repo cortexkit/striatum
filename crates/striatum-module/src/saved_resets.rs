@@ -15,7 +15,7 @@ mod client;
 mod progress;
 
 pub(crate) use client::run;
-pub(crate) use progress::{Candidate, Wait};
+pub(crate) use progress::{AccountStates, Candidate, Help};
 
 use progress::{Answer, Progress, Step};
 
@@ -115,11 +115,18 @@ impl SavedResets {
             .any(|(name, flag)| *name == provider && flag.load(Ordering::Relaxed))
     }
 
-    /// Work would stop, and only confirmed limits of `candidates` are in the
-    /// way. Returns the wait that the caller is answered with, or `None` when
-    /// it gets its refusal. Asks at most one question, about the first
-    /// candidate that neither waits already nor rests after an answer.
-    pub(crate) fn wait(&self, candidates: &[Candidate], now_ms: i64) -> Option<Wait> {
+    /// The cheap check before anything else about saved resets.
+    pub(crate) fn can_help(&self) -> bool {
+        self.when_work_stops
+            .iter()
+            .any(|flag| flag.load(Ordering::Relaxed))
+    }
+
+    /// The request `owner` would stop, and only limits of `candidates` are in
+    /// the way. Returns what it does instead, or `None` when it gets its
+    /// refusal. Asks at most one question, about the first candidate that
+    /// neither waits already nor rests after an answer.
+    pub(crate) fn help(&self, candidates: &[Candidate], owner: &str, now_ms: i64) -> Option<Help> {
         let asker = self.asker.get()?;
         let mut progress = self.progress();
         for candidate in candidates {
@@ -128,8 +135,12 @@ impl SavedResets {
                 continue;
             }
             match progress.step(candidate, now_ms) {
-                Step::Refuse => {}
-                Step::Wait(wait) => return Some(wait),
+                Step::Refuse => {
+                    if let Some(help) = progress.let_through(candidate, owner, now_ms) {
+                        return Some(help);
+                    }
+                }
+                Step::Wait(wait) => return Some(Help::Wait(wait)),
                 Step::Ask { wait, asked } => {
                     crate::info_operator(format!(
                         "[striatum] every account that work may use is at a confirmed limit of {provider}; asking Usage Limits to use a saved reset"
@@ -138,11 +149,16 @@ impl SavedResets {
                     if asker.send(asked).is_err() {
                         progress.answered(provider, number, &Answer::Lost, now_ms);
                     }
-                    return Some(wait);
+                    return Some(Help::Wait(wait));
                 }
             }
         }
         None
+    }
+
+    /// The request `owner`, let through to `account`, got no account after all.
+    pub(crate) fn not_sent(&self, provider: &str, account: &str, owner: &str) {
+        self.progress().not_sent(provider, account, owner);
     }
 
     fn answered(&self, provider: &str, number: u64, answer: &Answer, now_ms: i64) {

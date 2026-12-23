@@ -1748,6 +1748,7 @@ fn allocator_policy_from(
                 return Err("weekly_reserve_percent must be in 0..100".into());
             }
             policy.reserve_seven_day = reserve;
+            policy.weekly_reserve_set = true;
         }
         if let Some(floors) = &source.floors {
             policy.pool_floors = floors

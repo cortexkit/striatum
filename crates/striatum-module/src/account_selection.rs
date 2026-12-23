@@ -105,6 +105,14 @@ impl OpReply {
         }
     }
 
+    /// The reply as a result, for a step that goes on only after a refusal.
+    fn outcome(self) -> Result<Self, Self> {
+        match self {
+            Self::Result(_) => Ok(self),
+            Self::Error { .. } => Err(self),
+        }
+    }
+
     pub(crate) fn typed(code: &str, message: impl Into<String>, detail: Value) -> Self {
         OpReply::Error {
             code: code.to_string(),
@@ -113,7 +121,6 @@ impl OpReply {
         }
     }
 
-    #[cfg(test)]
     pub fn code(&self) -> Option<&str> {
         match self {
             OpReply::Result(_) => None,
@@ -452,6 +459,7 @@ mod admission_refusals;
 use admission_refusals::*;
 mod bound_tier;
 pub(crate) mod limit_window;
+pub(crate) mod saved_reset;
 use bound_tier::*;
 pub(crate) mod status;
 use status::*;

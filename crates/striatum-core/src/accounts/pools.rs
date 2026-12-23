@@ -258,6 +258,7 @@ pub struct PoolWindowReading {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pool: Option<String>,
     pub window_minutes: u32,
+    /// What the provider itself reports (`RateWindow::measured_percent`).
     pub used_percent: f64,
 }
 
@@ -267,6 +268,7 @@ pub struct ReportedWindow {
     pub key: PoolKey,
     /// The window's spendable share is above its reserve.
     pub above_reserve: bool,
+    pub used_percent: f64,
 }
 
 fn reserve_for_minutes(minutes: u32, policy: &AllocatorPolicy) -> f64 {
@@ -302,6 +304,7 @@ pub fn reported_windows(reading: &QuotaReading, policy: &AllocatorPolicy) -> Vec
                         window.used_percent,
                         reserve_for_minutes(window.window_minutes, policy),
                     ),
+                    used_percent: window.used_percent,
                 });
             }
         }
@@ -315,9 +318,10 @@ pub fn reported_windows(reading: &QuotaReading, policy: &AllocatorPolicy) -> Vec
                             name: None,
                         },
                         above_reserve: above(
-                            window.used_percent,
+                            window.measured(),
                             reserve_for_minutes(window.window_minutes, policy),
                         ),
+                        used_percent: window.measured(),
                     });
                 }
             }
@@ -332,7 +336,8 @@ pub fn reported_windows(reading: &QuotaReading, policy: &AllocatorPolicy) -> Vec
                         scope: PoolScope::Family(family),
                         name: None,
                     },
-                    above_reserve: above(window.used_percent, policy.reserve_scoped),
+                    above_reserve: above(window.measured(), policy.reserve_scoped),
+                    used_percent: window.measured(),
                 });
             }
         }
@@ -360,9 +365,10 @@ fn month_windows(reading: &QuotaReading, policy: &AllocatorPolicy) -> Vec<Report
         .map(|window| ReportedWindow {
             key: month(PoolScope::EveryModel),
             above_reserve: above(
-                window.used_percent,
+                window.measured(),
                 reserve_for_minutes(MONTH_WINDOW_MINUTES, policy),
             ),
+            used_percent: window.measured(),
         });
     let scoped = match &reading.scoped {
         ScopedList::Listed(windows) => windows.as_slice(),
@@ -377,7 +383,8 @@ fn month_windows(reading: &QuotaReading, policy: &AllocatorPolicy) -> Vec<Report
                     .family_for_scope(window)
                     .map_or(PoolScope::EveryModel, PoolScope::Family),
             ),
-            above_reserve: above(window.used_percent, policy.reserve_scoped),
+            above_reserve: above(window.measured(), policy.reserve_scoped),
+            used_percent: window.measured(),
         });
     general.chain(scoped).collect()
 }
@@ -497,6 +504,35 @@ pub fn block_end(
         }
     };
     lifted.then_some(BlockEnd::Reading)
+}
+
+/// Whether `reading` shows that the limit behind a refusal was set back, by a
+/// saved reset or by itself: it was taken after `refused_at_ms`, and every
+/// window that speaks for the refused pool is at most half used. Readings lag
+/// behind, so one a little below the limit proves nothing. `None` for the pool
+/// means that the refusal named none; then every window has to show it.
+pub fn shows_reset(
+    pool: Option<&PoolKey>,
+    refused_at_ms: EpochMs,
+    reading: &QuotaReading,
+    now: EpochMs,
+    policy: &AllocatorPolicy,
+) -> bool {
+    if reading
+        .observed_at_ms
+        .is_none_or(|observed| observed <= refused_at_ms)
+        || !fresh_for_recovery(reading, now, policy)
+    {
+        return false;
+    }
+    let windows = match pool {
+        Some(pool) => windows_matching(pool, reading, policy),
+        None => reported_windows(reading, policy),
+    };
+    !windows.is_empty()
+        && windows
+            .iter()
+            .all(|window| (0.0..=50.0).contains(&window.used_percent))
 }
 
 /// Current reserve pressure that speaks for this fence's pools. Headroom in
@@ -896,6 +932,7 @@ mod tests {
         );
         let policy = AllocatorPolicy::default();
         let scoped = |scope_id: &str, window_minutes, used_percent| ScopedWindow {
+            measured_percent: None,
             scope_id: scope_id.into(),
             window_minutes,
             used_percent,
@@ -1042,6 +1079,7 @@ mod tests {
         let fence = block(Some(fable), ResetTime::Missing);
         let mut free = reading(NOW - MINUTE, &[(None, 300, 10.0), (None, 10080, 10.0)]);
         free.scoped = ScopedList::Listed(vec![ScopedWindow {
+            measured_percent: None,
             scope_id: "Fable".into(),
             window_minutes: 10080,
             used_percent: 50.0,
@@ -1050,6 +1088,7 @@ mod tests {
         assert_eq!(ends(&fence, &free), Some(BlockEnd::Reading));
         let mut spent = free.clone();
         spent.scoped = ScopedList::Listed(vec![ScopedWindow {
+            measured_percent: None,
             scope_id: "Fable".into(),
             window_minutes: 10080,
             used_percent: 100.0,

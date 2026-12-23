@@ -41,6 +41,7 @@ pub fn header_window(
         None => ResetTime::Missing,
     };
     QuotaWindow {
+        measured_percent: None,
         used_percent: normalize_used_percent(raw_utilization),
         raw_utilization: Some(raw_utilization),
         resets_at,

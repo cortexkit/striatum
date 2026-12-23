@@ -108,7 +108,7 @@ pub(crate) fn exhausted_quota_reset_for_account(
     let usage = entry.usage.as_ref()?;
     let mut resets = Vec::new();
     for (window, weekly) in hold_windows(usage) {
-        if window.used_percent.is_finite() && !window_has_headroom(window, weekly, policy) {
+        if window.measured_percent().is_finite() && !window_has_headroom(window, weekly, policy) {
             if let Some(reset) = window
                 .resets_at
                 .as_deref()
@@ -241,7 +241,8 @@ pub(crate) fn current_quota_reading(
     let mut valid = false;
     let mut binding = false;
     for (window, weekly) in hold_windows(usage).filter(|(window, _)| {
-        window.used_percent.is_finite() && (0.0..=100.0).contains(&window.used_percent)
+        let used = window.measured_percent();
+        used.is_finite() && (0.0..=100.0).contains(&used)
     }) {
         valid = true;
         if !window_has_headroom(window, weekly, policy) {
@@ -296,9 +297,8 @@ fn window_has_headroom(
         100.0 - NON_WEEKLY_HOLD_USED_THRESHOLD
     }
     .max(policy.soft_quota_remaining_percent.unwrap_or(0.0));
-    window.used_percent.is_finite()
-        && window.used_percent >= 0.0
-        && 100.0 - window.used_percent > reserve
+    let used = window.measured_percent();
+    used.is_finite() && used >= 0.0 && 100.0 - used > reserve
 }
 
 pub(crate) fn latest_reading_for_account<'a>(

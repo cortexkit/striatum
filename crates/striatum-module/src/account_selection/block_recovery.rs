@@ -323,7 +323,7 @@ pub(super) fn reading_usage(entry: &Value) -> Option<striatum_core::quota::Usage
 
 /// A pool window under 100% used: evidence its pool can serve again.
 fn pool_window_open(window: &RateWindow) -> bool {
-    window.used_percent.is_finite() && (0.0..100.0).contains(&window.used_percent)
+    (0.0..100.0).contains(&window.measured_percent())
 }
 
 /// The pool a block is keyed to by name, with its window length when the
@@ -415,8 +415,8 @@ pub(super) fn named_pool_blocks_spent(
 
 /// A pool window at or above 100% used whose reset has not yet passed.
 fn pool_window_spent(window: &RateWindow, now_ms: i64) -> bool {
-    window.used_percent.is_finite()
-        && window.used_percent >= 100.0
+    window.measured_percent().is_finite()
+        && window.measured_percent() >= 100.0
         && window
             .resets_at
             .as_deref()

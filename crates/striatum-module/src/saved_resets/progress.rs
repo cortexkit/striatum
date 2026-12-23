@@ -1,5 +1,11 @@
 //! What happens with the question about each provider: one at a time, a wait
 //! with an end, and a rest after it. Pure state with the time passed in.
+//!
+//! A provider may confirm a limit only by refusing a request. When every
+//! reading stands at 100 % and nothing was refused, nobody sends anything, and
+//! `insula` answers that an account has room. Only after that answer, one
+//! request at a time goes to such an account. Its refusal is the confirmed
+//! limit with which the next question is asked.
 
 use std::collections::BTreeMap;
 
@@ -13,8 +19,10 @@ pub(super) const WAIT_MS: i64 = 60_000;
 /// How long a provider rests after a wait, or after a "none" without a time.
 pub(super) const REST_MS: i64 = 5 * 60_000;
 
-/// The percent used in each window of each account, to notice new readings.
-pub(crate) type UsedPercents = BTreeMap<String, BTreeMap<String, u64>>;
+/// The state of each account as numbers per name: the percent used in each
+/// window, and whether the provider has refused it. A change says that the last
+/// answer may no longer hold.
+pub(crate) type AccountStates = BTreeMap<String, BTreeMap<String, u64>>;
 
 /// A provider whose confirmed limits are all that stands in a request's way.
 #[derive(Debug, Clone)]
@@ -22,16 +30,39 @@ pub(crate) struct Candidate {
     pub question: Question,
     /// At least one of the accounts shows a saved reset.
     pub has_saved_reset: bool,
-    /// False for upkeep: it may wait for a reset that is on its way, but it
-    /// doesn't have one used.
+    /// False for upkeep and for a model that routing picked by itself: they may
+    /// wait for a reset that is on its way, but they don't have one used.
     pub may_ask: bool,
-    pub used: UsedPercents,
+    /// The accounts that stand at the limit by their reading only, without a
+    /// refusal of the provider and without bought credit that a request could
+    /// spend. Empty for a request that isn't let through to them.
+    pub unconfirmed: Vec<String>,
+    pub states: AccountStates,
 }
 
 /// The caller is told to come back at this time.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Wait {
     pub retry_at_ms: i64,
+}
+
+/// What a request does instead of ending.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Help {
+    Wait(Wait),
+    /// Send this one request to the account with this credential.
+    LetThrough(String),
+}
+
+/// The accounts of a question that was answered with "an account has room".
+#[derive(Debug)]
+struct Room {
+    accounts: Vec<String>,
+    /// The end of the first question's wait. Until then other requests wait for
+    /// what happens to the one that was let through.
+    wait_until_ms: i64,
+    /// Which request went to an account, and when.
+    let_through: BTreeMap<String, (String, i64)>,
 }
 
 #[derive(Debug)]
@@ -95,13 +126,14 @@ enum Phase {
         sent_at_ms: i64,
         sent: Sent,
         accounts: Vec<String>,
-        used: UsedPercents,
+        states: AccountStates,
     },
     Resting {
         until_ms: i64,
-        /// The readings at the question. A new one ends the rest. `None` after
-        /// a use: the reading of the reset itself must not end it.
-        used: Option<UsedPercents>,
+        /// The accounts at the question. A change ends the rest. `None` after a
+        /// use: the reading of the reset itself must not end it.
+        states: Option<AccountStates>,
+        room: Option<Room>,
     },
 }
 
@@ -146,11 +178,12 @@ impl Progress {
                     _ => Step::Wait(wait),
                 }
             }
-            Some(Phase::Resting { until_ms, used })
-                if now_ms < *until_ms
-                    && !used
-                        .as_ref()
-                        .is_some_and(|used| changed(used, &candidate.used)) =>
+            Some(Phase::Resting {
+                until_ms, states, ..
+            }) if now_ms < *until_ms
+                && !states
+                    .as_ref()
+                    .is_some_and(|states| changed(states, &candidate.states)) =>
             {
                 Step::Refuse
             }
@@ -171,7 +204,7 @@ impl Progress {
                 sent_at_ms: now_ms,
                 sent: Sent::Running(number),
                 accounts: candidate.question.credential_refs.clone(),
-                used: candidate.used.clone(),
+                states: candidate.states.clone(),
             },
         );
         Step::Ask {
@@ -192,14 +225,15 @@ impl Progress {
         if let Phase::Waiting {
             until_ms,
             sent,
-            used,
+            states,
             ..
         } = phase
         {
             if now_ms >= *until_ms {
                 *phase = Phase::Resting {
                     until_ms: until_ms.saturating_add(REST_MS),
-                    used: (!matches!(sent, Sent::Used)).then(|| std::mem::take(used)),
+                    states: (!matches!(sent, Sent::Used)).then(|| std::mem::take(states)),
+                    room: None,
                 };
             }
         }
@@ -211,10 +245,11 @@ impl Progress {
             return;
         };
         let Phase::Waiting {
+            until_ms: wait_until_ms,
             sent,
             sent_at_ms,
-            used,
-            ..
+            accounts,
+            states,
         } = phase
         else {
             return;
@@ -229,20 +264,87 @@ impl Progress {
                     sent_at_ms: *sent_at_ms,
                 }
             }
-            Answer::None { retry_after_ms, .. } => {
+            Answer::None {
+                reason,
+                retry_after_ms,
+            } => {
+                let room = (reason == "account_has_room").then(|| Room {
+                    accounts: std::mem::take(accounts),
+                    wait_until_ms: *wait_until_ms,
+                    let_through: BTreeMap::new(),
+                });
                 *phase = Phase::Resting {
                     until_ms: now_ms.saturating_add(retry_after_ms.unwrap_or(REST_MS)),
-                    used: Some(std::mem::take(used)),
+                    states: Some(std::mem::take(states)),
+                    room,
                 }
+            }
+        }
+    }
+
+    /// After "an account has room": send the request `owner` to one of the
+    /// accounts that only their reading closes, or let it wait for another
+    /// request that is on its way to one. An account gets the next request only
+    /// when the last one had the time to be refused.
+    pub(super) fn let_through(
+        &mut self,
+        candidate: &Candidate,
+        owner: &str,
+        now_ms: i64,
+    ) -> Option<Help> {
+        let Some(Phase::Resting {
+            until_ms,
+            room: Some(room),
+            ..
+        }) = self.providers.get_mut(&candidate.question.provider)
+        else {
+            return None;
+        };
+        if now_ms >= *until_ms {
+            return None;
+        }
+        let mut waiting = false;
+        for account in &candidate.unconfirmed {
+            if !room.accounts.contains(account) {
+                continue;
+            }
+            match room.let_through.get(account) {
+                Some((other, at)) if other != owner && now_ms.saturating_sub(*at) < WAIT_MS => {
+                    waiting = true;
+                }
+                _ => {
+                    room.let_through
+                        .insert(account.clone(), (owner.to_owned(), now_ms));
+                    return Some(Help::LetThrough(account.clone()));
+                }
+            }
+        }
+        (waiting && now_ms < room.wait_until_ms).then_some(Help::Wait(Wait {
+            retry_at_ms: now_ms.saturating_add(RETRY_MS),
+        }))
+    }
+
+    /// The request that was let through got no account after all.
+    pub(super) fn not_sent(&mut self, provider: &str, account: &str, owner: &str) {
+        if let Some(Phase::Resting {
+            room: Some(room), ..
+        }) = self.providers.get_mut(provider)
+        {
+            if room
+                .let_through
+                .get(account)
+                .is_some_and(|(other, _)| other == owner)
+            {
+                room.let_through.remove(account);
             }
         }
     }
 }
 
-/// Whether a reading that both know shows another percent. An account that
-/// only one of them has says nothing.
-fn changed(before: &UsedPercents, now: &UsedPercents) -> bool {
+/// Whether an account that both know stands differently. An account that only
+/// one of them has says nothing.
+fn changed(before: &AccountStates, now: &AccountStates) -> bool {
     before
         .iter()
-        .any(|(account, used)| now.get(account).is_some_and(|new| new != used))
+        .any(|(account, state)| now.get(account).is_some_and(|new| new != state))
 }
