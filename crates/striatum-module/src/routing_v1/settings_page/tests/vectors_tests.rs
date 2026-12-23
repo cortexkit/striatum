@@ -2,6 +2,7 @@
 
 use super::draft_effects_tests::*;
 use super::paid_choice_tests::{answer, computer, job, save, ATLAS, NOVA, PAID_ONE, PAID_TWO};
+use super::plan_quota_tests::{simulated_job, use_up_the_week, ONLY_PLAN, RESET};
 use super::*;
 use sha2::{Digest, Sha256};
 use std::path::Path;
@@ -72,6 +73,28 @@ async fn paid_choice_samples() -> BTreeMap<String, Value> {
     let second = sample(&mut cases, second, &person, OP, json!({}), None).await;
     assert_eq!(second["paid_choice"]["plans"][0]["id"], ATLAS);
     assert_eq!(second["paid_choice"]["jobs_refused"], false);
+    cases
+}
+
+/// A computer whose only plan has used up its week.
+async fn used_up_week_samples() -> BTreeMap<String, Value> {
+    let mut cases = BTreeMap::new();
+    let (harness, person, _) = computer(&[ONLY_PLAN], &[]).await;
+    use_up_the_week(&harness, ONLY_PLAN.provider);
+    let path = harness.config_path_for_test();
+    let text = std::fs::read_to_string(&path).unwrap();
+    crate::settings_page::hold(&path, MODULE, &view(24, Some(&text), None));
+    let page = super::call(&person, json!({})).await;
+    let refused = sample(
+        &mut cases,
+        "out-of-quota-until-reset",
+        &person,
+        "route.settings_simulate",
+        simulated_job(&page),
+        None,
+    )
+    .await;
+    assert_eq!(refused["refused"]["resets_at_ms"], RESET);
     cases
 }
 
@@ -326,17 +349,29 @@ async fn settings_page_frames_match_the_desktop_samples() {
     )
     .await;
 
-    let directory =
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../test-vectors/route-settings-page-v1");
+    record_set(
+        "route-settings-page-v1",
+        [
+            ("page.json", pages),
+            ("paid-choice.json", paid_choice_samples().await),
+            ("refusals.json", errors),
+            ("simulate.json", simulations),
+        ],
+    );
+    record_set(
+        "route-settings-page-v1.1",
+        [("simulate.json", used_up_week_samples().await)],
+    );
+}
+
+fn record_set<const N: usize>(set: &str, files: [(&str, BTreeMap<String, Value>); N]) {
+    let directory = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../test-vectors")
+        .join(set);
     let update = std::env::var_os("UPDATE_ROUTE_SETTINGS_PAGE_VECTORS").is_some();
     let readme = std::fs::read(directory.join("README.md")).unwrap();
     let mut sums = format!("{:x}  README.md\n", Sha256::digest(readme));
-    for (name, samples) in [
-        ("page.json", pages),
-        ("paid-choice.json", paid_choice_samples().await),
-        ("refusals.json", errors),
-        ("simulate.json", simulations),
-    ] {
+    for (name, samples) in files {
         let bytes = serde_json::to_string_pretty(&samples).unwrap() + "\n";
         record(&directory.join(name), &bytes, update);
         sums.push_str(&format!("{:x}  {name}\n", Sha256::digest(bytes)));
@@ -345,7 +380,8 @@ async fn settings_page_frames_match_the_desktop_samples() {
 }
 
 fn record(path: &Path, expected: &str, update: bool) {
-    if update {
+    // Rewrite only what changed: a published sample may be read-only.
+    if update && std::fs::read_to_string(path).ok().as_deref() != Some(expected) {
         std::fs::write(path, expected).unwrap();
     } else {
         assert_eq!(

@@ -1,12 +1,98 @@
 //! Plans whose accounts say little about them: one that only its price page marks
-//! as a plan.
+//! as a plan, and one whose weekly quota is used up.
 
+use super::super::super::conformance_tests::Harness;
 use super::draft_effects_tests::{MASON, NOW};
-use super::paid_choice_tests::{computer, NOVA, PAID_ONE};
+use super::paid_choice_tests::{computer, Login, NOVA, PAID_ONE};
 use super::*;
 
 const SIMULATE: &str = "route.settings_simulate";
-fn simulated_job(page: &Value) -> Value {
+const DAY_MS: i64 = 86_400_000;
+pub(super) const RESET: i64 = NOW as i64 + 3 * DAY_MS;
+pub(super) const ONLY_PLAN: Login = Login {
+    provider: "openai",
+    method: "oauth",
+    models: &["gpt-6.2-sol"],
+};
+
+/// Report the weekly window of every account of `provider` as used up.
+pub(super) fn use_up_the_week(harness: &Harness, provider: &str) {
+    let now = NOW as i64;
+    let credentials = harness.credentials();
+    let mut credentials = credentials.lock().unwrap();
+    let mut rows = credentials.listed_credentials().to_vec();
+    for row in &mut rows {
+        // Only a login that can be refreshed has an account to read quota of.
+        row.refresh_adapter = Some(provider.into());
+    }
+    let listing = cortexkit_claustrum_client::ScopedCredentialListing {
+        view: "example-weekly-view".into(),
+        credentials: rows,
+        ..Default::default()
+    };
+    credentials.apply_listing(&listing, NOW);
+    let mut state = crate::account_quota::AccountQuotaState::default();
+    crate::account_quota::apply_roster_listing(&mut state, &listing, now);
+    let entries: Vec<_> = listing
+        .credentials
+        .iter()
+        .filter(|row| row.provider_ids.iter().any(|id| id == provider))
+        .map(|row| {
+            json!({"provider": "codex", "apiProvider": provider, "account": row.account_id,
+                "source": "vault", "fetchedAt": crate::account_selection::rfc3339(now - 30_000),
+                "usage": {"primary": {"usedPercent": 40.0, "windowMinutes": 300,
+                    "resetsAt": crate::account_selection::rfc3339(now + DAY_MS / 8)},
+                "secondary": {"usedPercent": 100.0, "windowMinutes": 10_080,
+                    "resetsAt": crate::account_selection::rfc3339(RESET)}}})
+        })
+        .collect();
+    assert!(!entries.is_empty());
+    let reply = json!({"result": entries, "completeProviders": ["codex"]});
+    crate::account_quota::apply_provider_reply(
+        &mut state,
+        "codex",
+        &serde_json::to_vec(&reply).unwrap(),
+        now,
+    )
+    .unwrap();
+    *crate::ACCOUNT_QUOTA.get().unwrap().lock().unwrap() = state;
+}
+
+/// A plan with a known price is also judged by the quota its accounts share.
+/// With nothing left there, an account that recovers still couldn't take a job,
+/// so the refusal of selection alone doesn't name the account.
+fn used_up_pool(provider: &str) -> impl Drop {
+    use striatum_core::subscription::{QuotaAccount, SubscriptionPlan, SubscriptionPool};
+    crate::subscription_economics::test_pools(std::collections::HashMap::from([(
+        provider.into(),
+        SubscriptionPool {
+            provider: provider.into(),
+            now_ms: NOW as i64,
+            plans: vec![SubscriptionPlan {
+                tier: None,
+                plan: None,
+                measured: None,
+                fee_usd: 200.0,
+                accounts: vec![QuotaAccount {
+                    weekly_used: 100.0,
+                    weekly_remaining_fraction: 0.4,
+                    hours_to_reset: 72.0,
+                    short_walled: false,
+                    short_windows: vec![],
+                    banked_resets: 0,
+                    banked_expires_at_ms: None,
+                    banked_credit_expiries_ms: vec![],
+                    banked_kind_expiries_ms: Vec::new(),
+                    scoped_windows: Vec::new(),
+                    prepaid_credits: false,
+                }],
+            }],
+            ..Default::default()
+        },
+    )]))
+}
+
+pub(super) fn simulated_job(page: &Value) -> Value {
     json!({"base": page["base"], "edits": [], "task": MASON, "iq": 40, "eq": 20})
 }
 
@@ -69,4 +155,47 @@ async fn a_key_priced_from_plan_quota_is_a_plan_and_opens_no_question() {
     let (frame, reply) = module.call("route.select", &large).await;
     assert_eq!(frame, FrameType::Error, "{reply}");
     assert!(reply["detail"].get("paid_choice").is_none(), "{reply}");
+}
+
+#[tokio::test]
+async fn a_used_up_week_is_named_before_the_settings() {
+    let _clock = crate::InjectedClock::set(NOW);
+    let (harness, person, module) = computer(&[ONLY_PLAN], &[]).await;
+    let page = call(&person, json!({})).await;
+    let simulated = simulate(&person, &page).await;
+    assert_eq!(simulated["refused"], Value::Null, "{simulated}");
+
+    use_up_the_week(&harness, ONLY_PLAN.provider);
+    let expected = json!({"code": "out_of_quota", "resets_at_ms": RESET});
+    let _pool = used_up_pool(ONLY_PLAN.provider);
+    let shown = call(&person, json!({})).await;
+    let account = &find(&shown["plans"], ONLY_PLAN.provider)["accounts"][0];
+    assert_eq!(account["resets_at_ms"], RESET, "{account}");
+    let simulated = simulate(&person, &page).await;
+    assert_eq!(simulated["refused"], expected, "{simulated}");
+    let (frame, reply) = module
+        .call("route.select", &super::paid_choice_tests::job(MASON))
+        .await;
+    assert_eq!(frame, FrameType::Error, "{reply}");
+
+    // The same for a task that follows an order.
+    settings(&harness, |config| {
+        config["consumers"][MASON] = json!({"mode": "ladder", "ladder": ["openai/gpt-6.2-sol"]});
+    });
+    let ordered = call(&person, json!({})).await;
+    let simulated = simulate(&person, &ordered).await;
+    assert_eq!(simulated["refused"], expected, "{simulated}");
+
+    // Settings that forbid the plan stay the reason, whatever its quota.
+    settings(&harness, |config| {
+        config["consumers"] = json!({});
+        config["providers"] = json!({"openai": {"not_for": [MASON]}});
+    });
+    let forbidden = call(&person, json!({})).await;
+    let simulated = simulate(&person, &forbidden).await;
+    assert_eq!(
+        simulated["refused"],
+        json!({"code": "no_model_allowed"}),
+        "{simulated}"
+    );
 }

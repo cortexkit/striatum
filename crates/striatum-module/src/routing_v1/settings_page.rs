@@ -29,6 +29,7 @@ pub(crate) use jobs::keep_recorded_demands_warm;
 mod models;
 mod notices;
 mod plans;
+pub(super) use plans::quota_returns_at;
 mod tasks;
 
 #[cfg(all(test, any(target_os = "linux", target_os = "macos", windows)))]

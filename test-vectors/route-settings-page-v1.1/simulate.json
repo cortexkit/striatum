@@ -1,0 +1,62 @@
+{
+  "out-of-quota-until-reset": {
+    "reply": {
+      "result": {
+        "applies": {
+          "eq": false,
+          "iq": false
+        },
+        "base": {
+          "digest": "sha256:59856c8556c6cb24cd0a72ee05823e90843471951d3b33f5e354ff0ecccdaf84",
+          "generation": 24
+        },
+        "candidates": [
+          {
+            "cost_share": 1.0,
+            "eq": {
+              "ok": true,
+              "reach": 100
+            },
+            "iq": {
+              "ok": true,
+              "reach": 100
+            },
+            "model": "openai/gpt-6.2-sol",
+            "quota": {
+              "ok": false,
+              "reason": "quota_exhausted"
+            },
+            "stronger_than_needed": true
+          }
+        ],
+        "catalog": {
+          "id": "example-paid-catalog",
+          "state": "ready",
+          "version": "7"
+        },
+        "if_plan_runs_out": null,
+        "map": null,
+        "next": [],
+        "pick": null,
+        "refused": {
+          "code": "out_of_quota",
+          "resets_at_ms": 1800259200000
+        },
+        "seats": null
+      }
+    },
+    "request": {
+      "method": "route.settings_simulate",
+      "params": {
+        "base": {
+          "digest": "sha256:59856c8556c6cb24cd0a72ee05823e90843471951d3b33f5e354ff0ecccdaf84",
+          "generation": 24
+        },
+        "edits": [],
+        "eq": 20,
+        "iq": 40,
+        "task": "prefrontal.mason"
+      }
+    }
+  }
+}

@@ -67,6 +67,9 @@ pub(super) struct Prepared {
     harness_emptied: OnceCell<bool>,
     login_conditions: OnceCell<Option<LoginConditions>>,
     blocked: OnceCell<AloneCandidates>,
+    /// The routes an automatic pick may use whose accounts are out of quota,
+    /// with the scores they would run at.
+    out_of_quota: OnceCell<Vec<ModelFact>>,
 }
 
 impl Prepared {
@@ -434,9 +437,14 @@ impl Selection<'_> {
         if let Some(preview) = self.preview {
             preview.following.borrow_mut().clear();
         }
-        let decided = self
-            .decide(None)
-            .map_err(|failure: Undecided| PreviewRefusal::from(failure.code_and_reason()))?;
+        let decided = self.decide(None).map_err(|failure: Undecided| {
+            let mut refusal = PreviewRefusal::from(failure.code_and_reason());
+            if let Undecided::Score(_, error) = &failure {
+                refusal.temporary = error.reason == RouteFailureReason::NoAvailableModel
+                    && (error.earliest_reset.is_some() || self.allowed_route_out_of_quota());
+            }
+            refusal
+        })?;
         let mut resolve = |selected: &SelectedModelRoute, basis, explicit: Option<&str>| {
             routes
                 .0
@@ -492,6 +500,53 @@ impl Selection<'_> {
             why,
             following,
         })
+    }
+
+    /// Whether the task could use a route whose accounts are only out of quota,
+    /// also when nobody knows until when. A route's own quota reading can wall
+    /// it off as well as its accounts, and then the refusal names neither: such
+    /// a route is just not available.
+    fn allowed_route_out_of_quota(&self) -> bool {
+        let Some(preview) = self.preview else {
+            return false;
+        };
+        let scoring = preview.automatic(self);
+        let below_bar = self.attempt_config(false, None).allow_best_effort;
+        if self.laddered() {
+            return self.consumer_policy.ladder.iter().flatten().any(|entry| {
+                matches!(
+                    self.ladder_entry_state(entry, &scoring.routes),
+                    Readiness::OutOfQuota { .. }
+                ) && (below_bar
+                    || self
+                        .ladder_entry_quality(entry, preview, Some(self.demand), None)
+                        .1
+                        .and_then(|(_, fit)| fit)
+                        .is_some_and(|fit| fit.iq && fit.eq))
+            });
+        }
+        preview
+            .out_of_quota
+            .get_or_init(|| {
+                self.facts
+                    .iter()
+                    .filter(|fact| fact.mode_of.is_none())
+                    .filter_map(|fact| {
+                        let mut graded = fact.clone();
+                        self.effort(fact, false, None)
+                            .ok()?
+                            .apply_scores(&mut graded);
+                        let waits = matches!(
+                            self.readiness(fact, &scoring.routes),
+                            Readiness::OutOfQuota { .. }
+                        );
+                        (waits && self.refused_by(fact, &fact_route_key(fact)).is_none())
+                            .then_some(graded)
+                    })
+                    .collect()
+            })
+            .iter()
+            .any(|fact| below_bar || scoring.routes.clears(fact, &self.demand))
     }
 
     fn route_choice(
