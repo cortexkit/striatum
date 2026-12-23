@@ -256,3 +256,47 @@ async fn a_head_turn_asks_whatever_its_decision_was() {
     waits(&rig.ask(&request).await);
     rig.question();
 }
+
+/// In the middle of a run the same holds: a model that routing picked isn't
+/// the only one that could do the work, a pinned one is.
+#[tokio::test]
+async fn a_bound_run_asks_only_for_a_pinned_model() {
+    let _clock = crate::InjectedClock::set(NOW);
+    for pinned in [false, true] {
+        let mut rig = Rig::new(&[FIRST]).await;
+        rig.harness.edit_config(|config| {
+            config["consumer_priorities"] = json!({fixture::SUMMARY:"worker"});
+        });
+        let mut request = json!({"consumer":fixture::SUMMARY,"requirements":{"iq":50}});
+        if pinned {
+            request["pin"] = json!(format!("{PROVIDER}/{MODEL}"));
+        }
+        let selected = rig.owner.call("route.select", &request).await;
+        assert_eq!(selected.0, FrameType::Response, "{selected:?}");
+        let decision = &selected.1["result"]["decision_id"];
+        let mut request = rig.request("run");
+        request["decision_id"] = decision.clone();
+        given(&rig.ask(&request).await, FIRST);
+        rig.start("run").await;
+        rig.read(Reading::new(FIRST, NOW - 1_000, 100.0));
+        let reply = rig
+            .ask(
+                &json!({"mode":"continue","run_id":"run","admission_id":"run",
+                "conversation_key":"run","selection_id":"selection",
+                "previous_decision_id":decision,
+                "exhausted":{"credential_id":credential(FIRST),"account":FIRST,
+                    "limit_window":"seven_day","observed_at_ms":NOW,"resets_at_ms":RESET}}),
+            )
+            .await;
+        assert_eq!(reply.0, FrameType::Response, "{reply:?}");
+        let answer = &reply.1["result"];
+        assert_eq!(answer["kind"], "hold", "{answer}");
+        if pinned {
+            assert_eq!(answer["detail"]["waiting_for"], "saved_reset", "{answer}");
+            rig.question();
+        } else {
+            assert_eq!(answer["detail"].get("waiting_for"), None, "{answer}");
+        }
+        rig.no_question();
+    }
+}

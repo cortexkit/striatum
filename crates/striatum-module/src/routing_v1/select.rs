@@ -1959,13 +1959,6 @@ async fn select_at_tier_attempt(
         input["workload_exclusions"] = json!(workload_exclusions);
     }
     input["hold_wait_max_s"] = json!(hold_cap);
-    if matches!(
-        basis,
-        Basis::RequestPin | Basis::ConsumerPin | Basis::ProjectPin
-    ) {
-        // An account request for a pinned model has no other model to go to.
-        input[account_selection::saved_reset::MODEL_PINNED] = json!(true);
-    }
     if keyless {
         // The bound decision remains keyless even if a later describe changes
         // the harness's login requirement or the runner stops advertising it.

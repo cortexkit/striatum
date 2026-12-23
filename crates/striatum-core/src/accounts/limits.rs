@@ -17,8 +17,10 @@ pub struct Limits {
     pub at_limit: bool,
     /// At least one window below the limit is inside routing's built-in reserve.
     pub built_in_reserve: bool,
-    /// At least one window below the limit is inside a reserve or a floor that
-    /// a person set. A reset doesn't open the account then.
+    /// At least one window below the limit has no more left than a person wants
+    /// to keep: a weekly reserve, or a minimum for one quota pool (its floor).
+    /// Work may not use that share, so a reset of another window doesn't open
+    /// the account.
     pub set_reserve: bool,
 }
 

@@ -327,6 +327,19 @@ impl AccountTx<'_> {
             .map_err(err)
     }
 
+    /// The explanation stored with a selection.
+    pub fn selection_explanation(&self, decision: &str) -> RouteStateResult<Option<String>> {
+        self.conn
+            .query_row(
+                "SELECT explanation_json FROM model_route_decisions WHERE id=?1",
+                [decision],
+                |row| row.get(0),
+            )
+            .optional()
+            .map(Option::flatten)
+            .map_err(err)
+    }
+
     /// Copy selection provenance and frozen pricing; only identity and lifecycle are new.
     pub fn link_continued_decision(
         &self,

@@ -870,7 +870,7 @@ pub(super) fn account_for(
                     .as_deref()
                     .and_then(|id| ctx.store.get_decision_by_id(id).ok().flatten())
                     .is_some_and(|decision| {
-                        saved_reset::model_was_pinned(&decision.requirements_json)
+                        saved_reset::model_was_pinned(decision.explanation_json.as_deref())
                     });
                 saved_reset::after_refusal(again, ctx)
             })

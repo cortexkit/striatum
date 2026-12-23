@@ -597,17 +597,19 @@ fn account_for_inner(
                     }),
                 ));
             }
-            if let Some(input) = deps
+            if let Some(decision) = deps
                 .store
                 .get_decision_by_id(decision_id)
                 .map_err(store_unavailable)?
             {
                 let input: Value =
-                    serde_json::from_str(&input.requirements_json).map_err(store_unavailable)?;
+                    serde_json::from_str(&decision.requirements_json).map_err(store_unavailable)?;
                 if input["login_not_required"] == true {
                     return Err(login_not_required());
                 }
-                model_pinned = input[saved_reset::MODEL_PINNED] == true;
+                // Only where a refusal is examined, not for every request.
+                model_pinned = examine.is_some()
+                    && saved_reset::model_was_pinned(decision.explanation_json.as_deref());
                 if let Some(cap) = input["hold_wait_max_s"].as_u64() {
                     hold_wait_max_s = hold_wait_max_s.min(cap);
                 }

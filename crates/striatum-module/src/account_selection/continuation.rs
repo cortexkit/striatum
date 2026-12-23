@@ -693,7 +693,10 @@ pub(crate) fn continue_account_with_call(
                     || params.call.as_ref().is_some_and(|call| call.declares_wanted_work(&classes.config));
                 let asker = saved_reset::Asker {
                     owner: &request.admission_id,
-                    may_ask: wanted && (!bound || head || input.as_ref().is_some_and(|input| input.model_pinned)),
+                    // Each switch copies the selection with its explanation.
+                    may_ask: wanted && (!bound || head || saved_reset::model_was_pinned(
+                        tx.selection_explanation(&request.previous_decision_id)?.as_deref(),
+                    )),
                     may_be_let_through: wanted,
                     refused_account: (still_exhausted
                         && saved_reset::is_usage_window(Some(&request.exhausted.limit_window), reported_pool.as_ref()))

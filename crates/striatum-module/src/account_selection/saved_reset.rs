@@ -77,13 +77,17 @@ pub(super) fn is_usage_window(
     limit_window != Some("credit") && pool.is_some_and(|pool| pool.window_minutes.is_some())
 }
 
-/// Whether the stored input of a selection says that a pin fixed its model.
-pub(crate) fn model_was_pinned(requirements_json: &str) -> bool {
-    serde_json::from_str::<Value>(requirements_json).is_ok_and(|input| input[MODEL_PINNED] == true)
+/// Whether a stored selection's explanation says that the request or the
+/// settings named its model. Its caller has no other model to go to.
+pub(crate) fn model_was_pinned(explanation_json: Option<&str>) -> bool {
+    explanation_json
+        .and_then(|json| serde_json::from_str::<Value>(json).ok())
+        .is_some_and(|explanation| {
+            explanation[0]
+                .as_str()
+                .is_some_and(|line| line.starts_with(striatum_store::NAMED_MODEL_EXPLANATION))
+        })
 }
-
-/// The member of a selection's stored input behind [`model_was_pinned`].
-pub(crate) const MODEL_PINNED: &str = "model_pinned";
 
 /// What a request answers instead of `outcome`. Does nothing for an answer that
 /// isn't a refusal over used-up accounts, or while no provider's saved resets

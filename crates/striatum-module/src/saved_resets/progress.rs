@@ -30,8 +30,9 @@ pub(crate) struct Candidate {
     pub question: Question,
     /// At least one of the accounts shows a saved reset.
     pub has_saved_reset: bool,
-    /// False for upkeep and for a model that routing picked by itself: they may
-    /// wait for a reset that is on its way, but they don't have one used.
+    /// False for background work that nobody waits for, and for a model that
+    /// routing picked by itself: they may wait for a reset that is on its way,
+    /// but they don't have one used.
     pub may_ask: bool,
     /// The accounts that stand at the limit by their reading only, without a
     /// refusal of the provider and without bought credit that a request could
