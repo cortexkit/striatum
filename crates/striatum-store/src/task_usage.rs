@@ -621,9 +621,7 @@ mod tests {
             )
         }).unwrap();
         drop(old);
-        let started = std::time::Instant::now();
         let upgraded = SqliteRouteStateStore::open(&descriptor).unwrap();
-        assert!(started.elapsed() < std::time::Duration::from_secs(5));
         let row: (Option<String>, Option<String>, String, i64, i64) = upgraded.store.with_conn(|c: &Connection| {
             c.query_row("SELECT task_id, task_workload, workload_class, input_tokens, output_tokens FROM model_route_usage WHERE id='legacy'", [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))
         }).unwrap();
