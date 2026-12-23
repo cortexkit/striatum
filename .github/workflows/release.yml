@@ -15,10 +15,9 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  # The oldest public core that accepts Striatum's registration: 0.24.99 refuses
-  # settings with safety-level marks, and 0.25.12 is the lowest number the first
-  # public core that accepts them can have.
-  STRIATUM_REQUIRES_CORE: '0.25.12'
+  # The lowest CortexKit service that this release works with. On a new computer,
+  # what a phone or a paired app may ask of routing counts only from 0.25.19 on.
+  STRIATUM_REQUIRES_CORE: '0.25.19'
 
 jobs:
   verify:
