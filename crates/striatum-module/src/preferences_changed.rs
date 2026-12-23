@@ -129,9 +129,21 @@ async fn next_burst(changes: &mut watch::Receiver<()>) -> bool {
 
 async fn publish(bus: &BusClient) {
     let mut random = [0; 16];
-    if getrandom::fill(&mut random).is_ok() {
-        let revision = format!("{:032x}", u128::from_be_bytes(random));
-        let _ = tokio::time::timeout(CAP, bus.live_hint(KIND, VERSION, body(&revision))).await;
+    if getrandom::fill(&mut random).is_err() {
+        return;
+    }
+    let revision = format!("{:032x}", u128::from_be_bytes(random));
+    // Nobody confirms a live hint, so this line is the only trace of it here.
+    match tokio::time::timeout(CAP, bus.live_hint(KIND, VERSION, body(&revision))).await {
+        Ok(Ok(())) => crate::info_operator(format!(
+            "[striatum] told waiting callers that they may ask again: revision={revision}"
+        )),
+        Ok(Err(error)) => {
+            tracing::warn!(%error, "could not tell waiting callers that they may ask again");
+        }
+        Err(_) => {
+            tracing::warn!("telling waiting callers that they may ask again took too long");
+        }
     }
 }
 
