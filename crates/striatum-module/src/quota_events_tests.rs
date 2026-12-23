@@ -2436,7 +2436,8 @@ async fn saved_reset_use_comes_with_a_full_answer_and_outlives_single_readings()
     envelope["savedResetUse"] = json!({"claude":"when_work_stops"});
     full(&envelope);
     assert!(resets.used_when_work_stops("claude"));
-    live.store_sample(body("epoch-z", 2, 20)).unwrap();
+    live.store_sample(serde_json::from_str(&body("epoch-z", 2, 20)).unwrap())
+        .unwrap();
     assert!(resets.used_when_work_stops("claude"));
     // A listing refresh works on a copy of the account state.
     assert!(live

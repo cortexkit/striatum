@@ -8,6 +8,7 @@ AI Model Routing decides which AI model and which of your accounts serve each mo
 - **Chooses an account for each run.** When you have several logins for one provider, routing picks the account that should serve the run. It keeps a conversation on the same account until the provider actually refuses it for a limit, so the provider's prompt cache for that conversation keeps working.
 - **Protects your money.** Routing spends subscription quota automatically. Pay-per-use models, billed per token through an API key or gateway, run only when a caller names them or your settings allow them to be chosen automatically, with two exceptions described under [Security](#security).
 - **Keeps quota for you.** You can reserve part of each provider's weekly quota for the sessions you talk to directly, keep a minimum of quota free in particular pools, and cap how many requests run at once.
+- **Waits for a saved reset instead of stopping.** ChatGPT and Claude give an account saved resets that set a used-up limit back once. When every account that a request may use is at a limit that its provider confirmed, work normally stops until the first limit comes back. If you chose in Usage Limits that saved resets are used when work would stop, routing first lets work use up the last percent that it keeps back by itself, then asks Usage Limits to use a reset, and tells the caller to come back in a few seconds. The work goes on by itself as soon as a new reading shows that an account is open again, also in the middle of a run on its own account. If nothing has opened after a minute, or Usage Limits says no, the caller gets the usual refusal with the time when the limit comes back. Usage Limits alone decides whether and which reset is used. Routing never asks for upkeep that nobody waits for, for an account that you keep partly free yourself, or while another account or model could still do the work, and it never opens an account that would go on with bought credit.
 - **Avoids failing routes.** After repeated failed sends on a route, routing avoids it for a while and then tries it again.
 - **Records and explains its decisions.** Every decision is stored with the chosen route, the models it turned down and why, the quota it saw, and the outcome once the run reports back.
 
@@ -237,7 +238,7 @@ How long to wait before trying an account again when its quota reset time is unk
 
 ### `/accounts/weekly_reserve_percent`
 
-Share of each weekly quota that no request may use, from 0 to 100 percent. Default: `1`. Setting it to `0` does not lift a provider-reported quota limit.
+Share of each weekly quota that no request may use, from 0 to 100 percent. Default: `1`. Setting it to `0` does not lift a provider-reported quota limit. Where saved resets are used when work would stop, work may use up the default share before it stops; a share that you set yourself always stays.
 
 ### `/catalog`
 

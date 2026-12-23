@@ -520,6 +520,8 @@ async fn no_preview_asks_or_shows_the_wait() {
     let _clock = crate::InjectedClock::set(NOW);
     let mut rig = Rig::new(&[FIRST]).await;
     rig.use_up_all().await;
+    install_head_snapshot(&rig.harness);
+    crate::routing_v1::settings_simulate_tests::save(&rig.harness).await;
     let operator = rig.harness.bind(json!({"kind":"direct"}), None).await;
     for (method, params) in [
         (
@@ -530,12 +532,14 @@ async fn no_preview_asks_or_shows_the_wait() {
         ("route.settings_page", json!({})),
     ] {
         let mut answered = false;
+        let mut replies = Vec::new();
         for route in [&operator, &rig.owner] {
             let reply = route.call(method, &params).await;
             answered |= reply.0 == FrameType::Response;
             assert!(!reply.1.to_string().contains("saved_reset"), "{reply:?}");
+            replies.push(reply);
         }
-        assert!(answered, "{method} was refused");
+        assert!(answered, "{method} was refused: {replies:?}");
     }
     rig.no_question();
 }
