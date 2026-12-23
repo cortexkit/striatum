@@ -329,6 +329,10 @@ impl AccountTx<'_> {
 
     /// The explanation stored with a selection.
     pub fn selection_explanation(&self, decision: &str) -> RouteStateResult<Option<String>> {
+        #[cfg(any(test, feature = "test-support"))]
+        let _writer_entry = crate::writer_entry_trace::enter(
+            "account_tx::account_selection::continuation::selection_explanation",
+        );
         self.conn
             .query_row(
                 "SELECT explanation_json FROM model_route_decisions WHERE id=?1",
