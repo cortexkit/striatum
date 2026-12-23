@@ -1880,9 +1880,7 @@ fn roster_with_listing(
         // Keep the vault's original rows alongside any inferred identity so
         // restore can distinguish an inferred account from a vault assertion.
         value["listing"] = listing::encode_with_orgs(listing, credential_orgs, seats);
-        value["listing_includes_conditions"] = Value::Bool(true);
-        value["listing_includes_org_ids"] = Value::Bool(true);
-        value["listing_includes_incarnation"] = Value::Bool(true);
+        listing::mark_complete(&mut value);
         if !aliases.is_empty() {
             value["account_identity_aliases"] = serde_json::json!(aliases);
         }
