@@ -189,6 +189,7 @@ async fn a_model_without_a_mark_that_is_full_is_waited_for() {
     assert_eq!(reply["result"]["route"]["model"], "k3", "{reply}");
     let runner = harness.bind(reserved("broca"), None).await;
     let admission = json!({
+        "provider": PLAN, "model": "k3", "conversation_key": "example-run",
         "decision_id": reply["result"]["decision_id"], "admission_id": "example-run",
     });
     let (frame, admitted) = runner.call("route.account_for", &admission).await;
