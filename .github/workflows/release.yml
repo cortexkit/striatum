@@ -19,8 +19,6 @@ env:
   # settings with safety-level marks, and 0.25.12 is the lowest number the first
   # public core that accepts them can have.
   STRIATUM_REQUIRES_CORE: '0.25.12'
-  # Where the attached module page is published.
-  STRIATUM_DOCS_URL: https://docs.cortexkit.io/striatum/
 
 jobs:
   verify:
@@ -285,17 +283,14 @@ jobs:
             --page docs/module/striatum.md "${flags[@]}"
 
       - name: Write the release's title and text
-        shell: bash
-        env:
-          RELEASE_VERSION: ${{ needs.verify.outputs.version }}
-        run: |
-          flags=()
-          # A rehearsal can run before the docs page is public; a release can't.
-          if [[ "$GITHUB_EVENT_NAME" == push ]]; then
-            flags+=(--check-docs)
-          fi
-          python3 scripts/release/release_text.py release-assets --module Striatum \
-            --version "$RELEASE_VERSION" --docs "$STRIATUM_DOCS_URL" --output release-text "${flags[@]}"
+        uses: cortexkit/commons/.github/actions/release-text@fb38d47a94ec9b57926f247efc2aab981f929244
+        with:
+          module-id: striatum
+          version: ${{ needs.verify.outputs.version }}
+          page: docs/module/striatum.md
+          manifest: release-assets/release-manifest.json
+          first-version: 0.1.0
+          changes: .cortexkit/release-notes/v${{ needs.verify.outputs.version }}.md
 
       - uses: actions/upload-artifact@v4
         with:
