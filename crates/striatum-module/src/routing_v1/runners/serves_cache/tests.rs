@@ -36,6 +36,25 @@ fn describe(list: Value) -> Value {
     json!({"capabilities": ["serves"], "serves": list})
 }
 
+/// One entry that can't be read refuses the whole list, so every provider in it
+/// would be gone. The catalog has provider ids that start with a digit.
+#[test]
+fn a_provider_id_may_start_with_a_digit() {
+    let mut serves = super::RunnerServes::default();
+    serves
+        .apply(
+            &json!({"generation": "g1", "entries": [
+                {"provider": "example", "models": "all"},
+                {"provider": "302ai", "models": ["model-a"]},
+            ]}),
+            None,
+            0,
+        )
+        .unwrap();
+    assert!(serves.includes(None, "example", "any", 1));
+    assert!(serves.includes(None, "302ai", "model-a", 1));
+}
+
 #[test]
 fn imported_agent_runner_hello_and_describe_use_the_real_readers() {
     let one = include_bytes!(
