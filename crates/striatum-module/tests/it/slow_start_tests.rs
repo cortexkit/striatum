@@ -18,8 +18,8 @@ const CHANNEL: u16 = 21;
 const EPOCH: u32 = 4;
 
 /// Keeps every other connection out of the routing database until dropped.
-/// Routing waits up to five seconds for it, so a test drops it as soon as it has
-/// the answers it wants.
+/// Routing waits some seconds for the lock and then gives up, so a test drops
+/// this as soon as it has the answers it wants.
 struct BlockedStore(#[allow(dead_code)] Connection);
 
 impl BlockedStore {

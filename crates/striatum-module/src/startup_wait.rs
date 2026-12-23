@@ -1,10 +1,10 @@
 //! Answers the service from HELLO_ACK until routing can serve requests.
 //!
 //! Loading the saved state, waiting for the first settings and starting the
-//! background loops can each take many seconds. The service gives a bind only a
-//! few, and counts unanswered health checks as a dead module, so frames are read
-//! and answered all the way through. Nothing here may use the store: it does not
-//! exist yet, and later it may be busy.
+//! background loops can each take many seconds. The service gives up on a bind
+//! after about twelve seconds, and counts unanswered health checks as a dead
+//! module, so frames are read and answered all the way through. Nothing here may
+//! use the store: it does not exist yet, and later it may be busy.
 
 use std::{
     collections::VecDeque,
