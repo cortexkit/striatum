@@ -1747,8 +1747,7 @@ pub(crate) async fn ingest_before_upsert(
     });
     let snapshot = if !cached {
         if let Some(connection) = connection {
-            let root = std::env::temp_dir().join("routing-upsert-catalog");
-            let mut client = FusiformCatalogConsumer::connect(&connection, &root).await?;
+            let mut client = FusiformCatalogConsumer::connect(&connection).await?;
             client.credentials = Some(Arc::clone(credentials));
             let snapshot = media_grades::refresh_snapshot(&mut client).await?;
             client.close().await?;
@@ -1952,9 +1951,6 @@ pub async fn catalog_refresh_loop(
     credentials: crate::broca_credentials::SharedBrocaCredentials,
     supply_wake: crate::preferences_changed::Wake,
 ) {
-    let project_root =
-        std::env::temp_dir().join(format!("{}-fusiform-consumer", crate::DEFAULT_MODULE_ID));
-    let _ = std::fs::create_dir_all(&project_root);
     let mut bootstrapped = false;
     let mut last_logged_error: Option<String> = None;
     let (wake, rebind_wake, trust) = {
@@ -1975,7 +1971,7 @@ pub async fn catalog_refresh_loop(
         // Store a withdrawal even when Model Catalog can't be reached.
         save_trust().await;
         let result = striatum_store::job_timing::run("catalog_poll", async {
-            match FusiformCatalogConsumer::connect(&connection_file_path, &project_root).await {
+            match FusiformCatalogConsumer::connect(&connection_file_path).await {
                 Ok(mut consumer) if bootstrapped => {
                     consumer.credentials = Some(Arc::clone(&credentials));
                     poll_cycle(

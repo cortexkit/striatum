@@ -473,7 +473,6 @@ async fn a_withdrawn_refusal_of_any_read_counts_as_the_record_when_there_is_no_f
         if part == "separate prices" {
             let prices = crate::subscription_economics::fetch_plan_prices(
                 &world.producer.path,
-                &world.harness.dir,
                 &credentials,
             )
             .await;

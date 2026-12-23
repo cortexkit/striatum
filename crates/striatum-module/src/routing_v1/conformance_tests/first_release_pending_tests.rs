@@ -195,6 +195,7 @@ impl PeerSchedule {
                         request["target"],
                         json!({"kind":"tool_provider","module_id":"fusiform"})
                     );
+                    assert_eq!(request["identity"].get("project_root"), None, "{request}");
                     reply(
                         &mut stream,
                         &call,
@@ -402,7 +403,7 @@ fn assert_release_installed(harness: &Harness) {
 async fn refresh_prices(harness: &Harness, path: &std::path::Path) -> Value {
     let state = Default::default();
     let credentials = harness.credentials();
-    crate::subscription_economics::refresh(path, &harness.dir, &state, None, &credentials).await;
+    crate::subscription_economics::refresh(path, &state, None, &credentials).await;
     let prices = credentials.lock().unwrap().plan_prices.clone();
     prices
 }

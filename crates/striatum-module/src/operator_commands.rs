@@ -185,10 +185,7 @@ async fn account_quota_dry_run(
     connection_file_path: PathBuf,
     capture_dir: Option<PathBuf>,
 ) -> Result<(), ModuleError> {
-    let project_root =
-        std::env::temp_dir().join(format!("{DEFAULT_MODULE_ID}-account-quota-dry-run"));
-    let _ = std::fs::create_dir_all(&project_root);
-    let mut consumer = QuotaConsumer::connect(&connection_file_path, &project_root)
+    let mut consumer = QuotaConsumer::connect(&connection_file_path)
         .await
         .map_err(|error| ModuleError::Message(format!("connect to insula: {error}")))?;
     let body = consumer

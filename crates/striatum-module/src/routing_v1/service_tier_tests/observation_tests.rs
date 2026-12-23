@@ -202,6 +202,7 @@ async fn parallel_economics_peer(
                 .unwrap();
             let body: Value = serde_json::from_slice(&open.body).unwrap();
             assert_eq!(body["op"], "route.open");
+            assert_eq!(body["identity"].get("project_root"), None, "{body}");
             respond(
                 &mut stream,
                 &open,
@@ -651,7 +652,7 @@ async fn failed_plan_poll_keeps_prices_for_tiered_admission() {
     let quota = Arc::new(std::sync::Mutex::new(
         crate::account_quota::AccountQuotaState::default(),
     ));
-    crate::subscription_economics::refresh(&path, scratch.path(), &quota, None, &credentials).await;
+    crate::subscription_economics::refresh(&path, &quota, None, &credentials).await;
     let credentials = Arc::try_unwrap(credentials)
         .unwrap_or_else(|_| panic!("unexpected credentials owner"))
         .into_inner()
@@ -682,13 +683,7 @@ async fn startup_plan_prices_do_not_wait_for_the_astro_spend_report() {
     ));
     tokio::time::timeout(
         Duration::from_secs(1),
-        crate::subscription_economics::refresh(
-            &path,
-            path.parent().unwrap(),
-            &quota,
-            None,
-            &credentials,
-        ),
+        crate::subscription_economics::refresh(&path, &quota, None, &credentials),
     )
     .await
     .unwrap();

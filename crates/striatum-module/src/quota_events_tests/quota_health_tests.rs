@@ -112,7 +112,7 @@ async fn run(mode: Mode, check: impl AsyncFnOnce(&mut Insula, &LiveQuota, &Mutex
             }
         }
     };
-    let mut source = Insula::new(path, scratch.path().to_owned());
+    let mut source = Insula::new(path);
     tokio::select! {
         result = tokio::time::timeout(Duration::from_secs(30), check(&mut source, &live, &mode)) => {
             result.expect("quota health fixture did not finish");

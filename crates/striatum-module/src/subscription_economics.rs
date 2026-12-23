@@ -731,10 +731,9 @@ fn build_with_credentials(
 
 pub(crate) async fn fetch_plan_prices(
     connection: &Path,
-    project: &Path,
     credentials: &crate::broca_credentials::SharedBrocaCredentials,
 ) -> Option<Value> {
-    let mut fusi = QuotaConsumer::connect_module(connection, project, "fusiform", "tool_provider")
+    let mut fusi = QuotaConsumer::connect_module(connection, "fusiform", "tool_provider")
         .await
         .ok()?;
     let reply = fusi
@@ -749,7 +748,6 @@ pub(crate) async fn fetch_plan_prices(
 
 pub(crate) async fn refresh(
     connection: &Path,
-    project: &Path,
     state: &SharedAccountQuota,
     listing: Option<&cortexkit_claustrum_client::ScopedCredentialListing>,
     credentials: &crate::broca_credentials::SharedBrocaCredentials,
@@ -771,8 +769,7 @@ pub(crate) async fn refresh(
             return Value::Null;
         }
         if let Ok(mut astro) =
-            QuotaConsumer::connect_module(connection, project, "astrocyte", "management_surface")
-                .await
+            QuotaConsumer::connect_module(connection, "astrocyte", "management_surface").await
         {
             astro
             .query(
@@ -787,7 +784,7 @@ pub(crate) async fn refresh(
     // Admission needs plan prices even when Astro's spend report is slow.
     // Publish them as soon as Fusiform answers, without waiting for Astro.
     let prices = async {
-        if let Some(prices) = fetch_plan_prices(connection, project, credentials).await {
+        if let Some(prices) = fetch_plan_prices(connection, credentials).await {
             crate::catalog_trust::publish_plan_prices(credentials, &prices).await;
         }
     };

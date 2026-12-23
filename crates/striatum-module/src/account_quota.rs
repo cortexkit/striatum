@@ -2197,9 +2197,6 @@ pub async fn account_quota_loop(
     routing_config_path: PathBuf,
     wake: crate::preferences_changed::Wake,
 ) {
-    let project_root =
-        std::env::temp_dir().join(format!("{}-account-quota", crate::DEFAULT_MODULE_ID));
-    let _ = std::fs::create_dir_all(&project_root);
     let restore_store = Arc::clone(&store);
     let persisted_view =
         crate::shutdown::spawn_blocking(move || restore_store.account_vault_roster())
@@ -2267,7 +2264,6 @@ pub async fn account_quota_loop(
             let listing = latest_listing.lock().ok().and_then(|value| value.clone());
             crate::subscription_economics::refresh(
                 &connection_file_path,
-                &project_root,
                 &state,
                 listing.as_ref(),
                 &broca_credentials,

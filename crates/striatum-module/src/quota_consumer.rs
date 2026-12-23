@@ -130,25 +130,14 @@ impl QuotaConsumer {
     }
 
     /// Connect outbound, authenticate, and `route.open` the quota module's
-    /// ManagementSurface. `project_root` is the bind identity's project root; the
-    /// quota module is machine-global so it does not key on it, but the bind needs
-    /// a valid identity.
-    pub async fn connect(
-        connection_file_path: &Path,
-        project_root: &Path,
-    ) -> Result<Self, QuotaConsumerError> {
-        Self::connect_module(
-            connection_file_path,
-            project_root,
-            QUOTA_MODULE_ID,
-            "management_surface",
-        )
-        .await
+    /// ManagementSurface. The route names no project: quota readings belong to
+    /// the computer.
+    pub async fn connect(connection_file_path: &Path) -> Result<Self, QuotaConsumerError> {
+        Self::connect_module(connection_file_path, QUOTA_MODULE_ID, "management_surface").await
     }
 
     pub(crate) async fn connect_module(
         connection_file_path: &Path,
-        project_root: &Path,
         module: &str,
         kind: &str,
     ) -> Result<Self, QuotaConsumerError> {
@@ -183,8 +172,7 @@ impl QuotaConsumer {
             route_epoch: 0,
             next_corr,
         };
-        (consumer.route_channel, consumer.route_epoch) =
-            consumer.route_open(project_root, module, kind).await?;
+        (consumer.route_channel, consumer.route_epoch) = consumer.route_open(module, kind).await?;
         Ok(consumer)
     }
 
@@ -196,7 +184,6 @@ impl QuotaConsumer {
 
     async fn route_open(
         &mut self,
-        project_root: &Path,
         module: &str,
         kind: &str,
     ) -> Result<(u16, u32), QuotaConsumerError> {
@@ -205,7 +192,6 @@ impl QuotaConsumer {
             "op": "route.open",
             "target": { "kind": kind, "module_id": module },
             "identity": {
-                "project_root": project_root,
                 "harness": "striatum",
                 "session": "quota-consumer",
             },
@@ -686,7 +672,7 @@ mod tests {
         let connection_file = connection_file_path(port);
         let started = Instant::now();
 
-        let result = QuotaConsumer::connect(&connection_file, Path::new("/tmp/quota-test")).await;
+        let result = QuotaConsumer::connect(&connection_file).await;
         let error = match result {
             Ok(_) => panic!("a dead daemon port must fail the cycle setup"),
             Err(error) => error,

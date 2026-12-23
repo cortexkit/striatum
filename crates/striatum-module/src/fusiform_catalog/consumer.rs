@@ -91,8 +91,7 @@ pub(super) fn decode_catalog_status(
 pub(crate) async fn read_status_trust(
     connection_file_path: &Path,
 ) -> Result<Option<crate::catalog_trust::Trust>, FusiformCatalogError> {
-    let root = connection_file_path.parent().unwrap_or(Path::new("."));
-    let mut client = FusiformCatalogConsumer::connect(connection_file_path, root).await?;
+    let mut client = FusiformCatalogConsumer::connect(connection_file_path).await?;
     let status = client.catalog_status().await?;
     // The answer is already complete; a failed goodbye doesn't change it.
     let _ = client.close().await;
@@ -110,10 +109,7 @@ pub struct FusiformCatalogConsumer {
 }
 
 impl FusiformCatalogConsumer {
-    pub async fn connect(
-        connection_file_path: &Path,
-        project_root: &Path,
-    ) -> Result<Self, FusiformCatalogError> {
+    pub async fn connect(connection_file_path: &Path) -> Result<Self, FusiformCatalogError> {
         let connection = connection_file::read(connection_file_path)
             .map_err(|reason| error(format!("reading connection file: {reason}")))?;
         let endpoint = connection
@@ -145,7 +141,7 @@ impl FusiformCatalogConsumer {
             route_epoch: 0,
             next_corr,
         };
-        (consumer.route_channel, consumer.route_epoch) = consumer.route_open(project_root).await?;
+        (consumer.route_channel, consumer.route_epoch) = consumer.route_open().await?;
         Ok(consumer)
     }
 
@@ -174,10 +170,7 @@ impl FusiformCatalogConsumer {
         Ok(prices)
     }
 
-    async fn route_open(
-        &mut self,
-        project_root: &Path,
-    ) -> Result<(u16, u32), FusiformCatalogError> {
+    async fn route_open(&mut self) -> Result<(u16, u32), FusiformCatalogError> {
         let corr = self.corr();
         let frame = Frame::build(
             FrameType::Request,
@@ -192,7 +185,6 @@ impl FusiformCatalogConsumer {
                 // target_unavailable and the consumer sits at never-reached forever.
                 "target": { "kind": "tool_provider", "module_id": FUSIFORM_MODULE_ID },
                 "identity": {
-                    "project_root": project_root,
                     "harness": "striatum",
                     "session": "fusiform-catalog-consumer",
                 },

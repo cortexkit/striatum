@@ -544,7 +544,6 @@ trait InsulaConnector: Send {
 
 struct DaemonInsulaConnector {
     connection_file: PathBuf,
-    project_root: PathBuf,
 }
 
 #[async_trait::async_trait]
@@ -553,7 +552,7 @@ impl InsulaConnector for DaemonInsulaConnector {
         &mut self,
     ) -> Result<Box<dyn InsulaRoute>, crate::quota_consumer::QuotaConsumerError> {
         Ok(Box::new(
-            QuotaConsumer::connect(&self.connection_file, &self.project_root).await?,
+            QuotaConsumer::connect(&self.connection_file).await?,
         ))
     }
 }
@@ -578,11 +577,8 @@ struct Insula {
 }
 
 impl Insula {
-    fn new(connection_file: PathBuf, project_root: PathBuf) -> Self {
-        Self::with_connector(Box::new(DaemonInsulaConnector {
-            connection_file,
-            project_root,
-        }))
+    fn new(connection_file: PathBuf) -> Self {
+        Self::with_connector(Box::new(DaemonInsulaConnector { connection_file }))
     }
 
     fn with_connector(connector: Box<dyn InsulaConnector>) -> Self {
@@ -1080,25 +1076,21 @@ pub(super) async fn run(
         snapshot_baseline: Default::default(),
         supply: Arc::new(Mutex::new(crate::supply_changed::FirstReadings::new(wake))),
     };
-    let project_root =
-        std::env::temp_dir().join(format!("{}-quota-consumer", crate::DEFAULT_MODULE_ID));
-    let _ = std::fs::create_dir_all(&project_root);
     // Keep the flush timer polling even while delivery waits for a notice or a
     // usage.get reply. Neither side cancels an in-flight delivery at each tick.
     tokio::select! {
         _ = flush_snapshot_loop(Arc::clone(&live.cache), Arc::clone(&live.store), SNAPSHOT_FLUSH_INTERVAL) => {},
-        _ = delivery_loop(connection_file, &live, project_root, handler, bus_slot) => {},
+        _ = delivery_loop(connection_file, &live, handler, bus_slot) => {},
     }
 }
 
 async fn delivery_loop(
     connection_file: PathBuf,
     live: &LiveQuota,
-    project_root: PathBuf,
     handler: crate::route_facts::Handler,
     bus_slot: crate::preferences_changed::BusSlot,
 ) {
-    let mut source = Insula::new(connection_file.clone(), project_root);
+    let mut source = Insula::new(connection_file.clone());
     let mut state = SequenceState::default();
     let mut bus = None::<quota_bus::AttachedBus>;
     // Keep the KV watch alive across event durable attach or settlement failures.

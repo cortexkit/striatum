@@ -146,7 +146,7 @@ async fn unreachable_bus_at_start_polls_insula_after_the_first_dial() {
         result = timeout(Duration::from_secs(30), verify) => {
             result.expect("startup outage fixture did not finish");
         }
-        () = delivery_loop(path, &live, scratch.path().to_owned(), catalog_handler(&live), bus_slot) => {
+        () = delivery_loop(path, &live, catalog_handler(&live), bus_slot) => {
             panic!("quota delivery loop stopped during startup");
         }
     }

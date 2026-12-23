@@ -224,12 +224,9 @@ async fn refresh_account_inputs(credentials: &crate::SharedBrocaCredentials) {
                         credentials.plan_prices["prices"].as_array().is_none()
                     });
                     if needed {
-                        if let Some(prices) = crate::subscription_economics::fetch_plan_prices(
-                            &path,
-                            path.parent().unwrap_or(Path::new(".")),
-                            &credentials,
-                        )
-                        .await
+                        if let Some(prices) =
+                            crate::subscription_economics::fetch_plan_prices(&path, &credentials)
+                                .await
                         {
                             crate::catalog_trust::publish_plan_prices(&credentials, &prices).await;
                         }

@@ -463,6 +463,11 @@ async fn quota_and_sdk_present_minted_claims_before_route_traffic() {
                 }
                 Some(body) = consumers.join_next() => {
                     let Some(body) = body.unwrap() else { continue };
+                    if body["op"] == "route.open" {
+                        // Quota, catalog and prices belong to the computer. A
+                        // project folder here would have to exist and stay ours.
+                        assert_eq!(body["identity"].get("project_root"), None, "{body}");
+                    }
                     quota |= body["op"] == "route.open" && body["target"]["module_id"] == "insula";
                     sdk |= body["op"] == "route.open" && body["target"]["module_id"] == "ckbus";
                 }
