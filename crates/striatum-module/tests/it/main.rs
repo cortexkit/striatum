@@ -10,4 +10,5 @@ mod registration_channel;
 mod resident_memory_tests;
 mod routing_child_tests;
 mod routing_config_startup;
+mod slow_start_tests;
 mod store_template_tests;

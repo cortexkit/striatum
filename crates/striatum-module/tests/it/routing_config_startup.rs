@@ -10,7 +10,7 @@ use subc_protocol::{Flags, Frame, FrameType, Priority, SUBC_MODULE_ID_ENV};
 use subc_transport::{read_frame, write_frame};
 use tokio::time::timeout;
 
-use super::managed_settings::{launch_with_ack, DEADLINE};
+use super::managed_settings::{launch_with_ack, wait_until_serving, DEADLINE};
 use super::routing_child_tests::{RoutingChild, StartupTrace};
 use super::store_template_tests::copy_migrated_store;
 
@@ -90,6 +90,7 @@ impl Home {
             }
         };
         assert_eq!((pong.header.ty, pong.header.corr), (FrameType::Pong, 800));
+        wait_until_serving(&mut peer, hello.header.ver).await;
         write_frame(&mut peer, &control_frame(FrameType::Goodbye, 0))
             .await
             .unwrap();

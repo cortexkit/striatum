@@ -543,6 +543,18 @@ fn control_frame(ver: u8, kind: FrameType, corr: u64, body: Vec<u8>) -> Result<F
         .map_err(|error| ModuleError::Message(error.to_string()))
 }
 
+/// Whether the service sends this frame to the settings session unasked.
+/// Replies need no entry here: none can come before a session has asked.
+pub(crate) fn is_settings_frame(frame: &Frame) -> bool {
+    frame.header.channel == 0
+        && frame.header.epoch == 0
+        && match frame.header.ty {
+            FrameType::Push => has_op(frame, CONFIG_CHANGED_OP),
+            FrameType::Request => has_op(frame, CONFIG_REVIEW_OP),
+            _ => false,
+        }
+}
+
 fn has_op(frame: &Frame, op: &str) -> bool {
     serde_json::from_slice::<Value>(&frame.body)
         .is_ok_and(|body| body.get("op").and_then(Value::as_str) == Some(op))

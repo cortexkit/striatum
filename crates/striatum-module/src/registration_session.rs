@@ -71,22 +71,36 @@ pub(crate) fn claim_bound() -> bool {
 pub(super) struct ClaimSession(Arc<Minter>);
 
 impl ClaimSession {
-    pub(super) fn install(writer: &mpsc::Sender<Frame>, ver: u8) -> Result<Self, ModuleError> {
-        let minter = Arc::new(Minter {
+    fn new(writer: &mpsc::Sender<Frame>, ver: u8) -> Self {
+        Self(Arc::new(Minter {
             writer: writer.downgrade(),
             ver,
             pending: Mutex::new(Some(Pending {
                 next_corr: FIRST_CLAIM_CORR,
                 replies: HashMap::new(),
             })),
-        });
+        }))
+    }
+
+    /// A session and its minter without the process-wide installation, which
+    /// needs a stream inherited from the daemon.
+    #[cfg(test)]
+    pub(super) fn for_test(writer: &mpsc::Sender<Frame>, ver: u8) -> (Self, Arc<dyn ClaimMinter>) {
+        let session = Self::new(writer, ver);
+        let minter = session.0.clone();
+        (session, minter)
+    }
+
+    pub(super) fn install(writer: &mpsc::Sender<Frame>, ver: u8) -> Result<Self, ModuleError> {
+        let session = Self::new(writer, ver);
+        let minter = session.0.clone();
         registration::install_claim_minter(minter.clone()).map_err(|error| {
             ModuleError::Message(format!("install registration claim minter: {error}"))
         })?;
         MINTER.set(minter.clone()).map_err(|_| {
             ModuleError::Message("registration claim minter already installed".into())
         })?;
-        Ok(Self(minter))
+        Ok(session)
     }
 
     pub(super) fn dispatch(&self, frame: Frame) -> Option<Frame> {

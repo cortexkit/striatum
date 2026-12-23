@@ -7,7 +7,9 @@
 //!      endpoint on older launches; use the file's key to HMAC-authenticate;
 //!   2. send `HELLO { manifest }` (with any launch nonce only on the legacy
 //!      path), await `HELLO_ACK`, and install the claim minter if adopted;
-//!   3. serve channel-0 control (`route.bind` → ack, `PING` → `PONG`) and
+//!   3. load the saved state, wait for the first settings and start the
+//!      background loops, answering binds, pings and health checks meanwhile;
+//!   4. serve channel-0 control (`route.bind` → ack, `PING` → `PONG`) and
 //!      route-channel data requests (`route.select` → `SelectedModelRoute`).
 //!
 //! The module OWNS the model catalog (currently the curated seed; the route-state
@@ -88,6 +90,7 @@ mod shutdown;
 mod slow_route_select_timing_tests;
 mod stage_timing;
 mod startup_settings;
+mod startup_wait;
 mod subscription_economics;
 mod supply_changed;
 mod task_profile_refresh;
@@ -459,42 +462,28 @@ where
         logging::startup_phase("file settings loaded");
     }
 
-    // Opening acquires the single-writer lease and runs migrations. The store
-    // backs route.select's facts and runtime snapshot.
     let descriptor = storage_descriptor(ack.storage.clone())?;
-    let store = &*store.insert(engram_catalog::open_route_state_store(&descriptor)?);
-    logging::startup_phase("route state store and backup catalog opened");
-    // HELLO negotiates the storage descriptor supplied by HELLO_ACK, so it
-    // cannot wait for loading. Do not start background tasks or dispatch queued
-    // requests until account state is published; early requests wait, not fail.
-    // The load blocks on the account writer, so it runs on the blocking pool,
-    // never on a runtime worker. A failed load does not stop the module: the
-    // writer stays up, and each account request or Tick loads again.
-    let loading = Arc::clone(store);
-    match shutdown::spawn_blocking(move || account_state::initialize(loading.as_ref())).await {
-        // A large load frees all the rows it read.
-        Ok(Ok(())) => memory_trim::schedule(),
-        Ok(Err(error)) => tracing::error!(
-            %error,
-            "account state did not load; account requests retry the load"
-        ),
-        Err(error) => {
-            return Err(ModuleError::Message(format!("load account state: {error}")));
-        }
-    }
-    logging::startup_phase("account state load finished");
-    // Pinned selects check a pinned variant against the reasoning efforts the
-    // stored catalog publishes; give the settings layer that catalog now that
-    // the store is open.
-    config_overrides::attach_store_catalog(config_path, store)
-        .map_err(|error| ModuleError::Message(format!("{}: {error}", config_path.display())))?;
-    // Seed the cache from the last persisted snapshot before anything can serve a
-    // selection, so a restart does not select with no quota reading until the
-    // first live quota update lands.
-    if let Ok(mut guard) = quota_cache.lock() {
-        *guard = restore_quota_cache(store.as_ref());
-    }
-    logging::startup_phase("reasoning catalog attached and quota cache restored");
+    let mut wait = startup_wait::StartupWait::new(
+        read_half,
+        &writer,
+        claims.as_ref(),
+        daemon_has_config_gate,
+        &catalog_health,
+        &quota_cache,
+    );
+    // HELLO_ACK names the database, so the load cannot start before it. Do not
+    // start background tasks or dispatch requests until account state is
+    // published; early requests wait, not fail.
+    let load = {
+        let (config_path, quota_cache) = (config_path.clone(), Arc::clone(&quota_cache));
+        shutdown.spawn_load(move || load_saved_state(&descriptor, &config_path, &quota_cache))
+    };
+    let Some(loaded) = wait.until(load, None).await? else {
+        return Ok(());
+    };
+    let loaded = loaded
+        .map_err(|error| ModuleError::Message(format!("load routing's saved state: {error}")))??;
+    let store = &*store.insert(loaded);
     let (wake, publisher, bus_slot) = preferences_changed::channel();
     let mut settings = if daemon_has_config_gate {
         Some(managed_settings::Session::start(
@@ -511,28 +500,15 @@ where
     } else {
         None
     };
-    let mut route_epochs = RouteEpochs::new();
-    let mut read_half = Some(read_half);
-    let (mut pending_frame, mut held) = if let Some(session) = &mut settings {
-        let ready = tokio::select! {
-            () = writer.closed() => return Ok(()),
-            ready = managed_settings::wait_until_ready(
-                session, read_half.take().unwrap(), &writer, &mut route_epochs, &catalog_health, &quota_cache,
-            ) => ready,
-        };
-        match ready? {
-            Some(ready) => (Some(ready.next), ready.held),
-            None => return Ok(()),
+    if let Some(session) = &mut settings {
+        if !wait.until_settings(session).await? {
+            return Ok(());
         }
-    } else {
-        (None, Default::default())
-    };
-    let background::BackgroundState {
-        mut loops,
-        broca_credentials,
-        override_path,
-        operator_config_path,
-    } = background::start(
+    }
+    // Starting the loops reads the whole stored catalog, which is slow from a
+    // cold disk, so frames are answered during this step too.
+    logging::startup_phase("background startup entered");
+    let start = background::start(
         config,
         store,
         &quota_cache,
@@ -540,9 +516,25 @@ where
         wake,
         publisher,
         bus_slot,
-    )
-    .await?;
+    );
+    let Some(started) = wait.until(start, settings.as_ref()).await? else {
+        store.stop_recorded_demand_reads();
+        return Ok(());
+    };
+    let background::BackgroundState {
+        mut loops,
+        broca_credentials,
+        override_path,
+        operator_config_path,
+    } = started?;
     logging::startup_phase("background startup finished");
+    let startup_wait::Ready {
+        next,
+        mut held,
+        epochs: mut route_epochs,
+    } = wait.finish();
+    let mut pending_frame = Some(next);
+    let mut read_half = None;
 
     let min_band: SharedMinBand = Arc::new(std::sync::Mutex::new(
         config_overrides::live_config(&override_path).min_band(),
@@ -550,7 +542,7 @@ where
 
     let mut profiles_started = false;
     let result = loop {
-        // Dispatch requests read during the settings wait before reading more
+        // Dispatch requests read while routing started before reading more
         // traffic, even if the preserved stream read is still incomplete.
         let next = if let Some(frame) = held.pop_front() {
             Ok(Some(frame))
@@ -628,6 +620,45 @@ where
         .await
         .map_err(ModuleError::Message);
     result.and(flushed)
+}
+
+/// Open the store and restore what it saved. Runs on the blocking pool: every
+/// step reads the disk, and a large store takes many seconds.
+fn load_saved_state(
+    descriptor: &StorageDescriptor,
+    config_path: &Path,
+    quota_cache: &SharedQuotaCache,
+) -> Result<SharedStore, ModuleError> {
+    // Opening acquires the single-writer lease and runs migrations. The store
+    // backs route.select's facts and runtime snapshot.
+    let store = engram_catalog::open_route_state_store(descriptor)?;
+    logging::startup_phase("route state store and backup catalog opened");
+    // A failed load does not stop the module: the account writer stays up, and
+    // each account request or Tick loads again.
+    match account_state::initialize(store.as_ref()) {
+        // A large load frees all the rows it read.
+        Ok(()) => memory_trim::schedule(),
+        Err(error) => tracing::error!(
+            %error,
+            "account state did not load; account requests retry the load"
+        ),
+    }
+    logging::startup_phase("account state load finished");
+    // Pinned selects check a pinned variant against the reasoning efforts the
+    // stored catalog publishes; give the settings layer that catalog now that
+    // the store is open.
+    config_overrides::attach_store_catalog(config_path, &store)
+        .map_err(|error| ModuleError::Message(format!("{}: {error}", config_path.display())))?;
+    // Seed the cache from the last persisted snapshot before anything can serve a
+    // selection, so a restart does not select with no quota reading until the
+    // first live quota update lands. Read first and lock after: health checks
+    // are answered from this cache while the snapshot is read.
+    let restored = restore_quota_cache(store.as_ref());
+    if let Ok(mut cache) = quota_cache.lock() {
+        *cache = restored;
+    }
+    logging::startup_phase("reasoning catalog attached and quota cache restored");
+    Ok(store)
 }
 
 async fn drain_writer<W>(write_half: W, mut rx: mpsc::Receiver<Frame>) -> Result<(), ModuleError>

@@ -322,6 +322,43 @@ fn expect_frame<E: std::fmt::Display>(
     panic!("{message}\n{startup}{}", child.stderr());
 }
 
+/// Wait until routing handles requests. It answers PING and binds much earlier,
+/// while it still loads its saved state.
+pub(super) async fn wait_until_serving(peer: &mut TcpStream, ver: u8) {
+    timeout(DEADLINE, async {
+        loop {
+            let health = health(peer, ver).await;
+            match health["metrics"]["serving"].as_bool() {
+                Some(true) => return,
+                Some(false) => tokio::time::sleep(Duration::from_millis(20)).await,
+                None => panic!("the health report doesn't say whether routing serves: {health}"),
+            }
+        }
+    })
+    .await
+    .expect("routing did not start serving");
+}
+
+pub(super) async fn health(peer: &mut TcpStream, ver: u8) -> Value {
+    let request = Frame::build_with_version(
+        ver,
+        FrameType::Request,
+        Flags::new(false, Priority::Passive, false),
+        0,
+        0,
+        80,
+        br#"{"op":"health.check"}"#.to_vec(),
+    )
+    .unwrap();
+    write_frame(peer, &request).await.unwrap();
+    let reply = recv(peer).await;
+    assert_eq!(
+        (reply.header.ty, reply.header.corr),
+        (FrameType::Response, 80)
+    );
+    body(&reply)
+}
+
 async fn recv(peer: &mut TcpStream) -> Frame {
     timeout(DEADLINE, read_frame(peer))
         .await
@@ -662,6 +699,7 @@ async fn assert_serves_approved_view(rig: &mut Rig) {
 async fn old_daemon_uses_the_file_without_sending_a_declaration() {
     let mut rig = Rig::start(false, r#"{"retention":{"model_route_decisions_days":31}}"#).await;
     rig.ping().await;
+    wait_until_serving(&mut rig.peer, rig.ver).await;
     rig.bind().await;
     let missing = rig.explain_missing().await;
     assert_eq!(missing["code"], "not_found");

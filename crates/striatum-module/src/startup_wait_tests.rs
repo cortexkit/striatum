@@ -1,0 +1,456 @@
+use super::*;
+use cortexkit_role_routing::refusals::{retry_class, RetryClass};
+use cortexkit_test_support::ScratchDir;
+use serde_json::json;
+use subc_protocol::claim::{Claim, ClaimMintReply, ClaimMintRequest, ClaimPurpose};
+use subc_transport::write_frame;
+use tokio::{
+    io::{AsyncWriteExt, DuplexStream},
+    sync::oneshot,
+    task::JoinHandle,
+    time::advance,
+};
+
+const CHANNEL: u16 = 427;
+/// Smaller than a frame header. A completed write therefore proves that routing
+/// read everything except at most this many bytes.
+const WIRE_BYTES: usize = 8;
+
+/// The service's side of one start. The test decides when the load ends and when
+/// the background loops have started.
+struct Service {
+    wire: DuplexStream,
+    replies: mpsc::Receiver<Frame>,
+    loaded: Option<oneshot::Sender<()>>,
+    started: Option<oneshot::Sender<()>>,
+    start: JoinHandle<Option<Ready<'static, DuplexStream>>>,
+    scratch: ScratchDir,
+}
+
+impl Service {
+    /// Run the steps `module_loop` runs, in its order.
+    fn new(managed: bool) -> Self {
+        let scratch = ScratchDir::new("startup-wait");
+        let (settings, connection) = (
+            scratch.join("routing.jsonc"),
+            scratch.join("connection.json"),
+        );
+        let (wire, reader) = tokio::io::duplex(WIRE_BYTES);
+        let (writer, replies) = mpsc::channel(16);
+        let (loaded, load) = oneshot::channel::<()>();
+        let (started, background) = oneshot::channel::<()>();
+        let start = tokio::spawn(async move {
+            let health = Arc::new(Mutex::new(crate::CatalogReachHealth::new(60_000)));
+            let quota = Arc::new(Mutex::new(crate::QuotaCache::default()));
+            let mut wait = StartupWait::new(reader, &writer, None, managed, &health, &quota);
+            wait.until(load, None).await.unwrap()?.unwrap();
+            let mut session = managed.then(|| {
+                Session::start(
+                    "striatum",
+                    &settings,
+                    &connection,
+                    crate::PROTOCOL_VERSION,
+                    &writer,
+                    true,
+                    Default::default(),
+                )
+                .unwrap()
+            });
+            if let Some(session) = &mut session {
+                if !wait.until_settings(session).await.unwrap() {
+                    return None;
+                }
+            }
+            wait.until(background, session.as_ref())
+                .await
+                .unwrap()?
+                .unwrap();
+            Some(wait.finish())
+        });
+        Self {
+            wire,
+            replies,
+            loaded: Some(loaded),
+            started: Some(started),
+            start,
+            scratch,
+        }
+    }
+
+    fn finish_load(&mut self) {
+        self.loaded.take().unwrap().send(()).unwrap();
+    }
+
+    fn finish_background(&mut self) {
+        self.started.take().unwrap().send(()).unwrap();
+    }
+
+    async fn ended(&mut self) -> Option<Ready<'static, DuplexStream>> {
+        within(&mut self.start).await.unwrap()
+    }
+
+    async fn send(&mut self, ty: FrameType, channel: u16, epoch: u32, corr: u64, body: Value) {
+        let frame = frame(ty, channel, epoch, corr, &body);
+        within(write_frame(&mut self.wire, &frame)).await.unwrap();
+    }
+
+    async fn recv(&mut self) -> Frame {
+        within(self.replies.recv()).await.expect("routing closed")
+    }
+
+    async fn bind(&mut self, channel: u16, epoch: u32) {
+        let project_root = self.scratch.path().to_owned();
+        self.send(
+            FrameType::Request,
+            0,
+            0,
+            70,
+            json!({"op":"route.bind", "route_channel":channel, "epoch":epoch,
+                "target":{"kind":"management_surface", "module_id":"striatum"},
+                "identity":{"project_root":project_root, "harness":"test", "session":"start"}
+            }),
+        )
+        .await;
+        let ack = self.recv().await;
+        assert_eq!((ack.header.ty, ack.header.corr), (FrameType::Response, 70));
+    }
+
+    async fn ping(&mut self) {
+        self.send(FrameType::Ping, 0, 0, 71, Value::Null).await;
+        let pong = self.recv().await;
+        assert_eq!((pong.header.ty, pong.header.corr), (FrameType::Pong, 71));
+    }
+
+    async fn health(&mut self) -> Value {
+        self.send(FrameType::Request, 0, 0, 72, json!({"op":"health.check"}))
+            .await;
+        let reply = self.recv().await;
+        assert_eq!(
+            (reply.header.ty, reply.header.corr),
+            (FrameType::Response, 72)
+        );
+        body(&reply)
+    }
+
+    async fn assert_loading(&mut self) {
+        let health = self.health().await;
+        assert_eq!(health["metrics"]["serving"], false, "{health}");
+        assert_eq!(health["status"], "degraded", "{health}");
+        assert!(
+            health["detail"]
+                .as_str()
+                .unwrap()
+                .contains("loading routing's saved state"),
+            "{health}"
+        );
+    }
+
+    async fn account_for(&mut self, channel: u16, epoch: u32, corr: u64) {
+        self.send(FrameType::Request, channel, epoch, corr, account_for())
+            .await;
+    }
+
+    async fn request(&mut self, op: &str) -> Frame {
+        let request = self.recv().await;
+        assert_eq!(request.header.ty, FrameType::Request);
+        assert_eq!(body(&request)["op"], op);
+        request
+    }
+
+    async fn reply(&mut self, request: &Frame, body: Value) {
+        let corr = request.header.corr;
+        self.send(FrameType::Response, 0, 0, corr, body).await;
+    }
+
+    async fn approve(&mut self, get: &Frame) {
+        self.reply(
+            get,
+            json!({"op":"config.get", "active":{
+                "generation":4, "effective":{}, "sources":{}, "layers":[], "status":"active"
+            }, "pending":null}),
+        )
+        .await;
+    }
+}
+
+/// A deadline only against a hang.
+async fn within<T>(work: impl Future<Output = T>) -> T {
+    tokio::time::timeout(Duration::from_secs(60), work)
+        .await
+        .expect("the start hangs")
+}
+
+fn frame(ty: FrameType, channel: u16, epoch: u32, corr: u64, body: &Value) -> Frame {
+    let bytes = if body.is_null() {
+        Vec::new()
+    } else {
+        serde_json::to_vec(body).unwrap()
+    };
+    Frame::build(ty, crate::control_flags(), channel, epoch, corr, bytes).unwrap()
+}
+
+fn body(frame: &Frame) -> Value {
+    serde_json::from_slice(&frame.body).unwrap()
+}
+
+fn account_for() -> Value {
+    json!({"method":"route.account_for", "params":{
+        "provider":"deepseek", "model":"model", "conversation_key":"conversation",
+        "admission_id":"admission", "decision_id":"decision",
+        "candidates":{"view_digest":"view", "accounts":[{"account_id":"candidate", "credential_id":"key"}]}
+    }})
+}
+
+fn review_request() -> Value {
+    serde_json::from_str(include_str!(
+        "../tests/fixtures/config_gate/config_review_request.json"
+    ))
+    .unwrap()
+}
+
+fn corrs(ready: &Ready<'_, DuplexStream>) -> Vec<u64> {
+    ready.held.iter().map(|frame| frame.header.corr).collect()
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_service_is_answered_during_the_load_and_requests_wait_for_its_end() {
+    let mut service = Service::new(false);
+    service.bind(CHANNEL, 1).await;
+    service.bind(CHANNEL + 1, 1).await;
+    service.bind(CHANNEL + 2, 1).await;
+    for (channel, corr) in [(CHANNEL, 200), (CHANNEL + 1, 201), (CHANNEL + 2, 202)] {
+        service.account_for(channel, 1, corr).await;
+    }
+    // The callers of these two are gone.
+    service
+        .send(FrameType::Goodbye, CHANNEL + 1, 1, 0, Value::Null)
+        .await;
+    service.bind(CHANNEL + 2, 2).await;
+    service.account_for(CHANNEL + 2, 2, 203).await;
+    service.ping().await;
+    service.assert_loading().await;
+    assert!(!service.start.is_finished());
+
+    service.finish_load();
+    // Starting the loops is part of the same wait.
+    service.assert_loading().await;
+    service.bind(CHANNEL + 3, 1).await;
+    service.account_for(CHANNEL + 3, 1, 204).await;
+    service.ping().await;
+    service.finish_background();
+
+    let ready = service.ended().await.unwrap();
+    assert_eq!(corrs(&ready), [200, 203, 204]);
+    let mut bound: Vec<_> = ready.epochs.into_iter().collect();
+    bound.sort_unstable();
+    assert_eq!(bound, [(CHANNEL, 1), (CHANNEL + 2, 2), (CHANNEL + 3, 1)]);
+    // Nothing but the answers read above was sent, so no request was refused.
+    assert!(service.replies.try_recv().is_err());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_request_keeps_its_deadline_through_every_step_of_the_start() {
+    let mut service = Service::new(true);
+    service.bind(CHANNEL, 1).await;
+    service.account_for(CHANNEL, 1, 200).await;
+    let explain = json!({"method":"route.explain", "params":{"decisionID":"absent"}});
+    service
+        .send(FrameType::Request, CHANNEL, 1, 201, explain)
+        .await;
+    service.ping().await;
+
+    advance(Duration::from_secs(1)).await;
+    service.finish_load();
+    let declare = service.request("config.declare").await;
+    service
+        .reply(&declare, json!({"op":"config.declare"}))
+        .await;
+    let get = service.request("config.get").await;
+    advance(Duration::from_secs(1)).await;
+    service.approve(&get).await;
+    // The settings apply on a blocking thread. Routing reports the load again
+    // once it is in the last step.
+    while !service.health().await["detail"]
+        .as_str()
+        .unwrap()
+        .contains("loading routing's saved state")
+    {
+        tokio::task::yield_now().await;
+    }
+
+    advance(Duration::from_millis(999)).await;
+    service.ping().await;
+    advance(Duration::from_millis(2)).await;
+    let refused = service.recv().await;
+    assert_eq!(
+        (
+            refused.header.ty,
+            refused.header.channel,
+            refused.header.epoch,
+            refused.header.corr
+        ),
+        (FrameType::Error, CHANNEL, 1, 200)
+    );
+    let refusal = body(&refused);
+    assert_eq!(refusal["code"], "account_selection_unavailable");
+    assert_eq!(
+        refusal["detail"],
+        json!({
+            "code":"account_selection_unavailable", "retry_after_s":1, "retry_after_ms":1000,
+            "cause":"state_not_loaded", "decision_id":"decision",
+            "exclusions":[{"account_id":"candidate",
+                "reason":"routing just started and is still loading its saved state"}]
+        })
+    );
+    assert_eq!(
+        retry_class("account_selection_unavailable", &refusal["detail"]),
+        RetryClass::Transient
+    );
+    let refused = service.recv().await;
+    assert_eq!(
+        (refused.header.ty, refused.header.corr),
+        (FrameType::Error, 201)
+    );
+    assert_eq!(
+        body(&refused),
+        json!({
+            "code":"routing_not_ready", "message":"loading routing's saved state; retry shortly",
+            "detail":{"retryable":true, "retry_after_ms":1000, "cause":"state_not_loaded"}
+        })
+    );
+
+    service.finish_background();
+    assert!(service.ended().await.unwrap().held.is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_frame_read_halfway_when_the_start_ends_stays_whole() {
+    let mut service = Service::new(false);
+    service.bind(CHANNEL, 1).await;
+    let mut bytes = Vec::new();
+    let sent = frame(FrameType::Request, CHANNEL, 1, 200, &account_for());
+    write_frame(&mut bytes, &sent).await.unwrap();
+    let (first, rest) = bytes.split_at(bytes.len() / 2);
+    assert!(first.len() > 4 * WIRE_BYTES, "the header must be read");
+    within(service.wire.write_all(first)).await.unwrap();
+
+    service.finish_load();
+    service.finish_background();
+    let ready = service.ended().await.unwrap();
+    assert!(ready.held.is_empty());
+    let (written, (_, read)) =
+        within(async { tokio::join!(service.wire.write_all(rest), ready.next) }).await;
+    written.unwrap();
+    let read = read.unwrap().unwrap();
+    assert_eq!((read.header, read.body), (sent.header, sent.body));
+}
+
+#[tokio::test(start_paused = true)]
+async fn settings_frames_from_before_the_session_reach_it() {
+    let mut service = Service::new(true);
+    let review = review_request();
+    service
+        .send(FrameType::Request, 0, 0, 90, review.clone())
+        .await;
+    service
+        .send(
+            FrameType::Push,
+            0,
+            0,
+            0,
+            json!({"op":"config.changed", "generation":4, "fields":[]}),
+        )
+        .await;
+    // Both frames were read, and neither was refused or answered.
+    service.ping().await;
+
+    service.finish_load();
+    let (mut declare, mut reviewed) = (None, None);
+    while declare.is_none() || reviewed.is_none() {
+        let sent = service.recv().await;
+        if sent.header.corr == 90 {
+            reviewed = Some(sent);
+        } else {
+            declare = Some(sent);
+        }
+    }
+    let reviewed = reviewed.unwrap();
+    assert_eq!(reviewed.header.ty, FrameType::Response);
+    assert_eq!(body(&reviewed)["op"], "config.review");
+    let declare = declare.unwrap();
+    assert_eq!(body(&declare)["op"], "config.declare");
+    service
+        .reply(&declare, json!({"op":"config.declare"}))
+        .await;
+    let first = service.request("config.get").await;
+    service.approve(&first).await;
+    // The early change notice asks for the settings once more, and the session
+    // still gets its frames while the background loops start.
+    let second = service.request("config.get").await;
+    assert_ne!(first.header.corr, second.header.corr);
+    service.approve(&second).await;
+    service.send(FrameType::Request, 0, 0, 91, review).await;
+    assert_eq!(service.recv().await.header.corr, 91);
+    service.finish_background();
+    assert!(service.ended().await.is_some());
+}
+
+#[tokio::test(start_paused = true)]
+async fn without_managed_settings_a_review_is_refused_at_once() {
+    let mut service = Service::new(false);
+    let review = review_request();
+    service.send(FrameType::Request, 0, 0, 90, review).await;
+    let refused = service.recv().await;
+    assert_eq!(
+        (refused.header.ty, refused.header.corr),
+        (FrameType::Error, 90)
+    );
+    assert_eq!(body(&refused)["code"], "invalid_request");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_goodbye_or_a_closed_connection_ends_the_wait_without_the_load() {
+    for goodbye in [true, false] {
+        let mut service = Service::new(true);
+        service.bind(CHANNEL, 1).await;
+        service.account_for(CHANNEL, 1, 200).await;
+        if goodbye {
+            service.send(FrameType::Goodbye, 0, 0, 0, Value::Null).await;
+        } else {
+            service.wire.shutdown().await.unwrap();
+        }
+        assert!(service.ended().await.is_none());
+        assert!(service.loaded.unwrap().is_closed(), "the load is let go");
+    }
+}
+
+/// A step may itself need a frame, such as the reply to a claim for a new
+/// connection. It must not wait for a frame that only its end would let in.
+#[tokio::test(start_paused = true)]
+async fn a_step_that_needs_a_claim_gets_its_reply() {
+    let (mut wire, reader) = tokio::io::duplex(WIRE_BYTES);
+    let (writer, mut replies) = mpsc::channel(16);
+    let start = tokio::spawn(async move {
+        let health = Arc::new(Mutex::new(crate::CatalogReachHealth::new(60_000)));
+        let quota = Arc::new(Mutex::new(crate::QuotaCache::default()));
+        let (claims, minter) = ClaimSession::for_test(&writer, crate::PROTOCOL_VERSION);
+        let mut wait = StartupWait::new(reader, &writer, Some(&claims), true, &health, &quota);
+        let mint = minter.mint(ClaimMintRequest::new(ClaimPurpose::SelfConnection));
+        wait.until(mint, None)
+            .await
+            .unwrap()
+            .expect("the connection stayed open")
+            .unwrap()
+            .claim
+            .expose_secret()
+            .to_owned()
+    });
+    let mint = within(replies.recv()).await.unwrap();
+    assert_eq!(mint.header.ty, FrameType::Request);
+    // Sixteen zero bytes, in the encoding of a claim.
+    let token = "A".repeat(22);
+    let reply = serde_json::to_value(ClaimMintReply::new(Claim::new(token.clone()), 0)).unwrap();
+    let reply = frame(FrameType::Response, 0, 0, mint.header.corr, &reply);
+    within(write_frame(&mut wire, &reply)).await.unwrap();
+    assert_eq!(within(start).await.unwrap(), token);
+}

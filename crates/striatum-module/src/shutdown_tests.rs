@@ -1,4 +1,4 @@
-use super::{spawn_blocking, ActiveWork, WorkName, WORK};
+use super::{spawn_blocking, ActiveWork, Shutdown, WorkName, WORK};
 
 #[tokio::test]
 async fn watchdog_tracks_running_work_until_it_ends() {
@@ -30,4 +30,23 @@ async fn watchdog_tracks_running_work_until_it_ends() {
     release_tx.send(()).unwrap();
     job.await.unwrap();
     assert_eq!(active(), (false, false));
+}
+
+/// Only a load that still runs may be left behind at exit. Any later exit must
+/// join the runtime, so that the store is closed.
+#[tokio::test]
+async fn the_load_counts_as_running_until_it_returns_or_panics() {
+    for panics in [false, true] {
+        let shutdown = Shutdown::default();
+        assert!(!shutdown.is_loading());
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let load = shutdown.spawn_load(move || {
+            let _ = released.recv();
+            assert!(!panics, "the load failed");
+        });
+        assert!(shutdown.is_loading());
+        release.send(()).unwrap();
+        assert_eq!(load.await.is_err(), panics);
+        assert!(!shutdown.is_loading());
+    }
 }

@@ -225,7 +225,16 @@ cannot be adopted or authenticated fails startup rather than falling back.
 
 Without an inherited registration channel, routing still dials the connection-file endpoint, authenticates,
 and sends the legacy `HELLO` with the launch nonce if supplied. On both paths,
-settings and store recovery still gate serving. After adoption, each extra daemon
+settings and store recovery still gate serving, but not answering: from
+`HELLO_ACK` on, routing accepts binds and answers `PING` and `health.check`
+(status `degraded`, `metrics.serving: false`) while it opens the store, waits for
+its first settings and starts its background loops. A request on a bound route is
+held for up to three seconds from its arrival across all of these steps, then
+refused with a retry time: `account_selection_unavailable` for
+`route.account_for`, `routing_not_ready` for the others. `detail.cause` says
+`state_not_loaded` while the saved state loads. A goodbye during the load ends
+the process without waiting for it. (`crates/striatum-module/src/startup_wait.rs`)
+After adoption, each extra daemon
 connection presents a fresh claim before sending route traffic. Raw quota and
 catalog consumers mint before dialing; SDK consumers authenticate first, then
 mint and present before opening or using a route.

@@ -672,6 +672,8 @@ pub(super) async fn handle_control_request_with_readiness(
                 );
             catalog["trust"] = trust;
             report.metrics = Some(json!({
+                // False while routing still starts: requests are held, not handled.
+                "serving": not_ready.is_none(),
                 "pricingReady": pricing_ready,
                 "brocaReachability": broca_metrics,
                 "fusiformCatalog": catalog,
