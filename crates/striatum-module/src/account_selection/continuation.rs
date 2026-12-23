@@ -79,6 +79,24 @@ fn standing(record: V1Recorded, request: &ContinueRequest) -> Result<Value, Refu
     Ok(answer)
 }
 
+/// Whether the credential still has a block from a refusal that its reading
+/// contradicted.
+fn has_contradicted_block(
+    classes: Option<&ClassContext>,
+    provider: &str,
+    model: &str,
+    credential: &str,
+) -> bool {
+    classes.is_some_and(|classes| {
+        classes.rechecks.iter().any(|origin| {
+            origin.provider == provider
+                && origin.model.as_deref() == Some(model)
+                && origin.credential_id.as_deref() == Some(credential)
+                && contradicted_limit(origin).is_some()
+        })
+    })
+}
+
 fn record_signed_out(
     tx: &mut crate::account_state::AccountCommand<'_>,
     ctx: &CommandContext,
@@ -498,7 +516,10 @@ pub(crate) fn continue_account_with_call(
             // A later reading with the window at most half used proves that the
             // limit was set back, by a saved reset or by itself. With a single
             // account it's this one that the run waits for.
-            let set_back = request.exhausted.limit_window != "signed_out"
+            // Where the refusal left a block that readings contradict, the block's
+            // own evidence decides (`contradicted_limit_set_back`).
+            let contradicted = has_contradicted_block(ctx.classes.as_ref(), provider, &previous.model, &current.credential_id);
+            let set_back = request.exhausted.limit_window != "signed_out" && !contradicted
                 && roster_facts.get(provider).and_then(|facts| facts.readings.get(&current.account_id)).is_some_and(|reading| {
                     striatum_core::accounts::pools::shows_reset(reported_pool.as_ref(), same_refusal_at, reading, ctx.now_ms, &policy)
                 });

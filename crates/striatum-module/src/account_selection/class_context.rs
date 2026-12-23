@@ -1543,9 +1543,13 @@ impl ClassContext {
                     .and_then(|mut ids| ids.pop())
             })
             .collect();
-        if !recovered.is_empty() {
+        let set_back = context.contradicted_limits_set_back();
+        if !recovered.is_empty() || !set_back.is_empty() {
             let fences = context.fences.clone();
             let fences = if let Some(sweep) = sweep {
+                for (provider, credential, model, at) in &set_back {
+                    sweep.clear_contradicted_route(provider, credential, model, *at);
+                }
                 for id in &recovered {
                     sweep
                         .repair(
@@ -1564,6 +1568,17 @@ impl ClassContext {
                 fences
             } else {
                 crate::account_writer::repair(store, move |tx| {
+                    for (provider, credential, model, at) in &set_back {
+                        // Only reports from before the reading: a newer
+                        // refusal keeps its block.
+                        tx.clear_account_route_fence_before(
+                            "non_quota_route",
+                            provider,
+                            credential,
+                            model,
+                            *at,
+                        )?;
+                    }
                     for id in &recovered {
                         tx.clear_fence(id, now_ms, "fresh_headroom")?;
                     }
@@ -1583,6 +1598,33 @@ impl ClassContext {
             );
         }
         Ok(context)
+    }
+
+    /// Blocks after a refusal that the last reading contradicted, and that a
+    /// later reading proves over: provider, credential, model, reading time.
+    fn contradicted_limits_set_back(&self) -> Vec<(String, String, String, i64)> {
+        self.rechecks
+            .iter()
+            .filter(|origin| origin.kind == "non_quota_route")
+            .filter_map(|origin| {
+                let credential = origin.credential_id.as_ref()?;
+                let account =
+                    crate::credential_fences::credential_account_id(&self.account_ids, credential)?;
+                let at = contradicted_limit_set_back(
+                    origin,
+                    &account,
+                    &self.quota,
+                    self.now_ms,
+                    self.config.allocator_policy_ref(&origin.provider),
+                )?;
+                Some((
+                    origin.provider.clone(),
+                    credential.clone(),
+                    origin.model.clone()?,
+                    at,
+                ))
+            })
+            .collect()
     }
 
     pub(crate) fn reserve_selection_probes(

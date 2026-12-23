@@ -525,14 +525,36 @@ pub fn shows_reset(
     {
         return false;
     }
+    most_used(pool, reading, policy).is_some_and(at_most_half)
+}
+
+/// Whether a window is so little used that it was set back since a refusal.
+pub fn at_most_half(used_percent: f64) -> bool {
+    (0.0..=50.0).contains(&used_percent)
+}
+
+/// The percent of the most used window that speaks for `pool`, or of any
+/// window without one. `None` when the reading reports no such window, or one
+/// whose number isn't a percent.
+pub fn most_used(
+    pool: Option<&PoolKey>,
+    reading: &QuotaReading,
+    policy: &AllocatorPolicy,
+) -> Option<f64> {
     let windows = match pool {
         Some(pool) => windows_matching(pool, reading, policy),
         None => reported_windows(reading, policy),
     };
-    !windows.is_empty()
-        && windows
-            .iter()
-            .all(|window| (0.0..=50.0).contains(&window.used_percent))
+    if !windows
+        .iter()
+        .all(|window| (0.0..=100.0).contains(&window.used_percent))
+    {
+        return None;
+    }
+    windows
+        .into_iter()
+        .map(|window| window.used_percent)
+        .reduce(f64::max)
 }
 
 /// Current reserve pressure that speaks for this fence's pools. Headroom in

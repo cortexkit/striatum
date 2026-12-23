@@ -254,9 +254,7 @@ impl AccountCall {
         use cortexkit_role_routing::declarations::ConsumerPriority;
         self.consumer.as_deref().is_some_and(|consumer| {
             matches!(
-                crate::routing_v1::consumers::effective(config)
-                    .defaults_for(consumer)
-                    .priority,
+                crate::routing_v1::consumers::effective(config).declared_priority(consumer),
                 Some(
                     ConsumerPriority::Interactive
                         | ConsumerPriority::Blocking

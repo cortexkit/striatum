@@ -420,7 +420,7 @@ fn dry_run_clear_route_preserves_siblings_and_latest_report_boundary() {
             let key = serde_json::json!([kind, row.block.origin_key]).to_string();
             state.tables[0].put(row.rowid, key, Some(Arc::new(Record::Block(row))));
         }
-        state.dry_run_clear_route("p", "c", "target", 10);
+        state.dry_run_clear_route("account_route", "p", "c", "target", 10);
         assert_eq!(
             state.source_record("account_route", r#"["p","c","target"]"#).is_none(),
             clears,
@@ -623,7 +623,7 @@ fn model_recovery_clears_older_native_evidence_at_the_reading_time() {
     let clear = |model, offset| {
         store
             .account_transaction(|tx| {
-                tx.clear_account_route_fence_before("p", "c", model, at + offset)
+                tx.clear_account_route_fence_before("account_route", "p", "c", model, at + offset)
             })
             .unwrap()
     };

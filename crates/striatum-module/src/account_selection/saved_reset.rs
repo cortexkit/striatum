@@ -299,17 +299,19 @@ fn login<'a>(
     let origins: Vec<_> = classes
         .indexed_origins(provider, account, &row.id, model)
         .filter(|origin| {
-            origin.quota
-                && classes.origin_applies(origin, provider, account, &row.id, model)
+            classes.origin_applies(origin, provider, account, &row.id, model)
                 && !classes.origin_recovered(origin, account)
         })
         .collect();
     // Somebody is finding out right now whether this account serves again.
     let tested = !just_refused
         && (origins.iter().any(|origin| {
-            origin.claim_owner.is_some()
-                && origin.claim_owner != classes.probe_owner
+            // A test that failed left newer evidence without a claim, and one
+            // that went well took the block away.
+            origin.quota
+                && origin.last_claimed_at.is_some()
                 && origin.next_recheck_at > classes.now_ms
+                && !(origin.claim_owner.is_some() && origin.claim_owner == classes.probe_owner)
         }) || (classes.probe_eligible(provider, model, &row.id)
             && classes.probe_reserved_until(provider, &row.id).is_some()));
     let refused = just_refused || origins.iter().any(|origin| confirms_window(origin));
@@ -340,8 +342,13 @@ fn login<'a>(
     }
 }
 
-/// Whether the provider refused the account with one of its usage windows.
+/// Whether the provider refused the account with one of its usage windows. A
+/// refusal that the last reading contradicted counts when that window stood
+/// above half: the reading lagged behind.
 fn confirms_window(origin: &striatum_store::FenceRecheck) -> bool {
+    if let Some((_, used)) = contradicted_limit(origin) {
+        return !striatum_core::accounts::pools::at_most_half(used);
+    }
     if origin.kind != "account" {
         return false;
     }

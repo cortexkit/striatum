@@ -91,6 +91,7 @@ impl World {
             self.command("fence/clear only the recovered model", move |tx| {
                 striatum_store::AccountTx::clear_account_route_fence_before(
                     tx,
+                    "account_route",
                     &p,
                     &c,
                     "model-c",

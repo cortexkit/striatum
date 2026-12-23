@@ -176,6 +176,17 @@ impl SavedResets {
         self.progress().answered(provider, number, answer, now_ms);
     }
 
+    /// The connection that carried `asked` broke.
+    #[cfg(test)]
+    pub(crate) fn lost_for_test(&self, asked: &Asked, now_ms: i64) {
+        self.answered(
+            &asked.question.provider,
+            asked.number,
+            &Answer::Lost,
+            now_ms,
+        );
+    }
+
     /// Answer a question as `insula` would.
     #[cfg(test)]
     pub(crate) fn answer_for_test(&self, asked: &Asked, reply: &Value, now_ms: i64) {
