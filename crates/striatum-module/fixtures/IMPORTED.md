@@ -904,27 +904,32 @@ Runner's manifest, copied byte for byte from a capture of its build `de0984fc2`
 titles and descriptions. It holds no account, model or usage data. SHA-256:
 `ef075309d082298ebf6daad9e64245e68a6baa73dd2a17e677cb932e58478fef`.
 
-## Saved resets: Usage Limits' question, answers and `savedResetUse` (preview)
+## Saved resets: Usage Limits' question, answers and `savedResetUse`
 
-`insula-saved-reset-v1-preview/` copies fourteen files byte for byte from the
-supplied `saved-resets-1223-samples.tar.gz`. They were written by hand from
-version 1 of the contract on 23 Dec 2026, not recorded from the module: a set
-from the real module replaces them. All ids are invented. Every copy matched
-the archive's own `SHA256SUMS`.
+`insula-saved-reset-v1/` copies `test-vectors/saved-reset-v1/` byte for byte from
+`cortexkit/insula` at commit `e98b96eeeae3054b0242d067c86f813c5199ac13`. The code
+that `ck-insula` runs writes these files, and a test there compares them. All ids
+are invented. Every copy matched the set's own `SHA256SUMS`.
 
 | Imported path | SHA-256 |
 | --- | --- |
-| `insula-saved-reset-v1-preview/README.md` | `fd9c6bb8f3876e9d60c0df66d7322b555d9ecd6c9e790d28cf63765527580587` |
-| `insula-saved-reset-v1-preview/answer-none-comes_back_soon.json` | `e65cdfa0f263b44327711e27fed4d392657cb5c5bf0676500857a217afa6de0c` |
-| `insula-saved-reset-v1-preview/answer-none-failed.json` | `de923210a03a57df9b1cfe501a811b477b60a40f1fa5c3306b4ca860744bf7fa` |
-| `insula-saved-reset-v1-preview/answer-none-recently_used.json` | `bc47a508c1fb2336cad169e6405ccc5281335a27a8b395834937c356eba78ade` |
-| `insula-saved-reset-v1-preview/answer-none-switched_off.json` | `93537ddd9ef5e1f6103b66b117b485263566f7fe947eba08a0d43d3352bcc740` |
-| `insula-saved-reset-v1-preview/answer-none-unknown-reason.json` | `97efa33dd4885c769ca83301d70d80b58d2f0a37623a77274f0652e3b231fe62` |
-| `insula-saved-reset-v1-preview/answer-used-claude.json` | `0a9909f3243be8c559c45ac05a040ae622c79ac78c638b6fe04b524d1e5639be` |
-| `insula-saved-reset-v1-preview/answer-used-codex.json` | `4d2f5bdaa7945f866f878639dbb9ec3dd8b9e362a42725f2929464df84fb7fbe` |
-| `insula-saved-reset-v1-preview/question-no-model-windows.json` | `1af3b3ced265e536049b4f3a3e18f476c6f2b876ea91b7ed55b9ee4e9ee8911c` |
-| `insula-saved-reset-v1-preview/question.json` | `fbc4b820edae2fc59baffdb01cd5c1445af0cf1e1127cbe34afcf21be4dc5a80` |
-| `insula-saved-reset-v1-preview/usage-get-use-absent.json` | `27423b55ea49a9bccf1cd6cb28a6b4a5301affc209f91b3da4f3bcb2837b5a4e` |
-| `insula-saved-reset-v1-preview/usage-get-use-before-expiry.json` | `340323f621206a376f708572b034dc550630e86179694208a16a5aae7dd26bee` |
-| `insula-saved-reset-v1-preview/usage-get-use-both.json` | `dad670504d9b921b1cc9d7cebfbcfb40bd90f1f5a8b881d81cdcfcbbfe06878f` |
-| `insula-saved-reset-v1-preview/usage-get-use-unknown-value.json` | `9d63f4a647839e9b37f012b489bb0599dbc59cc9e557ee4fa1a6b772b7574be0` |
+| `insula-saved-reset-v1/README.md` | `eb0affb787221a67ce89c99fde692c2acf1e2c3c2097e20cb5fc4b3de16fdf2a` |
+| `insula-saved-reset-v1/SHA256SUMS` | `3e14da8299dd648944d0cb4aa2a8df8a82ddf6b3e270d5055cd72c27364e9bad` |
+| `insula-saved-reset-v1/answer-none-account_has_room.json` | `0aa8ee17af4608908bc9aa3ce10abfd1b41cf788d6452436c4068b8b259f1a8a` |
+| `insula-saved-reset-v1/answer-none-comes_back_soon.json` | `5d764a2bb40a579df254326b5186e1f3b975d21a017e199981c62ca7380a7e78` |
+| `insula-saved-reset-v1/answer-none-declined.json` | `d5ffdf2a27d9c6226380087e3d801e187c141ffb7644ec4fecb6c92629bb6c09` |
+| `insula-saved-reset-v1/answer-none-failed.json` | `efcefe7325691fbe08639f2d8990549ebbbc43259f6e310fb20ebc2acca77374` |
+| `insula-saved-reset-v1/answer-none-in_doubt.json` | `1971a5b98d210f1198a6970ca74cd1b4c7f583113ffd37bb5c913f906f3e0017` |
+| `insula-saved-reset-v1/answer-none-no_fitting_reset.json` | `5bd91c689e62a74e58cb2f597e9e7f8ee7b2933b148c23174939342685902a41` |
+| `insula-saved-reset-v1/answer-none-reading_unknown.json` | `d402f8c02e44592019e36fd7b8c1418a86f5d732b5c0025ba435a5d088e4914a` |
+| `insula-saved-reset-v1/answer-none-recently_used.json` | `e737b8fa6e19264791b6b7b454b2120156d97b32031c6204bf55be6e4ae4524f` |
+| `insula-saved-reset-v1/answer-none-reset_time_unknown.json` | `cfb17e1e3c75f0b9861ac769ed259f8d3272a4ccf018732e1a8086b196cc6640` |
+| `insula-saved-reset-v1/answer-none-switched_off.json` | `6f5cf44b80df42b7db465c19af31265701a71eee4ca7261638cbcc10b2172c8f` |
+| `insula-saved-reset-v1/answer-used-claude.json` | `6cff61faad4092fde4dc703058ebf54554c835c57523e9fb0859938fc555c4dd` |
+| `insula-saved-reset-v1/answer-used-codex.json` | `69301c4867b272128cb1a2146ecfbfb314de08b52a497f4071c75860ae83cbf0` |
+| `insula-saved-reset-v1/error-forbidden.json` | `156dde648d93665129813eaa486b277d4825f0d80b6f51ae2a221c367d171281` |
+| `insula-saved-reset-v1/question-model-windows.json` | `078fa0c89263e7537042607a4bafbfa1348ad578419af4958952f80564bd88d4` |
+| `insula-saved-reset-v1/question.json` | `75eb53b008112d5f56fa0fa3b0384ff25130278af2946b78a5004dcf4240c499` |
+| `insula-saved-reset-v1/usage-get-by-hand.json` | `ad32cae3f72b9102ed5e533f5712bc9732a25dbe6ee13cda8404cf6446dbdbca` |
+| `insula-saved-reset-v1/usage-get-each-its-own.json` | `7319691fd6c540032e58b892f7b11903fba1d9729e35da5db70092f290ebd1c1` |
+| `insula-saved-reset-v1/usage-get-without-member.json` | `66e265328e58f690c5f0f6ad7e2d165fd1d1e69d4fb90bc848586c612a1ea737` |
