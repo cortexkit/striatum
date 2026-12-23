@@ -134,6 +134,21 @@ async fn an_account_that_was_refused_already_isnt_tried_again() {
     rig.no_question();
 }
 
+/// Beside an account that was refused already, the request goes to the one that
+/// nobody has tried.
+#[tokio::test]
+async fn a_request_is_let_through_past_an_account_that_was_refused() {
+    let _clock = crate::InjectedClock::set(NOW);
+    let mut rig = Rig::new(&[FIRST, SECOND]).await;
+    rig.use_up_as_read(FIRST).await;
+    rig.read(Reading::new(SECOND, NOW - 1_000, 100.0));
+    waits(&rig.ask_id("work").await);
+    let asked = rig.question();
+    rig.answer(&asked, NONE("account_has_room"));
+    given(&rig.ask_id("work").await, SECOND);
+    rig.no_question();
+}
+
 /// Such an account goes on at its limit and charges the bought credit.
 #[tokio::test]
 async fn an_account_with_open_credit_is_never_opened() {
