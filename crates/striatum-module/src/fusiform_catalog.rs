@@ -391,8 +391,33 @@ impl CatalogSnapshot {
 #[derive(Debug, PartialEq)]
 pub(crate) struct MediaChoiceFacts {
     pub(crate) name: Option<String>,
-    pub(crate) prices: serde_json::Map<String, Value>,
-    pub(crate) facts: serde_json::Map<String, Value>,
+    pub(crate) prices: JsonObject,
+    pub(crate) facts: JsonObject,
+}
+
+/// A JSON object kept as its text. A media row's prices are small nested
+/// objects, and as trees the few thousand rows took tens of megabytes; the only
+/// reader copies them into its reply. The text reads back to the same tree:
+/// keys are sorted either way and numbers round-trip exactly.
+#[derive(Debug)]
+pub(crate) struct JsonObject(Box<serde_json::value::RawValue>);
+
+impl JsonObject {
+    pub(crate) fn new(object: &serde_json::Map<String, Value>) -> Self {
+        Self(serde_json::value::to_raw_value(object).expect("a JSON object always has a text"))
+    }
+}
+
+impl PartialEq for JsonObject {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.get() == other.0.get()
+    }
+}
+
+impl Serialize for JsonObject {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.0.serialize(serializer)
+    }
 }
 
 fn model_name(entry: &Value) -> Option<String> {
@@ -422,8 +447,8 @@ impl MediaChoiceFacts {
                 .get("model.name")
                 .and_then(Value::as_str)
                 .map(str::to_owned),
-            prices,
-            facts,
+            prices: JsonObject::new(&prices),
+            facts: JsonObject::new(&facts),
         }))
     }
 }
