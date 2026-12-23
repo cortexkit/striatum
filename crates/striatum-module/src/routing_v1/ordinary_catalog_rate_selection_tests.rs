@@ -259,6 +259,96 @@ async fn gpt_live_call_model_ladders_pick_their_engine_on_the_api_key() {
     .await;
 }
 
+const GEMINI_LIVE_GOLDEN: &[u8] = include_bytes!("../../fixtures/served-payloads-a09bc6cf.json");
+const DUPLEX: &str = "gemini-live-duplex-1";
+
+/// Voice and Media's real declarations with Gemini Live Duplex as the call
+/// model and with its default. A call that names Duplex alone runs on it or
+/// not at all, although the other call engines could serve it.
+#[tokio::test]
+async fn duplex_call_model_is_the_only_engine_for_its_calls() {
+    advertised_media(async {
+        let _clock = crate::InjectedClock::set(super::samples::NOW as u64);
+        let golden = Capture::read(GEMINI_LIVE_GOLDEN);
+        let mut catalog: Value =
+            serde_json::from_slice(golden.reply("catalog.get \u{2014} curated Gemini Live Duplex 1"))
+                .unwrap();
+        let live: Value =
+            serde_json::from_slice(golden.reply("catalog.get \u{2014} curated Gemini Live 1")).unwrap();
+        catalog["models"]["google/gemini-live-1"] = live["models"]["google/gemini-live-1"].clone();
+        // The golden's GPT-Live case asks for rate facts only, so the row gets
+        // the presence and type a full read carries.
+        let standby: Value = serde_json::from_slice(
+            Capture::read(STANDBY_GOLDEN)
+                .reply("catalog.get \u{2014} GPT-Live-1.2 sourced standby rate"),
+        )
+        .unwrap();
+        let gpt_live = format!("openai/{GPT_LIVE}");
+        let mut row = standby["models"][&gpt_live].clone();
+        row["existence"] = json!("present");
+        row["model.type"] = json!("realtime");
+        catalog["models"][&gpt_live] = row;
+        let catalog = serde_json::to_vec(&catalog).unwrap();
+
+        let mut openai = key("fixture-openai-platform");
+        openai.provider_ids = vec!["openai-platform".into()];
+        openai.serves = vec!["openai".into()];
+        openai.fusiform_provider_id = Some("openai".into());
+        let mut google = key("fixture-google");
+        google.provider_ids = vec!["google".into()];
+        for (routing, media, keys, expected) in [
+            (
+                &include_bytes!("../../fixtures/colliculus-duplex-8b121c0a/routing-v1-call-model-gemini-live-duplex-1.json")[..],
+                &include_bytes!("../../fixtures/colliculus-duplex-8b121c0a/media-provider-v1-call-model-gemini-live-duplex-1.json")[..],
+                vec![openai.clone(), google.clone()],
+                Some(("google", DUPLEX)),
+            ),
+            (
+                include_bytes!("../../fixtures/colliculus-duplex-8b121c0a/routing-v1-call-model-gemini-live-duplex-1.json"),
+                include_bytes!("../../fixtures/colliculus-duplex-8b121c0a/media-provider-v1-call-model-gemini-live-duplex-1.json"),
+                vec![openai.clone()],
+                None,
+            ),
+            (
+                include_bytes!("../../fixtures/colliculus-duplex-8b121c0a/routing-v1-call-model-default.json"),
+                include_bytes!("../../fixtures/colliculus-duplex-8b121c0a/media-provider-v1-call-model-default.json"),
+                vec![openai, google],
+                Some(("openai-platform", GPT_LIVE)),
+            ),
+        ] {
+            let harness = Harness::new("duplex-call-model");
+            crate::take_operator_warnings();
+            crate::routing_v1::consumers::replace_catalog(&json!([
+                {"module_id":"colliculus","nonce_verified":true,"role_declarations":{
+                    "routing/v1": serde_json::from_slice::<Value>(routing).unwrap(),
+                    "media-provider/v1": serde_json::from_slice::<Value>(media).unwrap(),
+                }}
+            ]));
+            let warnings = crate::take_operator_warnings();
+            assert!(warnings.is_empty(), "{warnings:?}");
+            harness.set_credentials(media_credentials(keys));
+            harness.credentials().lock().unwrap().catalog_snapshot =
+                Some(decode_catalog_get(&catalog).unwrap());
+
+            let voice = harness.bind(reserved("callosum"), None).await;
+            let request = json!({"consumer":VOICE,"kind":"realtime","privacy":"remote_allowed",
+                "requirements":{}});
+            let Some((provider, model)) = expected else {
+                let (frame, refusal) = voice.call("route.select", &request).await;
+                assert_eq!(frame, subc_protocol::FrameType::Error, "{refusal}");
+                assert_eq!(refusal["code"], "no_route", "{refusal}");
+                continue;
+            };
+            let answer = select(&voice, &request).await;
+            assert_eq!(answer["engine"]["provider"], provider, "{answer}");
+            assert_eq!(answer["engine"]["model"], model, "{answer}");
+            // Calls are billed per second, which selection doesn't estimate.
+            assert!(answer.get("price").is_none(), "{answer}");
+        }
+    })
+    .await;
+}
+
 const TIME_WINDOW_GOLDEN: &[u8] = include_bytes!("../../fixtures/served-payloads-62368b98.json");
 const DEEPSEEK: &str = "deepseek/deepseek-flash";
 

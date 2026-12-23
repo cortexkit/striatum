@@ -1,0 +1,3 @@
+Generated from Voice and Media's real manifest code at branch gemini-duplex, commit 8b121c0a32c7db0f052363f05caaa925dc22d1b7 (not on main, not live).
+routing-v1-call-model-*.json: role_declarations["routing/v1"] with call_model google/gemini-live-duplex-1 and with the default (openai/gpt-live-1.2).
+media-provider-v1-*.json: role_declarations["media-provider/v1"] over an invented catalog that prices every realtime engine and nothing else. OpenAI's engines stand under the account provider openai-platform, as on live computers. The two files are equal: the call model changes only the consumer's ladder.

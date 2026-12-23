@@ -372,6 +372,17 @@ generated from its manifest code at `4fc120ee4ef56900e669da0f775d808b39456fe7`
 `colliculus.voice_front_token` under both call models through real media
 selection.
 
+## Voice and Media Gemini Live Duplex call engine
+
+`colliculus-duplex-8b121c0a/` copies the declaration bytes Voice and Media
+generated from its manifest code at `8b121c0a32c7db0f052363f05caaa925dc22d1b7`
+(`gemini-duplex` branch), byte for byte, with its `PROVENANCE.txt` and
+`SHA256SUMS` (sha256
+`d42df2c7d8cfda319f806171c75437ccada1a97e0f2de599baae196c8f0e124b`).
+`duplex_call_model_is_the_only_engine_for_its_calls` places
+`colliculus.voice_front_token` under both call models through real media
+selection, and removes the Google key.
+
 ## Fusiform media wave 1
 
 `fusiform-media-wave1/` copies the four supplied `catalog.get` replies and
