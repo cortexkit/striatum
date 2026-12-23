@@ -1653,8 +1653,8 @@ struct RoutingConfigFile {
     #[serde(default = "default_pin_origin_callers")]
     #[schemars(title = "Callers allowed to mark user choices")]
     pin_origin_callers: Vec<String>,
-    /// Names of operator-facing agents allowed to use reserved subscription quota, ignoring case.
-    #[serde(default)]
+    /// Names of operator-facing agents allowed to use reserved subscription quota, ignoring case. A list here replaces the built-in names; an empty list means no agent.
+    #[serde(default = "default_head_agents")]
     #[schemars(title = "Agents allowed to use reserved quota")]
     head_agents: Vec<String>,
     /// Tasks whose pinned runs may spend a provider's bought API credit, by provider ID.
@@ -1692,6 +1692,20 @@ fn default_pin_origin_callers() -> Vec<String> {
     vec!["reserved:prefrontal".to_owned()]
 }
 
+/// The agents a person talks to directly. Without them, a computer with no
+/// settings would hold the person's own chats back like background work as soon
+/// as a plan keeps quota free. The converter writes the same names, and they are
+/// data because some are also the names of runners, which code never states.
+fn default_head_agents() -> Vec<String> {
+    static NAMES: OnceLock<Vec<String>> = OnceLock::new();
+    NAMES
+        .get_or_init(|| {
+            serde_json::from_value(crate::config_convert::defaults()["head_agents"].take())
+                .expect("the built-in head agents are a list of names")
+        })
+        .clone()
+}
+
 impl Default for RoutingConfigFile {
     fn default() -> Self {
         Self {
@@ -1703,7 +1717,7 @@ impl Default for RoutingConfigFile {
             consumers: Default::default(),
             runners: Default::default(),
             pin_origin_callers: default_pin_origin_callers(),
-            head_agents: Default::default(),
+            head_agents: default_head_agents(),
             purchased_credit_for: Default::default(),
             quota_model_pools: Default::default(),
             catalog: Default::default(),

@@ -417,7 +417,7 @@ How quickly the reasoning quality target rises as a request asks for more. The t
 
 ### `/head_agents`
 
-Names of the agents you talk to directly that may use reserved subscription quota. Case is ignored. Default: empty.
+Names of the agents you talk to directly that may use reserved subscription quota. Case is ignored. A list here replaces the default, and an empty list means no agent. Default: `alfonso`, `head`, `opencode`, `pi` and `claude-code`.
 
 ### `/min_best_effort_adequacy`
 

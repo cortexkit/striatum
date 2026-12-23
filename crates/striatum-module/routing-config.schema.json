@@ -2193,8 +2193,14 @@
       "x-ck-level": "expert"
     },
     "head_agents": {
-      "default": [],
-      "description": "Names of operator-facing agents allowed to use reserved subscription quota, ignoring case.",
+      "default": [
+        "alfonso",
+        "head",
+        "opencode",
+        "pi",
+        "claude-code"
+      ],
+      "description": "Names of operator-facing agents allowed to use reserved subscription quota, ignoring case. A list here replaces the built-in names; an empty list means no agent.",
       "items": {
         "description": "Name of one agent allowed to use reserved quota.",
         "type": "string",

@@ -184,7 +184,10 @@ async fn absent_settings_enrolls_verified_runners_with_safe_billing_and_quality_
     assert!(config.operator_policy().exclude.is_empty());
     assert!(config.operator_policy().subscription.is_empty());
     assert!(config.account_flags().enabled);
-    assert!(!config.is_head_agent("head"));
+    for head in ["alfonso", "head", "opencode", "pi", "claude-code", "Head"] {
+        assert!(config.is_head_agent(head), "{head}");
+    }
+    assert!(!config.is_head_agent("prefrontal.mason"));
     let allocator = config.allocator_policy("anthropic-platform");
     assert_eq!(
         allocator.strategy,

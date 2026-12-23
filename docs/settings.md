@@ -108,7 +108,7 @@ Set how quickly the reasoning quality target rises as a request asks for more. U
 
 ## head_agents
 
-Names of operator-facing agents allowed to use reserved subscription quota. Case is ignored.
+Names of operator-facing agents allowed to use reserved subscription quota. Case is ignored. Without this setting they are `alfonso`, `head`, `opencode`, `pi` and `claude-code`. A list here replaces those names, and an empty list means no agent.
 
 ## min_best_effort_adequacy
 
