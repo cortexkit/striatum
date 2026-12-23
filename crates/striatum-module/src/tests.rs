@@ -36,7 +36,7 @@ impl Rig {
     }
 
     fn open_store(&self) -> SqliteRouteStateStore {
-        let descriptor = dev_descriptor(
+        let descriptor = striatum_store::dev_descriptor(
             DEFAULT_MODULE_ID,
             self.dir.join("store.db").to_string_lossy().into_owned(),
         );
@@ -111,7 +111,7 @@ fn install_openai_panel_facts(store: &SqliteRouteStateStore) {
 /// Copy the catalog input used by historical recordings into a current-schema test store.
 pub(super) fn install_archived_catalog_fixture(store: &SqliteRouteStateStore) {
     let archive = Rig::new("archived-catalog-fixture");
-    let descriptor = dev_descriptor(
+    let descriptor = striatum_store::dev_descriptor(
         DEFAULT_MODULE_ID,
         archive.dir.join("store.db").to_string_lossy().into_owned(),
     );

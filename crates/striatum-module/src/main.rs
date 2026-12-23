@@ -167,7 +167,7 @@ use striatum_core::{
     resolve_launch_requirements, routing_config::DEFAULT_ROUTING_CONFIG,
     RequestedModelRequirements, SelectModelRouteInput,
 };
-use striatum_store::{dev_descriptor, DecisionListFilter, SqliteRouteStateStore};
+use striatum_store::{DecisionListFilter, SqliteRouteStateStore};
 use subc_client_rs::config::{CONFIG_GATE_CAPABILITY, CONFIG_REVIEW_OP};
 use subc_protocol::manifest::Concurrency;
 use subc_protocol::{
@@ -268,27 +268,24 @@ mod test_thread_state;
 #[cfg(test)]
 use test_thread_state::TestThreadState;
 
-/// Resolve the storage descriptor, preferring the daemon-delivered one from
-/// `HELLO_ACK.storage` and falling back to a local dev descriptor when storage is
-/// not centrally configured. The ONLY descriptor-acquisition site: the
-/// dev↔delivered choice lives here alone.
-fn resolve_storage_descriptor(
-    ack_storage: &Option<serde_json::Value>,
-    module_id: &str,
+/// The database the CortexKit service named in `HELLO_ACK.storage`.
+///
+/// Without one routing stops. Any path it chose itself could be empty, or belong
+/// to another user or service, and every block and usage record would be missing
+/// without a word.
+fn storage_descriptor(
+    ack_storage: Option<serde_json::Value>,
 ) -> Result<StorageDescriptor, ModuleError> {
-    if let Some(value) = ack_storage {
-        return serde_json::from_value(value.clone()).map_err(ModuleError::Json);
-    }
-    // No managed storage configured by the daemon → dev fallback: a per-module
-    // sqlite db under the OS temp dir, so a standalone/dev run still has a store.
-    let path = std::env::temp_dir()
-        .join("cortexkit")
-        .join(module_id)
-        .join("store.db")
-        .to_string_lossy()
-        .into_owned();
-    Ok(dev_descriptor(module_id, path))
+    let storage = ack_storage.ok_or_else(|| {
+        ModuleError::Message(
+            "the CortexKit service named no place for routing's database; add \
+             \"storage\": {\"backend\": \"sqlite\"} to its settings file subc.jsonc"
+                .into(),
+        )
+    })?;
+    serde_json::from_value(storage).map_err(ModuleError::Json)
 }
+
 fn main() -> std::process::ExitCode {
     // `ck` decides whether `ck striatum ...` is a command domain by running
     // `ck-striatum --ck-domain` once: one headline line and exit 0. Answer
@@ -459,10 +456,9 @@ where
         logging::startup_phase("file settings loaded");
     }
 
-    // Open the route-state store from the daemon-delivered descriptor (or the dev
-    // fallback). Opening acquires the single-writer lease and runs migrations (the
-    // 33-fact seed, once). The store backs route.select's facts + runtime snapshot.
-    let descriptor = resolve_storage_descriptor(&ack.storage, &config.module_id)?;
+    // Opening acquires the single-writer lease and runs migrations. The store
+    // backs route.select's facts and runtime snapshot.
+    let descriptor = storage_descriptor(ack.storage.clone())?;
     let store = &*store.insert(engram_catalog::open_route_state_store(&descriptor)?);
     logging::startup_phase("route state store and backup catalog opened");
     // HELLO negotiates the storage descriptor supplied by HELLO_ACK, so it

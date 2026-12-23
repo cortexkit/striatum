@@ -7,7 +7,7 @@ use crate::{
     account_quota, config_convert, config_overrides, print_manifest, print_manifest_bare,
     quota_consumer::QuotaConsumer, registration_session,
     route_transport::run_route_handler_off_async_workers, routing_cli, routing_clock::now_ms, run,
-    shutdown, startup_settings::ModuleConfig, ModuleError, SharedStore, DEFAULT_MODULE_ID,
+    shutdown, startup_settings::ModuleConfig, ModuleError, SharedStore,
 };
 
 pub(super) async fn async_main(

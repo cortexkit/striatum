@@ -24,7 +24,7 @@ impl Fixture {
 
     fn from_catalog(rows: Value, listing: Vec<ListedCredential>, seed_scores: bool) -> Self {
         let scratch = ScratchDir::new("ladder-choices");
-        let store = SqliteRouteStateStore::open(&dev_descriptor(
+        let store = SqliteRouteStateStore::open(&striatum_store::dev_descriptor(
             "ladder-choices",
             scratch.path().join("store.db").to_string_lossy(),
         ))

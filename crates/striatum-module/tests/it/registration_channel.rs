@@ -124,17 +124,25 @@ impl Rig {
     }
 
     async fn ack(&self, peer: &mut (impl AsyncWrite + Unpin), hello: &Frame) {
+        let storage = striatum_store::dev_descriptor(
+            "striatum",
+            self.scratch.path().join("store.db").to_str().unwrap(),
+        );
+        self.ack_storage(peer, hello, Some(serde_json::to_value(storage).unwrap()))
+            .await;
+    }
+
+    async fn ack_storage(
+        &self,
+        peer: &mut (impl AsyncWrite + Unpin),
+        hello: &Frame,
+        storage: Option<Value>,
+    ) {
         let ack = ModuleHelloAckBody {
             negotiated_ver: hello.header.ver,
             subc_ops: vec![],
             subc_capabilities: vec![],
-            storage: Some(
-                serde_json::to_value(striatum_store::dev_descriptor(
-                    "striatum",
-                    self.scratch.path().join("store.db").to_str().unwrap(),
-                ))
-                .unwrap(),
-            ),
+            storage,
             machine_id: None,
             resume_token: None,
         };
@@ -260,6 +268,44 @@ async fn broken_channel_fails_instead_of_dialing_tcp() {
         stderr.contains(&format!("adopt registration channel: {reason}")),
         "{stderr}"
     );
+}
+
+#[tokio::test]
+async fn stops_when_the_service_names_no_database() {
+    let rig = Rig::new().await;
+    let (mut child, mut socket) = rig.launch().await;
+    let output = timeout(DEADLINE, async {
+        auth(&mut socket).await;
+        let hello = recv(&mut socket).await;
+        rig.ack_storage(&mut socket, &hello, None).await;
+        child.wait_with_output().await.unwrap()
+    })
+    .await
+    .expect("routing kept running without a database");
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("the CortexKit service named no place for routing's database"),
+        "{stderr}"
+    );
+    // The child's home, temp and data folders are all below the scratch folder.
+    assert_eq!(
+        find_stores(rig.scratch.path()),
+        Vec::<std::path::PathBuf>::new()
+    );
+}
+
+fn find_stores(folder: &Path) -> Vec<std::path::PathBuf> {
+    let mut found = Vec::new();
+    for entry in std::fs::read_dir(folder).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            found.extend(find_stores(&path));
+        } else if path.extension().is_some_and(|extension| extension == "db") {
+            found.push(path);
+        }
+    }
+    found
 }
 
 #[tokio::test]

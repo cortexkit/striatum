@@ -326,7 +326,7 @@ async fn real_subc_core_supervises_routing_module_and_routes_select() {
     // The two selections above ALREADY prove the store served its seeded facts (an
     // unopened/empty store would fail route.select with no_available_model). This
     // asserts the db was physically created at the daemon-DELIVERED path (from the
-    // subc.jsonc storage section, via HELLO_ACK.storage), not the dev fallback:
+    // subc.jsonc storage section, via HELLO_ACK.storage):
     // the first end-to-end proof of the storage contract through a real consumer.
     let store_db = daemon.expected_store_db(MODULE_ID);
     eprintln!(
