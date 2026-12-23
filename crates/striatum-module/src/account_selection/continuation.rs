@@ -672,7 +672,7 @@ pub(crate) fn continue_account_with_call(
             // Class/service-tier restrictions were prepared using the previous decision.
             // Bind the offered account only after creating its model decision, so the
             // previous decision keeps the credential and account that actually served it.
-            let mut serve = |params: &mut AccountForParams, opened: saved_reset::Opened| {
+            let serve = |tx: &mut crate::account_state::AccountCommand<'_>, params: &mut AccountForParams, opened: saved_reset::Opened| {
                 params.opened = opened;
                 let select_id = params.model_decision_id.take();
                 let result = serve_with_details(
@@ -682,7 +682,7 @@ pub(crate) fn continue_account_with_call(
                 params.model_decision_id = select_id;
                 admission::budget_checked(result, params, &scoped, &fingerprint(params))
             };
-            let mut result = serve(params, Default::default())?;
+            let mut result = serve(tx, params, Default::default())?;
             // A roster that this run's own refusal emptied has another code.
             let used_up = |reply: &OpReply| reply.code().is_some_and(|code| saved_reset::concerns(code)
                 || (all_held && matches!(code, "auth_required" | "account_selection_unavailable")));
@@ -716,7 +716,7 @@ pub(crate) fn continue_account_with_call(
                             return Ok(ContinueAnswer::Hold(hold));
                         }
                         saved_reset::Next::Retry(opened) => {
-                            let again = serve(params, opened)?;
+                            let again = serve(tx, params, opened)?;
                             if !used_up(&again) {
                                 result = again;
                                 break;
