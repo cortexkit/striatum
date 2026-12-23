@@ -15,8 +15,9 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  # The lowest CortexKit service that this release works with. On a new computer,
-  # what a phone or a paired app may ask of routing counts only from 0.25.19 on.
+  # The lowest version of the CortexKit service that this release works with. On
+  # a new computer, older versions refuse every request that a phone or a paired
+  # app sends to routing.
   STRIATUM_REQUIRES_CORE: '0.25.19'
 
 jobs:

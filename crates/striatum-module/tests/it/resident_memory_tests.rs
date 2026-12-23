@@ -227,12 +227,15 @@ async fn empty_store_resident_memory() {
     let config = scratch.join("conf/cortexkit/striatum.jsonc");
     std::fs::create_dir_all(config.parent().unwrap()).unwrap();
     std::fs::write(&config, r#"{"catalog":{"poll_ms":2000}}"#).unwrap();
-    let binary = std::env::var_os("STRIATUM_MEASURED_BINARY")
-        .unwrap_or_else(|| env!("CARGO_BIN_EXE_ck-striatum").into());
-    let mut command = cortexkit_test_support::fenced_command(
-        &cortexkit_test_support::stage_test_binary(std::path::Path::new(&binary)),
-        scratch.path(),
+    let binary = std::env::var_os("STRIATUM_MEASURED_BINARY").map_or_else(
+        || {
+            cortexkit_test_support::stage_test_binary(std::path::Path::new(env!(
+                "CARGO_BIN_EXE_ck-striatum"
+            )))
+        },
+        |other| cortexkit_test_support::stage_test_binary(std::path::Path::new(&other)),
     );
+    let mut command = cortexkit_test_support::fenced_command(&binary, scratch.path());
     command
         .env("XDG_CONFIG_HOME", scratch.join("conf"))
         .env_remove("SUBC_MODULE_ID");

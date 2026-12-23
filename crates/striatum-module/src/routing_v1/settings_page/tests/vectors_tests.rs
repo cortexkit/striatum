@@ -418,7 +418,7 @@ async fn settings_page_frames_match_the_desktop_samples() {
         ],
     );
     record_set(
-        "route-settings-page-v1.1",
+        "route-settings-page-v1.2",
         [
             ("config-schema.json", paid_keys_schema()),
             ("page.json", built_in_samples().await),
