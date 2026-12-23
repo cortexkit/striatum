@@ -60,6 +60,7 @@ pub(super) mod continuation_tests;
 mod first_release_pending_tests;
 #[path = "media_conformance.rs"]
 mod media_conformance;
+mod new_customer_tests;
 mod pinned_platform_key_tests;
 mod project_runner_tests;
 mod quota_binding_tests;

@@ -1,0 +1,99 @@
+ChatGPT sign-in
+  worker, difficulty 10  opencode/big-pickle | the lowest-cost route that meets the requirements.
+  worker, difficulty 50  opencode/big-pickle | the lowest-cost route that meets the requirements.
+  worker, difficulty 70  openai/gpt-6-luna | the lowest-cost route that meets the requirements.
+  worker, difficulty 90  openai/gpt-6.1-sol | the lowest-cost route that meets the requirements.
+  lookup                 opencode/big-pickle | the lowest-cost route that meets the requirements.
+  chat summary           opencode/big-pickle | the lowest-cost route that meets the requirements.
+  night work             opencode/big-pickle | the lowest-cost route that meets the requirements.
+  panel's writer         openai/gpt-6.1-sol | the lowest-cost route that meets the requirements.
+  one-shot call          opencode/big-pickle | the lowest-cost route that meets the requirements.
+  audit panel            1 seats: openai/gpt-6-astra | diversity_unmeetable
+Claude sign-in
+  worker, difficulty 10  opencode/big-pickle | the lowest-cost route that meets the requirements.
+  worker, difficulty 50  opencode/big-pickle | the lowest-cost route that meets the requirements.
+  worker, difficulty 70  opencode/big-pickle | the lowest-cost route that meets the requirements.
+  worker, difficulty 90  anthropic/claude-sonnet-5-5 | the lowest-cost route that meets the requirements.
+  lookup                 opencode/big-pickle | the lowest-cost route that meets the requirements.
+  chat summary           opencode/big-pickle | the lowest-cost route that meets the requirements.
+  night work             opencode/big-pickle | the lowest-cost route that meets the requirements.
+  panel's writer         anthropic/claude-sonnet-5-5 | the lowest-cost route that meets the requirements.
+  one-shot call          opencode/big-pickle | the lowest-cost route that meets the requirements.
+  audit panel            1 seats: anthropic/claude-opus-5-5 | diversity_unmeetable
+Google Antigravity sign-in
+  worker, difficulty 10  opencode/big-pickle | the lowest-cost route that meets the requirements.
+  worker, difficulty 50  google/antigravity-claude-sonnet-5-5:low | the lowest-cost route that meets the requirements.
+  worker, difficulty 70  google/antigravity-claude-opus-5-5:low | the lowest-cost route that meets the requirements.
+  worker, difficulty 90  google/antigravity-claude-opus-5-5:low | the lowest-cost route that meets the requirements.
+  lookup                 opencode/big-pickle | the lowest-cost route that meets the requirements.
+  chat summary           google/antigravity-claude-sonnet-5-5:low | the lowest-cost route that meets the requirements.
+  night work             google/antigravity-claude-sonnet-5-5:low | the lowest-cost route that meets the requirements.
+  panel's writer         google/antigravity-claude-opus-5-5:low | the lowest-cost route that meets the requirements.
+  one-shot call          opencode/big-pickle | the lowest-cost route that meets the requirements.
+  audit panel            1 seats: google/antigravity-claude-opus-5-5:low | floor_unmeetable
+xAI sign-in
+  worker, difficulty 10  opencode/big-pickle | the lowest-cost route that meets the requirements.
+  worker, difficulty 50  opencode/big-pickle | the lowest-cost route that meets the requirements.
+  worker, difficulty 70  opencode/big-pickle | the lowest-cost route that meets the requirements.
+  worker, difficulty 90  xai/grok-build-0.1 | the lowest-cost route that meets the requirements.
+  lookup                 opencode/big-pickle | the lowest-cost route that meets the requirements.
+  chat summary           opencode/big-pickle | the lowest-cost route that meets the requirements.
+  night work             opencode/big-pickle | the lowest-cost route that meets the requirements.
+  panel's writer         xai/grok-build-0.1 | the lowest-cost route that meets the requirements.
+  one-shot call          opencode/big-pickle | the lowest-cost route that meets the requirements.
+  audit panel            1 seats: xai/grok-4.7 | diversity_unmeetable
+Kimi plan key
+  worker, difficulty 10  opencode/big-pickle | the lowest-cost route that meets the requirements.
+  worker, difficulty 50  opencode/big-pickle | the lowest-cost route that meets the requirements.
+  worker, difficulty 70  opencode/big-pickle | the lowest-cost route that meets the requirements.
+  worker, difficulty 90  kimi-code-plan-global/k3 | the lowest-cost route that meets the requirements.
+  lookup                 opencode/big-pickle | the lowest-cost route that meets the requirements.
+  chat summary           opencode/big-pickle | the lowest-cost route that meets the requirements.
+  night work             opencode/big-pickle | the lowest-cost route that meets the requirements.
+  panel's writer         kimi-code-plan-global/k3 | the lowest-cost route that meets the requirements.
+  one-shot call          opencode/big-pickle | the lowest-cost route that meets the requirements.
+  audit panel            1 seats: kimi-code-plan-global/k3.1-pro | diversity_unmeetable
+OpenCode Go key
+  worker, difficulty 10  opencode/big-pickle | the lowest-cost route that meets the requirements.
+  worker, difficulty 50  opencode/big-pickle | the lowest-cost route that meets the requirements.
+  worker, difficulty 70  opencode/big-pickle | the lowest-cost route that meets the requirements.
+  worker, difficulty 90  opencode/big-pickle | the lowest-cost route that meets the requirements.
+  lookup                 opencode/big-pickle | the lowest-cost route that meets the requirements.
+  chat summary           opencode/big-pickle | the lowest-cost route that meets the requirements.
+  night work             opencode/big-pickle | the lowest-cost route that meets the requirements.
+  panel's writer         opencode/big-pickle | the lowest-cost route that meets the requirements.
+  one-shot call          opencode/big-pickle | the lowest-cost route that meets the requirements.
+  audit panel            1 seats: opencode-go/deepseek-v4.1-flash | diversity_unmeetable
+Ollama Cloud key
+  worker, difficulty 10  opencode/big-pickle | the lowest-cost route that meets the requirements.
+  worker, difficulty 50  opencode/big-pickle | the lowest-cost route that meets the requirements.
+  worker, difficulty 70  opencode/big-pickle | the lowest-cost route that meets the requirements.
+  worker, difficulty 90  ollama-cloud/glm-5.2 | the lowest-cost route that meets the requirements.
+  lookup                 opencode/big-pickle | the lowest-cost route that meets the requirements.
+  chat summary           opencode/big-pickle | the lowest-cost route that meets the requirements.
+  night work             opencode/big-pickle | the lowest-cost route that meets the requirements.
+  panel's writer         ollama-cloud/glm-5.2 | the lowest-cost route that meets the requirements.
+  one-shot call          opencode/big-pickle | the lowest-cost route that meets the requirements.
+  audit panel            1 seats: ollama-cloud/glm-5.2 | diversity_unmeetable
+OpenAI pay-per-use key
+  worker, difficulty 10  opencode/big-pickle | the lowest-cost route that meets the requirements.
+  worker, difficulty 50  opencode/big-pickle | the lowest-cost route that meets the requirements.
+  worker, difficulty 70  opencode/big-pickle | the lowest-cost route that meets the requirements.
+  worker, difficulty 90  opencode/big-pickle | the lowest-cost route that meets the requirements.
+  lookup                 opencode/big-pickle | the lowest-cost route that meets the requirements.
+  chat summary           opencode/big-pickle | the lowest-cost route that meets the requirements.
+  night work             opencode/big-pickle | the lowest-cost route that meets the requirements.
+  panel's writer         opencode/big-pickle | the lowest-cost route that meets the requirements.
+  one-shot call          opencode/big-pickle | the lowest-cost route that meets the requirements.
+  audit panel            1 seats: opencode/big-pickle | diversity_unmeetable
+no credential
+  worker, difficulty 10  opencode/big-pickle | the lowest-cost route that meets the requirements.
+  worker, difficulty 50  opencode/big-pickle | the lowest-cost route that meets the requirements.
+  worker, difficulty 70  opencode/big-pickle | the lowest-cost route that meets the requirements.
+  worker, difficulty 90  opencode/big-pickle | the lowest-cost route that meets the requirements.
+  lookup                 opencode/big-pickle | the lowest-cost route that meets the requirements.
+  chat summary           opencode/big-pickle | the lowest-cost route that meets the requirements.
+  night work             opencode/big-pickle | the lowest-cost route that meets the requirements.
+  panel's writer         opencode/big-pickle | the lowest-cost route that meets the requirements.
+  one-shot call          opencode/big-pickle | the lowest-cost route that meets the requirements.
+  audit panel            1 seats: opencode/big-pickle | diversity_unmeetable
