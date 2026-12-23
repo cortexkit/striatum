@@ -345,7 +345,20 @@ impl Sweep {
         self.change(|blocks| blocks.dry_run_clear_routes(provider, credential, at));
     }
     pub(super) fn clear_route(&self, provider: &str, credential: &str, model: &str, at: i64) {
-        self.change(|blocks| blocks.dry_run_clear_route(provider, credential, model, at));
+        self.change(|blocks| {
+            blocks.dry_run_clear_route("account_route", provider, credential, model, at)
+        });
+    }
+    pub(super) fn clear_contradicted_route(
+        &self,
+        provider: &str,
+        credential: &str,
+        model: &str,
+        at: i64,
+    ) {
+        self.change(|blocks| {
+            blocks.dry_run_clear_route("non_quota_route", provider, credential, model, at)
+        });
     }
     pub(super) fn reconcile_route(&self, fence: &striatum_store::AccountRouteFence, until: i64) {
         self.change(|blocks| blocks.dry_run_reconcile_route(fence, until));

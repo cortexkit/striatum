@@ -618,19 +618,12 @@ async fn what_if_reports_the_same_estimated_task_dollars_as_live_selection() {
 async fn scoring_anchor_follows_the_effective_mode_for_decisions_and_previews() {
     for (settings, anchor) in [
         (json!({}), 5),
-        (
-            json!({"providers":{"example-subscription":{"banked_resets":"capacity"}}}),
-            5,
-        ),
         (json!({"overqualification":{"mode":"cost_scaled"}}), 7),
     ] {
         let (harness, consumer) = configured().await;
         harness.edit_config(|config| {
             if let Some(overqualification) = settings.get("overqualification") {
                 config["overqualification"] = overqualification.clone();
-            }
-            if settings.get("providers").is_some() {
-                config["providers"]["example-subscription"]["banked_resets"] = json!("capacity");
             }
         });
         for (request, id_field) in [(
@@ -772,8 +765,7 @@ async fn what_if_rejects_invalid_params_before_snapshotting() {
         json!({"pricing_patch":{"unknown":true}}),
         json!({"pricing_patch":{"overqualification":"other"}}),
         json!({"pricing_patch":{"overqualification":{"mode":"cost_scaled"}}}),
-        json!({"pricing_patch":{"banked_resets":{"openai":"other"}}}),
-        json!({"pricing_patch":{"banked_resets":{"bad/provider":"capacity"}}}),
+        json!({"pricing_patch":{"banked_resets":{"openai":"capacity"}}}),
         json!({"pacing":"max"}),
         json!({"pacing":"expiry"}),
         json!({"quota_override":[]}),

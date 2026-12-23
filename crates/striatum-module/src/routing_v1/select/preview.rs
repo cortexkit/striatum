@@ -34,8 +34,8 @@ pub(in crate::routing_v1) struct TaskQuery<'a> {
 }
 
 /// One candidate set scored for any demand.
-struct Scoring {
-    routes: RoutePreview<'static>,
+pub(super) struct Scoring {
+    pub(super) routes: RoutePreview<'static>,
     shortlist: ProfileShortlist,
     keep_free_exempt: bool,
     /// Rejections that decide a refusal's code. The others only explain it.
@@ -217,8 +217,21 @@ impl Scoring {
         explicit_variant: Option<&str>,
         recovery_key: Option<&str>,
     ) -> Self {
-        let (mut input, keep_free_exempt) =
+        let (input, keep_free_exempt) =
             selection.scoring_input(available, pinned, explicit_variant, recovery_key);
+        Self {
+            keep_free_exempt,
+            ..Self::of_input(selection, input, pinned, explicit_variant, recovery_key)
+        }
+    }
+
+    pub(super) fn of_input(
+        selection: &Selection<'_>,
+        mut input: striatum_core::SelectModelRouteInput<'static>,
+        pinned: bool,
+        explicit_variant: Option<&str>,
+        recovery_key: Option<&str>,
+    ) -> Self {
         let variants =
             selection.catalog_scoring(&mut input, pinned, recovery_key, explicit_variant, false);
         let rejections = selection
@@ -242,14 +255,14 @@ impl Scoring {
                 .collect(),
             routes,
             shortlist,
-            keep_free_exempt,
+            keep_free_exempt: false,
             profiles: Default::default(),
             recoveries: Default::default(),
         }
     }
 
     /// The profiles for the selection's current iq.
-    fn profiles(&self, selection: &Selection<'_>) -> ProfileSet {
+    pub(super) fn profiles(&self, selection: &Selection<'_>) -> ProfileSet {
         *self
             .profiles
             .borrow_mut()

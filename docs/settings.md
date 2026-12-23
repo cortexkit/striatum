@@ -44,7 +44,7 @@ Wait this long before retrying an account whose reset time is unknown. Use secon
 
 ## accounts.weekly_reserve_percent
 
-Share of each weekly quota that no request may use, from 0 to 100 percent. Default: `1`. Set to `0` to use all quota that the provider still reports as available.
+Share of each weekly quota that no request may use, from 0 to 100 percent. Default: `1`. Set to `0` to use all quota that the provider still reports as available. Where saved resets are used when work would stop, work may use up the default share before it stops. A share that you set here always stays, even if you set `1`.
 
 ## catalog
 

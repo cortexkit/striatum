@@ -28,7 +28,7 @@ use super::{
     Caller, Deps,
 };
 use crate::account_refusal_log::{because, checking};
-use crate::account_selection::{self, OpReply};
+use crate::account_selection::{self, saved_reset, OpReply};
 use crate::{account_quota, config_overrides};
 
 /// A store or serialization failure inside `route.account_for`. The contract
@@ -534,7 +534,9 @@ fn account_for_inner(
     // Every refusal from here on was decided without the admission record: an
     // identical request may have committed this admission id since the check
     // above. Look again before refusing, and answer as that admission did.
-    let attempt = || -> Result<Option<Value>, Refusal> {
+    let attempt = |opened: saved_reset::Opened,
+                   examine: Option<&mut saved_reset::Next>|
+     -> Result<Option<Value>, Refusal> {
         let request = request.clone();
         let principal = principal.clone();
         let body_json = body_json.clone();
@@ -542,6 +544,7 @@ fn account_for_inner(
         let mut bound_tier = None;
         let mut consumer = None;
         let mut engine_decision = false;
+        let mut model_pinned = false;
         if let Some(decision_id) = &request.decision_id {
             checking("decision_binding");
             // Honoured only from the runner the decision named, for the model it
@@ -594,16 +597,19 @@ fn account_for_inner(
                     }),
                 ));
             }
-            if let Some(input) = deps
+            if let Some(decision) = deps
                 .store
                 .get_decision_by_id(decision_id)
                 .map_err(store_unavailable)?
             {
                 let input: Value =
-                    serde_json::from_str(&input.requirements_json).map_err(store_unavailable)?;
+                    serde_json::from_str(&decision.requirements_json).map_err(store_unavailable)?;
                 if input["login_not_required"] == true {
                     return Err(login_not_required());
                 }
+                // Only where a refusal is examined, not for every request.
+                model_pinned = examine.is_some()
+                    && saved_reset::model_was_pinned(decision.explanation_json.as_deref());
                 if let Some(cap) = input["hold_wait_max_s"].as_u64() {
                     hold_wait_max_s = hold_wait_max_s.min(cap);
                 }
@@ -630,6 +636,8 @@ fn account_for_inner(
         parsed.scope_fork_parent(|id| authority.admission_key(id));
         parsed.call = Some(call.clone());
         parsed.budget = budget.clone().filter(|_| !media_caller);
+        parsed.opened = opened;
+        parsed.model_pinned = model_pinned;
         let flags = config_overrides::live_config(deps.routing_config_path).account_flags();
         let policy = config_overrides::live_config(deps.routing_config_path)
             .allocator_policy(&request.provider);
@@ -678,6 +686,10 @@ fn account_for_inner(
                 .for_engine(&request.provider, &request.model)
                 .map_err(store_unavailable)?;
         }
+        if let Some(next) = examine {
+            *next = saved_reset::after_refusal(parsed, &ctx);
+            return Ok(None);
+        }
         let record = AdmissionRecord {
             #[cfg(test)]
             answer_mutation: FINISH_ANSWERS.lock().unwrap().remove(&request.admission_id),
@@ -701,10 +713,27 @@ fn account_for_inner(
             error => Err(op_refusal(error)),
         }
     };
-    let response = match attempt() {
-        Ok(None) => attempt(),
+    let admit = |opened: saved_reset::Opened| match attempt(opened.clone(), None) {
+        Ok(None) => attempt(opened, None),
         response => response,
     };
+    let response = saved_reset::instead_of(
+        admit(saved_reset::Opened::default()),
+        |refusal: &Refusal| {
+            saved_reset::concerns(refusal.code.as_str())
+                && !budget.as_ref().is_some_and(|budget| budget.rolled_back())
+        },
+        saved_resets_can_help,
+        |opened| {
+            let mut next = saved_reset::Next::Refuse;
+            match attempt(opened, Some(&mut next)) {
+                Ok(_) => next,
+                Err(_) => saved_reset::Next::Refuse,
+            }
+        },
+        admit,
+        |retry_at_ms| op_refusal(saved_reset::wait_reply(retry_at_ms, now_ms() as i64)),
+    );
     let refusal = match response {
         Ok(Some(answer)) => return Ok(answer),
         Ok(None) => Refusal::with(RefusalCode::AccountSelectionUnavailable,
@@ -723,6 +752,14 @@ fn account_for_inner(
         Some(first) => replay_admission(first, &body_json, &request, &authority, deps),
         None => Err(refusal),
     }
+}
+
+fn saved_resets_can_help() -> bool {
+    crate::ACCOUNT_QUOTA.get().is_some_and(|accounts| {
+        accounts
+            .lock()
+            .is_ok_and(|accounts| accounts.saved_resets.can_help())
+    })
 }
 
 /// Admission's refusal when there is no model catalog routing may use yet. It
@@ -1236,12 +1273,22 @@ fn account_refusal(code: &str, message: String, detail: Option<&Value>) -> Refus
         }
         // The allocator's own instant, unconverted: a time derived from
         // `retry_after_s` would round it to seconds from a later clock read.
-        "concurrency_full" => Refusal::no_route(
-            NoRouteReason::ConcurrencyFull,
-            detail
-                .and_then(|detail| detail.get("reset_at_ms"))
-                .and_then(Value::as_u64),
-        ),
+        "concurrency_full" => {
+            let mut refusal = Refusal::no_route(
+                NoRouteReason::ConcurrencyFull,
+                detail
+                    .and_then(|detail| detail.get("reset_at_ms"))
+                    .and_then(Value::as_u64),
+            );
+            // What the wait is for, when it isn't a full place. It informs only:
+            // a reader that doesn't know it waits all the same.
+            if let Some(waiting_for) = detail.and_then(|detail| detail.get("waiting_for")) {
+                refusal
+                    .detail
+                    .insert("waiting_for".into(), waiting_for.clone());
+            }
+            refusal
+        }
         "account_pool_exhausted" => Refusal::account_pool_exhausted(
             // A route fence states its end exactly; the allocator's own
             // exhaustion states only a wait.

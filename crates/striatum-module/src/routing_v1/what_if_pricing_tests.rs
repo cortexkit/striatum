@@ -11,7 +11,7 @@ mod free_before_reset;
 const SCENARIO: &str =
     include_str!("../../../striatum-core/tests/fixtures/overqualification-cost-replay.json");
 
-fn setup(banked: bool) -> (std::sync::Arc<Harness>, impl Drop, Value) {
+fn setup() -> (std::sync::Arc<Harness>, impl Drop, Value) {
     let fixture: Value = serde_json::from_str(SCENARIO).unwrap();
     let harness = Harness::new("what-if-pricing");
     let facts: Vec<_> = fixture["models"]
@@ -56,14 +56,11 @@ fn setup(banked: bool) -> (std::sync::Arc<Harness>, impl Drop, Value) {
             });
         }
     });
-    let guard = crate::subscription_economics::test_pools(scenario_pools(&fixture, banked));
+    let guard = crate::subscription_economics::test_pools(scenario_pools(&fixture));
     (harness, guard, fixture)
 }
 
-fn scenario_pools(
-    fixture: &Value,
-    banked: bool,
-) -> std::collections::HashMap<String, SubscriptionPool> {
+fn scenario_pools(fixture: &Value) -> std::collections::HashMap<String, SubscriptionPool> {
     fixture["models"]
         .as_array()
         .unwrap()
@@ -90,7 +87,7 @@ fn scenario_pools(
                                 hours_to_reset: 84.0,
                                 short_walled: false,
                                 short_windows: vec![],
-                                banked_resets: if banked { 2 } else { 0 },
+                                banked_resets: 0,
                                 banked_expires_at_ms: Some(2_000_000),
                                 banked_credit_expiries_ms: vec![],
                                 banked_kind_expiries_ms: Vec::new(),
@@ -504,13 +501,13 @@ fn kimi_join_pool(
 #[tokio::test]
 async fn kimi_join_mason_what_if_uses_last_eligible_multiplier() {
     let _clock = crate::InjectedClock::set(KIMI_NOW as u64);
-    let (harness, scenario, fixture) = setup(false);
+    let (harness, scenario, fixture) = setup();
     let listing = install_key_only_kimi(&harness);
     harness.edit_config(|config| {
         config["providers"][KIMI_PROVIDER]["subscription_multiplier"] = json!(3.0);
     });
     let state = kimi_state(&listing, true);
-    let mut pools = scenario_pools(&fixture, false);
+    let mut pools = scenario_pools(&fixture);
     pools.insert(
         KIMI_PROVIDER.into(),
         kimi_join_pool(&state, &kimi_join_report()),
@@ -608,7 +605,7 @@ fn kimi_join_ignores_another_credential() {
 #[tokio::test]
 async fn live_route_select_and_what_if_price_kimis_expiring_week_at_zero() {
     let _clock = crate::InjectedClock::set(KIMI_NOW as u64);
-    let (harness, scenario, fixture) = setup(false);
+    let (harness, scenario, fixture) = setup();
     let listing = install_key_only_kimi(&harness);
     let mut state = kimi_state(&listing, false);
     for (at, used) in [(KIMI_NOW - 3_600_000, 5.21), (KIMI_NOW, 6.21)] {
@@ -625,7 +622,7 @@ async fn live_route_select_and_what_if_price_kimis_expiring_week_at_zero() {
     drop(scenario);
     let _pools = crate::subscription_economics::test_pools_with_recent_pace(
         &state,
-        scenario_pools(&fixture, false),
+        scenario_pools(&fixture),
         KIMI_NOW,
     );
     publish_kimi_state(state);
@@ -678,7 +675,7 @@ async fn live_route_select_and_what_if_price_kimis_expiring_week_at_zero() {
 async fn live_route_select_prices_kimis_expiring_week() {
     let now = 1_795_104_000_000; // 2026-11-19 16:00 UTC
     let _clock = crate::InjectedClock::set(now as u64);
-    let (harness, scenario, fixture) = setup(false);
+    let (harness, scenario, fixture) = setup();
     let listing = install_key_only_kimi(&harness);
     let mut state = kimi_state(&listing, false);
     let mut reading = kimi_reading();
@@ -689,7 +686,7 @@ async fn live_route_select_prices_kimis_expiring_week() {
         now,
     )
     .unwrap();
-    let mut pools = scenario_pools(&fixture, false);
+    let mut pools = scenario_pools(&fixture);
     pools.extend(crate::subscription_economics::test_account_pools(
         &state,
         &Value::Null,
@@ -729,7 +726,7 @@ async fn live_route_select_prices_kimis_expiring_week() {
 #[tokio::test]
 async fn credential_ref_kimi_reading_drives_mason_and_effort_preview_sweeps() {
     let _clock = crate::InjectedClock::set(KIMI_NOW as u64);
-    let (harness, before_pools, fixture) = setup(false);
+    let (harness, before_pools, fixture) = setup();
     // A low-cost competitor can win while Kimi's quota is under pressure.
     let mut competitor = crate::tests::fact("ollama-cloud", "deepseek-v4-flash:0731");
     competitor.family = Some("deepseek".into());
@@ -776,7 +773,7 @@ async fn credential_ref_kimi_reading_drives_mason_and_effort_preview_sweeps() {
         "{weekly_pressure}"
     );
     publish_kimi_state(after_state);
-    let mut pools = scenario_pools(&fixture, false);
+    let mut pools = scenario_pools(&fixture);
     pools.extend(kimi_pool);
     let _after_pools = crate::subscription_economics::test_pools(pools);
     let mut changes = Vec::new();
@@ -818,7 +815,7 @@ async fn what_if_pricing_patch_reproduces_cost_scaled_after_table_without_live_w
     // A frozen clock preserves the replay's half-week quota horizon for the
     // entire sweep, including the unpatched control after the experiment.
     let _clock = crate::InjectedClock::set(1_000_000);
-    let (harness, _pools, fixture) = setup(false);
+    let (harness, _pools, fixture) = setup();
     let operator = operator(&harness).await;
     let before_rows = rows(&harness);
     let before_config = harness.operator_config();
@@ -902,79 +899,12 @@ async fn what_if_pricing_patch_reproduces_cost_scaled_after_table_without_live_w
     }
 }
 
-#[tokio::test]
-async fn what_if_banked_capacity_patch_is_provider_scoped_and_does_not_publish() {
-    let _clock = crate::InjectedClock::set(1_000_000);
-    let (harness, _pools, fixture) = setup(true);
-    let operator = operator(&harness).await;
-    let profiles = profiles("mason", &fixture);
-    let lookup = move |_: &str, _: f64, facts: &[striatum_core::ModelFact]| {
-        crate::select::TaskProfileLookup {
-            profiles: facts
-                .iter()
-                .filter_map(|fact| {
-                    profiles
-                        .get(&format!("{}/{}", fact.provider_id, fact.model_id))
-                        .map(|profile| {
-                            (
-                                striatum_core::fact_to_route(fact).route_key,
-                                profile.clone(),
-                            )
-                        })
-                })
-                .collect(),
-            providers_without_cache_write_reports: Default::default(),
-        }
-    };
-    let before = rows(&harness);
-    let live = harness.operator_config();
-    let request = json!({"consumer":"mason","iqs":[10]});
-    let control = operator
-        .what_if_with_profiles(&request, &lookup)
-        .await
-        .unwrap();
-    let mut patched = request.clone();
-    patched["pricing_patch"] =
-        json!({"overqualification":"cost_scaled", "banked_resets":{"openai":"capacity"}});
-    let after = operator
-        .what_if_with_profiles(&patched, &lookup)
-        .await
-        .unwrap();
-    let price = |answer: &Value, provider: &str| {
-        answer["results"][0]["adequate"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|row| row["route"].as_str().unwrap().starts_with(provider))
-            .unwrap()["cost_usd"]
-            .as_f64()
-            .unwrap_or_else(|| panic!("missing task dollars: {answer}"))
-    };
-    assert!(price(&after, "openai/") < price(&control, "openai/"));
-    assert_eq!(price(&after, "anthropic/"), price(&control, "anthropic/"));
-    assert_eq!(after["results"][0]["pick"]["route"], "openai/gpt-6.1-sol");
-    assert_eq!(
-        control["results"],
-        operator
-            .what_if_with_profiles(&request, &lookup)
-            .await
-            .unwrap()["results"]
-    );
-    assert_eq!(before, rows(&harness));
-    assert!(std::sync::Arc::ptr_eq(&live, &harness.operator_config()));
-    assert!(!harness
-        .operator_config()
-        .pricing()
-        .banked_resets_capacity
-        .contains("openai"));
-}
-
 /// Task prices follow the iq band, so the cheapest adequate model can change at
 /// every tenth point, and one band has no profile for one model.
 #[tokio::test]
 async fn task_preview_agrees_when_prices_change_by_iq_band() {
     let _clock = crate::InjectedClock::set(1_000_000);
-    let (harness, _pools, fixture) = setup(false);
+    let (harness, _pools, fixture) = setup();
     for consumer in ["mason", "sidekick"] {
         let profiles = profiles(consumer, &fixture);
         let missing = profiles.keys().min().unwrap().clone();

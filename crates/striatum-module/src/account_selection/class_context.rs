@@ -65,6 +65,8 @@ pub(crate) struct ClassContext {
     pub(super) selection_probes: Option<std::sync::Arc<probe_reservations::Selection>>,
     /// Only in an evaluation of several tasks.
     pub(super) shared_answers: Option<std::sync::Arc<shared_answers::SharedAnswers>>,
+    /// Accounts that a live selection uses beyond their readings.
+    pub(crate) opened: saved_reset::Opened,
 }
 
 pub(crate) enum ProbeBinding {
@@ -932,6 +934,7 @@ impl ClassContext {
                     registry,
                     priced,
                     None,
+                    false,
                 );
                 let eligible = self.service_tier_accounts(&fact.provider_id, &fact.model_id);
                 if !eligible.is_empty() {
@@ -998,6 +1001,7 @@ impl ClassContext {
         registry: &crate::routing_v1::runners::Registry,
         priced: bool,
         sticky_credential: Option<&str>,
+        keep_used_up: bool,
     ) -> Vec<Value> {
         let mut allowed = BTreeMap::new();
         let mut rejections = Vec::new();
@@ -1037,7 +1041,7 @@ impl ClassContext {
                         continue;
                     }
                     if sticky_credential.is_some_and(|id| id != row.id)
-                        || !self.usable_candidate(row, fact, true)
+                        || !(keep_used_up || self.usable_candidate(row, fact, true))
                     {
                         rejections.push(reject("account", Some(row)));
                         continue;
@@ -1541,6 +1545,7 @@ impl ClassContext {
             media_route: false,
             probe_scope,
             probe_owner: None,
+            opened: Default::default(),
             selection_probes: None,
             shared_answers,
         };
@@ -1560,9 +1565,13 @@ impl ClassContext {
                     .and_then(|mut ids| ids.pop())
             })
             .collect();
-        if !recovered.is_empty() {
+        let set_back = context.contradicted_limits_set_back();
+        if !recovered.is_empty() || !set_back.is_empty() {
             let fences = context.fences.clone();
             let fences = if let Some(sweep) = sweep {
+                for (provider, credential, model, at) in &set_back {
+                    sweep.clear_contradicted_route(provider, credential, model, *at);
+                }
                 for id in &recovered {
                     sweep
                         .repair(
@@ -1581,6 +1590,17 @@ impl ClassContext {
                 fences
             } else {
                 crate::account_writer::repair(store, move |tx| {
+                    for (provider, credential, model, at) in &set_back {
+                        // Only reports from before the reading: a newer
+                        // refusal keeps its block.
+                        tx.clear_account_route_fence_before(
+                            "non_quota_route",
+                            provider,
+                            credential,
+                            model,
+                            *at,
+                        )?;
+                    }
                     for id in &recovered {
                         tx.clear_fence(id, now_ms, "fresh_headroom")?;
                     }
@@ -1600,6 +1620,33 @@ impl ClassContext {
             );
         }
         Ok(context)
+    }
+
+    /// Blocks after a refusal that the last reading contradicted, and that a
+    /// later reading proves over: provider, credential, model, reading time.
+    fn contradicted_limits_set_back(&self) -> Vec<(String, String, String, i64)> {
+        self.rechecks
+            .iter()
+            .filter(|origin| origin.kind == "non_quota_route")
+            .filter_map(|origin| {
+                let credential = origin.credential_id.as_ref()?;
+                let account =
+                    crate::credential_fences::credential_account_id(&self.account_ids, credential)?;
+                let at = contradicted_limit_set_back(
+                    origin,
+                    &account,
+                    &self.quota,
+                    self.now_ms,
+                    self.config.allocator_policy_ref(&origin.provider),
+                )?;
+                Some((
+                    origin.provider.clone(),
+                    credential.clone(),
+                    origin.model.clone()?,
+                    at,
+                ))
+            })
+            .collect()
     }
 
     pub(crate) fn reserve_selection_probes(
@@ -3632,9 +3679,14 @@ impl ClassContext {
         provider: &str,
         model: &str,
     ) -> striatum_core::accounts::AllocationContext {
-        self.shared_allocation(provider, model, || {
+        let mut context = self.shared_allocation(provider, model, || {
             self.find_allocation_context(provider, model)
-        })
+        });
+        if !self.opened.is_empty() {
+            context.last_percent.clone_from(&self.opened.last_percent);
+            context.at_limit.clone_from(&self.opened.at_limit);
+        }
+        context
     }
 
     fn find_allocation_context(
@@ -3688,6 +3740,19 @@ impl ClassContext {
             }
         }
         context
+    }
+
+    /// Whether one of these opened accounts serves the model.
+    pub(crate) fn serves_with(
+        &self,
+        fact: &striatum_core::ModelFact,
+        priced_per_token: bool,
+        opened: &saved_reset::Opened,
+    ) -> bool {
+        self.class(fact, priced_per_token)
+            .rows
+            .iter()
+            .any(|row| opened.contains(self.account_id(row)))
     }
 
     pub(super) fn restrict_size(
@@ -3746,11 +3811,31 @@ fn add_credit_inputs(
     {
         return;
     }
+    if let Some(credit) = open_credit(entry) {
+        context.credits.insert(
+            account.to_owned(),
+            CreditReading {
+                observed_at_ms: at,
+                spendable: credit.spendable,
+                prepaid: credit.prepaid,
+            },
+        );
+    }
+}
+
+/// What a reading says about bought credit and paid overage.
+#[derive(Default)]
+pub(super) struct OpenCredit {
+    pub(super) spendable: bool,
+    prepaid: bool,
+}
+
+pub(super) fn open_credit(entry: &Value) -> Option<OpenCredit> {
     // A reading may list both credit pools: prepaid `credits` and metered
     // `extra_usage`. Merge them, so their order can't decide the account's
     // reading: it can spend when either pool can, and counts as prepaid when a
     // spendable pool is the prepaid one.
-    let mut credit: Option<CreditReading> = None;
+    let mut credit: Option<OpenCredit> = None;
     for pool in entry
         .get("spend")
         .and_then(Value::as_array)
@@ -3774,17 +3859,11 @@ fn add_credit_inputs(
         let spendable =
             pool.get("spendable").and_then(Value::as_bool) != Some(false) && remaining > 0.0;
         let prepaid = spendable && pool_id == Some("credits");
-        let merged = credit.get_or_insert(CreditReading {
-            observed_at_ms: at,
-            spendable: false,
-            prepaid: false,
-        });
+        let merged = credit.get_or_insert_with(OpenCredit::default);
         merged.spendable |= spendable;
         merged.prepaid |= prepaid;
     }
-    if let Some(credit) = credit {
-        context.credits.insert(account.to_owned(), credit);
-    }
+    credit
 }
 
 #[cfg(test)]

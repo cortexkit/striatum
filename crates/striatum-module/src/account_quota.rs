@@ -1554,6 +1554,8 @@ pub struct AccountQuotaState {
     /// Readings restored from the store at boot.
     pub restored_readings: usize,
     pub vault_watch: watch::Health,
+    /// Shared by every copy, so an answer about a saved reset counts at once.
+    pub(crate) saved_resets: Arc<crate::saved_resets::SavedResets>,
 }
 
 impl Default for AccountQuotaState {
@@ -1576,6 +1578,7 @@ impl Default for AccountQuotaState {
             last_insula_error: None,
             restored_readings: 0,
             vault_watch: watch::Health::default(),
+            saved_resets: Default::default(),
         }
     }
 }

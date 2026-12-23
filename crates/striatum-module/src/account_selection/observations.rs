@@ -834,7 +834,10 @@ fn apply_bound_observation(
                         decision_id: admission.decision_id.clone(),
                         recorded_at: now,
                     },
-                    Some("credit"),
+                    Some(&striatum_store::ContradictedLimit {
+                        window: Some("credit".into()),
+                        used: None,
+                    }),
                 )?;
                 effects.push(json!({"effect":"fence","fence_id":new_id("acf"),
                 "fence":wire(&Fence {
@@ -1101,7 +1104,12 @@ fn apply_confirmation(
                         decision_id: admission.decision_id.clone(),
                         recorded_at: ctx.now_ms,
                     },
-                    limit_window,
+                    Some(&contradicted_limit(
+                        limit_window,
+                        &fence,
+                        latest_reading,
+                        &ctx.provider_policy(&admission.provider),
+                    )),
                 )?;
                 effects
                     .push(json!({"effect":"fence","fence_id":new_id("acf"),"fence":wire(&fence)}));
@@ -1178,6 +1186,30 @@ fn apply_confirmation(
         other => effects.push(json!({ "effect": "not_confirmed", "evaluation": wire(&other) })),
     }
     Ok(())
+}
+
+/// Keep what the reading said about the refused window. Readings lag behind, so
+/// it usually stands a little below the limit; a later one that shows the
+/// window at most half used then proves that the limit was set back.
+fn contradicted_limit(
+    window: Option<&str>,
+    fence: &Fence,
+    reading: Option<&QuotaReading>,
+    policy: &AllocatorPolicy,
+) -> striatum_store::ContradictedLimit {
+    let used = fence
+        .pool
+        .as_ref()
+        .filter(|pool| saved_reset::is_usage_window(window, Some(pool)))
+        .zip(reading)
+        .and_then(|(pool, reading)| {
+            let used = striatum_core::accounts::pools::most_used(Some(pool), reading, policy)?;
+            Some(json!({"used_percent":used, "pool":pool}))
+        });
+    striatum_store::ContradictedLimit {
+        window: window.map(str::to_owned),
+        used,
+    }
 }
 
 fn merge_limit_evidence(

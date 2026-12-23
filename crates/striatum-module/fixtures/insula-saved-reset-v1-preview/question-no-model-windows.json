@@ -1,0 +1,9 @@
+{
+  "method": "usage.request_saved_reset",
+  "params": {
+    "provider": "codex",
+    "credential_refs": [
+      "chatgpt:openai:example-a"
+    ]
+  }
+}

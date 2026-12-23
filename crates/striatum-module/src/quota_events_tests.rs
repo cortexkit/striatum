@@ -2420,3 +2420,34 @@ async fn an_unread_subject_is_acknowledged_and_never_blocks_quota_samples() {
     assert_eq!(cursor.acks, 2);
     assert_eq!(used(&live), 10.0);
 }
+
+/// Only a full answer says when saved resets are used. An event about one
+/// account doesn't carry the member, and its absence there means nothing.
+#[tokio::test]
+async fn saved_reset_use_comes_with_a_full_answer_and_outlives_single_readings() {
+    let (_scratch, live) = fixture();
+    let resets = Arc::clone(&live.accounts.lock().unwrap().saved_resets);
+    let full = |envelope: &Value| {
+        live.store(&serde_json::to_vec(envelope).unwrap(), false)
+            .unwrap();
+    };
+    let mut envelope: Value =
+        serde_json::from_slice(&snapshot_body(&body("epoch-z", 1, 10))).unwrap();
+    envelope["savedResetUse"] = json!({"claude":"when_work_stops"});
+    full(&envelope);
+    assert!(resets.used_when_work_stops("claude"));
+    live.store_sample(serde_json::from_str(&body("epoch-z", 2, 20)).unwrap())
+        .unwrap();
+    assert!(resets.used_when_work_stops("claude"));
+    // A listing refresh works on a copy of the account state.
+    assert!(live
+        .accounts
+        .lock()
+        .unwrap()
+        .clone()
+        .saved_resets
+        .used_when_work_stops("claude"));
+    envelope.as_object_mut().unwrap().remove("savedResetUse");
+    full(&envelope);
+    assert!(!resets.used_when_work_stops("claude"));
+}

@@ -1136,11 +1136,13 @@ fn model_id_scopes_gate_cold_but_retain_sticky_and_all_matching_windows_apply() 
     let mut r = reading(10.0, 10.0);
     r.scoped = ScopedList::Listed(vec![
         ScopedWindow {
+            measured_percent: None,
             scope_id: "Nova".into(),
             used_percent: 5.0,
             ..fable_window(5.0)
         },
         ScopedWindow {
+            measured_percent: None,
             scope_id: "claude-nova-8".into(),
             used_percent: 100.0,
             resets_at: ResetTime::At(NOW + 5 * MINUTE),
@@ -1180,6 +1182,7 @@ fn model_id_scopes_gate_cold_but_retain_sticky_and_all_matching_windows_apply() 
 fn unrelated_scope_id_does_not_make_model_quota_unknown() {
     let mut r = reading(10.0, 10.0);
     r.scoped = ScopedList::Listed(vec![ScopedWindow {
+        measured_percent: None,
         scope_id: "claude-fable-weekly-v2".into(),
         window_minutes: 10_080,
         used_percent: 5.0,

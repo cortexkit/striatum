@@ -798,8 +798,11 @@ impl AccountTx<'_> {
     /// Clear one route's older evidence after a reading proved the pools that
     /// route draws on recovered. The credential's other routes may draw on
     /// other pools, so they stay.
+    /// Clear one route's block of `kind`: `account_route`, or `non_quota_route`
+    /// for a refusal that a reading contradicted.
     pub fn clear_account_route_fence_before(
         &self,
+        kind: &str,
         provider: &str,
         credential: &str,
         model: &str,
@@ -814,9 +817,9 @@ impl AccountTx<'_> {
         self.conn
             .execute(
                 "UPDATE block SET source_present=0,cleared_at=?4,cleared_by='removed',claim_owner=NULL
-                 WHERE kind='account_route' AND source_present=1 AND provider=?1 AND credential_id=?2 AND model=?3
+                 WHERE kind=?5 AND source_present=1 AND provider=?1 AND credential_id=?2 AND model=?3
                  AND COALESCE(last_reported_at,recorded_at)<?4",
-                params![provider, credential, model, reading_at],
+                params![provider, credential, model, reading_at, kind],
             )
             .map_err(err)
     }

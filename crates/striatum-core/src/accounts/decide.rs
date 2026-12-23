@@ -583,8 +583,15 @@ impl<'a> Allocator<'a> {
     }
 
     fn evaluate_quota(&self, view: &AccountView) -> QuotaEval {
+        let lifted = self
+            .context
+            .last_percent
+            .contains(&view.account_id)
+            .then(|| super::limits::without_built_in_reserve(self.policy));
         let mut quota = evaluate_quota(
-            if self.using_credits(&view.account_id) {
+            if self.using_credits(&view.account_id)
+                || self.context.at_limit.contains(&view.account_id)
+            {
                 None
             } else {
                 view.quota.as_ref()
@@ -592,7 +599,7 @@ impl<'a> Allocator<'a> {
             &self.model,
             self.request.caller,
             self.now,
-            self.policy,
+            lifted.as_ref().unwrap_or(self.policy),
         );
         if !self.using_credits(&view.account_id) {
             if let Some(reading) = view

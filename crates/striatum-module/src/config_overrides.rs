@@ -213,7 +213,6 @@ pub(crate) enum PaidKeys {
 #[serde(deny_unknown_fields)]
 pub(crate) struct PricingPatch {
     pub overqualification: Option<OverqualificationMode>,
-    pub banked_resets: Option<BTreeMap<String, crate::config_policy::BankedResets>>,
 }
 
 impl LiveConfig {
@@ -382,15 +381,7 @@ impl LiveConfig {
                 );
             }
         }
-        let mut pricing = route_pricing(&config.model_routing);
-        pricing.banked_resets_capacity = config
-            .providers
-            .iter()
-            .filter(|(_, policy)| {
-                policy.banked_resets == crate::config_policy::BankedResets::Capacity
-            })
-            .map(|(provider, _)| provider.clone())
-            .collect();
+        let pricing = route_pricing(&config.model_routing);
         Self {
             compiled: Arc::new(CompiledPolicy::compile(&config)),
             revision: document
@@ -1785,6 +1776,7 @@ fn allocator_policy_from(
                 return Err("weekly_reserve_percent must be in 0..100".into());
             }
             policy.reserve_seven_day = reserve;
+            policy.weekly_reserve_set = true;
         }
         if let Some(floors) = &source.floors {
             policy.pool_floors = floors

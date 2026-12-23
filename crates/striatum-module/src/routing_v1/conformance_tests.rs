@@ -65,6 +65,7 @@ mod pinned_platform_key_tests;
 mod project_runner_tests;
 mod quota_binding_tests;
 mod runner_enrollment_tests;
+mod saved_reset_tests;
 mod warm_credential_tests;
 mod workload_marks_tests;
 mod zero_config_tests;
@@ -2313,7 +2314,9 @@ fn assert_no_pending_refusal(reply: &Frame, enforced: impl FnOnce() -> bool) {
             // Enforcement defaults off, and off it must answer as before:
             // no request, kit case or burst over a cap is refused for it.
             assert!(
-                reason != "concurrency_full" || enforced(),
+                reason != "concurrency_full"
+                    || body["detail"]["waiting_for"] == "saved_reset"
+                    || enforced(),
                 "concurrency_full served with enforcement off: {body}"
             );
         }

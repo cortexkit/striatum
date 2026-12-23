@@ -1638,20 +1638,6 @@
           ],
           "x-ck-required": false
         },
-        "banked_resets": {
-          "default": "emergency",
-          "description": "Count saved quota resets only near exhaustion (`emergency`) or count all unexpired resets (`capacity`).",
-          "enum": [
-            "emergency",
-            "capacity"
-          ],
-          "title": "When to count saved quota resets",
-          "type": "string",
-          "x-ck-apply": "live",
-          "x-ck-layers": [
-            "user"
-          ]
-        },
         "keep_free_percent": {
           "default": 0.0,
           "description": "Reserve this percentage of weekly quota for operator-facing sessions, from 0 to 100.",

@@ -113,11 +113,9 @@ doesn't place any models.
   most specific matching entry replaces the consumer's configured workload for
   this call only. An unknown workload is treated as none. Head picks do not use
   a workload.
-* `pricing_patch`: optional object with only `overqualification` and
-  `banked_resets`. `overqualification` is the mode string `"additive"` or
-  `"cost_scaled"`; `banked_resets` maps provider ids to `"emergency"` or
-  `"capacity"`. Omitted members retain the live setting. Unknown members,
-  invalid provider ids and unknown modes are refused before snapshotting.
+* `pricing_patch`: optional object with only `overqualification`, the mode
+  string `"additive"` or `"cost_scaled"`. Without it the live setting counts.
+  Unknown members and unknown modes are refused before snapshotting.
   This patch applies only to the evaluation's cloned settings, for both IQ
   sweeps and panel dry runs, against the same isolated account snapshot. It
   records no decisions, admissions or usage and changes neither live settings
@@ -192,8 +190,7 @@ strongest score. Without the setting the field is absent.
 `anchor_version` identifies the evaluation's scoring formula: `7` for
 cost-scaled (including the default) and `5` for additive, whether selected by
 persistent settings or this call's `pricing_patch`. It describes both the sweep and panels;
-no decision is written. A banked-reset patch changes the pressure input rather
-than score semantics, so it does not change the anchor by itself.
+no decision is written.
 
 Numbers above are illustrative. `fit` is the scorer's metric audit, with no
 entry for a zero-demand metric. `adequate` includes every policy-allowed,
@@ -444,8 +441,7 @@ and cap snapshots described above, not SQL reads for counts.
 
 ## Compare other pricing
 
-By default, `overqualification.mode` is `"cost_scaled"` and
-`providers.<id>.banked_resets` is `"emergency"`. To compare live inputs
+By default, `overqualification.mode` is `"cost_scaled"`. To compare live inputs
 without switching live picks, send an ordinary sweep, then the same request
 with the following patch (each call takes its own isolated snapshot):
 
@@ -454,14 +450,11 @@ with the following patch (each call takes its own isolated snapshot):
   "consumer": "mason",
   "iqs": [10,20,30,40,50,60,70,80,90,100],
   "pricing_patch": {
-    "overqualification": "cost_scaled",
-    "banked_resets": {"openai": "capacity"}
+    "overqualification": "cost_scaled"
   }
 }
 ```
 
 Use `"sidekick"` for the second consumer. Compare picks and estimated task
 costs, keeping in mind that separate calls can see newly refreshed live quota.
-A banked capacity preview only changes pressure pricing: an account already
-at its live quota wall is still unavailable until its owner applies a reset.
-No saved reset is applied by this operation.
+This operation never asks for a saved reset and never shows the wait for one.

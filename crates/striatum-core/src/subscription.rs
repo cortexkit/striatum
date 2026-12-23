@@ -49,9 +49,9 @@ pub struct SubscriptionPool {
     pub provider: String,
     pub keep_free_percent: f64,
     pub plans: Vec<SubscriptionPlan>,
-    /// False while another available subscription plan has live, unreserved quota.
-    pub allow_banked: bool,
-    /// Count saved windows in pricing only; account admission still uses live quota.
+    /// Count saved windows in pricing only; account admission still uses live
+    /// quota. True only where a saved reset is used when work would stop:
+    /// otherwise nobody may ever use it, and it isn't quota that work can have.
     pub banked_as_capacity: bool,
     pub now_ms: i64,
     pub free_before_reset: Option<free_before_reset::PoolPace>,
@@ -244,15 +244,9 @@ pub fn plan_pressure(remaining_fraction: f64, headroom_share: f64) -> f64 {
 }
 
 impl SubscriptionPlan {
-    fn budget(
-        &self,
-        keep_free: f64,
-        head: bool,
-        allow_banked: bool,
-        now_ms: i64,
-    ) -> (Option<f64>, PlanPressure, u64) {
+    fn budget(&self, keep_free: f64, head: bool) -> (Option<f64>, PlanPressure) {
         if self.accounts.is_empty() {
-            return (None, PlanPressure::neutral(), 0);
+            return (None, PlanPressure::neutral());
         }
         let margin = if head { 0.0 } else { keep_free };
         let live: Vec<_> = self
@@ -260,11 +254,10 @@ impl SubscriptionPlan {
             .iter()
             .filter(|a| !a.short_walled && a.weekly_used < 100.0)
             .collect();
-        let live_points: f64 = live
+        let points: f64 = live
             .iter()
             .map(|a| (100.0 - a.weekly_used - margin).max(0.0))
             .sum();
-        let mut points = live_points;
         // Keep paid capacity fixed as accounts wall. Dropping a walled account
         // from the denominator would make the remaining pool suddenly cheaper.
         let capacity = (self.accounts.len().max(1) * 100) as f64;
@@ -273,30 +266,9 @@ impl SubscriptionPlan {
             .iter()
             .map(|a| a.weekly_remaining_fraction)
             .fold(0.0, f64::max);
-        let mut pressure = plan_pressure(time, points / capacity);
-        let mut banked_applied = 0;
-        // Saved resets are emergency reserves, not live quota. Only one reset is
-        // credited at a time, in expiry order, after every plan loses free headroom.
-        if allow_banked && points / capacity <= 0.1 && margin < 100.0 {
-            let mut reserves: Vec<_> = self
-                .accounts
-                .iter()
-                .filter(|a| {
-                    !a.short_walled
-                        && a.weekly_used >= 90.0
-                        && a.banked_resets > 0
-                        && a.banked_expires_at_ms.is_none_or(|expiry| expiry > now_ms)
-                })
-                .collect();
-            reserves.sort_by_key(|a| a.banked_expires_at_ms.unwrap_or(i64::MAX));
-            if let Some(account) = reserves.first() {
-                points = live_points + 100.0 - margin;
-                pressure = plan_pressure(account.weekly_remaining_fraction, points / capacity);
-                banked_applied = 1;
-            }
-        }
+        let pressure = plan_pressure(time, points / capacity);
         let pressure = PlanPressure::new(pressure, self.short_pressure());
-        (Some(points), pressure, banked_applied)
+        (Some(points), pressure)
     }
 
     fn short_pools(&self) -> std::collections::BTreeMap<i64, (f64, f64, usize)> {
@@ -367,10 +339,8 @@ impl SubscriptionPlan {
         (PlanPressure::new(weekly, self.short_pressure()), banked)
     }
 
-    pub fn has_free_headroom(&self, keep_free: f64, head: bool, now_ms: i64) -> bool {
-        self.budget(keep_free, head, false, now_ms)
-            .0
-            .is_some_and(|p| p > 0.0)
+    pub fn has_free_headroom(&self, keep_free: f64, head: bool) -> bool {
+        self.budget(keep_free, head).0.is_some_and(|p| p > 0.0)
     }
 }
 
@@ -378,15 +348,14 @@ impl SubscriptionPool {
     /// Serialize admission budget arithmetic so refused tiers remain diagnosable.
     pub fn reserve_diagnostic(&self, keep_free: f64, head: bool) -> String {
         let margin = if head { 0.0 } else { keep_free };
-        let plans: Vec<_> = self.plans.iter().enumerate().map(|(index, plan)| {
+        let plans: Vec<_> = self.plans.iter().map(|plan| {
             let headroom: f64 = plan.accounts.iter()
                 .filter(|a| !a.short_walled)
                 .map(|a| (100.0 - a.weekly_used).max(0.0)).sum();
             let after_margin: f64 = plan.accounts.iter()
                 .filter(|a| !a.short_walled)
                 .map(|a| (100.0 - a.weekly_used - margin).max(0.0)).sum();
-            let (available, _, banked) = plan.budget(
-                keep_free, head, self.banked_for(index, keep_free, head), self.now_ms);
+            let (available, _) = plan.budget(keep_free, head);
             serde_json::json!({
                 "tier": plan.tier,
                 "accountCount": plan.accounts.len(),
@@ -395,7 +364,7 @@ impl SubscriptionPool {
                 "keepFreePercentPerAccount": margin,
                 "keepFreePoints": headroom - after_margin,
                 "availablePoints": available,
-                "bankedResetsApplied": banked,
+                "bankedResetsApplied": 0,
             })
         }).collect();
         serde_json::json!({
@@ -406,13 +375,6 @@ impl SubscriptionPool {
             "plans": plans,
         })
         .to_string()
-    }
-
-    fn banked_for(&self, index: usize, keep_free: f64, head: bool) -> bool {
-        self.allow_banked
-            && !self.plans.iter().enumerate().any(|(other, plan)| {
-                other != index && plan.has_free_headroom(keep_free, head, self.now_ms)
-            })
     }
 
     pub fn available(&self, keep_free: f64, head: bool) -> bool {
@@ -427,20 +389,13 @@ impl SubscriptionPool {
         });
         credit_backed
             || self.plans.is_empty() && (head || keep_free == 0.0)
-            || self.plans.iter().enumerate().any(|(index, plan)| {
-                match plan
-                    .budget(
-                        keep_free,
-                        head,
-                        self.banked_for(index, keep_free, head),
-                        self.now_ms,
-                    )
-                    .0
-                {
+            || self
+                .plans
+                .iter()
+                .any(|plan| match plan.budget(keep_free, head).0 {
                     Some(points) => points > 0.0,
                     None => head || keep_free == 0.0,
-                }
-            })
+                })
     }
 
     pub fn price(
@@ -464,19 +419,13 @@ impl SubscriptionPool {
         let budgets: Vec<_> = self
             .plans
             .iter()
-            .enumerate()
-            .map(|(index, plan)| {
-                let budget = plan.budget(
-                    keep_free,
-                    head,
-                    self.banked_for(index, keep_free, head),
-                    self.now_ms,
-                );
+            .map(|plan| {
+                let (points, pressure) = plan.budget(keep_free, head);
                 if self.banked_as_capacity && !plan.accounts.is_empty() {
                     let (pressure, banked) = plan.capacity_pressure(keep_free, head, self.now_ms);
-                    (budget.0, pressure, banked)
+                    (points, pressure, banked)
                 } else {
-                    budget
+                    (points, pressure, 0)
                 }
             })
             .collect();
@@ -783,20 +732,6 @@ mod tests {
     }
 
     #[test]
-    fn banked_resets_only_near_wall_without_another_free_plan() {
-        let p = plan(73.0);
-        assert_eq!(p.budget(0.0, false, true, 1).2, 0);
-        let p = plan(95.0);
-        let ordinary = p.budget(0.0, false, false, 1);
-        let banked = p.budget(0.0, false, true, 1);
-        assert_eq!(ordinary.2, 0);
-        assert_eq!(banked.2, 1);
-        assert!(banked.1.plan < ordinary.1.plan);
-        assert_eq!(p.budget(100.0, false, true, 1).0, Some(0.0));
-        assert_eq!(p.budget(0.0, false, true, 10_001).2, 0);
-    }
-
-    #[test]
     fn banked_capacity_prices_every_unexpired_window_without_changing_admission() {
         let mut pro = plan(100.0);
         pro.accounts.push(plan(95.0).accounts.remove(0));
@@ -805,7 +740,6 @@ mod tests {
         higher.plan = Some("openai/pro_500".into());
         let mut pool = SubscriptionPool {
             plans: vec![pro, higher],
-            allow_banked: true,
             now_ms: 1,
             ..Default::default()
         };
@@ -813,26 +747,25 @@ mod tests {
             account.banked_resets = 2;
             account.banked_credit_expiries_ms = vec![10_000, 20_000];
         }
-        let emergency = pool.price(1.0, None, 0.0, false).unwrap();
-        assert_eq!(emergency.plan_pressure, 312.5);
-        assert_eq!(emergency.banked_resets_applied, 0);
+        let live = pool.price(1.0, None, 0.0, false).unwrap();
+        assert_eq!(live.plan_pressure, 312.5);
+        assert_eq!(live.banked_resets_applied, 0);
         let available = pool.available(0.0, false);
         pool.banked_as_capacity = true;
         let capacity = pool.price(1.0, None, 0.0, false).unwrap();
         assert!((capacity.plan_pressure - 1.081_314_878_892_733_4).abs() < 1e-12);
         assert_eq!(capacity.banked_resets_applied, 2);
-        assert_eq!(capacity.available_points, emergency.available_points);
-        assert_eq!(capacity.plan_values, emergency.plan_values);
+        assert_eq!(capacity.available_points, live.available_points);
+        assert_eq!(capacity.plan_values, live.plan_values);
         assert_eq!(pool.available(0.0, false), available);
         pool.now_ms = 10_000;
         let partial = pool.price(1.0, None, 0.0, false).unwrap();
         assert_eq!(partial.banked_resets_applied, 1);
         assert!((partial.plan_pressure - 1.849_112_426_035_502_7).abs() < 1e-12);
         pool.now_ms = 20_000;
-        assert_eq!(pool.price(1.0, None, 0.0, false).unwrap(), emergency);
+        assert_eq!(pool.price(1.0, None, 0.0, false).unwrap(), live);
 
-        // A pricing-only setting cannot open a route with no serving account.
-        pool.allow_banked = false;
+        // A saved reset counts in the price only: it cannot open a route with no serving account.
         pool.now_ms = 1;
         for account in pool.plans.iter_mut().flat_map(|p| &mut p.accounts) {
             account.weekly_used = 100.0;
@@ -887,7 +820,6 @@ mod tests {
                 p.accounts[0].prepaid_credits = credits;
                 p
             }],
-            allow_banked: true,
             now_ms: 1,
             ..Default::default()
         };
@@ -908,22 +840,20 @@ mod tests {
             .into_iter()
             .map(|used| plan(used).accounts.remove(0))
             .collect();
-        assert_eq!(p.budget(0.0, false, false, 1).0, Some(256.0));
-        assert_eq!(p.budget(10.0, false, false, 1).0, Some(223.0));
-        assert_eq!(p.budget(20.0, false, false, 1).0, Some(193.0));
-        assert_eq!(p.budget(100.0, false, false, 1).0, Some(0.0));
-        assert_eq!(p.budget(20.0, true, false, 1).0, Some(256.0));
+        assert_eq!(p.budget(0.0, false).0, Some(256.0));
+        assert_eq!(p.budget(10.0, false).0, Some(223.0));
+        assert_eq!(p.budget(20.0, false).0, Some(193.0));
+        assert_eq!(p.budget(100.0, false).0, Some(0.0));
+        assert_eq!(p.budget(20.0, true).0, Some(256.0));
     }
 
     #[test]
     fn short_walled_accounts_supply_neither_live_nor_banked_headroom() {
         let mut p = plan(95.0);
         p.accounts[0].short_walled = true;
-        assert_eq!(p.budget(0.0, false, true, 1).0, Some(0.0));
-        assert_eq!(p.budget(0.0, false, true, 1).2, 0);
+        assert_eq!(p.budget(0.0, false).0, Some(0.0));
         p.accounts[0].short_walled = false;
-        assert_eq!(p.budget(0.0, false, true, 1).0, Some(105.0));
-        assert_eq!(p.budget(0.0, false, true, 1).2, 1);
+        assert_eq!(p.budget(0.0, false).0, Some(5.0));
     }
 
     fn expiring_pool(short_points: f64) -> SubscriptionPool {

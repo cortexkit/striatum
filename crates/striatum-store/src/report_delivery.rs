@@ -307,6 +307,17 @@ impl V1Recorded {
     }
 }
 
+/// A provider's refusal for a usage window in which the account's last reading
+/// showed room.
+#[derive(Clone, Debug)]
+pub struct ContradictedLimit {
+    /// The window as the runner named it.
+    pub window: Option<String>,
+    /// What the reading said about the window, for the caller to compare a
+    /// later reading with. The store keeps it as it is.
+    pub used: Option<serde_json::Value>,
+}
+
 impl AccountTx<'_> {
     /// The selected model, recorded provider identity and launch clock of a
     /// decision, and whether they came from the decision ledger. A backup may
@@ -605,30 +616,32 @@ impl AccountTx<'_> {
         crate::fence_rechecks::register_on(self, "non_quota_size", &row.block.origin_key)
             .map_err(err)
     }
+    /// `contradicted` is the limit that the provider named although the last
+    /// reading showed room in it.
     pub fn record_non_quota_route_fence(
         &self,
         fence: &AccountRouteFence,
-        limit_window: Option<&str>,
+        contradicted: Option<&ContradictedLimit>,
     ) -> RouteStateResult<()> {
         #[cfg(any(test, feature = "test-support"))]
         let _writer_entry = crate::writer_entry_trace::enter(
             "account_tx::report_delivery::record_non_quota_route_fence",
         );
-        self.record_account_route_backoff_with_window(fence, "billing", limit_window)
+        self.record_account_route_backoff_with_limit(fence, "billing", contradicted)
     }
     pub(crate) fn record_account_route_backoff(
         &self,
         fence: &AccountRouteFence,
         kind: &str,
     ) -> RouteStateResult<()> {
-        self.record_account_route_backoff_with_window(fence, kind, None)
+        self.record_account_route_backoff_with_limit(fence, kind, None)
     }
 
-    fn record_account_route_backoff_with_window(
+    fn record_account_route_backoff_with_limit(
         &self,
         fence: &AccountRouteFence,
         kind: &str,
-        limit_window: Option<&str>,
+        contradicted: Option<&ContradictedLimit>,
     ) -> RouteStateResult<()> {
         let origin = if kind == "transient" {
             "transient_route"
@@ -660,11 +673,17 @@ impl AccountTx<'_> {
             Some(fence.recorded_at),
         )
         .map_err(err)?;
-        if let Some(window) = limit_window {
+        if let Some(limit) =
+            contradicted.filter(|limit| limit.window.is_some() || limit.used.is_some())
+        {
             // The route decoder reads the typed columns, not this evidence
-            // array. Keep its two original entries for older readers.
-            row.block.evidence =
-                serde_json::json!([merged.until_ms, fence.recorded_at, window]).to_string();
+            // array. Keep its earlier entries in place for older readers.
+            let mut evidence =
+                serde_json::json!([merged.until_ms, fence.recorded_at, limit.window]);
+            if let (Some(used), Some(evidence)) = (&limit.used, evidence.as_array_mut()) {
+                evidence.push(used.clone());
+            }
+            row.block.evidence = evidence.to_string();
         }
         drop(blocks);
         crate::block_storage::write_source(self.conn, &row).map_err(err)?;

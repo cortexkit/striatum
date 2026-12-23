@@ -126,6 +126,17 @@ pub(super) fn prepare(
     };
     let classifier = crate::routing_v1::classifier::matches_consumer(consumer);
     let tier_consumer = tier_consumer(params, request);
+    if !inputs.opened.is_empty() {
+        if let Some(classes) = &mut priced.classes {
+            saved_reset::lift_quota_walls(&mut snapshot, inputs.opened.at_limit().is_empty(), {
+                let classes = &*classes;
+                facts
+                    .iter()
+                    .filter(|fact| classes.serves_with(fact, priced_per_token, &inputs.opened))
+            });
+            classes.opened.clone_from(&inputs.opened);
+        }
+    }
     let configured_tiers = if service_tier.is_none() {
         priced
             .classes
@@ -156,6 +167,7 @@ pub(super) fn prepare(
             registry,
             priced_per_token,
             sticky_credential,
+            inputs.judges_used_up,
         );
     }
     let at_tier = AtTier::new(

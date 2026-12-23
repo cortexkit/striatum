@@ -97,6 +97,11 @@ pub struct QuotaWindow {
     /// Normalized percent used, 0-100. For header readings this is the
     /// reference's rounded value, so a raw 0.995 reads as 100.
     pub used_percent: f64,
+    /// The provider's own percent where the producer reports a different
+    /// effective one (see `RateWindow::measured_percent`). Evidence about a
+    /// limit reads this one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub measured_percent: Option<f64>,
     /// The original raw utilization fraction before normalization, when the
     /// value is header-derived. Only this value can confirm exhaustion; the
     /// allocator itself never confirms from a view (see `evidence`).
@@ -109,6 +114,12 @@ pub struct QuotaWindow {
     pub source: ObservationSource,
 }
 
+impl QuotaWindow {
+    pub fn measured(&self) -> f64 {
+        self.measured_percent.unwrap_or(self.used_percent)
+    }
+}
+
 /// One producer-published scoped window (Insula `extraRateWindows[]`). It is
 /// keyed by producer scope id plus `window_minutes`, never by title.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -118,7 +129,16 @@ pub struct ScopedWindow {
     /// Percent used. May be non-finite when the producer sent garbage; a
     /// non-finite value is not exhaustion and never joins the weight.
     pub used_percent: f64,
+    /// As in [`QuotaWindow::measured_percent`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub measured_percent: Option<f64>,
     pub resets_at: ResetTime,
+}
+
+impl ScopedWindow {
+    pub fn measured(&self) -> f64 {
+        self.measured_percent.unwrap_or(self.used_percent)
+    }
 }
 
 /// The entry's scoped list. A missing list and an explicitly empty list both
@@ -503,6 +523,11 @@ pub struct AllocatorPolicy {
     pub reserve_five_hour: f64,
     /// Reserve on the general 7d window, in percentage points.
     pub reserve_seven_day: f64,
+    /// Whether a person set `reserve_seven_day`. Work that would otherwise
+    /// stop may use up the built-in reserve, never one that a person set. Not
+    /// part of the published policy.
+    #[serde(skip)]
+    pub weekly_reserve_set: bool,
     /// Reserve on a family's scoped window (0, as the reference outside its killswitch).
     pub reserve_scoped: f64,
     /// Points a Broca cold admission prefers to have spendable on every
@@ -583,6 +608,7 @@ impl Default for AllocatorPolicy {
             policy_version: 2,
             reserve_five_hour: 1.0,
             reserve_seven_day: 1.0,
+            weekly_reserve_set: false,
             reserve_scoped: 0.0,
             broca_floor_points: 5.0,
             estimated_request_bytes: 32 * 1024,

@@ -166,6 +166,7 @@ fn adapt_scoped(quota: &Value) -> ScopedList {
                 // JSON holds null for the NaN the plugin evaluated.
                 let remaining = item["remainingPercent"].as_f64().unwrap_or(f64::NAN);
                 ScopedWindow {
+                    measured_percent: None,
                     scope_id,
                     window_minutes: 10_080,
                     used_percent: 100.0 - remaining,

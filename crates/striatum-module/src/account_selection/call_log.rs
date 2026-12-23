@@ -3,6 +3,19 @@
 use super::*;
 use std::sync::{Arc, Mutex};
 
+/// Whether the consumer declares work that somebody waits for, or a person
+/// said so in the settings. Work that nobody declared counts as background.
+pub(crate) fn is_wanted_work(
+    config: &std::sync::Arc<crate::config_overrides::LiveConfig>,
+    consumer: &str,
+) -> bool {
+    use cortexkit_role_routing::declarations::ConsumerPriority;
+    matches!(
+        crate::routing_v1::consumers::effective(config).declared_priority(consumer),
+        Some(ConsumerPriority::Interactive | ConsumerPriority::Blocking | ConsumerPriority::Worker)
+    )
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct AccountCall {
     surface: &'static str,
@@ -242,6 +255,18 @@ impl AccountCall {
                     .priority
             })
             .unwrap_or_default()
+    }
+
+    /// Whether the consumer on the decision this call is bound to declares
+    /// itself as work that somebody waits for. Upkeep declares `background`,
+    /// and a consumer that declares no class isn't taken for more than that.
+    pub(super) fn declares_wanted_work(
+        &self,
+        config: &std::sync::Arc<crate::config_overrides::LiveConfig>,
+    ) -> bool {
+        self.consumer
+            .as_deref()
+            .is_some_and(|consumer| is_wanted_work(config, consumer))
     }
 
     fn pressure(&self, ctx: &CommandContext, model: &str, accounts: Vec<Value>) -> Value {

@@ -312,6 +312,7 @@ fn credential_probe_preserves_the_paid_credits_classification() {
 /// A seven-day reading at `used` percent, resetting long after `NOW`.
 fn weekly(used: f64) -> QuotaReading {
     let window = QuotaWindow {
+        measured_percent: None,
         used_percent: used,
         raw_utilization: None,
         source: ObservationSource::Poll,
@@ -450,6 +451,7 @@ fn credit_accounts_spread_by_recent_load_not_by_lifetime_history() {
 
 fn reading(used: f64, pool: &str) -> QuotaReading {
     let window = QuotaWindow {
+        measured_percent: None,
         used_percent: used,
         raw_utilization: None,
         source: ObservationSource::Poll,

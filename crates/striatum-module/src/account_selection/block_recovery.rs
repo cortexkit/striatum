@@ -323,7 +323,7 @@ pub(super) fn reading_usage(entry: &Value) -> Option<striatum_core::quota::Usage
 
 /// A pool window under 100% used: evidence its pool can serve again.
 fn pool_window_open(window: &RateWindow) -> bool {
-    window.used_percent.is_finite() && (0.0..100.0).contains(&window.used_percent)
+    (0.0..100.0).contains(&window.measured_percent())
 }
 
 /// The pool a block is keyed to by name, with its window length when the
@@ -415,8 +415,8 @@ pub(super) fn named_pool_blocks_spent(
 
 /// A pool window at or above 100% used whose reset has not yet passed.
 fn pool_window_spent(window: &RateWindow, now_ms: i64) -> bool {
-    window.used_percent.is_finite()
-        && window.used_percent >= 100.0
+    window.measured_percent().is_finite()
+        && window.measured_percent() >= 100.0
         && window
             .resets_at
             .as_deref()
@@ -648,10 +648,56 @@ fn clear_recovered_route(
     at: i64,
 ) -> RouteStateResult<()> {
     match model {
-        Some(model) => tx.clear_account_route_fence_before(provider, credential, model, at),
+        Some(model) => {
+            tx.clear_account_route_fence_before("account_route", provider, credential, model, at)
+        }
         None => tx.clear_account_route_fences_before(provider, credential, at),
     }
     .map(|_| ())
+}
+
+/// The limit that a refusal named although the last reading showed room in it:
+/// the refused pool and the percent that the reading showed. `None` for every
+/// other block, and for one from before routing kept the number.
+pub(super) fn contradicted_limit(
+    origin: &striatum_store::FenceRecheck,
+) -> Option<(striatum_core::accounts::PoolKey, f64)> {
+    if origin.kind != "non_quota_route" {
+        return None;
+    }
+    let evidence: Value = serde_json::from_str(&origin.evidence).ok()?;
+    let limit = evidence.get(3)?;
+    Some((
+        serde_json::from_value(limit["pool"].clone()).ok()?,
+        limit["used_percent"].as_f64()?,
+    ))
+}
+
+/// When a later reading proves that a refusal which readings contradicted was a
+/// real limit that has been set back since: its window stood above half when
+/// the provider refused, and stands at most at half now. The use of a window
+/// falls only through a reset. Returns the reading's time.
+///
+/// A refusal at which the window stood at half or below proves nothing this
+/// way: readings contradict it for ever, and it must not reopen with each.
+pub(super) fn contradicted_limit_set_back(
+    origin: &striatum_store::FenceRecheck,
+    account: &str,
+    quota: &AccountQuotaState,
+    now: EpochMs,
+    policy: &AllocatorPolicy,
+) -> Option<EpochMs> {
+    use striatum_core::accounts::pools::{at_most_half, shows_reset};
+
+    let (pool, used) = contradicted_limit(origin)?;
+    if at_most_half(used) {
+        return None;
+    }
+    let latest = crate::credential_fences::latest_reading_for_account(quota, account)?;
+    let reading = quota_reading_for_model(&latest.entry, account, None, &[])?;
+    shows_reset(Some(&pool), origin.evidence_at, &reading, now, policy)
+        .then_some(reading.observed_at_ms)
+        .flatten()
 }
 
 pub(crate) fn repair_route_fences(

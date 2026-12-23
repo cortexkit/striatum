@@ -189,17 +189,18 @@ impl BlockState {
         });
     }
 
-    /// Clear only the named model's route evidence whose latest report time
+    /// Clear only the named model's route evidence of `kind` whose latest report time
     /// (or recorded time when unreported) is strictly before the cutoff.
     pub fn dry_run_clear_route(
         &mut self,
+        kind: &str,
         provider: &str,
         credential: &str,
         model: &str,
         before: i64,
     ) {
         self.edit_blocks(|row| {
-            if row.block.kind == "account_route"
+            if row.block.kind == kind
                 && row.block.scope.provider == provider
                 && row.block.scope.credential_id.as_deref() == Some(credential)
                 && row.block.scope.model.as_deref() == Some(model)

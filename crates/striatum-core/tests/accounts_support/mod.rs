@@ -21,6 +21,7 @@ pub fn credential_id(account: &str) -> String {
 
 pub fn window(used_percent: f64, resets_at: ResetTime, minutes: u32) -> QuotaWindow {
     QuotaWindow {
+        measured_percent: None,
         used_percent,
         raw_utilization: None,
         resets_at,
@@ -48,6 +49,7 @@ pub fn reading(five_used: f64, seven_used: f64) -> QuotaReading {
 
 pub fn fable_window(used_percent: f64) -> ScopedWindow {
     ScopedWindow {
+        measured_percent: None,
         scope_id: "Fable".into(),
         window_minutes: 10_080,
         used_percent,

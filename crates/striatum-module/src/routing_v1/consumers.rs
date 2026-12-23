@@ -625,18 +625,45 @@ impl Registry {
                 workload,
             );
         }
-        // Operator overrides are resolved after inheritance: an ancestor
-        // override must beat even a child's explicit declaration.
         result.priority = Some(
-            self.priorities
-                .iter()
-                .filter(|(name, _)| crate::config_policy::consumer_matches(name, consumer))
-                .max_by_key(|(name, _)| crate::config_policy::consumer_specificity(name))
-                .map(|(_, priority)| *priority)
+            self.priority_override(consumer)
                 .or(result.priority)
                 .unwrap_or_default(),
         );
         result
+    }
+
+    /// Operator overrides are resolved after inheritance: an ancestor
+    /// override must beat even a child's explicit declaration.
+    fn priority_override(
+        &self,
+        consumer: &str,
+    ) -> Option<cortexkit_role_routing::declarations::ConsumerPriority> {
+        self.priorities
+            .iter()
+            .filter(|(name, _)| crate::config_policy::consumer_matches(name, consumer))
+            .max_by_key(|(name, _)| crate::config_policy::consumer_specificity(name))
+            .map(|(_, priority)| *priority)
+    }
+
+    /// The class that the consumer declares or that the operator gave it.
+    /// `None` when nobody said one, where [`Self::defaults_for`] says `worker`.
+    pub(crate) fn declared_priority(
+        &self,
+        consumer: &str,
+    ) -> Option<cortexkit_role_routing::declarations::ConsumerPriority> {
+        let owners = self.owners_for(consumer);
+        self.priority_override(consumer).or_else(|| {
+            self.defaults
+                .iter()
+                .filter(|(name, defaults)| {
+                    defaults.priority.is_some()
+                        && crate::config_policy::consumer_matches(name, consumer)
+                        && self.owners.get(*name) == owners
+                })
+                .max_by_key(|(name, _)| crate::config_policy::consumer_specificity(name))
+                .and_then(|(_, defaults)| defaults.priority)
+        })
     }
 
     /// Request members and then operator policy override inherited demand fields.
