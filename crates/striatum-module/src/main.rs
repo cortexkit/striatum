@@ -609,6 +609,7 @@ where
             loops.spawn(
                 "task profile refresh",
                 task_profile_refresh::refresh_loop(
+                    task_profile_refresh::cache(),
                     Arc::clone(store),
                     override_path.clone(),
                     Arc::clone(&broca_credentials),

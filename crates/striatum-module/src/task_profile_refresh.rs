@@ -349,11 +349,33 @@ fn refresh_cache(
     Ok(())
 }
 
+/// How long the first refresh lets the first model list go ahead. Without Model
+/// Catalog the list never comes, and the refresh then uses the stored one.
+const FIRST_CATALOG_WAIT: Duration = Duration::from_secs(60);
+
+/// Wait until this process has applied its first model list. Both jobs run on
+/// the one thread for heavy jobs, and a refresh over a long history holds it for
+/// up to a minute. Routing makes no choices before the list is applied, so the
+/// refresh must not come first.
+async fn wait_for_first_catalog(credentials: &crate::SharedBrocaCredentials) {
+    let applied = async {
+        while credentials
+            .lock()
+            .is_ok_and(|credentials| credentials.catalog_snapshot.is_none())
+        {
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+    };
+    let _ = tokio::time::timeout(FIRST_CATALOG_WAIT, applied).await;
+}
+
 pub(crate) async fn refresh_loop(
+    cache: &'static ProfileCache,
     store: Arc<SqliteRouteStateStore>,
     path: PathBuf,
     credentials: crate::SharedBrocaCredentials,
 ) {
+    wait_for_first_catalog(&credentials).await;
     let mut interval = tokio::time::interval(Duration::from_millis(PROFILE_REFRESH_MS as u64));
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
@@ -366,7 +388,7 @@ pub(crate) async fn refresh_loop(
             "task_profile_refresh",
             crate::stage_timing::spawn_heavy_job(move || {
                 refresh_cache(
-                    cache(),
+                    cache,
                     &store,
                     &path,
                     crate::now_ms() as i64,
@@ -919,6 +941,69 @@ mod tests {
             .snapshot()
             .lookup("mason", 75.0, &[high, missing])
             .is_empty());
+    }
+
+    /// The refresh loop on a cache of its own, with the time stopped.
+    fn start_refresh_loop(
+        label: &str,
+    ) -> (
+        Rig,
+        &'static ProfileCache,
+        crate::SharedBrocaCredentials,
+        tokio::task::JoinHandle<()>,
+    ) {
+        let rig = Rig::new(label);
+        let cache: &'static ProfileCache = Box::leak(Box::default());
+        let credentials = crate::SharedBrocaCredentials::default();
+        let refresh = tokio::spawn(refresh_loop(
+            cache,
+            Arc::clone(&rig.store),
+            rig.config.clone(),
+            Arc::clone(&credentials),
+        ));
+        (rig, cache, credentials, refresh)
+    }
+
+    /// Every refresh publishes a new snapshot, also one without any task.
+    async fn refreshed(cache: &ProfileCache, first: &Arc<ProfileSnapshot>) {
+        tokio::time::resume();
+        tokio::time::timeout(Duration::from_secs(60), async {
+            while Arc::ptr_eq(first, &cache.snapshot()) {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the refresh runs");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_first_refresh_lets_the_first_model_list_go_ahead() {
+        let (_rig, cache, credentials, refresh) = start_refresh_loop("after-first-catalog");
+        let first = cache.snapshot();
+        tokio::time::sleep(FIRST_CATALOG_WAIT / 2).await;
+        assert!(
+            Arc::ptr_eq(&first, &cache.snapshot()),
+            "no refresh before the model list is applied"
+        );
+        let catalog = crate::fusiform_catalog::decode_catalog_get(
+            &serde_json::to_vec(
+                &serde_json::json!({"catalog_version": 1, "resolved_at_ms": 1, "models": {}}),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        credentials.lock().unwrap().catalog_snapshot = Some(catalog);
+        refreshed(cache, &first).await;
+        refresh.abort();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_first_refresh_does_not_wait_forever_for_a_model_list() {
+        let (_rig, cache, _credentials, refresh) = start_refresh_loop("without-catalog");
+        let first = cache.snapshot();
+        tokio::time::sleep(FIRST_CATALOG_WAIT + Duration::from_secs(1)).await;
+        refreshed(cache, &first).await;
+        refresh.abort();
     }
 
     #[test]
