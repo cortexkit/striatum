@@ -343,8 +343,8 @@ fn publication_shares_snapshot_and_preserves_held_old_reader() {
             .unwrap(),
         &next
     ));
-    let base = base_rates_after(BTreeMap::new(), &next);
-    for (key, rates) in &next.rates {
+    let base = base_rates_after(Default::default(), &next);
+    for (key, rates) in next.rates.iter() {
         assert!(Arc::ptr_eq(&base[key], rates));
     }
 }

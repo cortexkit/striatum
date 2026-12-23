@@ -15,6 +15,8 @@ use cortexkit_claustrum_client::{ListedCredential, ScopedCredentialListing};
 use striatum_core::{make_route_key, ModelFact};
 use subc_protocol::session::{HealthReport, HealthStatus};
 
+use crate::shared::Shared;
+
 /// The same maximum age as the quota snapshot: a failed poll may keep the last
 /// good answer briefly, but cannot assert reachability indefinitely.
 const MAX_AGE_MS: u64 = 15 * 60 * 1000;
@@ -196,6 +198,17 @@ impl BrocaCredentials {
         )
     }
 
+    /// Drop the derived serving caches one at a time, printing what each held.
+    #[cfg(all(test, feature = "heap-measure"))]
+    pub(crate) fn release_serving_caches_for_measurement(&mut self) {
+        use crate::memory_measurements::release;
+        let data = Arc::make_mut(&mut self.inner);
+        let revision = std::mem::take(&mut data.serving_revision);
+        release("serving_revision.previous", revision.take_previous());
+        release("serving_revision.current", revision.current);
+        release("serving_refresh_inputs", data.serving_refresh_inputs.take());
+    }
+
     #[cfg(test)]
     pub(crate) fn api_test_credentials(facts: &[ModelFact]) -> Self {
         Self {
@@ -215,16 +228,41 @@ impl std::ops::DerefMut for BrocaCredentials {
     fn deref_mut(&mut self) -> &mut Self::Target {
         let data = Arc::make_mut(&mut self.inner);
         if let Some(current) = data.serving_revision.current.take() {
-            data.serving_revision.previous = Some(current);
+            data.serving_revision.previous = Mutex::new(Some(current));
         }
         data
     }
 }
 
-#[derive(Clone, Default)]
+#[derive(Default)]
 struct ServingRevision {
-    previous: Option<Arc<ServingInputs>>,
+    /// The inputs of the snapshot this one was changed from. The first
+    /// comparison takes them, so a replaced catalog isn't kept until the next
+    /// change.
+    previous: Mutex<Option<Arc<ServingInputs>>>,
     current: std::sync::OnceLock<Arc<ServingInputs>>,
+}
+
+impl ServingRevision {
+    fn take_previous(&self) -> Option<Arc<ServingInputs>> {
+        self.previous
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+    }
+}
+
+impl Clone for ServingRevision {
+    fn clone(&self) -> Self {
+        let previous = self
+            .previous
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Self {
+            previous: Mutex::new(previous.clone()),
+            current: self.current.clone(),
+        }
+    }
 }
 
 impl std::fmt::Debug for ServingRevision {
@@ -243,8 +281,8 @@ struct ServingInputs {
     declarations_seen: BTreeSet<String>,
     retained_declarations: BTreeSet<String>,
     billing: crate::fusiform_catalog::PlaneCatalog,
-    wire_apis: BTreeMap<String, String>,
-    wire_api_models: BTreeSet<String>,
+    wire_apis: Shared<BTreeMap<String, String>>,
+    wire_api_models: Shared<BTreeSet<String>>,
     priced_targets: BTreeMap<String, String>,
     routed_accounts: BTreeMap<String, Vec<String>>,
 }
@@ -256,7 +294,7 @@ struct ServingRefreshInputs {
     listed: Vec<ListedCredential>,
     declarations: BTreeMap<String, crate::routing_v1::runners::RunnerDeclaration>,
     billing: crate::fusiform_catalog::PlaneCatalog,
-    wire_apis: BTreeMap<String, String>,
+    wire_apis: Shared<BTreeMap<String, String>>,
     identities: Option<Vec<(String, String, Vec<String>)>>,
     provider_links: Vec<(String, Option<String>)>,
 }
@@ -357,9 +395,9 @@ pub struct CredentialData {
     pub(crate) classifier_models: BTreeMap<String, Vec<crate::routing_v1::classifier::ServedModel>>,
     pub(crate) plan_prices: serde_json::Value,
     pub(crate) concurrency_caps: crate::concurrency_caps::CapInputs,
-    pub(crate) wire_apis: BTreeMap<String, String>,
+    pub(crate) wire_apis: Shared<BTreeMap<String, String>>,
     /// Endpoint presence from served `wire.api`; `wire_apis` stores `wire.family`.
-    pub(crate) wire_api_models: BTreeSet<String>,
+    pub(crate) wire_api_models: Shared<BTreeSet<String>>,
     serving: BTreeMap<String, ServingMethod>,
     pub(crate) billing_catalog: crate::fusiform_catalog::PlaneCatalog,
     subscription_plan_providers: Option<HashSet<String>>,
@@ -618,7 +656,7 @@ impl CredentialData {
         self.serving_revision
             .current
             .get_or_init(|| {
-                if let Some(old) = self.serving_revision.previous.as_ref().filter(|old| {
+                let unchanged = self.serving_revision.take_previous().filter(|old| {
                     old.view == self.view
                         && old.listed == self.listed
                         && old.declarations == self.runner_declarations
@@ -629,12 +667,16 @@ impl CredentialData {
                         && old.wire_api_models == self.wire_api_models
                         && old.priced_targets == self.priced_targets
                         && old.routed_accounts == self.runner_routed_accounts
-                }) {
-                    return Arc::clone(old);
-                }
+                });
                 static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+                // Equal inputs keep their generation, but hold the current
+                // allocations: keeping the old ones would hold a second whole
+                // catalog after every refresh that changed nothing.
                 Arc::new(ServingInputs {
-                    generation: NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+                    generation: unchanged.map_or_else(
+                        || NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+                        |old| old.generation,
+                    ),
                     view: self.view.clone(),
                     listed: self.listed.clone(),
                     declarations: self.runner_declarations.clone(),
@@ -1282,6 +1324,9 @@ impl CredentialData {
             // Which credentials and accounts can serve each model is unchanged,
             // but concurrency caps read live quota values, so republish them.
             self.concurrency_caps.publish_roster(state);
+            // Equal, but possibly read from a newer catalog: hold that one's
+            // shared maps, not the replaced catalog's.
+            self.serving_refresh_inputs = Some(inputs);
             return;
         }
         self.refresh_serving_methods(state, &catalog.facts, at_ms, model_pools);

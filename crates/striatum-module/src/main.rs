@@ -80,6 +80,7 @@ mod select_policy;
 mod service_tiers;
 mod serving_index;
 mod settings_page;
+mod shared;
 mod shutdown;
 #[cfg(test)]
 mod slow_route_select_timing_tests;

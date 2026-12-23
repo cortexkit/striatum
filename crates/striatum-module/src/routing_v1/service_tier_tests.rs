@@ -112,7 +112,7 @@ pub(super) fn setup_for_method(
             .with_test_catalog(&serde_json::to_vec(&catalog).unwrap())
             .with_wire_apis(&wires),
     );
-    credentials.wire_apis = wires;
+    credentials.wire_apis = wires.into();
     credentials.publish_plan_prices(&served()["plan.prices — every curated row"]["response"]);
     let declaration =
         runners::parse_declaration(&json!({"runner":{"follows_account_choice":true}}))

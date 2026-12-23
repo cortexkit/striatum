@@ -8,6 +8,7 @@ use serde_json::Value;
 use striatum_core::BillingRate;
 
 use super::{error, FusiformCatalogError};
+use crate::shared::Shared;
 
 /// Fusiform `RateValue`, tagged by `state` (fusiform-core lib.rs): `priced`
 /// carries an amount (currency/units/exponent), `stated_zero` and `unpriced`
@@ -247,7 +248,7 @@ pub(super) struct ModelRates {
 /// entry rejects the page.
 pub(super) fn model_rates(
     models: &Value,
-) -> Result<BTreeMap<String, Arc<ModelRates>>, FusiformCatalogError> {
+) -> Result<Shared<BTreeMap<String, Arc<ModelRates>>>, FusiformCatalogError> {
     models
         .as_object()
         .ok_or_else(|| error("catalog models must be an object"))?

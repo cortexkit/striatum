@@ -168,7 +168,7 @@ fn rig(reply: &[u8]) -> Arc<Harness> {
     credentials.apply_listing(&listing(), NOW);
     credentials.catalog_snapshot = Some(snapshot);
     credentials.wire_api_models = wire_apis.keys().cloned().collect();
-    credentials.wire_apis = wire_apis;
+    credentials.wire_apis = wire_apis.into();
     let mut billing = PlaneCatalog::ordinary_test_catalog(&facts).with_test_catalog(&catalog_bytes);
     for provider in ["openai", "anthropic", "google"] {
         let models: serde_json::Map<_, _> = catalog["models"]

@@ -32,7 +32,10 @@ use striatum_core::time_windows::{active_multiplier, decode_time_windows, TimeWi
 use striatum_core::{BillingPlane, BillingRate, RouteStateStore as _};
 use striatum_store::{FusiformCatalogCursor, FusiformFactUpdate, SqliteRouteStateStore};
 
-use crate::winner_ladder::{self, LadderSources};
+use crate::{
+    shared::Shared,
+    winner_ladder::{self, LadderSources},
+};
 
 #[cfg(test)]
 pub(crate) mod allocation_tests;
@@ -45,6 +48,8 @@ mod document_budget_tests;
 pub(crate) mod efforts;
 #[cfg(test)]
 pub(crate) mod fireworks_service_levels_tests;
+#[cfg(all(test, feature = "heap-measure"))]
+mod holder_heap_tests;
 #[cfg(test)]
 pub(crate) mod media_batch2_tests;
 mod media_grades;
@@ -343,10 +348,10 @@ pub(crate) struct CatalogSnapshot {
     cursor: FusiformCatalogCursor,
     facts: Vec<FusiformFactUpdate>,
     model_index: HashMap<String, usize>,
-    rates: BTreeMap<String, Arc<ModelRates>>,
-    pub(crate) wire_apis: BTreeMap<String, String>,
+    rates: Shared<BTreeMap<String, Arc<ModelRates>>>,
+    pub(crate) wire_apis: Shared<BTreeMap<String, String>>,
     /// Rows serving an endpoint in `wire.api`, distinct from `wire_apis`' wire families.
-    pub(crate) wire_api_models: BTreeSet<String>,
+    pub(crate) wire_api_models: Shared<BTreeSet<String>>,
     pub(crate) model_kinds: BTreeMap<String, String>,
     input_modalities: BTreeMap<String, Vec<String>>,
     audio_input_prices: BTreeMap<String, AudioInputPrice>,
@@ -619,7 +624,7 @@ struct BillingRule {
 struct PlanePage {
     plane: PlaneDescriptor,
     trust_id: Option<String>,
-    rates: BTreeMap<String, Arc<ModelRates>>,
+    rates: Shared<BTreeMap<String, Arc<ModelRates>>>,
     token_limits: BTreeMap<String, PlaneTokenLimits>,
     wire_apis: BTreeMap<String, String>,
     wire_api_models: BTreeSet<String>,
@@ -720,14 +725,14 @@ fn decode_plane_get(bytes: &[u8]) -> Result<PlaneReply, FusiformCatalogError> {
 /// own rates, plus the previous rates of every entry it could not read, so an
 /// unreadable entry keeps its prices instead of losing them.
 fn base_rates_after(
-    mut prior: BTreeMap<String, Arc<ModelRates>>,
+    prior: Shared<BTreeMap<String, Arc<ModelRates>>>,
     snapshot: &CatalogSnapshot,
-) -> BTreeMap<String, Arc<ModelRates>> {
+) -> Shared<BTreeMap<String, Arc<ModelRates>>> {
     let mut base = snapshot.rates.clone();
     for (provider_id, model_id) in &snapshot.retained {
         let served_key = format!("{provider_id}/{model_id}");
-        if let Some(rates) = prior.remove(&served_key) {
-            base.insert(served_key, rates);
+        if let Some(rates) = prior.get(&served_key) {
+            base.insert(served_key, Arc::clone(rates));
         }
     }
     base
@@ -774,8 +779,8 @@ impl RouteTimeWindows {
 pub(crate) struct PlaneCatalog {
     version: Option<i64>,
     trust_id: Option<String>,
-    base: BTreeMap<String, Arc<ModelRates>>,
-    pages: BTreeMap<(String, String), PlaneReply>,
+    base: Shared<BTreeMap<String, Arc<ModelRates>>>,
+    pages: Shared<BTreeMap<(String, String), PlaneReply>>,
     retry_at: BTreeMap<(String, String), tokio::time::Instant>,
     /// Time-of-day price schedules by the provider they name. A whole-catalog
     /// read replaces the map; a billing-plane read replaces only its own
@@ -997,7 +1002,8 @@ impl PlaneCatalog {
                                 rates: plane.rates.clone(),
                                 inherited: BTreeSet::new(),
                             }),
-                        )]),
+                        )])
+                        .into(),
                         billing_rules: vec![],
                         time_windows: vec![],
                         token_limits: BTreeMap::new(),
@@ -1295,10 +1301,10 @@ fn decode_catalog_get_legacy(bytes: &[u8]) -> Result<CatalogSnapshot, FusiformCa
             .map(|(index, fact)| (format!("{}/{}", fact.provider_id, fact.model_id), index))
             .collect(),
         facts,
-        rates,
+        rates: rates.into(),
         retained,
-        wire_apis,
-        wire_api_models,
+        wire_apis: wire_apis.into(),
+        wire_api_models: wire_api_models.into(),
         model_kinds,
         input_modalities,
         audio_input_prices,
@@ -2124,7 +2130,8 @@ mod multiplier_fallback_tests {
             base: std::collections::BTreeMap::from([(
                 format!("{provider}/{model}"),
                 rates(provider, model),
-            )]),
+            )])
+            .into(),
             pages: ["oauth", "apikey"]
                 .into_iter()
                 .map(|method| {
@@ -2371,11 +2378,13 @@ mod multiplier_fallback_tests {
             base: std::collections::BTreeMap::from([(
                 "anthropic/claude-sonnet-4-5".to_string(),
                 rates("anthropic", "claude-sonnet-4-5"),
-            )]),
+            )])
+            .into(),
             pages: std::collections::BTreeMap::from([(
                 ("anthropic".to_string(), "oauth".to_string()),
                 super::PlaneReply::Served(page),
-            )]),
+            )])
+            .into(),
             ..Default::default()
         };
         let plane = priced_catalog.for_route("anthropic/claude-sonnet-4-5", &oauth_serving(), true);
