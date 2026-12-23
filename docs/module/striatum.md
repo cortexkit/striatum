@@ -410,7 +410,7 @@ Tools the chosen runner must provide, as a list of capability tags. Default: non
 
 ### `/consumers/workload`
 
-Name of the kind of work this consumer does, used with the Model Catalog's per-workload advice (for example which reasoning level to use). Omit it when the consumer declares no workload. An unknown name is treated as none.
+Name of the kind of work this consumer does, used with the Model Catalog's per-workload advice (for example which reasoning level to use). The catalog can also mark a model as unsuitable for a kind of work, for example a large model for lookups. Routing then picks it only when no other model can do the job and none is about to be available again. A mark that you set yourself in the Model Catalog always holds. Omit it when the consumer declares no workload. An unknown name is treated as none.
 
 ### `/demand_exponent`
 

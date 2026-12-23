@@ -726,7 +726,7 @@ impl RequestInputs {
             project_views: Default::default(),
             efforts: effort_preview::Efforts {
                 models: catalog_snapshot.efforts.clone(),
-                workloads: Default::default(),
+                ..Default::default()
             },
             catalog_snapshot,
             fusiform_catalog,
@@ -1736,6 +1736,7 @@ async fn select_at_tier_attempt(
         workload: inputs.workload,
         effort_diagnostics: evaluation
             .map_or(&live_effort_diagnostics, |view| &view.effort_diagnostics),
+        marks_lifted: Default::default(),
         panel_seat,
         policy_memo: &shared.policy_memo,
         concurrency: &concurrency,
@@ -1801,8 +1802,9 @@ async fn select_at_tier_attempt(
     // route.select_panel pins each member to an already ranked route; it never
     // reads the quality bar, adequate routes, or exclusions from this scorer.
     // Ordinary route.what_if model previews still return all three diagnostics.
-    if let Some(view) = evaluation.filter(|_| !panel_seat) {
+    let record_evidence = |view: &Evaluation<'_>| {
         let mut evidence = view.evidence.lock().unwrap();
+        *evidence = Default::default();
         let scoring = Some(&mut evidence.scoring);
         let _ = selection.score_candidates_evaluated(usable, false, None, None, scoring);
         evidence.annotate(
@@ -1813,8 +1815,16 @@ async fn select_at_tier_attempt(
             free_routes,
             key_plan_covered,
         );
+    };
+    if let Some(view) = evaluation.filter(|_| !panel_seat) {
+        record_evidence(view);
     }
 
+    let decided = selection.decide(evaluation.is_none().then_some(&priced.provenance));
+    if let Some(view) = evaluation.filter(|_| !panel_seat && selection.marks_lifted.get()) {
+        // Show the candidates that this answer was chosen from.
+        record_evidence(view);
+    }
     let Decided {
         mut selected,
         basis,
@@ -1822,9 +1832,7 @@ async fn select_at_tier_attempt(
         request_pin,
         pin_reason,
         pin_outcome,
-    } = selection
-        .decide(evaluation.is_none().then_some(&priced.provenance))
-        .map_err(|failure| selection.refusal(failure))?;
+    } = decided.map_err(|failure| selection.refusal(failure))?;
     if consumer_policy.operator_ladder() {
         selection.check_ladder_variant(&selected, explicit_variant.as_deref())?;
     }
@@ -2307,6 +2315,9 @@ struct Selection<'a> {
     efforts: &'a effort_preview::Efforts,
     workload: Option<effort_preview::Workload>,
     effort_diagnostics: &'a std::sync::Mutex<effort_preview::Diagnostics>,
+    /// Whether the demand being decided found no model until the catalog's own
+    /// workload marks were lifted. See [`Selection::decide`].
+    marks_lifted: std::cell::Cell<bool>,
     panel_seat: bool,
     policy_memo: &'a config_overrides::SelectionPolicyMemo,
     concurrency: &'a striatum_core::concurrency_availability::ConcurrencyAvailability,
@@ -2357,7 +2368,7 @@ struct Selection<'a> {
 impl<'a> Selection<'a> {
     fn requested_harness_emptied_routes(&self) -> bool {
         // Static admission reads no demand, so one answer holds for a preview.
-        match self.preview {
+        match self.prepared() {
             Some(preview) => preview.harness_emptied(|| self.harness_emptied_routes()),
             None => self.harness_emptied_routes(),
         }
@@ -2586,7 +2597,7 @@ impl<'a> Selection<'a> {
                 .entry(self.sources.operator_config_path.to_path_buf())
                 .or_default() += 1;
         }
-        if let Some(preview) = self.preview {
+        if let Some(preview) = self.prepared() {
             return preview.score(self, available, pinned, explicit_variant, recovery_key);
         }
         let (input, keep_free_exempt) =
@@ -2973,12 +2984,13 @@ impl<'a> Selection<'a> {
         pinned: bool,
         explicit: Option<&str>,
     ) -> Result<effort_preview::Choice, effort_preview::Rejection> {
-        self.efforts.resolve(
+        self.efforts.resolve_lifting(
             fact,
             self.sources.catalog_targets,
             self.workload,
             pinned,
             explicit,
+            self.efforts.marks_lifted || self.marks_lifted.get(),
         )
     }
 

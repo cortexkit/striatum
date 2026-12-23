@@ -61,6 +61,10 @@ pub struct CatalogWorkload {
     pub default: Option<String>,
     pub minimum: Option<String>,
     pub excluded: bool,
+    /// The person who uses this computer set the exclusion, not the catalog's
+    /// publisher.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub excluded_by_user: bool,
 }
 
 impl SqliteRouteStateStore {

@@ -219,6 +219,12 @@ this evaluation, not every account that could run it. Missing task pricing
 does not imply free service, and a subscription stays `subscription` when its
 quota has no marginal cost before reset.
 
+A `pick` with `workload_mark_lifted: true` is a model that the public model store
+keeps from this kind of work. Routing picks one only when no model without such a
+mark can do the job and none of them returns shortly. `adequate` and `excluded`
+then describe the choice with those marks lifted. A mark that a person set on this
+computer is never lifted.
+
 `cost_usd` is the scorer's estimated economic **dollars per task**, including
 subscription value (the configured dollar value of consumed subscription quota)
 and pressure (the surcharge for scarce remaining quota), when task-profile pricing

@@ -66,6 +66,7 @@ mod project_runner_tests;
 mod quota_binding_tests;
 mod runner_enrollment_tests;
 mod warm_credential_tests;
+mod workload_marks_tests;
 mod zero_config_tests;
 
 /// The provider id the account allocator's quota readings are filed under

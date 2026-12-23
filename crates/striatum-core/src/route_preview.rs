@@ -595,6 +595,21 @@ impl<'a> RoutePreview<'a> {
         self.bars(requirements).fit(fact).clears
     }
 
+    /// Whether a route would be good enough for this demand, if nothing held it
+    /// back.
+    pub fn could_serve(&self, route_key: &str, requirements: &ModelRequirements) -> bool {
+        self.demand_is_valid(requirements)
+            && self
+                .input
+                .facts
+                .iter()
+                .filter(|fact| fact_route_keys(fact).route_key == route_key)
+                .any(|fact| {
+                    let fits = [self.bars(requirements).fit(fact)];
+                    !self.gate(&fits, 0..1).shortlist.is_empty()
+                })
+    }
+
     /// Highest clearing IQ for each grade selection can actually run, without
     /// building another scorer or pricing any of the routes again.
     pub fn fixed_eq_reaches(

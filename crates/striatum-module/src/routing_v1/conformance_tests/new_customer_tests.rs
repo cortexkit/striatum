@@ -23,7 +23,7 @@ use super::*;
 use crate::routing_v1::{consumers, runners::DescribeCache};
 use crate::settings_page::test_support_tests::{view, MODULE};
 
-const NOW: u64 = 1_800_000_000_000;
+pub(super) const NOW: u64 = 1_800_000_000_000;
 const RUNNER: &str = "broca";
 const WORKER: &str = "prefrontal.mason";
 /// A plan whose fee includes the usage, so the catalog lists every model at
@@ -34,8 +34,8 @@ const MIXED_PLAN: &str = "example-mixed-plan";
 const FREE_MODEL: &str = "k3-contributor";
 const PANEL: &str = "prefrontal.athena";
 
-struct Customer {
-    name: &'static str,
+pub(super) struct Customer {
+    pub(super) name: &'static str,
     /// Provider, login method and the providers whose models the login serves.
     login: Option<(&'static str, &'static str, &'static str)>,
     basis: (ChargeBasis, ChargeBasisSource),
@@ -74,7 +74,7 @@ const PLAN_BY_PERSON: (ChargeBasis, ChargeBasisSource) = (
 const METERED: (ChargeBasis, ChargeBasisSource) =
     (ChargeBasis::MeteredApi, ChargeBasisSource::Method);
 
-const CUSTOMERS: [Customer; 13] = [
+pub(super) const CUSTOMERS: [Customer; 13] = [
     customer("ChatGPT sign-in", "openai", "chatgpt", "openai", UNKNOWN),
     customer("Claude sign-in", "anthropic", "oauth", "anthropic", UNKNOWN),
     customer(
@@ -340,6 +340,11 @@ const PAID_KEY: ((&str, &str, &str), (ChargeBasis, ChargeBasisSource)) =
     (("openai", "apikey", "openai"), METERED);
 
 fn computer(customer: &Customer) -> Arc<Harness> {
+    computer_with(customer, |_| {})
+}
+
+/// `edit` changes the catalog before the computer reads it.
+pub(super) fn computer_with(customer: &Customer, edit: impl FnOnce(&mut Value)) -> Arc<Harness> {
     let harness = Harness::without_settings("new-customer");
     assert!(!harness.config_path_for_test().exists());
     let mut settings = None;
@@ -386,7 +391,8 @@ fn computer(customer: &Customer) -> Arc<Harness> {
         &listing,
         NOW as i64,
     );
-    let catalog = catalog();
+    let mut catalog = catalog();
+    edit(&mut catalog);
     let snapshot =
         crate::fusiform_catalog::decode_catalog_get(catalog.to_string().as_bytes()).unwrap();
     let shared = harness.credentials();

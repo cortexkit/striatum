@@ -249,7 +249,7 @@ pub(crate) fn choices_for_harness_with_effort_detail(
     let serving_catalog = store.get_selection_catalog().map_err(store_error)?;
     let efforts = routing_v1::effort_preview::Efforts {
         models: serving_catalog.efforts.clone(),
-        workloads: Default::default(),
+        ..Default::default()
     };
     let (mut facts, aliases) = picker_facts(&serving_catalog.facts, credentials);
     facts.retain(|fact| fact.mode_of.is_none());
@@ -308,7 +308,7 @@ pub(crate) fn page_models(
     };
     let efforts = routing_v1::effort_preview::Efforts {
         models: serving_catalog.efforts.clone(),
-        workloads: Default::default(),
+        ..Default::default()
     };
     let (mut facts, aliases) = picker_facts(&serving_catalog.facts, credentials);
     facts.retain(|fact| fact.mode_of.is_none());

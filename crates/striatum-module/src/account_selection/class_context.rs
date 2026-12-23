@@ -534,6 +534,23 @@ impl ClassContext {
         );
     }
 
+    /// Whether a blocked model returns in a moment: its logins are paused after
+    /// a rate limit or a failure, or another request is testing one. A used-up
+    /// quota or a refused login can last for days.
+    pub(crate) fn pauses_briefly(
+        &self,
+        fact: &striatum_core::ModelFact,
+        block: &AccountBlock,
+        priced: bool,
+    ) -> bool {
+        (block.lifetime == striatum_core::blocks::LifetimeClass::NonQuota
+            && block.credential_code.is_none())
+            || self.class(fact, priced).rows.into_iter().any(|row| {
+                self.probe_reserved_until(&fact.provider_id, &row.id)
+                    .is_some()
+            })
+    }
+
     pub(crate) fn remember_probe_holds(&self, other: &Self) {
         let holds = other.probe_holds().clone();
         self.probe_holds().extend(holds);
