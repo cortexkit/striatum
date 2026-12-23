@@ -7,6 +7,7 @@ use crate::saved_resets::Asked;
 mod forbidden_tests;
 mod limit_tests;
 mod run_tests;
+mod samples_tests;
 
 const NOW: u64 = 1_798_000_000_000;
 const MINUTE: u64 = 60_000;
@@ -456,6 +457,64 @@ async fn a_repeated_question_counts_with_its_newest_accounts() {
     given(&rig.ask(&request).await, SECOND);
 }
 
+/// In the middle of a turn a plugin asks with its pin, and may ask to move.
+#[tokio::test]
+async fn every_mode_waits_and_goes_on() {
+    let _clock = crate::InjectedClock::set(NOW);
+    for mode in ["renew", "reassign"] {
+        let mut rig = Rig::new(&[FIRST]).await;
+        let turn = rig.ask_id("turn").await;
+        given(&turn, FIRST);
+        rig.start("turn").await;
+        rig.read(Reading::new(FIRST, NOW - 1_000, 100.0));
+        rig.refuse("turn", FIRST, "seven_day").await;
+        let mut request = rig.request("turn");
+        request["admission_id"] = json!("next-request");
+        request["mode"] = json!(mode);
+        let pin = &turn.1["result"]["pin"];
+        request["expected_pin"] = json!({"id":pin["id"],"generation":pin["generation"]});
+        waits(&rig.ask(&request).await);
+        let asked = rig.question();
+        rig.answer(&asked, USED());
+        let _reset = crate::InjectedClock::set(NOW + 10_000);
+        rig.read(Reading::new(FIRST, NOW + 9_000, 0.0));
+        given(&rig.ask(&request).await, FIRST);
+    }
+}
+
+/// The older request shape, which names its runner in the body.
+#[tokio::test]
+async fn the_older_surface_answers_the_same() {
+    let _clock = crate::InjectedClock::set(NOW);
+    let mut rig = Rig::new(&[FIRST]).await;
+    rig.use_up_all().await;
+    let mut request = rig.request("work");
+    request["caller"] = json!({"runner":"broca"});
+    let reply = rig.ask(&request).await;
+    assert_eq!(reply.0, FrameType::Error, "{reply:?}");
+    assert_eq!(reply.1["code"], "no_route", "{reply:?}");
+    for (member, value) in [
+        ("reason", json!("concurrency_full")),
+        ("waiting_for", json!("saved_reset")),
+        ("reset_at_ms", json!(NOW + 5_000)),
+    ] {
+        assert_eq!(reply.1["detail"][member], value, "{reply:?}");
+    }
+    let asked = rig.question();
+    rig.answer(&asked, USED());
+    let _reset = crate::InjectedClock::set(NOW + 10_000);
+    rig.read(Reading::new(FIRST, NOW + 9_000, 99.4));
+    let work = rig.ask(&request).await;
+    // Its last percent opens here, too, but not against the refusal.
+    assert_eq!(work.1["detail"]["waiting_for"], "saved_reset", "{work:?}");
+    rig.read(Reading::new(FIRST, NOW + 9_500, 0.0));
+    given(&rig.ask(&request).await, FIRST);
+
+    let last_percent = Rig::new(&[FIRST]).await;
+    last_percent.read(Reading::new(FIRST, NOW + 9_000, 99.4));
+    given(&last_percent.ask(&request).await, FIRST);
+}
+
 #[tokio::test]
 async fn no_preview_asks_or_shows_the_wait() {
     let _clock = crate::InjectedClock::set(NOW);
@@ -470,10 +529,13 @@ async fn no_preview_asks_or_shows_the_wait() {
         ("route.head_choices", json!({"runner_module":"broca"})),
         ("route.settings_page", json!({})),
     ] {
+        let mut answered = false;
         for route in [&operator, &rig.owner] {
             let reply = route.call(method, &params).await;
+            answered |= reply.0 == FrameType::Response;
             assert!(!reply.1.to_string().contains("saved_reset"), "{reply:?}");
         }
+        assert!(answered, "{method} was refused");
     }
     rig.no_question();
 }
