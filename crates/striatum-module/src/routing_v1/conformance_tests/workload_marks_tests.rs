@@ -172,3 +172,29 @@ async fn an_empty_panel_is_seated_without_the_marks() {
     let seats = reply["result"]["seats"].as_array().unwrap();
     assert_eq!(seats.len(), 1, "{reply}");
 }
+
+#[tokio::test]
+async fn a_model_without_a_mark_that_is_full_is_waited_for() {
+    const PLAN: &str = "kimi-code-plan-global";
+    let _clock = crate::InjectedClock::set(NOW);
+    let harness = customer("Kimi plan key and an allowed OpenAI key", |catalog| {
+        for (key, row) in catalog["models"].as_object_mut().unwrap() {
+            row["workload.lookup.excluded"] = json!(key != &format!("{PLAN}/k3"));
+        }
+    });
+    harness.edit_config(|config| {
+        config["concurrency"] = json!({"providers": {PLAN: {"limit": 1}}});
+    });
+    let (_, reply) = look_up(&harness).await;
+    assert_eq!(reply["result"]["route"]["model"], "k3", "{reply}");
+    let runner = harness.bind(reserved("broca"), None).await;
+    let admission = json!({
+        "decision_id": reply["result"]["decision_id"], "admission_id": "example-run",
+    });
+    let (frame, admitted) = runner.call("route.account_for", &admission).await;
+    assert_eq!(frame, FrameType::Response, "{admitted}");
+
+    let (frame, reply) = look_up(&harness).await;
+    assert_eq!(frame, FrameType::Error, "{reply}");
+    assert_eq!(reply["detail"]["reason"], "concurrency_full", "{reply}");
+}

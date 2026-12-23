@@ -102,8 +102,9 @@ async fn simulate(route: &Route, page: &Value) -> Value {
     reply["result"].clone()
 }
 
-/// Selection takes such a key for a plan, also before the vault has said how it
-/// is billed. The page and the question about paid keys have to agree.
+/// Selection takes an API key for a plan when the key's price page says that it
+/// uses up a plan's quota, also before the vault has said how the key is billed.
+/// The page and the question about paid keys have to agree.
 #[tokio::test]
 async fn a_key_priced_from_plan_quota_is_a_plan_and_opens_no_question() {
     let _clock = crate::InjectedClock::set(NOW);

@@ -159,7 +159,8 @@ pub(super) const CUSTOMERS: [Customer; 13] = [
     },
 ];
 
-/// The row, the module that asks, its consumer and the demand (IQ, EQ).
+/// The row, the module that asks, its consumer and the demand:
+/// the reasoning (IQ) and collaboration (EQ) levels, 0 to 100.
 const JOBS: [(&str, &str, &str, (u8, u8)); 9] = [
     ("worker, difficulty 10", "prefrontal", WORKER, (10, 20)),
     ("worker, difficulty 50", "prefrontal", WORKER, (50, 20)),
