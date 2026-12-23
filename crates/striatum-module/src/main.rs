@@ -73,6 +73,7 @@ mod routing_cli;
 mod routing_clock;
 mod routing_v1;
 mod runtime_lag;
+mod saved_resets;
 mod seat_accounts;
 mod select;
 mod select_concurrency;

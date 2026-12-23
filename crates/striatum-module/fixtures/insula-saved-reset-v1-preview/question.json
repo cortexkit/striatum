@@ -1,0 +1,13 @@
+{
+  "method": "usage.request_saved_reset",
+  "params": {
+    "provider": "claude",
+    "credential_refs": [
+      "oauth:anthropic:example-a",
+      "oauth:anthropic:example-b"
+    ],
+    "model_window_ids": [
+      "example-model-weekly"
+    ]
+  }
+}

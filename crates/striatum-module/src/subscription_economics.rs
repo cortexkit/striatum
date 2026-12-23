@@ -39,6 +39,10 @@ use striatum_core::{
 struct EconomicsCache {
     pools: HashMap<String, SubscriptionPool>,
     plan_values: HashMap<String, ProviderValues>,
+    /// `insula`'s provider name for each pool whose accounts can hold saved
+    /// resets, and the switch that says when those are used.
+    saved_reset_providers: HashMap<String, String>,
+    saved_resets: Arc<crate::saved_resets::SavedResets>,
     unpriced_tiers: BTreeSet<String>,
     refreshed_at_ms: i64,
 }
@@ -491,6 +495,7 @@ fn build_accounts(
 ) -> EconomicsCache {
     let mut out = EconomicsCache {
         refreshed_at_ms: now,
+        saved_resets: Arc::clone(&state.saved_resets),
         ..Default::default()
     };
     let mut plans = BTreeMap::<(String, PlanGroup), PlanBuilder>::new();
@@ -579,6 +584,11 @@ fn build_accounts(
                 })
             })
             .unwrap_or(DEFAULT_PLAN_FEE_USD);
+        if crate::saved_resets::PROVIDERS.contains(&reading.provider.as_str()) {
+            out.saved_reset_providers
+                .entry(provider.into())
+                .or_insert_with(|| reading.provider.clone());
+        }
         out.pools
             .entry(provider.into())
             .or_insert_with(|| SubscriptionPool {
@@ -894,21 +904,6 @@ fn unpriced_tiers(
     out
 }
 
-fn set_banked_allowance(pools: &mut HashMap<String, SubscriptionPool>, now: i64) {
-    let free: BTreeSet<String> = pools
-        .iter()
-        .filter(|(_, p)| {
-            p.plans
-                .iter()
-                .any(|plan| plan.has_free_headroom(p.keep_free_percent, false, now))
-        })
-        .map(|(provider, _)| provider.clone())
-        .collect();
-    for (provider, pool) in pools {
-        pool.allow_banked = !free.iter().any(|p| p != provider);
-    }
-}
-
 pub(crate) fn health_detail() -> Value {
     cache()
         .lock()
@@ -937,14 +932,14 @@ fn overlay_economics(
     now: i64,
     pricing: &RoutePricing,
 ) {
-    overlay_pools_with_values(
-        economics.pools.clone(),
-        &economics.plan_values,
-        snapshot,
-        facts,
-        now,
-        pricing,
-    );
+    let mut pools = economics.pools.clone();
+    for (provider, name) in &economics.saved_reset_providers {
+        if let Some(pool) = pools.get_mut(provider) {
+            // Read here, not at the last refresh: "switched off" counts at once.
+            pool.banked_as_capacity = economics.saved_resets.used_when_work_stops(name);
+        }
+    }
+    overlay_pools_with_values(pools, &economics.plan_values, snapshot, facts, now, pricing);
 }
 
 #[cfg(test)]
@@ -1003,10 +998,8 @@ fn overlay_pools(
 }
 
 /// Attach the cached subscription pools to the selection's snapshot. Every
-/// pool takes its keep-free reserve from the selection's `pricing`, including a
-/// pool whose provider has no fact here: `set_banked_allowance` compares pools
-/// with each other, so one pool on a reserve read at an earlier refresh would
-/// change whether the others may spend banked resets.
+/// pool takes its keep-free reserve from the selection's `pricing`, not from
+/// the settings at the last refresh.
 fn overlay_pools_with_values(
     mut pools: HashMap<String, SubscriptionPool>,
     values: &HashMap<String, ProviderValues>,
@@ -1028,7 +1021,6 @@ fn overlay_pools_with_values(
     }
     for (provider, pool) in pools.iter_mut() {
         pool.keep_free_percent = pricing.keep_free_percent(provider);
-        pool.banked_as_capacity = pricing.banked_resets_capacity.contains(provider);
         let elapsed = (now - pool.now_ms).max(0) as f64 / 3_600_000.0;
         for plan in &mut pool.plans {
             if elapsed > 0.25 {
@@ -1067,9 +1059,6 @@ fn overlay_pools_with_values(
         }
         pool.now_ms = now;
     }
-    // Prefer unreserved live quota on any other subscription plan before
-    // crediting a banked reset as emergency capacity on the depleted plan.
-    set_banked_allowance(&mut pools, now);
     let shared: HashMap<_, _> = pools
         .into_iter()
         .map(|(key, value)| (key, Arc::new(value)))
@@ -2840,65 +2829,73 @@ mod tests {
     }
 
     #[test]
-    fn free_other_provider_disables_banked_reserves() {
-        let mut pools = build(&state(3.0, None), &report(), &prices(), NOW).pools;
-        let mut codex = pools["anthropic"].clone();
-        codex.provider = "openai".into();
-        codex.plans[0].accounts[0].weekly_used = 95.0;
-        pools.insert("openai".into(), codex);
-        set_banked_allowance(&mut pools, NOW);
-        assert!(!pools["openai"].allow_banked);
-        let no_bank = pools["openai"].price(0.1, None, 0.0, false).unwrap();
-        assert_eq!(no_bank.banked_resets_applied, 0);
-        pools.get_mut("anthropic").unwrap().plans[0].accounts[0].weekly_used = 100.0;
-        set_banked_allowance(&mut pools, NOW);
-        assert!(pools["openai"].allow_banked);
-        assert_eq!(
-            pools["openai"]
-                .price(0.1, None, 0.0, false)
-                .unwrap()
-                .banked_resets_applied,
-            1
-        );
-    }
-
-    #[test]
-    fn every_pool_is_reserved_on_the_selection_pricing_including_providers_without_facts() {
-        // The cached anthropic pool still carries the 0% reserve in force when
-        // the cache was last refreshed; this selection's configuration keeps
-        // all of anthropic's quota free. Only openai has catalog facts.
+    fn a_pool_is_reserved_on_the_selection_pricing_not_the_cached_one() {
         let mut pools = build(&state(3.0, None), &report(), &prices(), NOW).pools;
         pools.get_mut("anthropic").unwrap().keep_free_percent = 0.0;
-        let mut codex = pools["anthropic"].clone();
-        codex.provider = "openai".into();
-        codex.plans[0].accounts[0].weekly_used = 95.0;
-        pools.insert("openai".into(), codex);
         let pricing = RoutePricing {
             keep_free_percent: HashMap::from([("anthropic".into(), 100.0)]),
             ..Default::default()
         };
-        let facts: Vec<ModelFact> = vec![serde_json::from_value(json!({
-            "providerID":"openai", "modelID":"gpt-6-luna", "confidence":"curated",
-            "scores":{"elo":1641.0,"eq":1555.0,"speed":0.0}, "costPerMTokOut":0.5
-        }))
-        .unwrap()];
+        let facts = [claude_fact()];
         let mut snapshot = ModelRouteStateSnapshot::default();
 
         overlay_pools(pools, &mut snapshot, &facts, NOW, &pricing);
 
-        // Under the selection's reserve anthropic has no free headroom, so the
-        // nearly spent openai plan may fall back on its banked resets. Judged on
-        // the stale 0% reserve, anthropic would look free and forbid them.
-        let openai = snapshot.by_capacity["openai/gpt-6-luna"]
+        let pool = snapshot.by_capacity["anthropic/claude-opus-5-5"]
             .subscription_pool
             .as_ref()
             .unwrap();
-        assert_eq!(openai.keep_free_percent, 0.0);
-        assert!(
-            openai.allow_banked,
-            "{}",
-            openai.reserve_diagnostic(openai.keep_free_percent, false)
-        );
+        assert_eq!(pool.keep_free_percent, 100.0);
+        assert!(!pool.available(pool.keep_free_percent, false));
+    }
+
+    fn claude_fact() -> ModelFact {
+        serde_json::from_value(json!({
+            "providerID":"anthropic", "modelID":"claude-opus-5-5", "confidence":"curated",
+            "scores":{"elo":1960.0,"eq":2200.0,"speed":0.0}, "costPerMTokOut":20.0
+        }))
+        .unwrap()
+    }
+
+    /// A saved reset is a week that's there only while it's used by itself
+    /// when work would stop. The switch counts at once, without a refresh.
+    #[test]
+    fn a_saved_reset_counts_in_the_price_only_when_work_would_use_it() {
+        let state = state(95.0, None);
+        let economics = build(&state, &report(), &prices(), NOW);
+        let applied = || {
+            let mut snapshot = ModelRouteStateSnapshot::default();
+            overlay_economics(
+                &economics,
+                &mut snapshot,
+                &[claude_fact()],
+                NOW,
+                &RoutePricing::default(),
+            );
+            let pool = snapshot.by_capacity["anthropic/claude-opus-5-5"]
+                .subscription_pool
+                .clone()
+                .unwrap();
+            pool.price(0.1, None, 0.0, false)
+                .unwrap()
+                .banked_resets_applied
+        };
+        assert_eq!(applied(), 0, "absent means by hand");
+        for (value, resets) in [
+            ("by_hand", 0),
+            ("before_expiry", 0),
+            ("when_work_stops", 3),
+            ("some_future_value", 0),
+        ] {
+            state
+                .saved_resets
+                .observe_usage(&json!({"savedResetUse":{"claude":value}}));
+            assert_eq!(applied(), resets, "{value}");
+        }
+        state
+            .saved_resets
+            .observe_usage(&json!({"savedResetUse":{"codex":"when_work_stops"}}));
+        assert_eq!(applied(), 0, "another provider's switch");
     }
 
     #[test]
@@ -2925,16 +2922,14 @@ mod tests {
         assert_eq!(quota.banked_kind_expiries_ms, vec![(expiry, 1)]);
 
         let mut pools = build(&s, &report(), &prices(), NOW).pools;
-        set_banked_allowance(&mut pools, NOW);
         let pool = pools.get_mut("anthropic").unwrap();
-        assert!(pool.allow_banked);
-        for capacity in [false, true] {
+        for (capacity, applied) in [(false, 0), (true, 1)] {
             pool.banked_as_capacity = capacity;
             assert_eq!(
                 pool.price(0.1, None, 0.0, false)
                     .unwrap()
                     .banked_resets_applied,
-                1,
+                applied,
                 "capacity={capacity}"
             );
         }
@@ -3067,7 +3062,6 @@ mod tests {
         let mut pools = build(&state, &Value::Null, &prices(), now).pools;
         pools.get_mut("anthropic").unwrap().keep_free_percent = 20.0;
         pools.get_mut("openai").unwrap().keep_free_percent = 0.0;
-        set_banked_allowance(&mut pools, now);
         let mut snapshot = ModelRouteStateSnapshot {
             now: now as f64,
             ..Default::default()

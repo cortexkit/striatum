@@ -892,3 +892,28 @@ Runner's manifest, copied byte for byte from a capture of its build `de0984fc2`
 (22 Dec 2026). It declares `broca.complete` and `broca.classifier` with their
 titles and descriptions. It holds no account, model or usage data. SHA-256:
 `ef075309d082298ebf6daad9e64245e68a6baa73dd2a17e677cb932e58478fef`.
+
+## Saved resets: Usage Limits' question, answers and `savedResetUse` (preview)
+
+`insula-saved-reset-v1-preview/` copies fourteen files byte for byte from the
+supplied `saved-resets-1223-samples.tar.gz`. They were written by hand from
+version 1 of the contract on 23 Dec 2026, not recorded from the module: a set
+from the real module replaces them. All ids are invented. Every copy matched
+the archive's own `SHA256SUMS`.
+
+| Imported path | SHA-256 |
+| --- | --- |
+| `insula-saved-reset-v1-preview/README.md` | `fd9c6bb8f3876e9d60c0df66d7322b555d9ecd6c9e790d28cf63765527580587` |
+| `insula-saved-reset-v1-preview/answer-none-comes_back_soon.json` | `e65cdfa0f263b44327711e27fed4d392657cb5c5bf0676500857a217afa6de0c` |
+| `insula-saved-reset-v1-preview/answer-none-failed.json` | `de923210a03a57df9b1cfe501a811b477b60a40f1fa5c3306b4ca860744bf7fa` |
+| `insula-saved-reset-v1-preview/answer-none-recently_used.json` | `bc47a508c1fb2336cad169e6405ccc5281335a27a8b395834937c356eba78ade` |
+| `insula-saved-reset-v1-preview/answer-none-switched_off.json` | `93537ddd9ef5e1f6103b66b117b485263566f7fe947eba08a0d43d3352bcc740` |
+| `insula-saved-reset-v1-preview/answer-none-unknown-reason.json` | `97efa33dd4885c769ca83301d70d80b58d2f0a37623a77274f0652e3b231fe62` |
+| `insula-saved-reset-v1-preview/answer-used-claude.json` | `0a9909f3243be8c559c45ac05a040ae622c79ac78c638b6fe04b524d1e5639be` |
+| `insula-saved-reset-v1-preview/answer-used-codex.json` | `4d2f5bdaa7945f866f878639dbb9ec3dd8b9e362a42725f2929464df84fb7fbe` |
+| `insula-saved-reset-v1-preview/question-no-model-windows.json` | `1af3b3ced265e536049b4f3a3e18f476c6f2b876ea91b7ed55b9ee4e9ee8911c` |
+| `insula-saved-reset-v1-preview/question.json` | `fbc4b820edae2fc59baffdb01cd5c1445af0cf1e1127cbe34afcf21be4dc5a80` |
+| `insula-saved-reset-v1-preview/usage-get-use-absent.json` | `27423b55ea49a9bccf1cd6cb28a6b4a5301affc209f91b3da4f3bcb2837b5a4e` |
+| `insula-saved-reset-v1-preview/usage-get-use-before-expiry.json` | `340323f621206a376f708572b034dc550630e86179694208a16a5aae7dd26bee` |
+| `insula-saved-reset-v1-preview/usage-get-use-both.json` | `dad670504d9b921b1cc9d7cebfbcfb40bd90f1f5a8b881d81cdcfcbbfe06878f` |
+| `insula-saved-reset-v1-preview/usage-get-use-unknown-value.json` | `9d63f4a647839e9b37f012b489bb0599dbc59cc9e557ee4fa1a6b772b7574be0` |

@@ -408,23 +408,12 @@ pub struct ProviderPolicy {
     /// Reserve this percentage of weekly quota for operator-facing sessions, from 0 to 100.
     #[schemars(title = "Weekly quota kept free for agents (%)")]
     pub keep_free_percent: Option<f64>,
-    /// Count saved quota resets only near exhaustion (`emergency`) or count all unexpired resets (`capacity`).
-    #[schemars(title = "When to count saved quota resets")]
-    pub banked_resets: BankedResets,
     /// Models this provider may serve. Omit to allow every model offered by the provider.
     #[schemars(title = "Allowed models")]
     pub models: Option<Vec<String>>,
     /// Account selection and spending rules that override the global account settings for this provider.
     #[schemars(title = "Account settings override")]
     pub accounts: ProviderAccountsPolicy,
-}
-
-#[derive(Debug, Clone, Copy, Default, PartialEq, Deserialize, Serialize, JsonSchema)]
-#[serde(rename_all = "snake_case")]
-pub enum BankedResets {
-    #[default]
-    Emergency,
-    Capacity,
 }
 
 /// Per-provider account controls. Metered fallback requires explicit opt-in.

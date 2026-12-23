@@ -141,7 +141,7 @@ async fn live_route_select_spends_an_expiring_week_only_with_surplus_quota() {
 #[tokio::test]
 async fn live_route_select_only_prices_a_pooled_tier_at_zero_if_both_logins_qualify() {
     let _clock = crate::InjectedClock::set(KIMI_NOW as u64);
-    let (harness, scenario, fixture) = setup(false);
+    let (harness, scenario, fixture) = setup();
     install_grok(&harness);
     let mut listing = install_key_only_kimi(&harness);
     add_second_grok_login(&mut listing);
@@ -163,7 +163,7 @@ async fn live_route_select_only_prices_a_pooled_tier_at_zero_if_both_logins_qual
         }
         let _pools = crate::subscription_economics::test_pools_with_recent_pace(
             &state,
-            scenario_pools(&fixture, false),
+            scenario_pools(&fixture),
             KIMI_NOW,
         );
         publish_kimi_state(state);
@@ -184,7 +184,7 @@ async fn live_route_select_only_prices_a_pooled_tier_at_zero_if_both_logins_qual
 #[tokio::test]
 async fn live_route_select_ignores_only_unusable_logins_without_a_reading_for_free_pricing() {
     let _clock = crate::InjectedClock::set(KIMI_NOW as u64);
-    let (harness, scenario, fixture) = setup(false);
+    let (harness, scenario, fixture) = setup();
     install_grok(&harness);
     let mut listing = install_key_only_kimi(&harness);
     add_second_grok_login(&mut listing);
@@ -204,7 +204,7 @@ async fn live_route_select_ignores_only_unusable_logins_without_a_reading_for_fr
         }
         let _pools = crate::subscription_economics::test_pools_with_recent_pace(
             &state,
-            scenario_pools(&fixture, false),
+            scenario_pools(&fixture),
             KIMI_NOW,
         );
         publish_kimi_state(state);
@@ -234,7 +234,7 @@ fn candidate<'a>(row: &'a Value, route: &str) -> &'a Value {
 #[tokio::test]
 async fn what_if_explains_an_observed_reset_even_without_enough_pace() {
     let _clock = crate::InjectedClock::set(KIMI_NOW as u64);
-    let (harness, scenario, fixture) = setup(false);
+    let (harness, scenario, fixture) = setup();
     install_grok(&harness);
     let listing = install_key_only_kimi(&harness);
     drop(scenario);
@@ -264,7 +264,7 @@ async fn sweep(
 ) -> Value {
     let _pools = crate::subscription_economics::test_pools_with_recent_pace(
         &state,
-        scenario_pools(fixture, false),
+        scenario_pools(fixture),
         KIMI_NOW,
     );
     publish_kimi_state(state);
@@ -296,7 +296,7 @@ async fn sweep(
 #[tokio::test]
 async fn quota_events_with_reset_jitter_show_pace_in_what_if() {
     let _clock = crate::InjectedClock::set(KIMI_NOW as u64);
-    let (harness, scenario, fixture) = setup(false);
+    let (harness, scenario, fixture) = setup();
     install_grok(&harness);
     let listing = install_key_only_kimi(&harness);
     harness.edit_config(|config| {
@@ -338,7 +338,7 @@ async fn quota_events_with_reset_jitter_show_pace_in_what_if() {
 #[tokio::test]
 async fn grok_overtakes_a_cheaper_route_and_free_ties_spend_the_soonest_reset() {
     let _clock = crate::InjectedClock::set(KIMI_NOW as u64);
-    let (harness, scenario, fixture) = setup(false);
+    let (harness, scenario, fixture) = setup();
     install_grok(&harness);
     let listing = install_key_only_kimi(&harness);
     harness.edit_config(|config| {
@@ -398,7 +398,7 @@ async fn grok_overtakes_a_cheaper_route_and_free_ties_spend_the_soonest_reset() 
 
         let _pools = crate::subscription_economics::test_pools_with_recent_pace(
             &state,
-            scenario_pools(&fixture, false),
+            scenario_pools(&fixture),
             KIMI_NOW,
         );
         let consumer = harness.bind(reserved(fixture::CONSUMER), None).await;
@@ -433,7 +433,7 @@ async fn grok_overtakes_a_cheaper_route_and_free_ties_spend_the_soonest_reset() 
 #[tokio::test]
 async fn what_if_prices_missing_short_corrected_or_non_surplus_pace_and_binding_short_window() {
     let _clock = crate::InjectedClock::set(KIMI_NOW as u64);
-    let (harness, scenario, fixture) = setup(false);
+    let (harness, scenario, fixture) = setup();
     install_grok(&harness);
     let listing = install_key_only_kimi(&harness);
     harness.edit_config(|config| {

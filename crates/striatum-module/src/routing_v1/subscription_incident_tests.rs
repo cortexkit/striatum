@@ -378,7 +378,6 @@ async fn iq85_worker_can_use_all_live_quota_above_fixed_margin() {
             let mut fixture = fixture.clone();
             fixture["keep_free_percent"] = json!(margin);
             let (harness, _pools, pool) = setup(&fixture, false);
-            assert!(!pool.allow_banked);
             assert_eq!(
                 pool.plans[0]
                     .accounts
@@ -416,9 +415,6 @@ fn iq85_worker_is_refused_only_when_every_live_account_is_at_margin() {
             account["used_percent"] = json!(used);
         }
         let (_harness, _pools, pool) = setup(&fixture, false);
-        // The live-only selector ignores saved resets. A separate route.select
-        // test checks the module's emergency pricing when it allows those resets.
-        assert!(!pool.allow_banked);
         let input = SelectModelRouteInput {
             target_agent: WORKER.into(),
             target_is_head: false,
@@ -502,27 +498,17 @@ fn install_profiles(fact: &ModelFact, now: i64) {
     );
 }
 
+/// Saved resets that nobody uses by itself are not quota that work can have.
 #[tokio::test]
-async fn v1_emergency_answer_prices_one_saved_reset() {
+async fn v1_finds_no_route_when_only_saved_resets_are_left() {
     let mut fixture = head_reserve_fixture();
     let _clock = crate::InjectedClock::set(fixture["now_ms"].as_u64().unwrap());
     fixture["keep_free_percent"] = json!(30.0);
     for account in fixture["accounts"].as_array_mut().unwrap() {
         account["used_percent"] = json!(100.0);
     }
-    // Unlike the live-only selector test, the real module recomputes banked
-    // eligibility. With no other provider headroom it may price one saved reset.
     let (harness, _pools, _) = setup(&fixture, false);
     let reply = select(&harness, Some("pi"), WORKER, json!({"iq":85,"eq":0})).await;
-    let pricing = subscription(&reply);
-    assert_eq!(pricing["bankedResetsApplied"], 1);
-    assert_eq!(pricing["availablePoints"], 70.0);
-    assert_eq!(pricing["keepFreePercent"], 30.0);
-    let task_price = &reply.1["result"]["detail"]["score"]["objective"]["taskPricing"];
-    assert_eq!(task_price["listCostUsd"], 0.02025);
-    assert_eq!(task_price["pressure"], 29.15451895043731);
-    assert_eq!(task_price["finalCostUsd"], 0.5903790087463555);
-    // resolve_price_rates omits the public quote for unmeasured subscription
-    // value (price_rates.rs:74-80); the unchanged fixture also has no input rate.
-    assert!(reply.1["result"].get("price").is_none());
+    assert_eq!(reply.0, FrameType::Error, "{reply:?}");
+    assert_eq!(reply.1["code"], "no_route", "{reply:?}");
 }

@@ -209,7 +209,7 @@ impl QuotaConsumer {
         write_frame(&mut self.stream, &frame)
             .await
             .map_err(|e| transport(e.to_string()))?;
-        let reply = self.read_reply(0, 0, corr).await?;
+        let reply = self.read_reply(0, 0, corr, READ_TIMEOUT).await?;
         if reply.header.ty == FrameType::Error {
             let detail = format!(
                 "route.open({module}) failed: {}",
@@ -325,7 +325,16 @@ impl QuotaConsumer {
         &mut self,
         body: serde_json::Value,
     ) -> Result<Vec<u8>, QuotaConsumerError> {
-        self.operation_at(self.route_channel, self.route_epoch, body)
+        self.operation_body_within(body, READ_TIMEOUT).await
+    }
+
+    /// An operation whose answer may take longer than an ordinary read.
+    pub(crate) async fn operation_body_within(
+        &mut self,
+        body: serde_json::Value,
+        limit: Duration,
+    ) -> Result<Vec<u8>, QuotaConsumerError> {
+        self.operation_at(self.route_channel, self.route_epoch, body, limit)
             .await
     }
 
@@ -334,6 +343,7 @@ impl QuotaConsumer {
         channel: u16,
         epoch: u32,
         body: serde_json::Value,
+        limit: Duration,
     ) -> Result<Vec<u8>, QuotaConsumerError> {
         let corr = self.corr();
         let frame = Frame::build(
@@ -348,7 +358,7 @@ impl QuotaConsumer {
         write_frame(&mut self.stream, &frame)
             .await
             .map_err(|e| transport(e.to_string()))?;
-        let reply = self.read_reply(channel, epoch, corr).await?;
+        let reply = self.read_reply(channel, epoch, corr, limit).await?;
         if reply.header.ty == FrameType::Error {
             let operation = body
                 .get("method")
@@ -396,9 +406,10 @@ impl QuotaConsumer {
         channel: u16,
         epoch: u32,
         corr: u64,
+        limit: Duration,
     ) -> Result<Frame, QuotaConsumerError> {
         loop {
-            let frame = tokio::time::timeout(READ_TIMEOUT, read_frame(&mut self.stream))
+            let frame = tokio::time::timeout(limit, read_frame(&mut self.stream))
                 .await
                 .map_err(|_| transport("timed out awaiting quota reply"))?
                 .map_err(|e| transport(e.to_string()))?

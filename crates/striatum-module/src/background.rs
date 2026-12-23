@@ -222,6 +222,16 @@ pub(super) async fn start(
             wake.clone(),
         ),
     );
+    let saved_resets = account_state
+        .lock()
+        .map(|state| Arc::clone(&state.saved_resets))
+        .map_err(|_| ModuleError::Message("account cache poisoned".into()))?;
+    if let Some(questions) = saved_resets.asker() {
+        loops.spawn(
+            "saved reset questions",
+            crate::saved_resets::run(saved_resets, questions, config.connection_file_path.clone()),
+        );
+    }
     loops.spawn(
         "runner declarations",
         routing_v1::runners::refresh_loop(

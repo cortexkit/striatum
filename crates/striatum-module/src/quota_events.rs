@@ -241,6 +241,11 @@ impl LiveQuota {
         );
         live.recent_pace = accounts.recent_pace;
         live.last_insula_error = None;
+        // A single account's event doesn't carry this member; its absence
+        // there says nothing.
+        if !incremental {
+            live.saved_resets.observe_usage(&envelope);
+        }
         let first_readings =
             self.first_readings(&live, &previous, &rows, incremental, at_ms as i64)?;
         Ok(CommittedQuota {

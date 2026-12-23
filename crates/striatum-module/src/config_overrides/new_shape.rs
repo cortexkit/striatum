@@ -548,17 +548,6 @@ impl LiveConfig {
             }
             section.resolve()?;
         }
-        for (id, mode) in patch.banked_resets.iter().flatten() {
-            if id.is_empty() || id.chars().any(char::is_whitespace) || id.contains('/') {
-                return Err(format!("invalid provider id {id:?}"));
-            }
-            patched
-                .config
-                .providers
-                .entry(id.clone())
-                .or_default()
-                .banked_resets = *mode;
-        }
         Ok(Self::new(patched.config, patched.document))
     }
 

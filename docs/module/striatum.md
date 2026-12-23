@@ -779,10 +779,6 @@ This provider's weekly quota reserve, from 0 to 100 percent. Omit it to use `/ac
 
 Consumers, with their dotted names, that may choose this provider's models automatically although `pin_only` or the billing rule for pay-per-use providers otherwise requires naming them. All other consumers still have to name a model. It never overrides `only_for`, `not_for`, `pin_only_for` or `/providers/models`, and it doesn't lift a `pin_only: true` set on a model. An empty list lets nobody, and records that decision.
 
-### `/providers/banked_resets`
-
-How saved quota resets (offered by some plans to refill a weekly window) affect pricing. `emergency` counts one only when an account is nearly out of weekly quota; `capacity` counts every unexpired saved reset as an extra weekly window. This changes how routing prices the provider, not when an account can serve: an account at its limit still waits until you apply the reset. Default: `emergency`.
-
 ### `/providers/keep_free_percent`
 
 Percentage of each account's weekly quota to keep free for the sessions you talk to directly, from 0 to 100. Background workers can't use that share; your own sessions can. Workers are also refused when an account's quota reading is missing and this is above 0. Default: `0`.
