@@ -369,12 +369,39 @@ fn account(
     if stale && windows.iter().any(|(_, window)| expired(window)) {
         return None;
     }
-    let &(weekly_name, weekly) = windows.iter().find(|(_, w)| {
-        w["windowKind"] == "weekly"
-            || w["windowMinutes"]
-                .as_i64()
-                .is_some_and(|m| m >= 7 * 24 * 60)
-    })?;
+    let weekly = windows
+        .iter()
+        .find(|(_, w)| {
+            w["windowKind"] == "weekly"
+                || w["windowMinutes"]
+                    .as_i64()
+                    .is_some_and(|m| m >= 7 * 24 * 60)
+        })
+        .copied();
+    // A producer can list the account's monthly total beside the per-model
+    // windows. It limits every model, so it isn't one of them.
+    let is_total = |extra: &Value| {
+        extra["window"]["windowKind"] == "monthly" && extra["window"]["modelScope"] == "all"
+    };
+    let monthly_total = usage["extraRateWindows"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|extra| is_total(extra))
+        .and_then(|extra| {
+            let key = crate::account_quota::recent_pace::scoped_key(extra["id"].as_str()?);
+            Some((key, extra.get("window")?))
+        });
+    if stale && monthly_total.as_ref().is_some_and(|(_, w)| expired(w)) {
+        return None;
+    }
+    // The price follows the plan's long limit. That's the month for a plan
+    // that has no weekly one.
+    let (weekly_name, weekly) = match (weekly, &monthly_total) {
+        (Some(window), _) => window,
+        (None, Some((name, window))) => (name.as_str(), *window),
+        (None, None) => return None,
+    };
     let used = |w: &Value| {
         w.get("rawUsedPercent")
             .and_then(Value::as_f64)
@@ -387,7 +414,14 @@ fn account(
         if reset <= now {
             return None;
         }
-        let duration = w["windowMinutes"].as_i64()? as f64 * 60_000.0;
+        let minutes = match w["windowMinutes"].as_i64() {
+            Some(minutes) => minutes,
+            None if w["windowKind"] == "monthly" => {
+                i64::from(striatum_core::accounts::MONTH_WINDOW_MINUTES)
+            }
+            None => return None,
+        };
+        let duration = minutes as f64 * 60_000.0;
         if duration <= 0.0 {
             return None;
         }
@@ -411,6 +445,8 @@ fn account(
     };
     let short_windows: Vec<_> = windows
         .iter()
+        .copied()
+        .chain(monthly_total.as_ref().map(|(name, w)| (name.as_str(), *w)))
         .filter(|(name, _)| *name != weekly_name)
         .filter_map(|(name, window)| {
             let bound = if window["windowKind"] == "monthly" && window["windowMinutes"].is_null() {
@@ -438,6 +474,7 @@ fn account(
         .as_array()
         .into_iter()
         .flatten()
+        .filter(|extra| !is_total(extra))
         .filter_map(|extra| {
             let window = extra.get("window")?;
             let minutes = window["windowMinutes"].as_i64()?;
@@ -2354,6 +2391,51 @@ mod tests {
             Some(50.0)
         );
         assert!(pool.available(20.0, true));
+    }
+
+    /// A plan without a week, as Kimi's: five hours and a monthly total that
+    /// states a reset but no length.
+    #[test]
+    fn a_plan_without_a_week_is_priced_by_its_monthly_total() {
+        use crate::account_selection::rfc3339;
+        let reading = |used: f64, resets_at: &str, five_hours: f64| {
+            let mut quota = state(30.0, None);
+            let entry = &mut quota.readings.readings.values_mut().next().unwrap().entry;
+            entry["usage"] = json!({
+                "secondary": {"usedPercent": five_hours, "windowMinutes": 300,
+                    "resetsAt": rfc3339(NOW + 2 * 3_600_000)},
+                "extraRateWindows": [{"id": "example-monthly", "title": "Total usage",
+                    "window": {"modelScope": "all", "windowKind": "monthly",
+                        "usedPercent": used, "resetsAt": resets_at}}]
+            });
+            account(entry, NOW)
+        };
+        let day = |days: i64| rfc3339(NOW + days * 24 * 3_600_000);
+
+        let half = reading(75.0, &day(15), 20.0).unwrap();
+        assert_eq!(half.weekly_used, 75.0);
+        assert_eq!(half.weekly_remaining_fraction, 0.5);
+        assert_eq!(half.short_windows.len(), 1, "the five hours alone");
+        assert!(
+            half.scoped_windows.is_empty(),
+            "the total isn't a model's window"
+        );
+        assert!(!half.short_walled);
+        assert!(reading(75.0, &day(15), 100.0).unwrap().short_walled);
+        assert!(
+            reading(75.0, &day(-1), 20.0).is_none(),
+            "its reset has passed"
+        );
+
+        // Beside a week, the month still closes the account.
+        let mut quota = state(30.0, None);
+        let entry = &mut quota.readings.readings.values_mut().next().unwrap().entry;
+        entry["usage"]["extraRateWindows"] = json!([{"id": "example-monthly",
+            "window": {"modelScope": "all", "windowKind": "monthly",
+                "usedPercent": 100.0, "resetsAt": day(9)}}]);
+        let both = account(entry, NOW).unwrap();
+        assert_eq!(both.weekly_used, 30.0);
+        assert!(both.short_walled);
     }
 
     #[test]
