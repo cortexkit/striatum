@@ -106,6 +106,8 @@ pub struct FusiformCatalogConsumer {
     pub(super) route_channel: u16,
     pub(super) route_epoch: u32,
     pub(super) next_corr: u64,
+    /// Whether a background cycle reads through this connection, not a request.
+    pub(super) background: bool,
 }
 
 impl FusiformCatalogConsumer {
@@ -140,6 +142,7 @@ impl FusiformCatalogConsumer {
             route_channel: 0,
             route_epoch: 0,
             next_corr,
+            background: false,
         };
         (consumer.route_channel, consumer.route_epoch) = consumer.route_open().await?;
         Ok(consumer)
@@ -149,6 +152,20 @@ impl FusiformCatalogConsumer {
         let corr = self.next_corr;
         self.next_corr = self.next_corr.wrapping_add(1).max(1);
         corr
+    }
+
+    /// Decode a reply off the async workers. A whole catalog allocates tens of
+    /// megabytes, so a background cycle decodes on the thread for heavy jobs; a
+    /// request must not wait for that thread.
+    async fn decode<T: Send + 'static>(
+        &self,
+        work: impl FnOnce() -> Result<T, FusiformCatalogError> + Send + 'static,
+    ) -> Result<T, FusiformCatalogError> {
+        super::finished(if self.background {
+            crate::stage_timing::spawn_heavy_job(work).await
+        } else {
+            crate::stage_timing::spawn_job_blocking(work).await
+        })
     }
 
     async fn note_refusal(&self, code: &str) {
@@ -297,6 +314,34 @@ impl FusiformCatalogConsumer {
     }
 }
 
+enum PagedRead {
+    Whole(Arc<CatalogSnapshot>),
+    More(Box<decode::CatalogPage>, String),
+    MixedTrust,
+}
+
+/// Decode one page of a whole-catalog read and add it to the pages before it.
+fn add_page(
+    before: Option<decode::CatalogPage>,
+    reply: Vec<u8>,
+) -> Result<PagedRead, FusiformCatalogError> {
+    let page = decode::CatalogPage::read(&reply, true)?;
+    drop(reply);
+    let next = page.next_page_token.clone();
+    let pages = match before {
+        Some(before) if before.trust_id != page.trust_id => return Ok(PagedRead::MixedTrust),
+        Some(mut before) => {
+            before.append(page)?;
+            before
+        }
+        None => page,
+    };
+    match next {
+        Some(token) => Ok(PagedRead::More(Box::new(pages), token)),
+        None => pages.finish().map(PagedRead::Whole),
+    }
+}
+
 pub(super) trait CatalogWire {
     fn credentials(&self) -> Option<crate::broca_credentials::SharedBrocaCredentials> {
         None
@@ -397,7 +442,7 @@ impl CatalogWire for FusiformCatalogConsumer {
             // not a failed ordinary catalog poll. Decode both response and error
             // frames as plane replies so either can carry a refusal.
             let frame = self.call_frame(body).await?;
-            let page = decode_plane_get(&frame.body)?;
+            let page = self.decode(move || decode_plane_get(&frame.body)).await?;
             if let PlaneReply::Refused { code, message } = &page {
                 if code == super::WITHDRAWN {
                     self.note_refusal(code).await;
@@ -487,27 +532,20 @@ impl CatalogWire for FusiformCatalogConsumer {
                     }
                     other => other?,
                 };
-                let page = decode::CatalogPage::read(&reply, true)?;
-                drop(reply);
-                if whole
-                    .as_ref()
-                    .is_some_and(|whole| whole.trust_id != page.trust_id)
-                {
-                    if restart == MAX_CATALOG_RESTARTS {
+                let before = whole.take();
+                let read = self.decode(move || add_page(before, reply)).await?;
+                let token = match read {
+                    PagedRead::Whole(snapshot) => return Ok(snapshot),
+                    PagedRead::More(pages, token) => {
+                        whole = Some(*pages);
+                        token
+                    }
+                    PagedRead::MixedTrust if restart == MAX_CATALOG_RESTARTS => {
                         return Err(super::mixed_trust());
                     }
                     // The catalog's trust changed between pages. Pages from
                     // both sides must not be combined, so read them all again.
-                    break;
-                }
-                let next = page.next_page_token.clone();
-                if let Some(whole) = whole.as_mut() {
-                    whole.append(page)?;
-                } else {
-                    whole = Some(page);
-                }
-                let Some(token) = next else {
-                    return whole.expect("at least one catalog page").finish();
+                    PagedRead::MixedTrust => break,
                 };
                 if !tokens.insert(token.clone()) {
                     return Err(error("Fusiform catalog repeated a page token"));

@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashMap},
     sync::{Arc, Mutex},
 };
 
@@ -7,7 +7,8 @@ use serde::Deserialize;
 use serde_json::Value;
 use striatum_core::BillingRate;
 
-use super::{error, FusiformCatalogError};
+use super::{error, rate_map::RateMap, FusiformCatalogError};
+use crate::shared::Shared;
 
 /// Fusiform `RateValue`, tagged by `state` (fusiform-core lib.rs): `priced`
 /// carries an amount (currency/units/exponent), `stated_zero` and `unpriced`
@@ -206,6 +207,49 @@ impl MediaRate {
     }
 }
 
+/// A model's rates by fact key, as media pricing reads them.
+pub(super) type MediaRates = BTreeMap<String, MediaRate>;
+
+/// One allocation for each distinct list of token rates. A token rate has no
+/// request-unit price, so its `MediaRate` says only its state, and thousands of
+/// chat models decode to the same few lists.
+#[derive(Default)]
+pub(super) struct TokenRateLists(HashMap<String, Arc<MediaRates>>);
+
+impl TokenRateLists {
+    pub(super) fn share(&mut self, rates: &mut Arc<MediaRates>) {
+        let mut signature = String::new();
+        for (key, rate) in rates.iter() {
+            let MediaRate {
+                state,
+                unit_price: None,
+                per: None,
+                increment: RateQuantityKind::Unspecified,
+                minimum_quantity: RateQuantityKind::Unspecified,
+                minimum: None,
+            } = rate
+            else {
+                return;
+            };
+            signature.push_str(key);
+            signature.push('\u{1e}');
+            if let Some(state) = state {
+                signature.push_str(state);
+                signature.push('\u{1f}');
+            }
+            signature.push('\u{1e}');
+        }
+        match self.0.entry(signature) {
+            std::collections::hash_map::Entry::Occupied(shared) => {
+                *rates = Arc::clone(shared.get());
+            }
+            std::collections::hash_map::Entry::Vacant(slot) => {
+                slot.insert(Arc::clone(rates));
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq)]
 pub(super) struct AudioInputPrice {
     pub(super) per_second: Option<(f64, u64)>,
@@ -238,7 +282,7 @@ impl AudioInputPrice {
 
 #[derive(Debug, Clone, Default, PartialEq)]
 pub(super) struct ModelRates {
-    pub(super) rates: BTreeMap<String, BillingRate>,
+    pub(super) rates: RateMap,
     pub(super) inherited: BTreeSet<String>,
 }
 
@@ -247,7 +291,7 @@ pub(super) struct ModelRates {
 /// entry rejects the page.
 pub(super) fn model_rates(
     models: &Value,
-) -> Result<BTreeMap<String, Arc<ModelRates>>, FusiformCatalogError> {
+) -> Result<Shared<BTreeMap<String, Arc<ModelRates>>>, FusiformCatalogError> {
     models
         .as_object()
         .ok_or_else(|| error("catalog models must be an object"))?
@@ -263,7 +307,8 @@ pub(super) fn model_rates(
 /// The basket rates of one served model entry. A rate that cannot be decoded
 /// makes the whole entry unreadable instead of quietly dropping that one rate.
 pub(super) fn entry_rates(model: &str, facts: &Value) -> Result<ModelRates, String> {
-    let mut rates = ModelRates::default();
+    let mut rates = Vec::new();
+    let mut inherited = BTreeSet::new();
     for (key, value) in facts
         .as_object()
         .ok_or_else(|| "model facts are not an object".to_string())?
@@ -296,10 +341,13 @@ pub(super) fn entry_rates(model: &str, facts: &Value) -> Result<ModelRates, Stri
                 None => BillingRate::Unpriced,
             },
         };
-        rates.rates.insert(key.clone(), rate);
+        rates.push((key.clone(), rate));
         if value.get("inherited_from").is_some_and(Value::is_object) {
-            rates.inherited.insert(key.clone());
+            inherited.insert(key.clone());
         }
     }
-    Ok(rates)
+    Ok(ModelRates {
+        rates: rates.into_iter().collect(),
+        inherited,
+    })
 }

@@ -59,6 +59,8 @@ mod speed_sample_tests;
 pub mod backup;
 mod diagnostics;
 pub mod job_timing;
+mod memory_trim;
+pub use memory_trim::{trim_memory, TRIMS_MEMORY};
 mod operator_quality;
 mod prune_facts;
 mod unscored_reachable;

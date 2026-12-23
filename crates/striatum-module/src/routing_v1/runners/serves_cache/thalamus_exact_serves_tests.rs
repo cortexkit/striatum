@@ -172,7 +172,7 @@ fn rig_value(reply: &Value) -> (Arc<Harness>, DescribeCache) {
     credentials.apply_listing(&listing(), NOW);
     credentials.catalog_snapshot = Some(snapshot);
     credentials.wire_api_models = wire_apis.keys().cloned().collect();
-    credentials.wire_apis = wire_apis.clone();
+    credentials.wire_apis = wire_apis.clone().into();
     credentials.publish_billing_catalog(
         PlaneCatalog::ordinary_test_catalog(&facts)
             .with_test_catalog(&catalog_bytes)

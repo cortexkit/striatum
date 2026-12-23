@@ -54,7 +54,7 @@ async fn refused_plane_retries_at_unchanged_version_but_no_coverage_stays_cached
         }
     });
     let mut client = FusiformCatalogConsumer {
-        stream, credentials: Some(credentials.clone()), route_channel: 1, route_epoch: 1, next_corr: 1,
+        stream, credentials: Some(credentials.clone()), route_channel: 1, route_epoch: 1, next_corr: 1, background: false,
     };
     let mut snapshot = decode_catalog_get(&get_reply("catalog.get — one model, current")).unwrap();
     Arc::make_mut(&mut snapshot).cursor.catalog_version = 41;

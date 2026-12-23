@@ -343,8 +343,64 @@ fn publication_shares_snapshot_and_preserves_held_old_reader() {
             .unwrap(),
         &next
     ));
-    let base = base_rates_after(BTreeMap::new(), &next);
-    for (key, rates) in &next.rates {
+    let base = base_rates_after(Default::default(), &next);
+    for (key, rates) in next.rates.iter() {
         assert!(Arc::ptr_eq(&base[key], rates));
     }
+}
+
+#[test]
+fn an_equal_refresh_keeps_nothing_of_the_replaced_catalog() {
+    let scratch = cortexkit_test_support::ScratchDir::new("catalog-replaced");
+    let config = scratch.join("striatum.jsonc");
+    std::fs::write(&config, "{}").unwrap();
+    let store = SqliteRouteStateStore::open(&striatum_store::dev_descriptor(
+        "catalog-replaced",
+        scratch.join("state.db").to_string_lossy(),
+    ))
+    .unwrap();
+    let credentials = Arc::new(Mutex::new(
+        crate::broca_credentials::BrocaCredentials::default(),
+    ));
+    let accounts = Arc::new(Mutex::new(
+        crate::account_quota::AccountQuotaState::default(),
+    ));
+    let bytes =
+        serde_json::to_vec(&samples()["catalog.get — one model, current"]["response"]).unwrap();
+    let publish = |snapshot: &Arc<CatalogSnapshot>| {
+        {
+            let mut guard = credentials.lock().unwrap();
+            let mut billing = guard.billing_catalog.clone();
+            billing.version = Some(snapshot.cursor.catalog_version);
+            billing.base = base_rates_after(std::mem::take(&mut billing.base), snapshot);
+            guard.publish_billing_catalog(billing);
+        }
+        apply_mapped_catalog(&store, snapshot, Some(&credentials), Some("anthropic")).unwrap();
+        crate::account_quota::refresh_serving_methods(&accounts, &store, &credentials, &config);
+        credentials.lock().unwrap().serving_generation()
+    };
+    let old = decode_catalog_get(&bytes).unwrap();
+    let generation = publish(&old);
+    let replaced = Arc::downgrade(old.rates.values().next().unwrap());
+    drop(old);
+    assert!(replaced.upgrade().is_some(), "the current catalog is held");
+    let next = decode_catalog_get(&bytes).unwrap();
+    assert_eq!(
+        publish(&next),
+        generation,
+        "equal inputs keep the generation"
+    );
+    assert!(
+        replaced.upgrade().is_none(),
+        "a derived cache still holds the replaced catalog"
+    );
+}
+
+#[test]
+fn models_priced_per_token_share_one_media_rate_list() {
+    let snapshot = decode_catalog_get(live_shaped_reply()).unwrap();
+    let mut lists = snapshot.media_rates.values();
+    let first = lists.next().unwrap();
+    assert!(!first.is_empty());
+    assert!(lists.all(|list| Arc::ptr_eq(list, first)));
 }

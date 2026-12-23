@@ -19,11 +19,14 @@ pub(super) fn run_main() -> Result<(), ModuleError> {
         .enable_all()
         .build()
         .map_err(|error| ModuleError::Message(error.to_string()))?;
+    let heavy = heavy_jobs_runtime().map_err(|error| ModuleError::Message(error.to_string()))?;
+    let _ = HEAVY_JOBS.set(heavy.handle().clone());
     let result = runtime.block_on(async_main(&shutdown, &mut store));
     // Aborting an async task does not stop its in-flight blocking job. Join
     // the runtime before closing SQLite, while main still owns the store.
     shutdown.waiting_for("Tokio runtime shutdown");
     drop(runtime);
+    drop(heavy);
     if let Some(store) = store {
         shutdown.waiting_for(STORE_CLOSE);
         Arc::try_unwrap(store)
@@ -190,6 +193,46 @@ where
         let _active = ActiveWork::start(WorkName::Blocking(caller));
         f()
     })
+}
+
+static HEAVY_JOBS: OnceLock<tokio::runtime::Handle> = OnceLock::new();
+
+/// A runtime used only for its blocking pool, which has one thread and keeps
+/// it. It runs jobs in the order they were submitted, and dropping it waits for
+/// the running one, like the main runtime.
+fn heavy_jobs_runtime() -> std::io::Result<tokio::runtime::Runtime> {
+    const FOREVER: Duration = Duration::from_secs(365 * 24 * 60 * 60);
+    tokio::runtime::Builder::new_current_thread()
+        .thread_name("routing-heavy-jobs")
+        .max_blocking_threads(1)
+        .thread_keep_alive(FOREVER)
+        .build()
+}
+
+/// Run a background job that allocates tens of megabytes, such as decoding or
+/// applying the model list. glibc keeps freed memory for the thread that used
+/// it. On the shared blocking pool each thread that ever ran such a job kept
+/// its own share, hundreds of megabytes after some catalog versions; one thread
+/// for all of them reuses the same memory.
+///
+/// Jobs wait for each other here, so nothing a request waits for may use it.
+/// Without [`run_main`], as in tests, jobs use the current runtime.
+pub(crate) fn spawn_heavy_at<F, T>(
+    caller: &'static Location<'static>,
+    f: F,
+) -> tokio::task::JoinHandle<T>
+where
+    F: FnOnce() -> T + Send + 'static,
+    T: Send + 'static,
+{
+    let tracked = move || {
+        let _active = ActiveWork::start(WorkName::Blocking(caller));
+        f()
+    };
+    match HEAVY_JOBS.get() {
+        Some(heavy) => heavy.spawn_blocking(tracked),
+        None => tokio::task::spawn_blocking(tracked),
+    }
 }
 
 #[cfg(test)]

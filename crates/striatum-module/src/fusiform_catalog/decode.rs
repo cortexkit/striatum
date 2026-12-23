@@ -122,9 +122,11 @@ impl<'de> Deserialize<'de> for ModelRows {
         // tree is materialized, then released, while the typed rows accumulate.
         let raw = Fields::deserialize(deserializer)?;
         let mut rows = BTreeMap::new();
+        let mut token_rates = TokenRateLists::default();
         for (key, value) in raw {
             let entry = serde_json::from_str(value.get()).map_err(serde::de::Error::custom)?;
-            let row = Box::new(ModelRow::decode(&key, &entry));
+            let mut row = Box::new(ModelRow::decode(&key, &entry));
+            token_rates.share(&mut row.media_rates);
             rows.insert(key, row);
         }
         Ok(ModelRows(rows))
@@ -138,7 +140,7 @@ struct ModelRow {
     grade: Option<striatum_store::OperatorQuality>,
     media_grade: MediaGrade,
     video: Option<VideoFacts>,
-    media_rates: BTreeMap<String, MediaRate>,
+    media_rates: Arc<MediaRates>,
     media_choice_facts: Option<Arc<MediaChoiceFacts>>,
     audio: Option<AudioInputPrice>,
     kind: Option<String>,
@@ -187,15 +189,17 @@ impl ModelRow {
             video: (readable && entry.get("model.type").and_then(Value::as_str) == Some("video"))
                 .then(|| VideoFacts::decode(key, entry)),
             media_rates: if readable {
-                entry
-                    .as_object()
-                    .into_iter()
-                    .flatten()
-                    .filter(|(key, _)| key.starts_with("rate."))
-                    .map(|(rate, value)| (rate.clone(), MediaRate::decode(key, rate, value)))
-                    .collect()
+                Arc::new(
+                    entry
+                        .as_object()
+                        .into_iter()
+                        .flatten()
+                        .filter(|(key, _)| key.starts_with("rate."))
+                        .map(|(rate, value)| (rate.clone(), MediaRate::decode(key, rate, value)))
+                        .collect(),
+                )
             } else {
-                BTreeMap::new()
+                Default::default()
             },
             audio: readable.then(|| AudioInputPrice::decode(key, entry)),
             media_choice_facts,
@@ -218,6 +222,28 @@ impl ModelRow {
                 })
                 .flatten(),
         }
+    }
+}
+
+/// A map filled in key order splits its nodes and leaves them about half empty.
+/// Collecting it again fills every node.
+fn pack<M: Default + IntoIterator + FromIterator<M::Item>>(map: &mut M) {
+    *map = std::mem::take(map).into_iter().collect();
+}
+
+impl CatalogSnapshot {
+    /// The snapshot is kept until the next catalog version and has a map entry
+    /// for each of thousands of models, so it gives back its spare room.
+    fn pack(&mut self) {
+        self.facts.shrink_to_fit();
+        pack(&mut *self.rates);
+        pack(&mut *self.wire_apis);
+        pack(&mut *self.wire_api_models);
+        pack(&mut self.media_rates);
+        pack(&mut self.input_modalities);
+        pack(&mut self.names);
+        pack(&mut self.model_kinds);
+        pack(&mut self.media_choice_facts);
     }
 }
 
@@ -330,9 +356,9 @@ impl CatalogPage {
             },
             facts: Vec::with_capacity(self.models.0.len()),
             model_index: std::collections::HashMap::with_capacity(self.models.0.len()),
-            rates: BTreeMap::new(),
-            wire_apis: BTreeMap::new(),
-            wire_api_models: BTreeSet::new(),
+            rates: Default::default(),
+            wire_apis: Default::default(),
+            wire_api_models: Default::default(),
             model_kinds: BTreeMap::new(),
             input_modalities: BTreeMap::new(),
             audio_input_prices: BTreeMap::new(),
@@ -353,8 +379,12 @@ impl CatalogPage {
             .as_ref()
             .is_some_and(|scores| media_grades::is_person_grade_source(&scores.graded_by));
         let mut unreadable = Vec::new();
+        let mut token_rates = TokenRateLists::default();
+        let mut modality_lists: BTreeSet<Arc<Vec<String>>> = BTreeSet::new();
         for (key, row) in self.models.0 {
-            let row = *row;
+            let mut row = *row;
+            // Each page shared its own lists; share them across pages too.
+            token_rates.share(&mut row.media_rates);
             if let Some(model) = row.decommissioned {
                 snapshot.decommissioned.insert(key.clone(), model);
             }
@@ -362,7 +392,9 @@ impl CatalogPage {
                 if let Some(grade) = row.grade {
                     snapshot.grades.insert(key.clone(), grade);
                 }
-                snapshot.media_grades.insert(key.clone(), row.media_grade);
+                if !row.media_grade.is_empty() {
+                    snapshot.media_grades.insert(key.clone(), row.media_grade);
+                }
             }
             match row.decoded {
                 Ok(DecodedModelEntry {
@@ -378,13 +410,25 @@ impl CatalogPage {
                     snapshot.facts.push(fact);
                     snapshot.rates.insert(key.clone(), Arc::new(rates));
                     if let Some(modalities) = input_modalities {
-                        snapshot.input_modalities.insert(key.clone(), modalities);
+                        // The whole catalog has a handful of distinct lists.
+                        let shared = match modality_lists.get(&modalities) {
+                            Some(shared) => Arc::clone(shared),
+                            None => {
+                                let shared = Arc::new(modalities);
+                                modality_lists.insert(Arc::clone(&shared));
+                                shared
+                            }
+                        };
+                        snapshot.input_modalities.insert(key.clone(), shared);
                     }
                     snapshot.media_rates.insert(key.clone(), row.media_rates);
                     if let Some(fields) = row.media_choice_facts {
                         snapshot.media_choice_facts.insert(key.clone(), fields);
                     }
-                    if let Some(audio) = row.audio {
+                    if let Some(audio) = row
+                        .audio
+                        .filter(|audio| *audio != AudioInputPrice::default())
+                    {
                         snapshot.audio_input_prices.insert(key.clone(), audio);
                     }
                     if let Some(video) = row.video {
@@ -418,6 +462,7 @@ impl CatalogPage {
         }
         report_unreadable_entries_once(self.catalog_version, &unreadable);
         super::speed_twins::validate_bases(&mut snapshot.facts);
+        snapshot.pack();
         Ok(Arc::new(snapshot))
     }
 }

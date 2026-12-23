@@ -59,6 +59,7 @@ async fn paged_wire(
             route_channel: 1,
             route_epoch: 1,
             next_corr: 1,
+            background: false,
         },
         peer,
     )
