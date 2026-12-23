@@ -199,3 +199,64 @@ async fn a_model_without_a_mark_that_is_full_is_waited_for() {
     assert_eq!(frame, FrameType::Error, "{reply}");
     assert_eq!(reply["detail"]["reason"], "concurrency_full", "{reply}");
 }
+
+/// A saved reset comes after every model that could do the job, also one that
+/// the catalog keeps from this kind of work.
+#[tokio::test]
+async fn a_lifted_mark_comes_before_a_saved_reset() {
+    let _clock = crate::InjectedClock::set(NOW);
+    for others_used_up in [false, true] {
+        let harness = customer("Claude sign-in", |catalog| {
+            for (key, row) in catalog["models"].as_object_mut().unwrap() {
+                row["workload.lookup.excluded"] = json!(!key.contains("haiku"));
+            }
+        });
+        harness.edit_config(|config| {
+            config["consumer_priorities"] = json!({LOOKUP: "worker"});
+        });
+        let resets = Arc::clone(
+            &crate::ACCOUNT_QUOTA
+                .get()
+                .unwrap()
+                .lock()
+                .unwrap()
+                .saved_resets,
+        );
+        let mut questions = resets.asker().unwrap();
+        resets.observe_usage(&json!({"savedResetUse": {"claude": "when_work_stops"}}));
+        let window = |used: f64, minutes: u64| {
+            json!({"usedPercent": used, "windowMinutes": minutes,
+                "resetsAt": account_selection::rfc3339((NOW + 4 * 3_600_000) as i64)})
+        };
+        let week = if others_used_up { 100.0 } else { 20.0 };
+        account_quota::apply_provider_reply(
+            &mut crate::ACCOUNT_QUOTA.get().unwrap().lock().unwrap(),
+            "claude",
+            &serde_json::to_vec(&json!({"result": [{
+                "provider": "claude", "apiProvider": "anthropic",
+                "account": "00000000-0000-4000-8000-000000000001",
+                "credentialRef": "oauth:anthropic", "source": "vault",
+                "fetchedAt": account_selection::rfc3339(NOW as i64 - 1_000),
+                "savedResets": {"availableCount": 1},
+                "usage": {"primary": window(10.0, 300), "secondary": window(week, 10_080),
+                    "extraRateWindows": [{"id": "haiku", "window": window(100.0, 10_080)}]},
+            }]}))
+            .unwrap(),
+            NOW as i64,
+        )
+        .unwrap();
+        let (frame, reply) = look_up(&harness).await;
+        if others_used_up {
+            assert_eq!(reply["detail"]["waiting_for"], "saved_reset", "{reply}");
+            let asked = questions.try_recv().unwrap();
+            assert_eq!(asked.question.model_window_ids, ["haiku"]);
+        } else {
+            assert_eq!(frame, FrameType::Response, "{reply}");
+            assert_eq!(
+                reply["result"]["detail"]["reasoning"]["workload_mark_lifted"], true,
+                "{reply}"
+            );
+        }
+        assert!(questions.try_recv().is_err());
+    }
+}

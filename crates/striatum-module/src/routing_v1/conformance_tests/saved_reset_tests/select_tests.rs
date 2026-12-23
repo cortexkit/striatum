@@ -282,7 +282,7 @@ async fn an_account_closed_for_another_reason_forbids_the_question_of_a_selectio
 #[tokio::test]
 async fn a_keep_free_share_forbids_the_question() {
     let _clock = crate::InjectedClock::set(NOW);
-    for (used, asks) in [(95.0, false), (100.0, true)] {
+    for (used, asks) in [(95.0, false), (99.4, false), (100.0, true)] {
         let mut rig = Rig::selecting(&[FIRST], |_| ()).await;
         rig.harness.edit_config(|config| {
             config["providers"][PROVIDER]["keep_free_percent"] = json!(10);
