@@ -274,6 +274,15 @@ impl AccountDemand {
         }
     }
 
+    /// Fill the nodes of every bucket. Entries load in time order, which
+    /// splits nodes and leaves them about half empty, and past hours change
+    /// little afterwards.
+    fn pack(&mut self) {
+        for entries in self.buckets.values_mut() {
+            *entries = Arc::new(std::mem::take(Arc::make_mut(entries)).into_iter().collect());
+        }
+    }
+
     /// Entries committed after `floor`, in order.
     fn after(&self, floor: i64) -> impl Iterator<Item = (&DemandKey, &Demand)> {
         // A bucket ending at or before the floor holds nothing newer.
@@ -620,7 +629,8 @@ impl AdmissionState {
         }
         let mut charged = ShardedMap::default();
         for (provider, accounts) in demand {
-            for (account, entries) in accounts {
+            for (account, mut entries) in accounts {
+                entries.pack();
                 charged.insert((provider.clone(), account), Arc::new(entries));
             }
         }
