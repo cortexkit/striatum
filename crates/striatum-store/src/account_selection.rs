@@ -797,9 +797,8 @@ impl AccountTx<'_> {
 
     /// Clear one route's older evidence after a reading proved the pools that
     /// route draws on recovered. The credential's other routes may draw on
-    /// other pools, so they stay.
-    /// Clear one route's block of `kind`: `account_route`, or `non_quota_route`
-    /// for a refusal that a reading contradicted.
+    /// other pools, so they stay. `kind` is `account_route`, or
+    /// `non_quota_route` for a refusal that a reading contradicted.
     pub fn clear_account_route_fence_before(
         &self,
         kind: &str,
