@@ -78,7 +78,8 @@ use consumer::{CatalogStatusReply, CatalogWire};
 pub(crate) use media_grades::{count_calls, inherit_calls};
 pub(crate) use plan_concurrency::PlanConcurrencyCatalog;
 use rates::{
-    cost_tier, decoded_rate, entry_rates, model_rates, AudioInputPrice, CatalogRate, ModelRates,
+    cost_tier, decoded_rate, entry_rates, model_rates, AudioInputPrice, CatalogRate, MediaRates,
+    ModelRates, TokenRateLists,
 };
 pub(crate) use rates::{MediaRate, RateQuantityKind};
 pub(crate) use refresh::ImportCoverage;
@@ -357,7 +358,7 @@ pub(crate) struct CatalogSnapshot {
     audio_input_prices: BTreeMap<String, AudioInputPrice>,
     media_grades: BTreeMap<String, MediaGrade>,
     local_grades: media_grades::LocalGrades,
-    media_rates: BTreeMap<String, BTreeMap<String, MediaRate>>,
+    media_rates: BTreeMap<String, Arc<MediaRates>>,
     media_choice_facts: BTreeMap<String, Arc<MediaChoiceFacts>>,
     video_facts: BTreeMap<String, VideoFacts>,
     /// Display names, for screens that list models.
@@ -519,7 +520,7 @@ impl CatalogSnapshot {
         reason = "Media facts must not alter legacy engine selection."
     )]
     pub(crate) fn media_rates(&self, route: &str) -> Option<&BTreeMap<String, MediaRate>> {
-        self.media_rates.get(route)
+        self.media_rates.get(route).map(Arc::as_ref)
     }
 
     pub(crate) fn is_decommissioned(&self, route: &str) -> bool {
@@ -1253,15 +1254,17 @@ fn decode_catalog_get_legacy(bytes: &[u8]) -> Result<CatalogSnapshot, FusiformCa
                 }
                 media_rates.insert(
                     served_key.clone(),
-                    entry
-                        .as_object()
-                        .into_iter()
-                        .flatten()
-                        .filter(|(key, _)| key.starts_with("rate."))
-                        .map(|(key, value)| {
-                            (key.clone(), MediaRate::decode(&served_key, key, value))
-                        })
-                        .collect(),
+                    Arc::new(
+                        entry
+                            .as_object()
+                            .into_iter()
+                            .flatten()
+                            .filter(|(key, _)| key.starts_with("rate."))
+                            .map(|(key, value)| {
+                                (key.clone(), MediaRate::decode(&served_key, key, value))
+                            })
+                            .collect::<MediaRates>(),
+                    ),
                 );
                 audio_input_prices.insert(
                     served_key.clone(),

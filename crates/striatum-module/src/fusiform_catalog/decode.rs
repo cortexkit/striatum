@@ -122,9 +122,11 @@ impl<'de> Deserialize<'de> for ModelRows {
         // tree is materialized, then released, while the typed rows accumulate.
         let raw = Fields::deserialize(deserializer)?;
         let mut rows = BTreeMap::new();
+        let mut token_rates = TokenRateLists::default();
         for (key, value) in raw {
             let entry = serde_json::from_str(value.get()).map_err(serde::de::Error::custom)?;
-            let row = Box::new(ModelRow::decode(&key, &entry));
+            let mut row = Box::new(ModelRow::decode(&key, &entry));
+            token_rates.share(&mut row.media_rates);
             rows.insert(key, row);
         }
         Ok(ModelRows(rows))
@@ -138,7 +140,7 @@ struct ModelRow {
     grade: Option<striatum_store::OperatorQuality>,
     media_grade: MediaGrade,
     video: Option<VideoFacts>,
-    media_rates: BTreeMap<String, MediaRate>,
+    media_rates: Arc<MediaRates>,
     media_choice_facts: Option<Arc<MediaChoiceFacts>>,
     audio: Option<AudioInputPrice>,
     kind: Option<String>,
@@ -187,15 +189,17 @@ impl ModelRow {
             video: (readable && entry.get("model.type").and_then(Value::as_str) == Some("video"))
                 .then(|| VideoFacts::decode(key, entry)),
             media_rates: if readable {
-                entry
-                    .as_object()
-                    .into_iter()
-                    .flatten()
-                    .filter(|(key, _)| key.starts_with("rate."))
-                    .map(|(rate, value)| (rate.clone(), MediaRate::decode(key, rate, value)))
-                    .collect()
+                Arc::new(
+                    entry
+                        .as_object()
+                        .into_iter()
+                        .flatten()
+                        .filter(|(key, _)| key.starts_with("rate."))
+                        .map(|(rate, value)| (rate.clone(), MediaRate::decode(key, rate, value)))
+                        .collect(),
+                )
             } else {
-                BTreeMap::new()
+                Default::default()
             },
             audio: readable.then(|| AudioInputPrice::decode(key, entry)),
             media_choice_facts,
@@ -353,8 +357,11 @@ impl CatalogPage {
             .as_ref()
             .is_some_and(|scores| media_grades::is_person_grade_source(&scores.graded_by));
         let mut unreadable = Vec::new();
+        let mut token_rates = TokenRateLists::default();
         for (key, row) in self.models.0 {
-            let row = *row;
+            let mut row = *row;
+            // Each page shared its own lists; share them across pages too.
+            token_rates.share(&mut row.media_rates);
             if let Some(model) = row.decommissioned {
                 snapshot.decommissioned.insert(key.clone(), model);
             }

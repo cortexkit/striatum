@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashMap},
     sync::{Arc, Mutex},
 };
 
@@ -203,6 +203,49 @@ impl MediaRate {
                 Some("minimum") => value["minimum_quantity"]["quantity"].as_u64(),
                 _ => None,
             },
+        }
+    }
+}
+
+/// A model's rates by fact key, as media pricing reads them.
+pub(super) type MediaRates = BTreeMap<String, MediaRate>;
+
+/// One allocation for each distinct list of token rates. A token rate has no
+/// request-unit price, so its `MediaRate` says only its state, and thousands of
+/// chat models decode to the same few lists.
+#[derive(Default)]
+pub(super) struct TokenRateLists(HashMap<String, Arc<MediaRates>>);
+
+impl TokenRateLists {
+    pub(super) fn share(&mut self, rates: &mut Arc<MediaRates>) {
+        let mut signature = String::new();
+        for (key, rate) in rates.iter() {
+            let MediaRate {
+                state,
+                unit_price: None,
+                per: None,
+                increment: RateQuantityKind::Unspecified,
+                minimum_quantity: RateQuantityKind::Unspecified,
+                minimum: None,
+            } = rate
+            else {
+                return;
+            };
+            signature.push_str(key);
+            signature.push('\u{1e}');
+            if let Some(state) = state {
+                signature.push_str(state);
+                signature.push('\u{1f}');
+            }
+            signature.push('\u{1e}');
+        }
+        match self.0.entry(signature) {
+            std::collections::hash_map::Entry::Occupied(shared) => {
+                *rates = Arc::clone(shared.get());
+            }
+            std::collections::hash_map::Entry::Vacant(slot) => {
+                slot.insert(Arc::clone(rates));
+            }
         }
     }
 }
