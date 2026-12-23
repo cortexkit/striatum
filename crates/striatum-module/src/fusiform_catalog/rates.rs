@@ -7,7 +7,7 @@ use serde::Deserialize;
 use serde_json::Value;
 use striatum_core::BillingRate;
 
-use super::{error, FusiformCatalogError};
+use super::{error, rate_map::RateMap, FusiformCatalogError};
 use crate::shared::Shared;
 
 /// Fusiform `RateValue`, tagged by `state` (fusiform-core lib.rs): `priced`
@@ -282,7 +282,7 @@ impl AudioInputPrice {
 
 #[derive(Debug, Clone, Default, PartialEq)]
 pub(super) struct ModelRates {
-    pub(super) rates: BTreeMap<String, BillingRate>,
+    pub(super) rates: RateMap,
     pub(super) inherited: BTreeSet<String>,
 }
 
@@ -307,7 +307,8 @@ pub(super) fn model_rates(
 /// The basket rates of one served model entry. A rate that cannot be decoded
 /// makes the whole entry unreadable instead of quietly dropping that one rate.
 pub(super) fn entry_rates(model: &str, facts: &Value) -> Result<ModelRates, String> {
-    let mut rates = ModelRates::default();
+    let mut rates = Vec::new();
+    let mut inherited = BTreeSet::new();
     for (key, value) in facts
         .as_object()
         .ok_or_else(|| "model facts are not an object".to_string())?
@@ -340,10 +341,13 @@ pub(super) fn entry_rates(model: &str, facts: &Value) -> Result<ModelRates, Stri
                 None => BillingRate::Unpriced,
             },
         };
-        rates.rates.insert(key.clone(), rate);
+        rates.push((key.clone(), rate));
         if value.get("inherited_from").is_some_and(Value::is_object) {
-            rates.inherited.insert(key.clone());
+            inherited.insert(key.clone());
         }
     }
-    Ok(rates)
+    Ok(ModelRates {
+        rates: rates.into_iter().collect(),
+        inherited,
+    })
 }

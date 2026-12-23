@@ -58,6 +58,7 @@ pub(crate) mod media_wave_tests;
 #[cfg(test)]
 mod persistent_reasoning_tests;
 mod plan_concurrency;
+mod rate_map;
 mod rates;
 mod refresh;
 pub(crate) mod retirements;
@@ -1000,7 +1001,7 @@ impl PlaneCatalog {
                         rates: BTreeMap::from([(
                             format!("{}/{}", fact.provider_id, fact.model_id),
                             Arc::new(ModelRates {
-                                rates: plane.rates.clone(),
+                                rates: plane.rates.clone().into_iter().collect(),
                                 inherited: BTreeSet::new(),
                             }),
                         )])
@@ -1076,7 +1077,7 @@ impl PlaneCatalog {
                 plane.rates = page
                     .rates
                     .get(model)
-                    .map(|rates| rates.rates.clone())
+                    .map(|rates| rates.rates.to_map())
                     .unwrap_or_default();
                 false
             }
@@ -1105,7 +1106,7 @@ impl PlaneCatalog {
                             || base.inherited.contains(key)
                             || multiplier_configured;
                         (
-                            key.clone(),
+                            key.to_owned(),
                             if stated {
                                 rate.clone()
                             } else {

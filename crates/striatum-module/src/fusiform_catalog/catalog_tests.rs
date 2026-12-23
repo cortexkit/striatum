@@ -963,7 +963,7 @@ fn fixture_plane(name: &str, model: &str) -> BillingPlane {
         auth_method: page.plane.auth_method,
         kind: page.plane.kind,
         selection_reason: "roster".into(),
-        rates: page.rates[model].rates.clone(),
+        rates: page.rates[model].rates.to_map(),
     }
 }
 

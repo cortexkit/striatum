@@ -19,6 +19,7 @@ mod inflight;
 mod pin_members;
 mod reconcile;
 mod shared_text;
+pub(crate) use shared_text::SharedText;
 mod waiters;
 
 pub(crate) use admissions::AdmissionState;
