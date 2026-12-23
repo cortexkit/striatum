@@ -1529,6 +1529,7 @@ async fn refusals_decode_without_failing_poll_and_version_change_refreshes_plane
         route_channel: 1,
         route_epoch: 1,
         next_corr: 1,
+        background: false,
     };
     let mut snapshot = decode_catalog_get(&get_reply("catalog.get — one model, current")).unwrap();
     client.refresh_planes(Some(&snapshot)).await.unwrap();

@@ -1812,13 +1812,19 @@ pub(crate) async fn ingest_before_upsert(
 }
 
 /// Run one cycle's store work (catalog apply, family rules, ladder comparison,
-/// pruning) on a blocking thread, so the SQLite writes and the ladder
-/// computation never hold an async worker. A panic is resumed on the caller,
-/// as it was when the work ran on the loop's own task.
+/// pruning) on the thread for heavy jobs, so the SQLite writes and the ladder
+/// computation never hold an async worker.
 async fn on_blocking_thread<T: Send + 'static>(
     work: impl FnOnce() -> Result<T, FusiformCatalogError> + Send + 'static,
 ) -> Result<T, FusiformCatalogError> {
-    match crate::stage_timing::spawn_job_blocking(work).await {
+    finished(crate::stage_timing::spawn_heavy_job(work).await)
+}
+
+/// A panic is resumed on the caller, as if the work ran on its own task.
+fn finished<T>(
+    outcome: Result<Result<T, FusiformCatalogError>, tokio::task::JoinError>,
+) -> Result<T, FusiformCatalogError> {
+    match outcome {
         Ok(result) => result,
         Err(failure) if failure.is_panic() => std::panic::resume_unwind(failure.into_panic()),
         // The blocking pool cancels only while the runtime shuts down.
@@ -2021,6 +2027,7 @@ pub async fn catalog_refresh_loop(
             match FusiformCatalogConsumer::connect(&connection_file_path).await {
                 Ok(mut consumer) if bootstrapped => {
                     consumer.credentials = Some(Arc::clone(&credentials));
+                    consumer.background = true;
                     poll_cycle(
                         &mut consumer,
                         &store,
@@ -2032,6 +2039,7 @@ pub async fn catalog_refresh_loop(
                 }
                 Ok(mut consumer) => {
                     consumer.credentials = Some(Arc::clone(&credentials));
+                    consumer.background = true;
                     if trust.blocking(|trust| trust.still_withdrawn()).await {
                         // Without a file, only a status can end a withdrawal.
                         let status = consumer.catalog_status().await?;

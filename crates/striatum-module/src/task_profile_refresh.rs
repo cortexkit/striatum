@@ -364,7 +364,7 @@ pub(crate) async fn refresh_loop(
         // SQLite reads and statistics never occupy the async request workers.
         let next = striatum_store::job_timing::run(
             "task_profile_refresh",
-            crate::stage_timing::spawn_job_blocking(move || {
+            crate::stage_timing::spawn_heavy_job(move || {
                 refresh_cache(
                     cache(),
                     &store,

@@ -3,8 +3,8 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-/// Give the memory a finished job freed back to the system shortly, on a
-/// blocking thread. Only background jobs call this, never a request.
+/// Give the memory a finished job freed back to the system shortly, on the
+/// thread of the heavy jobs. Only background jobs call this, never a request.
 ///
 /// The store runs at most one trim in five seconds and skips the others. At
 /// startup the account state and the first model list finish within that time,
@@ -22,7 +22,7 @@ pub(crate) fn schedule() {
             tokio::time::sleep(Duration::from_secs(1)).await;
             // Cleared first: a job finishing during the trim needs another.
             PENDING.store(false, Ordering::Release);
-            let trimmed = tokio::task::spawn_blocking(striatum_store::trim_memory).await;
+            let trimmed = crate::stage_timing::spawn_heavy_job(striatum_store::trim_memory).await;
             if !matches!(trimmed, Ok(false)) || PENDING.swap(true, Ordering::AcqRel) {
                 return;
             }

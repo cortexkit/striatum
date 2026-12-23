@@ -774,7 +774,7 @@ pub(crate) async fn config_reload_watch_loop(
         let (check_store, check_sources) = (Arc::clone(&store), Arc::clone(&sources));
         let checked = striatum_store::job_timing::run(
             "winner_ladder_watch",
-            crate::stage_timing::spawn_job_blocking(move || {
+            crate::stage_timing::spawn_heavy_job(move || {
                 watch.check(&check_store, &check_sources);
                 watch
             }),
