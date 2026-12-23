@@ -204,8 +204,8 @@ async fn an_allowed_paid_key_comes_before_a_reset() {
     rig.no_question();
 }
 
-/// A model that is only paused comes back by itself. One that this job can't
-/// use says nothing.
+/// A model that is only paused comes back by itself, so no reset is used. A
+/// paused model that this job can't use changes nothing.
 #[tokio::test]
 async fn a_paused_model_forbids_the_question_when_it_could_do_the_job() {
     let _clock = crate::InjectedClock::set(NOW);
