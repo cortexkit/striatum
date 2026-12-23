@@ -9,8 +9,8 @@ fn pool() -> &'static RwLock<HashSet<Arc<str>>> {
     POOL.get_or_init(RwLock::default)
 }
 
-// Only principal, provider, account/credential id, model, affinity model, state
-// and request mode enter this pool. It never evicts: these columns have few
+// Only principal, provider, account/credential id, model, affinity model, state,
+// request mode and the catalog's `rate.` fact keys enter this pool. It never evicts: these columns have few
 // distinct values, and retaining one copy per distinct value avoids a lock on
 // every row/key drop. Admission, pin, run and decision ids must stay owned.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]

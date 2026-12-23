@@ -158,7 +158,7 @@ class ReleaseManifestTests(unittest.TestCase):
     def invoke(self, *args):
         subprocess.run(
             [sys.executable, ASSETS, *args], check=True, stdout=subprocess.DEVNULL, timeout=30,
-            env=dict(os.environ, STRIATUM_REQUIRES_CORE="0.25.12"),
+            env=dict(os.environ, STRIATUM_REQUIRES_CORE="0.25.19"),
         )
 
     def test_names_both_databases_with_their_newest_migration(self):
@@ -172,7 +172,7 @@ class ReleaseManifestTests(unittest.TestCase):
         }
         self.assertEqual(manifest, {
             "binaries": {"ck-striatum": {"reports": REVISION}},
-            "requires_core": "0.25.12",
+            "requires_core": "0.25.19",
             "stores": newest,
         })
 

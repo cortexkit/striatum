@@ -350,7 +350,7 @@ fn rig(capture: &Capture, paid_keys_only: bool) -> Arc<Harness> {
     credentials.apply_listing(&listing, NOW);
     credentials.catalog_snapshot = Some(snapshot);
     credentials.wire_api_models = wire_apis.keys().cloned().collect();
-    credentials.wire_apis = wire_apis;
+    credentials.wire_apis = wire_apis.into();
     let mut billing = PlaneCatalog::ordinary_test_catalog(&facts).with_test_catalog(&catalog_bytes);
     for (provider, rows) in paid_planes {
         let plane = json!({

@@ -32,7 +32,10 @@ use striatum_core::time_windows::{active_multiplier, decode_time_windows, TimeWi
 use striatum_core::{BillingPlane, BillingRate, RouteStateStore as _};
 use striatum_store::{FusiformCatalogCursor, FusiformFactUpdate, SqliteRouteStateStore};
 
-use crate::winner_ladder::{self, LadderSources};
+use crate::{
+    shared::Shared,
+    winner_ladder::{self, LadderSources},
+};
 
 #[cfg(test)]
 pub(crate) mod allocation_tests;
@@ -45,6 +48,8 @@ mod document_budget_tests;
 pub(crate) mod efforts;
 #[cfg(test)]
 pub(crate) mod fireworks_service_levels_tests;
+#[cfg(all(test, feature = "heap-measure"))]
+mod holder_heap_tests;
 #[cfg(test)]
 pub(crate) mod media_batch2_tests;
 mod media_grades;
@@ -53,6 +58,7 @@ pub(crate) mod media_wave_tests;
 #[cfg(test)]
 mod persistent_reasoning_tests;
 mod plan_concurrency;
+mod rate_map;
 mod rates;
 mod refresh;
 pub(crate) mod retirements;
@@ -73,7 +79,8 @@ use consumer::{CatalogStatusReply, CatalogWire};
 pub(crate) use media_grades::{count_calls, inherit_calls};
 pub(crate) use plan_concurrency::PlanConcurrencyCatalog;
 use rates::{
-    cost_tier, decoded_rate, entry_rates, model_rates, AudioInputPrice, CatalogRate, ModelRates,
+    cost_tier, decoded_rate, entry_rates, model_rates, AudioInputPrice, CatalogRate, MediaRates,
+    ModelRates, TokenRateLists,
 };
 pub(crate) use rates::{MediaRate, RateQuantityKind};
 pub(crate) use refresh::ImportCoverage;
@@ -343,16 +350,18 @@ pub(crate) struct CatalogSnapshot {
     cursor: FusiformCatalogCursor,
     facts: Vec<FusiformFactUpdate>,
     model_index: HashMap<String, usize>,
-    rates: BTreeMap<String, Arc<ModelRates>>,
-    pub(crate) wire_apis: BTreeMap<String, String>,
+    rates: Shared<BTreeMap<String, Arc<ModelRates>>>,
+    pub(crate) wire_apis: Shared<BTreeMap<String, String>>,
     /// Rows serving an endpoint in `wire.api`, distinct from `wire_apis`' wire families.
-    pub(crate) wire_api_models: BTreeSet<String>,
+    pub(crate) wire_api_models: Shared<BTreeSet<String>>,
     pub(crate) model_kinds: BTreeMap<String, String>,
-    input_modalities: BTreeMap<String, Vec<String>>,
+    input_modalities: BTreeMap<String, Arc<Vec<String>>>,
+    /// Only rows that price or measure input audio.
     audio_input_prices: BTreeMap<String, AudioInputPrice>,
+    /// Only rows with a grade.
     media_grades: BTreeMap<String, MediaGrade>,
     local_grades: media_grades::LocalGrades,
-    media_rates: BTreeMap<String, BTreeMap<String, MediaRate>>,
+    media_rates: BTreeMap<String, Arc<MediaRates>>,
     media_choice_facts: BTreeMap<String, Arc<MediaChoiceFacts>>,
     video_facts: BTreeMap<String, VideoFacts>,
     /// Display names, for screens that list models.
@@ -384,8 +393,33 @@ impl CatalogSnapshot {
 #[derive(Debug, PartialEq)]
 pub(crate) struct MediaChoiceFacts {
     pub(crate) name: Option<String>,
-    pub(crate) prices: serde_json::Map<String, Value>,
-    pub(crate) facts: serde_json::Map<String, Value>,
+    pub(crate) prices: JsonObject,
+    pub(crate) facts: JsonObject,
+}
+
+/// A JSON object kept as its text. A media row's prices are small nested
+/// objects, and as trees the few thousand rows took tens of megabytes; the only
+/// reader copies them into its reply. The text reads back to the same tree:
+/// keys are sorted either way and numbers round-trip exactly.
+#[derive(Debug)]
+pub(crate) struct JsonObject(Box<serde_json::value::RawValue>);
+
+impl JsonObject {
+    pub(crate) fn new(object: &serde_json::Map<String, Value>) -> Self {
+        Self(serde_json::value::to_raw_value(object).expect("a JSON object always has a text"))
+    }
+}
+
+impl PartialEq for JsonObject {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.get() == other.0.get()
+    }
+}
+
+impl Serialize for JsonObject {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.0.serialize(serializer)
+    }
 }
 
 fn model_name(entry: &Value) -> Option<String> {
@@ -415,8 +449,8 @@ impl MediaChoiceFacts {
                 .get("model.name")
                 .and_then(Value::as_str)
                 .map(str::to_owned),
-            prices,
-            facts,
+            prices: JsonObject::new(&prices),
+            facts: JsonObject::new(&facts),
         }))
     }
 }
@@ -492,7 +526,9 @@ impl CatalogSnapshot {
     }
 
     pub(crate) fn input_modalities(&self, route: &str) -> Option<&[String]> {
-        self.input_modalities.get(route).map(Vec::as_slice)
+        self.input_modalities
+            .get(route)
+            .map(|modalities| modalities.as_slice())
     }
 
     /// A row can carry independent grades for several media tasks.
@@ -514,7 +550,7 @@ impl CatalogSnapshot {
         reason = "Media facts must not alter legacy engine selection."
     )]
     pub(crate) fn media_rates(&self, route: &str) -> Option<&BTreeMap<String, MediaRate>> {
-        self.media_rates.get(route)
+        self.media_rates.get(route).map(Arc::as_ref)
     }
 
     pub(crate) fn is_decommissioned(&self, route: &str) -> bool {
@@ -619,7 +655,7 @@ struct BillingRule {
 struct PlanePage {
     plane: PlaneDescriptor,
     trust_id: Option<String>,
-    rates: BTreeMap<String, Arc<ModelRates>>,
+    rates: Shared<BTreeMap<String, Arc<ModelRates>>>,
     token_limits: BTreeMap<String, PlaneTokenLimits>,
     wire_apis: BTreeMap<String, String>,
     wire_api_models: BTreeSet<String>,
@@ -720,14 +756,14 @@ fn decode_plane_get(bytes: &[u8]) -> Result<PlaneReply, FusiformCatalogError> {
 /// own rates, plus the previous rates of every entry it could not read, so an
 /// unreadable entry keeps its prices instead of losing them.
 fn base_rates_after(
-    mut prior: BTreeMap<String, Arc<ModelRates>>,
+    prior: Shared<BTreeMap<String, Arc<ModelRates>>>,
     snapshot: &CatalogSnapshot,
-) -> BTreeMap<String, Arc<ModelRates>> {
+) -> Shared<BTreeMap<String, Arc<ModelRates>>> {
     let mut base = snapshot.rates.clone();
     for (provider_id, model_id) in &snapshot.retained {
         let served_key = format!("{provider_id}/{model_id}");
-        if let Some(rates) = prior.remove(&served_key) {
-            base.insert(served_key, rates);
+        if let Some(rates) = prior.get(&served_key) {
+            base.insert(served_key, Arc::clone(rates));
         }
     }
     base
@@ -774,8 +810,8 @@ impl RouteTimeWindows {
 pub(crate) struct PlaneCatalog {
     version: Option<i64>,
     trust_id: Option<String>,
-    base: BTreeMap<String, Arc<ModelRates>>,
-    pages: BTreeMap<(String, String), PlaneReply>,
+    base: Shared<BTreeMap<String, Arc<ModelRates>>>,
+    pages: Shared<BTreeMap<(String, String), PlaneReply>>,
     retry_at: BTreeMap<(String, String), tokio::time::Instant>,
     /// Time-of-day price schedules by the provider they name. A whole-catalog
     /// read replaces the map; a billing-plane read replaces only its own
@@ -994,10 +1030,11 @@ impl PlaneCatalog {
                         rates: BTreeMap::from([(
                             format!("{}/{}", fact.provider_id, fact.model_id),
                             Arc::new(ModelRates {
-                                rates: plane.rates.clone(),
+                                rates: plane.rates.clone().into_iter().collect(),
                                 inherited: BTreeSet::new(),
                             }),
-                        )]),
+                        )])
+                        .into(),
                         billing_rules: vec![],
                         time_windows: vec![],
                         token_limits: BTreeMap::new(),
@@ -1069,7 +1106,7 @@ impl PlaneCatalog {
                 plane.rates = page
                     .rates
                     .get(model)
-                    .map(|rates| rates.rates.clone())
+                    .map(|rates| rates.rates.to_map())
                     .unwrap_or_default();
                 false
             }
@@ -1098,7 +1135,7 @@ impl PlaneCatalog {
                             || base.inherited.contains(key)
                             || multiplier_configured;
                         (
-                            key.clone(),
+                            key.to_owned(),
                             if stated {
                                 rate.clone()
                             } else {
@@ -1193,7 +1230,10 @@ fn decode_catalog_get_legacy(bytes: &[u8]) -> Result<CatalogSnapshot, FusiformCa
             .as_ref()
             .is_some_and(|scores| media_grades::is_person_grade_source(&scores.graded_by))
         {
-            media_grades.insert(served_key.clone(), media_grades::catalog_row(&entry));
+            let media_grade = media_grades::catalog_row(&entry);
+            if !media_grade.is_empty() {
+                media_grades.insert(served_key.clone(), media_grade);
+            }
             if let (Some(elo), Some(eq)) = (
                 entry.get("quality.elo").and_then(Value::as_f64),
                 entry.get("quality.eq").and_then(Value::as_f64),
@@ -1234,7 +1274,7 @@ fn decode_catalog_get_legacy(bytes: &[u8]) -> Result<CatalogSnapshot, FusiformCa
             }) => {
                 fact.login_methods_documented = documented.contains(&served_key);
                 if let Some(modalities) = modalities {
-                    input_modalities.insert(served_key.clone(), modalities);
+                    input_modalities.insert(served_key.clone(), Arc::new(modalities));
                 }
                 if let Some(name) = model_name(&entry) {
                     names.insert(served_key.clone(), name);
@@ -1247,20 +1287,22 @@ fn decode_catalog_get_legacy(bytes: &[u8]) -> Result<CatalogSnapshot, FusiformCa
                 }
                 media_rates.insert(
                     served_key.clone(),
-                    entry
-                        .as_object()
-                        .into_iter()
-                        .flatten()
-                        .filter(|(key, _)| key.starts_with("rate."))
-                        .map(|(key, value)| {
-                            (key.clone(), MediaRate::decode(&served_key, key, value))
-                        })
-                        .collect(),
+                    Arc::new(
+                        entry
+                            .as_object()
+                            .into_iter()
+                            .flatten()
+                            .filter(|(key, _)| key.starts_with("rate."))
+                            .map(|(key, value)| {
+                                (key.clone(), MediaRate::decode(&served_key, key, value))
+                            })
+                            .collect::<MediaRates>(),
+                    ),
                 );
-                audio_input_prices.insert(
-                    served_key.clone(),
-                    AudioInputPrice::decode(&served_key, &entry),
-                );
+                let audio = AudioInputPrice::decode(&served_key, &entry);
+                if audio != AudioInputPrice::default() {
+                    audio_input_prices.insert(served_key.clone(), audio);
+                }
                 if let Some(kind) = entry.get("model.kind").and_then(Value::as_str) {
                     model_kinds.insert(served_key.clone(), kind.to_owned());
                 }
@@ -1295,10 +1337,10 @@ fn decode_catalog_get_legacy(bytes: &[u8]) -> Result<CatalogSnapshot, FusiformCa
             .map(|(index, fact)| (format!("{}/{}", fact.provider_id, fact.model_id), index))
             .collect(),
         facts,
-        rates,
+        rates: rates.into(),
         retained,
-        wire_apis,
-        wire_api_models,
+        wire_apis: wire_apis.into(),
+        wire_api_models: wire_api_models.into(),
         model_kinds,
         input_modalities,
         audio_input_prices,
@@ -1770,13 +1812,19 @@ pub(crate) async fn ingest_before_upsert(
 }
 
 /// Run one cycle's store work (catalog apply, family rules, ladder comparison,
-/// pruning) on a blocking thread, so the SQLite writes and the ladder
-/// computation never hold an async worker. A panic is resumed on the caller,
-/// as it was when the work ran on the loop's own task.
+/// pruning) on the thread for heavy jobs, so the SQLite writes and the ladder
+/// computation never hold an async worker.
 async fn on_blocking_thread<T: Send + 'static>(
     work: impl FnOnce() -> Result<T, FusiformCatalogError> + Send + 'static,
 ) -> Result<T, FusiformCatalogError> {
-    match crate::stage_timing::spawn_job_blocking(work).await {
+    finished(crate::stage_timing::spawn_heavy_job(work).await)
+}
+
+/// A panic is resumed on the caller, as if the work ran on its own task.
+fn finished<T>(
+    outcome: Result<Result<T, FusiformCatalogError>, tokio::task::JoinError>,
+) -> Result<T, FusiformCatalogError> {
+    match outcome {
         Ok(result) => result,
         Err(failure) if failure.is_panic() => std::panic::resume_unwind(failure.into_panic()),
         // The blocking pool cancels only while the runtime shuts down.
@@ -1828,7 +1876,12 @@ async fn apply_and_report(
             Ok(())
         }),
     )
-    .await
+    .await?;
+    // This frees the reply, its decoded pages and the replaced catalog. A cycle
+    // that reads the prices of every login method again does so just before this
+    // apply, so one trim here covers both.
+    crate::memory_trim::schedule();
+    Ok(())
 }
 
 async fn bootstrap_cycle<C: CatalogWire>(
@@ -1974,6 +2027,7 @@ pub async fn catalog_refresh_loop(
             match FusiformCatalogConsumer::connect(&connection_file_path).await {
                 Ok(mut consumer) if bootstrapped => {
                     consumer.credentials = Some(Arc::clone(&credentials));
+                    consumer.background = true;
                     poll_cycle(
                         &mut consumer,
                         &store,
@@ -1985,6 +2039,7 @@ pub async fn catalog_refresh_loop(
                 }
                 Ok(mut consumer) => {
                     consumer.credentials = Some(Arc::clone(&credentials));
+                    consumer.background = true;
                     if trust.blocking(|trust| trust.still_withdrawn()).await {
                         // Without a file, only a status can end a withdrawal.
                         let status = consumer.catalog_status().await?;
@@ -2124,7 +2179,8 @@ mod multiplier_fallback_tests {
             base: std::collections::BTreeMap::from([(
                 format!("{provider}/{model}"),
                 rates(provider, model),
-            )]),
+            )])
+            .into(),
             pages: ["oauth", "apikey"]
                 .into_iter()
                 .map(|method| {
@@ -2371,11 +2427,13 @@ mod multiplier_fallback_tests {
             base: std::collections::BTreeMap::from([(
                 "anthropic/claude-sonnet-4-5".to_string(),
                 rates("anthropic", "claude-sonnet-4-5"),
-            )]),
+            )])
+            .into(),
             pages: std::collections::BTreeMap::from([(
                 ("anthropic".to_string(), "oauth".to_string()),
                 super::PlaneReply::Served(page),
-            )]),
+            )])
+            .into(),
             ..Default::default()
         };
         let plane = priced_catalog.for_route("anthropic/claude-sonnet-4-5", &oauth_serving(), true);
