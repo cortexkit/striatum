@@ -94,7 +94,9 @@ async fn binds_pings_and_health_are_answered_while_the_database_is_blocked() {
     let bind = json!({
         "op": "route.bind", "route_channel": CHANNEL, "epoch": EPOCH,
         "target": {"kind": "management_surface", "module_id": "striatum"},
-        "identity": {"project_root": rig.scratch.path(), "harness": "test", "session": "slow-start"}
+        "identity": {"project_root": rig.scratch.path(), "harness": "test", "session": "slow-start"},
+        // Only the person may ask about any decision.
+        "principal": {"kind": "direct"}
     });
     send(&mut peer, ver, FrameType::Request, (0, 0), 81, bind).await;
     let ack = receive(&mut peer, &child).await;

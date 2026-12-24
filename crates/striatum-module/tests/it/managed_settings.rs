@@ -147,19 +147,18 @@ impl Rig {
         );
     }
 
+    /// Bind as the person, who may ask about any decision.
     async fn bind(&mut self) {
-        self.bind_as(None).await;
+        self.bind_as(json!({"kind":"direct"})).await;
     }
 
-    async fn bind_as(&mut self, principal: Option<Value>) {
-        let mut bind = json!({
+    async fn bind_as(&mut self, principal: Value) {
+        let bind = json!({
             "op": "route.bind", "route_channel": CHANNEL, "epoch": EPOCH,
             "target": {"kind": "management_surface", "module_id": "striatum"},
-            "identity": {"project_root": self._scratch.path(), "harness": "test", "session": "settings"}
+            "identity": {"project_root": self._scratch.path(), "harness": "test", "session": "settings"},
+            "principal": principal
         });
-        if let Some(principal) = principal {
-            bind["principal"] = principal;
-        }
         self.send(FrameType::Request, 81, bind).await;
         let frame = self.receive(DEADLINE, "module did not reply to bind").await;
         assert_eq!(
@@ -487,7 +486,7 @@ async fn repeat_admission_before_settings(trust: Option<&[u8]>) -> (Frame, Value
     )
     .await;
     let get = rig.request("config.get").await;
-    rig.bind_as(Some(json!({"kind":"reserved", "module_id":RUNNER})))
+    rig.bind_as(json!({"kind":"reserved", "module_id":RUNNER}))
         .await;
     rig.send_on(
         FrameType::Request,

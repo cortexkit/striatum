@@ -159,13 +159,11 @@ async fn empty_store_start_holders() {
             guard.publish_billing_catalog(billing);
         }
         let health = Arc::new(Mutex::new(CatalogReachHealth::new(1)));
-        let ladder = LadderSources::live(&config, &config);
         apply_and_report(
             &store,
             &health,
             snapshot,
             Some(&config),
-            Some(&ladder),
             Some(Arc::clone(&credentials)),
             "catalog.get",
         )

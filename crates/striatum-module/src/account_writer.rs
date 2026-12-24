@@ -48,30 +48,6 @@ pub(crate) fn pull_back_future_times(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn pool_wall(
-    store: &SqliteRouteStateStore,
-    provider: &str,
-    credential: &str,
-    kind: PoolWallKind,
-    until_ms: i64,
-    reason: &str,
-    now_ms: i64,
-    fingerprint: Option<&str>,
-) -> RouteStateResult<()> {
-    #[cfg(test)]
-    let _writer_entry = striatum_store::writer_entry_trace::enter("module_adapter::pool_wall");
-    store.pool_wall_with_listing(
-        provider,
-        credential,
-        kind,
-        until_ms,
-        reason,
-        now_ms,
-        fingerprint,
-    )
-}
-
 pub(crate) fn pool_key_states(
     store: &SqliteRouteStateStore,
     provider: &str,
@@ -155,7 +131,7 @@ pub(crate) fn execute_with_error<T: Send + 'static, E: striatum_store::AccountCo
 use std::collections::{BTreeMap, HashSet};
 use std::sync::{Arc, Mutex, PoisonError};
 use striatum_core::route_state_store::*;
-use striatum_core::{FactSource, ModelFact, RouteStateStore};
+use striatum_core::RouteStateStore;
 use striatum_store::*;
 
 pub(crate) fn clear_route_cooldowns(
@@ -237,16 +213,6 @@ pub(crate) fn clear_credential_entitlement_fences_for_credential(
     store.clear_credential_entitlement_fences_for_credential(credential_id)
 }
 
-pub(crate) fn upsert_fact<S: RouteStateStore>(
-    store: &S,
-    fact: &ModelFact,
-    source: FactSource,
-) -> RouteStateResult<()> {
-    #[cfg(test)]
-    let _writer_entry = striatum_store::writer_entry_trace::enter("module_adapter::upsert_fact");
-    store.upsert_fact(fact, source)
-}
-
 pub(crate) fn record_provider_cooldown(
     store: &SqliteRouteStateStore,
     provider_key: &str,
@@ -270,16 +236,6 @@ pub(crate) fn update_route_state(
     let _writer_entry =
         striatum_store::writer_entry_trace::enter("module_adapter::update_route_state");
     store.update_route_state(route_key, capacity_key, update)
-}
-
-pub(crate) fn clear_failure_backoff(
-    store: &SqliteRouteStateStore,
-    route_key: &str,
-) -> RouteStateResult<Option<FailureBackoffState>> {
-    #[cfg(test)]
-    let _writer_entry =
-        striatum_store::writer_entry_trace::enter("module_adapter::clear_failure_backoff");
-    store.clear_failure_backoff(route_key)
 }
 
 pub(crate) fn clear_account_size_refusal(
@@ -391,49 +347,6 @@ pub(crate) fn pool_acquire_for_route(
             &accounts,
         )
     })
-}
-
-pub(crate) fn pool_renew(
-    store: &SqliteRouteStateStore,
-    provider: &str,
-    session_id: &str,
-    lease_id: &str,
-    credential_id: Option<&str>,
-    now_ms: i64,
-    lease_ms: i64,
-) -> RouteStateResult<Option<i64>> {
-    #[cfg(test)]
-    let _writer_entry = striatum_store::writer_entry_trace::enter("module_adapter::pool_renew");
-    let (provider, session_id, lease_id) = (
-        provider.to_owned(),
-        session_id.to_owned(),
-        lease_id.to_owned(),
-    );
-    let credential_id = credential_id.map(str::to_owned);
-    execute(store, AccountCommandKind::Maintenance, move |tx| {
-        tx.release_expired(now_ms)?;
-        tx.pool_renew(
-            &provider,
-            &session_id,
-            &lease_id,
-            credential_id.as_deref(),
-            now_ms,
-            lease_ms,
-        )
-    })
-}
-
-pub(crate) fn pool_release(
-    store: &SqliteRouteStateStore,
-    provider: &str,
-    session_id: &str,
-    lease_id: Option<&str>,
-    end_session: bool,
-    now_ms: i64,
-) -> RouteStateResult<usize> {
-    #[cfg(test)]
-    let _writer_entry = striatum_store::writer_entry_trace::enter("module_adapter::pool_release");
-    store.pool_release(provider, session_id, lease_id, end_session, now_ms)
 }
 
 pub(crate) fn v1_record_selection(

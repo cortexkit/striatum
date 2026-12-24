@@ -632,6 +632,13 @@ async fn clear_fences_as(
         channel,
         crate::route_transport::test_principal(1, principal.to_string()),
     );
+    let attested = match principal.strip_prefix("reserved:") {
+        Some(module) => Some(subc_protocol::Principal::Reserved {
+            module_id: module.into(),
+        }),
+        None => (principal == "direct").then_some(subc_protocol::Principal::Direct),
+    };
+    crate::head_choices::remember_bind(channel, 1, attested.as_ref(), false, "shell", "session");
     let frame = Frame::build(
         FrameType::Request,
         Flags::new(false, Priority::Interactive, false),
@@ -644,9 +651,22 @@ async fn clear_fences_as(
     )
     .unwrap();
     let (tx, mut rx) = mpsc::channel(1);
-    handle_clear_credential_fences(frame, &tx, store)
-        .await
-        .unwrap();
+    // The request loop decides who may ask, before the handler runs.
+    let no_settings = cortexkit_test_support::scratch_root().join("no-settings.jsonc");
+    assert!(handle_frame(
+        frame,
+        &tx,
+        &Arc::new(Mutex::new(QuotaCache::default())),
+        store,
+        &mut RouteEpochs::from([(channel, 1)]),
+        &Arc::new(Mutex::new(None)),
+        &no_settings,
+        &no_settings,
+        &empty_broca_credentials(),
+        &Arc::new(Mutex::new(CatalogReachHealth::new(600_000))),
+    )
+    .await
+    .unwrap());
     rx.recv().await.unwrap()
 }
 
@@ -763,90 +783,6 @@ fn the_outcome_report_ignores_unknown_fields() {
         old.provider_outcome.unwrap().identity.credential_refusal,
         None
     );
-}
-
-/// A panel seat's provider reset is outcome metadata, not confirmed quota
-/// exhaustion. It must not remove that model from later panels.
-#[tokio::test]
-async fn a_panel_seat_provider_reset_leaves_the_model_selectable() {
-    let rig = Rig::new("panel-seat-provider-reset");
-    let store = Arc::new(rig.open_store());
-    install_openai_panel_facts(&store);
-    let request = json!({
-        "method": ROUTE_SELECT_PANEL_OP,
-        "params": {
-            "panelSpec": {"size": 1, "iqFloor": 0, "diversity": "none", "class": "AUDIT", "temperatureSpread": [0.2]},
-            "selection": "n_pick",
-            "availableModels": ["openai/gpt-5.6-sol", "openai/gpt-5.5"],
-            "taskId": "panel-seat-reset-task"
-        }
-    });
-    async fn select(store: &SharedStore, request: &serde_json::Value) -> serde_json::Value {
-        let frame = run_route_wire_request(store, request.clone()).await;
-        assert_eq!(frame.header.ty, FrameType::Response);
-        serde_json::from_slice::<serde_json::Value>(&frame.body).unwrap()["result"].clone()
-    }
-    async fn report(store: &SharedStore, params: serde_json::Value) {
-        let frame = Frame::build(
-            FrameType::Request,
-            Flags::new(false, Priority::Interactive, false),
-            7,
-            1,
-            99,
-            serde_json::to_vec(&json!({"method": ROUTE_SET_DECISION_OUTCOME_OP, "params": params}))
-                .unwrap(),
-        )
-        .unwrap();
-        let (tx, mut rx) = mpsc::channel(1);
-        handle_set_decision_outcome(
-            frame,
-            &tx,
-            store,
-            Path::new("/nonexistent/panel-seat-provider-reset.jsonc"),
-            &SharedBrocaCredentials::default(),
-        )
-        .await
-        .unwrap();
-        let ack: serde_json::Value =
-            serde_json::from_slice(&rx.recv().await.unwrap().body).unwrap();
-        assert_eq!(ack["result"]["ok"], true, "{ack}");
-    }
-    let seated = |panel: &serde_json::Value| -> Vec<String> {
-        panel["members"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|member| member["routeKey"].as_str().unwrap().to_string())
-            .collect()
-    };
-
-    let first = select(&store, &request).await;
-    let seat = first["members"][0].clone();
-    let seat_route = seat["routeKey"].as_str().unwrap().to_string();
-    let seat_variant = seat["promptParams"]["variant"].as_str().map(str::to_string);
-    let decision = first["decisionID"].as_str().unwrap().to_string();
-    let reset = now_ms() as i64 + 3 * 24 * 3_600_000;
-    // The shared decision keeps its first terminal outcome even when another
-    // seat later reports a failure with a provider reset.
-    report(
-        &store,
-        json!({"decisionID": decision, "outcome": "completed"}),
-    )
-    .await;
-    report(
-        &store,
-        json!({
-            "decisionID": decision,
-            "outcome": "interrupted",
-            "lastError": "account_limit_exhausted",
-            "providerOutcome": {"accountRef": "catalog-account-openai-apikey", "resetsAtMs": reset},
-            "seatRoute": {"routeKey": seat_route, "variant": seat_variant},
-        }),
-    )
-    .await;
-
-    let next = select(&store, &request).await;
-    assert!(seated(&next).contains(&seat_route), "{next}");
 }
 
 fn usage_params(id: &str) -> serde_json::Value {

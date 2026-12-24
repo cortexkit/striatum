@@ -59,7 +59,7 @@ fn candidate_earliest_reset(
 
 /// The earliest reset the relaxation can actually lift: quota and cooldown only.
 /// `failure_backoff_until` is deliberately not in this set. The relaxation never
-/// clears a failure backoff (that is the operator's `route.clear_failure_backoff`),
+/// clears a failure backoff (that ends by itself, or with a completed run),
 /// so ranking on it chose a route that stayed blocked on retry and spent the
 /// one-shot relaxation for nothing while a sibling with only a quota wall was
 /// relaxable (Loop R153).

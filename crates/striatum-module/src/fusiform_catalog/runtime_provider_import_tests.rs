@@ -149,13 +149,13 @@ impl ImportRig {
     }
 
     async fn bootstrap(&mut self) -> CycleOutcome {
-        bootstrap_cycle(&mut self.wire, &self.store, &self.health, None, None)
+        bootstrap_cycle(&mut self.wire, &self.store, &self.health, None,)
             .await
             .unwrap()
     }
 
     async fn poll(&mut self) -> CycleOutcome {
-        poll_cycle(&mut self.wire, &self.store, &self.health, None, None)
+        poll_cycle(&mut self.wire, &self.store, &self.health, None,)
             .await
             .unwrap()
     }

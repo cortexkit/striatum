@@ -47,13 +47,14 @@ async fn explain_every_legacy_spelling_and_contract_marker_dispatch() {
         )
         .unwrap();
     let id = &id;
+    let person = harness.bind(json!({"kind":"direct"}), None).await;
     for spelling in ["decisionID", "decisionId", "sendID", "sendId", "send_id"] {
         let value = if spelling.starts_with("send") {
             json!("shapes-send")
         } else {
             id.clone()
         };
-        let reply = route.call("route.explain", &json!({spelling:value})).await;
+        let reply = person.call("route.explain", &json!({spelling:value})).await;
         assert_eq!(reply.0, FrameType::Response, "{spelling}: {reply:?}");
         assert_eq!(&reply.1["result"]["decisionID"], id);
         let mixed = route

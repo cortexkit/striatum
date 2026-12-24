@@ -45,6 +45,13 @@ async fn cancelled_run_withdraws_its_pending_card_once() {
     assert_eq!(ty, FrameType::Error, "{answer}");
     assert_eq!(answer["detail"]["card_id"], "fixture-card");
     no_admission(&subject, id);
+    // Another runner may ask, but the card isn't its own.
+    subject.harness().edit_config(|config| {
+        config["runners"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"module":"other-runner"}));
+    });
     let other = subject.harness().bind(reserved("other-runner"), None).await;
     cancel(&other, id).await;
     assert_eq!(owner.calls.lock().unwrap().len(), 1);

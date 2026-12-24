@@ -8,58 +8,11 @@ impl World {
         for reload in [false, true] {
             let _clock = crate::InjectedClock::set(START);
             let mut world = World::new(&format!("outside-state-{seed}-{reload}")).await;
-            world.expired_and_released_lease_witness(reload).await;
             world.closed_admission_observation_witness(reload).await;
             world.healed_wall_ordering_witness(reload).await;
             world.late_completion_ordering_witness(reload).await;
             self.inherit_witnesses(&world);
         }
-    }
-
-    async fn expired_and_released_lease_witness(&mut self, reload: bool) {
-        let session = "outside-state-lease";
-        let lease = self
-            .ok(
-                Caller::Operator,
-                "route.pool_acquire",
-                json!({"provider":POOL_PROVIDER,"model":POOL_MODEL,"session":session}),
-            )
-            .await;
-        let until = lease["validUntilMs"].as_u64().unwrap();
-        assert!(until > self.now, "{lease}");
-        self.advance(until - self.now + 1);
-        self.publish_catalog();
-        if reload {
-            self.reload();
-        }
-        let params = json!({"provider":POOL_PROVIDER,"session":session,
-            "leaseId":lease["leaseId"],"credentialId":lease["credentialId"]});
-        let renewed = self
-            .ok(Caller::Operator, "route.pool_renew", params.clone())
-            .await;
-        assert_eq!(
-            renewed["live"], true,
-            "expiry alone must not release a live run: {renewed}"
-        );
-        assert!(renewed["validUntilMs"].as_u64().unwrap() > self.now);
-        self.witness(format!("outside/expired_renew/reload={reload}"));
-        self.ok(
-            Caller::Operator,
-            "route.pool_release",
-            json!({"provider":POOL_PROVIDER,
-            "session":session,"leaseId":lease["leaseId"],"endSession":true}),
-        )
-        .await;
-        if reload {
-            self.reload();
-        }
-        let released = self.ok(Caller::Operator, "route.pool_renew", params).await;
-        assert_eq!(
-            released,
-            json!({"live":false,"validUntilMs":null}),
-            "a credential id cannot recreate a released lease"
-        );
-        self.witness(format!("outside/released_renew/reload={reload}"));
     }
 
     async fn closed_admission_observation_witness(&mut self, reload: bool) {

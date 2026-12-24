@@ -31,8 +31,8 @@ use striatum_core::route_state_store::{
 use striatum_core::{
     derive_provider_key, fact_to_route, failure_backoff_transition, CatalogFactField,
     CooldownState, DecisionInput, DecisionOutcomeUpdate, DecisionRow, FactSource,
-    FailureBackoffState, FailureBackoffTransition, ProviderCooldownState, RouteStateResult,
-    RouteStateStore, RouteStateStoreError, RouteStateUpdate, RouteWallClass, UsageObservation,
+    FailureBackoffTransition, ProviderCooldownState, RouteStateResult, RouteStateStore,
+    RouteStateStoreError, RouteStateUpdate, RouteWallClass, UsageObservation,
     OBSERVED_SPEED_MIN_OUTPUT_TOKENS, OBSERVED_SPEED_MIN_SAMPLES, OBSERVED_SPEED_SAMPLE_LIMIT,
     OBSERVED_SPEED_WINDOW_MS, USAGE_MIN_DURATION_MS, USAGE_MIN_OUTPUT_TOKENS,
 };
@@ -169,18 +169,20 @@ mod routing_checkpoints;
 mod usage_measurements;
 
 use catalog::CachedCatalogFingerprint;
+#[cfg(any(test, feature = "test-support"))]
+pub use catalog::UnscoredRow;
 pub use catalog::{
-    CanonicalGapRow, CatalogFact, CatalogFactsSnapshot, CatalogFingerprintKey,
-    FusiformCatalogCursor, UnscoredRow,
+    CatalogFact, CatalogFactsSnapshot, CatalogFingerprintKey, FusiformCatalogCursor,
 };
 pub use connection_store::store_now_ms;
 use connection_store::{err, now_ms};
 #[cfg(test)]
 use decision_ledger::short_id;
 pub use decision_ledger::{
-    new_decision_id, DecisionExplainRow, DecisionListFilter, DecisionListRow, ParentFailedDecision,
-    RECENT_PARENT_FAILURES_SQL,
+    new_decision_id, DecisionExplainRow, ParentFailedDecision, RECENT_PARENT_FAILURES_SQL,
 };
+#[cfg(any(test, feature = "test-support"))]
+pub use decision_ledger::{DecisionListFilter, DecisionListRow};
 pub use route_state::ClearedRouteCooldowns;
 pub use routing_checkpoints::{
     PersistedAccountReading, PersistedProviderCompleteness, PersistedQuotaSnapshot,

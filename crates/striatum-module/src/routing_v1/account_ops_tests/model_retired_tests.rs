@@ -515,6 +515,42 @@ async fn model_retired_survives_another_accounts_success_and_restart_until_opera
     response(&consumer.call("route.select", &pin).await);
 }
 
+/// A wrong retirement report has no time limit, so the finding must give the
+/// person a command that really ends it.
+#[tokio::test]
+async fn the_command_in_the_finding_undoes_a_wrong_retirement_report() {
+    use crate::operator_commands::{parse_startup_mode, StartupMode};
+
+    let _clock = crate::InjectedClock::set(NOW);
+    let (harness, runner, consumer) = thalamus_retirement_fixture().await;
+    open_thalamus_retirement_admissions(&runner).await;
+    replay_thalamus_retirement(&runner).await;
+    let pin = thalamus_retirement_pin();
+    assert_retired_pin(&consumer.call("route.select", &pin).await);
+
+    let findings = retirement_findings(&harness);
+    let hint = findings[0]["hint"].as_str().unwrap();
+    let command = hint.split('`').nth(1).expect("the finding names a command");
+    let args = command.strip_prefix("ck striatum ").unwrap().split(' ');
+    let StartupMode::Routing(command) =
+        parse_startup_mode(args.map(std::ffi::OsString::from)).unwrap()
+    else {
+        panic!("{command} isn't a routing command");
+    };
+    let request: Value = serde_json::from_slice(&command.request_body().unwrap()).unwrap();
+    let person = harness.bind(json!({"kind":"direct"}), None).await;
+    let (ty, reply) = person
+        .call_raw(request["method"].as_str().unwrap(), &request["params"])
+        .await;
+    assert_eq!(ty, FrameType::Response);
+    assert_eq!(
+        command.render_reply(&reply).unwrap(),
+        format!("cleared: {GO_PROVIDER}/{GO_MODEL}")
+    );
+    assert!(retirement_findings(&harness).is_empty());
+    response(&consumer.call("route.select", &pin).await);
+}
+
 #[tokio::test]
 async fn model_retired_clears_when_the_catalog_takes_over_deprecated_or_absent_routes() {
     let _clock = crate::InjectedClock::set(NOW);

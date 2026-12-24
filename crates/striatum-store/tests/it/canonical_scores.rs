@@ -115,7 +115,7 @@ fn ingest(store: &SqliteRouteStateStore, catalog: &[FusiformFactUpdate]) {
         .unwrap();
 }
 
-/// What `route.model_upsert` does for one route key: merge both judgment
+/// Place an operator score on one route key: merge both judgment
 /// scores over the stored row and write it as an operator override.
 fn place(store: &SqliteRouteStateStore, route: &str, elo: f64, eq: f64) {
     let mut fact = store
@@ -309,57 +309,23 @@ fn a_new_variant_row_inherits_its_models_canonical_id() {
     high.scores.elo = 1850.0;
     high.scores.eq = 1530.0;
     store.upsert_fact(&high, FactSource::Override).unwrap();
+    let mut routes = store
+        .canonical_ids_by_route_key()
+        .unwrap()
+        .into_iter()
+        .filter(|(_, canonical_id)| canonical_id == MUSE)
+        .map(|(route_key, _)| route_key)
+        .collect::<Vec<_>>();
+    routes.sort();
     assert_eq!(
-        store
-            .route_keys_for_canonical_id(MUSE, Some("high"))
-            .unwrap(),
-        vec!["meta/muse-spark-1.3/high".to_string()]
-    );
-    assert_eq!(
-        store.route_keys_for_canonical_id(MUSE, None).unwrap(),
-        vec![
-            "meta/muse-spark-1.3".to_string(),
-            "meta/muse-spark-1.3-contributor".to_string(),
-            "openrouter/meta/muse-spark-1.3".to_string(),
+        routes,
+        [
+            "meta/muse-spark-1.3",
+            "meta/muse-spark-1.3-contributor",
+            "meta/muse-spark-1.3/high",
+            "openrouter/meta/muse-spark-1.3",
         ]
     );
-}
-
-#[test]
-fn canonical_gaps_list_scored_routes_with_no_stated_identity() {
-    let rig = Rig::new("gaps");
-    let store = rig.open();
-    ingest(&store, &live_catalog());
-    store
-        .upsert_fact(
-            &super::route_state_store::fact("local", "uncharted"),
-            FactSource::Override,
-        )
-        .unwrap();
-    place(&store, "meta/muse-spark-1.3", 1810.0, 1520.0);
-    place(&store, "google/gemini-3.5-flash", 1700.0, 1400.0);
-    let gaps = store.list_canonical_gaps().unwrap();
-    let keys = gaps
-        .iter()
-        .map(|row| row.route_key.as_str())
-        .collect::<Vec<_>>();
-    assert!(keys.contains(&"google/gemini-3.5-flash"), "{keys:?}");
-    assert!(
-        !keys.contains(&"meta/muse-spark-1.3"),
-        "has an identity: {keys:?}"
-    );
-    assert!(
-        !keys.contains(&"opencode/gemini-3.5-flash"),
-        "unscored rows are not gaps: {keys:?}"
-    );
-    let flash = gaps
-        .iter()
-        .find(|row| row.route_key == "google/gemini-3.5-flash")
-        .unwrap();
-    assert!(flash.fusiform_served);
-    assert_eq!(flash.source, "override");
-    // Local placements Fusiform has never served are gaps as well, marked unserved.
-    assert!(gaps.iter().any(|row| !row.fusiform_served));
 }
 
 #[test]
@@ -417,9 +383,6 @@ fn upstream_status_survives_a_score_placement_and_reaches_new_variants() {
         assert!(facts[route].is_deprecated_upstream(), "{route}");
     }
     assert!(!facts["meta/muse-spark-1.3"].is_deprecated_upstream());
-    assert!(!store.list_canonical_gaps().unwrap().iter().any(|row| row
-        .route_key
-        .starts_with("opencode/muse-spark-1.3-contributor-free")));
 }
 
 /// The catalog inventory records each model's published reasoning efforts, even

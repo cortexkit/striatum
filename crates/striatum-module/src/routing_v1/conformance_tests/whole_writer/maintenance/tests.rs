@@ -47,15 +47,13 @@ impl World {
         self.adapter("retention/catalogue", writer::prune_unserved_unpicked_facts);
         self.adapter("tick adapter", |store| {
             // A key was refused while the clock was a day ahead.
-            writer::pool_wall(
-                store,
+            store.pool_wall(
                 POOL_PROVIDER,
                 "refused-ahead",
                 striatum_store::PoolWallKind::RateLimited,
                 now + DAY_MS + 30_000,
                 "rate_limited",
                 now + DAY_MS,
-                None,
             )?;
             writer::pull_back_future_times(store, now)?;
             writer::tick(store, now)

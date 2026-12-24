@@ -41,9 +41,7 @@ fn the_older_shapes_are_recognised_by_their_marker_alone() {
     ] {
         assert!(claims(&body(method, json!({}))), "{method}");
     }
-    for method in ["route.model_facts", "route.catalog_targets"] {
-        assert!(!claims(&body(method, json!({}))), "{method}");
-    }
+    assert!(!claims(&body("route.catalog_targets", json!({}))));
 }
 
 #[test]

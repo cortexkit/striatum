@@ -419,32 +419,6 @@ impl RouteStateStore for SqliteRouteStateStore {
             .map_err(err)
     }
 
-    fn get_model_family(
-        &self,
-        route_key: &str,
-    ) -> RouteStateResult<Option<(Option<GrandFamily>, FamilySource)>> {
-        self.store
-            .with_conn(|connection: &Connection| {
-                connection
-                    .query_row(
-                        "SELECT family, family_source FROM model_facts WHERE route_key = ?1",
-                        [route_key],
-                        |row| {
-                            let family = row
-                                .get::<_, Option<String>>(0)?
-                                .as_deref()
-                                .and_then(GrandFamily::from_wire);
-                            let source_raw = row.get::<_, String>(1)?;
-                            let source = FamilySource::from_wire(&source_raw)
-                                .unwrap_or(FamilySource::Absent);
-                            Ok((family, source))
-                        },
-                    )
-                    .optional()
-            })
-            .map_err(err)
-    }
-
     fn get_facts(&self) -> RouteStateResult<Vec<ModelFact>> {
         // Routes of one model share its operator score (keyed on Fusiform's
         // canonical id). `get_fact_by_route_key` stays the raw row, so a write
@@ -578,30 +552,6 @@ impl RouteStateStore for SqliteRouteStateStore {
         self.account_command(crate::AccountCommandKind::Maintenance, move |tx| {
             tx.set_decision_outcome(&decision_id, &update)
         })
-    }
-
-    fn clear_failure_backoff(
-        &self,
-        route_key: &str,
-    ) -> RouteStateResult<Option<FailureBackoffState>> {
-        let route_key = route_key.to_owned();
-        self.account_command(crate::AccountCommandKind::Maintenance, move |tx| {
-            tx.clear_failure_backoff(&route_key)
-        })
-    }
-
-    fn clear_cooldown(&self, route_key: &str) -> RouteStateResult<Option<CooldownState>> {
-        Ok(self.clear_route_cooldowns(route_key)?.map(|cleared| {
-            cleared
-                .routes
-                .into_iter()
-                .fold(CooldownState::default(), |mut total, (_, row)| {
-                    total.cooldown_until = max_defined(total.cooldown_until, row.cooldown_until);
-                    total.quota_exhausted_until =
-                        max_defined(total.quota_exhausted_until, row.quota_exhausted_until);
-                    total
-                })
-        }))
     }
 
     fn get_decisions_for_task(&self, task_id: &str) -> RouteStateResult<Vec<DecisionRow>> {
@@ -1563,42 +1513,6 @@ impl crate::AccountTx<'_> {
             })
             .map_err(err)
     }
-
-    pub fn clear_failure_backoff(
-        &self,
-        route_key: &str,
-    ) -> RouteStateResult<Option<FailureBackoffState>> {
-        #[cfg(any(test, feature = "test-support"))]
-        let _writer_entry =
-            crate::writer_entry_trace::enter("account_tx::route_state::clear_failure_backoff");
-        self.command_sql(|c: &Connection| {
-            let tx = c;
-            let prior = tx
-                .query_row(
-                    // Read only to decide this writer's own write of the row (see `route_write_read`).
-                    ROUTE_READ_CLEAR_FAILURE_STATE,
-                    [route_key],
-                    |row| {
-                        Ok(FailureBackoffState {
-                            consecutive_terminal_failures: row.get::<_, i64>(0)?.max(0) as u32,
-                            failure_backoff_until: row.get(1)?,
-                            failure_backoff_reason: row.get(2)?,
-                        })
-                    },
-                )
-                .optional()?;
-            if prior.is_some() {
-                tx.execute(
-                    "UPDATE model_route_state SET consecutive_terminal_failures=0,updated_at=?1 WHERE route_key=?2",
-                    params![now_ms(), route_key],
-                )?;
-                block_storage::remove_source(tx,"failure",&serde_json::json!([route_key]).to_string(),now_ms(),"operator clear")?;
-            }
-
-            Ok(prior)
-        })
-        .map_err(err)
-    }
 }
 
 #[cfg(test)]
@@ -1815,48 +1729,5 @@ mod tests {
                 .unwrap();
         }
         assert!(store.get_provider_cooldown("anthropic").unwrap().is_none());
-    }
-
-    #[test]
-    fn clear_failure_backoff_preserves_cooldown_and_quota_walls() {
-        let timestamp = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let path = cortexkit_test_support::scratch_root().join(format!(
-            "striatum-clear-failure-backoff-{}-{timestamp}.sqlite",
-            std::process::id()
-        ));
-        let descriptor = dev_descriptor("striatum-clear-failure-backoff", path.to_string_lossy());
-        let store = SqliteRouteStateStore::open(&descriptor).unwrap();
-        legacy_fixture_inputs::seed_failure_clear(&store);
-
-        assert_eq!(
-            store
-                .clear_failure_backoff("test-provider/test-model")
-                .unwrap(),
-            Some(FailureBackoffState {
-                consecutive_terminal_failures: 3,
-                failure_backoff_until: Some(1_000.0),
-                failure_backoff_reason: Some("consecutive terminal send failures: 3".into()),
-            })
-        );
-        let after = legacy_fixture_inputs::failure_clear_row(&store);
-        assert_eq!(
-            after,
-            (
-                0,
-                None,
-                None,
-                Some(1_500_000_000_000.0),
-                Some(1_500_000_000_000.0)
-            )
-        );
-        drop(store);
-
-        let _ = std::fs::remove_file(&path);
-        let _ = std::fs::remove_file(path.with_extension("sqlite-wal"));
-        let _ = std::fs::remove_file(path.with_extension("sqlite-shm"));
-        let _ = std::fs::remove_file(path.with_extension("sqlite.lock"));
     }
 }

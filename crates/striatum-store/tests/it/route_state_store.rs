@@ -4581,8 +4581,7 @@ fn a_decision_outcome_keeps_the_decision_identity_of_a_slash_bearing_model() {
 #[test]
 fn an_undecodable_score_row_reads_as_unscored_and_does_not_block_decisions() {
     // Routing loads a `scores_json` that does not decode as zero scores. The
-    // catalog fingerprint stamped on every decision, and the operator listings,
-    // must read the same row the same way instead of failing on it.
+    // catalog fingerprint stamped on every decision must read the same row the same way instead of failing on it.
     const ROUTE: &str = "p/corrupt-scores";
     let rig = Rig::new("corrupt-score-row");
     let store = rig.open();
@@ -4610,11 +4609,6 @@ fn an_undecodable_score_row_reads_as_unscored_and_does_not_block_decisions() {
         "the fingerprint hashes the scores routing reads"
     );
     selected_decision(&store, "dec-after-corrupt-scores", "openai/gpt-5.5");
-    assert!(store
-        .list_canonical_gaps()
-        .unwrap()
-        .iter()
-        .all(|gap| gap.route_key != ROUTE));
 }
 
 #[test]

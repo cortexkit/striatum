@@ -219,6 +219,14 @@ pub(super) fn parse_outcome(s: &str, retry_after_secs: Option<u64>) -> Option<Ro
     }
 }
 
+/// The decision that an outcome report names; `None` when the report doesn't
+/// decode, which the handler refuses.
+pub(super) fn reported_decision(params: &serde_json::Value) -> Option<String> {
+    serde_json::from_value::<SetDecisionOutcomeParams>(params.clone())
+        .ok()
+        .map(|report| report.decision_id)
+}
+
 pub(super) async fn handle_set_decision_outcome(
     frame: Frame,
     writer: &mpsc::Sender<Frame>,

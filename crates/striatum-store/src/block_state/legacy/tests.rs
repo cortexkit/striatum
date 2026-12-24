@@ -26,7 +26,7 @@
 //! Cleared account fences and retirement records are never held: the view
 //! ignores both, and nothing derived from them is needed. Every
 //! `provider_cooldown_state` and `model_route_state` row is held, walled or
-//! not, because the route-state snapshot and `route.cooldown_status` read
+//! not, because the route-state snapshot and `get_provider_cooldown` read
 //! them whole (see `route_snapshot.rs`).
 
 use std::cell::RefCell;
@@ -216,7 +216,7 @@ const SELECTS: [&str; 16] = [
      FROM pool_key_state",
     // provider_cooldown_state: every row is held, because a route origin
     // is compared with its provider's row whether or not that row walls, and
-    // `route.cooldown_status` reads the row itself.
+    // `get_provider_cooldown` reads the row itself.
     concat!("SELECT rowid,json_array(provider_key),
         cooldown_until IS NOT NULL OR quota_exhausted_until IS NOT NULL,'provider',json_array(provider_key),provider_key,NULL,NULL,NULL,NULL,NULL,NULL,
         json_array(cooldown_until,quota_exhausted_until,wall_observed_at),COALESCE(wall_observed_at,last_error_at,updated_at),

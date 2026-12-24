@@ -162,16 +162,17 @@ pub async fn route_close(stream: &mut TcpStream, route: TestRoute) {
     write_frame(stream, &frame).await.unwrap();
 }
 
-/// Send a `route.quota_status` request; returns the decoded body (observability:
-/// whether the outbound quota-consumer connection is live + how fresh).
-pub async fn route_quota_status(stream: &mut TcpStream, route: TestRoute, corr: u64) -> Value {
-    raw_route_request(
-        stream,
-        route,
-        corr,
-        serde_json::json!({ "method": "route.quota_status", "params": {} }),
-    )
-    .await
+/// Routing's health, as the service reports it.
+pub async fn routing_health(stream: &mut TcpStream, corr: u64) -> Value {
+    let probe = serde_json::json!({ "op": "supervisor.health_probe", "module_id": MODULE_ID });
+    let frame = control_rpc(stream, corr, probe).await;
+    serde_json::from_slice(&frame.body).unwrap()
+}
+
+/// Whether routing got an answer from Usage Limits since it started. Readings
+/// that it restored from its store don't count.
+pub fn quota_answered(health: &Value) -> bool {
+    health["metrics"]["quota"]["available"] == true
 }
 
 /// Send a raw data-plane request on the route channel; returns the decoded body of

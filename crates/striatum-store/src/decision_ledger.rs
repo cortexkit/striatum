@@ -139,6 +139,7 @@ pub struct DecisionExplainRow {
     pub detail_stripped_at: Option<i64>,
 }
 
+#[cfg(any(test, feature = "test-support"))]
 /// Optional predicates for the compact decision-ledger list.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct DecisionListFilter {
@@ -150,6 +151,7 @@ pub struct DecisionListFilter {
     pub limit: usize,
 }
 
+#[cfg(any(test, feature = "test-support"))]
 /// One compact decision-ledger list row. The top rejection is derived in SQLite,
 /// so callers do not need the persisted rejection payload to render a recent list.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -507,6 +509,7 @@ impl SqliteRouteStateStore {
     }
 
     /// List recent decisions without returning their full audit payloads.
+    #[cfg(any(test, feature = "test-support"))]
     pub fn list_decisions(
         &self,
         filter: &DecisionListFilter,

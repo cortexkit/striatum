@@ -2446,7 +2446,7 @@ mod tests {
     }
 
     #[test]
-    fn pool_probe_authorization_survives_renewal_and_moves_to_the_serving_decision() {
+    fn pool_probe_authorization_moves_to_the_serving_decision() {
         use striatum_core::key_pool::PoolKey;
         let scratch = cortexkit_test_support::ScratchDir::new("pool-success-authorization");
         let store = SqliteRouteStateStore::open(&crate::dev_descriptor(
@@ -2484,30 +2484,12 @@ mod tests {
         else {
             panic!("due pool probe must lease")
         };
-        assert!(store
-            .pool_renew(
-                "p",
-                "session",
-                &lease.lease_id,
-                Some("apikey:p"),
-                1001,
-                120_000
-            )
-            .unwrap()
-            .is_some());
-        assert!(
-            !store.fence_rechecks().unwrap().is_empty(),
-            "renewal is not success"
-        );
         store
             .bind_fence_probe_owner(&lease.lease_id, "decision")
             .unwrap();
-        store
-            .pool_release("p", "session", Some(&lease.lease_id), true, 1002)
-            .unwrap();
         assert!(
             !store.fence_rechecks().unwrap().is_empty(),
-            "release is not success either"
+            "a lease is not success"
         );
         store
             .account_transaction(|tx| tx.heal_authorized_probe("decision", "p", "m", 1003))
@@ -2937,32 +2919,58 @@ mod tests {
             panic!("a second acquire is a second send authorization");
         };
         assert_eq!(blocked[0].reset_at_ms, Some(3_610_000));
-        assert_eq!(
+        let live = store.pool_key_states("p", 10_001).unwrap();
+        assert_eq!(live[&lease.credential_id].in_flight, 1);
+    }
+
+    /// The second run of a conversation whose first run tested a blocked key
+    /// gets the pool's other key, and the test keeps its lease.
+    #[test]
+    fn a_conversation_takes_the_free_key_while_its_last_run_tests_a_blocked_one() {
+        use striatum_core::key_pool::PoolKey;
+        let scratch = cortexkit_test_support::ScratchDir::new("pool-probe-other-key");
+        let store = SqliteRouteStateStore::open(&crate::dev_descriptor(
+            "pool-probe-other-key",
+            scratch.path().join("store.db").to_string_lossy(),
+        ))
+        .unwrap();
+        store
+            .pool_wall(
+                "p",
+                "apikey:blocked",
+                crate::PoolWallKind::Billing,
+                10_000,
+                "empty",
+                0,
+            )
+            .unwrap();
+        let blocked = PoolKey::new("apikey:blocked", None, "active");
+        let free = PoolKey::new("apikey:free", None, "active");
+        let acquire = |keys: &[PoolKey], now_ms| {
             store
-                .pool_renew(
-                    "p",
-                    "session",
-                    &lease.lease_id,
-                    Some("apikey:p"),
-                    10_001,
-                    120_000
-                )
-                .unwrap(),
-            Some(130_001)
-        );
-        assert_eq!(
-            store
-                .pool_renew(
-                    "p",
-                    "session",
-                    "unknown-lease",
-                    Some("apikey:p"),
-                    10_001,
-                    120_000
-                )
-                .unwrap(),
-            None
-        );
+                .pool_acquire(&crate::PoolAcquire {
+                    provider: "p",
+                    session_id: "session",
+                    keys,
+                    now_ms,
+                    lease_ms: 120_000,
+                    affinity_idle_ms: 120_000,
+                })
+                .unwrap()
+        };
+        let crate::PoolAcquireOutcome::Leased(test) =
+            acquire(std::slice::from_ref(&blocked), 10_000)
+        else {
+            panic!("the due test must lease");
+        };
+        assert_eq!(test.credential_id, "apikey:blocked");
+        let crate::PoolAcquireOutcome::Leased(next) = acquire(&[blocked, free], 10_001) else {
+            panic!("a free key must not be refused");
+        };
+        assert_eq!(next.credential_id, "apikey:free");
+        let live = store.pool_key_states("p", 10_002).unwrap();
+        assert_eq!(live["apikey:blocked"].in_flight, 1);
+        assert_eq!(live["apikey:free"].in_flight, 1);
     }
 
     #[test]

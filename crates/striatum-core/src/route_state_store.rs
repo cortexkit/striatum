@@ -147,8 +147,8 @@ pub struct ProviderCooldownState {
     pub wall_class: Option<RouteWallClass>,
 }
 
-/// The answer of `route.cooldown_status`: whether a route is cooled at `now`.
-/// It is when its provider's row holds a cooldown or quota deadline after
+/// Whether a route is cooled at `now`. Tests compare the state kept in memory
+/// with the stored rows through it. A route is cooled when its provider's row holds a cooldown or quota deadline after
 /// `now`, or when the route's own state or its capacity's shared state holds
 /// a cooldown, quota or failure deadline after `now`.
 pub fn route_cooled(
@@ -476,22 +476,6 @@ pub trait RouteStateStore {
         Ok(())
     }
 
-    /// Read one family fact with its independent provenance.
-    fn get_model_family(
-        &self,
-        route_key: &str,
-    ) -> RouteStateResult<Option<(Option<GrandFamily>, FamilySource)>> {
-        Ok(self.get_fact_by_route_key(route_key)?.map(|fact| {
-            let family = fact.family.as_deref().and_then(GrandFamily::from_wire);
-            let source = if family.is_some() {
-                FamilySource::Curated
-            } else {
-                FamilySource::Absent
-            };
-            (family, source)
-        }))
-    }
-
     /// All facts currently in the store (seed + overrides).
     fn get_facts(&self) -> RouteStateResult<Vec<ModelFact>>;
 
@@ -556,23 +540,6 @@ pub trait RouteStateStore {
         decision_id: &str,
         update: &DecisionOutcomeUpdate,
     ) -> RouteStateResult<()>;
-
-    /// Clear only the route-local terminal-failure streak and backoff fields. The
-    /// returned state is the durable value before the clear; provider cooldown and
-    /// quota state remain outside this operator recovery action. Lightweight stores
-    /// may not keep this optional state and return `None`.
-    fn clear_failure_backoff(
-        &self,
-        _route_key: &str,
-    ) -> RouteStateResult<Option<FailureBackoffState>> {
-        Ok(None)
-    }
-
-    /// Clear cooldown and quota walls for a route, including variants of a base key.
-    /// `None` means the route is unknown; known routes without state return empty horizons.
-    fn clear_cooldown(&self, _route_key: &str) -> RouteStateResult<Option<CooldownState>> {
-        Ok(None)
-    }
 
     /// Decisions for a task, oldest first.
     fn get_decisions_for_task(&self, task_id: &str) -> RouteStateResult<Vec<DecisionRow>>;

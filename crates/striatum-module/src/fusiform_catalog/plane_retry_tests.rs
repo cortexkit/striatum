@@ -138,7 +138,7 @@ async fn refused_plane_retries_at_unchanged_version_but_no_coverage_stays_cached
     assert_eq!(openai_calls.load(Ordering::SeqCst), 2, "retry fired before its deadline");
     store.apply_fusiform_catalog(&snapshot.facts, snapshot.cursor.clone()).unwrap();
     tokio::time::sleep(RETRY_INTERVAL).await;
-    let outcome = poll_cycle(&mut client, &store, &health, None, None).await.unwrap();
+    let outcome = poll_cycle(&mut client, &store, &health, None,).await.unwrap();
     peer_task.await.unwrap();
     assert_eq!(outcome.get_calls, 0);
     assert_eq!(openai_calls.load(Ordering::SeqCst), 3, "transient plane refusal was cached past its retry deadline");

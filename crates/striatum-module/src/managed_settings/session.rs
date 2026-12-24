@@ -121,6 +121,7 @@ impl Session {
                         );
                         crate::info_operator("[striatum] project settings disabled: managed settings are unavailable".into());
                         let result = load_files(&driver.wire.settings.path).await;
+                        crate::settings_page::hold_nothing(&driver.wire.settings.path);
                         driver.finish_wait(result);
                         return;
                     }

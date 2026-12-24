@@ -5,12 +5,10 @@ mod catalog_targets_contract {
     include!("catalog_targets_tests.rs");
 }
 include!("panel_policy_tests.rs");
-include!("replay_model_facts_tests.rs");
 use super::*;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use striatum_core::model_facts::{Confidence, ModelFact, ModelScores};
-use striatum_core::model_router::select_model_route_with_config;
 use striatum_core::{FactSource, NativeUsageFacts, UsageObservation};
 
 static TEST_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -93,21 +91,6 @@ pub(super) fn fact(provider: &str, model: &str) -> ModelFact {
     }
 }
 
-fn install_openai_panel_facts(store: &SqliteRouteStateStore) {
-    for (model, elo, eq, speed) in [
-        ("gpt-5.6-sol", 1838.0, 1610.0, 55.0),
-        ("gpt-5.6-sol-pro", 1838.0, 1610.0, 15.0),
-        ("gpt-5.5", 1690.0, 1596.5, 58.0),
-    ] {
-        let mut openai = fact("openai", model);
-        openai.family = Some("gpt".into());
-        openai.scores = ModelScores { elo, eq, speed };
-        openai.context_window = Some(1_050_000.0);
-        openai.max_output_tokens = Some(128_000);
-        store.upsert_fact(&openai, FactSource::Override).unwrap();
-    }
-}
-
 /// Copy the catalog input used by historical recordings into a current-schema test store.
 pub(super) fn install_archived_catalog_fixture(store: &SqliteRouteStateStore) {
     let archive = Rig::new("archived-catalog-fixture");
@@ -125,11 +108,6 @@ pub(super) fn install_archived_catalog_fixture(store: &SqliteRouteStateStore) {
 
 pub(super) fn usage(v: serde_json::Value) -> ProviderUsage {
     serde_json::from_value(v).expect("provider usage")
-}
-
-fn select_panel_wire_vectors() -> serde_json::Value {
-    serde_json::from_str(include_str!("../fixtures/contracts/select-panel-wire.json"))
-        .expect("select_panel wire vectors")
 }
 
 async fn run_route_wire_request(store: &SharedStore, request: serde_json::Value) -> Frame {
@@ -285,17 +263,6 @@ pub(super) fn authorize_legacy_policy_fixture(params: &serde_json::Value, config
     }
 }
 
-async fn run_select_panel_wire_request(label: &str, request: &str) -> (Frame, Rig, SharedStore) {
-    let rig = Rig::new(label);
-    let store = Arc::new(rig.open_store());
-    let response = run_route_wire_request(
-        &store,
-        serde_json::from_str(request).expect("select-panel request JSON"),
-    )
-    .await;
-    (response, rig, store)
-}
-
 /// UTC RFC 3339 for a Unix-millisecond instant (civil-from-days), so quota
 /// fixtures can place resets relative to the clock selection reads.
 fn rfc3339_utc(ms: u64) -> String {
@@ -346,20 +313,9 @@ pub(super) async fn health_report_for_with_credentials(
     serde_json::from_slice(&replies.recv().await.unwrap().body).unwrap()
 }
 
-fn set_config_mtime(path: &Path, seconds: u64) {
-    let file = std::fs::OpenOptions::new().write(true).open(path).unwrap();
-    file.set_times(
-        std::fs::FileTimes::new()
-            .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(seconds)),
-    )
-    .unwrap();
-}
-
-mod catalog_tests;
 mod operator_tests;
 mod outcome_tests;
 mod quota_cache_tests;
 mod selection_tests;
 mod startup_tests;
 mod transport_tests;
-mod winner_ladder_tests;

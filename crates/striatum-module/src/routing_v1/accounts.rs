@@ -155,11 +155,15 @@ pub(super) fn allocator_admission_key(
     }
 }
 
-/// Session ids are scoped under their owner, not the relay's principal. The
-/// allocator hashes the stamped conversation ref within that namespace, so a
-/// child can look up its parent's reported use without sharing admission ids.
-fn account_caller<'a>(caller: &'a Caller, deps: &Deps<'_>) -> Result<AccountCaller<'a>, Refusal> {
+/// The module behind `caller` when routing may give it runs: a runner in the
+/// settings or enrolled by itself, a media provider or a module with
+/// classifier models.
+fn attested_runner<'a>(caller: &'a Caller, deps: &Deps<'_>) -> Option<&'a str> {
     checking("caller_check");
+    if !caller.module_identity_is_current() {
+        return None;
+    }
+    let module = caller.attested_module()?;
     let runners = deps
         .broca_credentials
         .lock()
@@ -170,44 +174,110 @@ fn account_caller<'a>(caller: &'a Caller, deps: &Deps<'_>) -> Result<AccountCall
             )
         })
         .unwrap_or_else(|_| super::operator_config(deps).v1_runners());
-    if caller.module_identity_is_current() {
-        if let Some(module) = caller.attested_module().filter(|module| {
-            runners.iter().any(|runner| runner.module == *module)
-                || super::consumers::is_media_provider(module)
-                || deps
-                    .broca_credentials
-                    .lock()
-                    .is_ok_and(|credentials| credentials.classifier_models.contains_key(*module))
-        }) {
-            return Ok(AccountCaller {
-                module,
-                principal: caller.principal.clone(),
-                session: None,
-            });
-        }
-        // A run can be bound under a head, but cannot act for the head session.
-        if let Some(scope) = caller.scope_authority.as_ref().filter(|scope| {
-            scope.kind == subc_protocol::scope::ScopeKind::Head
-                && scope.run_id.is_none()
-                && scope
-                    .owner
-                    .strip_prefix("reserved:")
-                    .is_some_and(super::consumers::provides_agent_host)
-        }) {
-            return Ok(AccountCaller {
-                module: scope.owner.strip_prefix("reserved:").unwrap(),
-                principal: format!(
-                    "session-owner:{}",
-                    serde_json::to_string(&scope.owner).unwrap()
-                ),
-                session: Some(scope),
-            });
-        }
+    (runners.iter().any(|runner| runner.module == module)
+        || super::consumers::is_media_provider(module)
+        || deps
+            .broca_credentials
+            .lock()
+            .is_ok_and(|credentials| credentials.classifier_models.contains_key(module)))
+    .then_some(module)
+}
+
+/// The contract answers any caller that is not an attested runner module as
+/// `account_not_authorized`. It has no other code for a caller that may not ask.
+fn not_authorized(message: &str) -> Refusal {
+    Refusal::new(RefusalCode::AccountNotAuthorized, message)
+}
+
+/// The refusal for a caller that is no runner as far as routing knows. Runners
+/// treat `account_not_authorized` as a lost sign-in and stop working, so only a
+/// module that runs without declaring the role gets it. One that routing hasn't
+/// read yet may be a runner: routing or the module has just started, or its
+/// declaration can't be read. It is asked to come back.
+fn no_runner(caller: &Caller, deps: &Deps<'_>, message: &str) -> Refusal {
+    let unread = caller
+        .attested_module()
+        .filter(|_| caller.module_identity_is_current())
+        .is_some_and(|module| {
+            deps.broca_credentials
+                .lock()
+                .is_ok_and(|credentials| !credentials.modules_without_runner.contains(module))
+        });
+    if !unread {
+        return not_authorized(message);
     }
-    Err(Refusal::new(
-        // The contract answers any caller that is not an attested runner
-        // module as `account_not_authorized`; it has no unscoped-caller code.
-        RefusalCode::AccountNotAuthorized,
+    Refusal::with(
+        RefusalCode::AccountSelectionUnavailable,
+        "Routing hasn't read yet whether this module runs models; retry shortly.",
+        &json!({
+            "code": "account_selection_unavailable",
+            "cause": "runner_declaration_not_read",
+            "retry_after_s": 3,
+            "retry_after_ms": 3000,
+            "decision_id": null,
+            "exclusions": [],
+        }),
+    )
+}
+
+/// Who may send the account requests that name no session owner. A runner that
+/// routing knows passes even while its declaration is missing; the handler
+/// answers such a gap as temporary.
+pub(crate) fn require_runner(caller: &Caller, deps: &Deps<'_>) -> Result<(), Refusal> {
+    let known = || {
+        caller
+            .attested_module()
+            .filter(|_| caller.module_identity_is_current())
+            .is_some_and(|module| {
+                let settings = super::operator_config(deps).v1_runners();
+                deps.broca_credentials.lock().is_ok_and(|credentials| {
+                    super::runners::enrollment::known(module, &settings, &credentials)
+                })
+            })
+    };
+    if attested_runner(caller, deps).is_some() || known() {
+        return Ok(());
+    }
+    Err(no_runner(
+        caller,
+        deps,
+        "this account operation requires an effective runner",
+    ))
+}
+
+/// Session ids are scoped under their owner, not the relay's principal. The
+/// allocator hashes the stamped conversation ref within that namespace, so a
+/// child can look up its parent's reported use without sharing admission ids.
+fn account_caller<'a>(caller: &'a Caller, deps: &Deps<'_>) -> Result<AccountCaller<'a>, Refusal> {
+    if let Some(module) = attested_runner(caller, deps) {
+        return Ok(AccountCaller {
+            module,
+            principal: caller.principal.clone(),
+            session: None,
+        });
+    }
+    // A run can be bound under a head, but cannot act for the head session.
+    if let Some(scope) = caller.scope_authority.as_ref().filter(|scope| {
+        caller.module_identity_is_current()
+            && scope.kind == subc_protocol::scope::ScopeKind::Head
+            && scope.run_id.is_none()
+            && scope
+                .owner
+                .strip_prefix("reserved:")
+                .is_some_and(super::consumers::provides_agent_host)
+    }) {
+        return Ok(AccountCaller {
+            module: scope.owner.strip_prefix("reserved:").unwrap(),
+            principal: format!(
+                "session-owner:{}",
+                serde_json::to_string(&scope.owner).unwrap()
+            ),
+            session: Some(scope),
+        });
+    }
+    Err(no_runner(
+        caller,
+        deps,
         "account operations require an effective runner or a current agent-host session scope",
     ))
 }

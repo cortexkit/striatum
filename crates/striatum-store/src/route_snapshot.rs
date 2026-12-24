@@ -1,5 +1,5 @@
 //! The route-state snapshot `route.select` scores against and
-//! `route.cooldown_status` answers from: every `model_route_state` row, with
+//! `get_provider_cooldown` answers from: every `model_route_state` row, with
 //! its cooldown, quota and failure deadlines replaced by the probe clocks'
 //! schedule, and the provider-wide cooldown row.
 //!

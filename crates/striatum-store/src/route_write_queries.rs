@@ -1,6 +1,6 @@
 /// Marks a route-state writer's read of the row it is about to write
 /// (`record_provider_cooldown`, `update_route_state`, the route-outcome
-/// recorder in `set_decision_outcome`, `clear_failure_backoff`). Each reads
+/// recorder in `set_decision_outcome`). Each reads
 /// by primary key or the indexed `provider_id`, inside the account command
 /// that writes, and its result decides only that statement's own write: the
 /// merge is decided in SQL, the single decider for these writes, so the
@@ -54,11 +54,6 @@ pub(crate) const ROUTE_READ_ROUTE_PROVIDER_ROW: &str = concat!(
 pub(crate) const ROUTE_READ_OUTCOME_FAILURE_STATE: &str = concat!(route_write_read!(), "SELECT m.consecutive_terminal_failures,b.deadline,b.reason,
         COALESCE(m.failure_observed_at,m.last_error_at,m.updated_at),m.wall_observed_at FROM model_route_state m
         LEFT JOIN block b ON b.kind='failure' AND b.origin_key=json_array(m.route_key) AND b.is_origin=1 AND b.source_present=1 WHERE m.route_key=?1");
-pub(crate) const ROUTE_READ_CLEAR_FAILURE_STATE: &str = concat!(
-    route_write_read!(),
-    "SELECT m.consecutive_terminal_failures,b.deadline,b.reason FROM model_route_state m
-        LEFT JOIN block b ON b.kind='failure' AND b.origin_key=json_array(m.route_key) AND b.is_origin=1 AND b.source_present=1 WHERE m.route_key=?1"
-);
 
 // Writes that run a `SELECT` of their own, over a bound `json_each` list,
 // and read their target table only for the rows they write. The block read

@@ -1,4 +1,4 @@
-//! The key-pool store: leases count as runs in flight only while renewed, a
+//! The key-pool store: a lease counts as a run in flight until it expires, a
 //! session keeps its workspace across runs, walls skip a key, and a pool with
 //! no admissible key refuses instead of guessing.
 
@@ -87,78 +87,28 @@ fn concurrent_sessions_spread_across_keys_by_runs_in_flight() {
 }
 
 #[test]
-fn a_lease_from_a_core_that_died_stops_counting_after_expiry() {
+fn a_lease_stops_counting_after_expiry() {
     let rig = Rig::new("expiry");
     let store = rig.open();
     let keys = [
         PoolKey::new("apikey:anthropic:a", None, "active"),
         PoolKey::new("apikey:anthropic:b", None, "active"),
     ];
-    let dead = leased(acquire(&store, &keys, "ses-dead", 1_000));
+    let lease = leased(acquire(&store, &keys, "ses-1", 1_000));
     assert_eq!(
         store
             .pool_key_states(PROVIDER, 1_000 + LEASE_MS - 1)
-            .unwrap()[&dead.credential_id]
+            .unwrap()[&lease.credential_id]
             .in_flight,
         1
     );
-    // Nobody renews it: past its validity it no longer counts.
+    // Nothing renews it: past its validity it no longer counts.
     assert_eq!(
         store
             .pool_key_states(PROVIDER, 1_000 + LEASE_MS + 1)
-            .unwrap()[&dead.credential_id]
+            .unwrap()[&lease.credential_id]
             .in_flight,
         0
-    );
-    // A renewed lease keeps counting, and an expired one whose run is still live
-    // is reinstated on the same key.
-    let live = leased(acquire(&store, &keys, "ses-live", 2_000));
-    let later = 2_000 + 2 * LEASE_MS;
-    assert!(store
-        .pool_renew(
-            PROVIDER,
-            "ses-live",
-            &live.lease_id,
-            Some(&live.credential_id),
-            later,
-            LEASE_MS
-        )
-        .unwrap()
-        .is_some());
-    assert_eq!(
-        store.pool_key_states(PROVIDER, later + 1).unwrap()[&live.credential_id].in_flight,
-        1
-    );
-    // Release is idempotent and stops counting at once.
-    assert_eq!(
-        store
-            .pool_release(PROVIDER, "ses-live", None, false, later + 2)
-            .unwrap(),
-        1
-    );
-    assert_eq!(
-        store
-            .pool_release(PROVIDER, "ses-live", None, false, later + 3)
-            .unwrap(),
-        0
-    );
-    assert_eq!(
-        store.pool_key_states(PROVIDER, later + 4).unwrap()[&live.credential_id].in_flight,
-        0
-    );
-    assert!(
-        store
-            .pool_renew(
-                PROVIDER,
-                "ses-live",
-                &live.lease_id,
-                Some(&live.credential_id),
-                later + 5,
-                LEASE_MS
-            )
-            .unwrap()
-            .is_none(),
-        "a released lease is not revived by a late renewal"
     );
 }
 
@@ -173,44 +123,35 @@ fn a_session_keeps_its_workspace_across_a_revival_and_moves_only_when_it_is_wall
     ];
     let launch = leased(acquire(&store, &keys, "ses-1", 1_000));
     let bound = launch.workspace.clone();
-    // The run ends; other sessions load the bound workspace.
-    store
-        .pool_release(PROVIDER, "ses-1", None, false, 1_100)
-        .unwrap();
+    // Its lease runs out; other sessions load the bound workspace.
+    let later = 1_000 + LEASE_MS + 1;
     for session in ["ses-x", "ses-y"] {
-        let other = leased(acquire(&store, &keys, session, 1_200));
+        let other = leased(acquire(&store, &keys, session, later));
         let _ = other;
     }
-    let revival = leased(acquire(&store, &keys, "ses-1", 1_300));
+    let revival = leased(acquire(&store, &keys, "ses-1", later + 100));
     assert_eq!(
         revival.workspace, bound,
         "a revival stays in its prompt-cache workspace"
     );
     assert_eq!(revival.moved_from, None);
     // Every key of the bound workspace is walled: the next run moves and says why.
-    store
-        .pool_release(PROVIDER, "ses-1", None, false, 1_400)
-        .unwrap();
     for key in keys.iter().filter(|key| key.workspace == bound) {
         store
             .pool_wall(
                 PROVIDER,
                 &key.credential_id,
                 PoolWallKind::Billing,
-                10_000,
+                later + 10_000,
                 "billing_exhausted",
-                1_400,
+                later + 200,
             )
             .unwrap();
     }
-    let moved = leased(acquire(&store, &keys, "ses-1", 1_500));
+    let moved = leased(acquire(&store, &keys, "ses-1", later + 300));
     assert_ne!(moved.workspace, bound);
     assert_eq!(moved.moved_from.as_deref(), Some(bound.as_str()));
     assert!(moved.move_reason.unwrap().contains("billing_exhausted"));
-    // Ending the session forgets the workspace.
-    store
-        .pool_release(PROVIDER, "ses-1", None, true, 1_600)
-        .unwrap();
 }
 
 #[test]
@@ -277,5 +218,43 @@ fn a_walled_key_is_skipped_and_an_all_walled_pool_refuses_with_every_reason() {
     assert_eq!(
         leased(acquire(&store, &keys, "ses-1", 31_001)).credential_id,
         "apikey:anthropic:b"
+    );
+}
+
+/// Once a blocked key is due, one run tests it. Until that run ends, the key
+/// takes no other work, and the same conversation must not wait for it.
+#[test]
+fn a_session_whose_last_run_tests_a_blocked_key_takes_a_free_key() {
+    let rig = Rig::new("probe-and-free-key");
+    let store = rig.open();
+    let keys = [
+        PoolKey::new("apikey:anthropic:w1", Some("ws-1"), "active"),
+        PoolKey::new("apikey:anthropic:w2", Some("ws-2"), "active"),
+    ];
+    let bound = leased(acquire(&store, &keys, "ses-1", 1_000));
+    let walled_at = 1_000 + LEASE_MS + 1;
+    let due = walled_at + 10_000;
+    store
+        .pool_wall(
+            PROVIDER,
+            &bound.credential_id,
+            PoolWallKind::Billing,
+            due,
+            "billing_exhausted",
+            walled_at,
+        )
+        .unwrap();
+    let probe = leased(acquire(&store, &keys, "ses-1", due));
+    assert_eq!(
+        probe.credential_id, bound.credential_id,
+        "the session's own key is due for a test"
+    );
+
+    let next = leased(acquire(&store, &keys, "ses-1", due + 1));
+    assert_ne!(next.credential_id, probe.credential_id);
+    assert_eq!(
+        store.pool_key_states(PROVIDER, due + 2).unwrap()[&probe.credential_id].in_flight,
+        1,
+        "the run that tests the blocked key keeps its lease"
     );
 }

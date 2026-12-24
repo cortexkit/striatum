@@ -379,7 +379,13 @@ async fn harness_refusals_route_exclusions_preserve_cooldowns_and_policy() {
         let mut only = params.clone();
         only["available_routes"] = json!([key, other]);
         let reset = crate::now_ms() as u64 + 60_000;
-        let cooldown = route
+        let coordination = harness
+            .bind(
+                crate::routing_v1::conformance_tests::reserved("prefrontal"),
+                None,
+            )
+            .await;
+        let cooldown = coordination
             .call(
                 "route.record_cooldown",
                 &json!({"routeKey":other,"capacityKey":other,"cooldownUntil":reset}),

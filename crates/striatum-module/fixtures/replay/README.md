@@ -37,8 +37,7 @@ selection and effect writers are unchanged.
   The agent runtime's request fixture separately records its explicit-before-slot resolver.
 - `usage.golden.json` records the agent runtime's real worker-run usage builder for each launch
   label, including visible versus reasoning tokens, workload and absent account.
-  `model-facts.golden.json` records the old raw fact read, including zero and
-  placeholder output limits. `available-models.golden.json` freezes both include
+  `available-models.golden.json` freezes both include
   settings with excluded, unscored subscription, fractional and deprecated rows.
 
 Persistent snapshots include cooldown, health/penalty, decision scope, usage,
@@ -62,9 +61,16 @@ changes only that step's reply and frame type for difference 10, retaining its
 state and all other steps. `available-models.golden.json` remains the pre-switch
 rendering oracle for the consumer-model inventory and the runtime's renderer.
 
-No other method or legacy shape is removed. `route.cooldown_status` and
-`route.model_fact`, like the legacy shapes, remain for compatibility with
-recorded callers.
+## Operations removed later
+
+Routing no longer serves `route.cooldown_status`, `route.model_fact` and
+`route.model_facts`, because nobody called them. As with difference 10, the
+recorded requests and states stay in the core and client recordings, and the
+comparison expects `unknown_method` in place of the recorded reply. The
+availability recording keeps its `cooldown_status` member, which the comparison
+leaves out. The two older panel requests and the key-pool requests of the core
+recording are gone: they wrote decisions and key blocks that no request writes
+any more.
 
 ## Difference 14
 

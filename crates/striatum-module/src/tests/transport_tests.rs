@@ -180,7 +180,7 @@ async fn a_queued_frame_keeps_its_attested_flow_after_goodbye() {
             channel,
             epoch,
             2,
-            br#"{"method":"route.decisions_list","params":{}}"#.to_vec(),
+            br#"{"method":"route.explain","params":{}}"#.to_vec(),
         )
         .unwrap(),
         Frame::build(FrameType::Goodbye, flags, channel, epoch, 0, Vec::new()).unwrap(),
@@ -219,7 +219,7 @@ async fn a_queued_frame_keeps_its_attested_flow_after_goodbye() {
     assert_eq!(error.code, "flow_scope_not_supported");
     let rows = store.routing_call_counts().unwrap().counts;
     assert!(
-        rows.iter().any(|row| row.method == "route.decisions_list"
+        rows.iter().any(|row| row.method == "route.explain"
             && row.principal == "reserved:broca"
             && row.calls == 1),
         "{rows:?}"
@@ -263,11 +263,26 @@ mod select_wire_error_reporting {
     async fn a_route_handler_failing_before_its_reply_answers_internal_error() {
         let rig = Rig::new("route-handler-error-reply");
         let store = Arc::new(rig.open_store());
-        let decision_id = store
-            .record_decision(&DecisionInput {
-                target_agent: "mason".into(),
-                ..Default::default()
-            })
+        coordination_route();
+        let decision_id = "unreadable-identity";
+        store
+            .seed_preupgrade_decision_for_test(
+                &striatum_store::V1Decision {
+                    decision_id: decision_id.into(),
+                    principal: "reserved:prefrontal".into(),
+                    consumer: "mason".into(),
+                    allowed_account_class: Default::default(),
+                    project_id: None,
+                    provider: "p".into(),
+                    model: "m".into(),
+                    variant: None,
+                    runner_module: "broca".into(),
+                    affinity: None,
+                    created_at_ms: 1,
+                    expires_at_ms: 10_000,
+                },
+                true,
+            )
             .unwrap();
         rig_sql(
                 &rig,
@@ -500,6 +515,15 @@ mod select_wire_error_reporting {
     }
 }
 
+/// Bind channel 7 to Agent Coordination, the only module that may still report
+/// through the older operations.
+fn coordination_route() {
+    route_principals().lock().unwrap().insert(
+        7,
+        crate::route_transport::test_principal(1, "reserved:prefrontal".into()),
+    );
+}
+
 /// Route handlers call the SQLite store synchronously. While one handler's
 /// store write waits on another connection's write lock, the rest of the
 /// runtime must keep running.
@@ -543,6 +567,7 @@ mod route_handler_isolation {
         // handler's cooldown write waits inside the store call.
         let lock_holder = rusqlite::Connection::open(&db).unwrap();
         lock_holder.execute_batch("BEGIN EXCLUSIVE").unwrap();
+        coordination_route();
 
         let (writer, mut replies) = mpsc::channel(4);
         let mut route_epochs = RouteEpochs::from([(7, 1)]);

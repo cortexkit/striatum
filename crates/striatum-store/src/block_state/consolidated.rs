@@ -70,6 +70,7 @@ impl ProviderTelemetry {
     fn provider_key(&self) -> &str {
         &self.provider_key
     }
+    #[cfg(any(test, feature = "test-support"))]
     fn snapshot_row(&self) -> crate::route_snapshot::ProviderCooldownRow {
         crate::route_snapshot::ProviderCooldownRow {
             provider_key: self.provider_key.clone(),
@@ -1279,6 +1280,7 @@ impl BlockState {
         Ok(rows)
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub fn provider_cooldown(
         &self,
         provider: &str,

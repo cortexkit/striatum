@@ -67,7 +67,7 @@ mod rebind_tests {
                 status_calls: 0,
                 local_grades: VecDeque::new(),
             };
-            bootstrap_cycle(&mut wire, &handler.store, &health, None, None)
+            bootstrap_cycle(&mut wire, &handler.store, &health, None,)
                 .await
                 .unwrap();
             assert_eq!(wire.inner.get_calls, 1, "startup must still bootstrap");
@@ -102,7 +102,6 @@ mod rebind_tests {
                     &self.handler.store,
                     &self.health,
                     None,
-                    None,
                 )
                 .await
                 .unwrap()
@@ -111,7 +110,6 @@ mod rebind_tests {
                     &mut self.wire,
                     &self.handler.store,
                     &self.health,
-                    None,
                     None,
                 )
                 .await
@@ -168,7 +166,7 @@ mod rebind_tests {
         rig.change_catalog(1);
         let sql = rusqlite::Connection::open(rig._rig.dir.join("route.db")).unwrap();
         sql.execute_batch("CREATE TRIGGER refuse_quality BEFORE INSERT ON routing_operator_quality_state BEGIN SELECT RAISE(ABORT, 'quality write failed'); END;").unwrap();
-        let failed = poll_cycle(&mut rig.wire, &rig.handler.store, &rig.health, None, None)
+        let failed = poll_cycle(&mut rig.wire, &rig.handler.store, &rig.health, None,)
             .await.err().expect("quality write should fail");
         assert!(failed.to_string().contains("quality write failed"), "{failed}");
         assert_eq!(rig.handler.store.fusiform_catalog_cursor().unwrap().unwrap().catalog_version, 1);
@@ -178,7 +176,7 @@ mod rebind_tests {
         rig.newer_event().await;
         let wake = rig.wire.credentials.lock().unwrap().catalog_wake.clone();
         let woke = tokio::time::timeout(Duration::ZERO, wake.notified()).await.is_ok();
-        let retried = poll_cycle(&mut rig.wire, &rig.handler.store, &rig.health, None, None)
+        let retried = poll_cycle(&mut rig.wire, &rig.handler.store, &rig.health, None,)
             .await.unwrap();
         assert_eq!((woke, retried.get_calls), (true, 1));
         assert_eq!(rig.wire.credentials.lock().unwrap().catalog_snapshot.as_ref().unwrap().cursor.catalog_version, 1);
@@ -193,13 +191,13 @@ mod rebind_tests {
         let current_grade = |rig: &WakeRig| rig.wire.credentials.lock().unwrap().catalog_snapshot.as_ref().unwrap().local_media_grade("transcribe", route);
         rig.wire.local_grades = VecDeque::from([grade(59.0), Err(error("temporary timeout")), grade(63.0)]);
         rig.change_catalog(1);
-        poll_cycle(&mut rig.wire, &rig.handler.store, &rig.health, None, None).await.unwrap();
+        poll_cycle(&mut rig.wire, &rig.handler.store, &rig.health, None,).await.unwrap();
         assert_eq!(current_grade(&rig), Some(59.0));
         rig.change_catalog(2);
-        poll_cycle(&mut rig.wire, &rig.handler.store, &rig.health, None, None).await.unwrap();
+        poll_cycle(&mut rig.wire, &rig.handler.store, &rig.health, None,).await.unwrap();
         assert_eq!(current_grade(&rig), Some(59.0));
         tokio::time::advance(Duration::from_secs(61)).await;
-        let cycle = poll_cycle(&mut rig.wire, &rig.handler.store, &rig.health, None, None).await.unwrap();
+        let cycle = poll_cycle(&mut rig.wire, &rig.handler.store, &rig.health, None,).await.unwrap();
         assert_eq!(cycle.get_calls, 0);
         assert_eq!(current_grade(&rig), Some(63.0));
     }
