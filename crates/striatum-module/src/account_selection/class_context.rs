@@ -6,6 +6,20 @@ use super::*;
 mod bought_credit;
 mod credit_expiry;
 
+/// The login that a conversation already uses, when logins are filtered for a
+/// service level.
+#[derive(Clone, Copy)]
+pub(crate) enum OwnLogin<'a> {
+    None,
+    /// The conversation's next run is being placed. It returns to its own login,
+    /// where its cache is, but not to pay credit while another login has quota:
+    /// moving costs the cache once, credit costs money at every step.
+    LastRun(&'a str),
+    /// A run in progress uses this login. It stays among the others, also when
+    /// it draws credit, so that the allocator can keep the run there.
+    Running(&'a str),
+}
+
 #[derive(Clone, Default)]
 pub(crate) struct LoginConditions {
     reasons: BTreeSet<String>,
@@ -997,7 +1011,7 @@ impl ClassContext {
                     runners,
                     registry,
                     priced,
-                    None,
+                    OwnLogin::None,
                     false,
                 );
                 let eligible = self.service_tier_accounts(&fact.provider_id, &fact.model_id);
@@ -1064,15 +1078,20 @@ impl ClassContext {
         runners: &[crate::config_policy::RunnerPolicy],
         registry: &crate::routing_v1::runners::Registry,
         priced: bool,
-        sticky_credential: Option<&str>,
+        own: OwnLogin<'_>,
         keep_used_up: bool,
     ) -> Vec<Value> {
+        let running = |id: &str| matches!(own, OwnLogin::Running(own) if own == id);
         let mut allowed = BTreeMap::new();
         let mut rejections = Vec::new();
         for fact in facts {
             let key = format!("{}/{}", fact.provider_id, fact.model_id);
             let class = self.class(fact, priced);
             let mut candidates = Vec::new();
+            let own_on_credits = matches!(own, OwnLogin::LastRun(own)
+            if class.rows.iter().find(|row| row.id == own).is_some_and(|row| {
+                self.admitted_on_credits(row, fact, true) == Some(true)
+            }));
             let reject =
                 |check: &str, row: Option<&cortexkit_claustrum_client::ListedCredential>| {
                     json!({
@@ -1105,9 +1124,9 @@ impl ClassContext {
                         continue;
                     }
                     let on_credits = self.admitted_on_credits(row, fact, true);
-                    if sticky_credential.is_some_and(|id| id != row.id)
-                        || !(keep_used_up || on_credits.is_some())
-                    {
+                    let only_own =
+                        !own_on_credits && matches!(own, OwnLogin::LastRun(own) if own != row.id);
+                    if only_own || !(keep_used_up || on_credits.is_some()) {
                         rejections.push(reject("account", Some(row)));
                         continue;
                     }
@@ -1140,18 +1159,30 @@ impl ClassContext {
                 .iter()
                 .any(|(_, _, credits)| *credits == Some(false))
             {
-                candidates.retain(|(_, _, credits)| *credits == Some(false));
+                candidates.retain(|(id, _, credits)| *credits == Some(false) || running(id));
+            }
+            if let (OwnLogin::LastRun(own), true) = (own, own_on_credits) {
+                // It's gone when another login has quota. Then nobody is left
+                // here, and the caller chooses anew without the last run.
+                candidates.retain(|(id, _, _)| id == own);
             }
             // Accounts on one route share its standard prices. Keep only the
             // least expensive eligible draw, so later allocation cannot silently
             // replace the account cost used to rank that route.
-            let lowest = candidates
-                .iter()
-                .map(|(_, rate, _)| *rate)
-                .min_by(f64::total_cmp);
+            // A running login doesn't set the price for the others: a level can
+            // cost credit less than it costs a plan's quota, and then no plan
+            // would be left.
+            let lowest_of = |running_too: bool| {
+                candidates
+                    .iter()
+                    .filter(|(id, _, _)| running_too || !running(id))
+                    .map(|(_, rate, _)| *rate)
+                    .min_by(f64::total_cmp)
+            };
+            let lowest = lowest_of(false).or_else(|| lowest_of(true));
             let ids = candidates
                 .into_iter()
-                .filter(|(_, rate, _)| Some(*rate) == lowest)
+                .filter(|(id, rate, _)| Some(*rate) == lowest || running(id))
                 .map(|(id, _, _)| id)
                 .collect();
             if let Some(rate) = lowest {

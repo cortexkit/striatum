@@ -1,6 +1,7 @@
 //! Bought credits come after included quota at every service level.
 
 use super::*;
+use crate::routing_v1::conformance_tests::Route;
 
 /// How much of the week two sign-ins on the same plan have used, and whether
 /// they hold credits.
@@ -21,6 +22,16 @@ async fn fixture(accounts: [(f64, bool); 2]) -> Arc<Harness> {
     };
     credentials.apply_listing(&listing, NOW);
     harness.set_credentials(credentials);
+    crate::account_quota::apply_roster_listing(
+        &mut crate::ACCOUNT_QUOTA.get().unwrap().lock().unwrap(),
+        &listing,
+        NOW as i64,
+    );
+    publish(accounts);
+    harness
+}
+
+fn publish(accounts: [(f64, bool); 2]) {
     let at = |ms: u64| crate::account_selection::rfc3339(ms as i64);
     let entries: Vec<Value> = accounts
         .iter()
@@ -45,7 +56,6 @@ async fn fixture(accounts: [(f64, bool); 2]) -> Arc<Harness> {
         })
         .collect();
     let mut state = crate::ACCOUNT_QUOTA.get().unwrap().lock().unwrap();
-    crate::account_quota::apply_roster_listing(&mut state, &listing, NOW as i64);
     crate::account_quota::apply_provider_reply(
         &mut state,
         "codex",
@@ -53,8 +63,6 @@ async fn fixture(accounts: [(f64, bool); 2]) -> Arc<Harness> {
         NOW as i64,
     )
     .unwrap();
-    drop(state);
-    harness
 }
 
 /// The account and reason a run at this level is admitted with, once through a
@@ -109,5 +117,78 @@ async fn a_level_draws_credits_once_no_account_has_quota_left() {
             (credential.as_str(), reason.as_str()),
             ("oauth:0", "paid_credits")
         );
+    }
+}
+
+/// The account that serves one request of the conversation, with or without a
+/// decision of `route.select`.
+async fn serve(owner: &Route, runner: &Route, id: &str, selects: bool) -> String {
+    let mut request = account_request(id, Some("fast"));
+    request["conversation_key"] = json!("chat");
+    if selects {
+        let mut select = select_sol("fast");
+        select["affinity"] = json!("chat");
+        let (ty, selected) = owner.call("route.select", &select).await;
+        assert_eq!(ty, FrameType::Response, "{id}: {selected}");
+        assert_eq!(selected["result"]["service_tier_chosen"], "fast");
+        request.as_object_mut().unwrap().remove("service_tier");
+        request["decision_id"] = selected["result"]["decision_id"].clone();
+    }
+    let (ty, served) = runner.call("route.account_for", &request).await;
+    assert_eq!(ty, FrameType::Response, "{id}: {served}");
+    served["result"]["account"]["credential_id"]
+        .as_str()
+        .unwrap()
+        .to_owned()
+}
+
+async fn report(runner: &Route, kind: &str, id: &str) {
+    let event =
+        json!({"kind":kind,"event_id":format!("{kind}-{id}"),"admission_id":id,"run_id":id});
+    let (ty, answer) = runner.call("route.account_observe", &event).await;
+    assert_eq!(ty, FrameType::Response, "{answer}");
+}
+
+/// Moving costs the conversation its cache once, credit costs money at every
+/// step. So it leaves credit, but not while a run is in progress.
+#[tokio::test]
+async fn a_conversation_at_a_level_leaves_credit_at_its_next_run() {
+    let _clock = crate::InjectedClock::set(NOW);
+    for selects in [true, false] {
+        let harness = fixture([(100.0, true), (100.0, false)]).await;
+        let owner = harness.bind(reserved("tier-owner"), None).await;
+        let runner = harness.bind(reserved(RUNNER), None).await;
+        let first = serve(&owner, &runner, "first-run", selects).await;
+        assert_eq!(first, "oauth:0", "{selects}");
+        report(&runner, "admission_started", "first-run").await;
+        publish([(100.0, true), (10.0, false)]);
+        let same = serve(&owner, &runner, "same-run", false).await;
+        assert_eq!(same, "oauth:0", "{selects}: a run stays where it is");
+        report(&runner, "admission_started", "same-run").await;
+        for id in ["first-run", "same-run"] {
+            report(&runner, "run_finished", id).await;
+        }
+        let next = serve(&owner, &runner, "next-run", selects).await;
+        assert_eq!(next, "oauth:1", "{selects}");
+    }
+}
+
+/// Without a plan that has room, a conversation on credit stays where its cache
+/// is, although another account could pay as well.
+#[tokio::test]
+async fn a_conversation_at_a_level_stays_on_its_credit_account() {
+    let _clock = crate::InjectedClock::set(NOW);
+    for first_on in [0, 1] {
+        let mut readings = [(100.0, false), (100.0, false)];
+        readings[first_on].1 = true;
+        let harness = fixture(readings).await;
+        let owner = harness.bind(reserved("tier-owner"), None).await;
+        let runner = harness.bind(reserved(RUNNER), None).await;
+        let own = format!("oauth:{first_on}");
+        assert_eq!(serve(&owner, &runner, "first-run", true).await, own);
+        report(&runner, "admission_started", "first-run").await;
+        report(&runner, "run_finished", "first-run").await;
+        publish([(100.0, true), (100.0, true)]);
+        assert_eq!(serve(&owner, &runner, "next-run", true).await, own);
     }
 }

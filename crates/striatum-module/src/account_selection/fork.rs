@@ -125,6 +125,7 @@ pub(super) fn prepare_and_admit(
         None,
         &mut BTreeMap::new(),
         false,
+        None,
     )?;
     parsed.continuation_input = Some(continuation::Inputs::prepare(
         &parsed,

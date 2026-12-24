@@ -2,6 +2,7 @@
 //! before a pin or a demand is looked at.
 
 use super::*;
+use crate::account_selection::class_context::OwnLogin;
 use cortexkit_role_routing::service_tier::ServiceTier;
 
 pub(super) struct Attempt {
@@ -62,8 +63,8 @@ impl ReadingWalls<'_> {
         })
     }
 
-    /// Take the readings' wall off a route that the allocator has an account
-    /// for. A wall that a report stored for the route itself stays.
+    /// Open a route that quota readings closed, because the allocator has an
+    /// account for it. A block that a report stored for the route itself stays.
     /// `subscription`: that account is a plan's.
     fn open(&self, snapshot: &mut ModelRouteStateSnapshot, fact: &ModelFact, subscription: bool) {
         let capacity = fact_route_keys(fact).capacity_key;
@@ -106,7 +107,7 @@ impl ReadingWalls<'_> {
             })
     }
 
-    /// Whether the readings of `logins` alone, each a credential and its
+    /// Whether the quota readings of `logins` alone, each a credential and its
     /// account, close the route to this request. A reading that names no login
     /// may be about one of them.
     fn close(&self, fact: &ModelFact, logins: &[(&str, &str)]) -> bool {
@@ -279,7 +280,7 @@ pub(super) fn prepare(
             runners,
             registry,
             priced_per_token,
-            sticky_credential,
+            sticky_credential.map_or(OwnLogin::None, OwnLogin::LastRun),
             inputs.judges_used_up,
         );
     }

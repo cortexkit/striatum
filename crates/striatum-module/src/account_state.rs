@@ -48,6 +48,22 @@ pub(crate) struct AccountState {
 }
 
 impl AccountState {
+    fn running_login(
+        &self,
+        principal: &str,
+        provider: &str,
+        now: i64,
+        hash: impl FnOnce(&str) -> String,
+    ) -> Option<String> {
+        let conversation = hash(self.selection_salt.as_deref()?);
+        let pin = self
+            .admissions
+            .affinity(principal, &conversation, provider)?;
+        self.inflight
+            .live_run(provider, &pin.account_id, principal, &conversation, now)?;
+        Some(pin.credential_id.to_string())
+    }
+
     /// This state as the two expiry releases leave it at `now`: the probes of
     /// unstarted admissions past their deadline released (their clocks
     /// reopened one generation on, their authorizations gone, the admissions
