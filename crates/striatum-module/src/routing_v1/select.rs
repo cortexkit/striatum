@@ -67,6 +67,8 @@ mod refusals;
 mod saved_reset;
 mod speed_twin_pin;
 mod tier_catalog;
+#[cfg(test)]
+mod tool_need_tests;
 use attempt::Attempt;
 use choose::Decided;
 pub(super) use prepared::PricedInputs;
@@ -434,8 +436,6 @@ async fn select_with_profile_lookup_kind(
         .await
     }
     .await;
-    if let (Err(refusal), Some(slot)) = (&mut result, &request.pin_slot) {
-        if refusal.code.as_str() == "pin_unavailable" {
     if !panel_seat {
         // A panel decides this for all its seats together.
         if let Err(refusal) = &mut result {
@@ -444,6 +444,8 @@ async fn select_with_profile_lookup_kind(
             }
         }
     }
+    if let (Err(refusal), Some(slot)) = (&mut result, &request.pin_slot) {
+        if refusal.code.as_str() == "pin_unavailable" {
             refusal.detail.insert("pin".into(), json!(slot));
         }
     }
@@ -928,10 +930,10 @@ pub(super) fn take_input_builds(harness: &super::conformance_tests::Harness) -> 
 struct SelectionInputs {
     request: SelectRequest,
     slot_pin: Option<String>,
-    project_pin: Option<String>,
-    twin_pin_tier: Option<cortexkit_role_routing::service_tier::ServiceTier>,
     /// The consumer's settings pin, for when the request's own pin falls back.
     fallback_pin: Option<String>,
+    project_pin: Option<String>,
+    twin_pin_tier: Option<cortexkit_role_routing::service_tier::ServiceTier>,
     workload: Option<effort_preview::Workload>,
     consumer_pinned: bool,
     now: f64,
@@ -1122,8 +1124,6 @@ async fn prepare_selection(
         request.pin = operator_pin.take();
         request.pin_fallback = None;
     }
-    let mut slot_pin = request
-        .pin_slot
     // A caller's pin that falls back leaves a request without a pin, and the
     // operator's pin decides those.
     let mut fallback_pin =
@@ -1134,6 +1134,8 @@ async fn prepare_selection(
         &shared.facts,
         &shared.catalog_targets,
     )?;
+    let mut slot_pin = request
+        .pin_slot
         .as_deref()
         .and_then(|slot| operator_config.select_slot_pin(slot));
     let mut project_pin = request
@@ -1391,9 +1393,9 @@ async fn prepare_selection(
     Ok(SelectionInputs {
         request,
         slot_pin,
+        fallback_pin,
         project_pin,
         twin_pin_tier,
-        fallback_pin,
         workload,
         consumer_pinned,
         now,
@@ -1784,9 +1786,9 @@ async fn select_at_tier_attempt(
         consumer_policy,
         consumer_pinned: inputs.consumer_pinned,
         slot_pin: inputs.slot_pin.as_deref(),
+        fallback_pin: inputs.fallback_pin.as_deref(),
         project_pin,
         continuing,
-        fallback_pin: inputs.fallback_pin.as_deref(),
         available,
         usable,
         unpriceable,
@@ -2378,10 +2380,10 @@ struct Selection<'a> {
     /// The request's pin comes from the consumer's settings.
     consumer_pinned: bool,
     slot_pin: Option<&'a str>,
-    project_pin: Option<&'a str>,
-    /// The model of the conversation this request continues.
     /// The consumer's settings pin, for when the request's own pin falls back.
     fallback_pin: Option<&'a str>,
+    project_pin: Option<&'a str>,
+    /// The model of the conversation this request continues.
     continuing: Option<String>,
     available: &'a HashSet<String>,
     /// The available routes that an account can serve right now.
@@ -3323,6 +3325,7 @@ impl<'a> Selection<'a> {
             self.sources.catalog_targets,
             self.rejections,
             self.classifier_order.is_some(),
+            self.request.requirements.tools == Some(ToolsRequirement::Required),
         )
         .map_err(|refusal| refused(&refusal.code, refusal.cause, refusal.message))?;
         self.check_eligible_pin(pin, &selected, variant)?;
