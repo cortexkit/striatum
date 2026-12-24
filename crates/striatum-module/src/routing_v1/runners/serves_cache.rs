@@ -226,6 +226,8 @@ mod thalamus_antigravity_v2_tests;
 #[cfg(test)]
 mod thalamus_claustrum_auth_tests;
 #[cfg(test)]
+mod thalamus_equal_harnesses_tests;
+#[cfg(test)]
 mod thalamus_exact_serves_tests;
 #[cfg(test)]
 mod thalamus_google_platform_tests;
