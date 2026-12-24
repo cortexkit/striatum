@@ -8,22 +8,24 @@
 //! launched exactly as a user would, spawns the module from config, injects
 //! `SUBC_MODULE_ID`, and supervises the child. We only drive the consumer.
 //!
-//! Requires both binaries built (the harness builds them): `striatum-module`
-//! (this workspace) and `subc-core` (the sibling `../subconscious`). `#[ignore]` by
-//! default because it shells out to `cargo build` in a sibling repo and binds real
-//! loopback ports: run explicitly:
-//!   cargo test -p striatum-module --test it real_daemon_e2e:: -- --ignored --nocapture
-
-#[path = "../common/mod.rs"]
-mod common;
+//! Ignored by default because they build `subc-core` from a sibling repo and
+//! bind loopback ports. On Linux, run:
+//!   scripts/real-programs-test.sh 'test(/^real_daemon_e2e::/)'
 
 use std::{path::PathBuf, process::Stdio, time::Duration};
 
 use cortexkit_test_support::TestDaemon as Child;
+use serde_json::{json, Value};
+use subc_protocol::FrameType;
 
+use crate::real_programs::{
+    api_key_listing, broca_stand_in, build_subc, common, score_models, select_with_runner,
+    start_routing_fixtures, write_operator_routing_config, FusiformCatalog, RoutingFixtures, GPT,
+    OPUS,
+};
 use common::{
-    connect_consumer, control_rpc, raw_route_frame, route_close, route_open, route_select,
-    unique_temp_dir, wait_for_catalog, MODULE_ID, SETUP_TIMEOUT,
+    connect_consumer, control_rpc, raw_route_frame, route_close, route_open, unique_temp_dir,
+    wait_for_catalog, MODULE_ID, SETUP_TIMEOUT,
 };
 
 /// A real `subc-core` daemon process plus its isolated rig dir; killed on drop.
@@ -37,12 +39,6 @@ struct RealDaemon {
     data_home: PathBuf,
     _fixtures: RoutingFixtures,
 }
-
-#[path = "../support/daemon_fixtures.rs"]
-mod daemon_fixtures;
-
-use daemon_fixtures::FusiformCatalog;
-pub(crate) use daemon_fixtures::{write_operator_routing_config, RoutingFixtures};
 
 #[test]
 fn fusiform_fixture_serves_pinned_first_page_and_terminal_continuation() {
@@ -110,7 +106,7 @@ impl Drop for RealDaemon {
 }
 
 async fn start_real_daemon() -> RealDaemon {
-    let subc_core = cortexkit_test_support::SubcDaemonBinary::build(&["commons"]);
+    let subc_core = build_subc();
     let module_bin = cortexkit_test_support::stage_test_binary(std::path::Path::new(env!(
         "CARGO_BIN_EXE_ck-striatum"
     )));
@@ -129,11 +125,12 @@ async fn start_real_daemon() -> RealDaemon {
     // Central storage config: subc resolves a per-module sqlite descriptor under
     // data_home and delivers it in HELLO_ACK.storage. The module opens its
     // route-state store at <data_home>/cortexkit/<module_id>/store.db.
-    let subc_jsonc = serde_json::json!({
+    let subc_jsonc = json!({
         "version": 1,
         "storage": { "backend": "sqlite", "data_home": data_home },
         "modules": {
-            MODULE_ID: { "program": module_bin, "args": [], "env": {} }
+            MODULE_ID: { "program": module_bin, "args": [], "env": {} },
+            broca_stand_in::MODULE: broca_stand_in::settings()
         }
     });
     std::fs::write(
@@ -142,6 +139,7 @@ async fn start_real_daemon() -> RealDaemon {
     )
     .unwrap();
     write_operator_routing_config(&module_bin, &config_dir);
+    score_models(&config_dir.join("striatum.jsonc"));
 
     let child = subc_core
         .command(&rig)
@@ -162,7 +160,7 @@ async fn start_real_daemon() -> RealDaemon {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
 
-    let fixtures = start_routing_fixtures(&connection_file).await;
+    let fixtures = start_routing_fixtures(&connection_file, api_key_listing()).await;
     RealDaemon {
         child,
         rig,
@@ -172,66 +170,39 @@ async fn start_real_daemon() -> RealDaemon {
     }
 }
 
-/// Register the stand-in Claustrum and Fusiform on the daemon, restart the routing module so
-/// its first credential and catalog reads find them, and wait until routing reports both
-/// reached.
-pub(crate) async fn start_routing_fixtures(connection_file: &std::path::Path) -> RoutingFixtures {
-    // Routing health requires a scoped credential listing for Broca reachability
-    // (the health handler in src/main.rs). Supply metadata, never secret material.
-    let fixtures = daemon_fixtures::serve_routing_fixtures(connection_file).await;
-    let mut consumer = connect_consumer(connection_file).await;
-    wait_for_catalog(&mut consumer, "claustrum", SETUP_TIMEOUT).await;
-    wait_for_catalog(&mut consumer, "fusiform", SETUP_TIMEOUT).await;
-    wait_for_catalog(&mut consumer, MODULE_ID, SETUP_TIMEOUT).await;
-    // Restart after Claustrum and Fusiform register so the initial credential
-    // and catalog reads succeed instead of waiting for periodic retries.
-    let restarted = control_rpc(
-        &mut consumer,
-        5899,
-        serde_json::json!({ "op": "supervisor.restart", "module_id": MODULE_ID }),
-    )
-    .await;
-    assert_eq!(restarted.header.ty, subc_protocol::FrameType::Response);
-    let restarted: serde_json::Value = serde_json::from_slice(&restarted.body).unwrap();
-    assert_eq!(restarted["op"], "supervisor.ack");
-    assert_eq!(restarted["applied"], true, "{restarted}");
-    wait_for_catalog(&mut consumer, MODULE_ID, SETUP_TIMEOUT).await;
-    // Catalog presence only proves registration. The credential and Fusiform
-    // refresh tasks start independently, so wait for their health metrics too.
-    let deadline = tokio::time::Instant::now() + SETUP_TIMEOUT;
-    loop {
-        let frame = control_rpc(
-            &mut consumer,
-            5900,
-            serde_json::json!({
-                "op":"supervisor.health_probe", "module_id":MODULE_ID
-            }),
-        )
-        .await;
-        let health: serde_json::Value = serde_json::from_slice(&frame.body).unwrap();
-        let broca = &health["metrics"]["brocaReachability"];
-        let fixture_listing_reached =
-            broca["view"] == "routing-health-fixture-v1" && broca["lastReachedAtMs"].is_number();
-        let fusiform_reached = health["metrics"]["fusiformCatalog"]["reach"] == "reached";
-        if health["status"] == "ok" && fixture_listing_reached && fusiform_reached {
-            break;
-        }
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "routing readiness timed out: fixture credential listing reached={fixture_listing_reached} \
-             (view={:?}, lastReachedAtMs={:?}), fusiform catalog reach={:?}; health={health}",
-            broca["view"],
-            broca["lastReachedAtMs"],
-            health["metrics"]["fusiformCatalog"]["reach"]
-        );
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-    fixtures
+fn assert_selected(reply: (FrameType, Value), expected: &str) {
+    let (kind, body) = reply;
+    assert_eq!(kind, FrameType::Response, "selection refused: {body}");
+    let (provider, model) = expected.split_once('/').unwrap();
+    assert_eq!(body["result"]["route"]["provider"], provider, "{body}");
+    assert_eq!(body["result"]["route"]["model"], model, "{body}");
 }
 
-/// The full supervision proof: a real subc-core binary spawns the module from
-/// subc.jsonc, it HELLO-registers as a routable ManagementSurface exposing
-/// `route.select`, and a real selection routes end-to-end against the seed.
+fn cheaper_route(routes: [&'static str; 2]) -> &'static str {
+    let mut get = json!({"name":"catalog.get","arguments":{"include_retired":true,"paged":true}});
+    get["arguments"]["page_token"] =
+        FusiformCatalog::reply(&get)["result"]["next_page_token"].clone();
+    let page = FusiformCatalog::reply(&get);
+    let [a, b] = routes.map(|route| &page["result"]["models"][route]["rate.output"]);
+    assert_eq!(
+        a["currency"], b["currency"],
+        "output prices must share a currency"
+    );
+    assert_eq!(
+        a["exponent"], b["exponent"],
+        "output prices must share a scale"
+    );
+    let (a, b) = (a["units"].as_i64().unwrap(), b["units"].as_i64().unwrap());
+    assert_ne!(a, b, "the fixture prices must differ");
+    if a < b {
+        routes[0]
+    } else {
+        routes[1]
+    }
+}
+
+/// A real subc-core spawns routing with its storage descriptor. The module
+/// advertises `route.select` and serves selections against the stand-in catalog.
 #[tokio::test]
 #[ignore = "builds subc-core in ../subconscious and binds loopback ports"]
 async fn real_subc_core_supervises_routing_module_and_routes_select() {
@@ -240,16 +211,16 @@ async fn real_subc_core_supervises_routing_module_and_routes_select() {
 
     // Registration is asynchronous (the daemon spawns the module); poll the catalog.
     let entry = wait_for_catalog(&mut consumer, MODULE_ID, SETUP_TIMEOUT).await;
-    // It must register as a routable provider exposing route.select.
-    eprintln!(
-        "[real-daemon] catalog entry: {}",
-        serde_json::to_string(&entry).unwrap()
+    assert_eq!(
+        entry["nonce_verified"], true,
+        "routing did not register as a service child: {entry}"
     );
     let exposes_select = entry["roles"].as_array().is_some_and(|roles| {
         roles.iter().any(|role| {
-            role["operations"]
-                .as_array()
-                .is_some_and(|ops| ops.iter().any(|op| op["name"] == "route.select"))
+            role["role"] == "management_surface"
+                && role["operations"]
+                    .as_array()
+                    .is_some_and(|ops| ops.iter().any(|op| op["name"] == "route.select"))
         })
     });
     assert!(
@@ -267,83 +238,68 @@ async fn real_subc_core_supervises_routing_module_and_routes_select() {
     let health_body: serde_json::Value = serde_json::from_slice(&health.body).unwrap();
     assert_eq!(health_body["status"], "ok");
 
-    let project_root = unique_temp_dir("striatum-real-daemon-project");
-    std::fs::create_dir_all(&project_root).unwrap();
-    let route_channel = route_open(&mut consumer, &project_root, 1).await;
+    let route_channel = route_open(&mut consumer, &daemon.rig, 1).await;
 
     // A maximum-demand request may still choose a cheaper near-frontier route,
     // but its request-relative fit must clear the normal adequacy floor.
-    let available: Vec<&str> = vec![
-        "anthropic/claude-opus-4-8",
-        "openai/gpt-5.5",
-        "xai/grok-4.3",
-        "ollama-cloud/minimax-m2.5",
-        "ollama-cloud/deepseek-v4-flash:0731",
-    ];
-    let params = serde_json::json!({
-        "targetAgent": "mason",
+    let available = [OPUS, GPT];
+    let params = json!({
+        "consumer": "mason",
         "requirements": { "iq": 100, "eq": 20 },
-        "availableModels": available,
+        "available_routes": available,
+        "detail": true,
     });
-    let response = route_select(&mut consumer, route_channel, 2, params).await;
-    // route.select is now a mutate that returns { selected, decisionID }.
-    let selected = &response["result"]["selected"];
-    let model_id = selected["model"]["modelID"]
-        .as_str()
-        .expect("result.selected.model.modelID");
-    eprintln!("[real-daemon] route.select(iq:100) -> {model_id}");
-    let adequacy = selected["score"]["adequacy"]
+    let (kind, response) = select_with_runner(&mut consumer, route_channel, 2, params).await;
+    assert_eq!(kind, FrameType::Response, "selection refused: {response}");
+    let selected = &response["result"];
+    let route = &selected["route"];
+    assert!(
+        available.iter().any(|route_key| {
+            let (provider, model) = route_key.split_once('/').unwrap();
+            route["provider"] == provider && route["model"] == model
+        }),
+        "selection must return an offered model: {response}"
+    );
+    let adequacy = selected["detail"]["score"]["adequacy"]
         .as_f64()
-        .expect("result.selected.score.adequacy");
+        .unwrap_or_else(|| panic!("selection did not include adequacy: {response}"));
     assert!(
         adequacy >= 0.9,
-        "iq:100 must clear the adequacy floor, got {model_id} at {adequacy}"
+        "iq:100 must clear the adequacy floor, got {route} at {adequacy}"
     );
     assert!(
-        response["result"]["decisionID"]
+        selected["decision_id"]
             .as_str()
             .is_some_and(|s| s.starts_with("dec_")),
-        "route.select must return a recorded decisionID, got {response}"
+        "route.select must return a recorded decision_id, got {response}"
     );
 
-    // A trivial task must NOT pick the most expensive model (cost-primary).
-    let params_low = serde_json::json!({
-        "targetAgent": "mason",
+    // Both models clear the floor for an easy request, so its pick must be the
+    // cheaper one at the prices the stand-in catalog publishes.
+    let params_low = json!({
+        "consumer": "mason",
         "requirements": { "iq": 20, "eq": 0 },
-        "availableModels": available,
+        "available_routes": available,
     });
-    let low = route_select(&mut consumer, route_channel, 3, params_low).await;
-    let low_id = low["result"]["selected"]["model"]["modelID"]
-        .as_str()
-        .unwrap();
-    eprintln!("[real-daemon] route.select(iq:20) -> {low_id}");
-    assert_ne!(
-        low_id, "claude-opus-4-8",
-        "trivial task must not pick the priciest model"
-    );
+    let low = select_with_runner(&mut consumer, route_channel, 3, params_low).await;
+    assert_selected(low, cheaper_route(available));
 
-    // STORAGE MILESTONE: central-config -> delivered-descriptor -> real store open.
-    // The two selections above ALREADY prove the store served its seeded facts (an
-    // unopened/empty store would fail route.select with no_available_model). This
-    // asserts the db was physically created at the daemon-DELIVERED path (from the
-    // subc.jsonc storage section, via HELLO_ACK.storage):
-    // the first end-to-end proof of the storage contract through a real consumer.
+    // Selection success alone would not reveal a fallback to the wrong store
+    // path. Check the path derived from the service's central storage config.
     let store_db = daemon.expected_store_db(MODULE_ID);
     eprintln!(
         "[real-daemon] route-state store db at delivered path: {}",
         store_db.display()
     );
     assert!(
-        store_db.exists(),
-        "route-state store must open at the daemon-delivered path {} (central-config -> HELLO_ACK.storage -> open)",
+        store_db.is_file(),
+        "route-state store must open at the daemon-delivered path {}",
         store_db.display()
     );
-
-    let _ = std::fs::remove_dir_all(&project_root);
 }
 
-/// Closing and reopening a route causes a fresh bind, and the hand-rolled provider
-/// captures the new binding epoch before serving data on the replacement route.
+/// After a close, the daemon returns a fresh channel/epoch identity, and routing
+/// serves the same selection request on the replacement binding.
 #[tokio::test]
 #[ignore = "builds subc-core in ../subconscious and binds loopback ports"]
 async fn real_daemon_rebinds_after_route_close_with_fresh_epoch() {
@@ -351,34 +307,24 @@ async fn real_daemon_rebinds_after_route_close_with_fresh_epoch() {
     let mut consumer = connect_consumer(&daemon.connection_file).await;
     wait_for_catalog(&mut consumer, MODULE_ID, SETUP_TIMEOUT).await;
 
-    let project_root = unique_temp_dir("striatum-real-daemon-rebind");
-    std::fs::create_dir_all(&project_root).unwrap();
-    let first = route_open(&mut consumer, &project_root, 1).await;
-    // A model the fixture catalog serves on a provider the fixture vault holds a key for;
-    // a model with no catalog fact is never admissible.
-    let params = serde_json::json!({
-        "targetAgent": "mason",
+    let first = route_open(&mut consumer, &daemon.rig, 1).await;
+    let params = json!({
+        "consumer": "mason",
         "requirements": { "iq": 20, "eq": 0 },
-        "availableModels": ["xai/grok-4.3"],
+        "available_routes": [OPUS],
     });
-    let before = route_select(&mut consumer, first, 2, params.clone()).await;
-    assert!(before["result"]["selected"]["model"]["modelID"]
-        .as_str()
-        .is_some());
+    let before = select_with_runner(&mut consumer, first, 2, params.clone()).await;
+    assert_selected(before, OPUS);
 
     route_close(&mut consumer, first).await;
-    let rebound = route_open(&mut consumer, &project_root, 3).await;
+    let rebound = route_open(&mut consumer, &daemon.rig, 3).await;
     assert_ne!(
         (first.channel, first.epoch),
         (rebound.channel, rebound.epoch),
         "a replacement binding must receive a fresh wire identity"
     );
-    let after = route_select(&mut consumer, rebound, 4, params).await;
-    assert!(after["result"]["selected"]["model"]["modelID"]
-        .as_str()
-        .is_some());
-
-    let _ = std::fs::remove_dir_all(&project_root);
+    let after = select_with_runner(&mut consumer, rebound, 4, params).await;
+    assert_selected(after, OPUS);
 }
 
 /// The module-level error contract holds through a real daemon: an unknown method
@@ -390,30 +336,27 @@ async fn real_daemon_unknown_method_returns_error_frame() {
     let mut consumer = connect_consumer(&daemon.connection_file).await;
     wait_for_catalog(&mut consumer, MODULE_ID, SETUP_TIMEOUT).await;
 
-    let project_root = unique_temp_dir("striatum-real-daemon-err");
-    std::fs::create_dir_all(&project_root).unwrap();
-    let route_channel = route_open(&mut consumer, &project_root, 1).await;
+    let route_channel = route_open(&mut consumer, &daemon.rig, 1).await;
 
     let frame = raw_route_frame(
         &mut consumer,
         route_channel,
         2,
-        serde_json::json!({ "method": "does.not.exist", "params": {} }),
+        json!({ "method": "does.not.exist", "params": {} }),
     )
     .await;
     assert_eq!(
         frame.header.ty,
-        subc_protocol::FrameType::Error,
-        "unknown method must return an Error frame"
+        FrameType::Error,
+        "unknown method must return an Error frame: {}",
+        String::from_utf8_lossy(&frame.body)
     );
     let body: subc_protocol::ErrorBody = serde_json::from_slice(&frame.body).unwrap();
-    assert_eq!(body.code, "unknown_method");
-
-    let _ = std::fs::remove_dir_all(&project_root);
+    assert_eq!(body.code, "unknown_method", "{body:?}");
 }
 
-/// A typed routing failure (no available model) crosses the wire as an Error frame
-/// carrying the typed reason code, so a consumer can branch on it (break-glass).
+/// With no available routes, a consumer receives a `no_route` Error frame
+/// with `no_available_model` as its machine-readable reason.
 #[tokio::test]
 #[ignore = "builds subc-core in ../subconscious and binds loopback ports"]
 async fn real_daemon_no_available_model_returns_typed_error() {
@@ -421,36 +364,35 @@ async fn real_daemon_no_available_model_returns_typed_error() {
     let mut consumer = connect_consumer(&daemon.connection_file).await;
     wait_for_catalog(&mut consumer, MODULE_ID, SETUP_TIMEOUT).await;
 
-    let project_root = unique_temp_dir("striatum-real-daemon-noavail");
-    std::fs::create_dir_all(&project_root).unwrap();
-    let route_channel = route_open(&mut consumer, &project_root, 1).await;
+    let route_channel = route_open(&mut consumer, &daemon.rig, 1).await;
 
-    // An executor with no substrate uses the empty list, so nothing is admissible.
-    let frame = raw_route_frame(
-        &mut consumer,
-        route_channel,
-        2,
-        serde_json::json!({
-            "method": "route.select",
-            "params": { "targetAgent": "mason", "executor": "broca", "requirements": { "iq": 50, "eq": 10 }, "availableModels": [] }
-        }),
-    )
-    .await;
-    assert_eq!(frame.header.ty, subc_protocol::FrameType::Error);
-    let body: subc_protocol::ErrorBody = serde_json::from_slice(&frame.body).unwrap();
+    let mut params = json!({
+        "consumer": "mason",
+        "requirements": { "iq": 50, "eq": 10 },
+        "available_routes": [OPUS],
+    });
+    // Prove the route works and the runner is ready before taking away the
+    // only candidate, so a startup refusal cannot stand in for exhaustion.
+    let ready = select_with_runner(&mut consumer, route_channel, 2, params.clone()).await;
+    assert_selected(ready, OPUS);
+    // The availability inventory must be nonempty. An empty eligibility
+    // subset instead says explicitly that none of those routes may be used.
+    params["eligible_routes"] = json!([]);
+    let (kind, body) = select_with_runner(&mut consumer, route_channel, 3, params).await;
     assert_eq!(
-        body.code, "no_available_model",
-        "typed reason must cross the wire"
+        kind,
+        FrameType::Error,
+        "empty availability should fail: {body}"
     );
-
-    let _ = std::fs::remove_dir_all(&project_root);
+    assert_eq!(body["code"], "no_route", "{body}");
+    assert_eq!(
+        body["detail"]["reason"], "no_available_model",
+        "typed reason must cross the wire: {body}"
+    );
 }
 
-/// `routing/v1` through a real daemon: the module lists the role's capability,
-/// a v1 `route.select` (a body without the older op's `targetAgent`) is
-/// answered with a decision and a runner, and the selecting route reports on
-/// that decision. The conformance kit runs every v1 rule over the module's own
-/// frame handler; this proves the daemon's route carries the same requests.
+/// The real daemon carries a `routing/v1` selection and the consumer's report
+/// of the returned decision. The report can be retried on the same binding.
 #[tokio::test]
 #[ignore = "builds subc-core in ../subconscious and binds loopback ports"]
 async fn real_daemon_serves_routing_v1_select_then_report() {
@@ -458,42 +400,38 @@ async fn real_daemon_serves_routing_v1_select_then_report() {
     let mut consumer = connect_consumer(&daemon.connection_file).await;
     let entry = wait_for_catalog(&mut consumer, MODULE_ID, SETUP_TIMEOUT).await;
     assert!(
-        entry.to_string().contains("routing/v1"),
+        entry["capabilities"]["provides"]
+            .as_array()
+            .is_some_and(|provided| provided.iter().any(|capability| capability == "routing/v1")),
         "the catalog entry must list routing/v1: {entry}"
     );
 
-    let project_root = unique_temp_dir("striatum-real-daemon-v1");
-    std::fs::create_dir_all(&project_root).unwrap();
-    let route_channel = route_open(&mut consumer, &project_root, 1).await;
+    let route_channel = route_open(&mut consumer, &daemon.rig, 1).await;
 
-    let frame = raw_route_frame(
+    let (kind, body) = select_with_runner(
         &mut consumer,
         route_channel,
         2,
-        serde_json::json!({
-            "method": "route.select",
-            "params": { "consumer": "mason", "requirements": { "iq": 20 } }
-        }),
+        json!({ "consumer": "mason", "requirements": { "iq": 20 } }),
     )
     .await;
-    let body: serde_json::Value = serde_json::from_slice(&frame.body).unwrap();
     assert_eq!(
-        frame.header.ty,
-        subc_protocol::FrameType::Response,
+        kind,
+        FrameType::Response,
         "v1 route.select was refused: {body}"
     );
     let answer = &body["result"];
     let decision_id = answer["decision_id"]
         .as_str()
         .unwrap_or_else(|| panic!("v1 answer has no decision_id: {body}"));
-    assert_eq!(answer["runner"]["module"], "broca", "{body}");
+    assert_eq!(answer["runner"]["module"], broca_stand_in::MODULE, "{body}");
     assert!(answer["expires_at_ms"].is_u64(), "{body}");
     eprintln!(
         "[real-daemon] v1 route.select -> {} on {}",
         answer["route"], answer["runner"]["module"]
     );
 
-    let report = serde_json::json!({
+    let report = json!({
         "method": "route.report",
         "params": { "decision_id": decision_id, "outcome": "completed" }
     });
@@ -501,14 +439,18 @@ async fn real_daemon_serves_routing_v1_select_then_report() {
     let body: serde_json::Value = serde_json::from_slice(&frame.body).unwrap();
     assert_eq!(
         frame.header.ty,
-        subc_protocol::FrameType::Response,
+        FrameType::Response,
         "route.report was refused: {body}"
     );
     assert_eq!(body["result"]["decision_id"], decision_id, "{body}");
     assert_eq!(body["result"]["outcome"], "completed", "{body}");
     let again = raw_route_frame(&mut consumer, route_channel, 4, report).await;
+    assert_eq!(
+        again.header.ty,
+        FrameType::Response,
+        "{}",
+        String::from_utf8_lossy(&again.body)
+    );
     let again: serde_json::Value = serde_json::from_slice(&again.body).unwrap();
     assert_eq!(again, body, "a repeated report returns the first answer");
-
-    let _ = std::fs::remove_dir_all(&project_root);
 }

@@ -62,10 +62,13 @@ mod price_answer;
 #[cfg(test)]
 mod price_answer_tests;
 mod priced_routes;
+pub(super) mod readiness;
 mod refusals;
 mod saved_reset;
 mod speed_twin_pin;
 mod tier_catalog;
+#[cfg(test)]
+mod tool_need_tests;
 use attempt::Attempt;
 use choose::Decided;
 pub(super) use prepared::PricedInputs;
@@ -433,6 +436,14 @@ async fn select_with_profile_lookup_kind(
         .await
     }
     .await;
+    if !panel_seat {
+        // A panel decides this for all its seats together.
+        if let Err(refusal) = &mut result {
+            if let Some(not_ready) = readiness::not_ready_instead(refusal, deps) {
+                *refusal = not_ready;
+            }
+        }
+    }
     if let (Err(refusal), Some(slot)) = (&mut result, &request.pin_slot) {
         if refusal.code.as_str() == "pin_unavailable" {
             refusal.detail.insert("pin".into(), json!(slot));
@@ -919,6 +930,8 @@ pub(super) fn take_input_builds(harness: &super::conformance_tests::Harness) -> 
 struct SelectionInputs {
     request: SelectRequest,
     slot_pin: Option<String>,
+    /// The consumer's settings pin, for when the request's own pin falls back.
+    fallback_pin: Option<String>,
     project_pin: Option<String>,
     twin_pin_tier: Option<cortexkit_role_routing::service_tier::ServiceTier>,
     workload: Option<effort_preview::Workload>,
@@ -1099,16 +1112,28 @@ async fn prepare_selection(
     // An operator's consumer pin is a hard selection, not a one-route ladder:
     // it bypasses automatic pin-only fences but still uses all pin admission
     // and account checks. Never let a caller's fallback preference replace it.
-    let consumer_pinned =
-        request.pin.is_none() && request.pin_slot.is_none() && consumer_policy.pin.is_some();
-    if consumer_pinned {
-        let pin = consumer_policy.pin.as_ref().unwrap();
-        request.pin = Some(pin.variant.as_ref().map_or_else(
+    let mut operator_pin = consumer_policy.pin.as_ref().map(|pin| {
+        pin.variant.as_ref().map_or_else(
             || pin.model.clone(),
             |variant| format!("{}:{variant}", pin.model),
-        ));
+        )
+    });
+    let consumer_pinned =
+        request.pin.is_none() && request.pin_slot.is_none() && operator_pin.is_some();
+    if consumer_pinned {
+        request.pin = operator_pin.take();
         request.pin_fallback = None;
     }
+    // A caller's pin that falls back leaves a request without a pin, and the
+    // operator's pin decides those.
+    let mut fallback_pin =
+        operator_pin.filter(|_| request.pin_fallback == Some(PinFallback::Route));
+    speed_twin_pin::resolve_fallback(
+        &request,
+        &mut fallback_pin,
+        &shared.facts,
+        &shared.catalog_targets,
+    )?;
     let mut slot_pin = request
         .pin_slot
         .as_deref()
@@ -1368,6 +1393,7 @@ async fn prepare_selection(
     Ok(SelectionInputs {
         request,
         slot_pin,
+        fallback_pin,
         project_pin,
         twin_pin_tier,
         workload,
@@ -1760,6 +1786,7 @@ async fn select_at_tier_attempt(
         consumer_policy,
         consumer_pinned: inputs.consumer_pinned,
         slot_pin: inputs.slot_pin.as_deref(),
+        fallback_pin: inputs.fallback_pin.as_deref(),
         project_pin,
         continuing,
         available,
@@ -2353,6 +2380,8 @@ struct Selection<'a> {
     /// The request's pin comes from the consumer's settings.
     consumer_pinned: bool,
     slot_pin: Option<&'a str>,
+    /// The consumer's settings pin, for when the request's own pin falls back.
+    fallback_pin: Option<&'a str>,
     project_pin: Option<&'a str>,
     /// The model of the conversation this request continues.
     continuing: Option<String>,
@@ -2716,6 +2745,7 @@ impl<'a> Selection<'a> {
                         &resets,
                         self.classifier_order.is_some(),
                     );
+                self.name_stored_route(&mut error, explicit_variant);
                 error
             });
         let mut result = select_policy::explain_dotted_exclusions(
@@ -2854,6 +2884,18 @@ impl<'a> Selection<'a> {
         std::borrow::Cow<'_, HashMap<String, String>>,
         HashMap<String, f64>,
     ) {
+        // The scorer looks a route up with the effort that the ladder entry
+        // names, and the recoveries are stored without it.
+        let mut recoveries = std::borrow::Cow::Borrowed(recoveries);
+        if let Some(effort) = explicit_variant.filter(|_| !recoveries.is_empty()) {
+            for fact in self.facts {
+                if let Some(block) = recoveries.get(&fact_route_key(fact)).cloned() {
+                    recoveries
+                        .to_mut()
+                        .insert(route_at_effort(fact, effort), block);
+                }
+            }
+        }
         let account_resets: HashMap<_, _> = recoveries
             .iter()
             .filter_map(|(key, block)| block.retry_at_ms().map(|reset| (key.clone(), reset as f64)))
@@ -2927,6 +2969,21 @@ impl<'a> Selection<'a> {
             })
         });
         (recovery_input, recovery_rejections, account_resets)
+    }
+
+    /// Everything that reads the refused route knows it by its stored key, and
+    /// the scorer names it with the effort of the ladder entry.
+    fn name_stored_route(&self, error: &mut NoRouteError, explicit_variant: Option<&str>) {
+        let (Some(key), Some(effort)) = (&mut error.earliest_reset_route, explicit_variant) else {
+            return;
+        };
+        if let Some(fact) = self
+            .facts
+            .iter()
+            .find(|fact| route_at_effort(fact, effort) == *key)
+        {
+            *key = fact_route_key(fact);
+        }
     }
 
     fn score_input(
@@ -3296,6 +3353,7 @@ impl<'a> Selection<'a> {
             self.sources.catalog_targets,
             self.rejections,
             self.classifier_order.is_some(),
+            self.request.requirements.tools == Some(ToolsRequirement::Required),
         )
         .map_err(|refusal| refused(&refusal.code, refusal.cause, refusal.message))?;
         self.check_eligible_pin(pin, &selected, variant)?;
@@ -3665,6 +3723,10 @@ impl ProfileShortlist {
             served: served_facts,
         }
     }
+}
+
+fn route_at_effort(fact: &ModelFact, effort: &str) -> String {
+    striatum_core::make_route_key(&fact.provider_id, &fact.model_id, Some(effort))
 }
 
 /// Give refused routes the reason of the account block behind them, when the

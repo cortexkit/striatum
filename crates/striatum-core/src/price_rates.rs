@@ -44,6 +44,9 @@ pub struct PriceBilling<'a> {
     pub metered_plane: Option<&'a BillingPlane>,
     /// The result of the same `SubscriptionPool::price` call used for ranking.
     pub subscription_pricing: Option<&'a SubscriptionPricing>,
+    /// Quote the catalog's list rates for a plan whose value nobody measured,
+    /// as `Metered` and without a multiplier. Otherwise such a plan has no price.
+    pub list_rates_for_unmeasured_plan: bool,
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -80,18 +83,11 @@ pub fn resolve_price_rates(
     let subscription =
         billing.covering_subscription && !billing.priced_per_token_only && !mixed_fallback;
     let multiplier = if subscription {
-        let pricing = billing.subscription_pricing?;
-        if pricing.value_source == "unmeasured"
-            || pricing
-                .plan_values
-                .iter()
-                .any(|plan| plan.weight > 0.0 && plan.source == "default")
-        {
+        let known = billing.subscription_pricing.and_then(known_value);
+        if known.is_none() && !billing.list_rates_for_unmeasured_plan {
             return None;
         }
-        let value = pricing.value_multiplier;
-        Some(value).filter(|value| value.is_finite() && *value > 0.0)?;
-        Some(value)
+        known
     } else {
         None
     };
@@ -144,7 +140,7 @@ pub fn resolve_price_rates(
         }
     }
     Some(PriceRates {
-        basis: if subscription {
+        basis: if multiplier.is_some() {
             PriceBasis::SubscriptionEquivalent
         } else {
             PriceBasis::Metered
@@ -162,6 +158,18 @@ pub fn resolve_price_rates(
                 .map_or(ReasoningRate::Unpriced, ReasoningRate::Separate),
         },
     })
+}
+
+/// How much list-price usage one unit of the plan is worth, when it was measured
+/// or the operator set it.
+fn known_value(pricing: &SubscriptionPricing) -> Option<f64> {
+    let assumed = pricing.value_source == "unmeasured"
+        || pricing
+            .plan_values
+            .iter()
+            .any(|plan| plan.weight > 0.0 && plan.source == "default");
+    let value = pricing.value_multiplier;
+    (!assumed && value.is_finite() && value > 0.0).then_some(value)
 }
 
 fn plane_rate(plane: &BillingPlane, key: &str, tier: Option<&str>, input: f64) -> Option<f64> {

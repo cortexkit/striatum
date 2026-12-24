@@ -15,7 +15,8 @@ use subc_client_rs::{ConsumerOptions, SubcConsumer};
 use tokio::sync::{mpsc, oneshot, Notify};
 use tokio::task::JoinHandle;
 
-use super::{projects::Projects, Settings};
+use super::{projects::Projects, set_problem, Problem, Settings};
+use crate::repeated_failures::RepeatedFailures;
 use crate::{control_flags, send, ErrorBody, Frame, FrameType, ModuleError};
 
 pub(crate) const WAITING: &str = "waiting for the daemon's settings view";
@@ -76,6 +77,8 @@ impl Session {
             ready: Some(ready_tx),
             has_view: false,
             report: None,
+            ask_again: false,
+            failures: RepeatedFailures::default(),
         };
         crate::info_operator(format!("[striatum] {WAITING}"));
         let connection_file = connection_file.to_owned();
@@ -92,7 +95,7 @@ impl Session {
                 match driver.call(CONFIG_DECLARE_OP, &declaration).await {
                     Ok(_) => break InitialGet::Fetch,
                     Err(error @ ConfigError::Timeout) => {
-                        log_error(CONFIG_DECLARE_OP, &error);
+                        driver.log_error(CONFIG_DECLARE_OP, &error);
                         retry.wait().await;
                         // A lost reply does not cancel the declaration. The daemon
                         // accepts one per connection and checks for it before
@@ -123,7 +126,7 @@ impl Session {
                         return;
                     }
                     Err(error) => {
-                        log_error(CONFIG_DECLARE_OP, &error);
+                        driver.log_error(CONFIG_DECLARE_OP, &error);
                         break InitialGet::WaitForChange;
                     }
                 }
@@ -142,9 +145,17 @@ impl Session {
                         InitialGet::Probed(reply) => driver.apply_reply(reply).await,
                         InitialGet::WaitForChange => {}
                     }
+                    let mut pause = RetryDelay::new();
                     loop {
-                        driver.wire.changed.notified().await;
+                        let wire = Arc::clone(&driver.wire);
+                        tokio::select! {
+                            () = wire.changed.notified() => {}
+                            () = pause.wait(), if driver.ask_again => {}
+                        }
                         driver.refresh().await;
+                        if !driver.ask_again {
+                            pause = RetryDelay::new();
+                        }
                     }
                 },
             );
@@ -189,6 +200,11 @@ impl Session {
             _ => {}
         }
         false
+    }
+
+    /// The settings file this session keeps up to date.
+    pub(crate) fn path(&self) -> &Path {
+        &self.wire.settings.path
     }
 
     pub(crate) async fn ready(&mut self) -> Result<(), ModuleError> {
@@ -307,6 +323,10 @@ struct Driver {
     ready: Option<oneshot::Sender<Result<(), ModuleError>>>,
     has_view: bool,
     report: Option<ConfigAppliedRequest>,
+    /// The last request for settings was refused, and no notice will say when
+    /// asking again is worthwhile.
+    ask_again: bool,
+    failures: RepeatedFailures,
 }
 
 #[derive(PartialEq)]
@@ -320,6 +340,12 @@ enum Report {
 }
 
 impl Driver {
+    fn log_error(&self, op: &'static str, error: &ConfigError) {
+        if self.failures.is_new(op, error) {
+            tracing::warn!(op, %error, "managed routing settings exchange failed");
+        }
+    }
+
     fn finish_wait(&mut self, result: Result<(), ModuleError>) {
         if let Some(ready) = self.ready.take() {
             if result.is_ok() {
@@ -345,7 +371,7 @@ impl Driver {
         loop {
             match self.call(CONFIG_GET_OP, &request).await {
                 Err(error @ ConfigError::Timeout) => {
-                    log_error(CONFIG_GET_OP, &error);
+                    self.log_error(CONFIG_GET_OP, &error);
                     retry.wait().await;
                 }
                 result => {
@@ -359,10 +385,26 @@ impl Driver {
     }
 
     async fn apply_reply(&mut self, reply: Result<ConfigGetReply, ConfigError>) {
+        // Settings that wait for an approval are announced once they have it.
+        // The service announces nothing after other refusals, such as a store
+        // it couldn't read for a moment.
+        self.ask_again =
+            matches!(&reply, Err(ConfigError::Refused(refusal)) if refusal.code != "config_gated");
         let reply = match reply {
-            Ok(reply) => reply,
+            Ok(reply) => {
+                self.failures.worked(CONFIG_GET_OP);
+                reply
+            }
             Err(error) => {
-                log_error(CONFIG_GET_OP, &error);
+                self.log_error(CONFIG_GET_OP, &error);
+                if let ConfigError::Refused(refusal) = error {
+                    set_problem(
+                        &self.wire.settings.path,
+                        Some(Problem::Withheld {
+                            reason: refusal.message,
+                        }),
+                    );
+                }
                 return;
             }
         };
@@ -416,6 +458,24 @@ impl Driver {
     }
 
     async fn apply(&mut self, view: ConfigView, live_refresh: bool) -> Result<(), Vec<String>> {
+        let applied = self.try_apply(view, live_refresh).await;
+        let path = &self.wire.settings.path;
+        set_problem(
+            path,
+            applied
+                .as_ref()
+                .err()
+                .map(|reasons| Problem::rejected(path, reasons)),
+        );
+        if applied.is_ok() {
+            // Requests start here. The old problem is forgotten by now, so none
+            // of them can still be told about it.
+            self.finish_wait(Ok(()));
+        }
+        applied
+    }
+
+    async fn try_apply(&mut self, view: ConfigView, live_refresh: bool) -> Result<(), Vec<String>> {
         let settings = Arc::clone(&self.wire.settings);
         let view = Arc::new(view);
         let delivered = Arc::clone(&view);
@@ -434,7 +494,6 @@ impl Driver {
             self.wire.wake.changed();
         }
         self.has_view = true;
-        self.finish_wait(Ok(()));
         Ok(())
     }
 
@@ -443,9 +502,12 @@ impl Driver {
             return Report::Sent;
         };
         match self.call(CONFIG_APPLIED_OP, &report).await {
-            Ok(_) => Report::Sent,
+            Ok(_) => {
+                self.failures.worked(CONFIG_APPLIED_OP);
+                Report::Sent
+            }
             Err(error) => {
-                log_error(CONFIG_APPLIED_OP, &error);
+                self.log_error(CONFIG_APPLIED_OP, &error);
                 if matches!(&error, ConfigError::Refused(refusal) if refusal.code == "anchor_pending")
                 {
                     self.report = Some(report);
@@ -559,8 +621,4 @@ pub(crate) fn is_settings_frame(frame: &Frame) -> bool {
 fn has_op(frame: &Frame, op: &str) -> bool {
     serde_json::from_slice::<Value>(&frame.body)
         .is_ok_and(|body| body.get("op").and_then(Value::as_str) == Some(op))
-}
-
-fn log_error(op: &str, error: &ConfigError) {
-    tracing::warn!(op, %error, "managed routing settings exchange failed");
 }

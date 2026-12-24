@@ -295,7 +295,7 @@ fn runner_reach_uses_resolved_account_membership_across_manifest_changes() {
             vec![policy(None)],
             &credentials,
             &facts,
-            NOW + 15 * 60 * 1000 + 1
+            NOW + 24 * 60 * 60 * 1000
         ))
         .is_empty());
     }

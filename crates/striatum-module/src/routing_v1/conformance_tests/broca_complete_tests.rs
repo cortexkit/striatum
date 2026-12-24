@@ -15,6 +15,12 @@ const UNPRICEABLE: [&str; 3] = [
 ];
 
 fn setup() -> (Arc<Harness>, Catalog, SelectionFacts) {
+    setup_without_output_price(&UNPRICEABLE)
+}
+
+/// The catalog states an output price for every model but `unpriceable`. Their
+/// input price keeps them within the cap.
+fn setup_without_output_price(unpriceable: &[&str]) -> (Arc<Harness>, Catalog, SelectionFacts) {
     let harness = Harness::new("broca-complete");
     let mut catalog = fixture::catalog();
     catalog.runners.truncate(1);
@@ -39,23 +45,30 @@ fn setup() -> (Arc<Harness>, Catalog, SelectionFacts) {
     });
     let mut facts = SelectionFacts::new();
     for model in &catalog.models {
-        facts
-            .list_rates
-            .insert(model.route_key(), RatesPerMtok::new(4.into(), 20.into()));
+        let key = model.route_key();
+        if !unpriceable.contains(&key.as_str()) {
+            facts
+                .list_rates
+                .insert(key, RatesPerMtok::new(4.into(), 20.into()));
+        }
     }
     selection_facts(&harness, &facts);
     let models: serde_json::Map<String, Value> = catalog
         .models
         .iter()
         .map(|model| {
-            (
-                model.route_key(),
-                json!({
-                    "existence":"present",
-                    "rate.input":{"state":"priced","currency":"USD","units":4,"exponent":0},
-                    "rate.output":{"state":"priced","currency":"USD","units":20,"exponent":0}
-                }),
-            )
+            let key = model.route_key();
+            let output = if unpriceable.contains(&key.as_str()) {
+                json!({"state":"unpriced"})
+            } else {
+                json!({"state":"priced","currency":"USD","units":20,"exponent":0})
+            };
+            let row = json!({
+                "existence":"present",
+                "rate.input":{"state":"priced","currency":"USD","units":4,"exponent":0},
+                "rate.output":output
+            });
+            (key, row)
         })
         .collect();
     let snapshot = crate::fusiform_catalog::decode_catalog_get(
@@ -239,6 +252,30 @@ async fn broca_complete_child_request_reaches_selection() {
         "high output rate: {}",
         String::from_utf8_lossy(&capped.1)
     );
+}
+
+/// Nobody measured what this plan is worth, but the catalog states what its
+/// model costs.
+#[tokio::test]
+async fn broca_complete_capped_plan_without_measured_value_states_list_rates() {
+    let (harness, _, _) = setup_without_output_price(&[]);
+    let route = harness.bind(reserved("broca"), None).await;
+    let mut params: Value = serde_json::from_slice(BODY).unwrap();
+    params["pin"] = json!(SUBSCRIPTION);
+    let (ty, reply) = route.call("route.select", &params).await;
+    assert_eq!(ty, FrameType::Response, "{reply}");
+    assert_eq!(
+        reply["result"]["price"],
+        json!({"basis":"metered", "rates_per_mtok":{"input":4, "output":20}}),
+        "{reply}"
+    );
+    params["requirements"]
+        .as_object_mut()
+        .unwrap()
+        .remove("max_cost_usd");
+    let (ty, reply) = route.call("route.select", &params).await;
+    assert_eq!(ty, FrameType::Response, "{reply}");
+    assert!(reply["result"].get("price").is_none(), "{reply}");
 }
 
 #[tokio::test]

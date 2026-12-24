@@ -117,9 +117,11 @@ pub(crate) fn select(
         catalog_targets,
         &HashMap::new(),
         false,
+        false,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn select_with_availability(
     pin: &str,
     mut input: SelectModelRouteInput<'_>,
@@ -129,6 +131,7 @@ pub(crate) fn select_with_availability(
     catalog_targets: &BTreeMap<String, String>,
     availability_rejections: &HashMap<String, String>,
     classifier: bool,
+    tools_required: bool,
 ) -> Result<SelectedModelRoute, Refusal> {
     let (provider, requested_model) = pin.split_once('/').ok_or_else(|| {
         refuse(
@@ -202,8 +205,9 @@ pub(crate) fn select_with_availability(
             ),
         ));
     }
-    // Decision models answer questions without running chat tools.
-    if !classifier && fact.supports_tool_use != Some(true) {
+    // The automatic choice asks for tools only when the request needs them, so
+    // naming a model must not ask for more.
+    if tools_required && fact.supports_tool_use != Some(true) {
         return Err(refuse(
             "missing_tool_support",
             format!("{identity}: tool support is not admitted by the catalog"),
@@ -395,12 +399,28 @@ mod tests {
     /// tool support, availability) still refuses.
     #[test]
     fn pinned_model_checks_context_and_tools_but_admits_an_operator_excluded_route() {
-        for (tool_support, context, operator, available, expected) in [
-            (true, 8192.0, false, true, None),
-            (true, 300_000.0, false, true, Some("context_too_small")),
-            (false, 8192.0, false, true, Some("missing_tool_support")),
-            (true, 8192.0, true, true, None),
-            (true, 8192.0, false, false, Some("not_available")),
+        // Tool support, tools required, context, excluded, available.
+        for (tool_support, tools, context, operator, available, expected) in [
+            (true, true, 8192.0, false, true, None),
+            (
+                true,
+                true,
+                300_000.0,
+                false,
+                true,
+                Some("context_too_small"),
+            ),
+            (
+                false,
+                true,
+                8192.0,
+                false,
+                true,
+                Some("missing_tool_support"),
+            ),
+            (false, false, 8192.0, false, true, None),
+            (true, true, 8192.0, true, true, None),
+            (true, true, 8192.0, false, false, Some("not_available")),
         ] {
             let mut fact = crate::tests::fact("openai", "gpt-5.5");
             // Even a model with weak judgment is the head's explicit choice.
@@ -437,13 +457,16 @@ mod tests {
                 providers_without_cache_write_reports: HashSet::new(),
             };
             match (
-                select(
+                select_with_availability(
                     "openai/gpt-5.5:high",
                     input,
                     &striatum_core::DEFAULT_ROUTING_CONFIG,
                     None,
                     None,
                     &BTreeMap::new(),
+                    &HashMap::new(),
+                    false,
+                    tools,
                 ),
                 expected,
             ) {

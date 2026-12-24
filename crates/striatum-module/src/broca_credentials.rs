@@ -23,6 +23,13 @@ use crate::shared::Shared;
 /// good answer briefly, but cannot assert reachability indefinitely.
 const MAX_AGE_MS: u64 = 15 * 60 * 1000;
 
+/// How long new work may still be chosen from the last listing while the vault
+/// doesn't answer: as long as the account allocator admits new conversations
+/// from it (`AllocatorPolicy::roster_max_age_ms`). An old list can at worst name
+/// a login that was removed meanwhile, and the vault then refuses that login's
+/// credential. Refusing all work instead would stop the logins still there.
+const SELECTION_MAX_AGE_MS: u64 = crate::account_quota::ROSTER_MAX_AGE_MS as u64;
+
 /// No credential maps an explicit-only pool provider, or the listing is unknown.
 pub(crate) const EXPLICIT_PROVIDER_CREDENTIAL_UNRESOLVED: &str =
     "explicit_provider_credential_unresolved";
@@ -355,6 +362,14 @@ pub struct CredentialData {
     serving_refresh_builds: usize,
     view: Option<String>,
     reached_at_ms: Option<u64>,
+    /// When this process took over the listing that the previous one saved. The
+    /// saved time is that of the last change, not of the last answer, because
+    /// an unchanged listing isn't written again. It can be months old although
+    /// the vault confirmed the listing a minute before the restart.
+    restored_at_ms: Option<u64>,
+    /// Set from the start of this process until it has asked every runner once.
+    /// Until then a missing runner isn't known to be missing.
+    pub(crate) awaiting_runners: bool,
     // A held watch confirms the applied digest without extending the age limit
     // after disconnect. Never restore this evidence from a saved listing.
     watch_confirmed: bool,
@@ -707,6 +722,43 @@ impl CredentialData {
                     .is_some_and(|at| now_ms.saturating_sub(at) <= MAX_AGE_MS))
     }
 
+    /// Whether new work may be chosen from this listing. This allows an older
+    /// one than [`Self::listing_is_fresh`], which guards what must be right now:
+    /// the health report, proofs that every login is blocked, and media keys.
+    pub(crate) fn listing_serves_selection(&self, now_ms: u64) -> bool {
+        self.listing_usable_from()
+            .is_some_and(|at| now_ms.saturating_sub(at) < SELECTION_MAX_AGE_MS)
+    }
+
+    /// The moment from which the age of this listing counts for new work.
+    pub(crate) fn listing_usable_from(&self) -> Option<u64> {
+        self.view.as_ref()?;
+        self.reached_at_ms.max(self.restored_at_ms)
+    }
+
+    /// What a choice needs and routing doesn't have, and how long to wait before
+    /// asking again. Without it, "no model can do this" isn't known to be true.
+    pub(crate) fn unread_for_selection(&self, now_ms: u64) -> Option<(&'static str, u64)> {
+        if self.view.is_none() {
+            Some((
+                "Routing just started and hasn't read the vault's list of logins yet. Ask again in a moment.",
+                1_000,
+            ))
+        } else if self.awaiting_runners {
+            Some((
+                "Routing just started and hasn't asked every runner yet what it can run. Ask again in a moment.",
+                1_000,
+            ))
+        } else if !self.listing_serves_selection(now_ms) {
+            Some((
+                "The vault hasn't given routing its list of logins for more than a day, so routing starts no new work from the old one. Ask again once the vault answers.",
+                60_000,
+            ))
+        } else {
+            None
+        }
+    }
+
     pub(crate) fn wire_api(&self, fact: &ModelFact, auth_method: &str) -> Option<&str> {
         let provider = self
             .priced_targets
@@ -789,15 +841,30 @@ impl CredentialData {
         pricing: &striatum_core::RoutePricing,
     ) {
         let key = format!("{}/{}", fact.provider_id, fact.model_id);
-        let catalog_key = striatum_core::score_alias::catalog_key(&self.priced_targets, &key);
-        let multiplier_configured = pricing.subscription_multiplier(&key).is_some();
+        let list_rates = pricing.subscription_multiplier(&key).is_some();
+        self.price_plane(fact, auth_method, list_rates);
+    }
+
+    /// Like [`Self::price_for_method`], but a plan without prices of its own
+    /// takes the list prices that the catalog states for its models.
+    pub(crate) fn list_price_for_method(&self, fact: &mut ModelFact, auth_method: &str) {
+        self.price_plane(fact, auth_method, true);
+        let key = self.catalog_route_key(fact);
+        if let (Some(plane), Some(catalog)) = (&mut fact.billing_plane, &self.catalog_snapshot) {
+            if plane.rates.is_empty() {
+                plane.rates = catalog.stated_rates(&key);
+            }
+        }
+    }
+
+    fn price_plane(&self, fact: &mut ModelFact, auth_method: &str, list_rates: bool) {
         fact.billing_plane = Some(self.billing_catalog.for_route(
-            &catalog_key,
+            &self.catalog_route_key(fact),
             &ServingMethod {
                 auth_method: Some(auth_method.into()),
                 reason: "selected account class".into(),
             },
-            multiplier_configured,
+            list_rates,
         ));
     }
 
@@ -1060,6 +1127,11 @@ impl CredentialData {
     /// new even when its view is the same.
     pub(crate) fn reread_listing(&mut self) {
         self.listing_incomplete = true;
+    }
+
+    /// The listing in use is the one the previous process saved.
+    pub(crate) fn note_restored(&mut self, at_ms: u64) {
+        self.restored_at_ms = Some(at_ms);
     }
 
     /// Every successful poll renews freshness. Only a changed view rebuilds the
@@ -1544,8 +1616,8 @@ impl CredentialData {
         if self.reached_at_ms.is_none() {
             return unresolved("the credential listing has not been read");
         }
-        if !self.listing_is_fresh(now_ms) {
-            return unresolved("the credential listing is over 15 minutes old");
+        if !self.listing_serves_selection(now_ms) {
+            return unresolved("the credential listing is over a day old");
         }
         let keys: Vec<_> = self
             .listed
@@ -1712,8 +1784,13 @@ mod tests {
             .serving_identities(&crate::tests::fact("anthropic", "sonnet"))
             .is_empty());
         assert!(!cache.media_listing_ready(now));
-        assert!(cache.pool_keys("metered", now).is_err());
         assert!(cache.fallback_reason(now).is_some());
+        // Choices keep using the list for a day, so a key pool does as well.
+        assert!(cache.listing_serves_selection(now));
+        assert!(cache.pool_keys("metered", now).is_ok());
+        let next_day = now - MAX_AGE_MS - 1 + SELECTION_MAX_AGE_MS;
+        assert!(!cache.listing_serves_selection(next_day));
+        assert!(cache.pool_keys("metered", next_day).is_err());
     }
 
     #[test]

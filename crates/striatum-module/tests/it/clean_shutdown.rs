@@ -185,7 +185,12 @@ async fn assert_store_closed(stop: Stop) {
             assert!(!output.status.success());
             assert!(stderr.contains("unexpected EOF"), "{stderr}");
         }
-        Stop::Goodbye | Stop::Eof => {
+        // The service would leave routing stopped after a successful exit.
+        Stop::Eof => {
+            assert_eq!(output.status.code(), Some(1), "{stderr}");
+            assert!(stderr.contains("without a goodbye"), "{stderr}");
+        }
+        Stop::Goodbye => {
             assert!(output.status.success(), "{}: {stderr}", output.status);
         }
     }

@@ -13,6 +13,7 @@ use super::{
 };
 use crate::broca_credentials::BrocaCredentials;
 mod combined_mode_band_select_tests;
+mod credit_order_tests;
 mod finish_rollback_tests;
 mod follow_up_tests;
 #[path = "media_batch2_tier_tests.rs"]

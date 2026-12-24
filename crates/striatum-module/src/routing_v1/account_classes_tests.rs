@@ -1490,7 +1490,7 @@ async fn assert_account_unavailability_keeps_frontier(block: &str) {
                     credentials: rows.clone(),
                     ..Default::default()
                 },
-                NOW - 15 * 60_000 - 1,
+                NOW - 24 * 60 * 60_000,
             );
             harness.set_credentials(credentials.clone());
         }
@@ -1519,17 +1519,24 @@ async fn assert_account_unavailability_keeps_frontier(block: &str) {
     }
     let blocked = caller.call("route.select", &request).await;
     assert_eq!(blocked.0, FrameType::Error, "{block}: {}", blocked.1);
-    assert_eq!(blocked.1["code"], "no_route", "{block}: {}", blocked.1);
-    assert_eq!(
-        blocked.1["detail"]["reason"],
-        if !matches!(block, "exhausted" | "reserve") {
-            json!(cortexkit_role_routing::errors::NoRouteReason::AllInadequate)
-        } else {
-            json!("accounts_blocked")
-        },
-        "{block}: {}",
-        blocked.1
-    );
+    if block == "stale" {
+        // The better model is still there once the vault answers, so the weaker
+        // one isn't taken in its place, and the refusal isn't final.
+        assert_eq!(blocked.1["code"], "routing_not_ready", "{}", blocked.1);
+        assert_eq!(blocked.1["detail"]["retryable"], true, "{}", blocked.1);
+    } else {
+        assert_eq!(blocked.1["code"], "no_route", "{block}: {}", blocked.1);
+        assert_eq!(
+            blocked.1["detail"]["reason"],
+            if !matches!(block, "exhausted" | "reserve") {
+                json!(cortexkit_role_routing::errors::NoRouteReason::AllInadequate)
+            } else {
+                json!("accounts_blocked")
+            },
+            "{block}: {}",
+            blocked.1
+        );
+    }
     if block == "exhausted" {
         let runner = harness.bind(reserved(RUNNER), None).await;
         let admission = runner
@@ -1546,7 +1553,7 @@ async fn assert_account_unavailability_keeps_frontier(block: &str) {
         );
         assert_eq!(admission.1["detail"]["reset_at_ms"], NOW as i64 + 600_000);
     }
-    if matches!(block, "refused" | "stale") {
+    if block == "refused" {
         let rejected = blocked.1["detail"]["rejected"].as_array().unwrap();
         let top = rejected
             .iter()
@@ -1554,11 +1561,7 @@ async fn assert_account_unavailability_keeps_frontier(block: &str) {
             .unwrap();
         assert_eq!(
             top,
-            &if block == "refused" {
-                json!({"routeKey":"synthetic/model", "reason":"credential_unentitled", "credentialIds":["oauth:test"]})
-            } else {
-                json!({"routeKey":"synthetic/model", "reason":"not_available"})
-            }
+            &json!({"routeKey":"synthetic/model", "reason":"credential_unentitled", "credentialIds":["oauth:test"]})
         );
     }
 

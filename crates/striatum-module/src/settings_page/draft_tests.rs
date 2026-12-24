@@ -325,3 +325,26 @@ fn the_layer_for_all_computers_is_read_and_unknown_layers_are_ignored() {
     assert_eq!(saved.fleet, Some(fleet));
     assert_eq!(saved.user, json!({}));
 }
+
+#[test]
+fn the_page_says_what_is_wrong_with_settings_that_routing_cannot_use() {
+    let scratch = ScratchDir::new("settings-page-problem");
+    let path = scratch.join("striatum.jsonc");
+    crate::managed_settings::set_problem(
+        &path,
+        Some(crate::managed_settings::Problem::rejected(
+            &path,
+            &["catalog.poll_ms must be positive".into()],
+        )),
+    );
+    let body = subc_protocol::ErrorBody::from(held(&path).err().unwrap());
+    crate::managed_settings::set_problem(&path, None);
+    assert_eq!(body.code, "routing_not_ready");
+    assert!(
+        body.message.contains("catalog.poll_ms must be positive"),
+        "{}",
+        body.message
+    );
+    assert!(!body.message.contains("second"), "{}", body.message);
+    assert_eq!(held(&path).err().unwrap(), Refusal::NotReady);
+}

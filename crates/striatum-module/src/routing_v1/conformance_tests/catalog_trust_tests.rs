@@ -321,3 +321,19 @@ fn assert_not_ready(reply: &(FrameType, Value)) {
         json!({"retryable":true,"retry_after_ms":1000})
     );
 }
+
+/// The same for an operation of [`Ready::choose`]. A runner's account question
+/// gets the code that it gets for every other passing cause.
+fn assert_choice_not_ready(op: &str, reply: &(FrameType, Value), cause: &str) {
+    if op != "route.account_for" {
+        return assert_not_ready(reply);
+    }
+    assert_eq!(reply.0, FrameType::Error, "{}", reply.1);
+    assert_eq!(
+        reply.1["code"], "account_selection_unavailable",
+        "{}",
+        reply.1
+    );
+    assert_eq!(reply.1["detail"]["cause"], cause, "{}", reply.1);
+    assert_eq!(reply.1["detail"]["retry_after_s"], 3, "{}", reply.1);
+}

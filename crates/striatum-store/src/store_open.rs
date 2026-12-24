@@ -17,19 +17,22 @@ impl SqliteRouteStateStore {
             .iter()
             .any(|migration| migration.version == history::STATE_MIGRATION.version);
         if split && !memory {
-            history::inspect_files(path)?;
+            history::inspect_state(path)?;
         }
-        let store = open_sqlite(descriptor).map_err(err)?;
+        // SQLite's own messages don't say which of the two files they are about.
+        let named = |error: &dyn std::fmt::Display| err(format!("{path}: {error}"));
+        let store = open_sqlite(descriptor).map_err(|error| named(&error))?;
         let recorded = store
             .with_conn(|conn| history::version(conn, ROUTE_STATE_NAMESPACE))
-            .map_err(err)?;
+            .map_err(|error| named(&error))?;
         let mut archive = if split {
             if recorded > 0 && recorded < history::STATE_MIGRATION.version {
                 let before_split = migrations
                     .iter()
                     .position(|migration| migration.version == history::STATE_MIGRATION.version)
                     .unwrap();
-                migrate_route_state(&store, &migrations[..before_split])?;
+                migrate_route_state(&store, &migrations[..before_split])
+                    .map_err(|error| named(&error))?;
             }
             // Check again with the state writer lease held. For example,
             // migration 082 can create archived retry clocks in fence_recheck.
@@ -45,18 +48,22 @@ impl SqliteRouteStateStore {
                         .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))
                 })
                 .map_err(err)?;
-            let archive_path = history::path_for(std::path::Path::new(path));
-            let archive = history::History::open(path, memory, &descriptor.module_id)?;
-            let identity = archive.bind(&archive_path, state.as_ref())?;
+            let (archive, identity) = if memory {
+                let archive = history::History::open(path, true, &descriptor.module_id)?;
+                let identity = archive.bind(std::path::Path::new(path), state.as_ref())?;
+                (archive, identity)
+            } else {
+                history::open_paired(path, &descriptor.module_id, state.as_ref())?
+            };
             // Binding history first makes an interrupted first open retryable
             // only while its archive is still empty.
-            history::migrate_split(&store, migrations, identity)?;
+            history::migrate_split(&store, migrations, identity).map_err(|error| named(&error))?;
             Some(archive)
         } else {
-            migrate_route_state(&store, migrations)?;
+            migrate_route_state(&store, migrations).map_err(|error| named(&error))?;
             None
         };
-        validate_family_spellings(&store)?;
+        validate_family_spellings(&store).map_err(|error| named(&error))?;
         if !memory
             && migrations
                 .last()
@@ -121,7 +128,7 @@ impl SqliteRouteStateStore {
             nested
         }
         if let Some(history) = archive.as_mut().filter(|_| !memory) {
-            history.open_reader(path)?;
+            history.open_reader()?;
         }
         prewarm(
             &store,

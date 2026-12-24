@@ -232,14 +232,14 @@ if [ -f "$LEDGER" ]; then
   fi
 fi
 # The supervisor probes health on its own cadence; right after a restart the row
-# reads "unknown" until the first probe lands. Wait for a real reading (up to two
-# minutes: loading a large store and the first catalog apply can delay that
-# probe past a minute) before judging it.
+# reads "unknown" until the first probe lands, and "degraded" while routing loads
+# its saved state. Give it up to five minutes: a large store and a migration can
+# take a minute or more on a busy disk. Judge the last reading.
 HEALTH=unknown
-for _ in $(seq 1 24); do
+for _ in $(seq 1 60); do
   HEALTH="$("$CK" --subc "$CONN" module list --json 2>/dev/null \
     | python3 -c 'import json,sys; m=[x for x in json.load(sys.stdin).get("modules",[]) if x.get("module_id")==sys.argv[1]]; print(m[0].get("health","absent") if m else "absent")' "$MODULE" 2>/dev/null || echo unknown)"
-  [ "$HEALTH" != "unknown" ] && break
+  [ "$HEALTH" = "ok" ] && break
   sleep 5
 done
 if [ "$HEALTH" != "ok" ]; then

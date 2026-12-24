@@ -9,7 +9,7 @@ use subc_client_rs::config::ConfigView;
 
 use super::{Base, Refusal};
 use crate::config_overrides::{self, LiveConfig};
-use crate::managed_settings::parse_layer_document;
+use crate::managed_settings::{parse_layer_document, problem};
 
 /// One applied global settings view, with what a draft needs of it.
 pub(crate) struct Saved {
@@ -122,6 +122,9 @@ pub(crate) fn held(path: &Path) -> Result<Arc<Saved>, Refusal> {
     match views().lock().unwrap().get(path) {
         Some(Some(saved)) => Ok(Arc::clone(saved)),
         Some(None) => Err(Refusal::NotEditable),
-        None => Err(Refusal::NotReady),
+        None => Err(match problem(path) {
+            Some(problem) => Refusal::SettingsNotUsable(problem),
+            None => Refusal::NotReady,
+        }),
     }
 }

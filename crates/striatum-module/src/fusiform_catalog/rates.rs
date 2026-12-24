@@ -286,9 +286,10 @@ pub(super) struct ModelRates {
     pub(super) inherited: BTreeSet<String>,
 }
 
-/// The basket rates of every model on a billing-plane page. Unlike the
-/// whole-catalog read, a plane page is still all-or-nothing: any unreadable
-/// entry rejects the page.
+/// The basket rates of every model on a billing-plane page. A rate that can't
+/// be decoded is unknown and logged once. Refusing the page for it would stop
+/// the whole catalog refresh, because the refresh ends at the first page that
+/// fails, and a new installation would never get a model list.
 pub(super) fn model_rates(
     models: &Value,
 ) -> Result<Shared<BTreeMap<String, Arc<ModelRates>>>, FusiformCatalogError> {
@@ -297,16 +298,30 @@ pub(super) fn model_rates(
         .ok_or_else(|| error("catalog models must be an object"))?
         .iter()
         .map(|(model, facts)| {
-            entry_rates(model, facts)
-                .map(|rates| (model.clone(), Arc::new(rates)))
-                .map_err(|reason| error(format!("model {model}: {reason}")))
+            rates_or(model, facts, |key, reason| {
+                report_refused_rate_once(model, key, &reason);
+                Ok(CatalogRate::Unpriced)
+            })
+            .map(|rates| (model.clone(), Arc::new(rates)))
+            .map_err(|reason| error(format!("model {model}: {reason}")))
         })
         .collect()
 }
 
-/// The basket rates of one served model entry. A rate that cannot be decoded
-/// makes the whole entry unreadable instead of quietly dropping that one rate.
+/// The basket rates of one model in the whole-catalog read. A rate that cannot
+/// be decoded makes the whole entry unreadable instead of quietly dropping that
+/// one rate, because that read keeps the entry's earlier rates.
 pub(super) fn entry_rates(model: &str, facts: &Value) -> Result<ModelRates, String> {
+    rates_or(model, facts, |key, reason| Err(format!("{key}: {reason}")))
+}
+
+/// Decode one model's basket rates; `undecodable` says what stands in for a rate
+/// that can't be read.
+fn rates_or(
+    model: &str,
+    facts: &Value,
+    undecodable: impl Fn(&str, String) -> Result<CatalogRate, String>,
+) -> Result<ModelRates, String> {
     let mut rates = Vec::new();
     let mut inherited = BTreeSet::new();
     for (key, value) in facts
@@ -331,8 +346,8 @@ pub(super) fn entry_rates(model: &str, facts: &Value) -> Result<ModelRates, Stri
         {
             continue;
         }
-        let served =
-            CatalogRate::deserialize(value).map_err(|reason| format!("{key}: {reason}"))?;
+        let served = CatalogRate::deserialize(value)
+            .or_else(|reason| undecodable(key, reason.to_string()))?;
         let rate = match &served {
             CatalogRate::BilledAs { key } => BillingRate::BilledAs { key: key.clone() },
             CatalogRate::NotBilled => BillingRate::NotBilled,

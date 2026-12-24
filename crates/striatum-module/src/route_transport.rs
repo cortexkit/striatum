@@ -220,6 +220,7 @@ pub(super) async fn handle_frame(
                 catalog_health,
                 broca_credentials,
                 quota_cache,
+                managed_settings::problem(routing_config_path),
             )
             .await?;
             Ok(true)
@@ -489,6 +490,7 @@ pub(super) async fn handle_control_request(
     catalog_health: &SharedCatalogHealth,
     broca_credentials: &SharedBrocaCredentials,
     quota_cache: &SharedQuotaCache,
+    settings_problem: Option<managed_settings::Problem>,
 ) -> Result<(), ModuleError> {
     handle_control_request_with_readiness(
         frame,
@@ -498,6 +500,7 @@ pub(super) async fn handle_control_request(
         broca_credentials,
         quota_cache,
         None,
+        settings_problem,
     )
     .await
 }
@@ -509,7 +512,9 @@ pub(super) async fn handle_control_request_with_readiness(
     catalog_health: &SharedCatalogHealth,
     broca_credentials: &SharedBrocaCredentials,
     quota_cache: &SharedQuotaCache,
-    not_ready: Option<&str>,
+    not_ready: Option<String>,
+    // Why newer settings than the ones in use don't apply.
+    settings_problem: Option<managed_settings::Problem>,
 ) -> Result<(), ModuleError> {
     let request = match serde_json::from_slice::<ModuleControlRequest>(&frame.body) {
         Ok(request) => request,
@@ -665,6 +670,7 @@ pub(super) async fn handle_control_request_with_readiness(
                     json!({ "lastError": "cache poisoned" }),
                 ),
             };
+            let serving = not_ready.is_none();
             for (degrades, detail) in [
                 (
                     true,
@@ -674,7 +680,11 @@ pub(super) async fn handle_control_request_with_readiness(
                 ),
                 (true, trust_detail.map(str::to_owned)),
                 (quota_degraded, quota_detail),
-                (true, not_ready.map(str::to_owned)),
+                (
+                    true,
+                    settings_problem.map(|problem| problem.while_serving()),
+                ),
+                (true, not_ready),
             ] {
                 let Some(detail) = detail else { continue };
                 if degrades {
@@ -694,7 +704,7 @@ pub(super) async fn handle_control_request_with_readiness(
             catalog["trust"] = trust;
             report.metrics = Some(json!({
                 // False while routing still starts: requests are held, not handled.
-                "serving": not_ready.is_none(),
+                "serving": serving,
                 "pricingReady": pricing_ready,
                 "brocaReachability": broca_metrics,
                 "fusiformCatalog": catalog,
