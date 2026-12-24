@@ -13,6 +13,7 @@ use serde_json::{json, value::RawValue, Value};
 use crate::{
     account_quota, quota_bus,
     quota_consumer::{QuotaConsumer, QuotaConsumerError},
+    repeated_failures::RepeatedFailures,
     SharedQuotaCache, SharedStore,
 };
 
@@ -33,6 +34,8 @@ pub(super) struct ConsumerHealth {
 struct SnapshotSchedule {
     attached: bool,
     next: Instant,
+    /// Full reads that failed in a row.
+    failures: u32,
 }
 
 impl SnapshotSchedule {
@@ -40,6 +43,7 @@ impl SnapshotSchedule {
         Self {
             attached: false,
             next: now,
+            failures: 0,
         }
     }
     fn set_attached(&mut self, attached: bool, now: Instant) {
@@ -71,13 +75,19 @@ impl SnapshotSchedule {
     }
     fn completed(&mut self, now: Instant, success: bool) {
         self.next = now
-            + if self.attached {
-                BACKSTOP_INTERVAL
-            } else if !success {
-                crate::QUOTA_RETRY_INTERVAL
-            } else {
-                FALLBACK_INTERVAL
+            + match (success, self.attached) {
+                (true, true) => BACKSTOP_INTERVAL,
+                (true, false) => FALLBACK_INTERVAL,
+                (false, false) => crate::QUOTA_RETRY_INTERVAL,
+                // Events replace single readings, not the full read that
+                // failed: accounts without an event would stay unread until
+                // the ten-minute backstop. The wait doubles up to the normal
+                // poll, because Usage Limits may not be installed at all.
+                (false, true) => crate::QUOTA_RETRY_INTERVAL
+                    .saturating_mul(1 << self.failures.min(5))
+                    .min(FALLBACK_INTERVAL),
             };
+        self.failures = if success { 0 } else { self.failures + 1 };
     }
 }
 
@@ -308,9 +318,8 @@ impl LiveQuota {
             .snapshot_baseline
             .lock()
             .map_err(|_| "quota baseline poisoned")?;
-        // Delivery health and the daemon catalog can change during the store job.
+        // Delivery health can change during the store job.
         let consumer = cache.consumer.clone();
-        let module_present_in_catalog = cache.module_present_in_catalog;
         let mut persistence = cache.snapshot_persistence.clone();
         persistence.publication_generation = persistence
             .publication_generation
@@ -318,7 +327,6 @@ impl LiveQuota {
             .ok_or("quota publication generation exhausted")?;
         *cache = committed.cache;
         cache.consumer = consumer;
-        cache.module_present_in_catalog = module_present_in_catalog;
         cache.snapshot_persistence = persistence;
         let complete = committed.baseline.is_some();
         if let Some(coverage) = committed.baseline {
@@ -943,8 +951,9 @@ async fn snapshot<S: SampleSource>(source: &mut S, live: &LiveQuota) -> bool {
         if let Err(error) = result {
             if let Ok(mut guard) = live.cache.lock() {
                 crate::record_quota_refresh_failure(&mut guard, "usage.get", &error);
-                guard.module_absent_at_route_open =
-                    matches!(&error, QuotaConsumerError::ModuleAbsent(_));
+                guard
+                    .source
+                    .observe_route_open(matches!(&error, QuotaConsumerError::ModuleAbsent(_)));
             }
             if let Ok(mut guard) = live.accounts.lock() {
                 guard.last_insula_error = Some(error.to_string());
@@ -1041,17 +1050,22 @@ async fn write_pending_snapshot(
 }
 
 async fn flush_snapshot_loop(cache: SharedQuotaCache, store: SharedStore, interval: Duration) {
+    let failures = RepeatedFailures::default();
     loop {
         // Sleep after each completed attempt: even a slow flush cannot make the
         // next attempt issue another snapshot commit less than a minute later.
         tokio::time::sleep(interval).await;
-        if let Err(error) = striatum_store::job_timing::run(
+        match striatum_store::job_timing::run(
             "quota_snapshot_flush",
             flush_snapshot(Arc::clone(&cache), Arc::clone(&store)),
         )
         .await
         {
-            tracing::warn!(error, "quota snapshot not persisted; will retry");
+            Ok(()) => failures.worked("quota snapshot flush"),
+            Err(error) if failures.is_new("quota snapshot flush", &error) => {
+                tracing::warn!(error, "quota snapshot not persisted; will retry");
+            }
+            Err(_) => {}
         }
     }
 }
@@ -1106,6 +1120,7 @@ async fn delivery_loop(
         crate::now_ms() ^ u64::from(std::process::id()),
     );
     let mut unbound_since = Some(Instant::now());
+    let failures = RepeatedFailures::default();
     live.attached(false, Some("connecting to quota durable".into()));
     loop {
         if bus.is_none() {
@@ -1128,6 +1143,7 @@ async fn delivery_loop(
                     Ok(attached) => {
                         bus = Some(attached);
                         unbound_since = None;
+                        failures.worked("quota event reader");
                     }
                     Err(error) => {
                         quota_bus::unbound(&handler, &error);
@@ -1145,6 +1161,10 @@ async fn delivery_loop(
                 .and_then(|cache| cache.consumer.last_error.clone());
             if unbound_since.is_some_and(|since| since.elapsed() > Duration::from_secs(60))
                 && !error.as_deref().is_some_and(quota_bus::no_durable)
+                && failures.is_new(
+                    "quota event reader",
+                    &error.as_deref().unwrap_or("no reason known"),
+                )
             {
                 tracing::warn!(error, "event reader unbound for more than 60 seconds");
             }

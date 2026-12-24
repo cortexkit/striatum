@@ -397,12 +397,32 @@ impl InflightLedger {
         }
     }
 
+    /// The admission of the newest live run of one conversation on `account`,
+    /// a started one before a mere reservation, with its run id. A renewal
+    /// only extends a pin and is never a run of its own.
+    pub(crate) fn live_run(
+        &self,
+        provider: &str,
+        account: &str,
+        principal: &str,
+        conversation: &str,
+        now: i64,
+    ) -> Option<(&str, Option<&str>)> {
+        self.accounts
+            .get(&(provider.to_owned(), account.to_owned()))?
+            .iter()
+            .filter(|(_, entry)| {
+                !entry.renewal
+                    && now < entry.until_ms
+                    && entry.principal == principal
+                    && entry.conversation_hash == conversation
+            })
+            .max_by_key(|(key, entry)| (entry.started, entry.started_at, &key.1))
+            .map(|(key, entry)| (key.1.as_str(), entry.run_id.as_deref()))
+    }
+
     /// Reads visit only this account's entries, never admission bodies or SQL.
     /// Filtering deadlines on read makes an idle account lapse without a write.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "cap enforcement will consume ledger counts")
-    )]
     pub(crate) fn count(
         &self,
         provider: &str,

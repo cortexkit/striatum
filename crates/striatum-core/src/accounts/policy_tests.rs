@@ -623,3 +623,355 @@ fn a_fork_of_a_parent_on_paid_credits_is_admitted_on_credits() {
         Outcome::Hold(_)
     ));
 }
+
+/// The setting says "prefer accounts with at least this much left". With every
+/// account below it, work goes on where the most is left, and before any
+/// credit is paid. A floor set for a pool stays a wall.
+#[test]
+fn a_soft_floor_that_no_account_clears_does_not_stop_work() {
+    let mut state = state(&["a", "b", "c"]);
+    state.policy.soft_quota_remaining_percent = Some(20.0);
+    let accounts = &mut state.roster.as_mut().unwrap().accounts;
+    for (account, used) in accounts.iter_mut().zip([90.0, 84.0, 100.0]) {
+        account.quota = Some(weekly(used));
+    }
+    let mut inputs = AllocationContext::default();
+    inputs.credits.insert("c".into(), credit(true));
+    let admitted = |decision: Decision| match decision.outcome {
+        Outcome::Admit(admission) => (
+            admission.account_id,
+            admission.reason,
+            admission.uses_paid_credits,
+        ),
+        other => panic!("{other:?}"),
+    };
+    for request in [request(), broca_request()] {
+        assert_eq!(
+            admitted(decide_with_context(&request, &state, NOW, &inputs)),
+            ("b".into(), AdmitReason::ColdBelowSoftFloor, false),
+        );
+    }
+    // An account that leaves the preferred share still comes first.
+    state.roster.as_mut().unwrap().accounts[0].quota = Some(weekly(79.0));
+    assert_eq!(
+        admitted(decide_with_context(&request(), &state, NOW, &inputs)),
+        ("a".into(), AdmitReason::ColdScored, false),
+    );
+    // The same share as a floor closes both accounts, so credit may pay.
+    state.roster.as_mut().unwrap().accounts[0].quota = Some(weekly(90.0));
+    state.policy.pool_floors = vec![PoolFloor {
+        key: PoolKey::general(GeneralWindow::SevenDay),
+        remaining_percent: 20.0,
+    }];
+    assert_eq!(
+        admitted(decide_with_context(&request(), &state, NOW, &inputs)),
+        ("c".into(), AdmitReason::PaidCredits, true),
+    );
+}
+
+fn unmeasured(used: f64, resets_at: ResetTime) -> QuotaReading {
+    let mut reading = weekly(used);
+    reading.observed_at_ms = Some(NOW - 2 * 3_600_000);
+    reading.general_windows.as_mut().unwrap()[0].resets_at = resets_at;
+    reading.seven_day.as_mut().unwrap().resets_at = resets_at;
+    reading
+}
+
+fn outcome(decision: &Decision) -> Result<(&str, AdmitReason), RefusalCode> {
+    match &decision.outcome {
+        Outcome::Admit(admission) => Ok((admission.account_id.as_str(), admission.reason)),
+        Outcome::Refuse(refusal) => Err(refusal.code),
+        Outcome::Hold(hold) => panic!("{hold:?}"),
+    }
+}
+
+/// Usage Limits being away must not stop work: an account that nobody can
+/// measure serves after every measured one and before paid credit. What its
+/// last reading proves until the reset still holds.
+#[test]
+fn an_unmeasured_account_is_the_last_resort_before_credit() {
+    let ahead = ResetTime::At(NOW + 3_600_000);
+    let passed = ResetTime::At(NOW - 60_000);
+    let mut paid = weekly(100.0);
+    paid.observed_at_ms = Some(NOW);
+    let mut inputs = AllocationContext::default();
+    inputs.credits.insert("a".into(), credit(true));
+    let with = |a: Option<QuotaReading>, b: Option<QuotaReading>| {
+        let mut state = state(&["a", "b"]);
+        state.policy.paid_credits = true;
+        let accounts = &mut state.roster.as_mut().unwrap().accounts;
+        accounts[0].quota = a;
+        accounts[1].quota = b;
+        state
+    };
+    let error = |class: &str| {
+        let mut reading = weekly(0.0);
+        reading.error_class = Some(class.into());
+        reading.seven_day = None;
+        reading.general_windows = Some(Vec::new());
+        reading
+    };
+    let ahead_of_the_clock = {
+        let mut reading = weekly(40.0);
+        reading.observed_at_ms = Some(NOW + 3_600_000);
+        reading
+    };
+    use AdmitReason::{ColdScored, ColdUnmeasured, PaidCredits};
+    for (name, b, expected) in [
+        (
+            "old, with room",
+            unmeasured(40.0, ahead),
+            ("b", ColdUnmeasured),
+        ),
+        ("old, used up", unmeasured(100.0, ahead), ("a", PaidCredits)),
+        (
+            "old, inside the reserve",
+            unmeasured(99.5, ahead),
+            ("a", PaidCredits),
+        ),
+        (
+            "old, used up, reset since",
+            unmeasured(100.0, passed),
+            ("b", ColdUnmeasured),
+        ),
+        (
+            "old, used up, no reset stated",
+            unmeasured(100.0, ResetTime::Missing),
+            ("a", PaidCredits),
+        ),
+        (
+            "from ahead of the clock",
+            ahead_of_the_clock,
+            ("b", ColdUnmeasured),
+        ),
+        (
+            "can't be decoded",
+            error("decode_failed"),
+            ("b", ColdUnmeasured),
+        ),
+        (
+            "sign-in refused",
+            error("credential_unusable"),
+            ("a", PaidCredits),
+        ),
+        (
+            "fresh, reset since",
+            {
+                let mut reading = weekly(100.0);
+                reading.general_windows.as_mut().unwrap()[0].resets_at = passed;
+                reading
+            },
+            ("b", ColdScored),
+        ),
+    ] {
+        let state = with(Some(paid.clone()), Some(b));
+        let decision = decide_with_context(&request(), &state, NOW, &inputs);
+        assert_eq!(outcome(&decision), Ok(expected), "{name}: {decision:?}");
+    }
+    // Measured accounts come first, one without any reading included.
+    for a in [Some(weekly(98.0)), None] {
+        let state = with(a, Some(unmeasured(0.0, ahead)));
+        assert_eq!(
+            outcome(&decide_with_context(&request(), &state, NOW, &inputs)),
+            Ok(("a", ColdScored))
+        );
+    }
+    // Among unmeasured ones, the most room by what is still known.
+    let state = with(Some(unmeasured(70.0, ahead)), Some(unmeasured(60.0, ahead)));
+    assert_eq!(
+        outcome(&decide_with_context(&request(), &state, NOW, &inputs)),
+        Ok(("b", ColdUnmeasured))
+    );
+    // Without credit, a known limit still refuses, and so does a floor.
+    let state = with(
+        Some(unmeasured(100.0, ahead)),
+        Some(unmeasured(100.0, ahead)),
+    );
+    assert_eq!(
+        outcome(&decide(&request(), &state, NOW)),
+        Err(RefusalCode::AccountQuotaUnknown)
+    );
+    let mut state = with(None, Some(unmeasured(85.0, ahead)));
+    state.roster.as_mut().unwrap().accounts.remove(0);
+    state.policy.pool_floors = vec![PoolFloor {
+        key: PoolKey::general(GeneralWindow::SevenDay),
+        remaining_percent: 20.0,
+    }];
+    assert_eq!(
+        outcome(&decide(&request(), &state, NOW)),
+        Err(RefusalCode::AccountQuotaUnknown)
+    );
+}
+
+/// Paid credit is for when no plan can do the job. An account that is only
+/// paused gives its free quota back by itself, so the request waits for it.
+#[test]
+fn a_pause_of_a_free_account_does_not_open_paid_credit() {
+    let mut state = state(&["a", "b"]);
+    state.policy.paid_credits = true;
+    let mut inputs = AllocationContext::default();
+    inputs.credits.insert("a".into(), credit(true));
+    inputs.route_fenced.insert("b".into());
+    inputs.pauses.insert("b".into(), NOW + 240_000);
+    let with = |state: &mut AllocatorState, used: Option<QuotaReading>| {
+        let accounts = &mut state.roster.as_mut().unwrap().accounts;
+        accounts[0].quota = Some(weekly(100.0));
+        accounts[1].quota = used;
+    };
+    for free in [
+        Some(weekly(10.0)),
+        None,
+        Some(unmeasured(40.0, ResetTime::At(NOW + 3_600_000))),
+    ] {
+        with(&mut state, free);
+        let decision = decide_with_context(&request(), &state, NOW, &inputs);
+        assert!(
+            !matches!(decision.outcome, Outcome::Admit(_)),
+            "{decision:?}"
+        );
+        assert_eq!(decision.explanation.free_again_at_ms, Some(NOW + 240_000));
+    }
+    // The paused account has nothing free either, or lost its login for good.
+    with(&mut state, Some(weekly(100.0)));
+    assert_eq!(
+        outcome(&decide_with_context(&request(), &state, NOW, &inputs)),
+        Ok(("a", AdmitReason::PaidCredits))
+    );
+    with(&mut state, Some(weekly(10.0)));
+    state.roster.as_mut().unwrap().accounts[1].credentials[0].needs_reauth = true;
+    assert_eq!(
+        outcome(&decide_with_context(&request(), &state, NOW, &inputs)),
+        Ok(("a", AdmitReason::PaidCredits))
+    );
+}
+
+/// A conversation that charges credit is always marked, so spending is checked,
+/// and its next run goes back to a plan that has room.
+#[test]
+fn a_conversation_on_credit_is_marked_and_returns_to_a_free_plan() {
+    let mut state = state(&["a", "b"]);
+    state.policy.paid_credits = true;
+    state.affinity = Some(affinity());
+    let accounts = &mut state.roster.as_mut().unwrap().accounts;
+    accounts[0].quota = Some(weekly(100.0));
+    accounts[1].quota = Some(weekly(10.0));
+    let mut inputs = AllocationContext::default();
+    inputs.credits.insert("a".into(), credit(true));
+    let placed = |state: &AllocatorState, inputs: &AllocationContext| {
+        let decision = decide_with_context(&request(), state, NOW, inputs);
+        match decision.outcome {
+            Outcome::Admit(admission) => (
+                admission.account_id,
+                admission.reason,
+                admission.uses_paid_credits,
+            ),
+            other => panic!("{other:?}"),
+        }
+    };
+    use AdmitReason::{ColdScored, PaidCredits, StickyHit};
+    inputs.mid_run = true;
+    assert_eq!(placed(&state, &inputs), ("a".into(), StickyHit, true));
+    inputs.mid_run = false;
+    assert_eq!(placed(&state, &inputs), ("b".into(), ColdScored, false));
+    // When the spending limit refuses the credit, the plan takes over at once.
+    inputs.mid_run = true;
+    inputs.plans_only = true;
+    assert_eq!(placed(&state, &inputs), ("b".into(), ColdScored, false));
+    inputs.plans_only = false;
+    inputs.mid_run = false;
+    // Without a plan that has room, it stays and pays.
+    state.roster.as_mut().unwrap().accounts[1].quota = Some(weekly(100.0));
+    assert_eq!(placed(&state, &inputs), ("a".into(), PaidCredits, true));
+    // Without credit to charge, a full reading alone moves nothing.
+    inputs.credits.clear();
+    state.roster.as_mut().unwrap().accounts[1].quota = Some(weekly(10.0));
+    assert_eq!(placed(&state, &inputs), ("a".into(), StickyHit, false));
+}
+
+fn finished_long_ago(account: &str, count: i64) -> Vec<AdmissionDemand> {
+    (1..=count)
+        .map(|n| AdmissionDemand {
+            account_id: account.into(),
+            state: AdmissionState::Finished,
+            request_bytes: 4_096,
+            committed_at_ms: NOW - RECENT_WORK_MS - n * 600_000,
+        })
+        .collect()
+}
+
+/// A key or account that was just added must share new work with the old ones.
+/// With their whole history counted, it got every new conversation until it
+/// had caught up with weeks of work.
+#[test]
+fn a_new_account_shares_new_work_with_a_long_used_one() {
+    for strategy in [
+        AccountStrategy::Sticky,
+        AccountStrategy::RoundRobin,
+        AccountStrategy::Hybrid,
+    ] {
+        let mut state = state(&["a", "b"]);
+        state.policy.strategy = strategy;
+        state.admissions = finished_long_ago("a", 1_000);
+        let mut served = std::collections::BTreeMap::<String, usize>::new();
+        for n in 0..10 {
+            let account = chosen(decide(&request(), &state, NOW + n));
+            *served.entry(account.clone()).or_default() += 1;
+            state.admissions.push(AdmissionDemand {
+                account_id: account,
+                state: AdmissionState::Finished,
+                request_bytes: 4_096,
+                committed_at_ms: NOW + n,
+            });
+        }
+        assert_eq!(
+            served,
+            [("a".into(), 5), ("b".into(), 5)].into(),
+            "{strategy:?}"
+        );
+    }
+}
+
+/// `round_robin` and `hybrid` look at runs in progress, not at how much an
+/// account ever did.
+#[test]
+fn work_spreads_by_runs_in_progress_then_by_the_longest_rest() {
+    for strategy in [AccountStrategy::RoundRobin, AccountStrategy::Hybrid] {
+        let mut state = state(&["a", "b", "c"]);
+        state.policy.strategy = strategy;
+        let mut inputs = AllocationContext::default();
+        let runs = |in_progress, last_admitted_ms| AccountRuns {
+            in_progress,
+            last_admitted_ms,
+        };
+        for (a, b, c, expected) in [
+            (
+                runs(1, Some(NOW - 9)),
+                runs(0, Some(NOW - 1)),
+                runs(2, None),
+                "b",
+            ),
+            (
+                runs(1, Some(NOW - 1)),
+                runs(1, Some(NOW - 9)),
+                runs(1, Some(NOW - 5)),
+                "b",
+            ),
+            (
+                runs(0, Some(NOW - 9)),
+                runs(0, Some(NOW - 9)),
+                runs(0, None),
+                "c",
+            ),
+            (runs(0, None), runs(0, None), runs(0, None), "a"),
+        ] {
+            inputs.runs = [("a", a), ("b", b), ("c", c)]
+                .map(|(id, runs)| (id.to_owned(), runs))
+                .into();
+            assert_eq!(
+                chosen(decide_with_context(&request(), &state, NOW, &inputs)),
+                expected,
+                "{strategy:?} {a:?} {b:?} {c:?}"
+            );
+        }
+    }
+}

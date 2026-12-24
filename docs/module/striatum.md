@@ -84,7 +84,7 @@ To allow it for some callers only, name them in `automatic_for` instead. Every o
 }
 ```
 
-**Choose which runner a project uses.** Runner placement and service speed are the only settings a workspace or project may change. Put them in `.cortexkit/striatum.jsonc` at the workspace or project root. The runner must either be listed in your own settings or be enrolled automatically from the CortexKit service's list of modules. A workspace file counts only when the workspace's folder is approved in Agents and Projects (`ck workspaces root` approves it after you confirm); an unapproved workspace's file is ignored:
+**Choose which runner a project uses.** A workspace or project may change runner placement, service speed and token limits (see `/model_limits`), and nothing else. Put them in `.cortexkit/striatum.jsonc` at the workspace or project root. The runner must either be listed in your own settings or be enrolled automatically from the CortexKit service's list of modules. A workspace file counts only when the workspace's folder is approved in Agents and Projects (`ck workspaces root` approves it after you confirm); an unapproved workspace's file is ignored:
 
 ```jsonc
 {
@@ -142,7 +142,7 @@ The features are the same on macOS, Linux and Windows. Only file locations diffe
 **Spending.** Routing chooses on its own only routes paid for by a subscription. Specifically:
 
 - Subscription quota is used automatically.
-- Credit balances on a subscription account are used automatically only when every usable subscription account for that provider has used up its quota, or is held back by routing's reserve. Turn this off with `/accounts/paid_credits`.
+- Credit balances on a subscription account are used automatically only when every usable subscription account for that provider has used up its quota, or is held back by routing's reserve. If an account that still has quota is only paused for a short time, the run waits for it. A conversation that runs on credits goes back to an account with quota at its next run. Turn credits off with `/accounts/paid_credits`.
 - Pay-per-use billing (an API key or a gateway billed per token) is used only when a caller names the model, or when you allow it: `pin_only: false` or `subscription: true` on the provider or model, `automatic_for` naming the caller on the provider or model, or `providers.<id>.accounts.metered_fallback` set to `true` for that provider. Speech engines and classification requests are exceptions; see the known limits below. Set per-sign-in spending limits on the Spending page.
 - A model that costs nothing is used only when a caller names it, or when you allow it with `pin_only: false` or `automatic_for`, because some free models train on the texts they get. That means a model that needs no login, or one whose published input and output prices are both zero. If a plan covers the login, a zero counts only when the same provider states a price for another model: some plans list every model at zero because the fee includes the usage.
 
@@ -151,9 +151,11 @@ The features are the same on macOS, Linux and Windows. Only file locations diffe
 - `store.db`, the live state: routing decisions with their explanations, which account serves each conversation, usage records (token counts, timings and cost estimates), reports from runners, the latest quota readings, the login metadata described above, and model facts including any scores you set.
 - `history.db`, the history of account limits: refusals and limit evidence for each account, waits, and a log of quota readings kept for three days.
 
+Routing doesn't need `history.db` to work. If the file is missing, damaged, or doesn't belong to `store.db` (after a restore, for example), routing starts an empty one, writes one warning to its log, and keeps the old file next to it as `history.db.set-aside-<time>`. Only the newest such file is kept. You can delete it.
+
 Retention settings decide how long most records stay (see `/retention`). The files aren't encrypted; anyone who can read your user account's files can read them.
 
-**Who can change what.** Your own settings file can change everything. A workspace or project settings file can change only a consumer's runners and service speeds; if it sets anything else, the CortexKit service refuses the whole file for that project. A request can't pick a project for itself: routing uses the project the CortexKit service attaches to the caller. Previewing decisions and clearing recorded login refusals are available only to you, from this computer or your phone. Only the callers listed in `/pin_origin_callers` can mark a model choice as made by you.
+**Who can change what.** Your own settings file can change everything. A workspace or project settings file can change only a consumer's runners and service speeds, and the token limits of providers and models; if it sets anything else, the CortexKit service refuses the whole file for that project. A request can't pick a project for itself: routing uses the project the CortexKit service attaches to the caller. Previewing decisions and clearing recorded login refusals are available only to you, from this computer or your phone. Only the callers listed in `/pin_origin_callers` can mark a model choice as made by you.
 
 **Approvals.** Routing asks for no approvals. It runs nothing and sends nothing to providers; it only answers which model and account to use.
 
@@ -166,7 +168,7 @@ Retention settings decide how long most records stay (see `/retention`). The fil
 
 ## Settings
 
-Change these settings in the desktop app's Settings screen, or in the settings file: `~/.config/cortexkit/striatum.jsonc` on macOS and Linux, `%APPDATA%\cortexkit\striatum.jsonc` on Windows (see [Features](#features)). The file is JSON with comments. A workspace or project can add `.cortexkit/striatum.jsonc` at its root, but only for `/consumers/runners`, `/consumers/service_tier` and `/consumers/service_tiers`. A workspace file counts only when the workspace's folder is approved in Agents and Projects; an unapproved workspace's file is ignored. The CortexKit service merges defaults, your file, the workspace file and the project file, in that order; lists replace each other whole and objects merge key by key.
+Change these settings in the desktop app's Settings screen, or in the settings file: `~/.config/cortexkit/striatum.jsonc` on macOS and Linux, `%APPDATA%\cortexkit\striatum.jsonc` on Windows (see [Features](#features)). The file is JSON with comments. A workspace or project can add `.cortexkit/striatum.jsonc` at its root, but only for `/consumers/runners`, `/consumers/service_tier`, `/consumers/service_tiers` and `/model_limits` without `/model_limits/alfonsos`. A workspace file counts only when the workspace's folder is approved in Agents and Projects; an unapproved workspace's file is ignored. The CortexKit service merges defaults, your file, the workspace file and the project file, in that order; lists replace each other whole and objects merge key by key.
 
 Every setting applies live: routing picks up a saved change without a restart and uses it from the next request. A decision already made keeps the values it was made with.
 
@@ -220,15 +222,15 @@ Allow runs to draw on credits held on a subscription account once every usable s
 
 ### `/accounts/soft_quota_remaining_percent`
 
-Prefer accounts with at least this percentage of quota remaining, from 0 to 100. Default: none.
+Prefer accounts with at least this percentage of quota remaining, from 0 to 100. When no account has that much left, routing uses the one with the most left, before any credits or pay-per-use key. Default: none.
 
 ### `/accounts/strategy`
 
 How routing chooses which of your accounts serves each conversation:
 
 - **Keep conversations on their account** (`sticky`): Keep each conversation on its account, and start new conversations on the account with the most headroom.
-- **Keep conversations, spread new ones** (`hybrid`): Keep each conversation on its account, and start new ones on the account with the fewest runs in progress.
-- **Spread every run** (`round_robin`): Put each run on the account with the fewest runs in progress, without keeping conversations on an account.
+- **Keep conversations, spread new ones** (`hybrid`): Keep each conversation on its account, and start new ones on the account with the fewest runs in progress. Among equals, the one that was used longest ago.
+- **Spread every run** (`round_robin`): Put each run on the account with the fewest runs in progress, without keeping conversations on an account. Among equals, the one that was used longest ago.
 - **Fixed order** (`ordered`): Always try accounts in the order set by `/accounts/order` and `/accounts/ordered`, and never wait for a blocked account.
 
 By default, routing keeps conversations on their account (`sticky`).
@@ -934,9 +936,9 @@ Routing adds no commands to `ck`. Its program, `ck-striatum`, is in CortexKit's 
 
 ### Offline diagnostics
 
-`ck doctor` checks routing's settings file and whether `store.db` or `history.db` was upgraded by a newer routing build; `ck upgrade` installs the newest release in that case. Run `ck-striatum --check-config` to see why a settings file was rejected. `ck doctor --full` also checks both databases for damage; use Backup & Restore in the Alfonso Desktop app to recover a damaged file.
+`ck doctor` checks routing's settings file and whether `store.db` or `history.db` was upgraded by a newer routing build; `ck upgrade` installs the newest release in that case. Run `ck-striatum --check-config` to see why a settings file was rejected. `ck doctor --full` also checks both databases for damage; use Backup & Restore in the Alfonso Desktop app to recover a damaged `store.db`. A finding about `history.db` that says nothing has to be done is only for your information: routing replaces that file by itself.
 
-The version and integrity checks need routing stopped. If either database is in use, `ck doctor` reports which one it skipped. Checks are read-only and offer no automatic fixes. Routing writes logs to stderr, which the CortexKit service captures in `run/logs/striatum.stderr.log`; `ck doctor` reads that file for routing's log lines.
+The version and integrity checks, and the check that both files belong together, need routing stopped. If either database is in use, `ck doctor` reports which one it skipped. Checks are read-only and offer no automatic fixes. Routing writes logs to stderr, which the CortexKit service captures in `run/logs/striatum.stderr.log`; `ck doctor` reads that file for routing's log lines.
 
 ### Live health
 
@@ -952,7 +954,7 @@ The health details also show whether the Model Catalog has been reached, how man
 
 - **Model Catalog:** routing keeps the models it already knows and retries. Until the first catalog has loaded, model pickers get a "not ready, try again" answer.
 - **Credential Vault:** routing keeps the last list of logins it saw, restored from its store after a restart. Before it has any list, account requests get a "try again in 3 seconds" answer.
-- **Usage Limits:** a missing quota reading doesn't count as an exhausted account, so routing keeps serving without quota information. Readings older than 15 minutes stop counting. If `/providers/keep_free_percent` is above 0, workers are refused on accounts with no reading.
+- **Usage Limits:** routing keeps serving without quota information. An account with no quota reading counts as available. A reading stops counting after 20 minutes, or after 30 minutes when Usage Limits itself passed it on as an older value. From then on the account is used only when no other subscription account can take the work, and not while its last reading shows a used-up limit that hasn't reset yet. Credits and pay-per-use keys still come after that. If `/providers/keep_free_percent` is above 0, workers are refused on accounts with no reading that counts.
 - **Spending Tracker:** routing prices subscriptions with `/providers/subscription_multiplier` or `/subscription_multipliers` instead, or with a value of 1 when neither is set.
 
 **Common problems.**
@@ -962,6 +964,6 @@ The health details also show whether the Model Catalog has been reached, how man
 - **A new model is never chosen automatically.** Routing chooses a model automatically only once it has a quality score from the Model Catalog or from `/models/elo`. Models the catalog marks as deprecated are refused.
 - **A model or provider is skipped for a while.** After `/consecutive_terminal_failure_threshold` failed sends in a row, routing avoids the route for ten minutes, doubling up to one hour. A successful run resets the count.
 - **A conversation stays on a nearly full account.** This is intended: routing moves a conversation only when the provider refuses the account for a limit, to keep its prompt cache. Use `/accounts/floors` or `/accounts/soft_quota_remaining_percent` to steer new conversations away from accounts earlier.
-- **A workspace or project settings file has no effect.** Those files may set only `/consumers/runners`, `/consumers/service_tier` and `/consumers/service_tiers`. If one sets anything else, the CortexKit service refuses the whole file for that project; `ck config status` shows the refusal.
+- **A workspace or project settings file has no effect.** Those files may set only `/consumers/runners`, `/consumers/service_tier`, `/consumers/service_tiers` and `/model_limits` without `/model_limits/alfonsos`. If one sets anything else, the CortexKit service refuses the whole file for that project; `ck config status` shows the refusal.
 - **Your settings file is rejected.** Run `ck config status`: the CortexKit service names the setting at fault.
 - **More detail in the logs.** Routing writes warnings and errors to its error output. Set `STRIATUM_LOG` (or `RUST_LOG`) to a level such as `info` or `debug` for more.

@@ -4,6 +4,7 @@ use crate::routing_v1::conformance_tests::Route;
 mod quota_probe_tests;
 mod quota_source_absent_tests;
 mod raw_header_reset_tests;
+mod repeated_header_tests;
 
 const MODEL: &str = "claude-opus-5-5";
 const ACCOUNT_A: &str = "subscription-a";

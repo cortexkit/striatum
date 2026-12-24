@@ -246,17 +246,22 @@ fn damage_table_page(path: &Path, table: &str) {
 }
 
 #[test]
-fn only_full_check_reports_damage_to_either_database() {
+fn full_check_reports_damage_to_either_database() {
     let homes = Homes::with_migrated_store();
     damage_table_page(&homes.database("store.db"), "model_facts");
     damage_table_page(&homes.database("history.db"), "history_binding");
-    assert!(homes.check(Mode::Quick).is_empty());
+    // A start reads the binding as well, so the quick check meets that damage.
+    let findings = homes.check(Mode::Quick);
+    single(&findings, "history.unusable", Severity::Info);
     let findings = homes.check(Mode::Full);
     assert_eq!(findings.len(), 2);
-    for (finding, id) in findings.iter().zip(["store.corrupt", "history.corrupt"]) {
+    for (finding, (id, severity, advice)) in findings.iter().zip([
+        ("store.corrupt", Severity::Error, "Backup & Restore"),
+        ("history.corrupt", Severity::Info, "Nothing has to be done"),
+    ]) {
         assert_eq!(finding.id().as_str(), id);
-        assert_eq!(finding.severity(), Severity::Error);
-        assert!(finding.summary().contains("Backup & Restore"));
+        assert_eq!(finding.severity(), severity);
+        assert!(finding.summary().contains(advice));
         let [evidence] = finding.evidence() else {
             panic!("expected only a code")
         };
@@ -275,4 +280,99 @@ fn clean_and_missing_stores_have_no_findings() {
         assert!(clean.check(mode).is_empty());
         assert!(fresh.check(mode).is_empty());
     }
+}
+
+fn open_store(homes: &Homes) -> Result<(), String> {
+    let path = homes.database("store.db");
+    SqliteRouteStateStore::open(&dev_descriptor(DEFAULT_MODULE_ID, path.to_str().unwrap()))
+        .map(drop)
+        .map_err(|error| error.to_string())
+}
+
+#[test]
+fn a_history_file_that_the_next_start_replaces_needs_no_action() {
+    let cases: [(&str, fn(&Homes)); 3] = [
+        ("missing", |homes| {
+            fs::remove_file(homes.database("history.db")).unwrap();
+        }),
+        ("other_store", |homes| {
+            let other = Homes::with_migrated_store();
+            fs::copy(other.database("history.db"), homes.database("history.db")).unwrap();
+        }),
+        ("not_a_database", |homes| {
+            fs::write(homes.database("history.db"), [0x5a; 8192]).unwrap();
+        }),
+    ];
+    for (code, spoil) in cases {
+        let homes = Homes::with_migrated_store();
+        spoil(&homes);
+        let findings = homes.check(Mode::Quick);
+        let finding = single(&findings, "history.unusable", Severity::Info);
+        assert!(finding.summary().contains("Nothing has to be done"));
+        assert_eq!(
+            finding.evidence(),
+            [
+                Evidence::new(
+                    "path",
+                    path_value(PathCategory::Data, &homes.database("history.db"))
+                )
+                .unwrap(),
+                Evidence::new("code", EvidenceValue::Code(code.into())).unwrap(),
+            ]
+        );
+
+        // The start does what the finding promised.
+        open_store(&homes).unwrap();
+        let findings = homes.check(Mode::Full);
+        if code == "missing" {
+            assert!(findings.is_empty(), "{findings:?}");
+        } else {
+            let finding = single(&findings, "history.set_aside", Severity::Info);
+            assert!(finding.summary().contains("Nothing has to be done"));
+        }
+    }
+}
+
+#[test]
+fn a_store_that_a_start_refuses_is_an_error() {
+    let homes = Homes::with_migrated_store();
+    Connection::open(homes.database("store.db"))
+        .unwrap()
+        .execute_batch("DROP TABLE history_layout")
+        .unwrap();
+    single(&homes.check(Mode::Quick), "store.refused", Severity::Error);
+    assert!(open_store(&homes).is_err());
+}
+
+#[test]
+fn a_history_file_that_a_start_cannot_judge_is_an_error() {
+    let homes = Homes::with_migrated_store();
+    let lost = homes.scratch.join("not mounted");
+    fs::remove_file(homes.database("history.db")).unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&lost, homes.database("history.db")).unwrap();
+    #[cfg(windows)]
+    std::os::windows::fs::symlink_file(&lost, homes.database("history.db")).unwrap();
+    let findings = check(&homes.data, &homes.config, Mode::Quick).unwrap();
+    single(&findings, "history.unreadable", Severity::Error);
+    assert!(open_store(&homes).is_err());
+}
+
+#[test]
+fn a_mark_for_the_next_start_is_reported_while_routing_runs() {
+    let homes = Homes::with_migrated_store();
+    fs::write(homes.database("history.db.check-at-start"), b"").unwrap();
+    fs::write(homes.database("store.db-wal"), b"wal sidecar").unwrap();
+    let ids: Vec<_> = homes
+        .check(Mode::Quick)
+        .iter()
+        .map(|finding| (finding.id().as_str().to_owned(), finding.severity()))
+        .collect();
+    assert_eq!(
+        ids,
+        [
+            ("store.in_use".to_owned(), Severity::Info),
+            ("history.check_due".to_owned(), Severity::Info)
+        ]
+    );
 }

@@ -166,6 +166,8 @@ pub(crate) enum ChangeProblem {
 pub(crate) enum Refusal {
     /// No settings view was applied yet.
     NotReady,
+    /// No settings view was applied, because routing can't use the one it has.
+    SettingsNotUsable(crate::managed_settings::Problem),
     /// The draft was made from other settings than the ones held now.
     SettingsChanged { base: Base },
     InvalidEdits {
@@ -192,6 +194,15 @@ impl From<ChangeProblem> for Refusal {
 impl From<Refusal> for ErrorBody {
     fn from(refusal: Refusal) -> Self {
         let (code, message, detail) = match refusal {
+            Refusal::SettingsNotUsable(problem) => {
+                let mut body = ErrorBody::new("routing_not_ready", problem.refusal());
+                body.detail = Some(serde_json::json!({
+                    "retryable": true,
+                    "retry_after_ms": crate::managed_settings::RETRY_AFTER_S * 1000,
+                    "cause": "settings_not_usable",
+                }));
+                return body;
+            }
             Refusal::NotReady => (
                 "routing_not_ready",
                 "Routing is still waiting for its settings. Try again in a second.",

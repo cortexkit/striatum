@@ -44,7 +44,7 @@ async fn probe_blocked() -> (Arc<Harness>, Route, Route) {
     (harness, owner, runner)
 }
 
-fn select() -> Value {
+pub(super) fn select() -> Value {
     json!({"consumer":"prefrontal.sidekick.map", "requirements":{"iq":45,"eq":0}})
 }
 

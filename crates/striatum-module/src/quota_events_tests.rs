@@ -342,6 +342,42 @@ fn fixture() -> (ScratchDir, LiveQuota) {
     (scratch, live)
 }
 
+/// Usage Limits often comes up just after the event stream does. The full read
+/// that failed until then must not wait for the ten-minute backstop.
+#[tokio::test]
+async fn a_failed_full_read_is_repeated_soon_while_events_are_attached() {
+    let (_scratch, live) = fixture();
+    let start = Instant::now();
+    let mut schedule = SnapshotSchedule::new(start);
+    let mut sequence = SequenceState::default();
+    schedule.set_attached(true, start);
+    let mut source = Source {
+        snapshot: snapshot_body(&body("epoch-z", 1, 10)),
+        ..Default::default()
+    };
+    let mut at = start;
+    let mut waits = Vec::new();
+    for _ in 0..7 {
+        source.snapshot_error = Some("not started yet".into());
+        maintain_inventory(&mut source, &live, &mut schedule, &mut sequence, at).await;
+        waits.push(schedule.next.duration_since(at).as_secs());
+        at = schedule.next;
+    }
+    assert_eq!(waits, [3, 6, 12, 24, 48, 60, 60]);
+    maintain_inventory(&mut source, &live, &mut schedule, &mut sequence, at).await;
+    assert_eq!(source.snapshots, 8);
+    assert_eq!(used(&live), 10.0);
+    assert_eq!(schedule.next.duration_since(at), BACKSTOP_INTERVAL);
+    let later = schedule.next;
+    source.snapshot_error = Some("restarting".into());
+    maintain_inventory(&mut source, &live, &mut schedule, &mut sequence, later).await;
+    assert_eq!(
+        schedule.next.duration_since(later).as_secs(),
+        3,
+        "a success starts the waits over"
+    );
+}
+
 #[tokio::test]
 async fn owed_quota_snapshot_retries_on_idle_ticks_and_regular_snapshots_clear_debt() {
     let (_scratch, live) = fixture();
@@ -2346,18 +2382,18 @@ async fn sequences_are_per_provider_and_optional_account() {
 }
 
 #[tokio::test]
-async fn failed_backstop_does_not_restart_minute_polling_while_attached() {
+async fn a_failed_backstop_is_retried_with_growing_waits_while_attached() {
     let (_scratch, live) = fixture();
     let mut source = Source {
         snapshot: snapshot_body(&body("epoch-z", 1, 10)),
-        snapshot_error: Some("insula unavailable".into()),
         ..Default::default()
     };
     let start = Instant::now();
     let mut schedule = SnapshotSchedule::new(start);
     schedule.set_attached(true, start);
-    poll_if_due(&mut source, &live, &mut schedule, start).await;
-    for seconds in [3, 60, 300, 599] {
+    // One look a second for ten minutes, as the event reader does.
+    for seconds in 0..600 {
+        source.snapshot_error = Some("insula unavailable".into());
         poll_if_due(
             &mut source,
             &live,
@@ -2367,17 +2403,20 @@ async fn failed_backstop_does_not_restart_minute_polling_while_attached() {
         .await;
     }
     assert_eq!(
-        source.snapshots, 1,
-        "backstop failure must not turn into steady polling"
+        source.snapshots, 14,
+        "after 3, 9, 21, 45 and 93 seconds, then once a minute"
     );
-    poll_if_due(
-        &mut source,
-        &live,
-        &mut schedule,
-        start + Duration::from_secs(600),
-    )
-    .await;
-    assert_eq!(source.snapshots, 2);
+    source.snapshot_error = None;
+    for seconds in 600..1_200 {
+        poll_if_due(
+            &mut source,
+            &live,
+            &mut schedule,
+            start + Duration::from_secs(seconds),
+        )
+        .await;
+    }
+    assert_eq!(source.snapshots, 15, "a success ends the polling");
     assert_eq!(used(&live), 10.0);
 }
 

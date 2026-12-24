@@ -15,7 +15,7 @@ use cortexkit_store_types::{Isolation, StorageBackend, StorageDescriptor};
 use rusqlite::{params, Connection, OptionalExtension, Row};
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use striatum_core::canonical_scores::resolve_canonical_scores;
 use striatum_core::model_facts::{
@@ -72,7 +72,9 @@ pub use block_state::{count_recheck_rows, recheck_row_visits};
 mod block_storage;
 mod catalog_efforts;
 mod doctor_probe;
-pub use doctor_probe::{probe_database, DatabaseKind, DatabaseProbe};
+pub use doctor_probe::{
+    history_leftovers, probe_database, probe_pair, DatabaseKind, DatabaseProbe, PairProbe,
+};
 mod engine_measurements;
 mod fence_rechecks;
 #[cfg(any(test, feature = "test-support"))]

@@ -34,6 +34,19 @@ pub struct CreditReading {
     pub prepaid: bool,
 }
 
+/// How busy an account is and when it was last given work.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct AccountRuns {
+    pub in_progress: usize,
+    /// `None` for an account that never had any.
+    pub last_admitted_ms: Option<EpochMs>,
+}
+
+/// How far back an account's work counts when nothing says when its usage was
+/// last measured. API keys never have a reading: with their whole history
+/// counted, a new key would get every new conversation until it caught up.
+pub const RECENT_WORK_MS: EpochMs = 5 * 60 * 60 * 1_000;
+
 /// Facts that vary by admission, rather than operator policy. Unknown facts
 /// are left absent; in particular no report fabricates a credit balance.
 #[derive(Debug, Clone, Default)]
@@ -41,6 +54,16 @@ pub struct AllocationContext {
     pub fork_parent: Option<ForkParent>,
     /// Account-wide route fences exclude cold placement without hiding vault identities.
     pub route_fenced: BTreeSet<String>,
+    /// Accounts that are only paused, after a transient error or a route fence,
+    /// each with the time routing tries it again. One of them comes back by
+    /// itself, so its free quota is waited for before credit is paid. An
+    /// account can be named here after it lost its login for this decision.
+    pub pauses: BTreeMap<String, EpochMs>,
+    /// The conversation has a run in progress. It stays where it is: only its
+    /// next run leaves an account that charges credit.
+    pub mid_run: bool,
+    /// Place this request on a plan or not at all, because paying is refused.
+    pub plans_only: bool,
     /// The retry time of a short observation backoff on the established pin.
     pub pinned_backoff_until_ms: Option<EpochMs>,
     /// A live account view excluded from continuation placement, used only to
@@ -54,6 +77,9 @@ pub struct AllocationContext {
     pub hold_ok: Option<bool>,
     pub parent_account_id: Option<String>,
     pub credits: BTreeMap<String, CreditReading>,
+    /// For the strategies that spread work by runs in progress. Without them,
+    /// the admissions of [`super::types::AllocatorState`] are counted.
+    pub runs: BTreeMap<String, AccountRuns>,
     /// Accounts that work which would otherwise stop may use up to the
     /// provider's own limit: routing's built-in reserves don't count there.
     pub last_percent: BTreeSet<String>,

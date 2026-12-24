@@ -39,6 +39,7 @@ struct State {
     report_attempts: usize,
     report_refusal: Option<String>,
     global_gets: usize,
+    global_refusals: usize,
     describes: usize,
     module_describes: usize,
     consumer_connections: usize,
@@ -157,6 +158,15 @@ impl Daemon {
                                 let get: ConfigGetRequest = serde_json::from_value(value).unwrap();
                                 let Some(project) = get.project_id else {
                                     state.global_gets += 1;
+                                    if state.global_refusals > 0 {
+                                        state.global_refusals -= 1;
+                                        let reply = response(&request, FrameType::Error, crate::ErrorBody::new(
+                                            "config_unavailable", "the settings store could not be read",
+                                        ));
+                                        assert!(session.dispatch(&reply));
+                                        replied_tx.send_modify(|count| *count += 1);
+                                        continue;
+                                    }
                                     let view = state.global.clone().unwrap_or_else(|| active(user.clone(), None));
                                     let reply = response(&request, kind, ConfigGetReply::new(Some(view), None));
                                     assert!(session.dispatch(&reply));
@@ -341,6 +351,11 @@ impl Daemon {
 
     pub(crate) fn global_gets(&self) -> usize {
         self.state.lock().unwrap().global_gets
+    }
+
+    /// Refuse this many requests for global settings, then answer them again.
+    pub(crate) fn refuse_global_gets(&self, count: usize) {
+        self.state.lock().unwrap().global_refusals = count;
     }
 
     pub(crate) fn reports(&self) -> Vec<ConfigAppliedRequest> {

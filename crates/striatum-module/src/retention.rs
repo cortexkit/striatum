@@ -74,6 +74,7 @@ use striatum_core::RouteStateStore;
 use striatum_store::SqliteRouteStateStore;
 
 use crate::config_overrides::read_routing_config_value;
+use crate::repeated_failures::RepeatedFailures;
 
 /// Time between retention passes.
 pub const RETENTION_INTERVAL: Duration = Duration::from_secs(60);
@@ -490,6 +491,7 @@ impl RetentionStop {
 struct PassControl<'a> {
     budget: &'a PassBudget,
     stop: &'a RetentionStop,
+    failures: &'a RepeatedFailures,
 }
 
 /// Run up to `max_batches` batches of one table until a batch comes back
@@ -540,15 +542,19 @@ fn drain_batches(
                     striatum_store::job_timing::rows(removed as u64);
                     deleted += removed;
                     if examined < batch_rows {
+                        control.failures.worked(table);
                         return (deleted, true);
                     }
                 }
                 Err(error) => {
-                    tracing::warn!(table, error = %error, "retention batch failed");
+                    if control.failures.is_new(table, &error) {
+                        tracing::warn!(table, error = %error, "retention batch failed");
+                    }
                     return (deleted, true);
                 }
             }
         }
+        control.failures.worked(table);
         (deleted, false)
     })
 }
@@ -581,6 +587,7 @@ pub fn run_retention_pass(
         budget,
         &mut AffinitySweep::default(),
         &RetentionStop::default(),
+        &RepeatedFailures::default(),
     )
 }
 
@@ -591,8 +598,13 @@ fn run_retention_pass_with_affinity_sweep(
     budget: &PassBudget,
     affinity_sweep: &mut AffinitySweep,
     stop: &RetentionStop,
+    failures: &RepeatedFailures,
 ) -> RetentionPassReport {
-    let control = &PassControl { budget, stop };
+    let control = &PassControl {
+        budget,
+        stop,
+        failures,
+    };
     let rows = budget.batch_rows;
     let per_table = budget.max_batches_per_table;
     let mut report = RetentionPassReport::default();
@@ -667,14 +679,22 @@ fn run_retention_pass_with_affinity_sweep(
                         }
                         Err(error) => {
                             *affinity_sweep = checkpoint;
-                            tracing::warn!(error=%error, "affinity retention command failed");
-                            break;
+                            if failures.is_new("account_affinity", &error) {
+                                tracing::warn!(error=%error, "affinity retention command failed");
+                            }
+                            return;
                         }
                     }
                 }
+                failures.worked("account_affinity");
             }
+            // Nothing was due, so nothing shows whether it would work.
             Ok(None) => {}
-            Err(error) => tracing::warn!(error=%error, "affinity retention planning failed"),
+            Err(error) => {
+                if failures.is_new("account_affinity", &error) {
+                    tracing::warn!(error=%error, "affinity retention planning failed");
+                }
+            }
         }
     });
     let (unneeded_pins, pins_drained) = drain("account_pin", control, per_table, batches, || {
@@ -932,6 +952,7 @@ pub(super) async fn retention_loop(
 ) {
     let mut last_warnings: Vec<String> = Vec::new();
     let mut affinity_sweep = AffinitySweep::default();
+    let failures = RepeatedFailures::default();
     loop {
         // The first pass waits one interval, so it never competes with boot.
         tokio::time::sleep(RETENTION_INTERVAL).await;
@@ -945,6 +966,7 @@ pub(super) async fn retention_loop(
         let pass_store = Arc::clone(&store);
         let mut pass_sweep = std::mem::take(&mut affinity_sweep);
         let pass_stop = stop.clone();
+        let pass_failures = failures.clone();
         let outcome = striatum_store::job_timing::run(
             "retention",
             crate::stage_timing::spawn_job_blocking(move || {
@@ -955,6 +977,7 @@ pub(super) async fn retention_loop(
                     &PassBudget::default(),
                     &mut pass_sweep,
                     &pass_stop,
+                    &pass_failures,
                 );
                 (report, pass_sweep)
             }),
@@ -962,6 +985,7 @@ pub(super) async fn retention_loop(
         .await;
         match outcome {
             Ok((report, next_sweep)) => {
+                failures.worked("retention pass");
                 affinity_sweep = next_sweep;
                 if report.total() > 0 {
                     tracing::info!(
@@ -995,7 +1019,11 @@ pub(super) async fn retention_loop(
                     );
                 }
             }
-            Err(error) => tracing::warn!(error = %error, "routing retention pass panicked"),
+            Err(error) => {
+                if failures.is_new("retention pass", &error) {
+                    tracing::warn!(error = %error, "routing retention pass panicked");
+                }
+            }
         }
     }
 }
@@ -1076,6 +1104,7 @@ mod tests {
                             },
                             &mut AffinitySweep::default(),
                             &pass_stop,
+                            &RepeatedFailures::default(),
                         )
                     })
                     .await
@@ -1477,6 +1506,48 @@ mod tests {
             pause: Duration::ZERO,
             ..PassBudget::default()
         }
+    }
+
+    #[test]
+    fn a_table_that_cannot_be_cleaned_is_logged_once_and_the_others_are_cleaned() {
+        let (dir, path, store) = scratch_store("lasting-failure");
+        let rename = |from: &str, to: &str| {
+            rusqlite::Connection::open(&path)
+                .unwrap()
+                .execute_batch(&format!("ALTER TABLE {from} RENAME TO {to}"))
+                .unwrap();
+        };
+        let failures = RepeatedFailures::default();
+        let (warnings, _guard) = crate::repeated_failures::tests::count_warnings();
+        let pass = || {
+            run_retention_pass_with_affinity_sweep(
+                &store,
+                &RetentionWindows::default(),
+                NOW,
+                &no_pause(),
+                &mut AffinitySweep::default(),
+                &RetentionStop::default(),
+                &failures,
+            )
+        };
+        crate::take_operator_infos();
+        rename("routing_call_count", "away");
+        for _ in 0..3 {
+            pass();
+        }
+        assert_eq!(warnings.load(Ordering::SeqCst), 1);
+        assert!(crate::take_operator_infos().is_empty());
+        rename("away", "routing_call_count");
+        for _ in 0..3 {
+            pass();
+        }
+        assert_eq!(
+            crate::take_operator_infos(),
+            ["[striatum] routing_call_count works again"]
+        );
+        assert_eq!(warnings.load(Ordering::SeqCst), 1);
+        drop(store);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     fn seed_pin_affinity(path: &Path, store: &SqliteRouteStateStore, id: &str, expires_at: i64) {

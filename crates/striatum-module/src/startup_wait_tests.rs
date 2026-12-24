@@ -23,7 +23,7 @@ struct Service {
     replies: mpsc::Receiver<Frame>,
     loaded: Option<oneshot::Sender<()>>,
     started: Option<oneshot::Sender<()>>,
-    start: JoinHandle<Option<Ready<'static, DuplexStream>>>,
+    start: JoinHandle<Result<Option<Ready<'static, DuplexStream>>, ModuleError>>,
     scratch: ScratchDir,
 }
 
@@ -43,7 +43,10 @@ impl Service {
             let health = Arc::new(Mutex::new(crate::CatalogReachHealth::new(60_000)));
             let quota = Arc::new(Mutex::new(crate::QuotaCache::default()));
             let mut wait = StartupWait::new(reader, &writer, None, managed, &health, &quota);
-            wait.until(load, None).await.unwrap()?.unwrap();
+            let Some(loaded) = wait.until(load, None).await? else {
+                return Ok(None);
+            };
+            loaded.unwrap();
             let mut session = managed.then(|| {
                 Session::start(
                     "striatum",
@@ -57,15 +60,15 @@ impl Service {
                 .unwrap()
             });
             if let Some(session) = &mut session {
-                if !wait.until_settings(session).await.unwrap() {
-                    return None;
+                if !wait.until_settings(session).await? {
+                    return Ok(None);
                 }
             }
-            wait.until(background, session.as_ref())
-                .await
-                .unwrap()?
-                .unwrap();
-            Some(wait.finish())
+            let Some(started) = wait.until(background, session.as_ref()).await? else {
+                return Ok(None);
+            };
+            started.unwrap();
+            Ok(Some(wait.finish()))
         });
         Self {
             wire,
@@ -86,7 +89,7 @@ impl Service {
     }
 
     async fn ended(&mut self) -> Option<Ready<'static, DuplexStream>> {
-        within(&mut self.start).await.unwrap()
+        within(&mut self.start).await.unwrap().unwrap()
     }
 
     async fn send(&mut self, ty: FrameType, channel: u16, epoch: u32, corr: u64, body: Value) {
@@ -411,16 +414,41 @@ async fn without_managed_settings_a_review_is_refused_at_once() {
 #[tokio::test(start_paused = true)]
 async fn a_goodbye_or_a_closed_connection_ends_the_wait_without_the_load() {
     for goodbye in [true, false] {
-        let mut service = Service::new(true);
-        service.bind(CHANNEL, 1).await;
-        service.account_for(CHANNEL, 1, 200).await;
-        if goodbye {
-            service.send(FrameType::Goodbye, 0, 0, 0, Value::Null).await;
-        } else {
-            service.wire.shutdown().await.unwrap();
+        for step in ["load", "settings", "background loops"] {
+            let mut service = Service::new(true);
+            service.bind(CHANNEL, 1).await;
+            service.account_for(CHANNEL, 1, 200).await;
+            if step != "load" {
+                service.finish_load();
+                let declare = service.request("config.declare").await;
+                service
+                    .reply(&declare, json!({"op":"config.declare"}))
+                    .await;
+                let get = service.request("config.get").await;
+                if step == "background loops" {
+                    service.approve(&get).await;
+                    while !service.health().await["detail"]
+                        .as_str()
+                        .unwrap()
+                        .contains("loading routing's saved state")
+                    {
+                        tokio::task::yield_now().await;
+                    }
+                }
+            }
+            if goodbye {
+                service.send(FrameType::Goodbye, 0, 0, 0, Value::Null).await;
+                assert!(service.ended().await.is_none(), "{step}");
+            } else {
+                service.wire.shutdown().await.unwrap();
+                let error = within(&mut service.start).await.unwrap().err();
+                let error = error.expect("only a goodbye is a wish to stop").to_string();
+                assert!(error.contains("without a goodbye"), "{step}: {error}");
+            }
+            if step == "load" {
+                assert!(service.loaded.unwrap().is_closed(), "the load is let go");
+            }
         }
-        assert!(service.ended().await.is_none());
-        assert!(service.loaded.unwrap().is_closed(), "the load is let go");
     }
 }
 
