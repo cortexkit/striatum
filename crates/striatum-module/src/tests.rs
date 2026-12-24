@@ -91,21 +91,6 @@ pub(super) fn fact(provider: &str, model: &str) -> ModelFact {
     }
 }
 
-fn install_openai_panel_facts(store: &SqliteRouteStateStore) {
-    for (model, elo, eq, speed) in [
-        ("gpt-5.6-sol", 1838.0, 1610.0, 55.0),
-        ("gpt-5.6-sol-pro", 1838.0, 1610.0, 15.0),
-        ("gpt-5.5", 1690.0, 1596.5, 58.0),
-    ] {
-        let mut openai = fact("openai", model);
-        openai.family = Some("gpt".into());
-        openai.scores = ModelScores { elo, eq, speed };
-        openai.context_window = Some(1_050_000.0);
-        openai.max_output_tokens = Some(128_000);
-        store.upsert_fact(&openai, FactSource::Override).unwrap();
-    }
-}
-
 /// Copy the catalog input used by historical recordings into a current-schema test store.
 pub(super) fn install_archived_catalog_fixture(store: &SqliteRouteStateStore) {
     let archive = Rig::new("archived-catalog-fixture");
@@ -123,11 +108,6 @@ pub(super) fn install_archived_catalog_fixture(store: &SqliteRouteStateStore) {
 
 pub(super) fn usage(v: serde_json::Value) -> ProviderUsage {
     serde_json::from_value(v).expect("provider usage")
-}
-
-fn select_panel_wire_vectors() -> serde_json::Value {
-    serde_json::from_str(include_str!("../fixtures/contracts/select-panel-wire.json"))
-        .expect("select_panel wire vectors")
 }
 
 async fn run_route_wire_request(store: &SharedStore, request: serde_json::Value) -> Frame {
@@ -330,15 +310,6 @@ pub(super) async fn health_report_for_with_credentials(
     .await
     .unwrap();
     serde_json::from_slice(&replies.recv().await.unwrap().body).unwrap()
-}
-
-fn set_config_mtime(path: &Path, seconds: u64) {
-    let file = std::fs::OpenOptions::new().write(true).open(path).unwrap();
-    file.set_times(
-        std::fs::FileTimes::new()
-            .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(seconds)),
-    )
-    .unwrap();
 }
 
 mod operator_tests;

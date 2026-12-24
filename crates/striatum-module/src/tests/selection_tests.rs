@@ -187,31 +187,6 @@ async fn unknown_broca_reach_degrades_health_until_listing_maps_it() {
     assert_eq!(detail, None);
 }
 
-fn decision_explanation(store: &SharedStore, result: &serde_json::Value) -> String {
-    store
-        .get_decision_by_id(result["decisionID"].as_str().unwrap())
-        .unwrap()
-        .expect("the selection is recorded")
-        .explanation_json
-        .unwrap_or_default()
-}
-
-/// The routing file for the paid Anthropic API key: a provider with no
-/// catalog rows, which borrows `anthropic`'s rows through its keys' `serves`
-/// vendor and which `exclude.all` keeps out of automatic choice. Naming one
-/// of its models still admits it.
-fn platform_operator_config(rig: &Rig) -> PathBuf {
-    let path = rig.dir.join("striatum.jsonc");
-    crate::test_config::write(
-        &path,
-        r#"{ "model_routing": {
-                "exclude": { "all": ["anthropic-platform"] }
-            } }"#,
-    )
-    .unwrap();
-    path
-}
-
 /// A vault listing whose rows map `provider_ids` as given. Each row serves
 /// the vendor its id names (`apikey:anthropic:work` serves `anthropic`), as
 /// the vault lists them. `account_id` is the key's workspace, deliberately
