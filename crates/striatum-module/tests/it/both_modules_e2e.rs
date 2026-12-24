@@ -28,11 +28,15 @@ use std::{
 };
 
 use cortexkit_test_support::TestDaemon as Child;
+use subc_protocol::FrameType;
 
 use common::{
-    catalog_list, connect_consumer, route_open, route_quota_status, route_select, unique_temp_dir,
-    wait_for_catalog, MODULE_ID, SETUP_TIMEOUT,
+    catalog_list, connect_consumer, raw_route_frame, route_open, route_quota_status,
+    unique_temp_dir, wait_for_catalog, TestRoute, MODULE_ID, SETUP_TIMEOUT,
 };
+
+mod broca_stand_in;
+mod saved_reset_tests;
 
 const QUOTA_REPO_REL: &str = "../../../insula";
 const QUOTA_MODULE_ID: &str = "insula";
@@ -42,12 +46,35 @@ struct RealDaemon {
     child: Child,
     rig: PathBuf,
     connection_file: PathBuf,
-    _fixtures: crate::real_daemon_e2e::RoutingFixtures,
+    fixtures: Option<crate::real_daemon_e2e::RoutingFixtures>,
+}
+
+impl RealDaemon {
+    /// What a module printed. The service keeps it across the module's restarts.
+    fn log_of(&self, module: &str) -> std::io::Result<String> {
+        let name = format!("{module}.stderr.log");
+        std::fs::read_to_string(self.rig.join("data/cortexkit/run/logs").join(name))
+    }
+
+    fn print_log_of(&self, module: &str) {
+        let log = self
+            .log_of(module)
+            .unwrap_or_else(|error| format!("no log: {error}"));
+        for line in log.lines() {
+            eprintln!("[{module}] {line}");
+        }
+    }
 }
 
 impl Drop for RealDaemon {
     fn drop(&mut self) {
         self.child.stop();
+        // The folder with the logs is gone afterwards.
+        if std::thread::panicking() {
+            self.print_log_of(QUOTA_MODULE_ID);
+            self.print_log_of(MODULE_ID);
+            self.print_log_of(broca_stand_in::MODULE);
+        }
         let _ = std::fs::remove_dir_all(&self.rig);
     }
 }
@@ -83,8 +110,29 @@ fn build_bin(repo: &Path, bin: &str) -> PathBuf {
     cortexkit_test_support::build_sibling_binary(repo, "insula", bin, &["commons", "subconscious"])
 }
 
+/// What a test changes before the service starts.
+struct Setup {
+    /// Environment variables for insula alone.
+    quota_env: serde_json::Value,
+    /// The stand-in Claustrum's credential listing.
+    listing: Vec<serde_json::Value>,
+    /// Gets the folder with the modules' settings files and the data folder,
+    /// after routing's own settings file is written.
+    prepare: fn(config_dir: &Path, data_home: &Path),
+}
+
+impl Default for Setup {
+    fn default() -> Self {
+        Self {
+            quota_env: serde_json::json!({}),
+            listing: crate::real_daemon_e2e::api_key_listing(),
+            prepare: |_, _| (),
+        }
+    }
+}
+
 /// Stand up a real subc-core daemon supervising BOTH modules from one subc.jsonc.
-async fn start_both_modules_daemon() -> RealDaemon {
+async fn start_both_modules_daemon(setup: Setup) -> RealDaemon {
     let subc_core = cortexkit_test_support::SubcDaemonBinary::build(&["commons"]);
     let quota_module = build_bin(&sibling(QUOTA_REPO_REL), "ck-insula");
     let routing_module =
@@ -107,8 +155,9 @@ async fn start_both_modules_daemon() -> RealDaemon {
         "version": 1,
         "storage": { "backend": "sqlite", "data_home": data_home },
         "modules": {
-            QUOTA_MODULE_ID: { "program": quota_module, "args": [], "env": {} },
-            MODULE_ID: { "program": routing_module, "args": [], "env": {} }
+            QUOTA_MODULE_ID: { "program": quota_module, "args": [], "env": setup.quota_env },
+            MODULE_ID: { "program": routing_module, "args": [], "env": {} },
+            broca_stand_in::MODULE: broca_stand_in::settings()
         }
     });
     std::fs::write(
@@ -117,6 +166,7 @@ async fn start_both_modules_daemon() -> RealDaemon {
     )
     .unwrap();
     crate::real_daemon_e2e::write_operator_routing_config(&routing_module, &config_dir);
+    (setup.prepare)(&config_dir, &data_home);
 
     let child = subc_core
         .command(&rig)
@@ -128,6 +178,12 @@ async fn start_both_modules_daemon() -> RealDaemon {
         .expect("spawn real subc-core daemon");
 
     let connection_file = runtime_dir.join("subc-connection.json");
+    let mut daemon = RealDaemon {
+        child,
+        rig,
+        connection_file: connection_file.clone(),
+        fixtures: None,
+    };
     let deadline = tokio::time::Instant::now() + SETUP_TIMEOUT;
     while !connection_file.exists() {
         assert!(
@@ -138,12 +194,34 @@ async fn start_both_modules_daemon() -> RealDaemon {
     }
     // Routing selects only after its first billing-plane load, which needs the
     // Claustrum credential listing and the Fusiform catalog every production daemon runs.
-    let fixtures = crate::real_daemon_e2e::start_routing_fixtures(&connection_file).await;
-    RealDaemon {
-        child,
-        rig,
-        connection_file,
-        _fixtures: fixtures,
+    daemon.fixtures = Some(
+        crate::real_daemon_e2e::start_routing_fixtures_listing(&connection_file, setup.listing)
+            .await,
+    );
+    daemon
+}
+
+/// Send a selection as soon as routing has read what the runner serves. Until
+/// then no model has a runner, and the refusal says so.
+async fn select_with_runner(
+    consumer: &mut tokio::net::TcpStream,
+    route: TestRoute,
+    corr: u64,
+    params: serde_json::Value,
+) -> (FrameType, serde_json::Value) {
+    let request = serde_json::json!({ "method": "route.select", "params": params });
+    let deadline = tokio::time::Instant::now() + SETUP_TIMEOUT;
+    loop {
+        let frame = raw_route_frame(consumer, route, corr, request.clone()).await;
+        let reply: serde_json::Value = serde_json::from_slice(&frame.body).unwrap();
+        if reply["detail"]["reason"] != "missing_capability" {
+            return (frame.header.ty, reply);
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "routing never read the runner's list: {reply}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
     }
 }
 
@@ -156,7 +234,7 @@ async fn start_both_modules_daemon() -> RealDaemon {
 #[tokio::test]
 #[ignore = "builds subc-core + insula in sibling repos and binds loopback ports"]
 async fn routing_consumes_quota_module_to_module_while_serving() {
-    let daemon = start_both_modules_daemon().await;
+    let daemon = start_both_modules_daemon(Setup::default()).await;
     let mut consumer = connect_consumer(&daemon.connection_file).await;
 
     // Both modules land in the catalog (each is a routable management_surface).
@@ -214,15 +292,17 @@ async fn routing_consumes_quota_module_to_module_while_serving() {
         "xai/grok-4.3",
         "ollama-cloud/minimax-m2.5",
     ];
-    let params = serde_json::json!({
-        "targetAgent": "mason",
-        "requirements": { "iq": 80, "eq": 20 },
-        "availableModels": available,
-    });
-    let response = route_select(&mut consumer, route_channel, 2, params).await;
-    let model_id = response["result"]["selected"]["model"]["modelID"]
+    let select = |iq: u32, eq: u32| {
+        serde_json::json!({
+            "consumer": "mason",
+            "requirements": { "iq": iq, "eq": eq },
+            "available_routes": available,
+        })
+    };
+    let (_, response) = select_with_runner(&mut consumer, route_channel, 2, select(80, 20)).await;
+    let model_id = response["result"]["route"]["model"]
         .as_str()
-        .expect("a selection");
+        .unwrap_or_else(|| panic!("no selection: {response}"));
     eprintln!("[both-modules] route.select (quota live in background) -> {model_id}");
     assert!(
         !model_id.is_empty(),
@@ -233,16 +313,9 @@ async fn routing_consumes_quota_module_to_module_while_serving() {
     // deadlock the serve path, a selection here would hang (the test would time out
     // on read). Completing them proves (c) no-deadlock by observation.
     for i in 0..5 {
-        let p = serde_json::json!({
-            "targetAgent": "mason",
-            "requirements": { "iq": 60, "eq": 10 },
-            "availableModels": available,
-        });
-        let r = route_select(&mut consumer, route_channel, 10 + i, p).await;
+        let (_, r) = select_with_runner(&mut consumer, route_channel, 10 + i, select(60, 10)).await;
         assert!(
-            r["result"]["selected"]["model"]["modelID"]
-                .as_str()
-                .is_some(),
+            r["result"]["route"]["model"].as_str().is_some(),
             "selection {i} must not hang"
         );
     }

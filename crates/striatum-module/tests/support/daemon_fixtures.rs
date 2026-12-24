@@ -36,7 +36,16 @@ impl Drop for RoutingFixtures {
 /// `connection_file`. Routing reads them on its next credential and catalog
 /// refresh; a rig restarts routing afterwards so the first reads find them.
 pub async fn serve_routing_fixtures(connection_file: &std::path::Path) -> RoutingFixtures {
-    let (credentials, credential_service) = serve_credential_metadata(connection_file).await;
+    serve_routing_fixtures_listing(connection_file, api_key_listing()).await
+}
+
+/// The same with these rows in the stand-in Claustrum's credential listing.
+pub async fn serve_routing_fixtures_listing(
+    connection_file: &std::path::Path,
+    listing: Vec<serde_json::Value>,
+) -> RoutingFixtures {
+    let (credentials, credential_service) =
+        serve_credential_metadata(connection_file, listing).await;
     let (catalog, catalog_service) = serve_fusiform_catalog(connection_file).await;
     RoutingFixtures {
         _credentials: credentials,
@@ -146,6 +155,15 @@ impl FusiformCatalog {
                 assert_eq!(recorded["request"], *request);
                 serde_json::json!({"result":recorded["response"]})
             }
+            // Grades for local media models, which this catalog doesn't serve.
+            "quality.grades" => {
+                let recorded: serde_json::Value = serde_json::from_str(include_str!(
+                    "../../fixtures/quality-grades-prefix-v1-c478bb11/local-empty.json"
+                ))
+                .unwrap();
+                assert_eq!(recorded["request"], *request);
+                serde_json::json!({"result":recorded["response"]})
+            }
             other => panic!("unexpected Fusiform fixture tool: {other}"),
         }
     }
@@ -162,15 +180,20 @@ impl ModuleHandler for FusiformCatalog {
 async fn serve_fusiform_catalog(
     connection_file: &std::path::Path,
 ) -> (ModuleHandle, tokio::task::JoinHandle<()>) {
-    let tools = ["catalog.get", "catalog.status", "plan.prices"]
-        .into_iter()
-        .map(|name| Tool {
-            name: name.into(),
-            description: None,
-            execution_mode: ExecutionMode::Pure,
-            schema: serde_json::json!({"type":"object"}),
-        })
-        .collect();
+    let tools = [
+        "catalog.get",
+        "catalog.status",
+        "plan.prices",
+        "quality.grades",
+    ]
+    .into_iter()
+    .map(|name| Tool {
+        name: name.into(),
+        description: None,
+        execution_mode: ExecutionMode::Pure,
+        schema: serde_json::json!({"type":"object"}),
+    })
+    .collect();
     let manifest = ModuleManifest::builder("fusiform", "0.0.0")
         .trust_tier(Some(TrustTier::FirstParty))
         .protocol_ver(subc_protocol::PROTOCOL_VERSION)
@@ -194,7 +217,27 @@ async fn serve_fusiform_catalog(
     )
 }
 
-struct CredentialMetadata;
+/// One API key for every provider the stand-in catalog serves.
+pub fn api_key_listing() -> Vec<serde_json::Value> {
+    FIXTURE_PROVIDERS
+        .iter()
+        .map(|provider| {
+            serde_json::json!({
+                "id":format!("apikey:{provider}:routing-health-fixture"),
+                // Claustrum's row shape for an API key (see
+                // fixtures/claustrum-list-scoped.json): type and
+                // auth_method are both "apikey".
+                "categories":["llm-provider"], "type":"apikey", "auth_method":"apikey",
+                "serves":[provider], "provider_ids":[provider], "state":"active",
+                "record_version":1, "operations":["get"],
+            })
+        })
+        .collect()
+}
+
+struct CredentialMetadata {
+    listing: Vec<serde_json::Value>,
+}
 
 #[async_trait]
 impl ModuleHandler for CredentialMetadata {
@@ -214,25 +257,11 @@ impl ModuleHandler for CredentialMetadata {
             };
         }
         assert_eq!(request["params"], serde_json::json!({}));
-        let credentials: Vec<_> = FIXTURE_PROVIDERS
-            .iter()
-            .map(|provider| {
-                serde_json::json!({
-                    "id":format!("apikey:{provider}:routing-health-fixture"),
-                    // Claustrum's row shape for an API key (see
-                    // fixtures/claustrum-list-scoped.json): type and
-                    // auth_method are both "apikey".
-                    "categories":["llm-provider"], "type":"apikey", "auth_method":"apikey",
-                    "serves":[provider], "provider_ids":[provider], "state":"active",
-                    "record_version":1, "operations":["get"],
-                })
-            })
-            .collect();
         HandlerOutcome::Response(
             serde_json::to_vec(&serde_json::json!({
                 "result": {
                     "view": "routing-health-fixture-v1",
-                    "credentials": credentials
+                    "credentials": self.listing
                 }
             }))
             .unwrap(),
@@ -242,6 +271,7 @@ impl ModuleHandler for CredentialMetadata {
 
 async fn serve_credential_metadata(
     connection_file: &std::path::Path,
+    listing: Vec<serde_json::Value>,
 ) -> (ModuleHandle, tokio::task::JoinHandle<()>) {
     let manifest = ModuleManifest::builder("claustrum", "0.0.0")
         .trust_tier(Some(TrustTier::FirstParty))
@@ -258,10 +288,13 @@ async fn serve_credential_metadata(
             identity_scope: Vec::new(),
         }])
         .build();
-    let (handle, serving) =
-        subc_client_rs::serve_with_handle(connection_file, manifest, CredentialMetadata)
-            .await
-            .expect("register fixture credential metadata service");
+    let (handle, serving) = subc_client_rs::serve_with_handle(
+        connection_file,
+        manifest,
+        CredentialMetadata { listing },
+    )
+    .await
+    .expect("register fixture credential metadata service");
     let service = tokio::spawn(async move {
         serving.await.expect("serve fixture credential metadata");
     });

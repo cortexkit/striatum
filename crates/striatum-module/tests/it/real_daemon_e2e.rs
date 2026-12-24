@@ -42,7 +42,10 @@ struct RealDaemon {
 mod daemon_fixtures;
 
 use daemon_fixtures::FusiformCatalog;
-pub(crate) use daemon_fixtures::{write_operator_routing_config, RoutingFixtures};
+pub(crate) use daemon_fixtures::{
+    api_key_listing, routing_health_reached_fixtures, write_operator_routing_config,
+    RoutingFixtures,
+};
 
 #[test]
 fn fusiform_fixture_serves_pinned_first_page_and_terminal_continuation() {
@@ -176,9 +179,17 @@ async fn start_real_daemon() -> RealDaemon {
 /// its first credential and catalog reads find them, and wait until routing reports both
 /// reached.
 pub(crate) async fn start_routing_fixtures(connection_file: &std::path::Path) -> RoutingFixtures {
+    start_routing_fixtures_listing(connection_file, api_key_listing()).await
+}
+
+/// The same with these rows in the stand-in Claustrum's credential listing.
+pub(crate) async fn start_routing_fixtures_listing(
+    connection_file: &std::path::Path,
+    listing: Vec<serde_json::Value>,
+) -> RoutingFixtures {
     // Routing health requires a scoped credential listing for Broca reachability
     // (the health handler in src/main.rs). Supply metadata, never secret material.
-    let fixtures = daemon_fixtures::serve_routing_fixtures(connection_file).await;
+    let fixtures = daemon_fixtures::serve_routing_fixtures_listing(connection_file, listing).await;
     let mut consumer = connect_consumer(connection_file).await;
     wait_for_catalog(&mut consumer, "claustrum", SETUP_TIMEOUT).await;
     wait_for_catalog(&mut consumer, "fusiform", SETUP_TIMEOUT).await;
