@@ -583,7 +583,6 @@ async fn a_panel_task_answers_with_the_seats_of_what_if() {
 async fn requests_it_cannot_answer_name_the_field() {
     let (harness, _) = configured().await;
     harness.edit_config(|config| {
-        config["consumers"]["broca.classifier"] = json!({"owner": "broca"});
         config["consumers"]["head"] = json!({"owner": "prefrontal"});
     });
     super::consumers::replace_catalog(&json!([{
@@ -601,8 +600,6 @@ async fn requests_it_cannot_answer_name_the_field() {
         (ask(json!({"task": "head"})), "task"),
         (ask(json!({"task": "nobody"})), "task"),
         (ask(json!({"task": "example-studio.paint"})), "task"),
-        (ask(json!({"task": "broca.classifier"})), "task"),
-        (ask(json!({"task": "broca.classifier.tone"})), "task"),
         (ask(json!({"task": null})), "task"),
         (ask(json!({"class": "audit"})), "class"),
         (ask(json!({"iq": 101})), "iq"),
@@ -623,7 +620,6 @@ async fn requests_it_cannot_answer_name_the_field() {
     for (task, why) in [
         ("head", "a chat"),
         ("example-studio.paint", "language model"),
-        ("broca.classifier", "classifier"),
     ] {
         let reply = page.refused(&ask(json!({ "task": task }))).await;
         assert!(reply["message"].as_str().unwrap().contains(why), "{reply}");

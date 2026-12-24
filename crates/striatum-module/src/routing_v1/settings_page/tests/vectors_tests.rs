@@ -3,6 +3,9 @@
 use super::super::super::conformance_tests::{
     note_settings, with_recorded_digests, without_recorded_defaults,
 };
+use super::decision_task_tests::{
+    classify, decision_computer, old_decision, CLASSIFY, MAIL, QUICK,
+};
 use super::draft_effects_tests::*;
 use super::paid_choice_tests::{
     answer, computer, declare_tasks, job, save, ATLAS, NOVA, PAID_ONE, PAID_TWO,
@@ -207,6 +210,36 @@ async fn new_computer_samples() -> BTreeMap<String, Value> {
     let page = sample(&mut cases, name, &person, OP, json!({}), None).await;
     assert_eq!(page["catalog"]["state"], "not_loaded");
     cases
+}
+
+/// A computer whose module for classification asked for jobs of three
+/// difficulties. One more is from before their difficulty was recorded.
+async fn classification_samples() -> [(&'static str, BTreeMap<String, Value>); 2] {
+    let (mut pages, mut simulations) = (BTreeMap::new(), BTreeMap::new());
+    let (harness, person, module) = decision_computer().await;
+    let path = harness.config_path_for_test();
+    let text = std::fs::read_to_string(&path).unwrap();
+    hold_sample(&path, 30, &text, None);
+    old_decision(&harness, "old", MAIL);
+    for (iq, questions) in [(10, 1), (10, 4), (55, 2), (90, 1)] {
+        let requirements = json!({"iq": iq, "eq": 20, "questions": questions});
+        classify(&harness, &module, MAIL, requirements).await;
+    }
+    let name = "classification-jobs";
+    let page = sample(&mut pages, name, &person, OP, json!({}), None).await;
+    assert_eq!(task(&page, MAIL)["jobs"]["total"], 4);
+    assert_eq!(task(&page, MAIL)["demand"].as_array().unwrap().len(), 3);
+    assert_eq!(task(&page, CLASSIFY)["mix"], json!([]));
+
+    let simulate = "route.settings_simulate";
+    let job = |iq| json!({"base": page["base"], "edits": [], "task": MAIL, "iq": iq, "eq": 20});
+    let name = "classification-job";
+    sample(&mut simulations, name, &person, simulate, job(55), None).await;
+    let mut without = job(10);
+    without["out_of_quota"] = json!([QUICK.split_once('/').unwrap().0]);
+    let name = "classification-without-one-plan";
+    sample(&mut simulations, name, &person, simulate, without, None).await;
+    [("page.json", pages), ("simulate.json", simulations)]
 }
 
 /// What the settings schema says about `paid_keys`.
@@ -489,6 +522,7 @@ async fn settings_page_frames_match_the_desktop_samples() {
         "route-settings-page-v1.4",
         [("page.json", new_computer_samples().await)],
     );
+    record_set("route-settings-page-v1.5", classification_samples().await);
 }
 
 fn record_set<const N: usize>(set: &str, files: [(&str, BTreeMap<String, Value>); N]) {

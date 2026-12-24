@@ -66,7 +66,41 @@ fn largest_user() -> RequestFixture {
     fixture
 }
 
+/// Models for the classification tasks, each with a grade of its own, so that
+/// the tried order changes as often as it can.
+const DECISION_MODELS: usize = 12;
+
+fn decision_model(at: usize) -> (String, String) {
+    (format!("cpu-provider-{}", at % 4), format!("decide-{at}"))
+}
+
+fn install_decision_models(harness: &Harness) {
+    let mut served = Vec::new();
+    for at in 0..DECISION_MODELS {
+        let (provider, model) = decision_model(at);
+        let mut fact = crate::tests::fact(&provider, &model);
+        fact.model_type = Some("decision".into());
+        harness
+            .store()
+            .upsert_fact(&fact, striatum_core::FactSource::Override)
+            .unwrap();
+        served.push(json!({
+            "model": format!("{provider}/{model}"), "max_questions": 8, "max_items": 1,
+            "egress_host": "example.test",
+            "price": {"input_per_mtok_usd": 0.1, "output_per_mtok_usd": 0},
+        }));
+    }
+    let owner = owned()["owner"].as_str().unwrap().to_owned();
+    harness
+        .credentials()
+        .lock()
+        .unwrap()
+        .classifier_models
+        .insert(owner, serde_json::from_value(json!(served)).unwrap());
+}
+
 fn furnish(harness: &Harness, providers: usize, served: usize, others: usize) {
+    install_decision_models(harness);
     install_catalog_snapshot_for_timing(harness);
     let mut consumers = vec![
         "prefrontal.athena".to_owned(),
@@ -76,6 +110,7 @@ fn furnish(harness: &Harness, providers: usize, served: usize, others: usize) {
         "prefrontal.wake".into(),
         "broca.classifier".into(),
     ];
+    consumers.extend((0..4).map(|at| format!("broca.classifier.task-{at}")));
     consumers.extend((0..others).map(|at| format!("example-module-{}.task-{at}", at % 5)));
     harness.edit_config(|config| {
         for consumer in &consumers {
@@ -100,7 +135,8 @@ fn furnish(harness: &Harness, providers: usize, served: usize, others: usize) {
             )?;
             for at in 0..20_000_i64 {
                 let consumer = &consumers[at as usize % consumers.len()];
-                let demand = json!({"iq": (at * 7) % 101, "eq": (at % 5) * 20}).to_string();
+                let demand = json!({"iq": (at * 7) % 101, "eq": (at % 5) * 20, "questions": null})
+                    .to_string();
                 insert.execute(rusqlite::params![
                     format!("timing-{at}"),
                     consumer,
@@ -115,7 +151,7 @@ fn furnish(harness: &Harness, providers: usize, served: usize, others: usize) {
 
 fn install_catalog_snapshot_for_timing(harness: &Harness) {
     let facts = harness.store().get_facts().unwrap();
-    let models: serde_json::Map<_, _> = facts
+    let mut models: serde_json::Map<_, _> = facts
         .iter()
         .map(|fact| {
             (
@@ -124,7 +160,16 @@ fn install_catalog_snapshot_for_timing(harness: &Harness) {
             )
         })
         .collect();
-    let bytes = json!({"catalog_version": 1040, "resolved_at_ms": 5, "models": models});
+    for at in 0..DECISION_MODELS {
+        let (provider, model) = decision_model(at);
+        let row = &mut models[&format!("{provider}/{model}")];
+        row["model.kind"] = json!("decision");
+        row["quality.grade.decision"] = json!(20 + at * 7);
+        row["rate.input"] = json!({"state": "priced", "currency": "USD", "exponent": 9,
+            "units": (at + 1) * 50_000_000});
+    }
+    let bytes = json!({"catalog_version": 1040, "resolved_at_ms": 5, "models": models,
+        "quality_scores": {"graded_by": "operator", "graded_at_ms": 1}});
     harness.credentials().lock().unwrap().catalog_snapshot = Some(
         crate::fusiform_catalog::decode_catalog_get(serde_json::to_vec(&bytes).unwrap()).unwrap(),
     );
@@ -197,6 +242,14 @@ async fn settings_page_cpu() {
             .count(),
         saved["models"][0]["tasks"].as_object().unwrap().len(),
     );
+    // Without picks the classification tasks would cost next to nothing.
+    println!(
+        "settings_page_cpu classification ranges={}",
+        task(&saved, "broca.classifier.task-0")["ranges"]
+            .as_array()
+            .unwrap()
+            .len()
+    );
     for panel in saved["tasks"]
         .as_array()
         .unwrap()
@@ -216,14 +269,18 @@ async fn settings_page_cpu() {
     let job = json!({"base": base, "edits": [], "task": "prefrontal.mason", "iq": 70, "eq": 20});
     let panel = json!({"base": base, "edits": [], "task": "prefrontal.athena",
         "class": "audit", "iq": 70, "eq": 20});
+    let decision = json!({"base": base, "edits": [], "task": "broca.classifier.task-0",
+        "iq": 70, "eq": 20});
     let simulate = "route.settings_simulate";
     for (label, op, params) in [
         ("as saved", OP, json!({})),
         ("draft", OP, click),
         ("simulated job", simulate, job),
         ("simulated panel", simulate, panel),
+        ("simulated classification", simulate, decision),
     ] {
         let mut body = Vec::new();
+        let wall = Instant::now();
         let start = cpu_us();
         for _ in 0..samples {
             let (ty, reply) = route.call_raw(op, &params).await;
@@ -236,8 +293,9 @@ async fn settings_page_cpu() {
             body = reply.to_vec();
         }
         println!(
-            "settings_page_cpu {label}: {:.1} ms bytes={} sha256={:x}",
+            "settings_page_cpu {label}: {:.1} ms wall={:.1} ms bytes={} sha256={:x}",
             (cpu_us() - start) as f64 / samples as f64 / 1000.0,
+            wall.elapsed().as_secs_f64() * 1000.0 / samples as f64,
             body.len(),
             sha2::Sha256::digest(&body),
         );

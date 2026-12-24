@@ -19,6 +19,7 @@ const PAID: &str = "example-provider";
 const PLAN: &str = "example-subscription";
 
 mod account_states_tests;
+mod decision_task_tests;
 mod draft_effects_tests;
 mod live_page_tests;
 mod paid_choice_tests;
@@ -897,13 +898,21 @@ async fn tasks_come_from_the_declarations_by_module_with_children_inside() {
     assert_eq!(athena["choice"]["value"], "panel");
     assert_eq!(athena["children"][0]["id"], "prefrontal.athena.synthesizer");
     assert!(athena["children"][0]["jobs"].is_object());
-    // Chats, panels and decisions have no jobs to replay.
-    for quiet in [head, athena, task(&page, "broca.classifier")] {
+    // Chats and panels have no jobs to replay.
+    for quiet in [head, athena] {
         for member in ["jobs", "mix", "refused", "demand"] {
             assert_eq!(quiet[member], Value::Null, "{member} of {}", quiet["id"]);
         }
         assert_eq!(quiet["ranges"], json!([]), "{}", quiet["id"]);
     }
+    // Nothing here serves a decision model, so no difficulty has one.
+    let decisions = task(&page, "broca.classifier");
+    assert_eq!(decisions["jobs"]["total"], 0);
+    assert_eq!(decisions["mix"], json!([]));
+    assert_eq!(decisions["demand"], json!([]));
+    assert!(by_difficulty(&decisions["ranges"])
+        .iter()
+        .all(Value::is_null));
 }
 
 #[tokio::test]

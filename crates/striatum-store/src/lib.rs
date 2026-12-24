@@ -41,6 +41,8 @@ mod account_reconcile;
 mod account_selection;
 mod call_counts;
 pub use call_counts::{RoutingCallCount, RoutingCallCounts};
+mod classification_demand;
+pub use classification_demand::{is_classification, mark_asked_difficulty};
 mod decision_detail;
 pub use decision_detail::{
     compact_quota_signal_json, compact_score_json, decision_id_hash, in_full_detail_sample,

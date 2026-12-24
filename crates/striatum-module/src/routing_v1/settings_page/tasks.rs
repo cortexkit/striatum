@@ -21,9 +21,8 @@ pub(super) enum Kind {
     Chat,
     /// Its models fill panels.
     Panel,
-    /// It answers with a decision model. The ledger doesn't keep the difficulty
-    /// of these requests, and only their own module can ask for a pick, so the
-    /// page shows neither counts nor picks.
+    /// It answers with a small decision model. The page shows its picks like
+    /// those of other work, but nothing that compares chat scores.
     Decision,
     Work,
 }
@@ -42,6 +41,12 @@ pub(super) struct Task {
 impl Task {
     pub fn is_work(&self) -> bool {
         self.kind == Kind::Work
+    }
+
+    /// Whether routing picks one model for each request, so that the page can
+    /// replay the recorded ones.
+    fn replays(&self) -> bool {
+        matches!(self.kind, Kind::Work | Kind::Decision)
     }
 }
 
@@ -135,7 +140,7 @@ pub(super) async fn evaluate(
         .iter()
         .map(|task| {
             let demands = jobs
-                .filter(|_| task.is_work())
+                .filter(|_| task.replays())
                 .map(|jobs| jobs.of(task, &shown.tasks));
             Answer {
                 typical_eq: demands
@@ -152,11 +157,11 @@ pub(super) async fn evaluate(
         let mut parts = Vec::new();
         for (at, task) in shown.tasks.iter().enumerate() {
             let points = match task.kind {
-                Kind::Work => points(&answers[at]),
+                Kind::Work | Kind::Decision => points(&answers[at]),
                 // Without a demand the preview still says how difficult a job each
                 // model is good enough for, which the cells of a panel task show.
                 Kind::Panel => Vec::new(),
-                Kind::Chat | Kind::Decision => continue,
+                Kind::Chat => continue,
             };
             let notice_eq = (task.is_work()
                 && !answers[at].demands.as_ref().is_some_and(Vec::is_empty))
@@ -611,7 +616,7 @@ fn branch(
 
 fn row(task: &Task, answer: &Answer, shown: &Shown, view: &View<'_>) -> Row {
     let total = |demands: &[Demand]| demands.iter().map(|demand| demand.requests).sum();
-    let picks = answer.preview.as_ref().filter(|_| task.is_work());
+    let picks = answer.preview.as_ref().filter(|_| task.replays());
     let replay = answer
         .demands
         .as_deref()
