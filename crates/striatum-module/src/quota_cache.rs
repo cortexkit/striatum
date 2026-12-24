@@ -267,7 +267,58 @@ pub(super) fn merge_quota_windows(
 #[derive(Default)]
 pub(super) struct QuotaRefreshWarnings {
     reported_value_sets: BTreeSet<BTreeSet<String>>,
-    providers_walled_with_funds: BTreeSet<String>,
+    providers_with_left_balances: BTreeSet<String>,
+}
+
+/// What a provider's accounts still hold when the balances that come with a
+/// grant or a plan are empty.
+#[derive(Default)]
+struct LeftBalances {
+    /// The kinds of balance that are used up.
+    used_up: BTreeSet<String>,
+    /// Bought credit. The setting `purchased_credit_for` decides about it: a
+    /// list or an empty list closes it to everybody else, and without an entry
+    /// it is ordinary pay-per-use money.
+    bought: BTreeSet<String>,
+    /// Balances that routing doesn't spend whatever the settings say: of an
+    /// unknown kind, or closed by the provider.
+    unusable: BTreeSet<String>,
+}
+
+impl LeftBalances {
+    fn extend(&mut self, other: Self) {
+        self.used_up.extend(other.used_up);
+        self.bought.extend(other.bought);
+        self.unusable.extend(other.unusable);
+    }
+}
+
+impl std::fmt::Display for LeftBalances {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let list = |items: &BTreeSet<String>, separator| {
+            items.iter().cloned().collect::<Vec<_>>().join(separator)
+        };
+        let mut parts = Vec::new();
+        if !self.used_up.is_empty() {
+            parts.push(format!(
+                "the {} balance is used up",
+                list(&self.used_up, " and ")
+            ));
+        }
+        if !self.bought.is_empty() {
+            parts.push(format!(
+                "{} of bought credit is left, and the setting purchased_credit_for says who may spend it",
+                list(&self.bought, " and ")
+            ));
+        }
+        if !self.unusable.is_empty() {
+            parts.push(format!(
+                "routing can't spend the remaining {}",
+                list(&self.unusable, " and ")
+            ));
+        }
+        f.write_str(&parts.join("; "))
+    }
 }
 
 impl QuotaRefreshWarnings {
@@ -285,63 +336,62 @@ impl QuotaRefreshWarnings {
             ));
         }
 
-        let mut wall_details_by_provider = BTreeMap::<String, BTreeSet<String>>::new();
-        // A positive balance in non-spendable pools cannot prevent a wall when
-        // every spend-authorized pool is empty. Name that policy when the
-        // provider enters this state so the visible balance is not mistaken for
-        // a quota bug; re-arm the warning only after the state clears.
+        let mut left_by_provider = BTreeMap::<String, LeftBalances>::new();
+        // A visible balance beside an empty one looks like a quota bug. Say what
+        // the balance is when the provider enters this state, and again only
+        // after the state clears and returns.
         for entry in fresh {
-            if entry.spend.is_empty() {
-                continue;
-            }
-            let all_spendable_empty = entry
+            let (included, others): (Vec<_>, Vec<_>) = entry
                 .spend
                 .iter()
-                .filter(|pool| pool.has_supported_funding())
-                .all(|pool| pool.is_known_empty());
-            if !all_spendable_empty {
+                .partition(|pool| pool.has_supported_funding());
+            if !included.iter().all(|pool| pool.is_known_empty()) {
                 continue;
             }
-            let withheld: BTreeSet<String> = entry
-                .spend
-                .iter()
-                .filter(|pool| !pool.has_supported_funding())
-                .filter_map(|pool| {
-                    pool.remaining
-                        .as_ref()
-                        .filter(|remaining| !remaining.is_non_positive())
-                        .map(|remaining| format!("{} ({})", remaining.render(), pool.funding))
-                })
-                .collect();
-            if !withheld.is_empty() {
-                wall_details_by_provider
-                    .entry(entry.provider.clone())
-                    .or_default()
-                    .extend(withheld);
+            let mut left = LeftBalances::default();
+            for pool in others {
+                let Some(remaining) = pool
+                    .remaining
+                    .as_ref()
+                    .filter(|remaining| !remaining.is_non_positive())
+                else {
+                    continue;
+                };
+                if pool.holds_open_purchased_credit() {
+                    left.bought.insert(remaining.render());
+                } else {
+                    left.unusable
+                        .insert(format!("{} ({})", remaining.render(), pool.funding));
+                }
             }
+            if left.bought.is_empty() && left.unusable.is_empty() {
+                continue;
+            }
+            left.used_up
+                .extend(included.iter().map(|pool| pool.funding.clone()));
+            left_by_provider
+                .entry(entry.provider.clone())
+                .or_default()
+                .extend(left);
         }
 
-        let currently_walled: BTreeSet<String> = wall_details_by_provider.keys().cloned().collect();
-        for provider in currently_walled.difference(&self.providers_walled_with_funds) {
-            let withheld = wall_details_by_provider
-                .get(provider)
-                .expect("active provider has a withheld-balance description");
-            warnings.push(format!(
-                "[striatum] provider {provider} walled on empty spendable pools while non-spendable pools hold {} - policy, not a quota bug (only granted/subscription funding may spend)",
-                withheld.iter().cloned().collect::<Vec<_>>().join(", ")
-            ));
+        for (provider, left) in &left_by_provider {
+            if !self.providers_with_left_balances.contains(provider) {
+                warnings.push(format!("[striatum] provider {provider}: {left}"));
+            }
         }
         // A refresh can name only some providers (bus deliveries carry one at a
-        // time), and an entry without spend pools says nothing about walls.
+        // time), and an entry without spend pools says nothing about balances.
         // Only providers with reported pools change state; the rest keep theirs.
         let refreshed: BTreeSet<&str> = fresh
             .iter()
             .filter(|entry| !entry.spend.is_empty())
             .map(|entry| entry.provider.as_str())
             .collect();
-        self.providers_walled_with_funds
+        self.providers_with_left_balances
             .retain(|provider| !refreshed.contains(provider.as_str()));
-        self.providers_walled_with_funds.extend(currently_walled);
+        self.providers_with_left_balances
+            .extend(left_by_provider.into_keys());
         warnings
     }
 }
@@ -426,9 +476,9 @@ pub(super) fn apply_quota_refresh(
     observed_at_ms: u64,
 ) {
     // The quota producer can add funding labels over time. Unrecognized labels are
-    // logged once per distinct set; a provider wall caused by empty spendable
-    // balances and positive non-spendable balances is logged when it begins, then
-    // again only if it clears and returns.
+    // logged once per distinct set. A provider whose granted balance is empty
+    // while another one is left is logged when that begins, then again only if it
+    // clears and returns.
     log_quota_refresh_warnings(&fresh);
     // A restored snapshot only bridges the gap between boot and the first poll.
     // That poll starts from an empty cache, exactly as it did before snapshots

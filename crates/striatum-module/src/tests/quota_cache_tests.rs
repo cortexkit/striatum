@@ -95,10 +95,10 @@ fn walled_with_funds_warning_logs_once_until_the_shape_clears() {
     assert_eq!(emitted.len(), 2);
     assert!(emitted
         .iter()
-        .any(|line| line.contains("provider deepseek walled")));
+        .any(|line| line.contains("provider deepseek: the granted balance is used up")));
     assert!(emitted
         .iter()
-        .any(|line| line.contains("provider openai walled")));
+        .any(|line| line.contains("provider openai: the granted balance is used up")));
 
     log_quota_refresh_warnings_with(&both_walls, &mut warnings, |warning| {
         emitted.push(warning.to_string())
@@ -119,7 +119,7 @@ fn walled_with_funds_warning_logs_once_until_the_shape_clears() {
         emitted.push(warning.to_string())
     });
     assert_eq!(emitted.len(), 3, "the returned DeepSeek wall warns again");
-    assert!(emitted[2].contains("provider deepseek walled"));
+    assert!(emitted[2].contains("provider deepseek: the granted balance is used up"));
 
     let openai_cleared = [deepseek_wall, openai_clear];
     log_quota_refresh_warnings_with(&openai_cleared, &mut warnings, |warning| {
@@ -130,7 +130,7 @@ fn walled_with_funds_warning_logs_once_until_the_shape_clears() {
         emitted.push(warning.to_string())
     });
     assert_eq!(emitted.len(), 4, "the returned OpenAI wall warns again");
-    assert!(emitted[3].contains("provider openai walled"));
+    assert!(emitted[3].contains("provider openai: the granted balance is used up"));
 }
 
 // Bus deliveries carry one provider at a time. A refresh that doesn't mention a
@@ -165,7 +165,45 @@ fn walled_with_funds_warning_survives_refreshes_that_omit_the_provider() {
         });
     }
     assert_eq!(emitted.len(), 1, "{emitted:?}");
-    assert!(emitted[0].contains("provider deepseek walled"));
+    assert!(emitted[0].contains("provider deepseek: the granted balance is used up"));
+}
+
+/// The sentence has to hold with and without an entry in `purchased_credit_for`,
+/// so it names the setting and doesn't claim that credit is closed.
+#[test]
+fn a_left_balance_is_named_with_what_decides_about_it() {
+    let pool = |funding: &str, minor: i64| {
+        json!({"id": funding, "label": funding, "funding": funding,
+            "remaining": {"minor": minor, "exponent": 2, "unit": "USD"}, "basis": "reported"})
+    };
+    let mut closed = pool("purchased", 163);
+    closed["spendable"] = json!(false);
+    let bought = "1.63 USD of bought credit is left, and the setting purchased_credit_for says who may spend it";
+    for (pools, expected) in [
+        (
+            vec![pool("granted", 0), pool("purchased", 163)],
+            format!("the granted balance is used up; {bought}"),
+        ),
+        (vec![pool("purchased", 163)], bought.to_owned()),
+        (
+            vec![pool("subscription", 0), pool("unknown", 200)],
+            "the subscription balance is used up; routing can't spend the remaining 2.00 USD (unknown)"
+                .to_owned(),
+        ),
+        (
+            vec![pool("granted", 0), closed],
+            "the granted balance is used up; routing can't spend the remaining 1.63 USD (purchased)"
+                .to_owned(),
+        ),
+    ] {
+        let mut emitted = Vec::new();
+        log_quota_refresh_warnings_with(
+            &[usage(json!({"provider": "deepseek", "spend": pools}))],
+            &mut QuotaRefreshWarnings::default(),
+            |warning| emitted.push(warning.to_string()),
+        );
+        assert_eq!(emitted, [format!("[striatum] provider deepseek: {expected}")]);
+    }
 }
 
 /// The quota poll loop writes healthy usage entries to the reading log.
