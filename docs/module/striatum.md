@@ -917,7 +917,12 @@ If a computer sets any part of one of these settings locally, its own value wins
 
 ## Commands
 
-Routing adds no commands to `ck`. Its program, `ck-striatum`, is in CortexKit's program folder rather than on your `PATH`, and has these one-off modes for checking it by hand:
+Two commands work on the running module. Both are for you alone, so run them from your own shell:
+
+- `ck striatum fences clear <credential-id>` lifts routing's blocks on one login at once, for example right after you topped up its balance. `ck striatum fences clear --model <provider/model>` does the same for one model: it also undoes a report that the model is retired, which otherwise has no time limit.
+- `ck striatum what-if <consumer>` shows which models routing would choose, without starting anything.
+
+Routing's program, `ck-striatum`, is in CortexKit's program folder rather than on your `PATH`, and has these one-off modes for checking it by hand:
 
 - `ck-striatum --check-config` checks your routing settings file without starting routing, and prints the file's path and a short summary.
 - `ck-striatum --print-config-schema` prints the settings schema as JSON.
@@ -955,6 +960,7 @@ The health details also show whether the Model Catalog has been reached, how man
 - **A free model is never chosen.** Models that cost nothing are used only when named, because some of them train on the texts they get. Allow one in the same way.
 - **A new model is never chosen automatically.** Routing chooses a model automatically only once it has a quality score from the Model Catalog or from `/models/elo`. Models the catalog marks as deprecated are refused.
 - **A model or provider is skipped for a while.** After `/consecutive_terminal_failure_threshold` failed sends in a row, routing avoids the route for ten minutes, doubling up to one hour. A successful run resets the count.
+- **A model isn't chosen because it was reported as retired, but it still works.** Routing stops using a model when a provider answers that it's gone. If that was wrong, run `ck striatum fences clear --model <provider/model>`.
 - **A conversation stays on a nearly full account.** This is intended: routing moves a conversation only when the provider refuses the account for a limit, to keep its prompt cache. Use `/accounts/floors` or `/accounts/soft_quota_remaining_percent` to steer new conversations away from accounts earlier.
 - **A workspace or project settings file has no effect.** Those files may set only `/consumers/runners`, `/consumers/service_tier` and `/consumers/service_tiers`. If one sets anything else, the CortexKit service refuses the whole file for that project; `ck config status` shows the refusal.
 - **Your settings file is rejected.** Run `ck config status`: the CortexKit service names the setting at fault.

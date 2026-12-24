@@ -9,18 +9,21 @@ use subc_protocol::{BindIdentity, RouteTarget};
 
 use crate::{
     operator_commands::StartupMode, startup_settings::module_id_from_env, ModuleError,
-    ROUTE_CLEAR_CREDENTIAL_FENCES_OP, ROUTE_WHAT_IF_OP,
+    ROUTE_CLEAR_COOLDOWN_OP, ROUTE_CLEAR_CREDENTIAL_FENCES_OP, ROUTE_WHAT_IF_OP,
 };
 
 const FENCES_USAGE: &str = "Usage: ck-striatum fences <command>\n\
-    \nCommands:\n  clear: lift the fences on a credential.\n\
+    \nCommands:\n  clear: lift the fences on a credential or a model.\n\
     \nUse ck-striatum fences clear --help for options.\n";
 
 const CLEAR_USAGE: &str = "Usage: ck-striatum fences clear <credential-id> [options]\n\
+    \x20      ck-striatum fences clear --model <provider/model> [options]\n\
     \nOptions:\n\
-    \x20 --module <id>  Target module (default: SUBC_MODULE_ID or striatum).\n\
-    \x20 --json         Print the result object as JSON.\n\
-    \x20 -h, --help     Print this help and exit.\n";
+    \x20 --model <provider/model>  Let routing choose this model again: lift its pauses and\n\
+    \x20                           a runner's report that it is retired.\n\
+    \x20 --module <id>             Target module (default: SUBC_MODULE_ID or striatum).\n\
+    \x20 --json                    Print the result object as JSON.\n\
+    \x20 -h, --help                Print this help and exit.\n";
 
 const WHAT_IF_USAGE: &str = "Usage: ck-striatum what-if <consumer> [options]\n\
     \nOptions:\n\
@@ -45,6 +48,7 @@ pub(super) struct Command {
 #[derive(Debug, PartialEq, Eq)]
 enum Request {
     ClearFences(String),
+    ClearModel(String),
     WhatIf(Map<String, Value>),
 }
 
@@ -116,6 +120,7 @@ fn parse_leaf(
     let mut iqs = Vec::new();
     let mut eq = None;
     let mut runner = None;
+    let mut model = None;
     let mut advanced = None;
     while let Some(arg) = args.next() {
         let flag = arg
@@ -130,6 +135,7 @@ fn parse_leaf(
         match flag {
             "--json" => json = true,
             "--module" => module = Some(value()?.to_owned()),
+            "--model" if operation == Operation::ClearFences => model = Some(value()?),
             "--iq" if operation == Operation::WhatIf => iqs.push(number(usage, flag, value()?)?),
             "--eq" if operation == Operation::WhatIf => eq = Some(number(usage, flag, value()?)?),
             "--runner" if operation == Operation::WhatIf => runner = Some(value()?),
@@ -152,9 +158,18 @@ fn parse_leaf(
     }
 
     let request = match operation {
-        Operation::ClearFences => {
-            Request::ClearFences(required(usage, positional, "<credential-id>")?.to_owned())
-        }
+        Operation::ClearFences => match (positional, model) {
+            (Some(_), Some(_)) => {
+                return Err(usage_error(
+                    usage,
+                    "give either <credential-id> or --model, not both",
+                ))
+            }
+            (None, Some(model)) => Request::ClearModel(model.to_owned()),
+            (credential, None) => {
+                Request::ClearFences(required(usage, credential, "<credential-id>")?.to_owned())
+            }
+        },
         Operation::WhatIf => {
             let consumer = required(usage, positional, "<consumer>")?;
             let mut params = advanced.unwrap_or_default();
@@ -273,6 +288,7 @@ impl Command {
                 ROUTE_CLEAR_CREDENTIAL_FENCES_OP,
                 json!({"credentialId": credential}),
             ),
+            Request::ClearModel(model) => (ROUTE_CLEAR_COOLDOWN_OP, json!({"routeKey": model})),
             Request::WhatIf(params) => (ROUTE_WHAT_IF_OP, json!(params)),
         };
         serde_json::to_vec(&json!({"method": method, "params": params})).map_err(ModuleError::Json)
@@ -291,6 +307,7 @@ impl Command {
         }
         match &self.request {
             Request::ClearFences(_) => render_lifted_fences(result),
+            Request::ClearModel(_) => render_cleared_model(result),
             Request::WhatIf(params) if params.contains_key("kind") => render_media(result),
             Request::WhatIf(_) => render_sweep(result),
         }
@@ -335,6 +352,19 @@ fn render_lifted_fences(result: &Value) -> Result<String, ModuleError> {
         .map(|fence| format!("lifted: {} {}", fence.provider_id, reply.credential_id))
         .collect::<Vec<_>>()
         .join("\n"))
+}
+
+/// The reply doesn't say whether anything was blocked, only that nothing is
+/// now.
+fn render_cleared_model(result: &Value) -> Result<String, ModuleError> {
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Cleared {
+        route_key: String,
+    }
+
+    let reply = Cleared::deserialize(result).map_err(ModuleError::Json)?;
+    Ok(format!("cleared: {}", reply.route_key))
 }
 
 #[derive(Deserialize)]

@@ -217,7 +217,7 @@ pub(crate) fn report(evidence: &Evidence, now_ms: i64, window_ms: i64) -> Value 
             last_seen_ms: report.observed_at_ms,
             summary: clip(&format!("{} reported that {} is retired: {}{status}", report.provider, report.model, report.provider_code), MAX_SUMMARY_CHARS),
             samples: vec![json!(report)],
-            hint: format!("Verify the retirement with the provider and mark {route} deprecated or absent in the model catalog; if the report is wrong, clear the route's fences."),
+            hint: format!("Verify the retirement with the provider and mark {route} deprecated or absent in the model catalog; if the report is wrong, run `ck striatum fences clear --model {route}`."),
         }
     }));
     findings.extend(refusal_rate(evidence));

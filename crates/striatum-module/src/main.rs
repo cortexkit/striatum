@@ -254,7 +254,7 @@ fn main() -> std::process::ExitCode {
     let mut args = std::env::args_os().skip(1);
     match args.next().as_deref().and_then(std::ffi::OsStr::to_str) {
         Some("--ck-domain") => {
-            println!("AI Model Routing: lift a key's block and preview model picks");
+            println!("AI Model Routing: lift a block on a key or a model and preview model picks");
             return std::process::ExitCode::SUCCESS;
         }
         Some("doctor") => return doctor::run(&args.collect::<Vec<_>>()),

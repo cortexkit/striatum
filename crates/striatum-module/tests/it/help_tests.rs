@@ -80,7 +80,7 @@ fn operator_subcommand_help_prints_scoped_usage() {
         (
             &["fences", "clear", "--help"][..],
             "ck-striatum fences clear <credential-id>",
-            &["--json", "--module"][..],
+            &["--model", "--json", "--module"][..],
         ),
         (
             &["what-if", "--help"][..],
@@ -127,6 +127,11 @@ fn operator_subcommand_errors_name_the_problem_and_show_usage() {
         (
             &["fences", "clear"][..],
             "missing required <credential-id>",
+            "Usage: ck-striatum fences clear",
+        ),
+        (
+            &["fences", "clear", "apikey:test", "--model", "p/m"][..],
+            "give either <credential-id> or --model, not both",
             "Usage: ck-striatum fences clear",
         ),
         (
