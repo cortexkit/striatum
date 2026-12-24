@@ -167,8 +167,7 @@ impl Producer {
             self.path.clone(),
             harness.store().clone(),
             harness.catalog_health.clone(),
-            config.clone(),
-            crate::winner_ladder::LadderSources::live(&config, &config),
+            config,
             harness.credentials(),
             wake,
         )))

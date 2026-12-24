@@ -170,7 +170,6 @@ fn catalog_lineage_replaces_stale_rules_on_variants_and_clears_on_absence() {
         &snapshot,
         Some(&config_path),
         None,
-        None,
         "lineage test",
     )
     .unwrap();
@@ -202,7 +201,6 @@ fn catalog_lineage_replaces_stale_rules_on_variants_and_clears_on_absence() {
         &store,
         &snapshot,
         Some(&config_path),
-        None,
         None,
         "lineage withdrawal",
     )

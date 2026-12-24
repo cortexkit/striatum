@@ -63,16 +63,16 @@ async fn local_grades_refresh_with_catalog_changes_and_keep_last_good_on_failure
     let health = Arc::new(Mutex::new(CatalogReachHealth::new(1000)));
     let credentials = Arc::new(Mutex::new(crate::broca_credentials::BrocaCredentials::default()));
     let mut wire = LocalGradeWire { credentials: credentials.clone(), version: 1, reads: 0, next: Some(Ok(local_grades(59.0))) };
-    bootstrap_cycle(&mut wire, &store, &health, None, None).await.unwrap();
+    bootstrap_cycle(&mut wire, &store, &health, None,).await.unwrap();
     let first = credentials.lock().unwrap().catalog_snapshot.clone().unwrap();
     assert_eq!(first.local_media_grade("transcribe", "apple/phone-transcriber"), Some(59.0));
     assert_eq!(first.local_media_grade("synthesize", "apple/phone-transcriber"), None);
     assert_eq!(wire.reads, 1);
-    poll_cycle(&mut wire, &store, &health, None, None).await.unwrap();
+    poll_cycle(&mut wire, &store, &health, None,).await.unwrap();
     assert_eq!(wire.reads, 1, "an unchanged status poll is not a catalog refresh");
     wire.version = 2;
     wire.next = Some(Ok(local_grades(63.0)));
-    poll_cycle(&mut wire, &store, &health, None, None).await.unwrap();
+    poll_cycle(&mut wire, &store, &health, None,).await.unwrap();
     let changed = credentials.lock().unwrap().catalog_snapshot.clone().unwrap();
     assert_eq!(changed.cursor.catalog_version, 2);
     assert_eq!(changed.local_media_grade("transcribe", "apple/phone-transcriber"), Some(63.0));
@@ -81,7 +81,7 @@ async fn local_grades_refresh_with_catalog_changes_and_keep_last_good_on_failure
     for reason in [error("network timeout"), FusiformCatalogError::Refused { code: "unknown_tool".into(), message: "quality.grades".into() }] {
         wire.version += 1;
         wire.next = Some(Err(reason));
-        poll_cycle(&mut wire, &store, &health, None, None).await.unwrap();
+        poll_cycle(&mut wire, &store, &health, None,).await.unwrap();
         let latest = credentials.lock().unwrap().catalog_snapshot.clone().unwrap();
         assert_eq!(latest.cursor.catalog_version, wire.version);
         assert_eq!(latest.local_media_grade("transcribe", "apple/phone-transcriber"), Some(63.0));
@@ -89,7 +89,7 @@ async fn local_grades_refresh_with_catalog_changes_and_keep_last_good_on_failure
     assert_eq!(wire.reads, 4);
     wire.version += 1;
     wire.next = Some(Ok(Default::default()));
-    poll_cycle(&mut wire, &store, &health, None, None).await.unwrap();
+    poll_cycle(&mut wire, &store, &health, None,).await.unwrap();
     assert_eq!(credentials.lock().unwrap().catalog_snapshot.as_ref().unwrap().local_media_grade("transcribe", "apple/phone-transcriber"), None);
     assert_eq!(wire.reads, 5);
 }
@@ -101,18 +101,18 @@ async fn older_fusiform_unknown_prefix_clears_local_grades_without_retrying() {
     let health = Arc::new(Mutex::new(CatalogReachHealth::new(1000)));
     let credentials = Arc::new(Mutex::new(crate::broca_credentials::BrocaCredentials::default()));
     let mut wire = LocalGradeWire { credentials: credentials.clone(), version: 1, reads: 0, next: Some(Ok(local_grades(59.0))) };
-    bootstrap_cycle(&mut wire, &store, &health, None, None).await.unwrap();
+    bootstrap_cycle(&mut wire, &store, &health, None,).await.unwrap();
     wire.version = 2;
     wire.next = Some(Ok(media_grades::LocalGrades::unsupported_prefix()));
-    poll_cycle(&mut wire, &store, &health, None, None).await.unwrap();
+    poll_cycle(&mut wire, &store, &health, None,).await.unwrap();
     assert_eq!(credentials.lock().unwrap().catalog_snapshot.as_ref().unwrap().local_media_grade("transcribe", "apple/phone-transcriber"), None);
     assert_eq!(wire.reads, 2);
     wire.next = None;
-    bootstrap_cycle(&mut wire, &store, &health, None, None).await.unwrap();
+    bootstrap_cycle(&mut wire, &store, &health, None,).await.unwrap();
     assert_eq!(wire.reads, 2);
     wire.version = 3;
     wire.next = Some(Ok(local_grades(59.0)));
-    poll_cycle(&mut wire, &store, &health, None, None).await.unwrap();
+    poll_cycle(&mut wire, &store, &health, None,).await.unwrap();
     assert_eq!(wire.reads, 3);
     assert_eq!(credentials.lock().unwrap().catalog_snapshot.as_ref().unwrap().local_media_grade("transcribe", "apple/phone-transcriber"), Some(59.0));
 }

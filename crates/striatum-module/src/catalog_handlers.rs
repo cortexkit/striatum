@@ -197,7 +197,6 @@ pub(super) async fn handle_model_upsert(
     frame: Frame,
     writer: &mpsc::Sender<Frame>,
     store: &SharedStore,
-    ladder_sources: &winner_ladder::LadderSources,
     broca_credentials: &SharedBrocaCredentials,
 ) -> Result<(), ModuleError> {
     let (ver, channel, epoch, corr) = (
@@ -227,7 +226,6 @@ pub(super) async fn handle_model_upsert(
                 (ver, channel, epoch, corr),
                 writer,
                 store,
-                ladder_sources,
             )
             .await;
         }
@@ -360,8 +358,6 @@ pub(super) async fn handle_model_upsert(
             .await;
         }
     };
-    // A placement can make this route the winner at some demand tier (or unseat
-    // one), so compare the winner ladder after the write and announce a move.
     if let Err(error) =
         crate::account_writer::upsert_fact(store.as_ref(), &fact, FactSource::Override)
     {
@@ -376,11 +372,6 @@ pub(super) async fn handle_model_upsert(
         )
         .await;
     }
-    winner_ladder::announce(
-        store.as_ref(),
-        ladder_sources,
-        &format!("route.model_upsert {route_key}"),
-    );
     let mut fact_fields = Vec::new();
     if params.context_window.is_some() {
         fact_fields.push(CatalogFactField::ContextWindow);
@@ -439,7 +430,6 @@ async fn handle_canonical_model_upsert(
     (ver, channel, epoch, corr): (u8, u16, u32, u64),
     writer: &mpsc::Sender<Frame>,
     store: &SharedStore,
-    ladder_sources: &winner_ladder::LadderSources,
 ) -> Result<(), ModuleError> {
     let invalid = |message: String| async move {
         send_route_error(
@@ -533,11 +523,6 @@ async fn handle_canonical_model_upsert(
             return store_error(format!("model_upsert write: {error}")).await;
         }
     }
-    winner_ladder::announce(
-        store.as_ref(),
-        ladder_sources,
-        &format!("route.model_upsert canonical {canonical_id}"),
-    );
     let result = json!({
         "canonicalID": canonical_id,
         "variant": params.variant,

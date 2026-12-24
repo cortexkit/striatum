@@ -77,7 +77,7 @@ async fn a_returning_background_loop_ends_serving_with_its_name() {
 async fn frames_and_eof_are_served_while_background_loops_run() {
     let (mut subc, mut module) = tokio::io::duplex(1024);
     let mut loops = BackgroundLoops::default();
-    loops.spawn("winner ladder watch", std::future::pending());
+    loops.spawn("catalog refresh", std::future::pending());
     let ping = Frame::build(FrameType::Ping, control_flags(), 0, 0, 7, Vec::new()).unwrap();
     write_frame(&mut subc, &ping).await.unwrap();
 

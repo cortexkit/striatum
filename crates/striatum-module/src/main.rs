@@ -108,7 +108,6 @@ mod tier_settings;
 mod usage_facts;
 mod variant_policy;
 mod vault;
-mod winner_ladder;
 mod work_model_pin;
 
 use std::{
@@ -167,11 +166,6 @@ use striatum_core::{
     AvailabilitySubstrate, CatalogFactField, DecisionInput, ExclusionPolicy, ExclusionSpecs,
     ModelFact, ModelRequirements, ModelRoute, ModelRoutingPolicyInput, PanelSelection,
     RouteOutcome, RouteStateStore, RouteWallClass, SelectPanelInput, SelectedPanel,
-};
-#[cfg(test)]
-use striatum_core::{
-    resolve_launch_requirements, routing_config::DEFAULT_ROUTING_CONFIG,
-    RequestedModelRequirements, SelectModelRouteInput,
 };
 use striatum_store::{DecisionListFilter, SqliteRouteStateStore};
 use subc_client_rs::config::{CONFIG_GATE_CAPABILITY, CONFIG_REVIEW_OP};

@@ -30,8 +30,7 @@ pub const BACKUP_EXCLUDABLE_TABLES: &[(&str, &str)] = &[
     ),
     (
         "route_winner_baseline",
-        "winner-ladder notice baseline; a missing baseline is saved silently, suppressing \
-         at most one change notice",
+        "left by a removed notice about model changes; nothing reads or writes it",
     ),
     (
         "fusiform_catalog_cursor",

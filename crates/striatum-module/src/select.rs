@@ -932,9 +932,7 @@ pub(super) async fn handle_legacy_request(
         return handle_model_facts(frame, writer, store, operator_config_path).await;
     }
     if envelope.method == ROUTE_MODEL_UPSERT_OP {
-        let ladder_sources =
-            winner_ladder::LadderSources::live(routing_config_path, operator_config_path);
-        return handle_model_upsert(frame, writer, store, &ladder_sources, broca_credentials).await;
+        return handle_model_upsert(frame, writer, store, broca_credentials).await;
     }
     if envelope.method == ROUTE_LIST_UNSCORED_OP {
         return handle_list_unscored(frame, writer, store).await;
@@ -1432,22 +1430,6 @@ async fn handle_select_panel(
                 }
             }
         }
-    }
-    // Broca legs have no route.select of their own, so their availability is
-    // recorded here for the winner ladder. Host-list panels are not recorded:
-    // the host's ladder follows route.select, whose list is already fenced by
-    // the operator's exclusions, and alternating two differently fenced lists
-    // would read as an availability change on every other request.
-    if availability_substrate != AvailabilitySubstrate::Host {
-        winner_ladder::observed_selections().record(
-            winner_ladder::LadderKey::new(
-                winner_ladder::SUBSTRATE_BROCA,
-                winner_ladder::CALLER_CLASS_PANEL,
-            ),
-            mapped_availability.models.iter().cloned(),
-            subscription_keys.iter().cloned(),
-            prepared.snapshot.clone(),
-        );
     }
     let class = params.panel_spec.class;
     let groups = live_config.exclude_groups();

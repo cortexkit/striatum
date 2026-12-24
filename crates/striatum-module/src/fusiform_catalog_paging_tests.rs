@@ -152,7 +152,7 @@ async fn paged_three_pages_apply_together_with_retired_models_and_auth_policies(
     ));
     client.credentials = Some(Arc::clone(&credentials));
     let health = Arc::new(Mutex::new(CatalogReachHealth::new(100)));
-    bootstrap_cycle(&mut client, &store, &health, None, None)
+    bootstrap_cycle(&mut client, &store, &health, None,)
         .await
         .unwrap();
     paged_finish(peer, 4).await;
@@ -315,7 +315,7 @@ async fn paged_restart_limit_preserves_the_previous_store_and_cached_snapshot() 
     let (mut client, peer) = paged_wire(script).await;
     client.credentials = Some(Arc::clone(&credentials));
     let health = Arc::new(Mutex::new(CatalogReachHealth::new(100)));
-    let reason = bootstrap_cycle(&mut client, &store, &health, None, None)
+    let reason = bootstrap_cycle(&mut client, &store, &health, None,)
         .await
         .unwrap_err();
     assert!(

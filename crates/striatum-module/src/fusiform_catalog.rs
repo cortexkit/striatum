@@ -32,10 +32,7 @@ use striatum_core::time_windows::{active_multiplier, decode_time_windows, TimeWi
 use striatum_core::{BillingPlane, BillingRate, RouteStateStore as _};
 use striatum_store::{FusiformCatalogCursor, FusiformFactUpdate, SqliteRouteStateStore};
 
-use crate::{
-    shared::Shared,
-    winner_ladder::{self, LadderSources},
-};
+use crate::shared::Shared;
 
 #[cfg(test)]
 pub(crate) mod allocation_tests;
@@ -1565,14 +1562,11 @@ struct CycleOutcome {
     get_calls: usize,
 }
 
-/// Apply one fetched catalog snapshot. A
-/// catalog apply can add, withdraw, or re-price a route, so when `ladder` is
-/// given the winner ladder is compared around it and a move is announced.
+/// Apply one fetched catalog snapshot.
 pub(crate) fn apply_catalog_snapshot(
     store: &SqliteRouteStateStore,
     snapshot: &Arc<CatalogSnapshot>,
     config_path: Option<&Path>,
-    ladder: Option<&LadderSources>,
     credentials: Option<&crate::broca_credentials::SharedBrocaCredentials>,
     context: &str,
 ) -> Result<Option<Arc<striatum_store::CatalogFactsSnapshot>>, FusiformCatalogError> {
@@ -1599,13 +1593,6 @@ pub(crate) fn apply_catalog_snapshot(
     } else {
         None
     };
-    if let Some(sources) = ladder {
-        winner_ladder::announce(
-            store,
-            sources,
-            &format!("Fusiform catalog apply ({context})"),
-        );
-    }
     Ok(catalog)
 }
 
@@ -1811,9 +1798,8 @@ pub(crate) async fn ingest_before_upsert(
     Ok(())
 }
 
-/// Run one cycle's store work (catalog apply, family rules, ladder comparison,
-/// pruning) on the thread for heavy jobs, so the SQLite writes and the ladder
-/// computation never hold an async worker.
+/// Run one cycle's store work (catalog apply, family rules, pruning) on the
+/// thread for heavy jobs, so the SQLite writes never hold an async worker.
 async fn on_blocking_thread<T: Send + 'static>(
     work: impl FnOnce() -> Result<T, FusiformCatalogError> + Send + 'static,
 ) -> Result<T, FusiformCatalogError> {
@@ -1840,13 +1826,11 @@ async fn apply_and_report(
     health: &SharedCatalogHealth,
     snapshot: Arc<CatalogSnapshot>,
     config_path: Option<&Path>,
-    ladder: Option<&LadderSources>,
     credentials: Option<crate::broca_credentials::SharedBrocaCredentials>,
     context: &'static str,
 ) -> Result<(), FusiformCatalogError> {
     let (store, health) = (Arc::clone(store), Arc::clone(health));
     let config_path = config_path.map(Path::to_path_buf);
-    let ladder = ladder.cloned();
     striatum_store::job_timing::run(
         "catalog_apply",
         on_blocking_thread(move || {
@@ -1854,7 +1838,6 @@ async fn apply_and_report(
                 &store,
                 &snapshot,
                 config_path.as_deref(),
-                ladder.as_ref(),
                 credentials.as_ref(),
                 context,
             )?;
@@ -1889,7 +1872,6 @@ async fn bootstrap_cycle<C: CatalogWire>(
     store: &Arc<SqliteRouteStateStore>,
     health: &SharedCatalogHealth,
     config_path: Option<&Path>,
-    ladder: Option<&LadderSources>,
 ) -> Result<CycleOutcome, FusiformCatalogError> {
     let snapshot = media_grades::refresh_snapshot(client).await?;
     striatum_store::job_timing::run(
@@ -1902,7 +1884,6 @@ async fn bootstrap_cycle<C: CatalogWire>(
         health,
         snapshot,
         config_path,
-        ladder,
         client.credentials(),
         "catalog.get",
     )
@@ -1919,7 +1900,6 @@ async fn poll_cycle<C: CatalogWire>(
     store: &Arc<SqliteRouteStateStore>,
     health: &SharedCatalogHealth,
     config_path: Option<&Path>,
-    ladder: Option<&LadderSources>,
 ) -> Result<CycleOutcome, FusiformCatalogError> {
     let status = client.catalog_status().await?;
     if let Ok(mut health) = health.lock() {
@@ -1952,7 +1932,6 @@ async fn poll_cycle<C: CatalogWire>(
             health,
             snapshot,
             config_path,
-            ladder,
             client.credentials(),
             "catalog replay",
         )
@@ -1970,7 +1949,6 @@ async fn poll_cycle<C: CatalogWire>(
                 health,
                 snapshot,
                 config_path,
-                ladder,
                 credentials,
                 "provider discovery",
             )
@@ -2000,7 +1978,6 @@ pub async fn catalog_refresh_loop(
     store: Arc<SqliteRouteStateStore>,
     health: SharedCatalogHealth,
     config_path: PathBuf,
-    ladder_sources: LadderSources,
     credentials: crate::broca_credentials::SharedBrocaCredentials,
     supply_wake: crate::preferences_changed::Wake,
 ) {
@@ -2028,14 +2005,7 @@ pub async fn catalog_refresh_loop(
                 Ok(mut consumer) if bootstrapped => {
                     consumer.credentials = Some(Arc::clone(&credentials));
                     consumer.background = true;
-                    poll_cycle(
-                        &mut consumer,
-                        &store,
-                        &health,
-                        Some(&config_path),
-                        Some(&ladder_sources),
-                    )
-                    .await
+                    poll_cycle(&mut consumer, &store, &health, Some(&config_path)).await
                 }
                 Ok(mut consumer) => {
                     consumer.credentials = Some(Arc::clone(&credentials));
@@ -2045,14 +2015,7 @@ pub async fn catalog_refresh_loop(
                         let status = consumer.catalog_status().await?;
                         check_status_trust(Some(&credentials), &status).await?;
                     }
-                    bootstrap_cycle(
-                        &mut consumer,
-                        &store,
-                        &health,
-                        Some(&config_path),
-                        Some(&ladder_sources),
-                    )
-                    .await
+                    bootstrap_cycle(&mut consumer, &store, &health, Some(&config_path)).await
                 }
                 Err(reason) => Err(reason),
             }

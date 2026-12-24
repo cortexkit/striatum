@@ -112,7 +112,6 @@ async fn unscored_reachable_models_are_reported_without_a_selection() {
         harness.store(),
         &snapshot,
         Some(&harness.config_path_for_test()),
-        None,
         Some(&credentials),
         "fixture catalog",
     )

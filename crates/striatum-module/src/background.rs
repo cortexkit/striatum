@@ -12,13 +12,13 @@ use tokio::io::AsyncRead;
 
 use crate::{
     account_quota, config_overrides, fusiform_catalog, quota_events, retention, routing_v1,
-    winner_ladder, BrocaCredentials, ModuleConfig, ModuleError, SharedBrocaCredentials,
-    SharedCatalogHealth, SharedQuotaCache, SharedStore, ACCOUNT_QUOTA, DEFAULT_MODULE_ID,
+    BrocaCredentials, ModuleConfig, ModuleError, SharedBrocaCredentials, SharedCatalogHealth,
+    SharedQuotaCache, SharedStore, ACCOUNT_QUOTA, DEFAULT_MODULE_ID,
 };
 
 /// The long-lived background loops one serving connection starts: retention,
 /// quota events, runner declarations, the account roster,
-/// config refresh, catalog refresh and the winner-ladder watch. Each is written
+/// config refresh and catalog refresh. Each is written
 /// to run until the process exits, so one
 /// that finishes, by panicking or by returning, has silently stopped a duty
 /// route.select depends on (quota readings, catalog facts, config reloads).
@@ -278,12 +278,6 @@ pub(super) async fn start(
             ),
         );
     }
-    // Every placement and config reload compares the winner ladder over the same
-    // config a selection reads (the operator policy lives in the routing file)
-    // and the availability live selections report.
-    let ladder_sources =
-        winner_ladder::LadderSources::live(&config.config_path, &config.config_path);
-
     // Load a validated config snapshot before serving. The watcher publishes
     // replacements; model overrides remain request overlays so withdrawing one
     // exposes the stored fact without rewriting operator score placements.
@@ -313,17 +307,9 @@ pub(super) async fn start(
             Arc::clone(&store),
             Arc::clone(&catalog_health),
             config.config_path.clone(),
-            ladder_sources.clone(),
             Arc::clone(&broca_credentials),
             wake,
         ),
-    );
-    // Compares a ladder when a config file the ladder reads changed or live
-    // selection reported a different availability set (including the first one
-    // after boot, which is compared with the ladder stored before the restart).
-    loops.spawn(
-        "winner ladder watch",
-        winner_ladder::config_reload_watch_loop(Arc::clone(&store), ladder_sources),
     );
 
     Ok(BackgroundState {

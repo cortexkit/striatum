@@ -1541,7 +1541,7 @@ async fn refusals_decode_without_failing_poll_and_version_change_refreshes_plane
         .unwrap();
     let health = Arc::new(Mutex::new(CatalogReachHealth::new(100)));
     assert_eq!(
-        poll_cycle(&mut client, &store, &health, None, None)
+        poll_cycle(&mut client, &store, &health, None,)
             .await
             .unwrap()
             .get_calls,
@@ -1932,7 +1932,7 @@ async fn cursor_unchanged_skips_get_and_advance_issues_exactly_one_get() {
         get_calls: 0,
         closed: false,
     };
-    let outcome = poll_cycle(&mut unchanged, &store, &health, None, None)
+    let outcome = poll_cycle(&mut unchanged, &store, &health, None)
         .await
         .unwrap();
     assert_eq!(outcome.get_calls, 0);
@@ -1950,7 +1950,7 @@ async fn cursor_unchanged_skips_get_and_advance_issues_exactly_one_get() {
         get_calls: 0,
         closed: false,
     };
-    let outcome = poll_cycle(&mut advanced, &store, &health, None, None)
+    let outcome = poll_cycle(&mut advanced, &store, &health, None)
         .await
         .unwrap();
     assert_eq!(outcome.get_calls, 1);
@@ -1985,7 +1985,7 @@ async fn health_reach_flips_on_first_successful_catalog_get() {
         get_calls: 0,
         closed: false,
     };
-    bootstrap_cycle(&mut wire, &store, &health, None, None)
+    bootstrap_cycle(&mut wire, &store, &health, None)
         .await
         .unwrap();
     assert_eq!(
@@ -2018,7 +2018,7 @@ async fn catalog_sync_lists_unserved_overrides_and_reports_each_route_once() {
         get_calls: 0,
         closed: false,
     };
-    bootstrap_cycle(&mut bootstrap, &store, &health, None, None)
+    bootstrap_cycle(&mut bootstrap, &store, &health, None)
         .await
         .unwrap();
 
@@ -2047,9 +2047,7 @@ async fn catalog_sync_lists_unserved_overrides_and_reports_each_route_once() {
         get_calls: 0,
         closed: false,
     };
-    poll_cycle(&mut poll, &store, &health, None, None)
-        .await
-        .unwrap();
+    poll_cycle(&mut poll, &store, &health, None).await.unwrap();
     assert_eq!(poll.get_calls, 1);
     assert_eq!(
         health.lock().unwrap().reported_unserved_routes.len(),
@@ -2353,7 +2351,7 @@ async fn unreadable_entry_keeps_its_stored_row_while_an_omitted_route_is_withdra
         get_calls: 0,
         closed: false,
     };
-    bootstrap_cycle(&mut bootstrap, &store, &health, None, None)
+    bootstrap_cycle(&mut bootstrap, &store, &health, None)
         .await
         .unwrap();
     let kept_before = row("kept").unwrap();
@@ -2377,9 +2375,7 @@ async fn unreadable_entry_keeps_its_stored_row_while_an_omitted_route_is_withdra
         get_calls: 0,
         closed: false,
     };
-    poll_cycle(&mut poll, &store, &health, None, None)
-        .await
-        .unwrap();
+    poll_cycle(&mut poll, &store, &health, None).await.unwrap();
     assert_eq!(poll.get_calls, 1);
 
     assert_eq!(

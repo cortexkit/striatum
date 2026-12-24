@@ -10,7 +10,6 @@ use super::*;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use striatum_core::model_facts::{Confidence, ModelFact, ModelScores};
-use striatum_core::model_router::select_model_route_with_config;
 use striatum_core::{FactSource, NativeUsageFacts, UsageObservation};
 
 static TEST_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -361,4 +360,3 @@ mod quota_cache_tests;
 mod selection_tests;
 mod startup_tests;
 mod transport_tests;
-mod winner_ladder_tests;
