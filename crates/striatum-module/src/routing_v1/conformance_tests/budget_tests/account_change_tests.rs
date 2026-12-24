@@ -1,6 +1,6 @@
 use super::*;
 
-fn under_pin(id: &str, mode: &str, admitted: &Value) -> Value {
+pub(super) fn under_pin(id: &str, mode: &str, admitted: &Value) -> Value {
     let mut params = request(id);
     params["conversation_key"] = json!("fixture-run");
     params["mode"] = json!(mode);
@@ -10,7 +10,7 @@ fn under_pin(id: &str, mode: &str, admitted: &Value) -> Value {
     params
 }
 
-async fn started(runner: &Route) -> Value {
+pub(super) async fn started(runner: &Route) -> Value {
     let (ty, admitted) = runner
         .call("route.account_for", &request("fixture-run"))
         .await;

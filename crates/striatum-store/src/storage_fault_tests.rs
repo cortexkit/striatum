@@ -64,6 +64,37 @@ fn the_store_of_a_running_process_is_recognized() {
     assert_eq!(fault(error), Some(StorageFault::OtherProcess));
 }
 
+/// SQLite has its own message for a table definition that it can't read, so
+/// only the error's code says that the file is damaged.
+#[test]
+fn a_broken_table_definition_is_noted_as_damage() {
+    let dir = ScratchDir::new("storage-fault-schema");
+    let path = dir.path().join("store.db");
+    let store =
+        SqliteRouteStateStore::open(&dev_descriptor("storage-fault", path.to_str().unwrap()))
+            .unwrap();
+    let other = Connection::open(&path).unwrap();
+    other
+        .execute_batch(
+            "CREATE TABLE extra(a);
+             PRAGMA writable_schema=1;
+             UPDATE sqlite_schema SET sql='CREATE TABLE extra(' WHERE name='extra';",
+        )
+        .unwrap();
+    let schema: i64 = other
+        .query_row("PRAGMA schema_version", [], |row| row.get(0))
+        .unwrap();
+    other
+        .execute_batch(&format!("PRAGMA schema_version={}", schema + 1))
+        .unwrap();
+
+    let error = store
+        .with_writer_for_test(|conn| conn.execute("DELETE FROM account_pin", []))
+        .unwrap_err();
+    assert_eq!(StorageFault::in_text(&error.to_string()), None, "{error}");
+    assert_eq!(store.failed_write(), Some(StorageFault::Damaged), "{error}");
+}
+
 #[test]
 fn an_operating_system_error_is_recognized_by_its_number() {
     #[cfg(unix)]

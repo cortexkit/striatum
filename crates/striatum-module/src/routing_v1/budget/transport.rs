@@ -3,8 +3,9 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use cortexkit_role_budget::{
-    decode_verdict_reply, decode_withdraw_reply, ReleaseRequest, ReplyDecodeError, Verdict,
-    VerdictRequest, WithdrawReply, WithdrawRequest,
+    decode_verdict_reply, decode_withdraw_reply, ReleaseRequest, ReplyDecodeError,
+    UnpricedVerdictRequest, Verdict, VerdictRequest, WithdrawReply, WithdrawRequest,
+    BUDGET_UNPRICED_CAPABILITY, BUDGET_UNPRICED_EXTEND_CAPABILITY, CONTRACT, MALFORMED,
 };
 use serde_json::{json, Value};
 use subc_client_rs::{CallError, CallOptions, NotSentCause, OutcomeUnknownCause, SubcConsumer};
@@ -26,22 +27,35 @@ impl std::fmt::Debug for Transport {
 #[derive(Default)]
 struct State {
     outage: bool,
-    owner: Option<String>,
+    owner: Option<Owner>,
     consumer: Option<Arc<SubcConsumer>>,
     warming: bool,
     warm_pending: bool,
+}
+
+/// The Spending Tracker as the service's module list describes it. An update
+/// replaces the whole entry, so a new version never keeps the old one's promises.
+#[derive(Clone)]
+struct Owner {
+    module: String,
+    /// It accepts a request that names no estimate.
+    unpriced: bool,
+    /// It also accepts such a request for a hold that is already open.
+    unpriced_extend: bool,
 }
 
 impl State {
     fn endpoint(&self) -> Result<Endpoint, &'static str> {
         Ok(Endpoint {
             consumer: self.consumer.clone().ok_or("no_daemon_connection_yet")?,
-            module: self.owner.clone().ok_or("no_owner_running_in_catalog")?,
+            owner: self.owner.clone().ok_or("no_owner_running_in_catalog")?,
         })
     }
 
     fn still_routes_to(&self, endpoint: &Endpoint) -> bool {
-        self.owner.as_ref() == Some(&endpoint.module)
+        self.owner
+            .as_ref()
+            .is_some_and(|owner| owner.module == endpoint.owner.module)
             && self
                 .consumer
                 .as_ref()
@@ -52,10 +66,50 @@ impl State {
 #[derive(Clone)]
 pub(super) struct Endpoint {
     consumer: Arc<SubcConsumer>,
-    pub(super) module: String,
+    owner: Owner,
+}
+
+/// Why there is no verdict.
+struct Refused {
+    reason: Cow<'static, str>,
+    /// The Spending Tracker objected to the estimate, or to its absence.
+    estimate: bool,
+}
+
+impl Refused {
+    fn new(reason: impl Into<Cow<'static, str>>) -> Self {
+        Self {
+            reason: reason.into(),
+            estimate: false,
+        }
+    }
+
+    fn by_owner(code: String, detail: Option<&Value>) -> Self {
+        Self {
+            estimate: code == MALFORMED
+                && detail.is_some_and(|detail| detail["field"] == "est_cost_nanos"),
+            reason: code.into(),
+        }
+    }
+}
+
+/// The same request without its estimate.
+fn without_estimate(request: &VerdictRequest) -> UnpricedVerdictRequest {
+    let mut unpriced = UnpricedVerdictRequest::new(&request.request_id, request.kind);
+    unpriced.agent_id.clone_from(&request.agent_id);
+    unpriced.project_id.clone_from(&request.project_id);
+    unpriced.credential_id.clone_from(&request.credential_id);
+    unpriced.decision_id.clone_from(&request.decision_id);
+    unpriced.hold_id.clone_from(&request.hold_id);
+    unpriced.card = request.card;
+    unpriced
 }
 
 impl Endpoint {
+    pub(super) fn module(&self) -> &str {
+        &self.owner.module
+    }
+
     async fn call(
         &self,
         method: &str,
@@ -68,7 +122,7 @@ impl Endpoint {
         self.consumer
             .call(
                 RouteTarget::ManagementSurface {
-                    module_id: self.module.clone(),
+                    module_id: self.owner.module.clone(),
                 },
                 BindIdentity::new(crate::DEFAULT_MODULE_ID, "spending-limit"),
                 body,
@@ -80,14 +134,51 @@ impl Endpoint {
             .await
     }
 
-    async fn verdict(&self, request: &VerdictRequest) -> Result<Verdict, Cow<'static, str>> {
-        let reply = self
-            .call("budget.verdict", request, DEADLINE)
-            .await
-            .map_err(|error| call_failure_reason(&error))?;
+    /// Whether this Spending Tracker accepts `request` without its estimate.
+    /// The contract demands one beside a maximum cost and for media.
+    fn accepts_without_estimate(&self, request: &VerdictRequest) -> bool {
+        self.owner.unpriced
+            && (request.hold_id.is_none() || self.owner.unpriced_extend)
+            && request.max_cost_nanos.is_none()
+            && request.media.is_none()
+    }
+
+    /// Ask for a verdict. `unpriced` says to leave the estimate out, and is
+    /// changed to say what was sent last.
+    async fn verdict(
+        &self,
+        request: &VerdictRequest,
+        unpriced: &mut bool,
+    ) -> Result<Verdict, Cow<'static, str>> {
+        let accepted = self.accepts_without_estimate(request);
+        *unpriced &= accepted;
+        let mut answer = self.ask(request, *unpriced).await;
+        // A request id that was first asked without an estimate has to stay
+        // so. Routing can't always know that it was: a run may be renewed after
+        // a restart, when its model has a price again. The refusal says so.
+        if accepted && answer.as_ref().is_err_and(|refused| refused.estimate) {
+            *unpriced = !*unpriced;
+            answer = self.ask(request, *unpriced).await;
+        }
+        answer.map_err(|refused| refused.reason)
+    }
+
+    async fn ask(&self, request: &VerdictRequest, unpriced: bool) -> Result<Verdict, Refused> {
+        let reply = if unpriced {
+            self.call("budget.verdict", without_estimate(request), DEADLINE)
+                .await
+        } else {
+            self.call("budget.verdict", request, DEADLINE).await
+        };
+        let reply = reply.map_err(|error| match error {
+            CallError::Module(body) => Refused::by_owner(body.code, body.detail.as_ref()),
+            error => Refused::new(call_failure_reason(&error)),
+        })?;
         decode_verdict_reply(&reply).map_err(|error| match error {
-            ReplyDecodeError::Refused { code, .. } => Cow::Owned(code),
-            _ => Cow::Borrowed("unreadable_answer"),
+            ReplyDecodeError::Refused { code, detail, .. } => {
+                Refused::by_owner(code, detail.as_ref())
+            }
+            _ => Refused::new("unreadable_answer"),
         })
     }
 }
@@ -113,15 +204,22 @@ fn call_failure_reason(error: &CallError) -> Cow<'static, str> {
         })
 }
 
-fn catalog_owner(modules: &Value) -> Option<String> {
+fn catalog_owner(modules: &Value) -> Option<Owner> {
     // budget/v1 has one owner; route.open decides if it can answer during a restart.
     modules.as_array()?.iter().find_map(|module| {
-        (super::super::runners::catalog_entry_present(module)
-            && module["capabilities"]["provides"]
+        let provides = |capability: &str| {
+            module["capabilities"]["provides"]
                 .as_array()
-                .is_some_and(|roles| roles.iter().any(|role| role == "budget/v1")))
-        .then(|| module["module_id"].as_str().map(str::to_owned))
-        .flatten()
+                .is_some_and(|provided| provided.iter().any(|name| name == capability))
+        };
+        if !super::super::runners::catalog_entry_present(module) || !provides(CONTRACT) {
+            return None;
+        }
+        Some(Owner {
+            module: module["module_id"].as_str()?.to_owned(),
+            unpriced: provides(BUDGET_UNPRICED_CAPABILITY),
+            unpriced_extend: provides(BUDGET_UNPRICED_EXTEND_CAPABILITY),
+        })
     })
 }
 
@@ -129,7 +227,8 @@ impl Transport {
     pub(super) fn replace_catalog(&self, modules: &Value, consumer: &Arc<SubcConsumer>) {
         let owner = catalog_owner(modules);
         let mut state = self.0.lock().unwrap();
-        let changed = state.owner != owner
+        let module = |owner: &Option<Owner>| owner.as_ref().map(|owner| owner.module.clone());
+        let changed = module(&state.owner) != module(&owner)
             || state
                 .consumer
                 .as_ref()
@@ -184,19 +283,27 @@ impl Transport {
 
     #[cfg(test)]
     pub(super) fn owner_for_test(&self) -> Option<String> {
-        self.0.lock().unwrap().owner.clone()
+        let state = self.0.lock().unwrap();
+        state.owner.as_ref().map(|owner| owner.module.clone())
     }
 
+    /// `unpriced` asks to leave the estimate out. Afterwards it says whether
+    /// the Spending Tracker was asked that way; without the capability, or
+    /// without a Spending Tracker, it wasn't.
     pub(super) async fn verdict(
         &self,
         request: &VerdictRequest,
+        unpriced: &mut bool,
     ) -> (Option<Endpoint>, Option<Verdict>) {
         let endpoint = self.0.lock().unwrap().endpoint();
         let answered = match &endpoint {
-            Ok(endpoint) => timeout(DEADLINE, endpoint.verdict(request))
+            Ok(endpoint) => timeout(DEADLINE, endpoint.verdict(request, unpriced))
                 .await
                 .unwrap_or_else(|_| Err("timed_out".into())),
-            Err(reason) => Err((*reason).into()),
+            Err(reason) => {
+                *unpriced = false;
+                Err((*reason).into())
+            }
         };
         // A media approval reply is unexpected for a model request; track Ask only to close its card.
         let (answered, unexpected_card) = match answered {
@@ -246,7 +353,7 @@ impl Transport {
             .unwrap()
             .endpoint()
             .ok()
-            .filter(|endpoint| endpoint.module == module)
+            .filter(|endpoint| endpoint.module() == module)
     }
 
     pub(super) async fn withdraw(&self, owner: &str, request_id: String) -> Option<WithdrawReply> {
@@ -276,5 +383,27 @@ impl Transport {
             }
         }
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_request_without_its_estimate_has_the_contracts_form() {
+        for sample in [
+            &include_bytes!("../../../fixtures/budget-unpriced-v1/verdict-request-unpriced.json")[..],
+            include_bytes!(
+                "../../../fixtures/budget-unpriced-v1/verdict-extension-request-unpriced.json"
+            ),
+        ] {
+            let mut priced: Value = serde_json::from_slice(sample).unwrap();
+            priced["est_cost_nanos"] = json!(1);
+            let request = cortexkit_role_budget::validate_verdict_request(&priced).unwrap();
+            let mut sent = serde_json::to_vec(&without_estimate(&request)).unwrap();
+            sent.push(b'\n');
+            assert_eq!(sent, sample);
+        }
     }
 }

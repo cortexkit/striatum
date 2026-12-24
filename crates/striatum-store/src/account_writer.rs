@@ -562,7 +562,7 @@ impl AccountWriter {
                             }
                             let failure = result.err();
                             if let Some(failure) = &failure {
-                                store.note_failed_write(failure);
+                                store.note_failed_write(StorageFault::in_text(failure), failure);
                             }
                             for queued in batch {
                                 queued.command.publish(failure.as_deref(), timing);

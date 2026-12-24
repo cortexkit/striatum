@@ -18,6 +18,7 @@ mod purchased_credit_tests;
 mod service_level_tests;
 mod time_window_tests;
 mod transport_tests;
+mod unpriced_tests;
 mod withdrawal_tests;
 
 const BUDGET_MODULE: &str = "fixture-spending-owner";
@@ -168,6 +169,10 @@ impl Provider {
                                                     json!({"code":code,"message":"Owner refused the request"})).await;
                                                 None
                                             }
+                                            Reply::RefuseWire(bytes) => {
+                                                send_reply_bytes(&mut stream, &frame, FrameType::Error, bytes.to_vec()).await;
+                                                None
+                                            }
                                         };
                                         if let Some(answer) = answer {
                                             respond(&mut stream, &frame, json!({"result":answer})).await;
@@ -224,6 +229,7 @@ enum Reply {
     Wire(&'static [u8]),
     WaitWire(tokio::sync::oneshot::Receiver<()>, &'static [u8]),
     Refuse(&'static str),
+    RefuseWire(&'static [u8]),
 }
 
 fn running_owner() -> Value {

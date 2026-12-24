@@ -49,7 +49,13 @@ fn nanos(dollars: f64) -> u64 {
         .clamp(1.0, MAX_NANOS as f64) as u64
 }
 
+/// The amount named to a Spending Tracker that refuses a request without one,
+/// when no price is known.
+pub(super) const UNPRICED_MINIMUM_NANOS: u64 = 1;
+
 impl Budget {
+    /// Names no amount when no price is known at all.
+    ///
     /// `now_ms` is the admission instant. A provider that charges a multiple
     /// of its base rates during peak hours is held at that multiple: the
     /// catalog rates and a linked selection's price are both base prices.
@@ -79,7 +85,7 @@ impl Budget {
             {
                 return Ok(Estimate {
                     rule: "linked_select_price",
-                    nanos: nanos(price * multiplier),
+                    nanos: Some(nanos(price * multiplier)),
                 });
             }
         }
@@ -136,7 +142,7 @@ impl Budget {
             let cost = rates.input * proposal.input_tokens as f64 + rates.output * output;
             return Ok(Estimate {
                 rule,
-                nanos: nanos(cost * multiplier / 1_000_000.0),
+                nanos: Some(nanos(cost * multiplier / 1_000_000.0)),
             });
         }
         let plane = fact.and_then(|fact| fact.billing_plane.as_ref());
@@ -166,13 +172,19 @@ impl Budget {
         }
         let cost = input_rate.or(highest_rate).unwrap_or_default() * proposal.input_tokens as f64
             + output_rate.or(highest_rate).unwrap_or_default() * output;
+        let rule = match (input_rate, output_rate, highest_rate) {
+            (Some(_), Some(_), _) => rule,
+            (_, _, Some(_)) => "fallback_catalog_rate",
+            _ => {
+                return Ok(Estimate {
+                    rule: "unpriced",
+                    nanos: None,
+                })
+            }
+        };
         Ok(Estimate {
-            rule: match (input_rate, output_rate, highest_rate) {
-                (Some(_), Some(_), _) => rule,
-                (_, _, Some(_)) => "fallback_catalog_rate",
-                _ => "unpriced_minimum",
-            },
-            nanos: nanos(cost * multiplier / 1_000_000.0),
+            rule,
+            nanos: Some(nanos(cost * multiplier / 1_000_000.0)),
         })
     }
 }
