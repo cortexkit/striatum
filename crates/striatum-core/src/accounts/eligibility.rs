@@ -78,7 +78,8 @@ pub struct ScopeCheck {
 
 /// Match producer ids, not presentation titles. An unrelated scope does not
 /// make the model's quota unknown: that model still draws on general windows.
-pub fn scope_check(model: &str, scoped: &ScopedList) -> ScopeCheck {
+/// A window whose reset has passed is open, whatever the reading says.
+pub fn scope_check(model: &str, scoped: &ScopedList, now: EpochMs) -> ScopeCheck {
     let windows: &[ScopedWindow] = match scoped {
         ScopedList::Missing => &[],
         ScopedList::Listed(windows) => windows,
@@ -101,7 +102,7 @@ pub fn scope_check(model: &str, scoped: &ScopedList) -> ScopeCheck {
     {
         check.matched = true;
         let used = window.used_percent;
-        if used.is_finite() && used >= 100.0 {
+        if used.is_finite() && used >= 100.0 && !reset_over(window.resets_at, now) {
             check.passes = false;
         } else if used.is_finite() && (0.0..=100.0).contains(&used) {
             check.weight_windows.push(window.clone());
@@ -132,8 +133,77 @@ pub fn fable_freshly_exhausted(
     }
 }
 
+/// Whether the period that a window's usage was measured in has ended.
+pub(super) fn reset_over(resets_at: ResetTime, now: EpochMs) -> bool {
+    matches!(resets_at, ResetTime::At(reset) if reset <= now)
+}
+
+/// Whether an account that nobody can measure right now may still be tried,
+/// after every account with a usable reading. Usage Limits can fail to read an
+/// account that works; only an error about the sign-in itself needs a person.
+fn says_nothing(reason: &ExclusionReason) -> bool {
+    let sign_in_works =
+        |class: &str| !(class.starts_with("credential_") || class.starts_with("auth_"));
+    match reason {
+        ExclusionReason::EntryErrorClass { error_class } => sign_in_works(error_class),
+        ExclusionReason::StaleClassUnknown { class } => sign_in_works(class),
+        _ => reason.tier() == super::decision::ExclusionTier::QuotaUnknown,
+    }
+}
+
+/// The least room, in percent, that a reading of any age leaves on the windows
+/// that count for `model`, or `None` when one of them is known to be closed.
+/// Usage only grows until a window resets, so a window without room stays
+/// closed until then, however old its reading is. Without a stated reset, that
+/// is one window length after the reading.
+fn room_left(
+    reading: &QuotaReading,
+    model: &str,
+    now: EpochMs,
+    policy: &AllocatorPolicy,
+) -> Option<f64> {
+    let over = |resets_at, minutes: u32| match resets_at {
+        ResetTime::At(reset) => reset <= now,
+        ResetTime::Missing | ResetTime::Unparsable => reading
+            .observed_at_ms
+            .is_none_or(|at| at.saturating_add(i64::from(minutes) * 60_000) <= now),
+    };
+    let general = reading
+        .required_windows()
+        .into_iter()
+        .filter_map(|id| Some((id, reading.window(id)?)))
+        .map(|(id, window)| {
+            (
+                window.used_percent,
+                reserve_for(id.into(), policy),
+                over(window.resets_at, window.window_minutes),
+            )
+        });
+    let scoped = match &reading.scoped {
+        ScopedList::Listed(windows) => windows.as_slice(),
+        ScopedList::Missing => &[],
+    };
+    let scoped = scoped
+        .iter()
+        .filter(|window| super::types::model_matches_scope(model, &window.scope_id))
+        .map(|window| {
+            (
+                window.used_percent,
+                policy.reserve_scoped,
+                over(window.resets_at, window.window_minutes),
+            )
+        });
+    general
+        .chain(scoped)
+        .filter(|(used, _, over)| used.is_finite() && !over)
+        .try_fold(100.0, |room: f64, (used, reserve, _)| {
+            (100.0 - used - reserve > 0.0).then(|| room.min(100.0 - used))
+        })
+}
+
 /// `spendable / max(horizon_hours, 1/60)`. The horizon is the time until a
-/// future reset; with no future reset, it is the window's own length. The
+/// future reset; with no future reset, it is the window's own length. A window
+/// whose reset has passed is empty again, though its reading is from before. The
 /// one-minute floor applies to both: a window that reports zero minutes would
 /// otherwise divide by zero, and an exhausted one (0 / 0 = NaN) would drop out
 /// of the minimum below instead of excluding the account.
@@ -145,7 +215,12 @@ fn window_weight(
     window_minutes: u32,
     now: EpochMs,
 ) -> WindowWeight {
-    let spendable = (100.0 - used_percent - reserve).max(0.0);
+    let used_now = if reset_over(resets_at, now) {
+        0.0
+    } else {
+        used_percent
+    };
+    let spendable = (100.0 - used_now - reserve).max(0.0);
     let (horizon_hours, reset_passed) = match resets_at {
         ResetTime::At(at) if at > now => ((at - now) as f64 / MS_PER_HOUR, false),
         ResetTime::At(_) => (f64::from(window_minutes) / 60.0, true),
@@ -173,6 +248,10 @@ pub struct QuotaEval {
     /// The `PolicyFloor` in `reserve` is the soft share a person prefers to
     /// leave, not a floor that work may never use.
     pub soft_floor: bool,
+    /// The account's reading can't be used, but nothing says that the account
+    /// is closed: the least room that the reading still allows for. Such an
+    /// account serves only when no other can, and before any paid credit.
+    pub last_resort: Option<f64>,
     pub scoped_list: Option<ScopedListState>,
     pub age_band: Option<AgeBand>,
     pub age_factor: Option<f64>,
@@ -259,6 +338,7 @@ pub fn assess_reading(
         unknown: Vec::new(),
         reserve: Vec::new(),
         soft_floor: false,
+        last_resort: None,
         scoped_list: None,
         age_band: None,
         age_factor: None,
@@ -348,31 +428,11 @@ pub fn evaluate_quota(
                     window: window.into(),
                 })
             }
-            Some(w)
-                if reading.stale.is_some()
-                    && matches!(w.resets_at, ResetTime::At(reset) if reset <= now) =>
-            {
-                eval.unknown.push(ExclusionReason::WindowResetElapsed {
-                    window: window.into(),
-                });
-            }
             Some(_) => {}
         }
     }
     let family = policy.family_for_model(model);
-    let scope = scope_check(model, &reading.scoped);
-    let scope_reset_elapsed = match &reading.scoped {
-        ScopedList::Missing => false,
-        ScopedList::Listed(windows) => windows.iter().any(|window| {
-            super::types::model_matches_scope(model, &window.scope_id)
-                && matches!(window.resets_at, ResetTime::At(reset) if reset <= now)
-        }),
-    };
-    if reading.stale.is_some() && scope_reset_elapsed {
-        eval.unknown.push(ExclusionReason::WindowResetElapsed {
-            window: ApplicableWindow::FamilyScope,
-        });
-    }
+    let scope = scope_check(model, &reading.scoped, now);
     eval.scoped_list = Some(scope.list_state);
     if scope.invalid {
         eval.unknown.push(ExclusionReason::InvalidPercent {
@@ -400,6 +460,18 @@ pub fn evaluate_quota(
         return eval;
     }
     if !eval.unknown.is_empty() {
+        // Without figures routing can't see that a named pool is billed per
+        // request, so a model that draws on one isn't tried.
+        let draws_on_named_pool = crate::quota_extract::requires_account_pool(model)
+            || policy
+                .model_pools
+                .iter()
+                .any(|pool| model.starts_with(pool.model_prefix.as_str()));
+        let figures = !required.is_empty()
+            || super::unmetered::covered_by_included_pool(reading, model, &policy.model_pools);
+        if eval.unknown.iter().all(says_nothing) && (figures || !draws_on_named_pool) {
+            eval.last_resort = room_left(reading, model, now, policy);
+        }
         return eval;
     }
 

@@ -9,7 +9,9 @@ use super::decision::{
     Outcome, OverrideNote, PreviousPin, Refusal, RefusalCode, RequestedAccountIgnored,
     RequestedAccountNote, RosterNote,
 };
-use super::eligibility::{age_band, evaluate_quota, fable_freshly_exhausted, QuotaEval};
+use super::eligibility::{
+    age_band, evaluate_quota, fable_freshly_exhausted, reset_over, QuotaEval,
+};
 use super::evidence::{hold_until, retry_after_with_jitter};
 use super::policy::{AccountStrategy, AllocationContext};
 use super::pools::{block_end, PoolKey, PoolScope};
@@ -164,6 +166,15 @@ impl ColdEval<'_> {
 
     fn eligible(&self) -> bool {
         self.hard.reasons.is_empty() && self.quota.as_ref().is_some_and(QuotaEval::eligible)
+    }
+
+    /// The room that its unusable reading still allows for, when nothing says
+    /// that the account is closed.
+    fn last_resort(&self) -> Option<f64> {
+        self.quota
+            .as_ref()
+            .filter(|_| self.hard.reasons.is_empty())?
+            .last_resort
     }
 
     fn eligible_below_preference(&self) -> bool {
@@ -621,13 +632,21 @@ impl<'a> Allocator<'a> {
                                 .required_windows()
                                 .iter()
                                 .filter_map(|id| reading.window(*id))
-                                .any(|window| 100.0 - window.used_percent < floor)
+                                .any(|window| {
+                                    !reset_over(window.resets_at, self.now)
+                                        && 100.0 - window.used_percent < floor
+                                })
                         });
                 let floor = self.pool_floor_failed(view);
                 if soft || floor {
                     quota.reserve.push(ExclusionReason::PolicyFloor);
                     quota.soft_floor = !floor;
                 }
+            }
+            // Usage only grows until the reset: a floor that an old reading
+            // fails is still failed.
+            if quota.last_resort.is_some() && self.reading_fails_floor(view) {
+                quota.last_resort = None;
             }
         }
         quota
@@ -636,34 +655,45 @@ impl<'a> Allocator<'a> {
     fn pool_floor_failed(&self, view: &AccountView) -> bool {
         view.quota
             .as_ref()
-            .filter(|reading| super::pools::fresh_for_recovery(reading, self.now, self.policy))
-            .is_some_and(|reading| {
-                self.policy.pool_floors.iter().any(|floor| {
-                    floor.key.scope.applies_to(&self.model, self.family)
-                        && (reading
-                            .pool_windows
-                            .as_ref()
-                            .into_iter()
-                            .flatten()
-                            .any(|window| {
-                                floor.key.name == window.pool
-                                    && floor
-                                        .key
-                                        .window_minutes
-                                        .is_none_or(|minutes| minutes == window.window_minutes)
-                                    && 100.0 - window.used_percent < floor.remaining_percent
-                            })
-                            || (floor.key.name.is_none()
-                                && reading
-                                    .required_windows()
-                                    .iter()
-                                    .filter_map(|id| reading.window(*id))
-                                    .any(|window| {
-                                        floor.key.window_minutes == Some(window.window_minutes)
-                                            && 100.0 - window.used_percent < floor.remaining_percent
-                                    })))
-                })
+            .is_some_and(|reading| super::pools::fresh_for_recovery(reading, self.now, self.policy))
+            && self.reading_fails_floor(view)
+    }
+
+    fn reading_fails_floor(&self, view: &AccountView) -> bool {
+        view.quota.as_ref().is_some_and(|reading| {
+            let over = |minutes: u32| {
+                reading
+                    .observed_at_ms
+                    .is_none_or(|at| at.saturating_add(i64::from(minutes) * 60_000) <= self.now)
+            };
+            self.policy.pool_floors.iter().any(|floor| {
+                floor.key.scope.applies_to(&self.model, self.family)
+                    && (reading
+                        .pool_windows
+                        .as_ref()
+                        .into_iter()
+                        .flatten()
+                        .any(|window| {
+                            floor.key.name == window.pool
+                                && floor
+                                    .key
+                                    .window_minutes
+                                    .is_none_or(|minutes| minutes == window.window_minutes)
+                                && !over(window.window_minutes)
+                                && 100.0 - window.used_percent < floor.remaining_percent
+                        })
+                        || (floor.key.name.is_none()
+                            && reading
+                                .required_windows()
+                                .iter()
+                                .filter_map(|id| reading.window(*id))
+                                .any(|window| {
+                                    floor.key.window_minutes == Some(window.window_minutes)
+                                        && !reset_over(window.resets_at, self.now)
+                                        && 100.0 - window.used_percent < floor.remaining_percent
+                                })))
             })
+        })
     }
 
     fn using_credits(&self, account: &str) -> bool {
@@ -675,18 +705,19 @@ impl<'a> Allocator<'a> {
             })
     }
 
-    /// The account passes every hard filter and has a usable reading, but its
-    /// remaining free quota sits inside routing's reserve for this caller: the
-    /// kept-back points, the Broca floor, a pool floor, or an exhausted family
-    /// scope. A soft floor holds nothing back: that quota is used before any
-    /// paid credit. Only evaluated before credit mode is decided, so the quota
+    /// The account passes every hard filter, but its reading keeps it from
+    /// serving: the remaining free quota sits inside routing's reserve for
+    /// this caller (the kept-back points, the Broca floor, a pool floor, or an
+    /// exhausted family scope), or its sign-in can't be read. A soft floor
+    /// holds nothing back, and neither does a reading that only got old: that
+    /// quota is used before any paid credit. Only evaluated before credit mode is decided, so the quota
     /// evaluation here never sets the reading aside for credits.
     fn held_by_reserve(&self, view: &AccountView) -> bool {
         if !self.hard_filters(view, None).reasons.is_empty() {
             return false;
         }
         let quota = self.evaluate_quota(view);
-        quota.unknown.is_empty() && !quota.reserve.is_empty() && !quota.only_below_soft_floor()
+        !quota.eligible() && !quota.only_below_soft_floor() && quota.last_resort.is_none()
     }
 
     /// Every hard filter passes except a confirmed block: the account would
@@ -710,10 +741,29 @@ impl<'a> Allocator<'a> {
         if !self.fences_for(&view.account_id).is_empty() {
             return true;
         }
-        view.quota.as_ref().filter(|reading| super::pools::fresh_for_recovery(reading, self.now, self.policy)).is_some_and(|reading| {
-            reading.required_windows().iter().filter_map(|id| reading.window(*id)).any(|window| window.used_percent >= 100.0 && window.resets_at.at_ms().is_none_or(|reset| reset > self.now))
-            || matches!(&reading.scoped, super::types::ScopedList::Listed(windows) if windows.iter().any(|window| super::types::model_matches_scope(&self.model, &window.scope_id) && window.used_percent>=100.0))
-        })
+        view.quota
+            .as_ref()
+            .is_some_and(|reading| self.reads_exhausted(reading))
+    }
+
+    /// A window that counts for this model stands at the provider's limit. That
+    /// holds until its reset, so an old reading proves it as well as a fresh
+    /// one; only a limit without a reset time has to be recent.
+    fn reads_exhausted(&self, reading: &QuotaReading) -> bool {
+        let fresh = super::pools::fresh_for_recovery(reading, self.now, self.policy);
+        let full = |used: f64, resets_at: ResetTime| {
+            used >= 100.0 && resets_at.at_ms().map_or(fresh, |reset| reset > self.now)
+        };
+        reading
+            .required_windows()
+            .iter()
+            .filter_map(|id| reading.window(*id))
+            .any(|window| full(window.used_percent, window.resets_at))
+            || matches!(&reading.scoped, super::types::ScopedList::Listed(windows)
+            if windows.iter().any(|window| {
+                super::types::model_matches_scope(&self.model, &window.scope_id)
+                    && full(window.used_percent, window.resets_at)
+            }))
     }
 
     fn evaluate_cold(&self, view: &'a AccountView) -> ColdEval<'a> {
@@ -890,6 +940,7 @@ impl<'a> Allocator<'a> {
                     super::types::model_matches_scope(&self.model, &window.scope_id)
                         && window.used_percent.is_finite()
                         && window.used_percent >= 100.0
+                        && !reset_over(window.resets_at, self.now)
                 }) {
                     blockers.push(Blocker {
                         reset: window.resets_at,
@@ -902,7 +953,9 @@ impl<'a> Allocator<'a> {
             }
             for id in reading.required_windows() {
                 if let Some(window) = reading.window(id).filter(|window| {
-                    window.used_percent.is_finite() && window.used_percent >= 100.0
+                    window.used_percent.is_finite()
+                        && window.used_percent >= 100.0
+                        && !reset_over(window.resets_at, self.now)
                 }) {
                     blockers.push(Blocker {
                         reset: window.resets_at,
@@ -1262,9 +1315,16 @@ impl<'a> Allocator<'a> {
         // are accounts held back by them alone admitted, most headroom first.
         // A refused run fails for certain; a run on a nearly used account fails
         // only if it reaches the limit. Every other limit still excludes.
+        //
+        // Accounts that nobody can measure come last. Work must not stop
+        // because Usage Limits is away: only a known limit, a confirmed block
+        // or a sign-in that needs a person closes an account.
         let floor_fallback = !evals.iter().any(ColdEval::eligible);
+        let unmeasured = floor_fallback && !evals.iter().any(ColdEval::eligible_below_preference);
         let admissible = |eval: &ColdEval| {
-            eval.eligible() || (floor_fallback && eval.eligible_below_preference())
+            eval.eligible()
+                || (floor_fallback && eval.eligible_below_preference())
+                || (unmeasured && eval.last_resort().is_some())
         };
 
         // Score every admissible account (cold placement steps 5-7 in the
@@ -1272,7 +1332,9 @@ impl<'a> Allocator<'a> {
         let direct_opus = self.explanation.direct_opus;
         for eval in evals.iter_mut().filter(|eval| admissible(eval)) {
             let quota = eval.quota.as_ref().expect("admissible has quota");
-            let weight = quota.weight.expect("admissible has weight");
+            // No reading, no score: the last resort is ordered by what its old
+            // reading still says.
+            let Some(weight) = quota.weight else { continue };
             // An account carried by prepaid credits has its quota reading set
             // aside, so it has no observation point of its own. Its credit
             // reading is one: without it, every admission the account ever had
@@ -1394,7 +1456,7 @@ impl<'a> Allocator<'a> {
             }
         }
         eligible.sort_by(|a, b| {
-            if floor_fallback {
+            if floor_fallback && !unmeasured {
                 // Below the floor, the most spendable points left wins first:
                 // that run is the least likely to reach its account's limit.
                 let headroom =
@@ -1432,6 +1494,10 @@ impl<'a> Allocator<'a> {
                 return count(&a.view.account_id)
                     .cmp(&count(&b.view.account_id))
                     .then_with(order);
+            }
+            if unmeasured {
+                let room = |eval: &ColdEval| eval.last_resort().unwrap_or(0.0);
+                return room(b).total_cmp(&room(a)).then_with(order);
             }
             let score = |eval: &ColdEval| eval.note.score.unwrap_or(f64::INFINITY);
             // A score that is not a number never outranks a numeric one,
@@ -1480,6 +1546,8 @@ impl<'a> Allocator<'a> {
                 .expect("eligible has a record"),
             if !floor_fallback {
                 AdmitReason::ColdScored
+            } else if unmeasured {
+                AdmitReason::ColdUnmeasured
             } else if best
                 .quota
                 .as_ref()

@@ -57,11 +57,10 @@ struct Fixture {
     runner: Route,
 }
 
-async fn accounts(readings: &[Option<Value>]) -> Fixture {
-    let harness = accounts_with_models(&LOGINS[..readings.len()], &MODELS);
+async fn accounts(count: usize) -> Fixture {
+    let harness = accounts_with_models(&LOGINS[..count], &MODELS);
     let owner = harness.bind(reserved("prefrontal"), None).await;
     let runner = harness.bind(reserved("broca"), None).await;
-    publish(&harness, readings, true);
     Fixture {
         harness,
         owner,
@@ -69,26 +68,46 @@ async fn accounts(readings: &[Option<Value>]) -> Fixture {
     }
 }
 
-/// Both the allocator and the model selection's own quota view get the poll.
-fn publish(harness: &Harness, readings: &[Option<Value>], module_present: bool) {
+/// The allocator, the model selection's own quota view and the plan's budget
+/// all get the poll, as they do from Usage Limits. The budget lasts as long as
+/// the returned guard.
+fn publish(
+    harness: &Harness,
+    readings: &[Option<Value>],
+    module_present: bool,
+) -> impl Drop + use<> {
     let entries: Vec<_> = readings.iter().flatten().cloned().collect();
     harness.set_quota_cache_for_test(crate::QuotaCache {
         windows: entries
             .iter()
             .filter_map(|entry| serde_json::from_value(entry.clone()).ok())
             .collect(),
-        refreshed_at_ms: NOW,
+        // Without the module the last poll is long ago.
+        refreshed_at_ms: if module_present {
+            NOW
+        } else {
+            NOW - DAY as u64
+        },
         available: true,
         source: crate::quota_cache::QuotaSource::for_test(Some(module_present)),
         ..Default::default()
     });
+    // From an empty state: a reading older than the stored one is dropped.
+    let mut live = crate::ACCOUNT_QUOTA.get().unwrap().lock().unwrap();
+    let mut state = crate::account_quota::AccountQuotaState {
+        source: Arc::clone(&live.source),
+        ..Default::default()
+    };
     let body = json!({"result":entries,"completeProviders":["codex"]});
     crate::account_quota::apply_usage_reply(
-        &mut crate::ACCOUNT_QUOTA.get().unwrap().lock().unwrap(),
+        &mut state,
         &serde_json::to_vec(&body).unwrap(),
         NOW as i64,
     )
     .unwrap();
+    let pools = crate::subscription_economics::test_account_pools(&state, &Value::Null, NOW as i64);
+    *live = state;
+    crate::subscription_economics::test_pools(pools)
 }
 
 fn request(id: &str) -> Value {
@@ -121,11 +140,15 @@ async fn work_goes_on_when_every_account_is_below_the_preferred_share() {
     let _clock = crate::InjectedClock::set(NOW);
     let mut paid = used(90.0);
     paid.credit = true;
-    let fixture = accounts(&[
-        Some(entry(LOGINS[0].0, &paid)),
-        Some(entry(LOGINS[1].0, &used(84.0))),
-    ])
-    .await;
+    let fixture = accounts(2).await;
+    let below = publish(
+        &fixture.harness,
+        &[
+            Some(entry(LOGINS[0].0, &paid)),
+            Some(entry(LOGINS[1].0, &used(84.0))),
+        ],
+        true,
+    );
     fixture.harness.edit_config(|config| {
         config["providers"]["openai"]["accounts"] = json!({"soft_quota_remaining_percent":20});
     });
@@ -134,7 +157,8 @@ async fn work_goes_on_when_every_account_is_below_the_preferred_share() {
         fixture.account("below-both").await.as_deref(),
         Ok("account-b")
     );
-    publish(
+    drop(below);
+    let _above = publish(
         &fixture.harness,
         &[
             Some(entry(LOGINS[0].0, &used(70.0))),
@@ -146,4 +170,144 @@ async fn work_goes_on_when_every_account_is_below_the_preferred_share() {
         fixture.account("above-one").await.as_deref(),
         Ok("account-a")
     );
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Known {
+    /// Read a minute ago, with room or used up.
+    Room,
+    UsedUp,
+    /// Read hours ago. The used-up week still has days to go.
+    OldRoom,
+    OldUsedUp,
+    /// The week was used up, but its reset has passed since.
+    OldReopened,
+    /// Usage Limits can't read the plan.
+    Unreadable,
+    /// The sign-in has to be repaired by a person.
+    SignInRefused,
+    Missing,
+}
+
+impl Known {
+    const ALL: [Self; 8] = [
+        Self::Room,
+        Self::UsedUp,
+        Self::OldRoom,
+        Self::OldUsedUp,
+        Self::OldReopened,
+        Self::Unreadable,
+        Self::SignInRefused,
+        Self::Missing,
+    ];
+
+    fn entry(self, account: &str) -> Option<Value> {
+        let old = |week| Reading {
+            age_ms: 6 * 60 * MINUTE,
+            five_hours: (40.0, -60 * MINUTE),
+            week,
+            credit: false,
+        };
+        let failed = |class: &str| {
+            json!({"provider":"codex","apiProvider":"openai","account":account,"source":"vault",
+                "errorClass":class,"error":"no usage"})
+        };
+        Some(match self {
+            Self::Room => entry(account, &used(40.0)),
+            Self::UsedUp => entry(account, &used(100.0)),
+            Self::OldRoom => entry(account, &old((40.0, 4 * DAY))),
+            Self::OldUsedUp => entry(account, &old((100.0, 4 * DAY))),
+            Self::OldReopened => entry(account, &old((100.0, -MINUTE))),
+            Self::Unreadable => failed("decode_failed"),
+            Self::SignInRefused => failed("credential_unusable"),
+            Self::Missing => return None,
+        })
+    }
+
+    /// When the account gets new work: smaller comes first, `None` never.
+    /// Without Usage Limits nothing refreshes an old reading, so it counts as
+    /// no reading at all.
+    fn turn(self, module_present: bool) -> Option<u8> {
+        match self {
+            Self::Room => Some(0),
+            Self::Missing => Some(1),
+            Self::OldRoom | Self::OldUsedUp | Self::OldReopened if !module_present => Some(1),
+            Self::OldRoom | Self::OldReopened | Self::Unreadable => Some(2),
+            Self::UsedUp | Self::OldUsedUp | Self::SignInRefused => None,
+        }
+    }
+}
+
+/// A model selection must say yes exactly when an account request will, for
+/// everything that can be known or unknown about the accounts.
+#[tokio::test]
+async fn selections_and_account_requests_agree_for_every_reading() {
+    let _clock = crate::InjectedClock::set(NOW);
+    let mut wrong = Vec::new();
+    let mut check = |case: String, known: &[Known], present, selected, got: Result<String, _>| {
+        let turns: Vec<_> = known.iter().map(|known| known.turn(present)).collect();
+        let first = turns.iter().flatten().min();
+        let expected: Vec<_> = LOGINS
+            .iter()
+            .zip(&turns)
+            .filter(|(_, turn)| first.is_some() && turn.as_ref() == first)
+            .map(|((account, _), _)| *account)
+            .collect();
+        let right = match &got {
+            Ok(account) => expected.contains(&account.as_str()),
+            Err(_) => expected.is_empty(),
+        };
+        if !right || selected != got.is_ok() {
+            wrong.push(format!(
+                "{case}: expected {expected:?}, account_for {got:?}, selected {selected}"
+            ));
+        }
+    };
+    for present in [true, false] {
+        let one = accounts(1).await;
+        for known in Known::ALL {
+            let _pools = publish(&one.harness, &[known.entry(LOGINS[0].0)], present);
+            let case = format!("module={present} {known:?}");
+            let selected = one.selects().await;
+            let got = one.account(&case).await;
+            check(case, &[known], present, selected, got);
+        }
+        let two = accounts(2).await;
+        for a in Known::ALL {
+            for b in Known::ALL {
+                let readings = [a.entry(LOGINS[0].0), b.entry(LOGINS[1].0)];
+                let _pools = publish(&two.harness, &readings, present);
+                let case = format!("module={present} {a:?}+{b:?}");
+                let selected = two.selects().await;
+                let got = two.account(&case).await;
+                check(case, &[a, b], present, selected, got);
+            }
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "{} wrong:\n{}",
+        wrong.len(),
+        wrong.join("\n")
+    );
+}
+
+/// `keep_free_percent` can't be kept where nothing says how much is left, so
+/// workers stay away from such an account, as `docs/module/striatum.md` says.
+#[tokio::test]
+async fn a_share_kept_free_closes_unmeasured_accounts_to_workers() {
+    let _clock = crate::InjectedClock::set(NOW);
+    let fixture = accounts(1).await;
+    fixture.harness.edit_config(|config| {
+        config["providers"]["openai"]["keep_free_percent"] = json!(20);
+    });
+    for (known, serves) in [
+        (Known::Room, true),
+        (Known::OldRoom, false),
+        (Known::Unreadable, false),
+        (Known::Missing, false),
+    ] {
+        let _pools = publish(&fixture.harness, &[known.entry(LOGINS[0].0)], true);
+        assert_eq!(fixture.selects().await, serves, "{known:?}");
+    }
 }

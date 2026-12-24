@@ -946,7 +946,7 @@ The health details also show whether the Model Catalog has been reached, how man
 
 - **Model Catalog:** routing keeps the models it already knows and retries. Until the first catalog has loaded, model pickers get a "not ready, try again" answer.
 - **Credential Vault:** routing keeps the last list of logins it saw, restored from its store after a restart. Before it has any list, account requests get a "try again in 3 seconds" answer.
-- **Usage Limits:** a missing quota reading doesn't count as an exhausted account, so routing keeps serving without quota information. Readings older than 15 minutes stop counting. If `/providers/keep_free_percent` is above 0, workers are refused on accounts with no reading.
+- **Usage Limits:** routing keeps serving without quota information. An account with no quota reading counts as available. A reading stops counting after 20 minutes, or after 30 minutes when Usage Limits itself passed it on as an older value. From then on the account is used only when no other subscription account can take the work, and not while its last reading shows a used-up limit that hasn't reset yet. Credits and pay-per-use keys still come after that. If `/providers/keep_free_percent` is above 0, workers are refused on accounts with no reading that counts.
 - **Spending Tracker:** routing prices subscriptions with `/providers/subscription_multiplier` or `/subscription_multipliers` instead, or with a value of 1 when neither is set.
 
 **Common problems.**

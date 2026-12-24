@@ -668,3 +668,137 @@ fn a_soft_floor_that_no_account_clears_does_not_stop_work() {
         ("c".into(), AdmitReason::PaidCredits, true),
     );
 }
+
+fn unmeasured(used: f64, resets_at: ResetTime) -> QuotaReading {
+    let mut reading = weekly(used);
+    reading.observed_at_ms = Some(NOW - 2 * 3_600_000);
+    reading.general_windows.as_mut().unwrap()[0].resets_at = resets_at;
+    reading.seven_day.as_mut().unwrap().resets_at = resets_at;
+    reading
+}
+
+fn outcome(decision: &Decision) -> Result<(&str, AdmitReason), RefusalCode> {
+    match &decision.outcome {
+        Outcome::Admit(admission) => Ok((admission.account_id.as_str(), admission.reason)),
+        Outcome::Refuse(refusal) => Err(refusal.code),
+        Outcome::Hold(hold) => panic!("{hold:?}"),
+    }
+}
+
+/// Usage Limits being away must not stop work: an account that nobody can
+/// measure serves after every measured one and before paid credit. What its
+/// last reading proves until the reset still holds.
+#[test]
+fn an_unmeasured_account_is_the_last_resort_before_credit() {
+    let ahead = ResetTime::At(NOW + 3_600_000);
+    let passed = ResetTime::At(NOW - 60_000);
+    let mut paid = weekly(100.0);
+    paid.observed_at_ms = Some(NOW);
+    let mut inputs = AllocationContext::default();
+    inputs.credits.insert("a".into(), credit(true));
+    let with = |a: Option<QuotaReading>, b: Option<QuotaReading>| {
+        let mut state = state(&["a", "b"]);
+        state.policy.paid_credits = true;
+        let accounts = &mut state.roster.as_mut().unwrap().accounts;
+        accounts[0].quota = a;
+        accounts[1].quota = b;
+        state
+    };
+    let error = |class: &str| {
+        let mut reading = weekly(0.0);
+        reading.error_class = Some(class.into());
+        reading.seven_day = None;
+        reading.general_windows = Some(Vec::new());
+        reading
+    };
+    let ahead_of_the_clock = {
+        let mut reading = weekly(40.0);
+        reading.observed_at_ms = Some(NOW + 3_600_000);
+        reading
+    };
+    use AdmitReason::{ColdScored, ColdUnmeasured, PaidCredits};
+    for (name, b, expected) in [
+        (
+            "old, with room",
+            unmeasured(40.0, ahead),
+            ("b", ColdUnmeasured),
+        ),
+        ("old, used up", unmeasured(100.0, ahead), ("a", PaidCredits)),
+        (
+            "old, inside the reserve",
+            unmeasured(99.5, ahead),
+            ("a", PaidCredits),
+        ),
+        (
+            "old, used up, reset since",
+            unmeasured(100.0, passed),
+            ("b", ColdUnmeasured),
+        ),
+        (
+            "old, used up, no reset stated",
+            unmeasured(100.0, ResetTime::Missing),
+            ("a", PaidCredits),
+        ),
+        (
+            "from ahead of the clock",
+            ahead_of_the_clock,
+            ("b", ColdUnmeasured),
+        ),
+        (
+            "can't be decoded",
+            error("decode_failed"),
+            ("b", ColdUnmeasured),
+        ),
+        (
+            "sign-in refused",
+            error("credential_unusable"),
+            ("a", PaidCredits),
+        ),
+        (
+            "fresh, reset since",
+            {
+                let mut reading = weekly(100.0);
+                reading.general_windows.as_mut().unwrap()[0].resets_at = passed;
+                reading
+            },
+            ("b", ColdScored),
+        ),
+    ] {
+        let state = with(Some(paid.clone()), Some(b));
+        let decision = decide_with_context(&request(), &state, NOW, &inputs);
+        assert_eq!(outcome(&decision), Ok(expected), "{name}: {decision:?}");
+    }
+    // Measured accounts come first, one without any reading included.
+    for a in [Some(weekly(98.0)), None] {
+        let state = with(a, Some(unmeasured(0.0, ahead)));
+        assert_eq!(
+            outcome(&decide_with_context(&request(), &state, NOW, &inputs)),
+            Ok(("a", ColdScored))
+        );
+    }
+    // Among unmeasured ones, the most room by what is still known.
+    let state = with(Some(unmeasured(70.0, ahead)), Some(unmeasured(60.0, ahead)));
+    assert_eq!(
+        outcome(&decide_with_context(&request(), &state, NOW, &inputs)),
+        Ok(("b", ColdUnmeasured))
+    );
+    // Without credit, a known limit still refuses, and so does a floor.
+    let state = with(
+        Some(unmeasured(100.0, ahead)),
+        Some(unmeasured(100.0, ahead)),
+    );
+    assert_eq!(
+        outcome(&decide(&request(), &state, NOW)),
+        Err(RefusalCode::AccountQuotaUnknown)
+    );
+    let mut state = with(None, Some(unmeasured(85.0, ahead)));
+    state.roster.as_mut().unwrap().accounts.remove(0);
+    state.policy.pool_floors = vec![PoolFloor {
+        key: PoolKey::general(GeneralWindow::SevenDay),
+        remaining_percent: 20.0,
+    }];
+    assert_eq!(
+        outcome(&decide(&request(), &state, NOW)),
+        Err(RefusalCode::AccountQuotaUnknown)
+    );
+}

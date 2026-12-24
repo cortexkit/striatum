@@ -32,6 +32,40 @@ pub(super) fn take_classes(
     std::sync::Arc::get_mut(attempt)?.priced.classes.take()
 }
 
+/// The quota figures of a route fold only the accounts that Usage Limits could
+/// read. Once those are used up, the route counts as used up as well. When the
+/// account allocator still has an account for it, that is one without usable
+/// figures, and the route is judged as if it had none: a share that is kept
+/// free then closes it to workers, and nothing else does. A wall that a report
+/// stored for the route itself stays.
+fn open_to_unmeasured_accounts(
+    snapshot: &mut ModelRouteStateSnapshot,
+    fact: &ModelFact,
+    now: f64,
+    reported: impl FnOnce(&str) -> bool,
+) {
+    let capacity = fact_route_keys(fact).capacity_key;
+    let Some(state) = snapshot.by_capacity.get_mut(&capacity) else {
+        return;
+    };
+    if state
+        .quota_exhausted_until
+        .is_some_and(|until| until > now && !reported(&capacity))
+    {
+        state.quota_exhausted_until = None;
+        state.quota_pressure = None;
+    }
+    if let Some(pool) = &mut state.subscription_pool {
+        // The owner's own sessions may use a share that is kept free, so this
+        // asks whether any account has anything left at all.
+        if !pool.available(0.0, true) {
+            for plan in &mut std::sync::Arc::make_mut(pool).plans {
+                plan.accounts.clear();
+            }
+        }
+    }
+}
+
 /// Whether a runner can run a route on an account that has the route's tier.
 pub(super) struct AtTier<'a> {
     registry: &'a crate::routing_v1::runners::Registry,
@@ -401,13 +435,29 @@ pub(super) fn prepare(
         .collect();
     let mut account_blocks = HashMap::new();
     if let Some(classes) = &priced.classes {
+        let reported_walls = std::cell::OnceCell::new();
         for fact in &facts {
             if keyless_routes.contains(&fact_route_key(fact)) {
                 continue;
             }
-            if let Err(block) =
-                classes.admission(&fact.provider_id, &fact.model_id, priced_per_token)
-            {
+            let admission = classes.admission(&fact.provider_id, &fact.model_id, priced_per_token);
+            if admission.is_ok() && classes.class(fact, priced_per_token).subscription {
+                open_to_unmeasured_accounts(&mut snapshot, fact, now, |capacity| {
+                    reported_walls
+                        .get_or_init(|| {
+                            crate::account_state::published(deps.store, now as i64)
+                                .and_then(|state| state.route_state_snapshot(now))
+                                .ok()
+                        })
+                        .as_ref()
+                        .is_none_or(|reported: &ModelRouteStateSnapshot| {
+                            reported.by_capacity.get(capacity).is_some_and(|state| {
+                                state.quota_exhausted_until.is_some_and(|until| until > now)
+                            })
+                        })
+                });
+            }
+            if let Err(block) = admission {
                 let key = fact_route_key(fact);
                 if usable.remove(&key) && !rejections.contains_key(&key) {
                     runtime_unavailable.insert(key);

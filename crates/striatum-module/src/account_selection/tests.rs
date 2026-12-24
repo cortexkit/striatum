@@ -180,7 +180,7 @@ fn literal_null_scope_id_never_uses_the_title_and_warns_once_per_account() {
 }
 
 #[test]
-fn last_good_is_admissible_until_thirty_minutes_but_not_after_a_reset() {
+fn last_good_is_admissible_until_thirty_minutes_and_its_windows_reopen_at_their_reset() {
     use striatum_core::accounts::eligibility::evaluate_quota;
     use striatum_core::accounts::ExclusionReason;
     let mut state = AccountQuotaState::default();
@@ -226,12 +226,9 @@ fn last_good_is_admissible_until_thirty_minutes_but_not_after_a_reset() {
     let mut past_reset = entry.clone();
     past_reset["usage"]["primary"]["resetsAt"] = json!("2026-09-29T12:01:00Z");
     let reading = quota_reading_for_model(&past_reset, "acct-a", None, &[]).unwrap();
-    let expired_window = evaluate(&reading, NOW + 2 * 60_000);
-    assert!(!expired_window.eligible());
-    assert!(expired_window
-        .unknown
-        .iter()
-        .any(|reason| matches!(reason, ExclusionReason::WindowResetElapsed { .. })));
+    let reopened = evaluate(&reading, NOW + 2 * 60_000);
+    assert!(reopened.eligible(), "{:?}", reopened.unknown);
+    assert!(reopened.window_weights[0].reset_passed);
 }
 
 fn listing() -> ScopedCredentialListing {

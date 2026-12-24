@@ -115,6 +115,8 @@ pub enum ExclusionReason {
         window: ApplicableWindow,
     },
     /// The old period ended; its usage says nothing about the current period.
+    /// Only decisions stored by earlier versions have it: such a window counts
+    /// as open now.
     WindowResetElapsed {
         window: ApplicableWindow,
     },
@@ -175,8 +177,8 @@ pub struct WindowWeight {
     pub spendable: f64,
     pub horizon_hours: f64,
     pub weight: f64,
-    /// The reset had passed but the reading predates it: the old spendable is
-    /// spread over one full window, which can only undercount headroom.
+    /// The reset had passed but the reading predates it: the window counts as
+    /// empty, spread over its full length.
     pub reset_passed: bool,
 }
 
@@ -410,6 +412,9 @@ pub enum AdmitReason {
     /// prefers to leave (`soft_quota_remaining_percent`): the one with the most
     /// room. Its note still lists `policy_floor`.
     ColdBelowSoftFloor,
+    /// No account with a usable reading could serve, and nothing says that
+    /// this one is closed. The provider's own refusal would teach routing.
+    ColdUnmeasured,
     RequestedAccount,
     OperatorOverride,
     /// The override admitted an account whose quota is unknown.
