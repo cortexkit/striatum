@@ -557,6 +557,9 @@ impl AccountWriter {
                                 crash_for_test("after_commit");
                             }
                             let failure = result.err();
+                            if let Some(failure) = &failure {
+                                store.note_failed_write(failure);
+                            }
                             for queued in batch {
                                 queued.command.publish(failure.as_deref(), timing);
                             }

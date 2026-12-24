@@ -126,7 +126,7 @@ async fn route_bind_replaces_the_epoch_for_a_reused_channel() {
             &catalog_health,
             &empty_broca_credentials(),
             &Arc::new(Mutex::new(QuotaCache::default())),
-            None,
+            Vec::new(),
         )
         .await
         .unwrap();

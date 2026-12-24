@@ -176,3 +176,64 @@ async fn a_choice_works_again_after_a_full_disk() {
     free_disk(&harness);
     ok(&consumer, "route.select", &select()).await;
 }
+
+async fn health(harness: &Harness) -> Value {
+    let frame = subc_protocol::Frame::build(
+        FrameType::Request,
+        crate::control_flags(),
+        0,
+        0,
+        1,
+        serde_json::to_vec(&json!({"op":"health.check"})).unwrap(),
+    )
+    .unwrap();
+    serde_json::from_slice(&harness.handle(frame).await.body).unwrap()
+}
+
+#[tokio::test]
+async fn health_names_the_last_failed_write_until_one_succeeds() {
+    let (harness, _) = setup("synthetic", false);
+    let consumer = harness.bind(reserved("class-owner"), None).await;
+    let runner = harness.bind(reserved("class-runner"), None).await;
+    let healthy = health(&harness).await;
+    assert!(!healthy["detail"].to_string().contains("can't save"));
+
+    fill_disk(&harness);
+    // The first decisions still fit into the free space of existing pages.
+    while consumer.call("route.select", &select()).await.0 == FrameType::Response {}
+    let full = health(&harness).await;
+    assert_eq!(full["status"], "degraded");
+    let detail = full["detail"].as_str().unwrap();
+    assert!(
+        detail.contains("routing can't save its data, because the disk is full"),
+        "{detail}"
+    );
+    free_disk(&harness);
+    ok(&consumer, "route.select", &select()).await;
+    assert_eq!(health(&harness).await["detail"], healthy["detail"]);
+
+    // The account writer commits on its own thread.
+    let other = lock(&harness);
+    runner.call("route.account_for", &account("locked")).await;
+    let locked = health(&harness).await;
+    assert!(
+        locked["detail"]
+            .to_string()
+            .contains("because its database is locked or busy"),
+        "{locked}"
+    );
+    drop(other);
+    // Nobody asks for anything, so only the background check can notice.
+    harness.store().retry_failed_write().unwrap();
+    assert_eq!(health(&harness).await["detail"], healthy["detail"]);
+}
+
+#[tokio::test]
+async fn a_refused_statement_is_not_a_storage_fault() {
+    let (harness, _) = setup("synthetic", false);
+    harness
+        .store()
+        .with_writer_for_test(|conn| conn.execute("INSERT INTO no_such_table VALUES (1)", []))
+        .unwrap_err();
+    assert_eq!(harness.store().failed_write(), None);
+}

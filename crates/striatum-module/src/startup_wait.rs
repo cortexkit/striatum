@@ -341,7 +341,7 @@ impl<'c, 'r, R: AsyncRead + Unpin + Send + 'r> StartupWait<'c, 'r, R> {
                     &self.credentials,
                     self.quota_cache,
                     Some(self.waiting_for.health_detail()),
-                    None,
+                    Vec::new(),
                 )
                 .await?;
                 self.drop_unbound_requests();

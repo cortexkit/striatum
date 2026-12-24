@@ -60,6 +60,8 @@ struct WriterMetrics {
     sql_ns: AtomicU64,
     commit_ns: AtomicU64,
     pending_commits: AtomicU64,
+    /// The storage fault that made the last write fail, until a write succeeds.
+    failed_write: Mutex<Option<StorageFault>>,
     /// Set when a block table changed outside an account command: the
     /// in-memory block state then misses that change, so the writer reloads
     /// it before its next batch.
@@ -391,10 +393,11 @@ impl ConnectionStore {
             let sql = (elapsed.as_nanos() as u64).saturating_sub(commit);
             self.metrics.sql_ns.fetch_add(sql, Ordering::Relaxed);
             self.metrics.commit_ns.fetch_add(commit, Ordering::Relaxed);
-            self.metrics.commits.fetch_add(
-                self.metrics.pending_commits.swap(0, Ordering::Relaxed),
-                Ordering::Relaxed,
-            );
+            let commits = self.metrics.pending_commits.swap(0, Ordering::Relaxed);
+            self.metrics.commits.fetch_add(commits, Ordering::Relaxed);
+            if commits > 0 {
+                self.note_written();
+            }
             record_stage_timing(StoreStageTiming {
                 writer_queue_ns: queue,
                 sql_ns: sql,
@@ -410,9 +413,37 @@ impl ConnectionStore {
                     .map_err(|error| cortexkit_store::StoreError::Backend(error.to_string()))
             }
         };
+        if let Err(error) = &result {
+            self.note_failed_write(&error.to_string());
+        }
         // Release the writer before formatting or printing a slow-holder line.
         crate::job_timing::writer_held(held.get(), caller);
         result
+    }
+
+    /// Remember why a write failed, if the disk or the database file is the
+    /// reason. An error in one statement says nothing about later writes.
+    pub(crate) fn note_failed_write(&self, error: &str) {
+        let Some(fault) = StorageFault::in_text(error) else {
+            return;
+        };
+        let mut failed = self.failed_write();
+        if failed.replace(fault) != Some(fault) {
+            tracing::warn!(error, "routing's store can't be written");
+        }
+    }
+
+    fn note_written(&self) {
+        if self.failed_write().take().is_some() {
+            tracing::warn!("routing's store can be written again");
+        }
+    }
+
+    fn failed_write(&self) -> std::sync::MutexGuard<'_, Option<StorageFault>> {
+        self.metrics
+            .failed_write
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
     pub fn with_read<T>(
@@ -458,6 +489,30 @@ impl ConnectionStore {
 }
 
 impl SqliteRouteStateStore {
+    /// The storage fault that made the last write to the store fail. `None` once
+    /// a write has succeeded.
+    pub fn failed_write(&self) -> Option<StorageFault> {
+        *self.store.failed_write()
+    }
+
+    /// Write again after a storage fault that can pass. Without requests hardly
+    /// anything is written, so health would keep naming a fault that is long
+    /// over. Storing a number that is already there changes nothing, but SQLite
+    /// has to write it.
+    pub fn retry_failed_write(&self) -> RouteStateResult<()> {
+        if !self.failed_write().is_some_and(StorageFault::can_pass) {
+            return Ok(());
+        }
+        self.store
+            .with_conn(|conn| {
+                let tx = crate::write_transaction(conn)?;
+                let version: i64 = tx.pragma_query_value(None, "user_version", |row| row.get(0))?;
+                tx.pragma_update(None, "user_version", version)?;
+                tx.commit()
+            })
+            .map_err(err)
+    }
+
     /// Number of maintenance acquisitions that attached the archive.
     #[cfg(any(test, feature = "test-support"))]
     pub fn archive_attachment_count_for_test(&self) -> u64 {

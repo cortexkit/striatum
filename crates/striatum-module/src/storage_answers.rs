@@ -35,6 +35,19 @@ pub(crate) const fn sentence(fault: StorageFault) -> &'static str {
     }
 }
 
+/// For health while routing works but its last write failed.
+pub(crate) fn while_serving(fault: StorageFault) -> String {
+    let advice = if fault.can_pass() {
+        ""
+    } else {
+        ". Restore AI Model Routing from Backup & Restore in Alfonso Desktop"
+    };
+    format!(
+        "routing can't save its data, because {}{advice}",
+        fault.reason()
+    )
+}
+
 /// For health while the start waits for the fault to pass.
 pub(crate) fn while_starting(fault: StorageFault) -> String {
     format!(

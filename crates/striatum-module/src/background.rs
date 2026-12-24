@@ -402,6 +402,8 @@ async fn account_tick_loop(store: SharedStore, period: std::time::Duration) {
             // pool instead.
             let store = Arc::clone(&store);
             let outcome = crate::stage_timing::spawn_job_blocking(move || {
+                // If it fails again, the store has noted that.
+                let _ = store.retry_failed_write();
                 crate::account_writer::tick(&store, crate::now_ms() as i64)
             })
             .await;
