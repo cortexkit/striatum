@@ -56,11 +56,32 @@ impl AccountState {
         hash: impl FnOnce(&str) -> String,
     ) -> Option<String> {
         let conversation = hash(self.selection_salt.as_deref()?);
+        self.login_of_live_run(principal, provider, &conversation, now)
+    }
+
+    fn login_of_live_decision(&self, decision_id: &str, now: i64) -> Option<String> {
+        self.admissions
+            .open
+            .iter()
+            .filter(|(_, open)| open.model_decision_id.as_deref() == Some(decision_id))
+            .find_map(|(_, open)| {
+                let row = compact_rows::expand_admission(&open.row);
+                self.login_of_live_run(&row.principal, &row.provider, &row.conversation_hash, now)
+            })
+    }
+
+    fn login_of_live_run(
+        &self,
+        principal: &str,
+        provider: &str,
+        conversation: &str,
+        now: i64,
+    ) -> Option<String> {
         let pin = self
             .admissions
-            .affinity(principal, &conversation, provider)?;
+            .affinity(principal, conversation, provider)?;
         self.inflight
-            .live_run(provider, &pin.account_id, principal, &conversation, now)?;
+            .live_run(provider, &pin.account_id, principal, conversation, now)?;
         Some(pin.credential_id.to_string())
     }
 

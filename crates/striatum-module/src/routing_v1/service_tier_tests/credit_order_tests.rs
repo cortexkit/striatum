@@ -192,3 +192,23 @@ async fn a_conversation_at_a_level_stays_on_its_credit_account() {
         assert_eq!(serve(&owner, &runner, "next-run", true).await, own);
     }
 }
+
+/// A selection doesn't end the run that is in progress, so it doesn't cost the
+/// conversation its cache either.
+#[tokio::test]
+async fn a_selection_during_a_run_stays_on_its_login() {
+    let _clock = crate::InjectedClock::set(NOW);
+    let harness = fixture([(100.0, true), (100.0, false)]).await;
+    let owner = harness.bind(reserved("tier-owner"), None).await;
+    let runner = harness.bind(reserved(RUNNER), None).await;
+    let runs = ["first", "second", "third"];
+    for id in runs {
+        assert_eq!(serve(&owner, &runner, id, true).await, "oauth:0", "{id}");
+        report(&runner, "admission_started", id).await;
+        publish([(100.0, true), (10.0, false)]);
+    }
+    for id in runs {
+        report(&runner, "run_finished", id).await;
+    }
+    assert_eq!(serve(&owner, &runner, "next", true).await, "oauth:1");
+}

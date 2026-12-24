@@ -368,6 +368,15 @@ impl Published<'_> {
         state.running_login(principal, provider, *now_ms, hash)
     }
 
+    /// The login of the run in progress that was admitted with this decision of
+    /// `route.select`. A continuation may have moved the run since.
+    pub(crate) fn login_of_live_decision(&self, decision_id: &str) -> Option<String> {
+        let Self::State { state, now_ms } = self else {
+            return None;
+        };
+        state.login_of_live_decision(decision_id, *now_ms)
+    }
+
     pub(crate) fn overlay_model_retirements(&self, facts: &mut [striatum_core::ModelFact]) {
         if let Some(blocks) = self.blocks() {
             blocks.overlay_model_retirements(facts);
