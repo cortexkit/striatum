@@ -3,6 +3,7 @@
 
 use super::*;
 
+mod bought_credit;
 mod credit_expiry;
 
 #[derive(Clone, Default)]
@@ -53,6 +54,9 @@ pub(crate) struct ClassContext {
     pub(super) route_fences: Vec<striatum_store::AccountRouteFence>,
     pub(super) transient_route_fences: Vec<striatum_store::AccountRouteFence>,
     pub(super) pool_walls: BTreeSet<(String, String)>,
+    /// Keys whose last credit the settings keep from this request. Only an
+    /// account request fills it, because selection reads the same from its walls.
+    pub(super) withheld_credit: BTreeSet<String>,
     pub(super) catalog: crate::broca_credentials::AuthCatalog,
     pub(super) targets: BTreeMap<String, String>,
     pub(super) vendorless_quota: quota_route::VendorlessQuota,
@@ -354,18 +358,26 @@ impl ClassContext {
         row: &'a cortexkit_claustrum_client::ListedCredential,
         fact: &'a striatum_core::ModelFact,
     ) -> impl Iterator<Item = &'a ReadingRecord> {
+        self.provider_readings(row, &fact.provider_id)
+    }
+
+    fn provider_readings<'a>(
+        &'a self,
+        row: &'a cortexkit_claustrum_client::ListedCredential,
+        provider_id: &'a str,
+    ) -> impl Iterator<Item = &'a ReadingRecord> {
         let index = self.reading_index();
         let linked = crate::broca_credentials::is_credential_keyed_api_key(row)
             .then(|| index.credential_keys.get(&row.id))
             .flatten()
             .into_iter()
             .flatten()
-            .filter(|record| {
+            .filter(move |record| {
                 record.reading.routing_provider().is_some_and(|provider| {
-                    provider == fact.provider_id
+                    provider == provider_id
                         || self
                             .targets
-                            .get(&fact.provider_id)
+                            .get(provider_id)
                             .is_some_and(|target| target == provider)
                 })
             });
@@ -1591,6 +1603,7 @@ impl ClassContext {
             route_fences,
             transient_route_fences,
             pool_walls,
+            withheld_credit: BTreeSet::new(),
             catalog,
             targets,
             tier_accounts: None,
@@ -2283,6 +2296,9 @@ impl ClassContext {
         row: &cortexkit_claustrum_client::ListedCredential,
         fact: &striatum_core::ModelFact,
     ) -> bool {
+        if self.withheld_credit.contains(&row.id) {
+            return false;
+        }
         // Keep account quota in the allocator's roster, not its entitlement
         // filter. A scheduled probe temporarily bypasses that quota restriction;
         // admission must still claim the attempt before sending.

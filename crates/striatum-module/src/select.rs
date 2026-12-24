@@ -3,6 +3,7 @@
 use super::*;
 #[cfg(test)]
 use crate::account_selection::class_context::LaunchRefusal;
+use striatum_core::quota::PurchasedCredit;
 
 /// One refresh snapshot supplies both profiles and provider reporting metadata.
 pub(crate) struct TaskProfileLookup {
@@ -286,7 +287,7 @@ pub(super) fn merge_live_quota_overlay(
     windows: &[ProviderUsage],
     facts: &[ModelFact],
     config: &config_overrides::LiveConfig,
-    purchased_credit_provider: Option<&str>,
+    purchased_credit: impl Fn(&ProviderUsage, &str) -> PurchasedCredit,
 ) {
     striatum_core::quota::merge_quota_overlay_with_weekly_reserve(
         snapshot,
@@ -294,8 +295,27 @@ pub(super) fn merge_live_quota_overlay(
         facts,
         config.quota_model_pools_ref(),
         |provider| config.allocator_policy_ref(provider).reserve_seven_day,
-        purchased_credit_provider,
+        purchased_credit,
     );
+}
+
+pub(super) fn provider_of(capacity: &str) -> &str {
+    capacity
+        .split_once('/')
+        .map_or(capacity, |(provider, _)| provider)
+}
+
+/// Media jobs aren't checked against the spending limit when their account is
+/// chosen, so bought credit doesn't open a key for them.
+fn media_purchased_credit(
+    config: &config_overrides::LiveConfig,
+    capacity: &str,
+) -> PurchasedCredit {
+    if config.limits_purchased_credit(provider_of(capacity)) {
+        PurchasedCredit::Withhold
+    } else {
+        PurchasedCredit::Ignore
+    }
 }
 
 pub(super) fn prepare_selection_inputs(
@@ -353,7 +373,9 @@ pub(super) fn prepare_selection_inputs_for_sweep(
         .as_ref()
         .and_then(|_| stale_quota_age_ms(quota_refreshed_at_ms, now as u64));
     if let Some(windows) = quota_windows.as_ref().filter(|_| stale_age_ms.is_none()) {
-        merge_live_quota_overlay(&mut snapshot, windows, &facts, config, None);
+        merge_live_quota_overlay(&mut snapshot, windows, &facts, config, |_, capacity| {
+            media_purchased_credit(config, capacity)
+        });
     }
     subscription_economics::overlay(&mut snapshot, &facts, now as i64, pricing);
     let quota_signal_json = quota_signal_json(

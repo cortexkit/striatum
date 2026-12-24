@@ -24,8 +24,8 @@ use crate::routing_v1::{consumers, runners::DescribeCache};
 use crate::settings_page::test_support_tests::{view, MODULE};
 
 pub(super) const NOW: u64 = 1_800_000_000_000;
-const RUNNER: &str = "broca";
-const WORKER: &str = "prefrontal.mason";
+pub(super) const RUNNER: &str = "broca";
+pub(super) const WORKER: &str = "prefrontal.mason";
 /// A plan whose fee includes the usage, so the catalog lists every model at
 /// zero. The recorded catalog shows the Kimi plan like that.
 const ZERO_PLAN: &str = "example-zero-plan";
@@ -49,7 +49,7 @@ pub(super) struct Customer {
 const UNKNOWN: (ChargeBasis, ChargeBasisSource) =
     (ChargeBasis::Unknown, ChargeBasisSource::Unknown);
 
-const fn customer(
+pub(super) const fn customer(
     name: &'static str,
     provider: &'static str,
     method: &'static str,
@@ -65,13 +65,13 @@ const fn customer(
     }
 }
 
-const PLAN_BY_METHOD: (ChargeBasis, ChargeBasisSource) =
+pub(super) const PLAN_BY_METHOD: (ChargeBasis, ChargeBasisSource) =
     (ChargeBasis::SubscriptionIncluded, ChargeBasisSource::Method);
 const PLAN_BY_PERSON: (ChargeBasis, ChargeBasisSource) = (
     ChargeBasis::SubscriptionIncluded,
     ChargeBasisSource::Override,
 );
-const METERED: (ChargeBasis, ChargeBasisSource) =
+pub(super) const METERED: (ChargeBasis, ChargeBasisSource) =
     (ChargeBasis::MeteredApi, ChargeBasisSource::Method);
 
 pub(super) const CUSTOMERS: [Customer; 13] = [
@@ -446,6 +446,7 @@ fn enroll_runner(credentials: &mut BrocaCredentials) {
         "xai",
         "kimi-code-plan-global",
         "ollama-cloud",
+        "deepseek",
         ZERO_PLAN,
         MIXED_PLAN,
     ] {

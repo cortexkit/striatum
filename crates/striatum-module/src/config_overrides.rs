@@ -1153,14 +1153,26 @@ impl LiveConfig {
         self.compiled.metered_fallback.contains(provider)
     }
 
-    /// Whether `consumer`'s pinned runs may spend `provider`'s purchased API
-    /// credit. Names match exactly: a dotted child of a listed consumer is not
-    /// covered, because this permission spends money.
+    /// Whether the settings list `consumer` among the tasks whose pinned runs may
+    /// spend `provider`'s purchased API credit. Names match exactly: a dotted
+    /// child of a listed consumer is not covered, because this permission spends
+    /// money.
     pub(crate) fn purchased_credit_for(&self, provider: &str, consumer: &str) -> bool {
         self.config
             .purchased_credit_for
             .get(provider)
             .is_some_and(|consumers| consumers.iter().any(|name| name == consumer))
+    }
+
+    pub(crate) fn limits_any_purchased_credit(&self) -> bool {
+        !self.config.purchased_credit_for.is_empty()
+    }
+
+    /// Whether the settings say who may spend `provider`'s purchased credit, if
+    /// only by an empty list. Then nobody else may. Without an entry it is
+    /// ordinary pay-per-use money.
+    pub(crate) fn limits_purchased_credit(&self, provider: &str) -> bool {
+        self.config.purchased_credit_for.contains_key(provider)
     }
 
     /// The `routing/v1` consumer ids, in id order.
@@ -1670,7 +1682,7 @@ struct RoutingConfigFile {
     #[serde(default = "default_head_agents")]
     #[schemars(title = "Agents allowed to use reserved quota")]
     head_agents: Vec<String>,
-    /// Tasks whose pinned runs may spend a provider's bought API credit, by provider ID.
+    /// Who may spend the API credit you bought at a provider, by provider ID. Without an entry, it's used like any other pay-per-use key. A list names the only tasks that may spend it, on runs that name one of the provider's models. An empty list means no task.
     #[serde(default)]
     #[schemars(title = "Tasks allowed to spend bought API credit")]
     purchased_credit_for: BTreeMap<String, Vec<String>>,
