@@ -107,10 +107,6 @@ impl Request {
         {
             return refuse("task", "task doesn't use a language model");
         }
-        // The settings page doesn't show simulated picks for decision tasks.
-        if super::classifier::matches_consumer(&self.task) {
-            return refuse("task", "classifier tasks can't be simulated");
-        }
         let classes = panel_classes(&self.task);
         match &self.class {
             None if classes.is_empty() => Ok(()),

@@ -307,6 +307,8 @@ pub(super) struct DecisionModels<'a> {
     pub recoverable: &'a dyn Fn(&crate::routing_v1::classifier::RankedRoutes) -> HashSet<String>,
     /// Whether the settings and the catalog let the task use a model.
     pub usable: &'a dyn Fn(&ModelFact) -> bool,
+    /// What stops a model, whatever the difficulty.
+    pub prepared: Prepared,
 }
 
 /// Which demands share an answer.
@@ -384,7 +386,8 @@ impl<'a> TaskQuery<'a> {
                     selection.recovery_available = (decisions.recoverable)(order);
                     selection.classifier_order = Some(order.clone());
                 }
-                let outcome = selection.outcome(&mut routes, self.cost_at.is_some());
+                let outcome =
+                    selection.outcome(&mut routes, decisions.as_ref(), self.cost_at.is_some());
                 marks_lifted |= selection.marks_lifted.get();
                 let known = answer.outcomes.iter().position(|known| *known == outcome);
                 let at = known.unwrap_or_else(|| {
@@ -403,9 +406,7 @@ impl<'a> TaskQuery<'a> {
             // Only the simulation shows them. The page compares models by their
             // chat scores, and a grade for decisions is on another scale.
             if let Some(point) = self.cost_at {
-                let scoring = prepared.automatic(&selection);
-                answer.candidates =
-                    selection.decision_candidates(decisions, &scoring.routes, point.iq.round());
+                answer.candidates = selection.decision_candidates(decisions, point.iq.round());
             }
         } else {
             let prepared = selection.prepared().expect("only classifiers have none");
@@ -552,8 +553,14 @@ impl<'a> Selection<'a> {
         }
     }
 
-    /// `follow` asks for the next routes also where nothing else needs them.
-    fn outcome(&self, routes: &mut RouteChoices, follow: bool) -> PointOutcome {
+    /// `follow` asks for the decision models after the picked one. Unlike those
+    /// of a chat task, each takes a scoring pass of its own.
+    fn outcome(
+        &self,
+        routes: &mut RouteChoices,
+        decisions: Option<&DecisionModels<'_>>,
+        follow: bool,
+    ) -> PointOutcome {
         if let Some(preview) = self.prepared() {
             preview.following.borrow_mut().clear();
         }
@@ -561,7 +568,11 @@ impl<'a> Selection<'a> {
             let mut refusal = PreviewRefusal::from(failure.code_and_reason());
             if let Undecided::Score(_, error) = &failure {
                 refusal.temporary = error.reason == RouteFailureReason::NoAvailableModel
-                    && (error.earliest_reset.is_some() || self.allowed_route_out_of_quota());
+                    && (error.earliest_reset.is_some()
+                        || match decisions {
+                            Some(decisions) => self.decision_model_out_of_quota(decisions),
+                            None => self.allowed_route_out_of_quota(),
+                        });
             }
             refusal
         })?;
@@ -586,7 +597,6 @@ impl<'a> Selection<'a> {
         let following = if decided.basis != Basis::Automatic {
             Vec::new()
         } else if let Some(order) = &self.classifier_order {
-            // Unlike a chat model's, these take a scoring pass each.
             follow
                 .then(|| self.later_decision_picks(order, &decided.selected))
                 .into_iter()
@@ -784,15 +794,40 @@ impl<'a> Selection<'a> {
             .filter(|next| self.account_check(next).is_ok())
     }
 
+    /// Whether the task could use this decision model by itself or by its order.
+    fn allows_decision_model(
+        &self,
+        decisions: &DecisionModels<'_>,
+        fact: &ModelFact,
+        route_key: &str,
+    ) -> bool {
+        (decisions.usable)(fact) && (!fact.named_only || self.names_model(false, Some(route_key)))
+    }
+
+    /// The counterpart of [`Self::allowed_route_out_of_quota`] for the models
+    /// that the present difficulty leaves.
+    fn decision_model_out_of_quota(&self, decisions: &DecisionModels<'_>) -> bool {
+        let Some(order) = &self.classifier_order else {
+            return false;
+        };
+        let scoring = decisions.prepared.automatic(self);
+        self.facts.iter().any(|fact| {
+            let key = fact_route_key(fact);
+            order.tries(&key)
+                && self.allows_decision_model(decisions, fact, &key)
+                && matches!(
+                    self.readiness(fact, &scoring.routes),
+                    Readiness::OutOfQuota { .. }
+                )
+        })
+    }
+
     /// The decision models that routing may pick by itself for the task, judged
     /// by what orders them: their grades for decisions and their input prices.
     /// The task never compares their EQ.
-    fn decision_candidates(
-        &self,
-        decisions: &DecisionModels<'_>,
-        routes: &RoutePreview<'_>,
-        iq: f64,
-    ) -> Vec<Candidate> {
+    fn decision_candidates(&self, decisions: &DecisionModels<'_>, iq: f64) -> Vec<Candidate> {
+        let scoring = decisions.prepared.automatic(self);
+        let routes = &scoring.routes;
         let credentials = self.deps.broca_credentials.lock().ok();
         let pin = self
             .request
@@ -812,10 +847,7 @@ impl<'a> Selection<'a> {
                     None => decisions
                         .routes
                         .reach(&route_key)
-                        .filter(|_| (decisions.usable)(fact))
-                        .filter(|_| {
-                            !fact.named_only || self.names_model(false, Some(route_key.as_str()))
-                        }),
+                        .filter(|_| self.allows_decision_model(decisions, fact, &route_key)),
                 }?;
                 let price = credentials.as_ref().and_then(|credentials| {
                     crate::routing_v1::classifier::input_price(credentials, fact)

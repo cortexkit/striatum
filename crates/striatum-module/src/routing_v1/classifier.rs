@@ -305,10 +305,12 @@ impl RankedRoutes {
     }
 
     pub(super) fn permits_recovery(&self, route: &str) -> bool {
-        !self.graded
-            || self
-                .entries()
-                .any(|(key, exact)| key == route || (!exact && stands_for(key, route)))
+        !self.graded || self.tries(route)
+    }
+
+    pub(super) fn tries(&self, route: &str) -> bool {
+        self.entries()
+            .any(|(key, exact)| key == route || (!exact && stands_for(key, route)))
     }
 
     /// Whether the task's order names this route, rather than its price.

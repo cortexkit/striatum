@@ -1919,6 +1919,7 @@ async fn select_at_tier_attempt(
                 routes,
                 recoverable: &classifier_recoverable,
                 usable: &usable,
+                prepared: Default::default(),
             });
         query.answer(selection, demand_for, decisions);
         return Ok(SelectionAttempt::Selected(Value::Null));
