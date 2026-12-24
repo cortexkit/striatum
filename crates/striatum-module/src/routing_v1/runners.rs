@@ -435,7 +435,7 @@ impl Registry {
             })
             .map(|fact| format!("{}/{}", fact.provider_id, fact.model_id))
             .collect();
-        let reachable = if credentials.listing_is_fresh(now_ms) {
+        let reachable = if credentials.listing_serves_selection(now_ms) {
             models.clone()
         } else {
             BTreeSet::new()
@@ -557,7 +557,7 @@ impl Registry {
                             d.starts_sessions
                         }
                     });
-                let listing_fresh = credentials.listing_is_fresh(now_ms);
+                let listing_usable = credentials.listing_serves_selection(now_ms);
                 let serves = credentials.runner_serves.get(&policy.module);
                 let serves_status = match declaration.and_then(|d| d.harnesses.as_ref()) {
                     Some(harnesses) => harnesses.iter().cloned().map(Some).collect::<Vec<_>>(),
@@ -622,10 +622,10 @@ impl Registry {
                         );
                     if keyless || has_login {
                         statically_reachable_models.insert(key.clone());
-                        // An old vault listing can still define the quality range
-                        // used for ranking, but cannot authorize a new send.
-                        // Keyless models don't use the listing.
-                        if keyless || listing_fresh {
+                        // A vault listing past its limit can still define the
+                        // quality range used for ranking, but cannot authorize a
+                        // new send. Keyless models don't use the listing.
+                        if keyless || listing_usable {
                             reachable_models.insert(key);
                         }
                     } else if unoffered {
@@ -1448,6 +1448,11 @@ impl Discovery<'_> {
             }
         }
         self.cache.complete_pass();
+        if let Ok(mut credentials) = self.credentials.lock() {
+            if credentials.awaiting_runners {
+                credentials.awaiting_runners = false;
+            }
+        }
         true
     }
 

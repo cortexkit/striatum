@@ -63,6 +63,8 @@ mod panels;
 mod panels_estimate_tests;
 #[cfg(test)]
 mod panels_tests;
+#[cfg(test)]
+mod readiness_tests;
 mod reads;
 pub(crate) mod report;
 #[cfg(all(test, any(target_os = "linux", target_os = "macos", windows)))]

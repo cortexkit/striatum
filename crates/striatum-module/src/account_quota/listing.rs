@@ -254,6 +254,7 @@ pub(crate) fn restore_credential_listing(
                 );
             }
             credentials.apply_listing(&listing, row.fetched_at.max(0) as u64);
+            credentials.note_restored(crate::now_ms());
             if !complete(&roster) {
                 credentials.reread_listing();
             }

@@ -2757,13 +2757,10 @@ impl ClassContext {
     }
 
     pub(super) fn roster(&self, accounts: Vec<AccountView>) -> Roster {
-        let (view, at) = self
-            .credentials
-            .listing_version()
-            .unwrap_or(("unavailable", 0));
+        let view = self.credentials.listing_version().map(|(view, _)| view);
         Roster {
-            view_digest: view.into(),
-            fetched_at_ms: at as i64,
+            view_digest: view.unwrap_or("unavailable").into(),
+            fetched_at_ms: self.credentials.listing_usable_from().unwrap_or(0) as i64,
             accounts,
         }
     }

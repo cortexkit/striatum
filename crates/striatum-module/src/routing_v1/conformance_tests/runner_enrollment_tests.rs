@@ -141,6 +141,7 @@ async fn open_peer(target: Value, settings: bool, should_send: bool) {
             .await;
         }
     });
+    harness.credentials().lock().unwrap().awaiting_runners = true;
     let poller = tokio::spawn(super::super::runners::refresh_loop(
         path,
         harness.credentials(),
@@ -149,6 +150,13 @@ async fn open_peer(target: Value, settings: bool, should_send: bool) {
         Default::default(),
     ));
     let result = tokio::time::timeout(Duration::from_secs(5), &mut peer).await;
+    // The pass that asked every runner ends the wait for the runners.
+    let asked_all = tokio::time::timeout(Duration::from_secs(5), async {
+        while harness.credentials().lock().unwrap().awaiting_runners {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await;
     poller.abort();
     let _ = poller.await;
     if result.is_err() {
@@ -158,6 +166,7 @@ async fn open_peer(target: Value, settings: bool, should_send: bool) {
     result
         .expect("runner target check or catalog re-read did not complete")
         .unwrap();
+    asked_all.expect("a complete pass must end the wait for the runners");
 }
 
 #[tokio::test]

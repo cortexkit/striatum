@@ -62,6 +62,7 @@ mod price_answer;
 #[cfg(test)]
 mod price_answer_tests;
 mod priced_routes;
+pub(super) mod readiness;
 mod refusals;
 mod saved_reset;
 mod speed_twin_pin;
@@ -435,6 +436,14 @@ async fn select_with_profile_lookup_kind(
     .await;
     if let (Err(refusal), Some(slot)) = (&mut result, &request.pin_slot) {
         if refusal.code.as_str() == "pin_unavailable" {
+    if !panel_seat {
+        // A panel decides this for all its seats together.
+        if let Err(refusal) = &mut result {
+            if let Some(not_ready) = readiness::not_ready_instead(refusal, deps) {
+                *refusal = not_ready;
+            }
+        }
+    }
             refusal.detail.insert("pin".into(), json!(slot));
         }
     }
