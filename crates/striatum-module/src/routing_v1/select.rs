@@ -930,6 +930,8 @@ struct SelectionInputs {
     slot_pin: Option<String>,
     project_pin: Option<String>,
     twin_pin_tier: Option<cortexkit_role_routing::service_tier::ServiceTier>,
+    /// The consumer's settings pin, for when the request's own pin falls back.
+    fallback_pin: Option<String>,
     workload: Option<effort_preview::Workload>,
     consumer_pinned: bool,
     now: f64,
@@ -1108,18 +1110,30 @@ async fn prepare_selection(
     // An operator's consumer pin is a hard selection, not a one-route ladder:
     // it bypasses automatic pin-only fences but still uses all pin admission
     // and account checks. Never let a caller's fallback preference replace it.
-    let consumer_pinned =
-        request.pin.is_none() && request.pin_slot.is_none() && consumer_policy.pin.is_some();
-    if consumer_pinned {
-        let pin = consumer_policy.pin.as_ref().unwrap();
-        request.pin = Some(pin.variant.as_ref().map_or_else(
+    let mut operator_pin = consumer_policy.pin.as_ref().map(|pin| {
+        pin.variant.as_ref().map_or_else(
             || pin.model.clone(),
             |variant| format!("{}:{variant}", pin.model),
-        ));
+        )
+    });
+    let consumer_pinned =
+        request.pin.is_none() && request.pin_slot.is_none() && operator_pin.is_some();
+    if consumer_pinned {
+        request.pin = operator_pin.take();
         request.pin_fallback = None;
     }
     let mut slot_pin = request
         .pin_slot
+    // A caller's pin that falls back leaves a request without a pin, and the
+    // operator's pin decides those.
+    let mut fallback_pin =
+        operator_pin.filter(|_| request.pin_fallback == Some(PinFallback::Route));
+    speed_twin_pin::resolve_fallback(
+        &request,
+        &mut fallback_pin,
+        &shared.facts,
+        &shared.catalog_targets,
+    )?;
         .as_deref()
         .and_then(|slot| operator_config.select_slot_pin(slot));
     let mut project_pin = request
@@ -1379,6 +1393,7 @@ async fn prepare_selection(
         slot_pin,
         project_pin,
         twin_pin_tier,
+        fallback_pin,
         workload,
         consumer_pinned,
         now,
@@ -1771,6 +1786,7 @@ async fn select_at_tier_attempt(
         slot_pin: inputs.slot_pin.as_deref(),
         project_pin,
         continuing,
+        fallback_pin: inputs.fallback_pin.as_deref(),
         available,
         usable,
         unpriceable,
@@ -2364,6 +2380,8 @@ struct Selection<'a> {
     slot_pin: Option<&'a str>,
     project_pin: Option<&'a str>,
     /// The model of the conversation this request continues.
+    /// The consumer's settings pin, for when the request's own pin falls back.
+    fallback_pin: Option<&'a str>,
     continuing: Option<String>,
     available: &'a HashSet<String>,
     /// The available routes that an account can serve right now.

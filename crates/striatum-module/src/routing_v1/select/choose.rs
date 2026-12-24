@@ -120,7 +120,8 @@ impl Selection<'_> {
     /// model, then the mode.
     /// A pin does not fall through unless the request asks for it with
     /// `pin_fallback: "route"`: then a pin that cannot be served is dropped
-    /// before the order runs, and the order runs as for an unpinned request.
+    /// before the order runs, and the order runs as for an unpinned request,
+    /// starting with the pin in the consumer's settings.
     /// The continuing model falls through once it is no longer allowed. Older
     /// request bodies that name a `targetAgent` never reach this path.
     fn choose(&self) -> Result<Choice, Refusal> {
@@ -130,7 +131,7 @@ impl Selection<'_> {
         let (usable, available) = (self.usable, self.available);
         let (project_pin, continuing) = (self.project_pin, self.continuing.as_deref());
         let classifier = self.classifier_order.is_some();
-        let request_pin_exempt = self.consumer_pinned
+        let mut request_pin_exempt = self.consumer_pinned
             || (request.pin.is_none() && request.pin_slot.is_some())
             || request.pin_origin == Some(PinOrigin::User)
             || request_pin_is_keep_free_exempt(request.pin.as_deref(), consumer_policy, facts);
@@ -159,6 +160,10 @@ impl Selection<'_> {
                 // the pin's eligible accounts have no concurrency capacity.
                 pin_reason = Some(refused_pin_reason(&refusal));
                 request_pin = None;
+            }
+            if let (None, Some(pin)) = (&request_pin, self.fallback_pin) {
+                request_pin = Some(pin.to_owned());
+                request_pin_exempt = true;
             }
         }
         let mut ladder_variant = None;
@@ -401,7 +406,11 @@ impl Selection<'_> {
                     select_policy::OrderBasis::Continuing => None,
                 };
                 let basis = match order {
-                    select_policy::OrderBasis::RequestPin if self.consumer_pinned => {
+                    // After a fallback, the only pin left in the request's
+                    // place is the one in the consumer's settings.
+                    select_policy::OrderBasis::RequestPin
+                        if self.consumer_pinned || pin_reason.is_some() =>
+                    {
                         Basis::ConsumerPin
                     }
                     select_policy::OrderBasis::RequestPin => Basis::RequestPin,

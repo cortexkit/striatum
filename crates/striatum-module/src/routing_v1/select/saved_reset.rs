@@ -135,6 +135,7 @@ impl Selection<'_> {
                 .as_deref()
                 .or(self.slot_pin)
                 .filter(|_| self.request.pin_fallback != Some(PinFallback::Route))
+                .or(self.fallback_pin)
                 .or(self.project_pin)?;
             let parsed = work_model_pin::parse_pin(pin, self.facts)?;
             let (route, capacity) = work_model_pin::route_keys(&parsed, self.facts);
