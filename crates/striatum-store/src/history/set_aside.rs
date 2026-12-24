@@ -187,7 +187,8 @@ fn drop_older_copies(archive: &Path) {
     }
 }
 
-/// Open the store's file or its archive without changing what it holds.
+/// Open the store's file or its archive at a start, without changing what it
+/// holds. SQLite may still write to the file, to undo an unfinished creation.
 pub(super) fn open_to_judge(file: &Path) -> rusqlite::Result<Connection> {
     let conn = if beside(file, "-journal").exists() {
         // The process died while SQLite was still creating the file, before it
@@ -207,12 +208,14 @@ pub(super) fn open_to_judge(file: &Path) -> rusqlite::Result<Connection> {
 }
 
 /// Judge the archive's file. An error means that it can't be judged now, and
-/// names the file.
+/// names the file. `open` opens it: a start may let SQLite undo an unfinished
+/// write in it, `ck doctor` must not.
 pub(crate) fn look_at(
     archive: &Path,
     owner: &str,
     state: Option<&Binding>,
     whole_file: bool,
+    open: impl FnOnce(&Path) -> rusqlite::Result<Connection>,
 ) -> RouteStateResult<Found> {
     let refuse = |reason: &dyn std::fmt::Display| err(format!("{}: {reason}", archive.display()));
     let length = match std::fs::metadata(archive) {
@@ -235,7 +238,7 @@ pub(crate) fn look_at(
             "the file is empty, but its write-ahead log is not".into(),
         )));
     }
-    let judged = open_to_judge(archive).and_then(|conn| {
+    let judged = open(archive).and_then(|conn| {
         let found = judge(&conn, owner, state)?;
         if whole_file && matches!(found, Found::Paired | Found::Unused) {
             if let Some(problem) = quick_check(&conn)? {
@@ -267,7 +270,13 @@ fn make_room(
     let _lease = cortexkit_store::acquire_store_lease(descriptor).map_err(|error| named(&error))?;
     let interrupted = finish_interrupted(archive).map_err(|error| named(&error))?;
     let marked = check_is_due(archive);
-    let found = look_at(archive, &descriptor.module_id, state, whole_file || marked)?;
+    let found = look_at(
+        archive,
+        &descriptor.module_id,
+        state,
+        whole_file || marked,
+        open_to_judge,
+    )?;
     let replaced = match found {
         Found::Paired | Found::Unused | Found::Newer => None,
         Found::Unusable(Problem::Missing) => {

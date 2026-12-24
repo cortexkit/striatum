@@ -194,6 +194,7 @@ fn an_unusable_archive_is_set_aside_unchanged_and_routing_starts() {
                 .unwrap()
                 .as_ref(),
             false,
+            open_to_judge,
         )
         .unwrap();
         let Found::Unusable(problem) = found else {
@@ -341,24 +342,10 @@ fn a_start_continues_after_every_point_where_the_one_before_it_died() {
 
 #[test]
 fn a_store_whose_creation_was_cut_short_opens_at_the_next_start() {
-    use crate::doctor_probe::{probe_database, probe_pair, DatabaseKind, DatabaseProbe, PairProbe};
-
     let folder = Folder {
         dir: ScratchDir::new("first-start-cut-short"),
     };
     leave_unfinished_creation(&folder.state());
-    assert!(matches!(
-        probe_database(&folder.state(), DatabaseKind::State, true).unwrap(),
-        DatabaseProbe::Offline {
-            newer_version: None,
-            integrity_error: None
-        }
-    ));
-    assert!(matches!(
-        probe_pair(&folder.state()).unwrap(),
-        PairProbe::Fits
-    ));
-
     drop(folder.open());
     assert!(!beside(&folder.state(), "-journal").exists());
     folder.assert_works("after a creation that was cut short");

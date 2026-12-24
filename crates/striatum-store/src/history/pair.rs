@@ -240,14 +240,18 @@ fn archive_has_no_rows(conn: &Connection) -> rusqlite::Result<bool> {
 
 /// Look at the store's file before taking its lease, so a store this build
 /// can't open is refused without changing it. The archive is judged later,
-/// under the lease, because an unusable one is replaced.
-pub(crate) fn inspect_state(path: &str) -> RouteStateResult<Option<Binding>> {
+/// under the lease, because an unusable one is replaced. `open` opens the file:
+/// a start may let SQLite undo an unfinished write in it, `ck doctor` must not.
+pub(crate) fn inspect_state(
+    path: &str,
+    open: impl FnOnce(&Path) -> rusqlite::Result<Connection>,
+) -> RouteStateResult<Option<Binding>> {
     let state = Path::new(path);
     if !state.exists() {
         return Ok(None);
     }
     let named = |error: rusqlite::Error| err(format!("{path}: {error}"));
-    let connection = set_aside::open_to_judge(state).map_err(named)?;
+    let connection = open(state).map_err(named)?;
     let recorded = version(&connection, ROUTE_STATE_NAMESPACE).map_err(named)?;
     let binding = state_binding(&connection, path, recorded)?;
     refuse_moved_rows(&connection)?;
