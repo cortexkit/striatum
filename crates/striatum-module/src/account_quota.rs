@@ -2493,7 +2493,7 @@ fn persist_roster(
     Ok(())
 }
 
-/// The status operation's reply: the report plus the loop's own health.
+/// What `--account-quota-dry-run` prints: the report plus how reading it went.
 pub fn status_json(state: &AccountQuotaState, now_ms: i64) -> Value {
     let report = build_report(
         &state.readings,
