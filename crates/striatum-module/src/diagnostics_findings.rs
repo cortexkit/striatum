@@ -790,7 +790,7 @@ fn account_pool_blocks(blocks: &[DiagnosticAccountBlock], now_ms: i64) -> Vec<Fi
                     "expires_at_ms": expires_ms,
                     "observed_at_ms": block.observed_at,
                 })],
-                hint: "The account's quota pool is confirmed exhausted; routing serves the pool's models from other accounts until it resets. Check route.account_quota_status if it outlasts its reset.".to_owned(),
+                hint: "The account's quota pool is confirmed exhausted; routing serves the pool's models from other accounts until it resets. If it outlasts its reset, check with `ck health striatum` that quota readings still arrive.".to_owned(),
             })
         })
         .collect()
