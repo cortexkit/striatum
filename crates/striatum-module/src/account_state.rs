@@ -536,6 +536,28 @@ impl AccountCommand<'_> {
         })
     }
 
+    /// The admission that the newest live run of a conversation on `account`
+    /// was admitted with. A run that an earlier `continue` moved has a
+    /// reservation there; its own admission is the one it started with.
+    pub(crate) fn live_run_on_pin(
+        &self,
+        principal: &str,
+        conversation: &str,
+        provider: &str,
+        account: &str,
+    ) -> Option<String> {
+        let state = self.state.as_deref()?;
+        let (admission, run) =
+            state
+                .inflight
+                .live_run(provider, account, principal, conversation, self.now_ms)?;
+        Some(
+            run.and_then(|run| state.admissions.continued_from(principal, run, admission))
+                .unwrap_or(admission)
+                .to_owned(),
+        )
+    }
+
     /// The ledger and the waiters of the working state, for the concurrency
     /// check. `None` when this view has no working state (a private copy
     /// built for a preview or a test), which keeps neither.

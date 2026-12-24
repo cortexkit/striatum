@@ -90,6 +90,9 @@ struct PendingCard {
     card_id: String,
     owner: String,
     hold_id: Option<String>,
+    /// The run that a renewal or reassignment asked for. The card has no use
+    /// once that run ends, even if its own admission is never released.
+    run: Option<Key>,
 }
 
 #[derive(Clone, Debug)]
@@ -119,6 +122,7 @@ enum Phase {
         admission_body: Arc<OnceLock<String>>,
         standing: Option<Proposal>,
         paid_credits: Arc<AtomicBool>,
+        run: Arc<Mutex<Option<ServedRun>>>,
     },
     Commit {
         proposal: Proposal,
@@ -142,6 +146,18 @@ struct Proposal {
     input_tokens: u64,
     /// Peak-hour schedules for the route, evaluated at the admission instant.
     time_windows: RouteTimeWindows,
+    run: Option<ServedRun>,
+}
+
+/// The live run whose shared pin a renewal or reassignment asks about. The
+/// Spending Tracker matches priced spend to the id this run was admitted
+/// under, so a hold placed under the new admission's own id would never be
+/// matched and would count the same money a second time.
+#[derive(Clone, Debug)]
+pub(crate) struct ServedRun {
+    pub(crate) admission_id: String,
+    /// The run stays on the sign-in that it was admitted on.
+    pub(crate) stays: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -205,6 +221,15 @@ fn continuation_budget_key(run: &str, paid_moves: u64) -> String {
     }
 }
 
+/// Whether `route.account_for` checks spending before it answers `params`: for
+/// every mode that can offer a sign-in, except `continue`, which has its own
+/// question about the paused run.
+pub(crate) fn asks_before_answering(params: &Value) -> bool {
+    params["mode"]
+        .as_str()
+        .is_none_or(|mode| matches!(mode, "admit" | "renew" | "reassign"))
+}
+
 pub(crate) fn finished_admission(result: &Value) -> bool {
     let observation = &result["observation"];
     observation["bound"] == true
@@ -220,6 +245,12 @@ impl Pass {
     pub(crate) fn note_paid_credits(&self, uses_paid_credits: bool) {
         if let Phase::Propose { paid_credits, .. } = &self.phase {
             paid_credits.store(uses_paid_credits, Ordering::Relaxed);
+        }
+    }
+
+    pub(crate) fn note_run(&self, served: Option<ServedRun>) {
+        if let Phase::Propose { run, .. } = &self.phase {
+            *run.lock().unwrap() = served;
         }
     }
 
@@ -309,6 +340,7 @@ impl Pass {
                 output,
                 admission_body,
                 paid_credits,
+                run,
                 ..
             } => {
                 let method = account["method"].as_str();
@@ -342,6 +374,7 @@ impl Pass {
                     fact,
                     input_tokens,
                     time_windows,
+                    run: run.lock().unwrap().clone(),
                 });
                 Err(AdmissionError::Budget)
             }
@@ -391,6 +424,11 @@ impl Budget {
     }
 
     #[cfg(test)]
+    pub(super) fn forget_holds_for_test(&self) {
+        self.0.lock().unwrap().holds.clear();
+    }
+
+    #[cfg(test)]
     pub(super) fn owner_for_test(&self) -> Option<String> {
         self.1.owner_for_test()
     }
@@ -419,9 +457,24 @@ impl Budget {
             let mut state = self.0.lock().unwrap();
             state.standing.remove(&original);
             state.continuation_pending.remove(&original);
-            let Some(cards) = state.pending_cards.remove(&original) else {
+            let asked_for_run: Vec<_> = state
+                .pending_cards
+                .iter()
+                .filter(|(_, cards)| {
+                    cards
+                        .values()
+                        .any(|card| card.run.as_ref() == Some(&original))
+                })
+                .map(|(admission, _)| admission.clone())
+                .collect();
+            let mut cards = state.pending_cards.remove(&original).unwrap_or_default();
+            for admission in asked_for_run {
+                state.standing.remove(&admission);
+                cards.extend(state.pending_cards.remove(&admission).unwrap_or_default());
+            }
+            if cards.is_empty() {
                 return;
-            };
+            }
             let hold = state.holds.get(&original).and_then(|run| {
                 cards
                     .values()
@@ -504,6 +557,7 @@ impl Budget {
                     .filter(|_| !continuation)
                     .map(|prior| prior.proposal.clone()),
                 paid_credits: Arc::default(),
+                run: Arc::default(),
             },
         };
         let reply = allocate(pass);
@@ -515,6 +569,13 @@ impl Budget {
         else {
             return reply;
         };
+        let run_key = proposal
+            .run
+            .as_ref()
+            .map(|run| (original.0.clone(), run.admission_id.clone()));
+        let run_hold = run_key
+            .as_ref()
+            .and_then(|run| self.0.lock().unwrap().holds.get(run).cloned());
         let (request, estimate) = if let Some(prior) = previous {
             if !continuation && prior.proposal.fingerprint != proposal.fingerprint {
                 return R::refused(admission_conflict());
@@ -537,8 +598,19 @@ impl Budget {
             // Budget matches priced spend to the original run id. Under
             // budget/v1's repeat rule, a no-hold allow is checked again, but
             // an allow that placed a hold (even if we timed out) replays it.
+            // So a renewal that keeps its sign-in repeats the run's own
+            // question and adds nothing, and a move asks its own question
+            // only when it can name the hold to extend. Without that hold (it
+            // was never placed, or routing restarted) the run's own id finds
+            // it or places it where the run's spend is matched.
             let request_id = if let Some(run) = existing_hold.as_ref().filter(|_| continuation) {
                 continuation_budget_key(&original.1, run.paid_moves)
+            } else if let Some(run) = proposal
+                .run
+                .as_ref()
+                .filter(|run| run.stays || run_hold.is_none())
+            {
+                run.admission_id.clone()
             } else {
                 original.1.clone()
             };
@@ -568,9 +640,14 @@ impl Budget {
                 .scope
                 .as_ref()
                 .and_then(|scope| scope.project_id.clone());
-            request.hold_id = continuation
-                .then(|| existing_hold.as_ref().map(|run| run.hold.hold_id.clone()))
-                .flatten();
+            request.hold_id = if continuation {
+                existing_hold.as_ref()
+            } else {
+                run_hold
+                    .as_ref()
+                    .filter(|_| proposal.run.as_ref().is_some_and(|run| !run.stays))
+            }
+            .map(|run| run.hold.hold_id.clone());
             request.card = card;
             (request, estimate)
         };
@@ -590,6 +667,7 @@ impl Budget {
                                 card_id: card_id.clone(),
                                 owner: endpoint.module.clone(),
                                 hold_id: request.hold_id.clone(),
+                                run: run_key.clone(),
                             },
                         );
                 }
@@ -669,8 +747,9 @@ impl Budget {
         if !answer.placed(continuation) {
             if let (Some(endpoint), Some(hold)) = (endpoint, &hold) {
                 // Releasing an extension of the still-running original hold
-                // would close that hold, not just undo this continuation.
-                if request.hold_id.as_ref() != Some(&hold.hold_id) {
+                // would close that hold, not just undo this continuation. The
+                // same holds for a renewal that repeated the run's question.
+                if request.hold_id.as_ref() != Some(&hold.hold_id) && run_key.is_none() {
                     self.1.release(endpoint, &hold.hold_id).await;
                 }
             }
@@ -690,6 +769,11 @@ impl Budget {
                 .map_or(u64::from(continuation), |run| {
                     run.paid_moves.saturating_add(1)
                 });
+            if let Some(run) = run_key {
+                let paid_moves = run_hold.map_or(0, |run| run.paid_moves);
+                let hold = hold.clone();
+                state.holds.insert(run, RunHold { hold, paid_moves });
+            }
             state.holds.insert(original, RunHold { hold, paid_moves });
         } else if continuation {
             if let Some(run) = state.holds.get_mut(&original) {

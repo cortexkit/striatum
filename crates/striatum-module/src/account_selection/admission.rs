@@ -2720,6 +2720,21 @@ pub(super) fn serve_with_details(
         Outcome::Admit(admission) => {
             if let Some(budget) = &params.budget {
                 budget.note_paid_credits(admission.uses_paid_credits);
+                if let Some(pin) = affinity_row
+                    .as_ref()
+                    .filter(|_| params.mode != RequestMode::Admit)
+                {
+                    budget.note_run(
+                        tx.live_run_on_pin(principal, &hash, provider, &pin.account_id)
+                            .map(|key| crate::routing_v1::budget::ServedRun {
+                                admission_id: crate::routing_v1::accounts::sent_admission_id(
+                                    principal, key,
+                                ),
+                                stays: pin.credential_id == admission.credential_id
+                                    && pin.account_id == admission.account_id,
+                            }),
+                    );
+                }
             }
             // Check before inserting the reservation, which would make the
             // conversation look like it already held a slot.

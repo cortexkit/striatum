@@ -1851,6 +1851,30 @@ impl AdmissionState {
             .collect()
     }
 
+    /// The started admission of `run` whose continuation made `reservation`,
+    /// or `None` when that is an admission of its own.
+    pub(crate) fn continued_from(
+        &self,
+        principal: &str,
+        run: &str,
+        reservation: &str,
+    ) -> Option<&str> {
+        self.started_by_run
+            .get(&key(principal, run))?
+            .values()
+            .find(|admission| {
+                self.chains
+                    .get(&key(principal, admission))
+                    .and_then(|chain| chain.runs.get(run))
+                    .is_some_and(|offers| {
+                        offers
+                            .values()
+                            .any(|offer| offer.reservation_id == reservation)
+                    })
+            })
+            .map(String::as_str)
+    }
+
     pub(crate) fn open_admission(
         &self,
         principal: &str,
