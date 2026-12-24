@@ -220,12 +220,11 @@ async fn routing_consumes_quota_module_to_module_while_serving() {
     std::fs::create_dir_all(&project_root).unwrap();
     let route_channel = route_open(&mut consumer, &project_root, 1).await;
 
-    // THE DISTINGUISHING ASSERTION (a)+(b): poll routing's health until its
-    // OUTBOUND consumer connection has actually round-tripped a usage.get against
-    // insula: the second outbound connection authenticated, route.open(insula)
-    // succeeded, and usage.get answered. So module->module consumption is proven
-    // on the wire, not merely "didn't hang". (In a credless shell every provider
-    // silent-degrades, but insula still answers.)
+    // Poll routing's health until its own connection to insula has carried a
+    // usage.get and its answer: routing authenticated a second time, opened a
+    // route to insula, and insula replied. That proves that one module reads
+    // from the other over the wire, not merely that nothing hung. This computer
+    // has no sign-ins, so insula reports no usage, but it still answers.
     let mut quota_live = false;
     let mut last_health = serde_json::Value::Null;
     for i in 0..40 {
