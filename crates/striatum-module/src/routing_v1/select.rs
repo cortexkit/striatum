@@ -2745,6 +2745,7 @@ impl<'a> Selection<'a> {
                         &resets,
                         self.classifier_order.is_some(),
                     );
+                self.name_stored_route(&mut error, explicit_variant);
                 error
             });
         let mut result = select_policy::explain_dotted_exclusions(
@@ -2883,6 +2884,18 @@ impl<'a> Selection<'a> {
         std::borrow::Cow<'_, HashMap<String, String>>,
         HashMap<String, f64>,
     ) {
+        // The scorer looks a route up with the effort that the ladder entry
+        // names, and the recoveries are stored without it.
+        let mut recoveries = std::borrow::Cow::Borrowed(recoveries);
+        if let Some(effort) = explicit_variant.filter(|_| !recoveries.is_empty()) {
+            for fact in self.facts {
+                if let Some(block) = recoveries.get(&fact_route_key(fact)).cloned() {
+                    recoveries
+                        .to_mut()
+                        .insert(route_at_effort(fact, effort), block);
+                }
+            }
+        }
         let account_resets: HashMap<_, _> = recoveries
             .iter()
             .filter_map(|(key, block)| block.retry_at_ms().map(|reset| (key.clone(), reset as f64)))
@@ -2956,6 +2969,21 @@ impl<'a> Selection<'a> {
             })
         });
         (recovery_input, recovery_rejections, account_resets)
+    }
+
+    /// Everything that reads the refused route knows it by its stored key, and
+    /// the scorer names it with the effort of the ladder entry.
+    fn name_stored_route(&self, error: &mut NoRouteError, explicit_variant: Option<&str>) {
+        let (Some(key), Some(effort)) = (&mut error.earliest_reset_route, explicit_variant) else {
+            return;
+        };
+        if let Some(fact) = self
+            .facts
+            .iter()
+            .find(|fact| route_at_effort(fact, effort) == *key)
+        {
+            *key = fact_route_key(fact);
+        }
     }
 
     fn score_input(
@@ -3695,6 +3723,10 @@ impl ProfileShortlist {
             served: served_facts,
         }
     }
+}
+
+fn route_at_effort(fact: &ModelFact, effort: &str) -> String {
+    striatum_core::make_route_key(&fact.provider_id, &fact.model_id, Some(effort))
 }
 
 /// Give refused routes the reason of the account block behind them, when the
