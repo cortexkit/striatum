@@ -8,7 +8,8 @@
 //! difficulty. The writer and the reader of that rule are both here, so that
 //! the member isn't dropped because it looks optional.
 
-/// The task answered by decision models, and the parent of all others that are.
+/// The task that decision models answer. Names below it, such as
+/// `broca.classifier.mail`, are classification tasks as well.
 const CLASSIFICATION_TASK: &str = "broca.classifier";
 
 const QUESTIONS: &str = "questions";

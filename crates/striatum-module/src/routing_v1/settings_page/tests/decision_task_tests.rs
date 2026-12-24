@@ -1,7 +1,7 @@
 //! Tasks that small decision models answer: their recorded jobs, who gets which
 //! difficulty, and the simulation of one job.
 
-use super::super::super::conformance_tests::reserved;
+use super::super::super::conformance_tests::{publish_fixture_models, reserved};
 use super::draft_effects_tests::{click, MASON, NOW};
 use super::*;
 
@@ -33,6 +33,7 @@ pub(super) async fn decision_computer() -> (Arc<Harness>, Route, Route) {
     for (id, input, grade) in DECISIONS {
         let mut decision = fact(id);
         decision.model_type = Some("decision".into());
+        decision.model_kind = Some("decision".into());
         decision.input_rate = Some(input as f64 / 1_000.0);
         facts.push(decision);
         let name = id.split_once('/').unwrap().1;
@@ -48,6 +49,16 @@ pub(super) async fn decision_computer() -> (Arc<Harness>, Route, Route) {
         }));
     }
     harness.install_facts(&facts);
+    // As in the live catalog, decision models have no chat score.
+    for fact in &mut facts[1..] {
+        let key = striatum_core::fact_to_route(fact).route_key;
+        harness.store().delete_fact(&key).unwrap();
+        fact.score_provenance = striatum_core::ScoreProvenance::Unscored;
+        harness
+            .store()
+            .upsert_fact(fact, striatum_core::FactSource::Unscored)
+            .unwrap();
+    }
     declare(&[
         (
             "broca",
@@ -76,12 +87,13 @@ pub(super) async fn decision_computer() -> (Arc<Harness>, Route, Route) {
             "broca".into(),
             serde_json::from_value(json!(served)).unwrap(),
         );
+        publish_fixture_models(&mut credentials, "broca", &facts[..1], false);
         credentials.stamp_trust(Some("example-decision-catalog"));
     }
     settings(&harness, |config| {
         config["runners"] = json!([{"module": "broca"}]);
         config["consumers"] = json!({});
-        config["providers"] = json!({});
+        config["providers"] = json!({"example-chat": {"pin_only": false}});
     });
     let person = direct(&harness).await;
     let module = harness.bind(reserved("broca"), None).await;
@@ -211,6 +223,8 @@ async fn classification_shows_its_jobs_at_their_real_difficulty() {
         range(41, 70, STEADY),
         range(71, 100, CAREFUL)
     ]);
+    let work = by_difficulty(&task(&page, MASON)["ranges"]);
+    assert_eq!(work[0], CHAT, "a chat model that other work can use");
     for (id, jobs) in [(CLASSIFY, 1), (MAIL, 5)] {
         let row = task(&page, id);
         assert_eq!(row["jobs"]["total"], jobs, "{id}");

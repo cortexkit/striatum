@@ -232,8 +232,8 @@ async fn an_estimate_reads_finished_tasks_of_the_difficulty_asked_for() {
     };
     assert_eq!(estimates(&[0, 45]).await, [None, None]);
 
-    // On the first day only tasks with the old, false 0 are there. A request of
-    // any difficulty falls back to the mean of them all.
+    // On the first day there are only tasks recorded with difficulty 0, whatever
+    // was asked. A request of any difficulty falls back to the mean of them all.
     finished(&harness, "old", json!({"iq": 0.0, "eq": 0.0}), 20, 1_000.0);
     assert_eq!(estimates(&[0, 45, 100]).await, [Some(1_000.0); 3]);
 

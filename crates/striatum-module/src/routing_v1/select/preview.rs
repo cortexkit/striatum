@@ -360,6 +360,12 @@ impl<'a> TaskQuery<'a> {
         // A decision model's pick depends on the difficulty only through the
         // order the models are tried in, and there are few different orders.
         let mut orders: Vec<(crate::routing_v1::classifier::RankedRoutes, usize)> = Vec::new();
+        // The simulation names the models that follow at its own demand. Finding
+        // them for every point of its map would be most of the work.
+        let followed = decisions
+            .as_ref()
+            .zip(self.cost_at)
+            .map(|(decisions, asked)| decisions.routes.at(asked.iq.round()));
         let mut routes = RouteChoices::default();
         let mut marks_lifted = false;
         for point in self.points {
@@ -386,8 +392,8 @@ impl<'a> TaskQuery<'a> {
                     selection.recovery_available = (decisions.recoverable)(order);
                     selection.classifier_order = Some(order.clone());
                 }
-                let outcome =
-                    selection.outcome(&mut routes, decisions.as_ref(), self.cost_at.is_some());
+                let follow = followed.is_some() && order == followed;
+                let outcome = selection.outcome(&mut routes, decisions.as_ref(), follow);
                 marks_lifted |= selection.marks_lifted.get();
                 let known = answer.outcomes.iter().position(|known| *known == outcome);
                 let at = known.unwrap_or_else(|| {
