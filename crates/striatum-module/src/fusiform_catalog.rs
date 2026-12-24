@@ -706,6 +706,33 @@ fn row_serves_wire_api(entry: &Value) -> bool {
     })
 }
 
+/// The rules behind a page's rates. A rule that can't be read is left out and
+/// logged once: the rate it explains is stated in the model's own row, and
+/// refusing the page would end the whole catalog refresh.
+fn decode_billing_rules(rules: Option<&Value>) -> Vec<BillingRule> {
+    let Some(rules) = rules else {
+        return Vec::new();
+    };
+    let Some(rules) = rules.as_array() else {
+        rates::report_once("[striatum] fusiform served billing_rules that aren't a list".into());
+        return Vec::new();
+    };
+    rules
+        .iter()
+        .filter_map(|rule| {
+            BillingRule::deserialize(rule)
+                .map_err(|reason| {
+                    let model = rule["model"].as_str().unwrap_or("an unnamed model");
+                    rates::report_once(format!(
+                        "[striatum] fusiform served an unreadable billing rule for {model} \
+                         ({reason}); the rule is ignored"
+                    ));
+                })
+                .ok()
+        })
+        .collect()
+}
+
 fn decode_plane_get(bytes: &[u8]) -> Result<PlaneReply, FusiformCatalogError> {
     let value = unwrap_tool_result(bytes)?;
     let refusal = value.get("error").unwrap_or(&value);
@@ -749,13 +776,7 @@ fn decode_plane_get(bytes: &[u8]) -> Result<PlaneReply, FusiformCatalogError> {
             .filter(|(_, entry)| row_serves_wire_api(entry))
             .map(|(model, _)| model.clone())
             .collect(),
-        billing_rules: serde_json::from_value(
-            value
-                .get("billing_rules")
-                .cloned()
-                .unwrap_or_else(|| json!([])),
-        )
-        .map_err(FusiformCatalogError::Json)?,
+        billing_rules: decode_billing_rules(value.get("billing_rules")),
         time_windows: decode_time_windows(value.get("time_windows")),
     }))
 }

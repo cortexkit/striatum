@@ -94,16 +94,22 @@ pub(super) fn rate_cost(rate: Option<&CatalogRate>) -> OutputPrice {
 /// across every poll while the upstream keeps publishing that rate, so logging it
 /// per cycle would bury it; logging it never is how it stayed invisible.
 fn report_refused_rate_once(served_key: &str, catalog_key: &str, detail: &str) {
+    report_once(format!(
+        "[striatum] fusiform served {catalog_key} for {served_key} but this consumer refused it ({detail}); that rate stays absent"
+    ));
+}
+
+/// Write a line to the log the first time this process has it to say.
+pub(super) fn report_once(line: String) {
     static REPORTED: std::sync::OnceLock<Mutex<std::collections::BTreeSet<String>>> =
         std::sync::OnceLock::new();
     let reported = REPORTED.get_or_init(|| Mutex::new(std::collections::BTreeSet::new()));
     let Ok(mut reported) = reported.lock() else {
         return;
     };
-    if reported.insert(format!("{served_key}\u{1e}{catalog_key}\u{1e}{detail}")) {
-        eprintln!(
-            "[striatum] fusiform served {catalog_key} for {served_key} but this consumer refused it ({detail}); that rate stays absent"
-        );
+    if !reported.contains(&line) {
+        eprintln!("{line}");
+        reported.insert(line);
     }
 }
 

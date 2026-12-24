@@ -1,10 +1,35 @@
 use super::*;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-/// One rate that can't be read leaves the page's other rates and the other
+/// One entry that can't be read leaves the page's other rates and the other
 /// logins' pages alone.
 #[tokio::test]
-async fn an_unreadable_rate_is_unknown_and_the_refresh_goes_on() {
+async fn an_unreadable_rate_or_rule_does_not_end_the_refresh() {
+    let priced = json!({"state":"priced","currency":"USD","units":10,"exponent":0});
+    // The rate has no amount, and the rule names only its model.
+    for (rate, rules, output) in [
+        (json!({"state":"priced","currency":"USD","exponent":0}), json!([]), None),
+        (priced.clone(), json!([{"model":"anthropic/example"}]), Some(10.0)),
+        (priced.clone(), json!({}), Some(10.0)),
+    ] {
+        let plane = refreshed_planes(json!({"rate.input":priced, "rate.output":rate}), rules).await;
+        for (provider, output) in [("anthropic", output), ("openai", Some(10.0))] {
+            let plane = plane.for_route(
+                &format!("{provider}/example"),
+                &crate::broca_credentials::ServingMethod {
+                    auth_method: Some("apikey".into()), reason: "test".into(),
+                },
+                false,
+            );
+            assert_eq!(plane.rate("rate.input"), Some(10.0), "{provider}");
+            assert_eq!(plane.rate("rate.output"), output, "{provider}");
+        }
+    }
+}
+
+/// Refresh the price pages of two logins. The first page has this row and these
+/// rules, and the second one is sound.
+async fn refreshed_planes(row: Value, rules: Value) -> PlaneCatalog {
     let facts = [
         crate::tests::fact("anthropic", "example"),
         crate::tests::fact("openai", "example"),
@@ -22,19 +47,18 @@ async fn an_unreadable_rate_is_unknown_and_the_refresh_goes_on() {
             }
             let request: Value = serde_json::from_slice(&frame.body).unwrap();
             let provider = request["arguments"]["provider_id"].as_str().unwrap();
-            let priced = json!({"state":"priced","currency":"USD","units":10,"exponent":0});
-            // The amount is missing from one rate of the first page.
-            let output = if provider == "anthropic" {
-                json!({"state":"priced","currency":"USD","exponent":0})
-            } else {
-                priced.clone()
-            };
             let mut body = json!({
                 "plane":{"provider_id":provider,"auth_method":"apikey","kind":"metered"},
                 "models":{}
             });
-            body["models"][format!("{provider}/example")] =
-                json!({"rate.input":priced, "rate.output":output});
+            let model = format!("{provider}/example");
+            if provider == "anthropic" {
+                body["models"][model] = row.clone();
+                body["billing_rules"] = rules.clone();
+            } else {
+                let priced = json!({"state":"priced","currency":"USD","units":10,"exponent":0});
+                body["models"][model] = json!({"rate.input":priced, "rate.output":priced});
+            }
             let reply = Frame::build(
                 FrameType::Response, Flags::new(false, Priority::Interactive, false),
                 frame.header.channel, frame.header.epoch, frame.header.corr,
@@ -53,17 +77,7 @@ async fn an_unreadable_rate_is_unknown_and_the_refresh_goes_on() {
     peer_task.await.unwrap();
     let credentials = credentials.lock().unwrap();
     assert!(credentials.billing_catalog.is_loaded());
-    for (provider, output) in [("anthropic", None), ("openai", Some(10.0))] {
-        let plane = credentials.billing_catalog.for_route(
-            &format!("{provider}/example"),
-            &crate::broca_credentials::ServingMethod {
-                auth_method: Some("apikey".into()), reason: "test".into(),
-            },
-            false,
-        );
-        assert_eq!(plane.rate("rate.input"), Some(10.0), "{provider}");
-        assert_eq!(plane.rate("rate.output"), output, "{provider}");
-    }
+    credentials.billing_catalog.clone()
 }
 
 #[tokio::test]
