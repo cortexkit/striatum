@@ -95,6 +95,44 @@ fn only_rows_in_which_routing_chose_the_model_count() {
     assert_eq!(ledger.counts(TODAY, 14), [(50, 20, 2), (90, 0, 1)]);
 }
 
+/// Decisions for classification were once recorded with difficulty 0, whatever
+/// was asked. Only their rows can lack the mark; for other tasks it says nothing.
+#[test]
+fn classification_rows_count_only_with_the_difficulty_that_was_asked() {
+    let ledger = ledger("demand-classification");
+    let old = r#"{"iq":0.0,"eq":0.0,"hold_wait_max_s":30}"#;
+    let mut asked = json!({"iq": 0.0, "eq": 10.0});
+    crate::mark_asked_difficulty(&mut asked, None);
+    let mut with_questions = json!({"iq": 60.0, "eq": 10.0});
+    crate::mark_asked_difficulty(&mut with_questions, Some(3));
+    let mut expected = Vec::new();
+    for (consumer, marked) in [
+        ("broca.classifier", true),
+        ("broca.classifier.mail", true),
+        ("broca.classifierish", false),
+    ] {
+        for (at, requirements) in [old, &asked.to_string(), &with_questions.to_string()]
+            .into_iter()
+            .enumerate()
+        {
+            let id = format!("{consumer}-{at}");
+            ledger.record(&id, TODAY, requirements, CHOSEN);
+            ledger.set("consumer", &id, consumer);
+        }
+        let row = |iq, eq| (consumer.to_owned(), iq, eq, 1);
+        expected.extend((!marked).then(|| row(0, 0)));
+        expected.extend([row(0, 10), row(60, 10)]);
+    }
+    let counts: Vec<_> = ledger
+        .store
+        .recorded_demands(TODAY, 14)
+        .unwrap()
+        .into_iter()
+        .map(|demand| (demand.consumer, demand.iq, demand.eq, demand.requests))
+        .collect();
+    assert_eq!(counts, expected);
+}
+
 #[test]
 fn later_reads_add_new_rows_and_forget_days_that_fall_out() {
     let ledger = ledger("demand-window");

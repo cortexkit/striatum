@@ -30,6 +30,7 @@ use striatum_core::model_router::{
     ModelRouteStateSnapshot, NoRouteError, RejectedRoute, RequiredCapabilities, RouteFailureReason,
     SelectedModelRoute,
 };
+use striatum_core::provider_model_spec::ExclusionSpecs;
 use striatum_core::slot_saturation::{ConcurrencySlotState, ConcurrencySlots};
 use striatum_core::{fact_route_key, fact_route_keys, ModelFact, ModelRequirements, RoutingConfig};
 use striatum_store::V1Decision;
@@ -659,6 +660,13 @@ impl TierTrace {
     }
 }
 
+/// The recorded requirements of a refused classification request.
+fn classification_requirements(asked: &impl serde::Serialize, request: &SelectRequest) -> String {
+    let mut recorded = json!(asked);
+    striatum_store::mark_asked_difficulty(&mut recorded, request.requirements.questions);
+    recorded.to_string()
+}
+
 fn record_pinned_refusal(
     request: &SelectRequest,
     refusal: &Refusal,
@@ -673,7 +681,11 @@ fn record_pinned_refusal(
         harness: request.harness.clone(),
         project_id: caller.scope.as_ref().and_then(|scope| scope.project_id.clone()),
         workdir: caller.scope.as_ref().and_then(|scope| scope.workdir.clone()),
-        requirements_json: serde_json::to_string(&request.requirements).unwrap(),
+        requirements_json: if super::classifier::matches_consumer(&request.consumer) {
+            classification_requirements(&request.requirements, request)
+        } else {
+            serde_json::to_string(&request.requirements).unwrap()
+        },
         score_json: "{}".into(),
         rejected_json: refusal.detail.get("rejected").cloned().unwrap_or_else(|| json!([])).to_string(),
         explanation_json: Some(json!({
@@ -1626,6 +1638,8 @@ async fn select_at_tier_attempt(
         operator_config.consumer_policy(&consumer, &Default::default(), &Default::default());
     let demand_for = |iq: f64, eq: Option<f64>| {
         if classifier {
+            // Decision models are ordered before the scorer sees them. It only
+            // admits them, at no demand; `asked` keeps the real one.
             return ModelRequirements { iq: 0.0, eq: 0.0 };
         }
         ModelRequirements {
@@ -1640,6 +1654,10 @@ async fn select_at_tier_attempt(
         evaluation.map_or(f64::from(requirements.iq), |view| view.iq),
         evaluation.and_then(|view| view.eq),
     );
+    let asked = classifier.then(|| ModelRequirements {
+        iq: f64::from(requirements.iq),
+        eq: f64::from(requirements.eq.unwrap_or(0)),
+    });
     let required_capabilities = if classifier {
         Some(RequiredCapabilities {
             vision: None,
@@ -1679,14 +1697,29 @@ async fn select_at_tier_attempt(
             queued: u32::try_from(slot.queued.unwrap_or(0)).unwrap_or(u32::MAX),
         }))
     });
-    let order_classifiers = |iq: f64| {
-        use striatum_core::provider_model_spec::{ExclusionPolicy, ExclusionSpecs};
-
-        let exclusions = ExclusionSpecs::parse(ExclusionPolicy {
+    let classifier_exclusions = || {
+        ExclusionSpecs::parse(striatum_core::provider_model_spec::ExclusionPolicy {
             operator: operator_exclude,
             caller: &exclude,
         })
-        .with_operator_group(&consumer_exclude);
+        .with_operator_group(&consumer_exclude)
+    };
+    // Whether the settings, the request and the catalog let the task use a
+    // decision model. A route or account that is blocked for now still counts.
+    let classifier_usable = |exclusions: &ExclusionSpecs, fact: &ModelFact| {
+        let key = fact_route_key(fact);
+        !fact.decommissioned
+            && !fact.is_deprecated_upstream()
+            && fact.mode_of.is_none()
+            && !exclusions.excludes(&key)
+            && !rejections.contains_key(&key)
+            && operator_config.route_allowed(&consumer, &key, false)
+            && !snapshot
+                .by_route
+                .get(&key)
+                .is_some_and(|state| state.statically_routable == Some(false))
+    };
+    let classifier_routes = classifier.then(|| {
         // A paid decision model needs no permission, but one that costs nothing
         // follows the same rule as other free models: only a person's settings
         // let it run without being named.
@@ -1723,23 +1756,15 @@ async fn select_at_tier_attempt(
             .collect();
         // Only policy- and requirement-eligible grades set the threshold.
         // A temporary route or key block must not lower the required grade.
+        let exclusions = classifier_exclusions();
         let credentials = deps.broca_credentials.lock().ok();
-        super::classifier::ordered_routes(credentials.as_deref(), eligible, ladder, iq, |fact| {
-            let key = fact_route_key(fact);
-            !fact.decommissioned
-                && !fact.is_deprecated_upstream()
-                && fact.mode_of.is_none()
-                && !fact.named_only
-                && !exclusions.excludes(&key)
-                && !rejections.contains_key(&key)
-                && operator_config.route_allowed(&consumer, &key, false)
-                && !snapshot
-                    .by_route
-                    .get(&key)
-                    .is_some_and(|state| state.statically_routable == Some(false))
+        super::classifier::OrderableRoutes::new(credentials.as_deref(), eligible, ladder, |fact| {
+            !fact.named_only && classifier_usable(&exclusions, fact)
         })
-    };
-    let classifier_order = classifier.then(|| order_classifiers(f64::from(requirements.iq)));
+    });
+    let classifier_order = classifier_routes
+        .as_ref()
+        .map(|routes| routes.at(f64::from(requirements.iq)));
     let recoverable = |order: Option<&super::classifier::RankedRoutes>| {
         available
             .iter()
@@ -1846,6 +1871,7 @@ async fn select_at_tier_attempt(
         consumer: &consumer,
         priced_per_token,
         demand,
+        asked,
         profile_lookup,
         task_ref: request.task_ref.as_deref(),
         required_capabilities,
@@ -1884,13 +1910,17 @@ async fn select_at_tier_attempt(
     if let Some(query) = evaluation.and_then(|view| view.task) {
         // Every demand reuses the state prepared above. Only what a demand
         // changes is set again before each choice.
-        query.answer(selection, demand_for, |iq| {
-            classifier.then(|| {
-                let order = order_classifiers(iq);
-                let recovery = recoverable(Some(&order));
-                (order, recovery)
-            })
-        });
+        let exclusions = classifier_exclusions();
+        let classifier_recoverable = |order: &_| recoverable(Some(order));
+        let usable = |fact: &ModelFact| classifier_usable(&exclusions, fact);
+        let decisions = classifier_routes
+            .as_ref()
+            .map(|routes| preview::DecisionModels {
+                routes,
+                recoverable: &classifier_recoverable,
+                usable: &usable,
+            });
+        query.answer(selection, demand_for, decisions);
         return Ok(SelectionAttempt::Selected(Value::Null));
     }
 
@@ -1968,7 +1998,7 @@ async fn select_at_tier_attempt(
             live_config,
             priced_per_token,
             request,
-            demand.iq,
+            selection.asked_demand().iq,
             tier,
             profile_lookup,
         )
@@ -2075,7 +2105,7 @@ async fn select_at_tier_attempt(
     // Record the decision in the ledger every selection writes, then bind it.
     let mut decision = crate::decision_input_for(
         &consumer,
-        &demand,
+        &selection.asked_demand(),
         Some(&selected),
         None,
         &crate::SelectParams {
@@ -2097,6 +2127,9 @@ async fn select_at_tier_attempt(
         .min(max_hold_s);
     let mut input: Value =
         serde_json::from_str(&decision.requirements_json).map_err(store_refusal)?;
+    if classifier {
+        striatum_store::mark_asked_difficulty(&mut input, requirements.questions);
+    }
     catalog_choice.append_to(&mut input);
     let workload_exclusions: Vec<_> = live_effort_diagnostics
         .lock()
@@ -2450,7 +2483,12 @@ struct Selection<'a> {
     conversation_key: &'a str,
     consumer: &'a str,
     priced_per_token: bool,
+    /// What the scorer admits and ranks by. Zero for decision models.
     demand: ModelRequirements,
+    /// What the caller of a classification asked for. `None` for other tasks,
+    /// where `demand` says it. A task query, which asks for many difficulties
+    /// but reads no task price of a decision model, leaves it as it is.
+    asked: Option<ModelRequirements>,
     profile_lookup: &'a ProfileLookup,
     task_ref: Option<&'a str>,
     required_capabilities: Option<RequiredCapabilities>,
@@ -2549,12 +2587,7 @@ impl<'a> Selection<'a> {
             // output price. The ordinary scorer still admits each candidate,
             // preserving exclusions, quotas and account fences.
             for (route, exact) in order.entries() {
-                let only = if exact {
-                    available.get(route).into_iter().cloned().collect()
-                } else {
-                    select_policy::routes_matching(available, route)
-                };
-                match self.score_candidates_evaluated(&only, false, None, Some(route), None) {
+                match self.score_decision_models(available, route, exact) {
                     Ok(mut selected) => match self.account_check(&selected) {
                         Ok(()) => {
                             if let Some(error) = failure
@@ -2618,6 +2651,21 @@ impl<'a> Selection<'a> {
             return Err(error);
         }
         self.score_candidates(available)
+    }
+
+    /// Score one entry of the order of decision models.
+    fn score_decision_models(
+        &self,
+        available: &HashSet<String>,
+        route: &str,
+        exact: bool,
+    ) -> Result<SelectedModelRoute, NoRouteError> {
+        let only = if exact {
+            available.get(route).into_iter().cloned().collect()
+        } else {
+            select_policy::routes_matching(available, route)
+        };
+        self.score_candidates_evaluated(&only, false, None, Some(route), None)
     }
 
     fn score_candidates(
@@ -3039,7 +3087,7 @@ impl<'a> Selection<'a> {
         );
         let rejections = self.eligible_rejections(&input.facts, &catalog_variants);
         let shortlist = ProfileShortlist::new(&input, &catalog_variants);
-        let (profiles, silent_providers) = self.profiles(&shortlist);
+        let (profiles, silent_providers) = self.profiles(&shortlist, evaluation.is_none());
         input.providers_without_cache_write_reports = silent_providers;
         striatum_core::model_router::evaluate_model_route_with_concurrency(
             input,
@@ -3054,17 +3102,32 @@ impl<'a> Selection<'a> {
         )
     }
 
+    /// The demand to record and to find finished tasks of the same difficulty by.
+    fn asked_demand(&self) -> ModelRequirements {
+        self.asked.unwrap_or(self.demand)
+    }
+
     /// Task profiles for this demand's iq, with the providers whose usage never
-    /// reports cache writes.
+    /// reports cache writes. `ranks` when the scorer picks a route by them.
     fn profiles(
         &self,
         shortlist: &ProfileShortlist,
+        ranks: bool,
     ) -> (
         striatum_core::model_router::RouteTaskProfiles,
         HashSet<String>,
     ) {
+        // The order of decision models depends on their input prices and grades,
+        // never on what tasks of one difficulty used. An entry of that order can
+        // stand for several routes, and the scorer then picks one by its cost,
+        // so there the profiles must not follow the difficulty.
+        let iq = if ranks && shortlist.served.len() > 1 {
+            self.demand.iq
+        } else {
+            self.asked_demand().iq
+        };
         // The lookup reads a refresh snapshot, never task history on the select path.
-        let lookup = (self.profile_lookup)(self.consumer, self.demand.iq, &shortlist.served);
+        let lookup = (self.profile_lookup)(self.consumer, iq, &shortlist.served);
         let profiles = shortlist
             .identities
             .iter()
@@ -3707,7 +3770,7 @@ impl<'a> Selection<'a> {
     fn record_refusal(&self, no_route: &NoRouteError, provenance: &DecisionProvenance) {
         let mut decision = crate::decision_input_for(
             self.consumer,
-            &self.demand,
+            &self.asked_demand(),
             None,
             Some(no_route),
             &crate::SelectParams {
@@ -3719,6 +3782,10 @@ impl<'a> Selection<'a> {
             None,
         );
         decision.consumer = Some(self.consumer.to_owned());
+        if self.asked.is_some() {
+            decision.requirements_json =
+                classification_requirements(&self.asked_demand(), self.request);
+        }
         crate::record_failed_selection_decision(self.deps.store.as_ref(), &decision);
     }
 }

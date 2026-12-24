@@ -209,11 +209,13 @@ pub(in crate::routing_v1) struct TaskPreview {
     /// For each requested point, an index into `outcomes`. Equal answers share
     /// one index.
     pub points: Vec<usize>,
-    /// Every model in the catalog. Empty when the task is refused before models
-    /// are compared, for example because no runner can start it.
+    /// Every model in the catalog, and for a task of decision models those it
+    /// may use, when a demand to judge them by was named. Empty when the task is
+    /// refused before models are compared, for example because no runner can
+    /// start it.
     pub candidates: Vec<Candidate>,
     /// `None` when no candidates are compared by quality: for a task refused
-    /// beforehand, and for one that uses classifier models.
+    /// beforehand, and for one that uses decision models.
     pub quality: Option<Quality>,
     /// The entries of a task that follows an ordered list.
     pub ladder: Option<Vec<LadderEntry>>,

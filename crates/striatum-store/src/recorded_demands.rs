@@ -12,6 +12,7 @@ use std::sync::atomic::Ordering;
 use rusqlite::{params, Connection};
 use striatum_core::RouteStateResult;
 
+use super::classification_demand::{difficulty_is_real, has_asked_difficulty};
 use super::{err, SqliteRouteStateStore};
 
 const DAY_MS: i64 = 24 * 60 * 60 * 1_000;
@@ -55,6 +56,9 @@ pub(crate) struct DemandCounts {
 /// named: those record either [`NAMED_MODEL_EXPLANATION`] or, when refused, the
 /// whole `refusal`, which an automatic selection never records.
 ///
+/// [`read_demands`] also leaves out classification requests whose recorded
+/// difficulty isn't the one asked for, see [`super::classification_demand`].
+///
 /// The demand comes first: SQLite reads a row's columns in order, and the
 /// others lie behind the score payload.
 macro_rules! demand_rows {
@@ -65,8 +69,9 @@ macro_rules! demand_rows {
                   THEN json_extract(requirements_json, '$.iq') END, \
              CASE WHEN json_valid(requirements_json) \
                   THEN json_extract(requirements_json, '$.eq') END, \
-             COALESCE(consumer, target_agent) \
-             FROM model_route_decisions ",
+             COALESCE(consumer, target_agent), ",
+            has_asked_difficulty!(),
+            " FROM model_route_decisions ",
             $source,
             " AND decision_kind = 'single' AND previous_decision_id IS NULL \
              AND CASE WHEN explanation_json IS NULL OR NOT json_valid(explanation_json) THEN 1 \
@@ -202,9 +207,13 @@ fn read_demands(
             continue;
         };
         let eq: Option<f64> = row.get(3)?;
+        let consumer: String = row.get(4)?;
+        if !difficulty_is_real(&consumer, row.get(5)?) {
+            continue;
+        }
         found.push((
             day(created),
-            (row.get(4)?, whole(iq), whole(eq.unwrap_or(0.0))),
+            (consumer, whole(iq), whole(eq.unwrap_or(0.0))),
         ));
     }
     Ok(read)

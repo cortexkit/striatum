@@ -16,7 +16,7 @@ const LAST_GOOD_MS: i64 = 5 * 60_000;
 pub(crate) const DESCRIBE_REQUEST: &[u8] = br#"{"method":"role.describe","params":{}}"#;
 
 pub(crate) fn matches_consumer(consumer: &str) -> bool {
-    crate::config_policy::consumer_matches("broca.classifier", consumer)
+    striatum_store::is_classification(consumer)
 }
 
 pub(crate) fn describe_options() -> subc_client_rs::CallOptions {
@@ -286,6 +286,8 @@ pub(crate) fn input_price(credentials: &BrocaCredentials, fact: &ModelFact) -> O
         .input_price(&credentials.catalog_route_key(fact))
 }
 
+/// The routes of one difficulty, in the order they are tried.
+#[derive(Clone, PartialEq)]
 pub(super) struct RankedRoutes {
     ladder: Vec<String>,
     automatic: Vec<String>,
@@ -304,32 +306,52 @@ impl RankedRoutes {
 
     pub(super) fn permits_recovery(&self, route: &str) -> bool {
         !self.graded
-            || self.entries().any(|(key, exact)| {
-                key == route
-                    || (!exact
-                        && route
-                            .strip_prefix(key)
-                            .is_some_and(|rest| rest.starts_with('/')))
-            })
+            || self
+                .entries()
+                .any(|(key, exact)| key == route || (!exact && stands_for(key, route)))
+    }
+
+    /// Whether the task's order names this route, rather than its price.
+    pub(super) fn named(&self, route: &str) -> bool {
+        self.ladder.iter().any(|entry| stands_for(entry, route))
     }
 }
 
-pub(super) fn ordered_routes(
-    credentials: Option<&BrocaCredentials>,
-    mut facts: Vec<&ModelFact>,
+/// Whether an entry is this route, or the model that it is a variant of.
+fn stands_for(entry: &str, route: &str) -> bool {
+    route
+        .strip_prefix(entry)
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+}
+
+/// The decision models one task may use, ready to be ordered for any difficulty.
+pub(super) struct OrderableRoutes {
     ladder: Vec<String>,
-    iq: f64,
-    eligible_for_bar: impl Fn(&ModelFact) -> bool,
-) -> RankedRoutes {
-    let Some(credentials) = credentials else {
-        return RankedRoutes {
-            ladder,
-            automatic: Vec::new(),
-            graded: false,
+    /// Cheapest input first.
+    automatic: Vec<AutomaticRoute>,
+    /// The highest grade, `None` when no model has one.
+    top_grade: Option<f64>,
+}
+
+struct AutomaticRoute {
+    key: String,
+    grade: Option<f64>,
+}
+
+impl OrderableRoutes {
+    pub(super) fn new(
+        credentials: Option<&BrocaCredentials>,
+        mut facts: Vec<&ModelFact>,
+        ladder: Vec<String>,
+        eligible_for_bar: impl Fn(&ModelFact) -> bool,
+    ) -> Self {
+        let Some(credentials) = credentials else {
+            return Self {
+                ladder,
+                automatic: Vec::new(),
+                top_grade: None,
+            };
         };
-    };
-    let mut graded = false;
-    if iq > 0.0 {
         let grades: BTreeMap<_, _> = facts
             .iter()
             .copied()
@@ -343,31 +365,61 @@ pub(super) fn ordered_routes(
                 Some((route.route_key, grade))
             })
             .collect();
-        if let Some(top) = grades.values().copied().max_by(f64::total_cmp) {
-            graded = true;
+        facts.sort_by(|a, b| {
+            let price = |fact| input_price(credentials, fact).unwrap_or(f64::INFINITY);
+            price(a)
+                .total_cmp(&price(b))
+                .then_with(|| fact_route_key(a).cmp(&fact_route_key(b)))
+        });
+        let mut automatic: Vec<AutomaticRoute> = Vec::new();
+        for key in facts.into_iter().map(|fact| fact_route_key(fact)) {
+            if !ladder.contains(&key) && !automatic.iter().any(|known| known.key == key) {
+                let grade = grades.get(&key).copied();
+                automatic.push(AutomaticRoute { key, grade });
+            }
+        }
+        Self {
+            ladder,
+            automatic,
+            top_grade: grades.values().copied().max_by(f64::total_cmp),
+        }
+    }
+
+    /// The top grade, where a grade decides: at difficulty 0 every model will do.
+    fn judged_by(&self, iq: f64) -> Option<f64> {
+        self.top_grade.filter(|_| iq > 0.0)
+    }
+
+    fn good_enough(&self, route: &AutomaticRoute, iq: f64) -> bool {
+        self.judged_by(iq).is_none_or(|top| {
             let bar = super::engines::grade_bar(top, iq);
-            facts.retain(|fact| {
-                grades
-                    .get(&fact_route_key(fact))
-                    .is_some_and(|grade| *grade >= bar)
-            });
+            route.grade.is_some_and(|grade| grade >= bar)
+        })
+    }
+
+    pub(super) fn at(&self, iq: f64) -> RankedRoutes {
+        RankedRoutes {
+            ladder: self.ladder.clone(),
+            automatic: self
+                .automatic
+                .iter()
+                .filter(|route| self.good_enough(route, iq))
+                .map(|route| route.key.clone())
+                .collect(),
+            graded: self.judged_by(iq).is_some(),
         }
     }
-    facts.sort_by(|a, b| {
-        let price = |fact| input_price(credentials, fact).unwrap_or(f64::INFINITY);
-        price(a)
-            .total_cmp(&price(b))
-            .then_with(|| fact_route_key(a).cmp(&fact_route_key(b)))
-    });
-    let mut automatic = Vec::new();
-    for route in facts.into_iter().map(|fact| fact_route_key(fact)) {
-        if !ladder.contains(&route) && !automatic.contains(&route) {
-            automatic.push(route);
+
+    /// The highest whole difficulty the model is good enough for. A model that
+    /// the task's order names is used at every difficulty. `None` for a model
+    /// the task can't use.
+    pub(super) fn reach(&self, key: &str) -> Option<u8> {
+        if self.ladder.iter().any(|entry| stands_for(entry, key)) {
+            return Some(100);
         }
-    }
-    RankedRoutes {
-        ladder,
-        automatic,
-        graded,
+        let route = self.automatic.iter().find(|route| route.key == key)?;
+        (0..=100)
+            .rev()
+            .find(|iq| self.good_enough(route, f64::from(*iq)))
     }
 }

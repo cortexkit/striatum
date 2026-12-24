@@ -269,7 +269,7 @@ impl Scoring {
             .borrow_mut()
             .entry(selection.demand.iq.to_bits())
             .or_insert_with(|| {
-                let (profiles, silent_providers) = selection.profiles(&self.shortlist);
+                let (profiles, silent_providers) = selection.profiles(&self.shortlist, true);
                 self.routes.hold_profiles(&profiles, silent_providers)
             })
     }
@@ -298,6 +298,15 @@ impl Scoring {
             })
             .as_ref()
     }
+}
+
+/// The models of a task that is answered by decision models.
+pub(super) struct DecisionModels<'a> {
+    pub routes: &'a crate::routing_v1::classifier::OrderableRoutes,
+    /// The routes whose recovery a refusal under this order may name.
+    pub recoverable: &'a dyn Fn(&crate::routing_v1::classifier::RankedRoutes) -> HashSet<String>,
+    /// Whether the settings and the catalog let the task use a model.
+    pub usable: &'a dyn Fn(&ModelFact) -> bool,
 }
 
 /// Which demands share an answer.
@@ -330,57 +339,75 @@ impl<'a> TaskQuery<'a> {
 
     /// Decide every point with `selection`, whose demand this sets.
     /// `demand_for` resolves the settings and defaults that override a point's
-    /// iq and eq, and `classifiers` orders classifier routes for one iq.
+    /// iq and eq. `decisions` is present for a task of decision models.
     pub(super) fn answer(
         &self,
         selection: Selection<'_>,
         demand_for: impl Fn(f64, Option<f64>) -> ModelRequirements,
-        classifiers: impl Fn(
-            f64,
-        )
-            -> Option<(crate::routing_v1::classifier::RankedRoutes, HashSet<String>)>,
+        decisions: Option<DecisionModels<'_>>,
     ) {
         let prepared = Prepared::default();
         // Shortens the selection's borrows to the prepared state's life.
         let mut selection = selection;
-        let classifier = selection.classifier_order.is_some();
-        if !classifier {
+        if decisions.is_none() {
             selection.preview = Some(&prepared);
         }
         let pinned = selection.request.pin.is_some() || selection.project_pin.is_some();
         let mut answer = TaskPreview::default();
         let mut decided: HashMap<DemandKey, usize> = HashMap::new();
+        // A decision model's pick depends on the difficulty only through the
+        // order the models are tried in, and there are few different orders.
+        let mut orders: Vec<(crate::routing_v1::classifier::RankedRoutes, usize)> = Vec::new();
         let mut routes = RouteChoices::default();
         let mut marks_lifted = false;
         for point in self.points {
             let demand = demand_for(point.iq, point.eq);
             let key = if pinned {
                 DemandKey::Pinned
-            } else if classifier {
+            } else if decisions.is_some() {
                 DemandKey::Classifier(point.iq.round() as u8)
             } else {
                 DemandKey::Scored(demand.iq.to_bits(), demand.eq.to_bits())
             };
             let outcome = *decided.entry(key).or_insert_with(|| {
-                selection.demand = demand;
-                if let Some((order, recovery)) = classifiers(point.iq.round()) {
-                    selection.classifier_order = Some(order);
-                    selection.recovery_available = recovery;
+                let order = decisions
+                    .as_ref()
+                    .map(|decisions| decisions.routes.at(point.iq.round()));
+                if let Some((_, known)) = orders
+                    .iter()
+                    .find(|(known, _)| order.as_ref() == Some(known))
+                {
+                    return *known;
                 }
-                let outcome = selection.outcome(&mut routes);
+                selection.demand = demand;
+                if let Some((decisions, order)) = decisions.as_ref().zip(order.as_ref()) {
+                    selection.recovery_available = (decisions.recoverable)(order);
+                    selection.classifier_order = Some(order.clone());
+                }
+                let outcome = selection.outcome(&mut routes, self.cost_at.is_some());
                 marks_lifted |= selection.marks_lifted.get();
                 let known = answer.outcomes.iter().position(|known| *known == outcome);
-                known.unwrap_or_else(|| {
+                let at = known.unwrap_or_else(|| {
                     answer.outcomes.push(outcome);
                     answer.outcomes.len() - 1
-                })
+                });
+                orders.extend(order.map(|order| (order, at)));
+                at
             });
             answer.points.push(outcome);
         }
         // Describe the candidates as the answers saw them: once a mark is lifted
         // for one demand, it no longer keeps the model from the task.
         selection.marks_lifted.set(marks_lifted);
-        if !classifier {
+        if let Some(decisions) = &decisions {
+            // Only the simulation shows them. The page compares models by their
+            // chat scores, and a grade for decisions is on another scale.
+            if let Some(point) = self.cost_at {
+                let scoring = prepared.automatic(&selection);
+                answer.candidates =
+                    selection.decision_candidates(decisions, &scoring.routes, point.iq.round());
+            }
+        } else {
             let prepared = selection.prepared().expect("only classifiers have none");
             let fixed_eq = self.typical_eq.filter(|_| !pinned).map(|eq| {
                 let at_zero = demand_for(0.0, Some(f64::from(eq)));
@@ -426,7 +453,10 @@ impl<'a> TaskQuery<'a> {
         }
         #[cfg(test)]
         {
-            answer.scorings = prepared.scorings.borrow().len();
+            answer.scorings = match &decisions {
+                Some(_) => orders.len(),
+                None => prepared.scorings.borrow().len(),
+            };
         }
         *self.answer.lock().unwrap() = Some(answer);
     }
@@ -522,7 +552,8 @@ impl<'a> Selection<'a> {
         }
     }
 
-    fn outcome(&self, routes: &mut RouteChoices) -> PointOutcome {
+    /// `follow` asks for the next routes also where nothing else needs them.
+    fn outcome(&self, routes: &mut RouteChoices, follow: bool) -> PointOutcome {
         if let Some(preview) = self.prepared() {
             preview.following.borrow_mut().clear();
         }
@@ -552,8 +583,17 @@ impl<'a> Selection<'a> {
                 None,
             )))
         })?;
-        let following = if decided.basis != Basis::Automatic || self.classifier_order.is_some() {
+        let following = if decided.basis != Basis::Automatic {
             Vec::new()
+        } else if let Some(order) = &self.classifier_order {
+            // Unlike a chat model's, these take a scoring pass each.
+            follow
+                .then(|| self.later_decision_picks(order, &decided.selected))
+                .into_iter()
+                .flatten()
+                .filter_map(|selected| resolve(&selected, Basis::Automatic, None))
+                .take(FOLLOWING)
+                .collect()
         } else if self.laddered() {
             self.later_ladder_picks(&decided.selected, explicit)
                 .into_iter()
@@ -577,7 +617,12 @@ impl<'a> Selection<'a> {
                 })
                 .collect()
         };
-        let why = if decided.basis != Basis::Automatic || self.laddered() {
+        // Decision models that the task's order doesn't name follow by price.
+        let ordered = match &self.classifier_order {
+            Some(order) => order.named(&decided.selected.route_key),
+            None => self.laddered(),
+        };
+        let why = if decided.basis != Basis::Automatic || ordered {
             Why::FirstInOrder
         } else if self
             .prepared()
@@ -721,6 +766,84 @@ impl<'a> Selection<'a> {
             .collect()
     }
 
+    /// The decision models after the picked one that could be picked in its
+    /// place, in their order.
+    fn later_decision_picks<'s>(
+        &'s self,
+        order: &'s crate::routing_v1::classifier::RankedRoutes,
+        selected: &'s SelectedModelRoute,
+    ) -> impl Iterator<Item = SelectedModelRoute> + 's {
+        order
+            .entries()
+            .skip_while(|(route, exact)| {
+                !(selected.route_key == *route
+                    || (!exact && selected.route_key.starts_with(&format!("{route}/"))))
+            })
+            .skip(1)
+            .filter_map(|(route, exact)| self.score_decision_models(self.usable, route, exact).ok())
+            .filter(|next| self.account_check(next).is_ok())
+    }
+
+    /// The decision models that routing may pick by itself for the task, judged
+    /// by what orders them: their grades for decisions and their input prices.
+    /// The task never compares their EQ.
+    fn decision_candidates(
+        &self,
+        decisions: &DecisionModels<'_>,
+        routes: &RoutePreview<'_>,
+        iq: f64,
+    ) -> Vec<Candidate> {
+        let credentials = self.deps.broca_credentials.lock().ok();
+        let pin = self
+            .request
+            .pin
+            .as_deref()
+            .or(self.project_pin)
+            .and_then(|pin| work_model_pin::parse_pin(pin, self.facts));
+        self.facts
+            .iter()
+            .filter(|fact| self.statically_available.contains(&fact_route_key(fact)))
+            .filter_map(|fact| {
+                let route_key = fact_route_key(fact);
+                let reach = match &pin {
+                    // A grade never keeps the one fixed model from the task.
+                    Some(pin) => (pin.provider == fact.provider_id && pin.model == fact.model_id)
+                        .then_some(100),
+                    None => decisions
+                        .routes
+                        .reach(&route_key)
+                        .filter(|_| (decisions.usable)(fact))
+                        .filter(|_| {
+                            !fact.named_only || self.names_model(false, Some(route_key.as_str()))
+                        }),
+                }?;
+                let price = credentials.as_ref().and_then(|credentials| {
+                    crate::routing_v1::classifier::input_price(credentials, fact)
+                });
+                Some(Candidate {
+                    provider: fact.provider_id.clone(),
+                    model: fact.model_id.clone(),
+                    variant: self.effort(fact, false, None).ok()?.variant,
+                    refused_by: None,
+                    reach: Some(Reach { iq: reach, eq: 100 }),
+                    fixed_eq: None,
+                    readiness: self.readiness(fact, routes),
+                    billing: self.billing(fact, &route_key, routes),
+                    cost: price.map(|price| PreviewCost {
+                        normalized: price,
+                        task_usd: None,
+                    }),
+                    fit: Some(Fit {
+                        iq: f64::from(reach) >= iq,
+                        eq: true,
+                        stronger_than_needed: false,
+                    }),
+                    route_key,
+                })
+            })
+            .collect()
+    }
+
     /// Whether a ladder entry can run at all right now, at any demand. Needs a
     /// selection whose demand is zero.
     fn ladder_entry_state(&self, entry: &str, routes: &RoutePreview<'_>) -> Readiness {
@@ -843,8 +966,10 @@ impl<'a> Selection<'a> {
         if fact.is_deprecated_upstream() {
             return Readiness::Unavailable(striatum_core::REASON_DEPRECATED_UPSTREAM.into());
         }
-        if let Some(reason) = striatum_core::model_facts::llm_classification_rejection(fact, false)
-        {
+        if let Some(reason) = striatum_core::model_facts::llm_classification_rejection(
+            fact,
+            self.classifier_order.is_some(),
+        ) {
             return Readiness::Unavailable(reason);
         }
         if let Some(reason) = self.rejections.get(&route.route_key) {
@@ -964,7 +1089,7 @@ impl<'a> Selection<'a> {
                     })
                     .collect(),
             };
-            let (others, _) = self.profiles(&unusable);
+            let (others, _) = self.profiles(&unusable, true);
             scoring
                 .routes
                 .costs(&self.demand, scoring.profiles(self), &others)

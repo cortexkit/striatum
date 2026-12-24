@@ -11,13 +11,15 @@ use subc_protocol::FrameType;
 use super::conformance_tests::{reserved, Harness, Route};
 use crate::broca_credentials::BrocaCredentials;
 
+#[path = "classifier_difficulty_tests.rs"]
+mod difficulty;
 #[path = "media_batch2_classifier_tests.rs"]
 mod media_batch2;
 
 pub(super) const JEV: &str = "typesafe/jev-1.13.0";
-const CLEF: &str = "cloudflare-workers-ai/@cf/cloudflare/clef";
-const FLASH: &str = "cloudflare-workers-ai/@cf/cloudflare/clef-flash";
-const CONSUMER: &str = "broca.classifier";
+pub(super) const CLEF: &str = "cloudflare-workers-ai/@cf/cloudflare/clef";
+pub(super) const FLASH: &str = "cloudflare-workers-ai/@cf/cloudflare/clef-flash";
+pub(super) const CONSUMER: &str = "broca.classifier";
 const LIVE: &[u8] = include_bytes!("../../tests/fixtures/classifier-describe.reply.json");
 
 fn describe() -> Value {
@@ -321,7 +323,7 @@ async fn unscored_chat_does_not_inherit_classifier_admission() {
     );
 }
 
-fn decision_grades(catalog: &mut Value) {
+pub(super) fn decision_grades(catalog: &mut Value) {
     catalog["quality_scores"] = json!({"graded_by":"operator", "graded_at_ms":1});
     catalog["models"][JEV]["quality.grade.decision"] = json!(40);
     catalog["models"][CLEF]["quality.grade.decision"] = json!(100);
