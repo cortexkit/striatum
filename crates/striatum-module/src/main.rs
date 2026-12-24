@@ -30,6 +30,7 @@ mod baseline_tests;
 mod broca_credentials;
 mod catalog_targets;
 mod catalog_trust;
+mod clock_watch;
 mod concurrency_caps;
 mod config_overrides;
 mod config_policy;

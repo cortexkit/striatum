@@ -1,5 +1,6 @@
 //! Startup and supervision of the long-lived tasks owned by a serving connection.
 
+use crate::clock_watch::ClockWatch;
 use std::{
     collections::HashMap,
     path::PathBuf,
@@ -162,11 +163,12 @@ pub(super) struct BackgroundState {
     pub(super) operator_config_path: PathBuf,
 }
 
-/// What the loops start from: the quota identities, the full credential listing
-/// and how far the model catalog was read.
+/// What the loops start from: the quota identities, the full credential listing,
+/// how far the model catalog was read, and whether the clock can be trusted.
 pub(super) struct Restored {
     accounts: account_quota::AccountQuotaState,
     credentials: BrocaCredentials,
+    clock: ClockWatch,
 }
 
 /// Read it before requests run. Store reads belong on the blocking pool, not
@@ -174,6 +176,7 @@ pub(super) struct Restored {
 pub(super) async fn restore(store: &SharedStore) -> Result<Restored, ModuleError> {
     let store = Arc::clone(store);
     crate::shutdown::spawn_blocking(move || {
+        let clock = ClockWatch::start(store.as_ref(), crate::now_ms() as i64);
         let accounts = account_quota::restore_account_state(store.as_ref());
         let mut credentials = BrocaCredentials::default();
         account_quota::restore_credential_listing(store.as_ref(), &mut credentials);
@@ -181,6 +184,7 @@ pub(super) async fn restore(store: &SharedStore) -> Result<Restored, ModuleError
         Ok::<_, striatum_core::RouteStateStoreError>(Restored {
             accounts,
             credentials,
+            clock,
         })
     })
     .await
@@ -201,6 +205,7 @@ pub(super) async fn start(
     let Restored {
         mut accounts,
         mut credentials,
+        clock,
     } = restored;
     credentials.connection_file_path = Some(config.connection_file_path.clone());
     credentials.awaiting_runners = true;
@@ -219,7 +224,7 @@ pub(super) async fn start(
     loops.spawn("routing preferences publisher", publisher.run());
     loops.spawn(
         "account maintenance",
-        account_tick_loop(Arc::clone(store), ACCOUNT_TICK_PERIOD),
+        account_tick_loop(Arc::clone(store), ACCOUNT_TICK_PERIOD, clock.clone()),
     );
     loops.spawn(
         "WAL checkpoints",
@@ -229,7 +234,10 @@ pub(super) async fn start(
         "routing call counts",
         flush_call_counts_loop(Arc::clone(store), std::time::Duration::from_secs(30)),
     );
-    loops.spawn("history mover", history_mover_loop(Arc::clone(store)));
+    loops.spawn(
+        "history mover",
+        history_mover_loop(Arc::clone(store), clock.clone()),
+    );
     loops.spawn(
         "recorded request counts",
         routing_v1::keep_recorded_demands_warm(Arc::clone(store)),
@@ -240,6 +248,7 @@ pub(super) async fn start(
             Arc::clone(store),
             config.config_path.clone(),
             loops.retention_stop(),
+            clock,
         ),
     );
     // The quota event consumer starts from the restored per-account views.
@@ -367,12 +376,17 @@ fn account_ticks(period: std::time::Duration) -> tokio::time::Interval {
     ticks
 }
 
-async fn account_tick_loop(store: SharedStore, period: std::time::Duration) {
+async fn account_tick_loop(store: SharedStore, period: std::time::Duration, clock: ClockWatch) {
     let mut ticks = account_ticks(period);
     let failures = RepeatedFailures::default();
     let mut bypasses = 0;
+    // None before the first pass: the clock may have been corrected while
+    // routing wasn't running.
+    let mut corrected = None;
     loop {
         ticks.tick().await;
+        let set_back = Some(clock.times_set_back());
+        let correct = corrected != set_back;
         striatum_store::job_timing::run("account_maintenance", async {
             // Production writes block tables only through account commands. A
             // write outside one makes the writer reload its whole state; report
@@ -396,11 +410,18 @@ async fn account_tick_loop(store: SharedStore, period: std::time::Duration) {
             let outcome = crate::stage_timing::spawn_job_blocking(move || {
                 // If it fails again, the store has noted that.
                 let _ = store.retry_failed_write();
-                crate::account_writer::tick(&store, crate::now_ms() as i64)
+                let now = crate::now_ms() as i64;
+                if correct {
+                    crate::account_writer::pull_back_future_times(&store, now)?;
+                }
+                crate::account_writer::tick(&store, now)
             })
             .await;
             match outcome {
-                Ok(Ok(())) => failures.worked("account maintenance"),
+                Ok(Ok(())) => {
+                    corrected = set_back;
+                    failures.worked("account maintenance");
+                }
                 Ok(Err(error)) => {
                     if failures.is_new("account maintenance", &error) {
                         tracing::warn!(%error, "account maintenance failed");
@@ -433,7 +454,7 @@ async fn account_ticks_do_not_replay_each_missed_pass() {
     assert_eq!(after_catch_up.elapsed(), std::time::Duration::from_secs(5));
 }
 
-async fn history_mover_loop(store: SharedStore) {
+pub(super) async fn history_mover_loop(store: SharedStore, clock: ClockWatch) {
     let period = std::time::Duration::from_secs(5);
     let mut ticks = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
     ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -441,7 +462,11 @@ async fn history_mover_loop(store: SharedStore) {
     let failures = RepeatedFailures::default();
     loop {
         ticks.tick().await;
-        if backlog.observe(drain_history_tick(&store, crate::now_ms() as i64, &failures).await) {
+        // Moved rows leave the store, so this waits for a steady clock as well.
+        let Some(now) = clock.deletion_time() else {
+            continue;
+        };
+        if backlog.observe(drain_history_tick(&store, now, &failures).await) {
             tracing::warn!(
                 ticks = backlog.0,
                 "routing history has exceeded one mover batch on successive ticks"
@@ -740,6 +765,7 @@ mod tests {
                 Box::pin(account_tick_loop(
                     store,
                     std::time::Duration::from_millis(20),
+                    ClockWatch::new(None, crate::now_ms() as i64),
                 ))
             },
         );

@@ -949,6 +949,7 @@ pub(super) async fn retention_loop(
     store: Arc<SqliteRouteStateStore>,
     config_path: PathBuf,
     stop: RetentionStop,
+    clock: crate::clock_watch::ClockWatch,
 ) {
     let mut last_warnings: Vec<String> = Vec::new();
     let mut affinity_sweep = AffinitySweep::default();
@@ -956,6 +957,9 @@ pub(super) async fn retention_loop(
     loop {
         // The first pass waits one interval, so it never competes with boot.
         tokio::time::sleep(RETENTION_INTERVAL).await;
+        let Some(now) = clock.deletion_time() else {
+            continue;
+        };
         let (windows, warnings) = retention_windows_with_warnings(&config_path);
         if warnings != last_warnings {
             for warning in &warnings {
@@ -973,7 +977,7 @@ pub(super) async fn retention_loop(
                 let report = run_retention_pass_with_affinity_sweep(
                     &pass_store,
                     &windows,
-                    crate::account_selection::now_ms(),
+                    now,
                     &PassBudget::default(),
                     &mut pass_sweep,
                     &pass_stop,

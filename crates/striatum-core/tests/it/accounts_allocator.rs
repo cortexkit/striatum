@@ -1532,8 +1532,9 @@ fn no_candidate_reply_follows_step_six_precedence() {
     assert!(absent.window_weights.is_empty());
     assert!(absent.age_band.is_none());
 
-    // Reserve-limited, exhausted and re-auth: reserve limited, retrying at the
-    // earliest reset (5h, two hours away) plus 60 s.
+    // Reserve-limited, exhausted and re-auth: reserve limited, retrying when
+    // the weekly window that blocks resets (in three days) plus 60 s. The
+    // five-hour window resets in two hours, but it has room.
     let decision = decide(
         &request(),
         &fenced_state(vec![
@@ -1544,7 +1545,10 @@ fn no_candidate_reply_follows_step_six_precedence() {
         NOW,
     );
     assert_eq!(refused(&decision), RefusalCode::AccountPoolReserveLimited);
-    assert_eq!(decision.refusal().unwrap().retry_after_s, Some(7200 + 60));
+    assert_eq!(
+        decision.refusal().unwrap().retry_after_s,
+        Some(3 * 86_400 + 60)
+    );
 
     // Exhausted and re-auth with no known reset: exhausted after 300 s.
     let decision = decide(

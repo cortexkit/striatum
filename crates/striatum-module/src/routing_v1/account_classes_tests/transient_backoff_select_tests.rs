@@ -19,7 +19,14 @@ fn account_with_models(models: &[&str]) -> Arc<Harness> {
     accounts_with_models(&[(ACCOUNT, CREDENTIAL)], models)
 }
 
+/// Every login is a plan's sign-in, or an API key when its id starts with
+/// `apikey:`.
 fn accounts_with_models(logins: &[(&str, &str)], models: &[&str]) -> Arc<Harness> {
+    let method = |credential: &str| match credential.starts_with("apikey:") {
+        true => "apikey",
+        false => "oauth",
+    };
+    let keys = logins.iter().any(|(_, id)| method(id) == "apikey");
     let harness = Harness::new("transient-backoff-select");
     let mut credentials = BrocaCredentials::default();
     // Only these OpenAI routes can serve this demand, so a refusal can come
@@ -34,10 +41,13 @@ fn accounts_with_models(logins: &[(&str, &str)], models: &[&str]) -> Arc<Harness
         .map(|model| {
             let mut fact = crate::tests::fact("openai", model);
             fact.auth_methods = Some(vec!["oauth".into()]);
+            if keys {
+                fact.auth_methods = Some(vec!["oauth".into(), "apikey".into()]);
+            }
             fact.billing_plane = Some(BillingPlane {
                 provider_id: "openai".into(),
-                auth_method: "oauth".into(),
-                kind: "subscription".into(),
+                auth_method: if keys { "apikey" } else { "oauth" }.into(),
+                kind: if keys { "upstream" } else { "subscription" }.into(),
                 selection_reason: "single subscription account fixture".into(),
                 rates: [("rate.output".into(), BillingRate::Priced { rate: 1.0 })]
                     .into_iter()
@@ -62,8 +72,12 @@ fn accounts_with_models(logins: &[(&str, &str)], models: &[&str]) -> Arc<Harness
                     categories: vec!["llm-provider".into()],
                     provider_ids: vec!["openai".into()],
                     serves: vec!["openai".into()],
-                    credential_type: "oauth".into(),
-                    auth_method: Some("oauth".into()),
+                    credential_type: match method(credential) {
+                        "apikey" => "api_key",
+                        other => other,
+                    }
+                    .into(),
+                    auth_method: Some(method(credential).into()),
                     ..Default::default()
                 })
                 .collect(),

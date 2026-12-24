@@ -22,6 +22,7 @@ pub mod evidence;
 pub mod limits;
 pub mod policy;
 pub mod pools;
+pub mod recovery;
 pub mod types;
 pub mod unmetered;
 

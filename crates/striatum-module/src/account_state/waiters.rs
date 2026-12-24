@@ -45,8 +45,12 @@ impl Waiter {
         self.retry_at_ms.saturating_add(WAIT_GRACE_MS)
     }
 
+    /// A waiter that would last longer than any slot is taken was recorded
+    /// while the clock ran ahead, and keeps no slot from others.
     pub(crate) fn live(&self, now: i64) -> bool {
-        now < self.ends_at()
+        let longest =
+            super::inflight::STARTED_WINDOW_MS + WAIT_GRACE_MS + striatum_store::CLOCK_SKEW_MS;
+        now < self.ends_at() && self.ends_at() <= now.saturating_add(longest)
     }
 }
 

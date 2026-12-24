@@ -135,6 +135,29 @@ pub struct V1DecisionRetentionBatch {
 }
 
 impl SqliteRouteStateStore {
+    /// When something was last recorded, up to `until_ms`: selections, account
+    /// requests, quota readings and the list of logins.
+    pub fn newest_recorded_at(&self, until_ms: i64) -> RouteStateResult<Option<i64>> {
+        self.store
+            .with_read(|conn| {
+                conn.query_row(
+                    "SELECT MAX(at) FROM (
+                       SELECT MAX(created_at) AS at FROM model_route_decisions WHERE created_at<=?1
+                       UNION ALL
+                       SELECT MAX(created_at_ms) FROM routing_v1_decision WHERE created_at_ms<=?1
+                       UNION ALL
+                       SELECT MAX(received_at) FROM account_quota_reading WHERE received_at<=?1
+                       UNION ALL
+                       SELECT MAX(fetched_at) FROM account_vault_roster WHERE fetched_at<=?1)",
+                    [until_ms],
+                    |row| row.get(0),
+                )
+            })
+            .map_err(err)
+    }
+}
+
+impl SqliteRouteStateStore {
     /// Plan history deletion on a pooled reader; the writer rechecks only
     /// these row identities, so a row a late report changed since stays.
     pub fn plan_account_admissions(

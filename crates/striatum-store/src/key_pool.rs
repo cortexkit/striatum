@@ -207,16 +207,27 @@ pub(crate) fn lease_counts(
     excluded_lease: Option<&str>,
 ) -> rusqlite::Result<Vec<(String, i64)>> {
     let mut statement = conn.prepare_cached(LEASE_COUNTS_SQL)?;
-    let rows = statement.query_map(params![provider, now_ms, excluded_lease], |row| {
-        Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
-    })?;
+    let rows = statement.query_map(
+        params![
+            provider,
+            now_ms,
+            excluded_lease,
+            now_ms.saturating_add(LONGEST_LEASE_MS)
+        ],
+        |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)),
+    )?;
     rows.collect()
 }
 
 const LEASE_COUNTS_SQL: &str = "SELECT credential_id, COUNT(*) FROM pool_key_lease
          WHERE provider = ?1 AND released_at IS NULL AND valid_until > ?2
-           AND lease_id IS NOT ?3
+           AND +valid_until <= ?4 AND lease_id IS NOT ?3
          GROUP BY credential_id";
+
+/// The `+` above keeps this bound out of the index lookup, which ends at few
+/// rows anyway. Longer than any lease of a pool key. One that ends later was taken while the
+/// clock ran ahead, and doesn't make its key busy.
+const LONGEST_LEASE_MS: i64 = 60 * 60_000;
 
 fn touch(
     conn: &Connection,
@@ -668,7 +679,9 @@ mod wall_generation_tests {
                 assert_eq!(total, 100_004, "the upgrade must preserve lease history");
                 let plan = conn
                     .prepare(&format!("EXPLAIN QUERY PLAN {LEASE_COUNTS_SQL}"))?
-                    .query_map(params!["p", 101, "excluded"], |row| row.get::<_, String>(3))?
+                    .query_map(params!["p", 101, "excluded", 3_600_101], |row| {
+                        row.get::<_, String>(3)
+                    })?
                     .collect::<rusqlite::Result<Vec<_>>>()?;
                 assert!(
                     plan.iter().any(|line| line.contains(

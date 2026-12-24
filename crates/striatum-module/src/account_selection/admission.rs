@@ -1182,6 +1182,9 @@ pub(super) fn prepare_and_admit(
         }
         Some(bound.tier)
     } else {
+        let running = published.running_login(principal, &provider, |salt| {
+            conversation_hash(salt, principal, &parsed.conversation_key)
+        });
         match prepare_service_tier(
             &mut parsed,
             ctx,
@@ -1190,6 +1193,7 @@ pub(super) fn prepare_and_admit(
             None,
             &mut route_fenced,
             false,
+            running.as_deref(),
         ) {
             Ok(tier) => tier,
             Err(reply) => return Err(reply),

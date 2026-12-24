@@ -2,6 +2,7 @@
 //! before a pin or a demand is looked at.
 
 use super::*;
+use crate::account_selection::class_context::OwnLogin;
 use cortexkit_role_routing::service_tier::ServiceTier;
 
 pub(super) struct Attempt {
@@ -34,37 +35,114 @@ pub(super) fn take_classes(
     std::sync::Arc::get_mut(attempt)?.priced.classes.take()
 }
 
-/// The quota figures of a route fold only the accounts that Usage Limits could
-/// read. Once those are used up, the route counts as used up as well. When the
-/// account allocator still has an account for it, that is one without usable
-/// figures, and the route is judged as if it had none: a share that is kept
-/// free then closes it to workers, and nothing else does. A wall that a report
-/// stored for the route itself stays.
-fn open_to_unmeasured_accounts(
-    snapshot: &mut ModelRouteStateSnapshot,
-    fact: &ModelFact,
+/// A route's quota wall folds what Usage Limits read about any account of the
+/// provider. The account allocator knows more: another sign-in without usable
+/// figures, or an API key that this request may pay with. While it has an
+/// account for the route, the readings only weigh in on the ranking.
+struct ReadingWalls<'a> {
+    deps: &'a Deps<'a>,
+    config: &'a crate::config_overrides::LiveConfig,
     now: f64,
-    reported: impl FnOnce(&str) -> bool,
-) {
-    let capacity = fact_route_keys(fact).capacity_key;
-    let Some(state) = snapshot.by_capacity.get_mut(&capacity) else {
-        return;
-    };
-    if state
-        .quota_exhausted_until
-        .is_some_and(|until| until > now && !reported(&capacity))
-    {
-        state.quota_exhausted_until = None;
-        state.quota_pressure = None;
+    purchased_credit: purchased_credit::Rule<'a>,
+    reported: std::cell::OnceCell<Option<ModelRouteStateSnapshot>>,
+    windows: std::cell::OnceCell<Vec<striatum_core::ProviderUsage>>,
+}
+
+impl ReadingWalls<'_> {
+    /// Whether anything closes the route, so that it's worth looking further.
+    fn stand(&self, snapshot: &ModelRouteStateSnapshot, fact: &ModelFact) -> bool {
+        let capacity = fact_route_keys(fact).capacity_key;
+        snapshot.by_capacity.get(&capacity).is_some_and(|state| {
+            state
+                .quota_exhausted_until
+                .is_some_and(|until| until > self.now)
+                || state
+                    .subscription_pool
+                    .as_ref()
+                    .is_some_and(|pool| !pool.available(0.0, true))
+        })
     }
-    if let Some(pool) = &mut state.subscription_pool {
-        // The owner's own sessions may use a share that is kept free, so this
-        // asks whether any account has anything left at all.
-        if !pool.available(0.0, true) {
-            for plan in &mut std::sync::Arc::make_mut(pool).plans {
-                plan.accounts.clear();
+
+    /// Open a route that quota readings closed, because the allocator has an
+    /// account for it. A block that a report stored for the route itself stays.
+    /// `subscription`: that account is a plan's.
+    fn open(&self, snapshot: &mut ModelRouteStateSnapshot, fact: &ModelFact, subscription: bool) {
+        let capacity = fact_route_keys(fact).capacity_key;
+        let Some(state) = snapshot.by_capacity.get_mut(&capacity) else {
+            return;
+        };
+        if state
+            .quota_exhausted_until
+            .is_some_and(|until| until > self.now)
+            && !self.reported(&capacity)
+        {
+            state.quota_exhausted_until = None;
+            state.needs_purchased_credit = false;
+        }
+        if let Some(pool) = state.subscription_pool.as_mut().filter(|_| subscription) {
+            // The owner's own sessions may use a share that is kept free, so
+            // this asks whether any account has anything left at all.
+            if !pool.available(0.0, true) {
+                for plan in &mut std::sync::Arc::make_mut(pool).plans {
+                    plan.accounts.clear();
+                }
             }
         }
+    }
+
+    fn reported(&self, capacity: &str) -> bool {
+        self.reported
+            .get_or_init(|| {
+                crate::account_state::published(self.deps.store, self.now as i64)
+                    .and_then(|state| state.route_state_snapshot(self.now))
+                    .ok()
+            })
+            .as_ref()
+            .is_none_or(|reported| {
+                reported.by_capacity.get(capacity).is_some_and(|state| {
+                    state
+                        .quota_exhausted_until
+                        .is_some_and(|until| until > self.now)
+                })
+            })
+    }
+
+    /// Whether the quota readings of `logins` alone, each a credential and its
+    /// account, close the route to this request. A reading that names no login
+    /// may be about one of them.
+    fn close(&self, fact: &ModelFact, logins: &[(&str, &str)]) -> bool {
+        let windows = self.windows.get_or_init(|| {
+            let cache = self.deps.quota_cache.lock();
+            cache.map_or_else(|_| Vec::new(), |cache| cache.windows.clone())
+        });
+        let own: Vec<_> = windows
+            .iter()
+            .filter(
+                |reading| match (&reading.credential_ref, &reading.account) {
+                    (Some(credential), _) => logins.iter().any(|(id, _)| id == credential),
+                    (None, Some(account)) => logins.iter().any(|(_, owner)| owner == account),
+                    (None, None) => true,
+                },
+            )
+            .cloned()
+            .collect();
+        let mut snapshot = ModelRouteStateSnapshot {
+            now: self.now,
+            ..Default::default()
+        };
+        crate::select::merge_live_quota_overlay(
+            &mut snapshot,
+            &own,
+            std::slice::from_ref(fact),
+            self.config,
+            |entry, capacity| self.purchased_credit.decide(entry, capacity),
+        );
+        let capacity = fact_route_keys(fact).capacity_key;
+        snapshot.by_capacity.get(&capacity).is_some_and(|state| {
+            state
+                .quota_exhausted_until
+                .is_some_and(|until| until > self.now)
+        })
     }
 }
 
@@ -202,7 +280,7 @@ pub(super) fn prepare(
             runners,
             registry,
             priced_per_token,
-            sticky_credential,
+            sticky_credential.map_or(OwnLogin::None, OwnLogin::LastRun),
             inputs.judges_used_up,
         );
     }
@@ -438,39 +516,41 @@ pub(super) fn prepare(
         .collect();
     let mut account_blocks = HashMap::new();
     if let Some(classes) = &priced.classes {
-        let reported_walls = std::cell::OnceCell::new();
+        let walls = ReadingWalls {
+            deps,
+            config: live_config,
+            now,
+            purchased_credit: purchased_credit::Rule {
+                config: operator_config,
+                credentials: deps.broca_credentials,
+                listed: inputs.purchased_credit_provider.as_deref(),
+                view: Default::default(),
+            },
+            reported: Default::default(),
+            windows: Default::default(),
+        };
         let used_up_keys = std::cell::OnceCell::new();
         for fact in &facts {
             if keyless_routes.contains(&fact_route_key(fact)) {
                 continue;
             }
             let admission = classes.admission(&fact.provider_id, &fact.model_id, priced_per_token);
-            // The allocator doesn't know a key's balances, so one without money
-            // left must not open the route.
-            let opens = || {
+            if admission.is_ok() && walls.stand(&snapshot, fact) {
                 let class = classes.class(fact, priced_per_token);
-                class.subscription
-                    && classes.admits_beyond(
+                // The allocator doesn't know a key's balances, so one without
+                // money left must not open the route.
+                let opens = if class.subscription {
+                    classes.admits_beyond(
                         fact,
                         &class.rows,
                         used_up_keys.get_or_init(|| classes.keys_with_used_up_balance()),
                     )
-            };
-            if admission.is_ok() && opens() {
-                open_to_unmeasured_accounts(&mut snapshot, fact, now, |capacity| {
-                    reported_walls
-                        .get_or_init(|| {
-                            crate::account_state::published(deps.store, now as i64)
-                                .and_then(|state| state.route_state_snapshot(now))
-                                .ok()
-                        })
-                        .as_ref()
-                        .is_none_or(|reported: &ModelRouteStateSnapshot| {
-                            reported.by_capacity.get(capacity).is_some_and(|state| {
-                                state.quota_exhausted_until.is_some_and(|until| until > now)
-                            })
-                        })
-                });
+                } else {
+                    !walls.close(fact, &classes.login_accounts(&class))
+                };
+                if opens {
+                    walls.open(&mut snapshot, fact, class.subscription);
+                }
             }
             if let Err(block) = admission {
                 let key = fact_route_key(fact);

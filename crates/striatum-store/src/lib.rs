@@ -82,7 +82,9 @@ mod fence_rechecks;
 #[cfg(any(test, feature = "test-support"))]
 #[path = "frozen_block_data/tests.rs"]
 mod frozen_block_data;
+mod future_times;
 pub use catalog_efforts::{CatalogEfforts, CatalogWorkload, FusiformFactUpdate};
+pub use future_times::{FutureTimes, CLOCK_SKEW_MS};
 mod history;
 mod route_snapshot;
 mod sql_integer;

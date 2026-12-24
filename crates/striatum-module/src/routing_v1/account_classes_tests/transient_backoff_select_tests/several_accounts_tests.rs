@@ -2,6 +2,8 @@
 //! depending on what their quota readings say. Both must always agree: a model
 //! chosen for an account that is then refused stops the work.
 
+mod clock_tests;
+mod paid_key_tests;
 use super::tests::select;
 use super::*;
 use crate::routing_v1::conformance_tests::Route;
@@ -430,4 +432,56 @@ async fn round_robin_ignores_work_dated_after_a_corrected_clock() {
         served.push(run(&format!("corrected-{step}"), NOW + step * 1_000).await);
     }
     assert_eq!(served, ["account-a", "account-b", "account-a", "account-b"]);
+}
+
+/// A refusal names the window that blocks. The five-hour window here has room
+/// and resets first, which helps nobody.
+#[tokio::test]
+async fn a_refusal_names_the_reset_of_the_window_that_blocks() {
+    let _clock = crate::InjectedClock::set(NOW);
+    let fixture = accounts(1).await;
+    let mut reading = used(100.0);
+    reading.five_hours = (20.0, 5 * MINUTE);
+    let _pools = publish(
+        &fixture.harness,
+        &[Some(entry(LOGINS[0].0, &reading))],
+        true,
+    );
+    let (ty, refused) = fixture
+        .runner
+        .call("route.account_for", &request("blocked"))
+        .await;
+    assert_eq!(ty, FrameType::Error, "{refused}");
+    // An answer never sends its caller away for longer than fifteen minutes.
+    assert_eq!(refused["detail"]["retry_after_s"], 900, "{refused}");
+    assert_eq!(refused["detail"]["reset_at_ms"], NOW + 900_000, "{refused}");
+    let (_, refused) = fixture.owner.call("route.select", &select()).await;
+    let reset = &refused["detail"]["reset_at_ms"];
+    assert_eq!(*reset, NOW + 4 * DAY as u64, "{refused}");
+}
+
+/// The provider itself refused the account. After the reset it named, one
+/// request finds out whether it serves again, and the others look again
+/// shortly: a time in the past would tell them nothing.
+#[tokio::test]
+async fn an_account_that_is_tested_after_its_reset_names_when_to_look_again() {
+    let _clock = crate::InjectedClock::set(NOW);
+    let fixture = accounts(1).await;
+    assert!(fixture.account("refused").await.is_ok());
+    let limit = json!({"kind":"account_limit_exhausted","event_id":"limit",
+        "admission_id":"refused","limit_window":"five_hour",
+        "resets_at_ms":NOW + 60_000,"resets_at_source":"header"});
+    let (ty, answer) = fixture.runner.call("route.account_observe", &limit).await;
+    assert_eq!(ty, FrameType::Response, "{answer}");
+    let after = NOW + 61_000;
+    let _after = crate::InjectedClock::set(after);
+    assert!(fixture.account("test").await.is_ok());
+    let (ty, beside) = fixture
+        .runner
+        .call("route.account_for", &request("beside"))
+        .await;
+    assert_eq!(ty, FrameType::Error, "{beside}");
+    assert_eq!(beside["code"], "account_pool_exhausted", "{beside}");
+    assert_eq!(beside["detail"]["reset_at_ms"], after + 60_000, "{beside}");
+    assert_eq!(beside["detail"]["retry_after_s"], 60, "{beside}");
 }

@@ -18,7 +18,34 @@ pub(crate) fn repair<T: Send + 'static>(
 pub(crate) fn tick(store: &SqliteRouteStateStore, now_ms: i64) -> RouteStateResult<()> {
     #[cfg(test)]
     let _writer_entry = striatum_store::writer_entry_trace::enter("module_adapter::tick");
+    // Reading the state at `now_ms` sets blocks from a clock that ran ahead
+    // right. It can't be a step of the command below, which decides on the
+    // state as it was when the command began.
+    if !store.is_private_account_copy() {
+        crate::account_state::published_at(store, now_ms)?;
+    }
     execute(store, AccountCommandKind::Tick, move |tx| tx.tick(now_ms))
+}
+
+/// Set right what was stored while the clock ran ahead. Reading the account
+/// state does this for blocks; the times that only order reports are in no
+/// memory, so it also runs at every start and when the clock was set back.
+pub(crate) fn pull_back_future_times(
+    store: &SqliteRouteStateStore,
+    now_ms: i64,
+) -> RouteStateResult<()> {
+    #[cfg(test)]
+    let _writer_entry =
+        striatum_store::writer_entry_trace::enter("module_adapter::pull_back_future_times");
+    let found = repair(store, move |tx| tx.pull_back_future_times(now_ms))?;
+    if let Some(found) = found {
+        tracing::warn!(
+            rows = found.rows,
+            ahead_s = found.ahead_ms / 1_000,
+            "stored times lay ahead of the clock and were set to now"
+        );
+    }
+    Ok(())
 }
 
 pub(crate) fn pool_key_states(

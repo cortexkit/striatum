@@ -953,6 +953,9 @@ struct SelectionInputs {
     runners: Vec<RunnerPolicy>,
     consumer_policy: crate::config_policy::ConsumerPolicy,
     priced_per_token: bool,
+    /// The provider whose model this request names, when the settings list the
+    /// request's task for its bought credit.
+    purchased_credit_provider: Option<String>,
     /// Accounts that this selection uses beyond their readings, after it found
     /// no model without them.
     opened: account_selection::saved_reset::Opened,
@@ -1183,11 +1186,12 @@ async fn prepare_selection(
         .and_then(|pin| pin.split_once('/'))
         .map(|(provider, _)| provider)
         .filter(|provider| operator_config.purchased_credit_for(provider, &consumer));
+    let purchased_credit_provider = purchased_credit_provider.map(str::to_owned);
     let mut start = shared.priced(
         deps,
         evaluation.map(|view| view.accounts),
         priced_per_token,
-        purchased_credit_provider,
+        purchased_credit_provider.as_deref(),
     )?;
     let now = start.now;
     let facts = start.facts.clone();
@@ -1415,6 +1419,7 @@ async fn prepare_selection(
         runners,
         consumer_policy,
         priced_per_token,
+        purchased_credit_provider,
         opened: Default::default(),
         judges_used_up: false,
     })

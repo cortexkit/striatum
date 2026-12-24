@@ -353,6 +353,21 @@ impl Published<'_> {
         self.blocks()
     }
 
+    /// The login that the conversation's run in progress uses. `hash` turns the
+    /// salt into the conversation's stored name. A preview's own copy of the
+    /// tables has no runs.
+    pub(crate) fn running_login(
+        &self,
+        principal: &str,
+        provider: &str,
+        hash: impl FnOnce(&str) -> String,
+    ) -> Option<String> {
+        let Self::State { state, now_ms } = self else {
+            return None;
+        };
+        state.running_login(principal, provider, *now_ms, hash)
+    }
+
     pub(crate) fn overlay_model_retirements(&self, facts: &mut [striatum_core::ModelFact]) {
         if let Some(blocks) = self.blocks() {
             blocks.overlay_model_retirements(facts);

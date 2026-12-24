@@ -348,7 +348,7 @@ impl BlockState {
             .map(|(rowid, (_, row))| (*rowid, row.as_ref()))
     }
 
-    fn block_rows(&self) -> impl Iterator<Item = &StoredBlock> {
+    pub(crate) fn block_rows(&self) -> impl Iterator<Item = &StoredBlock> {
         self.rows(0).filter_map(|(_, record)| match record {
             Record::Block(row) => Some(row),
             _ => None,
