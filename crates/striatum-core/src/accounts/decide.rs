@@ -16,7 +16,7 @@ use super::eligibility::{
 };
 use super::evidence::{hold_until, retry_after_with_jitter};
 use super::policy::{AccountRuns, AccountStrategy, AllocationContext, RECENT_WORK_MS};
-use super::pools::{block_end, PoolKey, PoolScope};
+use super::pools::{block_end, PoolKey};
 use super::types::{
     AccountRef, AccountRequest, AccountView, AdmissionState, AllocatorPolicy, AllocatorState,
     ConversationAffinity, CredentialRecord, EpochMs, Fence, ModelFamily, OperatorOverride,
@@ -1804,65 +1804,31 @@ impl<'a> Allocator<'a> {
         (RefusalCode::AccountPoolExhausted, Some(retry))
     }
 
-    /// The earliest relevant future reset plus the margin, or the fallback
-    /// when none is known, as the reference's `killswitchRetryAfterSeconds`
-    /// computes: general 5h/7d resets, or only the family's scoped resets when
-    /// every account is blocked on that scope. Confirmed fences contribute
-    /// their header resets; a Retry-After hint is never a reset.
+    /// Until the first account can serve again, or the fallback when nothing
+    /// says when that is. Only the windows and blocks that exclude an account
+    /// count. A Retry-After hint is never a reset.
     fn pool_retry_after(&self, accounts: &[&ColdEval]) -> u64 {
-        let family = self.family;
-        let scope_blocked = accounts.iter().all(|eval| {
-            eval.reasons().any(|reason| match reason {
-                ExclusionReason::ScopeExhausted { .. } => true,
-                ExclusionReason::ConfirmedFence { pool } => {
-                    pool.as_ref().map(|key| &key.scope) == Some(&PoolScope::Family(family))
-                }
-                _ => false,
+        accounts
+            .iter()
+            .filter_map(|eval| {
+                let fences = self.fences_for(&eval.view.account_id);
+                super::recovery::account_reset_at(
+                    &eval.note.exclusions,
+                    eval.view,
+                    fences.iter().copied(),
+                    &self.model,
+                )
             })
-        });
-        let mut resets: Vec<EpochMs> = Vec::new();
-        for eval in accounts {
-            let reading = eval.view.quota.as_ref();
-            if scope_blocked {
-                if let Some(reading) = reading {
-                    if let super::types::ScopedList::Listed(windows) = &reading.scoped {
-                        resets.extend(
-                            windows
-                                .iter()
-                                .filter(|w| {
-                                    super::types::model_matches_scope(&self.model, &w.scope_id)
-                                })
-                                .filter_map(|w| w.resets_at.at_ms()),
-                        );
-                    }
+            .map(|reset| {
+                let wait = super::recovery::ask_again_at(reset, self.now, self.policy) - self.now;
+                if reset > self.now {
+                    super::evidence::base_retry_after_s(wait) + self.policy.pool_retry_margin_s
+                } else {
+                    super::evidence::base_retry_after_s(wait)
                 }
-            } else if let Some(reading) = reading {
-                resets.extend(
-                    reading
-                        .required_windows()
-                        .into_iter()
-                        .filter_map(|window| reading.window(window))
-                        .filter_map(|w| w.resets_at.at_ms()),
-                );
-            }
-            for fence in self.fences_for(&eval.view.account_id) {
-                let family_block = matches!(
-                    fence.pool.as_ref().map(|key| &key.scope),
-                    Some(PoolScope::Family(_))
-                );
-                let relevant = family_block == scope_blocked;
-                if let (true, ResetTime::At(at)) = (relevant, fence.reset) {
-                    resets.push(at);
-                }
-            }
-        }
-        resets.into_iter().filter(|at| *at > self.now).min().map_or(
-            self.policy.pool_retry_fallback_s,
-            |earliest| {
-                super::evidence::base_retry_after_s(earliest - self.now)
-                    + self.policy.pool_retry_margin_s
-            },
-        )
+            })
+            .min()
+            .unwrap_or(self.policy.pool_retry_fallback_s)
     }
 
     fn admit(

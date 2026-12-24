@@ -305,10 +305,10 @@ async fn a_kept_free_share_still_holds_after_the_five_hour_reset() {
     );
 }
 
-/// The caller was told to come back at the reset. The reading that shows the
-/// free window arrives a little later.
+/// The caller was told to come back at the reset, and does. The reading that
+/// shows the free window arrives a little later, but nothing blocks the work.
 #[tokio::test]
-async fn a_used_up_window_past_its_reset_names_when_to_look_again() {
+async fn a_used_up_window_serves_from_its_reset_on() {
     let clock = crate::InjectedClock::set(NOW);
     let harness = weekly_quota_fixture(PROVIDER);
     harness.edit_config(|config| config["providers"][PROVIDER]["pin_only"] = json!(false));
@@ -323,18 +323,8 @@ async fn a_used_up_window_past_its_reset_names_when_to_look_again() {
     for built_at in [NOW, NOW + 60_500] {
         let _pools = pools_built_at(built_at);
         for reply in [select_any(&caller).await, select(&caller, PROVIDER).await] {
-            assert_eq!(reply.0, FrameType::Error, "{reply:?}");
-            assert_eq!(
-                reply.1["detail"]["reset_at_ms"],
-                AFTER_RESET + 60_000,
-                "{built_at}: {reply:?}"
-            );
+            assert_eq!(reply.0, FrameType::Response, "{built_at}: {reply:?}");
         }
     }
-    let refused = account_for(&runner, PROVIDER, "early", None).await;
-    assert_eq!(
-        refused.1["detail"]["reset_at_ms"],
-        AFTER_RESET + 60_000,
-        "{refused:?}"
-    );
+    assert_sign_in_admitted(account_for(&runner, PROVIDER, "early", None).await);
 }

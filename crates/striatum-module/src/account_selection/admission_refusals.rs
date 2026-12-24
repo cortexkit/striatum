@@ -939,10 +939,8 @@ fn empty_roster_refusal_scoped(
     )
 }
 
-/// A pool recovers when its first eligible account clears every dated blocker.
-/// Read only the windows that actually excluded each account: an unrelated
-/// short-window reset must not shorten a weekly reserve hold. For a reset that
-/// has passed already, the answer is when to look for a newer reading.
+/// When the first of the accounts that a decision excluded is worth asking for
+/// again, as the allocator itself works out its retry time.
 pub(super) fn pool_recovery_reset(
     decision: &Decision,
     roster: Option<&Roster>,
@@ -951,90 +949,23 @@ pub(super) fn pool_recovery_reset(
     model: &str,
     now: i64,
 ) -> Option<i64> {
-    use striatum_core::accounts::{ApplicableWindow, ExclusionReason};
-    let roster = roster?;
+    use striatum_core::accounts::recovery::{account_reset_at, ask_again_at};
     let family = policy.family_for_model(model);
-    let mut releases = Vec::new();
-    for note in &decision.explanation.accounts {
-        let release = (|| {
-            let account = roster
-                .accounts
+    let accounts = &roster?.accounts;
+    decision
+        .explanation
+        .accounts
+        .iter()
+        .filter_map(|note| {
+            let account = accounts
                 .iter()
-                .find(|a| a.account_id == note.account_id)?;
-            let mut resets = Vec::new();
-            let window_reset = |window: ApplicableWindow| -> Option<i64> {
-                let quota = account.quota.as_ref()?;
-                let general = match window {
-                    ApplicableWindow::FiveHour => GeneralWindow::FiveHour,
-                    ApplicableWindow::SevenDay => GeneralWindow::SevenDay,
-                    ApplicableWindow::Reported(minutes) => GeneralWindow::Reported(minutes),
-                    ApplicableWindow::FamilyScope => {
-                        let ScopedList::Listed(windows) = &quota.scoped else {
-                            return None;
-                        };
-                        return windows
-                            .iter()
-                            .filter(|window| policy.family_for_scope(window) == Some(family))
-                            .map(|window| window.resets_at.at_ms())
-                            .collect::<Option<Vec<_>>>()?
-                            .into_iter()
-                            .max();
-                    }
-                };
-                quota.window(general)?.resets_at.at_ms()
-            };
-            for reason in &note.exclusions {
-                match reason {
-                    ExclusionReason::BelowReserve { windows } => {
-                        for window in windows {
-                            resets.push(window_reset(*window)?);
-                        }
-                    }
-                    ExclusionReason::BelowBrocaFloor { window, .. } => {
-                        resets.push(window_reset((*window).into())?);
-                    }
-                    ExclusionReason::ScopeExhausted { .. } => {
-                        resets.push(window_reset(ApplicableWindow::FamilyScope)?);
-                    }
-                    ExclusionReason::ConfirmedFence { pool } => {
-                        let matching: Vec<_> = fences
-                            .iter()
-                            .filter(|fence| {
-                                fence.account_id == account.account_id
-                                    && fence.pool == *pool
-                                    && fence.applies_to(
-                                        model,
-                                        family,
-                                        request_pool(None, &account.routing_provider, model)
-                                            .as_deref(),
-                                        &policy.model_pools,
-                                    )
-                            })
-                            .collect();
-                        if matching.is_empty() {
-                            return None;
-                        }
-                        for fence in matching {
-                            resets.push(fence.reset.at_ms()?);
-                        }
-                    }
-                    // Missing evidence and permanent eligibility failures do not
-                    // promise a recovery time.
-                    _ => return None,
-                }
-            }
-            let release = resets.into_iter().max()?;
-            if release <= now {
-                // The limit has ended, and only a newer reading is missing. A
-                // caller that waited for this reset comes back at this moment,
-                // and a refusal without a time would tell it to give up.
-                return Some(now + policy.quota_unknown_retry_s as i64 * 1_000);
-            }
-            Some(release)
-        })();
-        if let Some(release) = release {
-            releases.push(release);
-        }
-    }
-    releases.into_iter().min()
+                .find(|account| account.account_id == note.account_id)?;
+            let pool = request_pool(None, &account.routing_provider, model);
+            let applicable = fences.iter().filter(|fence| {
+                fence.applies_to(model, family, pool.as_deref(), &policy.model_pools)
+            });
+            account_reset_at(&note.exclusions, account, applicable, model)
+        })
+        .map(|reset| ask_again_at(reset, now, policy))
+        .min()
 }

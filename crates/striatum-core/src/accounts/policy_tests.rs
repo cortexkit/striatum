@@ -975,3 +975,32 @@ fn work_spreads_by_runs_in_progress_then_by_the_longest_rest() {
         }
     }
 }
+
+/// The wait of a refusal ends when a window that blocks resets, not when any
+/// window does.
+#[test]
+fn a_refusal_waits_for_the_window_that_blocks() {
+    const DAY: i64 = 24 * 3_600_000;
+    let mut state = state(&["a"]);
+    let reading = |observed_at_ms| {
+        let mut reading = weekly(100.0);
+        reading.observed_at_ms = Some(observed_at_ms);
+        let mut week = reading.seven_day.take().unwrap();
+        week.resets_at = ResetTime::At(NOW + DAY);
+        let five_hours = QuotaWindow {
+            used_percent: 20.0,
+            resets_at: ResetTime::At(NOW + 300_000),
+            window_minutes: 300,
+            ..week.clone()
+        };
+        reading.general_windows = Some(vec![five_hours.clone(), week.clone()]);
+        (reading.five_hour, reading.seven_day) = (Some(five_hours), Some(week));
+        reading
+    };
+    let margin = state.policy.pool_retry_margin_s;
+    state.roster.as_mut().unwrap().accounts[0].quota = Some(reading(NOW - 1_000));
+    let refusal = decide(&request(), &state, NOW);
+    let refusal = refusal.refusal().unwrap();
+    assert_eq!(refusal.code, RefusalCode::AccountPoolReserveLimited);
+    assert_eq!(refusal.retry_after_s, Some(86_400 + margin));
+}
