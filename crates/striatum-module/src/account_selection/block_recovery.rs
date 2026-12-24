@@ -75,35 +75,42 @@ pub(super) fn load_fences(
         .collect())
 }
 
-pub(super) fn same_admission_pool_reset(
+/// Reduce the blocks that runners reported for one quota pool of an account to
+/// one. New evidence replaces the block of its pool, but a store can hold many
+/// from a build that added one with every response at the limit. Each of them
+/// costs every account request, for up to a week.
+fn drop_repeated_blocks(
     tx: &AccountCommand<'_>,
-    admission: &AccountAdmissionRow,
-    fence: &Fence,
-) -> RouteStateResult<Option<EpochMs>> {
-    let latest = tx
-        .active_pool_fences(&admission.provider)?
-        .into_iter()
-        .filter(|row| {
-            row.evidence.principal == admission.principal
-                && row.evidence.admission_id.as_deref() == Some(admission.admission_id.as_str())
-                && row.evidence.account_id == fence.account_id
-                && row.pool_key == fence.pool
-        })
-        .filter_map(|row| {
-            let evidence =
-                serde_json::from_str::<StoredBlockEvidence>(&row.evidence.fence_json).ok()?;
-            let observed = evidence.observed_at_ms.min(row.evidence.created_at);
-            if observed > fence.observed_at_ms {
-                return None;
-            }
-            Some(((observed, row.evidence.created_at), evidence.reset.at_ms()?))
-        })
-        .max_by_key(|(order, _)| *order);
-    // A header observed after the last known reset is new evidence of
-    // exhaustion, not a second confirmation of the old reset.
-    Ok(latest
-        .map(|(_, reset)| reset)
-        .filter(|reset| *reset > fence.observed_at_ms))
+    provider: &str,
+    now: EpochMs,
+) -> RouteStateResult<()> {
+    let mut pools: BTreeMap<(String, PoolKey), Vec<_>> = BTreeMap::new();
+    for (row, fence) in load_block_rows(tx, provider)? {
+        // A block without an observation belongs to a credential's refusal
+        // record and ends together with it.
+        if let (Some(pool), Some(_)) = (&fence.pool, &row.observation_id) {
+            pools
+                .entry((fence.account_id.clone(), pool.clone()))
+                .or_default()
+                .push((row, fence));
+        }
+    }
+    for mut blocks in pools.into_values().filter(|blocks| blocks.len() > 1) {
+        // The newest one that still knows when its limit ends, as for new
+        // evidence: a known reset isn't given up for an unknown one.
+        blocks.sort_by_key(|(row, fence)| {
+            (
+                fence.reset.at_ms().is_some_and(|reset| reset > now),
+                fence.observed_at_ms,
+                row.created_at,
+            )
+        });
+        blocks.pop();
+        for (row, _) in &blocks {
+            tx.clear_held_fence(row, now, "quota_evidence_updated")?;
+        }
+    }
+    Ok(())
 }
 
 pub(super) fn quota_reading_binds_origin(
@@ -291,6 +298,7 @@ pub(crate) fn refresh_all_blocks(
                 &config.allocator_policy(&provider),
                 None,
             )?;
+            drop_repeated_blocks(tx, &provider, now)?;
         }
         Ok(())
     })

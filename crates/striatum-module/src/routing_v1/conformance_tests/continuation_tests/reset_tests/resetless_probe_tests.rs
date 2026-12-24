@@ -11,8 +11,8 @@ async fn pause_with_spare_fences(spare_limit_at: u64, spare_reset: u64) -> (Arc<
     let catalog = haiku_catalog([PAUSED, SPARE].into_iter());
     install_catalog_with(&harness, &catalog, Harness::install_facts, false);
     let runner = harness.bind(reserved("broca"), None).await;
-    // Both admissions served the spare before it was fenced. A header from
-    // a different admission cannot borrow the first one's reset.
+    // Both admissions served the spare before it was fenced, and both report
+    // the same weekly limit: one states its reset, the other's header doesn't.
     for (id, run) in [
         ("spare-history", "spare-run"),
         ("spare-headers", "spare-header-run"),
@@ -48,30 +48,22 @@ async fn pause_with_spare_fences(spare_limit_at: u64, spare_reset: u64) -> (Arc<
     result(runner.call("route.account_observe", &json!({
         "kind":"admission_started","event_id":"paused-start","admission_id":"paused-run","run_id":"paused-run"
     })).await);
-    let siblings: Vec<_> = harness
+    let blocks: Vec<_> = harness
         .store()
         .account_read(|tx| tx.active_pool_fences(PROVIDER))
         .unwrap()
         .into_iter()
         .filter(|row| row.evidence.account_id == SPARE.0)
         .collect();
-    assert_eq!(
-        siblings.len(),
-        2,
-        "expected two uncleared fences on the spare"
-    );
-    assert_eq!(siblings[0].pool_key, siblings[1].pool_key);
-    let resets: Vec<_> = siblings
-        .iter()
-        .map(|row| {
-            serde_json::from_str::<Value>(&row.evidence.fence_json).unwrap()["reset"].clone()
-        })
-        .collect();
-    assert!(
-        resets.contains(&json!({"kind":"at","at_ms":spare_reset})),
-        "{resets:?}"
-    );
-    assert!(resets.contains(&json!({"kind":"missing"})), "{resets:?}");
+    assert_eq!(blocks.len(), 1, "expected one block on the spare");
+    // A reset that had passed when the header arrived isn't the end of the
+    // limit that the header reports.
+    let reset = &serde_json::from_str::<Value>(&blocks[0].evidence.fence_json).unwrap()["reset"];
+    if spare_reset > spare_header_at {
+        assert_eq!(*reset, json!({"kind":"at","at_ms":spare_reset}));
+    } else {
+        assert_eq!(*reset, json!({"kind":"missing"}));
+    }
 
     let answer = result(runner.call("route.account_for", &json!({
         "mode":"continue","head_turn":true,"run_id":"paused-run","admission_id":"paused-run",
