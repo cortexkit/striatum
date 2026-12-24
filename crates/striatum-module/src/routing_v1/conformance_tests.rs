@@ -1672,6 +1672,51 @@ impl RoutingSubject for KitSubject {
         Ok(())
     }
 
+    async fn configure_usage_reading(
+        &self,
+        account_id: &str,
+        limit_window: &str,
+        used_percent: u8,
+        observed_at_ms: u64,
+    ) -> Result<bool, String> {
+        if limit_window != "five_hour" {
+            return Err(format!("no fixture for the window {limit_window}"));
+        }
+        let harness = self.harness();
+        let shared = harness.broca_credentials.lock().unwrap().clone();
+        let provider = shared
+            .lock()
+            .unwrap()
+            .listed_credentials()
+            .iter()
+            .find(|row| row.account_id.as_deref() == Some(account_id))
+            .and_then(|row| row.provider_ids.first().cloned())
+            .ok_or_else(|| format!("no catalog provider for account {account_id}"))?;
+        let at = observed_at_ms as i64;
+        let window = |used: f64, minutes: i64| {
+            json!({
+                "usedPercent": used, "windowMinutes": minutes,
+                "resetsAt": account_selection::rfc3339(at + minutes * 60_000 / 2),
+            })
+        };
+        let reply = json!({"result":[{
+            "provider": QUOTA_SOURCE, "apiProvider": provider, "account": account_id,
+            "source": "vault", "fetchedAt": account_selection::rfc3339(at),
+            "usage": {
+                "primary": window(f64::from(used_percent), 300),
+                "secondary": window(20.0, 10_080),
+            },
+        }]});
+        account_quota::apply_provider_reply(
+            &mut crate::ACCOUNT_QUOTA.get().unwrap().lock().unwrap(),
+            QUOTA_SOURCE,
+            &serde_json::to_vec(&reply).unwrap(),
+            at,
+        )
+        .map_err(|error| error.to_string())?;
+        Ok(true)
+    }
+
     async fn configure_service_tiers(
         &self,
         plans: &std::collections::BTreeMap<
@@ -2500,6 +2545,7 @@ async fn routing_v1_conformance_kit_matches_served_checks() {
         "warm_credential_non_admit_refused",
         "placement_eligible_routes",
         "placement_consumer_declarations",
+        "continue_offer_after_usage_reset",
         "continue_account_decision_preserves_route",
         "continue_account_decision_wrong_admission_refused",
         "continue_account_decision_chain",
