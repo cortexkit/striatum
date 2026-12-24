@@ -549,7 +549,8 @@ async fn a_repeated_admission_waits_for_a_trust_file_or_a_model_catalog_answer()
         (FrameType::Error, 82),
         "{reply}"
     );
-    assert_eq!(reply["code"], "routing_not_ready", "{reply}");
+    assert_eq!(reply["code"], "account_selection_unavailable", "{reply}");
+    assert_eq!(reply["detail"]["cause"], "catalog_unchecked", "{reply}");
 }
 
 #[tokio::test]
