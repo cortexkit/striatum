@@ -64,11 +64,7 @@ impl Archive {
     /// check of the archive at the next start, and the error keeps coming.
     pub(super) fn watch<T>(&self, result: rusqlite::Result<T>) -> rusqlite::Result<T> {
         if let Err(error) = &result {
-            if matches!(
-                error.sqlite_error_code(),
-                Some(rusqlite::ErrorCode::DatabaseCorrupt | rusqlite::ErrorCode::NotADatabase)
-            ) && !self.is_damaged()
-            {
+            if cortexkit_store::sqlite_error_is_damaged(error) && !self.is_damaged() {
                 self.stop_using_file(error);
             }
         }
