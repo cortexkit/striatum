@@ -388,6 +388,69 @@ fn runner_order_is_kept_and_a_map_is_refused() {
     assert!(parse_config(r#"{"runners":{"p/*":["runner"]}}"#).is_err());
 }
 
+/// Routing compares names exactly, so a rule under a name with a space around it
+/// would never apply, and nobody would be told.
+#[test]
+fn a_name_with_a_space_at_either_end_is_refused_by_name() {
+    type Place = fn(&str) -> serde_json::Value;
+    let models: [Place; 6] = [
+        |name| json!({"models": {name: {"not_for": ["mason"]}}}),
+        |name| json!({"concurrency": {"models": {name: {"limit": 1}}}}),
+        |name| json!({"model_limits": {name: {"context_tokens": 4096}}}),
+        |name| json!({"consumers": {"mason": {"service_tiers": {name: "fast"}}}}),
+        |name| json!({"consumers": {"mason": {"ladder": [name]}}}),
+        |name| json!({"runners": [{"module": "broca", "routes": [name]}]}),
+    ];
+    let providers: [Place; 5] = [
+        |name| json!({"providers": {name: {"pin_only": true}}}),
+        |name| json!({"concurrency": {"providers": {name: {"limit": 1}}}}),
+        |name| json!({"model_limits": {name: {"context_tokens": 4096}}}),
+        |name| json!({"purchased_credit_for": {name: ["mason"]}}),
+        |name| json!({"providers": {"openai": {"models": [name]}}}),
+    ];
+    let consumers: [Place; 8] = [
+        |name| json!({"consumers": {name: {"iq": 50}}}),
+        |name| json!({"consumer_priorities": {name: "interactive"}}),
+        |name| json!({"purchased_credit_for": {"openai": [name]}}),
+        |name| json!({"providers": {"openai": {"only_for": [name]}}}),
+        |name| json!({"providers": {"openai": {"not_for": [name]}}}),
+        |name| json!({"models": {"openai/gpt-x": {"pin_only_for": [name]}}}),
+        |name| json!({"models": {"openai/gpt-x": {"automatic_for": [name]}}}),
+        |name| json!({"model_limits": {"openai": {"workloads": {name: {"context_tokens": 4096}}}}}),
+    ];
+    for (places, name, padded) in [
+        (
+            models.as_slice(),
+            "openai/gpt-x",
+            [
+                "openai/gpt-x ",
+                " openai/gpt-x",
+                "openai /gpt-x",
+                "openai/ gpt-x",
+            ]
+            .as_slice(),
+        ),
+        (&providers, "openai", &["openai ", " openai", "openai\t"]),
+        (&consumers, "mason", &["mason ", " mason", "mason\n"]),
+    ] {
+        for place in places {
+            let settings = place(name);
+            parse_config(&settings.to_string())
+                .unwrap_or_else(|error| panic!("{settings}: {error}"));
+            for name in padded {
+                let settings = place(name).to_string();
+                let error = parse_config(&settings).expect_err(&settings);
+                assert!(
+                    error.contains(&format!("{name:?} starts or ends with a space")),
+                    "{settings}: {error}"
+                );
+            }
+        }
+    }
+    // These names are compared without the spaces around them.
+    parse_config(r#"{"head_agents": [" alfonso "]}"#).unwrap();
+}
+
 /// Files that worked before quota families came from the usage service still do.
 #[test]
 fn account_model_families_are_ignored_instead_of_refused() {

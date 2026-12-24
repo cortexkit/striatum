@@ -53,7 +53,49 @@ pub(crate) fn pointer(path: &str, key: &str) -> String {
 }
 
 pub(super) fn validate(value: &Value) -> Result<(), String> {
-    visit(value, Site::Root, "")
+    visit(value, Site::Root, "")?;
+    let fields = value.as_object().into_iter().flatten();
+    // Agent names are compared without the spaces around them, so such a name
+    // in this list does what it says.
+    for (key, child) in fields.filter(|(key, _)| *key != "head_agents") {
+        refuse_padded_name(key, &pointer("", key))
+            .and_then(|()| refuse_padded_names(child, &pointer("", key)))
+            .map_err(|(path, reason)| format!("invalid routing config: {path}: {reason}"))?;
+    }
+    Ok(())
+}
+
+/// Refuse a name that starts or ends with a space, among the keys of `value` and
+/// inside its lists. Names are compared exactly, so nothing has such a name and
+/// a rule under it would load without ever applying, also one that is meant to
+/// limit spending. Returns the path and the reason.
+pub(crate) fn refuse_padded_names(value: &Value, path: &str) -> Result<(), (String, String)> {
+    match value {
+        Value::Object(fields) => fields.iter().try_for_each(|(key, child)| {
+            let path = pointer(path, key);
+            refuse_padded_name(key, &path)?;
+            refuse_padded_names(child, &path)
+        }),
+        Value::Array(items) => items.iter().enumerate().try_for_each(|(index, item)| {
+            let path = pointer(path, &index.to_string());
+            match item {
+                Value::String(name) => refuse_padded_name(name, &path),
+                _ => refuse_padded_names(item, &path),
+            }
+        }),
+        _ => Ok(()),
+    }
+}
+
+/// The same for one name at `path`. The parts of a route are names of their own.
+pub(crate) fn refuse_padded_name(name: &str, path: &str) -> Result<(), (String, String)> {
+    if name.split('/').all(|part| part.trim() == part) {
+        return Ok(());
+    }
+    Err((
+        path.to_owned(),
+        format!("a name in {name:?} starts or ends with a space; remove the space"),
+    ))
 }
 
 pub(super) fn null_error(path: &str) -> String {
