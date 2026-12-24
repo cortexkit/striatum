@@ -787,7 +787,9 @@ fn publish_live_config(config: LiveConfig) -> Arc<LiveConfig> {
 
 pub(super) fn apply_managed(path: &Path, effective: &serde_json::Value) -> Result<bool, String> {
     let document = serde_json::to_string(effective).map_err(|error| error.to_string())?;
-    let next = build_live_config(path, Some(document))?;
+    // A delivered view can hold values that aren't from the user's file, so an
+    // error about it doesn't name that file.
+    let next = LiveConfig::new(parse_config(&document)?, Some(document));
     let mut caches = live_configs().lock().unwrap();
     if caches.get(path).is_some_and(|cache| {
         cache.managed && cache.active.document.as_ref() == next.document.as_ref()
@@ -855,6 +857,10 @@ fn live_config_at_with_reporter(
         if stamp.as_ref().is_some_and(|(_, _, revision)| {
             cache.active.document.is_some() && *revision == cache.active.revision
         }) {
+            if cache.stamp != stamp {
+                // An edit that was refused has been taken back.
+                crate::managed_settings::set_problem(path, None);
+            }
             cache.stamp = stamp;
             cache.pending = None;
             return Ok(Arc::clone(&cache.active));
@@ -910,12 +916,19 @@ fn live_config_at_with_reporter(
         return Err("config changed while loading; retry".into());
     }
     let active = match next {
-        Ok(config) => publish_live_config(config),
+        Ok(config) => {
+            crate::managed_settings::set_problem(path, None);
+            publish_live_config(config)
+        }
         Err(error) => {
             let Some(cache) = caches.get(path) else {
                 return Err(error);
             };
             report_rejection(&error);
+            crate::managed_settings::set_problem(
+                path,
+                Some(crate::managed_settings::Problem::rejected(path, &[error])),
+            );
             Arc::clone(&cache.active)
         }
     };

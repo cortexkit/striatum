@@ -7,8 +7,12 @@ use rusqlite::{config::DbConfig, types::Value, OpenFlags};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-mod pair;
-pub(super) use pair::{inspect_files, migrate_split, refuse_moved_rows, state_binding, version};
+pub(super) mod damage;
+pub(super) mod pair;
+pub(super) mod set_aside;
+pub(super) use damage::Archive;
+pub(super) use pair::{inspect_state, migrate_split, refuse_moved_rows, state_binding, version};
+pub(super) use set_aside::open_paired;
 
 pub(super) const STATE_MIGRATION: Migration = Migration {
     version: 98,
@@ -30,7 +34,12 @@ const QUOTA_PENDING_MS: i64 = 60 * 60 * 1000;
 pub(super) struct History {
     writer: SqliteStore,
     reader: Option<Mutex<Connection>>,
-    pub(super) attachment: String,
+    /// The reader has the archive that stands in for a damaged one attached.
+    reader_is_empty: AtomicBool,
+    pub(super) archive: Arc<Archive>,
+    /// The module id the archive is claimed under.
+    owner: String,
+    state_path: String,
     // Serializes copy/ack with history retention, not with state requests.
     mover: Mutex<()>,
 }
@@ -92,11 +101,11 @@ fn detach(conn: &Connection) -> rusqlite::Result<()> {
 
 pub(super) fn with_archive<T>(
     conn: &Connection,
-    uri: Option<&str>,
+    archive: Option<&Archive>,
     f: impl FnOnce() -> rusqlite::Result<T>,
 ) -> rusqlite::Result<T> {
-    let Some(uri) = uri else { return f() };
-    conn.execute("ATTACH DATABASE ?1 AS archive", [uri])?;
+    let Some(archive) = archive else { return f() };
+    archive.watch(conn.execute("ATTACH DATABASE ?1 AS archive", [archive.uri()]))?;
     // Even a panic must detach after the transaction has rolled back; the
     // state connection may still be used by non-account writers afterward.
     struct Attached<'a>(&'a Connection, bool);
@@ -111,11 +120,17 @@ pub(super) fn with_archive<T>(
     let result = f();
     detach(conn).expect("detach history before releasing state writer");
     guard.1 = false;
-    result
+    archive.watch(result)
 }
 
 impl History {
-    pub(super) fn open(path: &str, memory: bool, module_id: &str) -> RouteStateResult<Self> {
+    /// How the archive of the store at `path` is opened and leased, and the URI
+    /// it is attached with.
+    pub(super) fn descriptor(
+        path: &str,
+        memory: bool,
+        module_id: &str,
+    ) -> (StorageDescriptor, String) {
         static NEXT_MEMORY: AtomicU64 = AtomicU64::new(0);
         let (source, attachment) = if memory {
             let next = NEXT_MEMORY.fetch_add(1, Ordering::Relaxed);
@@ -142,7 +157,14 @@ impl History {
         };
         let mut descriptor = dev_descriptor(&lease_id, source);
         descriptor.storage_namespace = NAMESPACE.into();
-        let writer = open_sqlite(&descriptor).map_err(err)?;
+        (descriptor, attachment)
+    }
+
+    pub(super) fn open(path: &str, memory: bool, module_id: &str) -> RouteStateResult<Self> {
+        let (descriptor, attachment) = Self::descriptor(path, memory, module_id);
+        let file = path_for(Path::new(path));
+        let named = |error: &dyn std::fmt::Display| err(format!("{}: {error}", file.display()));
+        let writer = open_sqlite(&descriptor).map_err(|error| named(&error))?;
         writer
             .with_conn(|conn| {
                 // A state acknowledgement must never outlive its archive
@@ -155,35 +177,64 @@ impl History {
                 )?;
                 conn.pragma_update(None, "wal_autocheckpoint", 0)
             })
-            .map_err(err)?;
-        let migration = writer.migrate(NAMESPACE, &CHAIN).map_err(err)?;
+            .map_err(|error| named(&error))?;
+        let migration = writer
+            .migrate(NAMESPACE, &CHAIN)
+            .map_err(|error| named(&error))?;
         if migration.store_ahead() {
-            return Err(err(format!("store_ahead: namespace {NAMESPACE} is at version {} but this binary's chain ends at {}", migration.recorded,migration.chain_max)));
+            return Err(named(&format!("store_ahead: namespace {NAMESPACE} is at version {} but this binary's chain ends at {}", migration.recorded,migration.chain_max)));
         }
         Ok(Self {
             writer,
             reader: None,
-            attachment,
+            reader_is_empty: AtomicBool::new(false),
+            archive: Arc::new(Archive::new(file, attachment)),
+            owner: descriptor.module_id,
+            state_path: path.to_owned(),
             mover: Mutex::new(()),
         })
     }
 
-    pub(super) fn open_reader(&mut self, path: &str) -> RouteStateResult<()> {
-        let conn =
-            Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY).map_err(err)?;
-        conn.busy_timeout(WAL_TRUNCATE_WAIT_BOUND).map_err(err)?;
+    fn connect_reader(&self) -> rusqlite::Result<Connection> {
+        let conn = Connection::open_with_flags(&self.state_path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        conn.busy_timeout(WAL_TRUNCATE_WAIT_BOUND)?;
         // Closing either read-only pager should release handles, not try for
         // SQLite's last-connection checkpoint. The writers own WAL cleanup.
-        conn.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)
-            .map_err(err)?;
-        attach_reader(&conn, &self.attachment).map_err(err)?;
-        self.reader = Some(Mutex::new(conn));
+        conn.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)?;
+        attach_reader(&conn, self.archive.uri())?;
+        Ok(conn)
+    }
+
+    pub(super) fn open_reader(&mut self) -> RouteStateResult<()> {
+        self.reader = Some(Mutex::new(self.connect_reader().map_err(err)?));
         Ok(())
     }
 
+    /// The reader, moved over to the empty archive once the file is damaged.
+    fn lock_reader<'a>(
+        &self,
+        reader: &'a Mutex<Connection>,
+    ) -> rusqlite::Result<std::sync::MutexGuard<'a, Connection>> {
+        let mut conn = reader.lock().unwrap_or_else(|p| p.into_inner());
+        if self.archive.is_damaged() && !self.reader_is_empty.load(Ordering::Acquire) {
+            *conn = self.connect_reader()?;
+            self.reader_is_empty.store(true, Ordering::Release);
+        }
+        Ok(conn)
+    }
+
     pub(super) fn checkpoint(&self) -> RouteStateResult<()> {
+        if self.archive.is_damaged() {
+            return Ok(());
+        }
         self.writer
-            .with_conn(|conn| conn.query_row("PRAGMA main.wal_checkpoint(PASSIVE)", [], |_| Ok(())))
+            .with_conn(|conn| {
+                self.archive.watch(conn.query_row(
+                    "PRAGMA main.wal_checkpoint(PASSIVE)",
+                    [],
+                    |_| Ok(()),
+                ))
+            })
             .map_err(err)
     }
 
@@ -248,19 +299,20 @@ impl SqliteRouteStateStore {
         match &self.history {
             Some(history) => match &history.reader {
                 Some(reader) => {
-                    let conn = reader.lock().unwrap_or_else(|p| p.into_inner());
-                    let tx = conn.unchecked_transaction().map_err(err)?;
-                    // Pin state first even if the query planner starts with the
-                    // archive arm. After a state ack is visible, the archive
-                    // commit that preceded it must be visible as well.
-                    tx.query_row("SELECT count(*) FROM main.sqlite_schema", [], |_| Ok(()))
-                        .map_err(err)?;
-                    between_pins();
-                    tx.query_row("SELECT count(*) FROM archive.sqlite_schema", [], |_| Ok(()))
-                        .map_err(err)?;
-                    let result = f(&tx).map_err(err)?;
-                    tx.commit().map_err(err)?;
-                    Ok(result)
+                    let conn = history.lock_reader(reader).map_err(err)?;
+                    let read = || {
+                        let tx = conn.unchecked_transaction()?;
+                        // Pin the store first even if the query planner starts
+                        // with the archive arm. A snapshot in which the store has
+                        // let go of moved rows must also show them in the archive.
+                        tx.query_row("SELECT count(*) FROM main.sqlite_schema", [], |_| Ok(()))?;
+                        between_pins();
+                        tx.query_row("SELECT count(*) FROM archive.sqlite_schema", [], |_| Ok(()))?;
+                        let result = f(&tx)?;
+                        tx.commit()?;
+                        Ok(result)
+                    };
+                    history.archive.watch(read()).map_err(err)
                 }
                 // Test-only memory stores have no independent file reader.
                 // Use a disk fixture for tests exercising archived data.
@@ -292,6 +344,11 @@ impl SqliteRouteStateStore {
             return Ok((0, false, false));
         };
         let _guard = history.mover.lock().unwrap_or_else(|p| p.into_inner());
+        if history.archive.is_damaged() {
+            // Pending rows stay in the store for the archive the next start
+            // opens. Retention still deletes the ones that get too old.
+            return Ok((0, false, false));
+        }
         let mut holds = self.pending_batch(Kind::Hold, i64::MAX, BATCH + 1)?;
         let mut readings = self.pending_batch(
             Kind::Quota,
@@ -375,7 +432,7 @@ impl Kind {
 
 impl History {
     fn copy(&self, holds: &[Vec<Value>], readings: &[Vec<Value>]) -> RouteStateResult<i64> {
-        self.writer.with_conn(|conn| {
+        self.write_file(|conn| {
             let tx = write_transaction(conn)?;
             {
                 for (sql, rows) in [
@@ -392,7 +449,16 @@ impl History {
             )?;
             tx.commit()?;
             Ok(generation)
-        }).map_err(err)
+        })
+    }
+
+    fn write_file<T>(
+        &self,
+        f: impl FnOnce(&Connection) -> rusqlite::Result<T>,
+    ) -> RouteStateResult<T> {
+        self.writer
+            .with_conn(|conn| self.archive.watch(f(conn)))
+            .map_err(err)
     }
 }
 
@@ -595,9 +661,9 @@ impl SqliteRouteStateStore {
             if keys.is_empty() {
                 break;
             }
-            history
-                .writer
-                .with_conn(|conn| {
+            // Beside a damaged archive, only pending rows were found.
+            if !history.archive.is_damaged() {
+                history.write_file(|conn| {
                     let tx = write_transaction(conn)?;
                     {
                         let mut statement = tx.prepare(delete)?;
@@ -606,8 +672,8 @@ impl SqliteRouteStateStore {
                         }
                     }
                     tx.commit()
-                })
-                .map_err(err)?;
+                })?;
+            }
             after_archive_delete()?;
             // The archive copy is deleted first. If we stop before the pending
             // copy is deleted too, the reading is still pending, so a replay of

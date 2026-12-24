@@ -8,6 +8,14 @@ fn open(path: &Path) -> SqliteRouteStateStore {
     SqliteRouteStateStore::open(&dev_descriptor("split-test", path.to_str().unwrap())).unwrap()
 }
 
+fn set_aside_copies(folder: &Path) -> Vec<PathBuf> {
+    std::fs::read_dir(folder)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path.to_string_lossy().contains("history.db.set-aside-"))
+        .collect()
+}
+
 fn quota(window: &str, at: i64) -> QuotaReadingLogRow {
     QuotaReadingLogRow {
         account_key: "provider/account".into(),
@@ -418,18 +426,15 @@ fn clean_split_drop_leaves_no_sidecars() {
 }
 
 #[test]
-fn missing_archive_after_split_is_not_recreated() {
+fn missing_archive_after_split_is_started_again_empty() {
     let scratch = ScratchDir::new("split-missing-history");
     let path = scratch.path().join("store.db");
-    let desc = dev_descriptor("split-missing-history", path.to_str().unwrap());
     drop(open(&path));
     let history = scratch.path().join("history.db");
     std::fs::rename(&history, scratch.path().join("old-history.db")).unwrap();
-    let error = SqliteRouteStateStore::open(&desc)
-        .err()
-        .expect("must not start without prior history");
-    assert!(error.to_string().contains("restore history.db"), "{error}");
-    assert!(!history.exists());
+    drop(open(&path));
+    assert!(history.exists());
+    assert!(set_aside_copies(scratch.path()).is_empty());
 }
 
 #[test]
@@ -611,7 +616,7 @@ fn history_trace_retains_writer_delete_authorizer() {
 }
 
 #[test]
-fn rejects_a_stale_archive_but_accepts_a_newer_archive_from_the_same_store() {
+fn sets_a_stale_archive_aside_but_accepts_a_newer_one_from_the_same_store() {
     let scratch = ScratchDir::new("archive-generation");
     let path = scratch.path().join("store.db");
     let archive = scratch.path().join("history.db");
@@ -634,15 +639,17 @@ fn rejects_a_stale_archive_but_accepts_a_newer_archive_from_the_same_store() {
     drop(store);
     std::fs::copy(&archive, &current_archive).unwrap();
     std::fs::copy(&older_archive, &archive).unwrap();
-    let descriptor = dev_descriptor("split-test", path.to_str().unwrap());
-    let error = SqliteRouteStateStore::open(&descriptor)
-        .err()
-        .expect("stale archive must be refused");
-    assert!(
-        error
-            .to_string()
-            .contains("state generation 2, history generation 1"),
-        "{error}"
+    let store = open(&path);
+    assert!(store
+        .get_quota_readings("provider/account")
+        .unwrap()
+        .is_empty());
+    drop(store);
+    let copies = set_aside_copies(scratch.path());
+    assert_eq!(copies.len(), 1);
+    assert_eq!(
+        std::fs::read(&copies[0]).unwrap(),
+        std::fs::read(&older_archive).unwrap()
     );
     std::fs::copy(&older_state, &path).unwrap();
     std::fs::copy(&current_archive, &archive).unwrap();
@@ -656,7 +663,7 @@ fn rejects_a_stale_archive_but_accepts_a_newer_archive_from_the_same_store() {
 }
 
 #[test]
-fn refuses_orphaned_archive_with_rows_before_creating_state() {
+fn a_new_store_sets_an_orphaned_archive_with_rows_aside() {
     let scratch = ScratchDir::new("archive-no-state");
     let path = scratch.path().join("store.db");
     let store = open(&path);
@@ -666,16 +673,12 @@ fn refuses_orphaned_archive_with_rows_before_creating_state() {
     assert_eq!(store.move_history_batch(NOW).unwrap(), 1);
     drop(store);
     std::fs::rename(&path, scratch.path().join("lost-state")).unwrap();
-    let descriptor = dev_descriptor("split-test", path.to_str().unwrap());
-    let error = SqliteRouteStateStore::open(&descriptor)
-        .err()
-        .expect("fresh state must not adopt data");
-    let error = error.to_string();
-    assert!(
-        error.contains("history.db") && error.contains("state identity none, history identity "),
-        "{error}"
-    );
-    assert!(!path.exists());
+    let store = open(&path);
+    assert!(store
+        .get_quota_readings("provider/account")
+        .unwrap()
+        .is_empty());
+    assert_eq!(set_aside_copies(scratch.path()).len(), 1);
 }
 
 #[test]
@@ -894,54 +897,46 @@ fn empty_archive_bound_before_state_is_retryable() {
 }
 
 #[test]
-fn refuses_a_different_archive_or_one_without_binding() {
+fn sets_aside_a_different_archive_or_one_without_a_binding_table() {
     let scratch = ScratchDir::new("split-mismatched-pair");
     let path = scratch.path().join("store.db");
     let store = open(&path);
-    let real_id = store
-        .with_reader_for_test(|c| {
-            c.query_row("SELECT split_identity FROM history_layout", [], |r| {
-                r.get::<_, String>(0)
-            })
-        })
-        .unwrap();
     drop(store);
     let history = scratch.path().join("history.db");
-    let descriptor = dev_descriptor("split-test", path.to_str().unwrap());
-    for (sql, expected) in [
+    for (sql, set_aside) in [
         (
             "UPDATE history_binding SET split_identity='0123456789abcdef0123456789abcdef'",
-            "0123456789abcdef0123456789abcdef",
+            true,
         ),
-        ("DELETE FROM history_binding", "none"),
+        // Without rows this is an archive whose creation was cut short.
+        ("DELETE FROM history_binding", false),
+        ("DROP TABLE history_binding", true),
     ] {
         Connection::open(&history)
             .unwrap()
-            .execute(sql, [])
+            .execute_batch(sql)
             .unwrap();
-        let error = SqliteRouteStateStore::open(&descriptor)
-            .err()
-            .expect("mismatched pair must be refused");
-        assert!(
-            error.to_string().contains(&format!(
-                "state identity {real_id}, history identity {expected}"
-            )),
-            "{error}"
+        for copy in set_aside_copies(scratch.path()) {
+            std::fs::remove_file(copy).unwrap();
+        }
+        let store = open(&path);
+        assert_eq!(
+            set_aside_copies(scratch.path()).len(),
+            usize::from(set_aside),
+            "{sql}"
         );
+        let (state, archive) = store
+            .with_history_reader(|c| {
+                c.query_row(
+                    "SELECT s.split_identity, h.split_identity
+                     FROM main.history_layout s CROSS JOIN archive.history_binding h",
+                    [],
+                    |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+                )
+            })
+            .unwrap();
+        assert_eq!(state, archive, "{sql}");
     }
-    Connection::open(&history)
-        .unwrap()
-        .execute("DROP TABLE history_binding", [])
-        .unwrap();
-    let error = SqliteRouteStateStore::open(&descriptor)
-        .err()
-        .expect("old archive schema must be refused");
-    assert!(
-        error
-            .to_string()
-            .contains("history.db: route_history version 1 has incomplete history_binding"),
-        "{error}"
-    );
 }
 
 #[test]
@@ -955,13 +950,8 @@ fn archive_with_no_rows_but_prior_moves_is_not_adopted() {
     assert_eq!(store.prune_quota_reading_log(NOW, 1).unwrap(), 1);
     drop(store);
     std::fs::rename(&path, scratch.path().join("lost-state")).unwrap();
-    let desc = dev_descriptor("split-test", path.to_str().unwrap());
-    assert!(SqliteRouteStateStore::open(&desc)
-        .err()
-        .unwrap()
-        .to_string()
-        .contains("state identity none, history identity"));
-    assert!(!path.exists());
+    drop(open(&path));
+    assert_eq!(set_aside_copies(scratch.path()).len(), 1);
 }
 
 #[test]

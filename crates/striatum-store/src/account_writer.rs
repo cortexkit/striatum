@@ -430,7 +430,7 @@ impl AccountWriter {
     fn start(
         store: Arc<connection_store::ConnectionStore>,
         bridge: Arc<std::sync::OnceLock<Arc<dyn crate::AccountStateBridge>>>,
-        archive: Option<String>,
+        archive: Option<Arc<crate::history::Archive>>,
         #[cfg(any(test, feature = "test-support"))] transactions: Arc<AtomicU64>,
         exit: Arc<dyn Fn() + Send + Sync>,
     ) -> Self {
@@ -514,13 +514,13 @@ impl AccountWriter {
                                     // the first request paid 0.5–1.0 ms per attachment.
                                     // A steady retention pass runs once a minute and
                                     // attaches at most four times, including decision deletes.
-                                    let uri = if history_maintenance {
+                                    let archive = if history_maintenance {
                                         archive.as_deref()
                                     } else {
                                         None
                                     };
-                                    crate::history::with_archive(conn, uri, || {
-                                        if uri.is_some() {
+                                    crate::history::with_archive(conn, archive, || {
+                                        if archive.is_some() {
                                             store.record_archive_attachment();
                                         }
                                         Ok(run_batch(
@@ -710,9 +710,7 @@ impl SqliteRouteStateStore {
             AccountWriter::start(
                 self.store.clone(),
                 self.account_state.clone(),
-                self.history
-                    .as_ref()
-                    .map(|history| history.attachment.clone()),
+                self.history.as_ref().map(|history| history.archive.clone()),
                 #[cfg(any(test, feature = "test-support"))]
                 self.account_write_transactions.clone(),
                 Arc::new(|| {

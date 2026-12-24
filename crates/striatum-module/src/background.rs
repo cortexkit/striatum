@@ -11,9 +11,10 @@ use subc_transport::read_frame;
 use tokio::io::AsyncRead;
 
 use crate::{
-    account_quota, config_overrides, fusiform_catalog, quota_events, retention, routing_v1,
-    winner_ladder, BrocaCredentials, ModuleConfig, ModuleError, SharedBrocaCredentials,
-    SharedCatalogHealth, SharedQuotaCache, SharedStore, ACCOUNT_QUOTA, DEFAULT_MODULE_ID,
+    account_quota, config_overrides, fusiform_catalog, quota_events,
+    repeated_failures::RepeatedFailures, retention, routing_v1, winner_ladder, BrocaCredentials,
+    ModuleConfig, ModuleError, SharedBrocaCredentials, SharedCatalogHealth, SharedQuotaCache,
+    SharedStore, ACCOUNT_QUOTA, DEFAULT_MODULE_ID,
 };
 
 /// The long-lived background loops one serving connection starts: retention,
@@ -110,6 +111,18 @@ where
     R: AsyncRead + Unpin,
 {
     frame_or_loop_stop(read_next_frame(read_half), loops, writer).await
+}
+
+/// The service says goodbye when it wants routing to stop. It takes any other
+/// exit for a wish of routing's own if the exit code is zero, and then leaves
+/// routing stopped. So a connection that just ends must end the process with an
+/// error, which makes the service start it again.
+pub(super) fn closed_without_goodbye() -> ModuleError {
+    ModuleError::Message(
+        "the CortexKit service closed the connection without a goodbye; \
+         exiting so that it starts routing again"
+            .into(),
+    )
 }
 
 pub(super) async fn read_next_frame<R: AsyncRead + Unpin>(
@@ -346,6 +359,7 @@ fn account_ticks(period: std::time::Duration) -> tokio::time::Interval {
 
 async fn account_tick_loop(store: SharedStore, period: std::time::Duration) {
     let mut ticks = account_ticks(period);
+    let failures = RepeatedFailures::default();
     let mut bypasses = 0;
     loop {
         ticks.tick().await;
@@ -374,12 +388,20 @@ async fn account_tick_loop(store: SharedStore, period: std::time::Duration) {
             })
             .await;
             match outcome {
-                Ok(Ok(())) => {}
-                Ok(Err(error)) => tracing::warn!(%error, "account maintenance failed"),
+                Ok(Ok(())) => failures.worked("account maintenance"),
+                Ok(Err(error)) => {
+                    if failures.is_new("account maintenance", &error) {
+                        tracing::warn!(%error, "account maintenance failed");
+                    }
+                }
                 // A panic in the maintenance pass still stops this loop, so the
                 // serving loop reports it and the module restarts.
                 Err(error) if error.is_panic() => std::panic::resume_unwind(error.into_panic()),
-                Err(error) => tracing::warn!(%error, "account maintenance worker failed"),
+                Err(error) => {
+                    if failures.is_new("account maintenance", &error) {
+                        tracing::warn!(%error, "account maintenance worker failed");
+                    }
+                }
             }
         })
         .await;
@@ -404,9 +426,10 @@ async fn history_mover_loop(store: SharedStore) {
     let mut ticks = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
     ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut backlog = BacklogTicks::default();
+    let failures = RepeatedFailures::default();
     loop {
         ticks.tick().await;
-        if backlog.observe(drain_history_tick(&store, crate::now_ms() as i64).await) {
+        if backlog.observe(drain_history_tick(&store, crate::now_ms() as i64, &failures).await) {
             tracing::warn!(
                 ticks = backlog.0,
                 "routing history has exceeded one mover batch on successive ticks"
@@ -431,7 +454,7 @@ impl BacklogTicks {
 
 const HISTORY_BATCHES_PER_TICK: usize = 64;
 
-async fn drain_history_tick(store: &SharedStore, now: i64) -> bool {
+async fn drain_history_tick(store: &SharedStore, now: i64, failures: &RepeatedFailures) -> bool {
     let mut backlogged = false;
     for batch in 0..HISTORY_BATCHES_PER_TICK {
         let store = Arc::clone(store);
@@ -450,16 +473,21 @@ async fn drain_history_tick(store: &SharedStore, now: i64) -> bool {
                 }
             }
             Ok(Err(error)) => {
-                tracing::warn!(%error, "history move failed; retrying next tick");
-                break;
+                if failures.is_new("history move", &error) {
+                    tracing::warn!(%error, "history move failed; retrying every few seconds");
+                }
+                return backlogged;
             }
             Err(error) if error.is_panic() => std::panic::resume_unwind(error.into_panic()),
             Err(error) => {
-                tracing::warn!(%error, "history mover worker failed");
-                break;
+                if failures.is_new("history move", &error) {
+                    tracing::warn!(%error, "history mover worker failed");
+                }
+                return backlogged;
             }
         }
     }
+    failures.worked("history move");
     backlogged
 }
 
@@ -472,8 +500,9 @@ fn checkpoint_files<E>(
 
 async fn checkpoint_loop(store: SharedStore, period: std::time::Duration) {
     let mut ticks = checkpoint_ticks(period);
+    let failures = RepeatedFailures::default();
     loop {
-        checkpoint_tick(&mut ticks, &store).await;
+        checkpoint_tick(&mut ticks, &store, &failures).await;
     }
 }
 
@@ -483,7 +512,11 @@ fn checkpoint_ticks(period: std::time::Duration) -> tokio::time::Interval {
     ticks
 }
 
-async fn checkpoint_tick(ticks: &mut tokio::time::Interval, store: &SharedStore) {
+async fn checkpoint_tick(
+    ticks: &mut tokio::time::Interval,
+    store: &SharedStore,
+    failures: &RepeatedFailures,
+) {
     ticks.tick().await;
     let store = Arc::clone(store);
     match striatum_store::job_timing::run(
@@ -494,15 +527,33 @@ async fn checkpoint_tick(ticks: &mut tokio::time::Interval, store: &SharedStore)
     )
     .await
     {
-        Ok((state, history)) => {
-            if let Err(error) = state {
-                tracing::warn!(%error, "state WAL checkpoint failed; retrying next tick");
-            }
-            if let Err(error) = history {
-                tracing::warn!(%error, "history WAL checkpoint failed; retrying next tick");
+        Ok((state, history)) => report_checkpoints(failures, state, history),
+        Err(error) => {
+            if failures.is_new("checkpoint worker", &error) {
+                tracing::warn!(%error, "WAL checkpoint worker failed");
             }
         }
-        Err(error) => tracing::warn!(%error, "WAL checkpoint worker failed"),
+    }
+}
+
+fn report_checkpoints<E: std::fmt::Display>(
+    failures: &RepeatedFailures,
+    state: Result<(), E>,
+    history: Result<(), E>,
+) {
+    match state {
+        Ok(()) => failures.worked("state WAL checkpoint"),
+        Err(error) if failures.is_new("state WAL checkpoint", &error) => {
+            tracing::warn!(%error, "state WAL checkpoint failed; retrying every few seconds");
+        }
+        Err(_) => {}
+    }
+    match history {
+        Ok(()) => failures.worked("history WAL checkpoint"),
+        Err(error) if failures.is_new("history WAL checkpoint", &error) => {
+            tracing::warn!(%error, "history WAL checkpoint failed; retrying every few seconds");
+        }
+        Err(_) => {}
     }
 }
 
@@ -510,6 +561,7 @@ async fn flush_call_counts_loop(store: SharedStore, period: std::time::Duration)
     const COALESCE: std::time::Duration = std::time::Duration::from_secs(1);
     let mut ticks = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
     let mut eager = true;
+    let failures = RepeatedFailures::default();
     loop {
         tokio::select! {
             _ = ticks.tick() => {},
@@ -524,7 +576,7 @@ async fn flush_call_counts_loop(store: SharedStore, period: std::time::Duration)
         // than immediately waking again for the same dirty buffer.
         eager = striatum_store::job_timing::run(
             "routing_call_counts",
-            flush_call_counts(Arc::clone(&store)),
+            flush_call_counts_quietly(Arc::clone(&store), &failures),
         )
         .await;
         ticks.reset();
@@ -794,7 +846,7 @@ mod tests {
         let mut ticks = checkpoint_ticks(period);
         // Wait for the blocking pass to finish. A passive checkpoint is allowed
         // to leave frames behind if it races with a writer.
-        checkpoint_tick(&mut ticks, &store).await;
+        checkpoint_tick(&mut ticks, &store, &RepeatedFailures::default()).await;
         assert!(started.elapsed() >= period);
         store.put_quota_snapshot("next writer commit", 1).unwrap();
         let after = bytes();
@@ -855,6 +907,10 @@ mod tests {
 }
 
 pub(super) async fn flush_call_counts(store: SharedStore) -> bool {
+    flush_call_counts_quietly(store, &RepeatedFailures::default()).await
+}
+
+async fn flush_call_counts_quietly(store: SharedStore, failures: &RepeatedFailures) -> bool {
     match crate::stage_timing::spawn_job_blocking(move || {
         let result = store.flush_routing_calls();
         if let Ok(rows) = &result {
@@ -864,13 +920,20 @@ pub(super) async fn flush_call_counts(store: SharedStore) -> bool {
     })
     .await
     {
-        Ok(Ok(_)) => true,
+        Ok(Ok(_)) => {
+            failures.worked("routing call count flush");
+            true
+        }
         Ok(Err(error)) => {
-            tracing::warn!(%error, "routing call count flush failed; a later flush will retry");
+            if failures.is_new("routing call count flush", &error) {
+                tracing::warn!(%error, "routing call count flush failed; a later flush will retry");
+            }
             false
         }
         Err(error) => {
-            tracing::warn!(%error, "routing call count flush worker failed");
+            if failures.is_new("routing call count flush", &error) {
+                tracing::warn!(%error, "routing call count flush worker failed");
+            }
             false
         }
     }
@@ -904,7 +967,7 @@ async fn history_mover_drains_full_lanes_without_waiting_for_another_tick() {
         })
         .collect::<Vec<_>>();
     store.append_quota_readings(&readings).unwrap();
-    assert!(drain_history_tick(&store, now).await);
+    assert!(drain_history_tick(&store, now, &RepeatedFailures::default()).await);
     assert_eq!(store.move_history_batch(now).unwrap(), 0);
     let mut backlog = BacklogTicks::default();
     assert!(!backlog.observe(true));
@@ -943,7 +1006,7 @@ async fn history_mover_yields_after_sixty_four_full_batches() {
         })
         .collect::<Vec<_>>();
     assert_eq!(store.append_quota_readings(&rows).unwrap(), rows.len());
-    assert!(drain_history_tick(&store, now).await);
+    assert!(drain_history_tick(&store, now, &RepeatedFailures::default()).await);
     assert_eq!(
         store.move_history_batch(now).unwrap(),
         1,
@@ -957,4 +1020,79 @@ fn history_checkpoint_runs_after_state_checkpoint_error() {
     let (state, history) = checkpoint_files(|| Err("state failed"), || Err("history failed"));
     assert_eq!(state, Err("state failed"));
     assert_eq!(history, Err("history failed"));
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn a_lasting_move_failure_is_logged_once_and_again_after_it_worked() {
+    use std::sync::atomic::Ordering;
+    use striatum_core::{route_state_store::QuotaReadingLogRow, RouteStateStore};
+    let scratch = cortexkit_test_support::ScratchDir::new("history-move-failure");
+    let store = Arc::new(
+        striatum_store::SqliteRouteStateStore::open(&striatum_store::dev_descriptor(
+            "history-move-failure",
+            scratch.path().join("store.db").to_string_lossy(),
+        ))
+        .unwrap(),
+    );
+    let now = 1_800_000_000_000;
+    let add_reading = |age| {
+        let reading = QuotaReadingLogRow {
+            account_key: "provider/account".into(),
+            window_key: "w".into(),
+            observed_at: now - 7_200_000 + age,
+            used_percent: 5.0,
+            raw_used_percent: None,
+            resets_at: None,
+            window_minutes: None,
+            banked_credit_count: None,
+            fetched_at: None,
+            stale: None,
+        };
+        store.append_quota_readings(&[reading]).unwrap();
+    };
+    // The mover can't write into a table that isn't there.
+    let rename = |from: &str, to: &str| {
+        rusqlite::Connection::open(scratch.path().join("history.db"))
+            .unwrap()
+            .execute_batch(&format!("ALTER TABLE {from} RENAME TO {to}"))
+            .unwrap();
+    };
+    let failures = RepeatedFailures::default();
+    let (warnings, _guard) = crate::repeated_failures::tests::count_warnings();
+    crate::take_operator_infos();
+
+    for outage in 1..=2 {
+        rename("quota_reading_log", "away");
+        add_reading(outage);
+        for _ in 0..3 {
+            drain_history_tick(&store, now, &failures).await;
+        }
+        assert_eq!(warnings.load(Ordering::SeqCst), outage as usize);
+        assert!(crate::take_operator_infos().is_empty());
+        rename("away", "quota_reading_log");
+        for _ in 0..3 {
+            drain_history_tick(&store, now, &failures).await;
+        }
+        assert_eq!(
+            crate::take_operator_infos(),
+            ["[striatum] history move works again"]
+        );
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn a_lasting_checkpoint_failure_is_logged_once_for_each_file() {
+    use std::sync::atomic::Ordering;
+    let failures = RepeatedFailures::default();
+    let (warnings, _guard) = crate::repeated_failures::tests::count_warnings();
+    for _ in 0..3 {
+        report_checkpoints(&failures, Err("disk I/O error"), Ok(()));
+    }
+    assert_eq!(warnings.load(Ordering::SeqCst), 1);
+    for _ in 0..3 {
+        report_checkpoints(&failures, Err("disk I/O error"), Err("disk I/O error"));
+    }
+    assert_eq!(warnings.load(Ordering::SeqCst), 2);
 }

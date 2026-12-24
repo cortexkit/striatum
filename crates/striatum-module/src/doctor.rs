@@ -9,7 +9,9 @@ use cortexkit_doctor::module::{self, CheckError, FixOutcome, FixRefusal, Preflig
 use cortexkit_doctor::{
     Evidence, EvidenceValue, Finding, FindingId, Fix, Mode, PathCategory, Severity,
 };
-use striatum_store::{probe_database, DatabaseKind, DatabaseProbe};
+use striatum_store::{
+    history_leftovers, probe_database, probe_pair, DatabaseKind, DatabaseProbe, PairProbe,
+};
 
 use crate::config_overrides::{load_offline_config, OfflineConfigError};
 use crate::DEFAULT_MODULE_ID;
@@ -77,7 +79,9 @@ fn check(data_home: &Path, config_home: &Path, mode: Mode) -> Result<Vec<Finding
             }
         }
     }
-    if !in_use.is_empty() {
+    if in_use.is_empty() {
+        pair_findings(&mut findings, &data)?;
+    } else {
         findings.push(finding(
             "store.in_use",
             Severity::Info,
@@ -85,7 +89,72 @@ fn check(data_home: &Path, config_home: &Path, mode: Mode) -> Result<Vec<Finding
             in_use,
         ));
     }
+    leftover_findings(&mut findings, &data)?;
     Ok(findings)
+}
+
+/// What the next start will say about the two files together. Skips a file
+/// that already has a finding of its own.
+fn pair_findings(findings: &mut Vec<Finding>, data: &Path) -> Result<(), CheckError> {
+    let (store, history) = (data.join("store.db"), data.join("history.db"));
+    let reported = |findings: &[Finding], file: &str| {
+        findings
+            .iter()
+            .any(|finding| finding.id().as_str().starts_with(file))
+    };
+    match probe_pair(&store).map_err(|_| CheckError)? {
+        PairProbe::InUse | PairProbe::Fits => {}
+        PairProbe::StoreRefused if !reported(findings, "store.") => findings.push(finding(
+            "store.refused",
+            Severity::Error,
+            "AI Model Routing can't start with its store as it is. Restore AI Model Routing from Backup & Restore in Alfonso Desktop.",
+            vec![path_evidence("path", PathCategory::Data, &store)?],
+        )),
+        PairProbe::HistoryRefused if !reported(findings, "history.") => findings.push(finding(
+            "history.unreadable",
+            Severity::Error,
+            "AI Model Routing can't read its history file, so it can't start. Check that the file and its folder can be read.",
+            vec![path_evidence("path", PathCategory::Data, &history)?],
+        )),
+        PairProbe::HistoryReplaced(code) if !reported(findings, "history.") => findings.push(finding(
+            "history.unusable",
+            Severity::Info,
+            "AI Model Routing can't use its history file. It starts an empty one by itself the next time it starts. Nothing has to be done.",
+            vec![
+                path_evidence("path", PathCategory::Data, &history)?,
+                code_evidence(code),
+            ],
+        )),
+        _ => {}
+    }
+    Ok(())
+}
+
+/// What routing left behind when it couldn't use its history file. This only
+/// looks at file names, so it also works while routing runs.
+fn leftover_findings(findings: &mut Vec<Finding>, data: &Path) -> Result<(), CheckError> {
+    let leftovers = history_leftovers(&data.join("store.db")).map_err(|_| CheckError)?;
+    if leftovers.check_due {
+        findings.push(finding(
+            "history.check_due",
+            Severity::Info,
+            "AI Model Routing found damage in its history file. It works without the file and repairs this the next time it starts. Nothing has to be done.",
+            vec![path_evidence(
+                "path",
+                PathCategory::Data,
+                &data.join("history.db"),
+            )?],
+        ));
+    }
+    if let Some(copy) = leftovers.set_aside {
+        findings.push(finding(
+            "history.set_aside",
+            Severity::Info,
+            "AI Model Routing couldn't use an old history file, kept it under a new name and started an empty one. Nothing has to be done. You can delete the old file.",
+            vec![path_evidence("path", PathCategory::Data, &copy)?],
+        ));
+    }
+    Ok(())
 }
 
 fn settings_error(home: &Path, path: &Path) -> Option<&'static str> {
@@ -143,10 +212,17 @@ fn database_findings(
         ));
     }
     if let Some(code) = integrity_error {
+        // Routing works without the history file and replaces a damaged one, but
+        // the store holds what it needs to work.
+        let (severity, summary) = if name == "store" {
+            (Severity::Error, "AI Model Routing's store failed its integrity check. Restore AI Model Routing from Backup & Restore in Alfonso Desktop.")
+        } else {
+            (Severity::Info, "AI Model Routing's history file failed its integrity check. Routing works without it and replaces it by itself. Nothing has to be done.")
+        };
         findings.push(finding(
             &format!("{name}.corrupt"),
-            Severity::Error,
-            &format!("AI Model Routing's {file} failed its integrity check. Restore AI Model Routing from Backup & Restore in Alfonso Desktop."),
+            severity,
+            summary,
             vec![code_evidence(code)],
         ));
     }

@@ -240,12 +240,9 @@ impl SqliteRouteStateStore {
         let keys = serde_json::to_string(&keys).map_err(err)?;
         self.store
             .with_conn(|conn| {
-                let uri = self
-                    .history
-                    .as_ref()
-                    .map(|history| history.attachment.as_str());
-                crate::history::with_archive(conn, uri, || {
-                    if uri.is_some() {
+                let archive = self.history.as_ref().map(|history| &*history.archive);
+                crate::history::with_archive(conn, archive, || {
+                    if archive.is_some() {
                         self.store.record_archive_attachment();
                     }
                     let tx = crate::write_transaction(conn)?;

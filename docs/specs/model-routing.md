@@ -130,7 +130,7 @@ Routing caches the daemon's settings view for each requested project and refresh
 
 A project or workspace runner entry has only `module`, optional `harness`, and optional `routes`. The module must appear in the user's global `runners` or be automatically enrolled from the daemon's catalog. The entry inherits compatible enrollment and preserves tool capabilities and any `via_vault` requirement for a Vault account credential from matching user runner entries. `harness` cannot replace a conflicting enrolled harness, and `routes` intersects the enrolled route list using provider, provider/model, or provider/model/variant specs. Unenrolled modules and incompatible or unhosted harnesses are skipped individually. Among placements that can serve the chosen route, the first in the list is named in the decision.
 
-Only consumer `runners`, `service_tier`, and `service_tiers` may vary by project. The daemon refuses layers with user-only fields; `ck config status` reports the refusal. If managed project views are unavailable or the daemon no longer knows the project, routing uses user settings. If a lookup fails or times out, routing keeps the last good project view while it retries and uses user settings only if there is no cached view. It does not fall back to a project file.
+A workspace or project may set two things: for a consumer, `runners`, `service_tier` and `service_tiers`; and in `model_limits`, `context_tokens` and `output_tokens` for a provider or a model, directly or under `workloads`. Rules for a single Alfonso (`model_limits.alfonsos`) and everything else belong to the user's settings. The more specific limit wins, so a project's limit may be higher than the user's global one, but never higher than what the catalog states for the model. The daemon refuses layers with user-only fields; `ck config status` reports the refusal. If managed project views are unavailable or the daemon no longer knows the project, routing uses user settings. If a lookup fails or times out, routing keeps the last good project view while it retries and uses user settings only if there is no cached view. It does not fall back to a project file.
 
 ## State
 - Consumer scheduling classes are `interactive`, `blocking`, `worker` and
@@ -232,7 +232,12 @@ its first settings and starts its background loops. A request on a bound route i
 held for up to three seconds from its arrival across all of these steps, then
 refused with a retry time: `account_selection_unavailable` for
 `route.account_for`, `routing_not_ready` for the others. `detail.cause` says
-`state_not_loaded` while the saved state loads. A goodbye during the load ends
+`state_not_loaded` while the saved state loads. If routing can't use the settings
+it was given, or the service withholds them, the detail of `health.check` and these
+refusals say why, `detail.cause` is `settings_not_usable`, and the retry time is five
+seconds. Routing starts by itself once usable settings arrive. While it serves,
+`health.check` names rejected newer settings in the same way until settings apply,
+and the last good ones stay in use. A goodbye during the load ends
 the process without waiting for it. (`crates/striatum-module/src/startup_wait.rs`)
 After adoption, each extra daemon
 connection presents a fresh claim before sending route traffic. Raw quota and
