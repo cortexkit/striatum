@@ -1246,11 +1246,14 @@ async fn settings_refused_for_a_passing_reason_are_asked_for_again() {
     view.generation = 2;
     daemon.set_global(view);
     daemon.refuse_global_gets(2);
+    let (warnings, _guard) = crate::repeated_failures::tests::count_warnings();
     // One notice. The service sends no other once its store can be read.
     daemon.notify_global_changed();
     tokio::time::timeout(Duration::from_secs(5), wait_for_new_global(&path, &before))
         .await
         .expect("the change was lost with the refusal");
+    let warnings = warnings.load(std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(warnings, 1, "the same refusal is logged once");
     assert_eq!(
         daemon.global_gets(),
         4,

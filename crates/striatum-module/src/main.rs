@@ -67,6 +67,7 @@ mod quota_cache;
 mod quota_consumer;
 mod quota_events;
 mod registration_session;
+mod repeated_failures;
 mod retention;
 mod route_facts;
 mod route_operator;

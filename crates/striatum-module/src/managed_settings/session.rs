@@ -16,6 +16,7 @@ use tokio::sync::{mpsc, oneshot, Notify};
 use tokio::task::JoinHandle;
 
 use super::{projects::Projects, set_problem, Problem, Settings};
+use crate::repeated_failures::RepeatedFailures;
 use crate::{control_flags, send, ErrorBody, Frame, FrameType, ModuleError};
 
 pub(crate) const WAITING: &str = "waiting for the daemon's settings view";
@@ -77,6 +78,7 @@ impl Session {
             has_view: false,
             report: None,
             ask_again: false,
+            failures: RepeatedFailures::default(),
         };
         crate::info_operator(format!("[striatum] {WAITING}"));
         let connection_file = connection_file.to_owned();
@@ -93,7 +95,7 @@ impl Session {
                 match driver.call(CONFIG_DECLARE_OP, &declaration).await {
                     Ok(_) => break InitialGet::Fetch,
                     Err(error @ ConfigError::Timeout) => {
-                        log_error(CONFIG_DECLARE_OP, &error);
+                        driver.log_error(CONFIG_DECLARE_OP, &error);
                         retry.wait().await;
                         // A lost reply does not cancel the declaration. The daemon
                         // accepts one per connection and checks for it before
@@ -123,7 +125,7 @@ impl Session {
                         return;
                     }
                     Err(error) => {
-                        log_error(CONFIG_DECLARE_OP, &error);
+                        driver.log_error(CONFIG_DECLARE_OP, &error);
                         break InitialGet::WaitForChange;
                     }
                 }
@@ -323,6 +325,7 @@ struct Driver {
     /// The last request for settings was refused, and no notice will say when
     /// asking again is worthwhile.
     ask_again: bool,
+    failures: RepeatedFailures,
 }
 
 #[derive(PartialEq)]
@@ -336,6 +339,12 @@ enum Report {
 }
 
 impl Driver {
+    fn log_error(&self, op: &'static str, error: &ConfigError) {
+        if self.failures.is_new(op, error) {
+            tracing::warn!(op, %error, "managed routing settings exchange failed");
+        }
+    }
+
     fn finish_wait(&mut self, result: Result<(), ModuleError>) {
         if let Some(ready) = self.ready.take() {
             if result.is_ok() {
@@ -361,7 +370,7 @@ impl Driver {
         loop {
             match self.call(CONFIG_GET_OP, &request).await {
                 Err(error @ ConfigError::Timeout) => {
-                    log_error(CONFIG_GET_OP, &error);
+                    self.log_error(CONFIG_GET_OP, &error);
                     retry.wait().await;
                 }
                 result => {
@@ -381,9 +390,12 @@ impl Driver {
         self.ask_again =
             matches!(&reply, Err(ConfigError::Refused(refusal)) if refusal.code != "config_gated");
         let reply = match reply {
-            Ok(reply) => reply,
+            Ok(reply) => {
+                self.failures.worked(CONFIG_GET_OP);
+                reply
+            }
             Err(error) => {
-                log_error(CONFIG_GET_OP, &error);
+                self.log_error(CONFIG_GET_OP, &error);
                 if let ConfigError::Refused(refusal) = error {
                     set_problem(
                         &self.wire.settings.path,
@@ -489,9 +501,12 @@ impl Driver {
             return Report::Sent;
         };
         match self.call(CONFIG_APPLIED_OP, &report).await {
-            Ok(_) => Report::Sent,
+            Ok(_) => {
+                self.failures.worked(CONFIG_APPLIED_OP);
+                Report::Sent
+            }
             Err(error) => {
-                log_error(CONFIG_APPLIED_OP, &error);
+                self.log_error(CONFIG_APPLIED_OP, &error);
                 if matches!(&error, ConfigError::Refused(refusal) if refusal.code == "anchor_pending")
                 {
                     self.report = Some(report);
@@ -605,8 +620,4 @@ pub(crate) fn is_settings_frame(frame: &Frame) -> bool {
 fn has_op(frame: &Frame, op: &str) -> bool {
     serde_json::from_slice::<Value>(&frame.body)
         .is_ok_and(|body| body.get("op").and_then(Value::as_str) == Some(op))
-}
-
-fn log_error(op: &str, error: &ConfigError) {
-    tracing::warn!(op, %error, "managed routing settings exchange failed");
 }
