@@ -729,25 +729,12 @@ pub(crate) fn handles(method: &str) -> bool {
             | account_selection::ACCOUNT_STATUS_OP
             | account_selection::ACCOUNT_OBSERVE_OP
             | account_selection::ACCOUNT_RELEASE_OP
-    ) || key_pool::handles(method)
-        || routing_v1::V1_ONLY_OPS.contains(&method)
+    ) || routing_v1::V1_ONLY_OPS.contains(&method)
 }
 
 /// Operations registered in HELLO and exposed by `--print-manifest`.
 pub(crate) fn served_operations() -> Vec<ManagementOperation> {
-    let pool_operations = [
-        key_pool::POOL_ACQUIRE_OP,
-        key_pool::POOL_RENEW_OP,
-        key_pool::POOL_RELEASE_OP,
-        key_pool::POOL_WALL_OP,
-    ]
-    .into_iter()
-    .map(|name| ManagementOperation {
-        name: name.to_string(),
-        kind: ManagementOperationKind::Mutate,
-        description: None,
-    });
-    let mut operations = vec![
+    vec![
         ManagementOperation {
             name: cortexkit_role_routing::ops::ROUTE_SELECT_ENGINE.to_string(),
             kind: ManagementOperationKind::Mutate,
@@ -924,9 +911,7 @@ pub(crate) fn served_operations() -> Vec<ManagementOperation> {
             kind: ManagementOperationKind::Mutate,
             description: Some("routing/v1: how running on a decision went".to_string()),
         },
-    ];
-    operations.extend(pool_operations);
-    operations
+    ]
 }
 
 #[derive(Serialize)]

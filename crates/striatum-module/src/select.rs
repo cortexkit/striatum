@@ -783,41 +783,6 @@ pub(super) async fn handle_legacy_request(
         )
         .await;
     }
-    if key_pool::handles(&envelope.method) {
-        // The pool's providers resolve from the stored catalog rows and the
-        // vault listing.
-        let facts = match store.get_facts() {
-            Ok(facts) => facts,
-            Err(error) => {
-                return send_route_error(
-                    writer,
-                    ver,
-                    channel,
-                    epoch,
-                    corr,
-                    "store_error",
-                    &format!("key pool: {error}"),
-                )
-                .await;
-            }
-        };
-        let catalog_targets = broca_credentials
-            .lock()
-            .map(|credentials| credentials.catalog_targets(&facts))
-            .unwrap_or_default();
-        let reply = key_pool::handle(
-            &envelope.method,
-            &frame.body,
-            &key_pool::PoolCtx {
-                config: Some(&live_config),
-                store: store.as_ref(),
-                credentials: broca_credentials,
-                catalog_targets: &catalog_targets,
-                now_ms: now_ms() as i64,
-            },
-        );
-        return send_pool_reply(writer, ver, channel, epoch, corr, reply).await;
-    }
     send_route_error(
         writer,
         ver,

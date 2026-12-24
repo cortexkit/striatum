@@ -1,5 +1,4 @@
 use super::*;
-use crate::account_writer as writer;
 use striatum_core::key_pool::PoolKey;
 use striatum_store::{PoolAcquire, PoolAcquireOutcome, PoolWallKind};
 
@@ -13,11 +12,11 @@ impl World {
             .find(|row| row.provider == POOL_PROVIDER)
             .unwrap();
         let (credential, account) = (listed.credential_id.clone(), listed.account_id.clone());
-        self.adapter("pool/due retry-after", |store| {
-            writer::pool_wall(
-                store,
+        let walled = credential.clone();
+        self.command("pool/due retry-after", move |tx| {
+            tx.pool_wall(
                 POOL_PROVIDER,
-                &credential,
+                &walled,
                 PoolWallKind::Billing,
                 now + 5_000,
                 "capacity",
@@ -66,7 +65,6 @@ impl World {
         });
         self.witness("probe_claim");
         self.witness("pool_lease_claim");
-        self.ok(Caller::Operator,"route.pool_renew",json!({"provider":POOL_PROVIDER,"session":session,"leaseId":lease.lease_id,"credentialId":lease.credential_id})).await;
         let serving_credential = lease.credential_id.clone();
         self.command("pool/typed serving success", move |tx| {
             tx.heal_serving_fences(
@@ -76,16 +74,6 @@ impl World {
                 POOL_MODEL,
                 None,
                 now,
-                now,
-            )
-        });
-        self.adapter("pool/release claimed lease", |store| {
-            writer::pool_release(
-                store,
-                POOL_PROVIDER,
-                &session,
-                Some(&lease.lease_id),
-                true,
                 now,
             )
         });
@@ -101,11 +89,11 @@ impl World {
             .find(|row| row.provider == POOL_PROVIDER)
             .unwrap();
         let (credential, account) = (listed.credential_id.clone(), listed.account_id.clone());
-        self.adapter("pool/rate-limit retry-after", |store| {
-            writer::pool_wall(
-                store,
+        let walled = credential.clone();
+        self.command("pool/rate-limit retry-after", move |tx| {
+            tx.pool_wall(
                 POOL_PROVIDER,
-                &credential,
+                &walled,
                 PoolWallKind::RateLimited,
                 now + 5_000,
                 "capacity",
@@ -128,7 +116,7 @@ impl World {
                 affinity_idle_ms: 120_000,
             })
         });
-        let PoolAcquireOutcome::Leased(lease) = outcome else {
+        let PoolAcquireOutcome::Leased(_) = outcome else {
             panic!("expired rate limit did not reopen the pool: {outcome:?}");
         };
         self.command("pool/rate-limit expiry left no probe", move |tx| {
@@ -141,16 +129,6 @@ impl World {
         });
         self.witness("pool_rate_reopen");
         self.witness("pool_lease_claim");
-        self.adapter("pool/release reopened lease", |store| {
-            writer::pool_release(
-                store,
-                POOL_PROVIDER,
-                &session,
-                Some(&lease.lease_id),
-                true,
-                now,
-            )
-        });
     }
 }
 

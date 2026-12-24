@@ -21,8 +21,6 @@ clear_credential_entitlement_fences
 adopt_credential_entitlement_fingerprint
 pool_acquire
 pool_acquire_for_route
-pool_renew
-pool_release
 pool_wall
 pool_key_states
 v1_record_decision

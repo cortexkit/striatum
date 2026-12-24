@@ -3059,7 +3059,7 @@ fn every_production_block_writer_writes_inside_an_account_command() {
         )
         .unwrap();
     step("pool_wall", &rig);
-    let lease = match rig
+    match rig
         .store
         .pool_acquire(&crate::PoolAcquire {
             provider: "p1",
@@ -3071,18 +3071,10 @@ fn every_production_block_writer_writes_inside_an_account_command() {
         })
         .unwrap()
     {
-        crate::PoolAcquireOutcome::Leased(lease) => lease,
+        crate::PoolAcquireOutcome::Leased(_) => {}
         other => panic!("one key is free: {other:?}"),
-    };
+    }
     step("pool_acquire", &rig);
-    rig.store
-        .pool_renew("p1", "s0", &lease.lease_id, None, now + 1, 60_000)
-        .unwrap();
-    step("pool_renew", &rig);
-    rig.store
-        .pool_release("p1", "s0", Some(&lease.lease_id), true, now + 2)
-        .unwrap();
-    step("pool_release", &rig);
     rig.store.pool_key_states("p1", now + 3).unwrap();
     step("pool_key_states (syncs clocks when evidence changed)", &rig);
     // A seed fact no decision selected is pruned with its route row.
@@ -3109,13 +3101,11 @@ fn every_production_block_writer_writes_inside_an_account_command() {
         reloads,
         "the tick's reconcile found the state differing from SQL"
     );
-    assert_eq!(ran.len(), 20, "{ran:?}");
-    // Lease renewal and release write only the lease tables, the key-state
+    assert_eq!(ran.len(), 18, "{ran:?}");
+    // The key-state
     // read syncs clocks only when their evidence changed, and the final tick
     // has nothing left to do: those may change no block row.
     let may_be_silent = [
-        "pool_renew",
-        "pool_release",
         "pool_key_states (syncs clocks when evidence changed)",
         "final tick (reconciles the state with SQL)",
     ];
@@ -4537,36 +4527,6 @@ fn a_pool_decision_on_a_state_stale_in_any_one_input_runs_again_on_a_fresh_load(
                 )
             },
             "leased k0 reused=true",
-        ),
-        (
-            "the rehydration of an unknown lease on a provider SQL has since walled",
-            |_| {},
-            |rig| provider_wall(rig, "p1"),
-            |rig| {
-                format!(
-                    "{:?}",
-                    rig.store
-                        .pool_renew("p1", "s9", "lease-unknown", Some("k0"), NOW, 60_000)
-                        .unwrap()
-                )
-            },
-            "None",
-        ),
-        (
-            "a refusal to rehydrate on a clock SQL has since cleared",
-            |rig| provider_wall(rig, "p1"),
-            |rig| {
-                rig.sql("DELETE FROM provider_cooldown_state; DELETE FROM model_route_state; DELETE FROM block WHERE kind IN ('provider','route','failure');".into())
-            },
-            |rig| {
-                format!(
-                    "{:?}",
-                    rig.store
-                        .pool_renew("p1", "s9", "lease-unknown", Some("k0"), NOW, 60_000)
-                        .unwrap()
-                )
-            },
-            "Some(1800000060000)",
         ),
     ];
     // Case labels name the former source tables. Their refusal rows now live

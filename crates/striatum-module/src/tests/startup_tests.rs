@@ -558,6 +558,10 @@ async fn removed_operations_are_unknown_methods() {
         "route.cooldown_status",
         "route.clear_failure_backoff",
         "route.decisions_list",
+        "route.pool_acquire",
+        "route.pool_renew",
+        "route.pool_release",
+        "route.pool_wall",
     ] {
         assert!(!handles(method), "{method}");
         assert!(operations.iter().all(|op| op.name != method), "{method}");
@@ -590,10 +594,6 @@ fn census_gated_routing_operations_remain_registered() {
         account_selection::ACCOUNT_FOR_OP,
         account_selection::ACCOUNT_OBSERVE_OP,
         account_selection::ACCOUNT_STATUS_OP,
-        "route.pool_acquire",
-        "route.pool_renew",
-        "route.pool_release",
-        "route.pool_wall",
     ] {
         assert!(handles(method), "{method}");
         assert!(operations.iter().any(|op| op.name == method), "{method}");

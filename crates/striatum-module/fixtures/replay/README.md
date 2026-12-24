@@ -68,8 +68,9 @@ Routing no longer serves `route.cooldown_status`, `route.model_fact` and
 recorded requests and states stay in the core and client recordings, and the
 comparison expects `unknown_method` in place of the recorded reply. The
 availability recording keeps its `cooldown_status` member, which the comparison
-leaves out. The two older panel requests of the core recording are gone: they
-wrote decisions that no request writes any more.
+leaves out. The two older panel requests and the key-pool requests of the core
+recording are gone: they wrote decisions and key blocks that no request writes
+any more.
 
 ## Difference 14
 

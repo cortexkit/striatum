@@ -37,8 +37,6 @@ fn expected_witnesses() -> BTreeSet<String> {
             }
         }
         for case in [
-            "expired_renew",
-            "released_renew",
             "closed_observation",
             "older_route",
             "older_provider",

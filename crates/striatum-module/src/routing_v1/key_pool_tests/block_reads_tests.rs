@@ -260,7 +260,6 @@ async fn request_paths_read_no_block_table_outside_the_writer() {
     let harness = harness_with_routed_accounts(Some(&["apikey"]));
     let owner = harness.bind(reserved("example-consumer"), None).await;
     let runner = harness.bind(reserved("zeta-runner"), None).await;
-    let operator = harness.bind(json!({"kind":"direct"}), None).await;
     let store = harness.store();
     crate::account_state::initialize(store).unwrap();
 
@@ -422,28 +421,19 @@ async fn request_paths_read_no_block_table_outside_the_writer() {
     check("account_for replay");
     ok(&runner, "route.account_observe", json!({"kind":"admission_started","event_id":"block-start","admission_id":"block-reads","run_id":"block-run"})).await;
     check("observe start");
-    let lease = ok(
-        &operator,
-        "route.pool_acquire",
-        json!({"provider":POOL,"model":POOL_MODEL_SHORT,"session":"block-session"}),
-    )
-    .await;
-    check("pool_acquire");
-    ok(&operator, "route.pool_release", json!({"provider":POOL,"session":"block-session","leaseId":lease["leaseId"],"endSession":true})).await;
-    check("pool_release");
-    // A renewal of a lease the store does not know rehydrates it; then a
-    // pool key walled directly, and another unknown renewal, which refuses
-    // on the wall's clock.
-    operator
-        .call("route.pool_renew", &json!({"provider":POOL,"session":"block-rehydrate","leaseId":"block-unknown-lease","credentialId":lease["credentialId"]}))
-        .await;
-    check("pool_renew of an unknown lease");
-    ok(&operator, "route.pool_wall", json!({"provider":POOL,"credentialId":lease["credentialId"],"kind":"rate_limited","untilMs":now+60_000})).await;
-    check("pool_wall");
-    operator
-        .call("route.pool_renew", &json!({"provider":POOL,"session":"block-rehydrate-2","leaseId":"block-unknown-lease-2","credentialId":lease["credentialId"]}))
-        .await;
-    check("pool_renew of an unknown lease on a walled pool");
+    lease_for(&harness, "block-session").expect("the pool's key is free");
+    check("pool lease");
+    store
+        .pool_wall(
+            POOL,
+            "apikey:pool-vendor:main",
+            striatum_store::PoolWallKind::RateLimited,
+            now as i64 + 60_000,
+            "rate_limited",
+            now as i64,
+        )
+        .unwrap();
+    check("pool wall");
     ok(&runner, "route.account_for", json!({"mode":"continue","run_id":"block-run","admission_id":"block-reads","conversation_key":"block-reads","previous_decision_id":selected["decision_id"],"selection_id":"block-continuation",
         "exhausted":{"credential_id":admitted["account"]["credential_id"],"account":admitted["account"]["account_id"],"limit_window":"five_hour","observed_at_ms":now,"resets_at_ms":now+300_000}})).await;
     check("continue after exhaustion");
@@ -545,13 +535,9 @@ async fn request_paths_read_no_block_table_outside_the_writer() {
         .call("route.select", &json!({"consumer":"mason","requirements":{"iq":30},"pin":format!("{POOL}/{POOL_MODEL_SHORT}"),"affinity":"block-reads-2"}))
         .await;
     check("select a fenced pool route");
-    operator
-        .call(
-            "route.pool_acquire",
-            &json!({"provider":POOL,"model":POOL_MODEL_SHORT,"session":"block-session-2"}),
-        )
-        .await;
-    check("pool_acquire with fences");
+    // Refused or not, the reads matter.
+    let _ = lease_for(&harness, "block-session-2");
+    check("pool lease with fences");
 
     // A tick reconciles the state with SQL; after the whole mix it finds
     // nothing the capture missed. Its own statements (the reconcile's

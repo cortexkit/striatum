@@ -750,45 +750,6 @@ pub(super) async fn send_ok(
     send(writer, response).await
 }
 
-/// Send a key-pool reply: a `{"result": ...}` response, or an error frame
-/// carrying the typed refusal code and its detail (for an exhausted pool, every
-/// key with its reason and reset).
-pub(super) async fn send_pool_reply(
-    writer: &mpsc::Sender<Frame>,
-    ver: u8,
-    channel: u16,
-    epoch: u32,
-    corr: u64,
-    reply: Result<serde_json::Value, key_pool::PoolRefusal>,
-) -> Result<(), ModuleError> {
-    let (ty, body) = match reply {
-        Ok(result) => (
-            FrameType::Response,
-            serde_json::to_vec(&json!({ "result": result })).map_err(ModuleError::Json)?,
-        ),
-        Err(refusal) => (
-            FrameType::Error,
-            serde_json::to_vec(&ErrorBody {
-                code: refusal.code,
-                message: refusal.message,
-                detail: refusal.detail,
-            })
-            .map_err(ModuleError::Json)?,
-        ),
-    };
-    let frame = Frame::build_with_version(
-        ver,
-        ty,
-        Flags::new(false, Priority::Interactive, false),
-        channel,
-        epoch,
-        corr,
-        body,
-    )
-    .map_err(|e| ModuleError::Message(e.to_string()))?;
-    send(writer, frame).await
-}
-
 pub(super) async fn send_route_error(
     writer: &mpsc::Sender<Frame>,
     ver: u8,

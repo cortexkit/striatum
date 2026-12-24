@@ -21,30 +21,6 @@ pub(crate) fn tick(store: &SqliteRouteStateStore, now_ms: i64) -> RouteStateResu
     execute(store, AccountCommandKind::Tick, move |tx| tx.tick(now_ms))
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn pool_wall(
-    store: &SqliteRouteStateStore,
-    provider: &str,
-    credential: &str,
-    kind: PoolWallKind,
-    until_ms: i64,
-    reason: &str,
-    now_ms: i64,
-    fingerprint: Option<&str>,
-) -> RouteStateResult<()> {
-    #[cfg(test)]
-    let _writer_entry = striatum_store::writer_entry_trace::enter("module_adapter::pool_wall");
-    store.pool_wall_with_listing(
-        provider,
-        credential,
-        kind,
-        until_ms,
-        reason,
-        now_ms,
-        fingerprint,
-    )
-}
-
 pub(crate) fn pool_key_states(
     store: &SqliteRouteStateStore,
     provider: &str,
@@ -344,49 +320,6 @@ pub(crate) fn pool_acquire_for_route(
             &accounts,
         )
     })
-}
-
-pub(crate) fn pool_renew(
-    store: &SqliteRouteStateStore,
-    provider: &str,
-    session_id: &str,
-    lease_id: &str,
-    credential_id: Option<&str>,
-    now_ms: i64,
-    lease_ms: i64,
-) -> RouteStateResult<Option<i64>> {
-    #[cfg(test)]
-    let _writer_entry = striatum_store::writer_entry_trace::enter("module_adapter::pool_renew");
-    let (provider, session_id, lease_id) = (
-        provider.to_owned(),
-        session_id.to_owned(),
-        lease_id.to_owned(),
-    );
-    let credential_id = credential_id.map(str::to_owned);
-    execute(store, AccountCommandKind::Maintenance, move |tx| {
-        tx.release_expired(now_ms)?;
-        tx.pool_renew(
-            &provider,
-            &session_id,
-            &lease_id,
-            credential_id.as_deref(),
-            now_ms,
-            lease_ms,
-        )
-    })
-}
-
-pub(crate) fn pool_release(
-    store: &SqliteRouteStateStore,
-    provider: &str,
-    session_id: &str,
-    lease_id: Option<&str>,
-    end_session: bool,
-    now_ms: i64,
-) -> RouteStateResult<usize> {
-    #[cfg(test)]
-    let _writer_entry = striatum_store::writer_entry_trace::enter("module_adapter::pool_release");
-    store.pool_release(provider, session_id, lease_id, end_session, now_ms)
 }
 
 pub(crate) fn v1_record_selection(

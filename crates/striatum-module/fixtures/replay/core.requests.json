@@ -994,49 +994,6 @@
     {
       "body_source": "crates/prefrontal-core-module/src/routing_replay_core_tests.rs::core_replay_requests_match_recording (actual LazyRoutingCooldownRecorder sends)",
       "core": true,
-      "name": "core-pool-operations",
-      "steps": [
-        {
-          "method": "route.pool_acquire",
-          "params": {
-            "model": "model-b",
-            "provider": "example-provider",
-            "session": "replay-session",
-            "variant": null
-          }
-        },
-        {
-          "method": "route.pool_renew",
-          "params": {
-            "credentialId": "fixture-credential",
-            "leaseId": "fixture-lease",
-            "provider": "example-provider",
-            "session": "replay-session"
-          }
-        },
-        {
-          "method": "route.pool_wall",
-          "params": {
-            "credentialId": "fixture-credential",
-            "kind": "rate_limited",
-            "provider": "example-provider",
-            "reason": "fixture wall",
-            "untilMs": 1800000600000
-          }
-        },
-        {
-          "method": "route.pool_release",
-          "params": {
-            "endSession": true,
-            "provider": "example-provider",
-            "session": "replay-session"
-          }
-        }
-      ]
-    },
-    {
-      "body_source": "crates/prefrontal-core-module/src/routing_replay_core_tests.rs::core_replay_requests_match_recording (actual LazyRoutingCooldownRecorder sends)",
-      "core": true,
       "name": "core-reads",
       "steps": [
         {
