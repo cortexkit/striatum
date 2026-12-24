@@ -364,3 +364,33 @@ async fn a_draft_names_the_classification_jobs_it_moves() {
     assert_eq!(draft["changes"]["complete"], true);
     assert_eq!(draft["changes"]["tasks"].as_array().unwrap().len(), 1);
 }
+
+#[tokio::test]
+async fn a_cell_says_that_classification_uses_a_paid_decision_model_by_itself() {
+    let _clock = crate::InjectedClock::set(NOW);
+    let (harness, person, module) = decision_computer().await;
+    let page = call(&person, json!({})).await;
+    let state = |page: &Value, model: &str, task: &str| cell(page, model, task)["state"].clone();
+    for (model, ..) in DECISIONS {
+        assert_eq!(state(&page, model, MAIL), "automatic", "{model}");
+        assert_eq!(state(&page, model, MASON), "named", "{model}");
+    }
+    let easy = json!({"iq": 5});
+    assert_eq!(classify(&harness, &module, MAIL, easy.clone()).await, QUICK);
+
+    let choose =
+        |state: &str| json!({"kind": "rule", "task": MAIL, "target": QUICK, "state": state});
+    let draft = call(&person, click(&page, choose("named"))).await;
+    assert_eq!(state(&draft, QUICK, MAIL), "named");
+    assert_eq!(state(&draft, QUICK, CLASSIFY), "automatic");
+    let back = call(&person, click(&draft, choose("automatic"))).await;
+    assert_eq!(back["edits"], json!([]), "nothing is left to save");
+
+    // The rule that the click writes is the one that selection follows.
+    settings(&harness, |config| {
+        config["models"] = json!({QUICK: {"pin_only_for": [MAIL]}});
+    });
+    let page = call(&person, json!({})).await;
+    assert_eq!(state(&page, QUICK, MAIL), "named");
+    assert_eq!(classify(&harness, &module, MAIL, easy).await, STEADY);
+}

@@ -27,8 +27,7 @@
                 "locked": null,
                 "reach": null,
                 "source": {
-                  "from": "plan",
-                  "id": "example-chat"
+                  "from": "built_in"
                 },
                 "state": "automatic"
               },
@@ -37,8 +36,7 @@
                 "locked": null,
                 "reach": null,
                 "source": {
-                  "from": "plan",
-                  "id": "example-chat"
+                  "from": "built_in"
                 },
                 "state": "automatic"
               },
@@ -80,7 +78,7 @@
                 "source": {
                   "from": "built_in"
                 },
-                "state": "named"
+                "state": "automatic"
               },
               "broca.classifier.mail": {
                 "fixed": null,
@@ -89,7 +87,7 @@
                 "source": {
                   "from": "built_in"
                 },
-                "state": "named"
+                "state": "automatic"
               },
               "head": {
                 "fixed": "not_served",
@@ -125,7 +123,7 @@
                 "source": {
                   "from": "built_in"
                 },
-                "state": "named"
+                "state": "automatic"
               },
               "broca.classifier.mail": {
                 "fixed": null,
@@ -134,7 +132,7 @@
                 "source": {
                   "from": "built_in"
                 },
-                "state": "named"
+                "state": "automatic"
               },
               "head": {
                 "fixed": "not_served",
@@ -170,7 +168,7 @@
                 "source": {
                   "from": "built_in"
                 },
-                "state": "named"
+                "state": "automatic"
               },
               "broca.classifier.mail": {
                 "fixed": null,
@@ -179,7 +177,7 @@
                 "source": {
                   "from": "built_in"
                 },
-                "state": "named"
+                "state": "automatic"
               },
               "head": {
                 "fixed": "not_served",
@@ -273,14 +271,14 @@
               "broca.classifier": {
                 "locked": null,
                 "source": {
-                  "from": "own"
+                  "from": "built_in"
                 },
                 "state": "automatic"
               },
               "broca.classifier.mail": {
                 "locked": null,
                 "source": {
-                  "from": "own"
+                  "from": "built_in"
                 },
                 "state": "automatic"
               },
@@ -359,14 +357,14 @@
                 "source": {
                   "from": "built_in"
                 },
-                "state": "named"
+                "state": "automatic"
               },
               "broca.classifier.mail": {
                 "locked": null,
                 "source": {
                   "from": "built_in"
                 },
-                "state": "named"
+                "state": "automatic"
               },
               "head": {
                 "locked": null,
@@ -443,14 +441,14 @@
                 "source": {
                   "from": "built_in"
                 },
-                "state": "named"
+                "state": "automatic"
               },
               "broca.classifier.mail": {
                 "locked": null,
                 "source": {
                   "from": "built_in"
                 },
-                "state": "named"
+                "state": "automatic"
               },
               "head": {
                 "locked": null,

@@ -11,6 +11,9 @@ No member is new. The tasks that small decision models answer
 or an empty list: `jobs`, `mix`, `refused`, `demand` and `ranges`. They can be
 simulated, too. Every model in these places is a decision model.
 
+Routing uses a paid decision model for these tasks without anybody's yes, so its
+cell says `automatic` for them and `named` for every other task.
+
 | File | Case | Scenario |
 | --- | --- | --- |
 | `page.json` | `classification-jobs` | `broca.classifier.mail` has jobs of three difficulties, and each goes to another model. `broca.classifier` has none. `reach` stays null in the cells of both tasks. |

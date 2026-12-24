@@ -11,8 +11,9 @@ use serde::{Deserialize, Deserializer, Serialize};
 
 use super::settings::{Locked, Source, View};
 use super::{below, Billing, ChangeProblem, Names, Subjects, HEAD};
-use crate::config_overrides::LiveConfig;
+use crate::config_overrides::{LiveConfig, RouteCost};
 use crate::config_policy::{consumer_matches, EntityPolicy};
+use crate::routing_v1::classifier::matches_consumer;
 
 /// The model or plan a rule is for.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize)]
@@ -138,6 +139,17 @@ fn levels(key: &str) -> impl Iterator<Item = &str> {
         .chain([key])
 }
 
+/// What a request of `task` costs, as far as the naming rules care. Selection
+/// uses a decision model that is paid by use without asking anybody, so a
+/// classification task has no built-in rule against it. One that costs nothing
+/// has to be allowed, as for any other task.
+fn cost(task: &str, billing: &Billing) -> RouteCost {
+    match billing.cost() {
+        RouteCost::PayPerUse if matches_consumer(task) => RouteCost::Covered,
+        cost => cost,
+    }
+}
+
 /// The state of `key` for `task` by the rules of `limit` and broader ones.
 fn state_within(
     config: &LiveConfig,
@@ -152,7 +164,7 @@ fn state_within(
             key,
             limit,
             pinned,
-            billing.cost(),
+            cost(task, billing),
             billing.key_plan_covered,
         )
     };
@@ -182,7 +194,7 @@ pub(super) fn state(
             task,
             route,
             pinned,
-            billing.cost(),
+            cost(task, billing),
             billing.key_plan_covered,
         )
     };
@@ -361,13 +373,13 @@ impl Rules<'_> {
         Some(names.clone())
     }
 
-    fn requires_naming(&self, config: &LiveConfig, key: &str) -> bool {
+    fn requires_naming(&self, config: &LiveConfig, key: &str, task: &str) -> bool {
         let billing = self.subjects.billing(key);
         levels(key)
             .filter_map(|level| config.rules_at(level)?.pin_only)
             .last()
             .unwrap_or_else(|| {
-                config.pin_only_by_default(key, billing.cost(), billing.key_plan_covered)
+                config.pin_only_by_default(key, cost(task, billing), billing.key_plan_covered)
             })
     }
 
@@ -535,7 +547,7 @@ impl Rules<'_> {
                 if task != HEAD {
                     let automatic = &mut lists[List::AutomaticFor as usize];
                     let broader = automatic.iter().flatten().any(|name| below(task, name));
-                    if self.requires_naming(config, key) && !broader {
+                    if self.requires_naming(config, key, task) && !broader {
                         if let Some(names) = automatic {
                             names.retain(|name| name != task);
                         }
@@ -551,7 +563,7 @@ impl Rules<'_> {
                 place(&mut lists, List::NotFor, false);
                 place(&mut lists, List::PinOnlyFor, false);
                 place(&mut lists, List::OnlyFor, true);
-                if self.requires_naming(config, key) {
+                if self.requires_naming(config, key, task) {
                     place(&mut lists, List::AutomaticFor, true);
                 }
             }

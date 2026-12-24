@@ -198,15 +198,21 @@ fn taken_over(
 
 #[test]
 fn every_rule_change_is_refused_or_gives_the_state_in_the_delivered_settings() {
-    let subjects = world();
+    const CLASSIFY: &str = "broca.classifier";
+    let mut subjects = world();
+    subjects.tasks.insert(CLASSIFY.into(), None);
     let mut random = Random(0x5eed_cafe_f00d_1234);
     let (mut applied, mut refused) = (0, std::collections::BTreeMap::new());
-    for _ in 0..10 {
-        let text = settings(&mut random).to_string();
+    for round in 0..10 {
+        let mut text = settings(&mut random).to_string();
+        if round % 2 == 1 {
+            // Lists that name the classification task.
+            text = text.replace(r#""solo""#, &format!(r#""{CLASSIFY}""#));
+        }
         let draft = draft(&text);
         let before = delivered(Some(&text), None, &[]);
         for target in targets() {
-            for task in TASKS.iter().chain([&HEAD, &"group"]) {
+            for task in TASKS.iter().chain([&HEAD, &"group", &CLASSIFY]) {
                 for state in ["automatic", "named", "never", "inherit"] {
                     let case = || format!("{target:?} {task} {state}\n{text}");
                     let next = match draft.change(&subjects, &rule(&target, task, state)) {
@@ -249,7 +255,7 @@ fn every_rule_change_is_refused_or_gives_the_state_in_the_delivered_settings() {
                         edits(&next),
                         case()
                     );
-                    for other in TASKS.iter().chain([&HEAD]) {
+                    for other in TASKS.iter().chain([&HEAD, &CLASSIFY]) {
                         if crate::config_policy::consumer_matches(task, other) {
                             continue;
                         }
