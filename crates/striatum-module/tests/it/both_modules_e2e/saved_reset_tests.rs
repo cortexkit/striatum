@@ -47,7 +47,7 @@ fn claude_sign_ins() -> Vec<Value> {
                 "id":credential, "account_id":account,
                 "categories":["anthropic-native", "llm-provider"],
                 "type":"oauth", "auth_method":"oauth", "refresh_adapter":"anthropic",
-                "serves":["anthropic"], "provider_ids":["anthropic", "claude-code"],
+                "serves":["anthropic"], "provider_ids":["anthropic"],
                 "state":"active", "record_version":1, "operations":["read"],
             })
         })
@@ -104,7 +104,10 @@ fn used_up_accounts(config_dir: &Path, data_home: &Path) {
         received_at: i64::try_from(now_ms()).unwrap(),
         tombstoned_at: None,
     });
-    let descriptor = dev_descriptor(MODULE_ID, database.to_str().unwrap());
+    // The service gives every module's store this name. Routing refuses a store
+    // that was made under another one.
+    let mut descriptor = dev_descriptor(MODULE_ID, database.to_str().unwrap());
+    descriptor.storage_namespace = "default".into();
     let store = SqliteRouteStateStore::open(&descriptor).unwrap();
     store.put_account_quota_poll(&readings, &[]).unwrap();
 }
@@ -257,15 +260,16 @@ async fn usage_limits_answers_routings_question_about_a_saved_reset() {
     let asked = lines_with(&log, "asking Usage Limits to use a saved reset");
     assert_eq!(asked.len(), 1, "{asked:?}");
     assert!(asked[0].contains("limit of claude;"), "{asked:?}");
-    // Insula checks who asks before it looks at any account. Both reasons are
-    // about accounts, so it let routing in. A question that it turned away, or
-    // didn't know, would show here as "failed".
+    // Insula checks who asks before it looks at any account. These reasons are
+    // about accounts, so it let routing in. Which one comes depends on what it
+    // makes of a vault whose sign-ins it can't read. A question that it turned
+    // away, or didn't know, would show here as "failed".
     let answers = lines_with(&log, ANSWER);
     assert_eq!(answers.len(), 1, "{answers:?}");
     assert!(
-        ["(reading_unknown)", "(no_fitting_reset)"]
+        ["reading_unknown", "no_fitting_reset", "account_has_room"]
             .iter()
-            .any(|reason| answers[0].contains(&format!("{ANSWER}not used {reason}"))),
+            .any(|reason| answers[0].contains(&format!("{ANSWER}not used ({reason})"))),
         "{answers:?}"
     );
 }

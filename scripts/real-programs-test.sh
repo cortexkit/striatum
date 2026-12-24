@@ -6,7 +6,8 @@
 #
 # The other repositories are cloned into a throwaway folder. Choose their
 # versions with INSULA_REF, SUBCONSCIOUS_REF and COMMONS_REF: a branch, a tag
-# or a commit; without one it is the newest commit of the default branch.
+# or a commit. Without one, Usage Limits (insula) is the build that is released
+# as 0.11.0, and the others are the newest commit of their default branch.
 #
 # Needs git, python3, cargo-nextest and, for cloning and building, the
 # internet. It takes about 12 minutes on 4 cores, nearly all of it building.
@@ -20,7 +21,7 @@ if [ "$(uname -s)" != Linux ]; then
   exit 2
 fi
 
-insula_ref=${INSULA_REF:-HEAD}
+insula_ref=${INSULA_REF:-3fea84d5f0e57a5127f18b2757ccac453bb58afe}
 subconscious_ref=${SUBCONSCIOUS_REF:-HEAD}
 commons_ref=${COMMONS_REF:-HEAD}
 filter=${1:-'test(/^both_modules_e2e::/)'}

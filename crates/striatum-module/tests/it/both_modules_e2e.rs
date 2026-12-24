@@ -17,6 +17,7 @@
 //! `#[ignore]` by default: builds subc-core AND insula (the quota module) from sibling
 //! repos and binds real loopback ports. Run:
 //!   cargo test -p striatum-module --test it both_modules_e2e:: -- --ignored --nocapture
+//! `scripts/real-programs-test.sh` also fetches the sibling repos.
 
 #[path = "../common/mod.rs"]
 mod common;
@@ -131,6 +132,17 @@ impl Default for Setup {
     }
 }
 
+/// Routing picks only models with a score, and the stand-in catalog has none.
+/// A model that costs money per use also needs a person's permission.
+fn score_models(settings: &Path) {
+    let mut written: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(settings).unwrap()).unwrap();
+    for model in ["anthropic/claude-opus-4-8", "openai/gpt-5.5"] {
+        written["models"][model] = serde_json::json!({ "elo": 1400, "eq": 120, "pin_only": false });
+    }
+    std::fs::write(settings, written.to_string()).unwrap();
+}
+
 /// Stand up a real subc-core daemon supervising BOTH modules from one subc.jsonc.
 async fn start_both_modules_daemon(setup: Setup) -> RealDaemon {
     let subc_core = cortexkit_test_support::SubcDaemonBinary::build(&["commons"]);
@@ -166,6 +178,7 @@ async fn start_both_modules_daemon(setup: Setup) -> RealDaemon {
     )
     .unwrap();
     crate::real_daemon_e2e::write_operator_routing_config(&routing_module, &config_dir);
+    score_models(&config_dir.join("striatum.jsonc"));
     (setup.prepare)(&config_dir, &data_home);
 
     let child = subc_core
@@ -201,8 +214,8 @@ async fn start_both_modules_daemon(setup: Setup) -> RealDaemon {
     daemon
 }
 
-/// Send a selection as soon as routing has read what the runner serves. Until
-/// then no model has a runner, and the refusal says so.
+/// Send a selection as soon as routing has read what the runner serves and
+/// whether the model list is trusted. Until then its refusal says what's missing.
 async fn select_with_runner(
     consumer: &mut tokio::net::TcpStream,
     route: TestRoute,
@@ -214,12 +227,13 @@ async fn select_with_runner(
     loop {
         let frame = raw_route_frame(consumer, route, corr, request.clone()).await;
         let reply: serde_json::Value = serde_json::from_slice(&frame.body).unwrap();
-        if reply["detail"]["reason"] != "missing_capability" {
+        if reply["detail"]["reason"] != "missing_capability" && reply["code"] != "routing_not_ready"
+        {
             return (frame.header.ty, reply);
         }
         assert!(
             tokio::time::Instant::now() < deadline,
-            "routing never read the runner's list: {reply}"
+            "routing never got ready to select: {reply}"
         );
         tokio::time::sleep(Duration::from_millis(50)).await;
     }

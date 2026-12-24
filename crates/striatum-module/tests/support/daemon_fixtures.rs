@@ -116,15 +116,16 @@ impl FusiformCatalog {
         let mut page = golden["response"].clone();
         match request["name"].as_str().unwrap() {
             "catalog.get" => {
-                if request["arguments"].get("auth_method").is_some() {
+                if let Some(method) = request["arguments"].get("auth_method") {
                     let provider = request["arguments"]["provider_id"].as_str().unwrap();
                     assert!(FIXTURE_PROVIDERS.contains(&provider));
+                    assert!(method == "apikey" || method == "oauth", "{method}");
                     assert_eq!(
                         request["arguments"],
-                        serde_json::json!({"include_retired":true,"provider_id":provider,"auth_method":"apikey"})
+                        serde_json::json!({"include_retired":true,"provider_id":provider,"auth_method":method})
                     );
                     // No credential-specific rates are served here. no_coverage
-                    // lets API-key routes use the catalog's ordinary model prices.
+                    // lets routes use the catalog's ordinary model prices.
                     return serde_json::json!({"code":"no_coverage","message":"No billing plane declared in the seed fixture"});
                 }
                 let token = request["arguments"]["page_token"].as_str();
