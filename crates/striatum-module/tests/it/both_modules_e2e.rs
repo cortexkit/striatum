@@ -30,7 +30,7 @@ use crate::real_programs::{
     select_with_runner, start_routing_fixtures, write_operator_routing_config, RoutingFixtures,
 };
 use common::{
-    catalog_list, connect_consumer, route_open, route_quota_status, unique_temp_dir,
+    catalog_list, connect_consumer, quota_answered, route_open, routing_health, unique_temp_dir,
     wait_for_catalog, TestRoute, MODULE_ID, SETUP_TIMEOUT,
 };
 
@@ -220,25 +220,18 @@ async fn routing_consumes_quota_module_to_module_while_serving() {
     std::fs::create_dir_all(&project_root).unwrap();
     let route_channel = route_open(&mut consumer, &project_root, 1).await;
 
-    // THE DISTINGUISHING ASSERTION (a)+(b): poll route.quota_status until routing's
+    // THE DISTINGUISHING ASSERTION (a)+(b): poll routing's health until its
     // OUTBOUND consumer connection has actually round-tripped a usage.get against
-    // insula. `available: true` means: the second outbound connection
-    // authenticated, route.open(insula) succeeded, and usage.get
-    // returned a ProviderUsage[]: module->module consumption proven on the wire,
-    // not merely "didn't hang". (In a credless shell every provider silent-degrades,
-    // so healthyCount may be 0, but availability + providerCount>0 prove the round
-    // trip: the quota module always returns its full provider array.)
+    // insula: the second outbound connection authenticated, route.open(insula)
+    // succeeded, and usage.get answered. So module->module consumption is proven
+    // on the wire, not merely "didn't hang". (In a credless shell every provider
+    // silent-degrades, but insula still answers.)
     let mut quota_live = false;
-    let mut last_status = serde_json::Value::Null;
+    let mut last_health = serde_json::Value::Null;
     for i in 0..40 {
-        let status = route_quota_status(&mut consumer, route_channel, 1000 + i).await;
-        let r = &status["result"];
-        last_status = r.clone();
-        if r["available"].as_bool() == Some(true) && r["providerCount"].as_u64().unwrap_or(0) > 0 {
-            eprintln!(
-                "[both-modules] quota_status: {}",
-                serde_json::to_string(r).unwrap()
-            );
+        last_health = routing_health(&mut consumer, 1000 + i).await;
+        if quota_answered(&last_health) {
+            eprintln!("[both-modules] quota: {}", last_health["metrics"]["quota"]);
             quota_live = true;
             break;
         }
@@ -246,8 +239,7 @@ async fn routing_consumes_quota_module_to_module_while_serving() {
     }
     assert!(
         quota_live,
-        "routing's outbound quota-consumer connection must round-trip usage.get against insula; last status: {}",
-        serde_json::to_string(&last_status).unwrap()
+        "routing's outbound quota-consumer connection must round-trip usage.get against insula; last health: {last_health}"
     );
 
     // Drive route.select on routing's INBOUND provider connection. This succeeding

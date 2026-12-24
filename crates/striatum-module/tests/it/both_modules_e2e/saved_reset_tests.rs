@@ -133,30 +133,14 @@ async fn routing_ready(consumer: &mut TcpStream) -> TestRoute {
     wait_for_catalog(consumer, MODULE_ID, PATIENCE).await;
     let deadline = tokio::time::Instant::now() + PATIENCE;
     loop {
-        let frame = control_rpc(
-            consumer,
-            7001,
-            json!({"op":"supervisor.health_probe", "module_id":MODULE_ID}),
-        )
-        .await;
-        let health: Value = serde_json::from_slice(&frame.body).unwrap();
-        if routing_health_reached_fixtures(&health) {
+        let health = routing_health(consumer, 7001).await;
+        if routing_health_reached_fixtures(&health) && quota_answered(&health) {
             break;
         }
         assert!(tokio::time::Instant::now() < deadline, "{health}");
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    let route = open(consumer, MODULE_ID, 7002).await;
-    loop {
-        let status = route_quota_status(consumer, route, 7003).await;
-        let quota = &status["result"];
-        // A restarted routing starts with the readings from its store.
-        if quota["available"] == true && quota["restoredFromMs"].is_null() {
-            return route;
-        }
-        assert!(tokio::time::Instant::now() < deadline, "{status}");
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
+    open(consumer, MODULE_ID, 7002).await
 }
 
 async fn open(consumer: &mut TcpStream, module: &str, corr: u64) -> TestRoute {
