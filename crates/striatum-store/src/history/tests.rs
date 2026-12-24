@@ -849,7 +849,9 @@ fn history_copy_uses_full_sync_while_state_ack_uses_normal() {
 
 /// A test can't cut the power, so check the settings that decide what a power
 /// cut can do on a Mac. The store's checkpoints and everything the archive
-/// writes must reach the drive itself.
+/// writes must reach the drive itself. The shared library sets them only where
+/// they have an effect.
+#[cfg(target_vendor = "apple")]
 #[test]
 fn store_checkpoints_and_the_archive_flush_the_drives_cache() {
     let scratch = ScratchDir::new("split-drive-cache");
@@ -860,17 +862,14 @@ fn store_checkpoints_and_the_archive_flush_the_drives_cache() {
     };
     let maintenance = store.maintenance.as_ref().unwrap().lock().unwrap();
     assert!(setting(&maintenance, "checkpoint_fullfsync"));
-    // The shared library turns these on where they have an effect.
-    if cfg!(target_vendor = "apple") {
-        let archive = &store.history.as_ref().unwrap().writer;
-        archive
-            .with_conn(|c| {
-                assert!(setting(c, "fullfsync"));
-                assert!(setting(c, "checkpoint_fullfsync"));
-                Ok(())
-            })
-            .unwrap();
-    }
+    let archive = &store.history.as_ref().unwrap().writer;
+    archive
+        .with_conn(|c| {
+            assert!(setting(c, "fullfsync"));
+            assert!(setting(c, "checkpoint_fullfsync"));
+            Ok(())
+        })
+        .unwrap();
 }
 
 #[test]
