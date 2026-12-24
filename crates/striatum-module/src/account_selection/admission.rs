@@ -2897,7 +2897,11 @@ pub(super) fn serve_with_details(
             }
             let mut detail = json!({
                 "code": code,
-                "retry_after_s": timed.then_some(refusal.retry_after_s).flatten(),
+                // The allocator names a time for this code only while the
+                // vault's list of logins is missing or too old.
+                "retry_after_s": refusal
+                    .retry_after_s
+                    .filter(|_| timed || code == "account_selection_unavailable"),
                 "decision_id": decision_id,
                 "exclusions": exclusions(),
                 "reset_at_ms": timed.then_some(reset).flatten(),

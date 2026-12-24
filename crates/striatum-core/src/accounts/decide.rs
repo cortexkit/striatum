@@ -131,6 +131,11 @@ fn refuse(explanation: Explanation, code: RefusalCode, retry_after_s: Option<u64
     }
 }
 
+/// When to ask again while the roster is missing or too old. The vault is asked
+/// for it all the time, so the next answer can make it usable. The module says
+/// the same while it has no listing yet.
+const ROSTER_RETRY_S: u64 = 3;
+
 /// Hard-filter result for one account (the precedence table's first row).
 struct Hard {
     reasons: Vec<ExclusionReason>,
@@ -1115,10 +1120,11 @@ impl<'a> Allocator<'a> {
                 reasons: Vec::new(),
                 not_in_roster: true,
             });
+            let retry = (!self.roster_usable()).then_some(ROSTER_RETRY_S);
             return refuse(
                 self.explanation,
                 RefusalCode::AccountSelectionUnavailable,
-                None,
+                retry,
             );
         };
         let hard = self.hard_filters(view, only_credential.as_deref());
@@ -1230,7 +1236,7 @@ impl<'a> Allocator<'a> {
             return refuse(
                 self.explanation,
                 RefusalCode::AccountSelectionUnavailable,
-                None,
+                Some(ROSTER_RETRY_S),
             );
         }
         let mut evals: Vec<ColdEval> = self
