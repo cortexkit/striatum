@@ -608,6 +608,11 @@ pub(crate) async fn serve_request(
     send(writer, reply).await
 }
 
+/// The name that calls to operations routing doesn't serve are counted under.
+/// The caller chooses the text it sends, so counting that text would let it add
+/// a stored row, of any length, with every call.
+const UNSERVED_CALL: &str = "unserved";
+
 pub(crate) fn record_call(
     request: &Value,
     caller: &Caller,
@@ -624,12 +629,13 @@ pub(crate) fn record_call(
             return Ok(());
         }
         let params = request.get("params").unwrap_or(&Value::Null);
+        let (name, shape) = if crate::handles(method) {
+            (method, shapes::census_shape(method, params))
+        } else {
+            (UNSERVED_CALL, "unknown")
+        };
         store
-            .record_routing_call(
-                method,
-                shapes::census_shape(method, params),
-                &caller.principal,
-            )
+            .record_routing_call(name, shape, &caller.principal)
             .map_err(|error| ModuleError::Message(error.to_string()))?;
     }
     Ok(())

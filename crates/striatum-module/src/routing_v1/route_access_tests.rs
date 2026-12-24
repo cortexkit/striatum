@@ -710,3 +710,22 @@ async fn a_runner_is_asked_to_come_back_until_its_declaration_is_read() {
         .await;
     assert_eq!(ty, FrameType::Response, "{reply}");
 }
+
+/// The caller chooses the name it sends, so each new name must not add a row.
+#[tokio::test]
+async fn calls_to_operations_that_dont_exist_share_one_count() {
+    let (harness, _) = configured().await;
+    let stranger = harness.bind(reserved(STRANGER), None).await;
+    let before = harness.store().routing_call_counts().unwrap().counts.len();
+    let mut names: Vec<String> = (0..200).map(|n| format!("route.invented_{n}")).collect();
+    names.push("x".repeat(20_000));
+    for name in &names {
+        let (_, reply) = stranger.call(name, &json!({})).await;
+        assert_eq!(reply["code"], "unknown_method");
+    }
+    let counts = harness.store().routing_call_counts().unwrap().counts;
+    assert_eq!(counts.len(), before + 1);
+    let row = counts.iter().find(|row| row.method == "unserved").unwrap();
+    assert_eq!(row.calls, names.len() as u64);
+    assert_eq!(row.principal, "reserved:stranger-module");
+}
