@@ -765,6 +765,15 @@ impl ClassContext {
             .then_some(UnusableReason::Paused)
     }
 
+    /// The logins of a route, each with routing's account for it.
+    pub(crate) fn login_accounts<'a>(&'a self, class: &RouteClass<'a>) -> Vec<(&'a str, &'a str)> {
+        class
+            .rows
+            .iter()
+            .map(|row| (row.id.as_str(), self.account_id(row)))
+            .collect()
+    }
+
     pub(super) fn account_id<'a>(
         &'a self,
         row: &'a cortexkit_claustrum_client::ListedCredential,

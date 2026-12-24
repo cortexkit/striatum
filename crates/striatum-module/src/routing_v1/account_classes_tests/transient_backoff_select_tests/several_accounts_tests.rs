@@ -3,6 +3,7 @@
 //! chosen for an account that is then refused stops the work.
 
 mod clock_tests;
+mod paid_key_tests;
 use super::tests::select;
 use super::*;
 use crate::routing_v1::conformance_tests::Route;
