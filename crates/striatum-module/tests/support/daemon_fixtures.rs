@@ -62,29 +62,15 @@ pub async fn serve_routing_fixtures_listing(
 /// Routing has no built-in runners or consumers: without this file it knows
 /// no runner to start a route on, so every executor selection answers
 /// `no_available_model`, and a routing/v1 select for a consumer no module
-/// declares answers `unknown_consumer`. The file is produced the way an
-/// operator produces theirs, by the module's own `config-convert` command on
-/// an empty older document, so it carries the converter's defaults: the
-/// `broca` runner through the vault and the standard consumer names.
-pub fn write_operator_routing_config(routing_bin: &std::path::Path, config_dir: &std::path::Path) {
+/// declares answers `unknown_consumer`. The file
+/// names the `broca` runner through the vault and the standard consumers.
+pub fn write_operator_routing_config(config_dir: &std::path::Path) {
     std::fs::create_dir_all(config_dir).unwrap();
-    let input = config_dir.join("striatum.legacy.json");
-    std::fs::write(&input, r#"{"model_routing": {}}"#).unwrap();
-    let output = config_dir.join("striatum.jsonc");
-    // The converter reads and writes only the two files it is given.
-    let status = std::process::Command::new(routing_bin)
-        .env_clear()
-        .arg("config-convert")
-        .arg(&input)
-        .arg(&output)
-        .status()
-        .expect("run the routing config converter");
-    assert!(status.success(), "config-convert failed: {status}");
-    std::fs::remove_file(&input).unwrap();
-    let written: serde_json::Value =
-        serde_json::from_str(&std::fs::read_to_string(&output).unwrap()).unwrap();
-    assert_eq!(written["runners"][0]["module"], "broca", "{written}");
-    assert!(written["consumers"].get("mason").is_some(), "{written}");
+    std::fs::write(
+        config_dir.join("striatum.jsonc"),
+        include_str!("../../fixtures/standard-settings.json"),
+    )
+    .unwrap();
 }
 
 /// Whether routing's `supervisor.health_probe` answer says both stand-ins

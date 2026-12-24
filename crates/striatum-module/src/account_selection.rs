@@ -242,6 +242,20 @@ mod retry_hints;
 pub(crate) mod shared_answers;
 
 fn store_error(error: RouteStateStoreError) -> OpReply {
+    if let Some(sentence) = crate::storage_answers::passing(&error.0) {
+        return OpReply::typed(
+            "account_selection_unavailable",
+            sentence,
+            json!({
+                "code": "account_selection_unavailable",
+                "retry_after_s": crate::storage_answers::RETRY_AFTER_S,
+                "retry_after_ms": crate::storage_answers::RETRY_AFTER_S * 1000,
+                "cause": crate::storage_answers::CAUSE,
+                "decision_id": null,
+                "exclusions": [],
+            }),
+        );
+    }
     OpReply::typed(
         "account_selection_unavailable",
         format!(

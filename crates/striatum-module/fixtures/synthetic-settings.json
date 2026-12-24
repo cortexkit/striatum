@@ -1,0 +1,125 @@
+{
+  "consumers": {
+    "athena": {},
+    "codemode": {},
+    "core": {},
+    "flow": {},
+    "lab": {},
+    "lab_planner": {
+      "pin": {
+        "model": "anthropic-platform/claude-opus-5-5"
+      }
+    },
+    "mason": {},
+    "mc_dream": {},
+    "mc_dream_classify": {},
+    "mc_dream_compress_cues": {},
+    "mc_dream_curate": {},
+    "mc_dream_docs": {},
+    "mc_dream_map": {},
+    "mc_dream_primers": {},
+    "mc_dream_retrospective": {},
+    "mc_dream_review_user": {},
+    "mc_dream_verify": {},
+    "mc_summary": {},
+    "sidekick": {},
+    "synthesizer": {
+      "pin": {
+        "model": "anthropic-platform/claude-opus-5-5",
+        "variant": "medium"
+      }
+    }
+  },
+  "head_agents": [
+    "alfonso",
+    "head",
+    "opencode",
+    "pi",
+    "claude-code"
+  ],
+  "models": {
+    "anthropic-platform/claude-haiku-5-5": {
+      "not_for": [
+        "mason"
+      ]
+    },
+    "anthropic/claude-opus-5-5": {
+      "not_for": [
+        "athena"
+      ]
+    },
+    "inception/mercury-3": {
+      "elo": 1700,
+      "eq": 1600,
+      "not_for": [
+        "core",
+        "mason"
+      ]
+    },
+    "meta/muse-wonder-full-1.0": {
+      "cost_per_mtok_out": 10
+    },
+    "ollama-cloud/glm-5.2": {
+      "speed_multiplier": 0.5
+    },
+    "openai/gpt-6-luna": {
+      "not_for": [
+        "mason"
+      ]
+    },
+    "openai/gpt-6-sol": {
+      "pin_only": true
+    },
+    "opencode-go/deepseek-v4.1-flash": {
+      "not_for": [
+        "lab"
+      ],
+      "pin_only": false
+    },
+    "xai/grok-4.7": {
+      "subscription": true
+    }
+  },
+  "providers": {
+    "alibaba-token-plan": {
+      "subscription": true,
+      "subscription_multiplier": 10
+    },
+    "anthropic-platform": {
+      "not_for": [
+        "mason",
+        "sidekick"
+      ]
+    },
+    "kimi-for-coding": {
+      "subscription": true
+    },
+    "meta": {
+      "pin_only": true
+    },
+    "ollama-cloud": {
+      "prompt_cache": false,
+      "subscription": true
+    },
+    "opencode-go": {
+      "pin_only": true,
+      "subscription": true
+    },
+    "xai": {
+      "subscription": false,
+      "subscription_multiplier": 5
+    }
+  },
+  "quota_model_pools": [
+    {
+      "model_prefix": "antigravity-gemini-4-argon",
+      "pool": "gemini-argon"
+    }
+  ],
+  "runners": [
+    {
+      "module": "broca",
+      "via_vault": true
+    }
+  ]
+}

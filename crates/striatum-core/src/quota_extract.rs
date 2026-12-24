@@ -245,7 +245,7 @@ pub const ANTIGRAVITY_POOL_BY_MODEL_FAMILY: &[(&str, &str)] =
 /// A pool that meters only some models of a family: every routed model whose
 /// id starts with `model_prefix` draws on `pool` IN ADDITION to its family
 /// pool, so both pools gate it. Which models such a pool meters is operator
-/// config (`quota_model_pools`, written by the config converter); routing core
+/// config (`quota_model_pools`); routing core
 /// names no model.
 ///
 /// Source of the shipped entry: QTA (Insula's owner), confirmed 2026-10-24. A
@@ -653,13 +653,12 @@ fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
 mod tests {
     use super::*;
 
-    /// The model-specific quota pools the config converter writes.
+    /// A model-specific quota pool as settings name one.
     fn model_pools() -> Vec<ModelPool> {
-        let defaults: serde_json::Value = serde_json::from_str(include_str!(
-            "../../striatum-module/data/config_convert_defaults.json"
-        ))
-        .unwrap();
-        serde_json::from_value(defaults["quota_model_pools"].clone()).unwrap()
+        serde_json::from_value(serde_json::json!([
+            {"model_prefix": "antigravity-gemini-4-argon", "pool": "gemini-argon"}
+        ]))
+        .unwrap()
     }
     use crate::quota::{ExtraWindow, Usage};
 

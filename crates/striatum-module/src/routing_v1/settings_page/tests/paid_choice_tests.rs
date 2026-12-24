@@ -32,6 +32,17 @@ const SUBSCRIPTION: Login = Login {
     models: &["gpt-6.2-sol"],
 };
 
+/// The tasks that Agent Coordination registers, with invented texts.
+pub(super) fn declare_tasks() {
+    declare(&[(
+        "prefrontal",
+        json!([
+            {"name": MASON, "iq": 30, "eq": 20, "title": "Delegated work", "description": "Work handed off by a Fonso"},
+            {"name": LOOKUP, "iq": 20, "title": "Lookups", "description": "Short questions about the code"},
+        ]),
+    )]);
+}
+
 /// A computer with only these logins and no settings about them. `free` are
 /// models the runner serves without a login. Returns the person's route and
 /// that of the module that asks for picks.
@@ -131,13 +142,7 @@ pub(super) async fn computer(
         );
         credentials.stamp_trust(Some("example-paid-catalog"));
     }
-    declare(&[(
-        "prefrontal",
-        json!([
-            {"name": MASON, "iq": 30, "eq": 20, "title": "Delegated work", "description": "Work handed off by a Fonso"},
-            {"name": LOOKUP, "iq": 20, "title": "Lookups", "description": "Short questions about the code"},
-        ]),
-    )]);
+    declare_tasks();
     settings(&harness, |config| {
         config["consumers"] = json!({});
         config["providers"] = json!({});

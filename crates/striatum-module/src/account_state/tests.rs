@@ -467,7 +467,7 @@ fn commit_publishes_exactly_once_before_reply_and_never_while_commit_is_held() {
 }
 
 #[test]
-fn commit_failure_keeps_publication_and_reloads_before_next_batch() {
+fn commit_failure_keeps_publication_and_the_state_from_before_the_batch() {
     let (_scratch, store) = fixture("state-commit-failure");
     let owner = install(&store);
     let before = snapshot(&owner);
@@ -491,7 +491,39 @@ fn commit_failure_keeps_publication_and_reloads_before_next_batch() {
         .unwrap(),
         "fresh"
     );
-    assert_eq!(owner.loads.load(Ordering::Relaxed), 2);
+    assert_published_equals_fresh_load(&store, "after the failed commit");
+    assert_eq!(
+        owner.loads.load(Ordering::Relaxed),
+        1,
+        "SQLite reported the rollback, so the state needed no second load"
+    );
+}
+
+/// Without SQLite's report the batch may have been committed, so only the stored
+/// rows can tell what the state must be.
+#[test]
+fn a_failed_batch_without_a_reported_rollback_loads_the_state_again() {
+    let (_scratch, store) = fixture("state-unproven-rollback");
+    let owner = install(&store);
+    let loads = owner.loads.load(Ordering::Relaxed);
+    store
+        .with_writer_mut_for_test(|conn| {
+            conn.rollback_hook(None::<fn()>)?;
+            conn.commit_hook(Some(|| true))
+        })
+        .unwrap();
+    crate::account_writer::execute(&store, AccountCommandKind::Admit, |tx| {
+        tx.salt(1, || "uncommitted".into())
+    })
+    .unwrap_err();
+    store
+        .with_writer_mut_for_test(|conn| conn.commit_hook(None::<fn() -> bool>))
+        .unwrap();
+    crate::account_writer::execute(&store, AccountCommandKind::Admit, |tx| {
+        tx.salt(2, || "fresh".into())
+    })
+    .unwrap();
+    assert_eq!(owner.loads.load(Ordering::Relaxed), loads + 1);
 }
 
 #[test]

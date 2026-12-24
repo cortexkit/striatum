@@ -1177,6 +1177,53 @@ async fn delivered_project_runner_list_with_a_malformed_route_is_refused() {
 }
 
 #[tokio::test]
+async fn project_names_with_a_space_at_either_end_are_refused_by_name() {
+    use super::test_daemon::{self, Advertise, Daemon, ID};
+    use subc_protocol::config::ConfigGetReply;
+
+    for (consumers, path, name) in [
+        (
+            json!({"work":{"service_tiers":{"p/m ":"fast"}}}),
+            "/consumers/work/service_tiers/p~1m ",
+            "p/m ",
+        ),
+        (
+            json!({"work":{"runners":[{"module":"runner-a","routes":["p /m"]}]}}),
+            "/consumers/work/runners/0/routes/0",
+            "p /m",
+        ),
+        (
+            json!({" work":{"service_tier":"fast"}}),
+            "/consumers/ work",
+            " work",
+        ),
+    ] {
+        let reason = format!("{name:?} starts or ends with a space");
+        let layer = json!({"consumers":consumers});
+        let reply = scoped_review(&layer.to_string());
+        assert_eq!(reply.refusals.len(), 1, "{layer}: {:?}", reply.refusals);
+        assert_eq!(reply.refusals[0].paths, [path], "{layer}");
+
+        let dir = ScratchDir::new("project-padded-name");
+        let file = dir.join("striatum.jsonc");
+        let user = json!({"runners":[{"module":"runner-a"}]});
+        let (daemon, _connection) = Daemon::connect(&file, user.clone(), Advertise::Hello).await;
+        let mut view = test_daemon::project_view(&user, ID, &layer);
+        view.generation = 2;
+        view.attempt = Some(4);
+        view.status = ConfigStatus::Pending;
+        daemon.deliver(ID, ConfigGetReply::new(None, Some(view)));
+        assert!(project_view(&file, ID).await.is_none(), "{layer}");
+        let reports = daemon.reports();
+        assert!(
+            reports[0].reasons.iter().any(|text| text.contains(&reason)),
+            "{layer}: {:?}",
+            reports[0].reasons
+        );
+    }
+}
+
+#[tokio::test]
 async fn failed_report_retry_still_fetches_the_change_that_triggered_it() {
     use super::test_daemon::{Advertise, Daemon};
     use crate::tier_settings::Tier;

@@ -224,7 +224,17 @@ fn help_text_describes_every_accepted_flag() {
     for flag in KNOWN_OPTIONS {
         assert!(help.contains(flag), "help must describe {flag}:\n{help}");
     }
-    assert!(help.contains("config-convert"), "{help}");
+}
+
+#[test]
+fn config_convert_is_no_command_any_more() {
+    let error = parse_startup_mode(["config-convert", "in", "out"].map(OsString::from))
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("unknown subcommand \"config-convert\""),
+        "{error}"
+    );
 }
 
 #[test]
@@ -246,7 +256,7 @@ fn config_check_uses_startup_loader_and_refuses_unknown_config() {
 }
 
 #[test]
-fn config_check_refuses_old_shape_and_names_converter() {
+fn config_check_refuses_an_old_key_by_name() {
     let scratch = cortexkit_test_support::ScratchDir::new("routing-config-check-explicit");
     let path = scratch.join("striatum.jsonc");
     crate::test_config::write_raw(
@@ -255,10 +265,7 @@ fn config_check_refuses_old_shape_and_names_converter() {
     )
     .unwrap();
     let error = check_config_at(&path).unwrap_err().to_string();
-    assert!(
-        error.contains("model_routing") && error.contains("ck-striatum config-convert"),
-        "{error}"
-    );
+    assert!(error.contains("unknown field `model_routing`"), "{error}");
 }
 
 #[test]

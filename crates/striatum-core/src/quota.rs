@@ -1122,13 +1122,12 @@ mod tests {
 
     use super::*;
 
-    /// The model-specific quota pools the config converter writes.
+    /// A model-specific quota pool as settings name one.
     fn model_pools() -> Vec<ModelPool> {
-        let defaults: serde_json::Value = serde_json::from_str(include_str!(
-            "../../striatum-module/data/config_convert_defaults.json"
-        ))
-        .unwrap();
-        serde_json::from_value(defaults["quota_model_pools"].clone()).unwrap()
+        serde_json::from_value(serde_json::json!([
+            {"model_prefix": "antigravity-gemini-4-argon", "pool": "gemini-argon"}
+        ]))
+        .unwrap()
     }
     use crate::model_facts::{Confidence, ModelRequirements, ModelScores, ScoreProvenance};
     use crate::model_router::{RouteRuntimeState, SelectModelRouteInput};

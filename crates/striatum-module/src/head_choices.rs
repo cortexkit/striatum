@@ -103,11 +103,13 @@ fn not_ready() -> ErrorBody {
     }
 }
 
-fn store_error(_: impl fmt::Display) -> ErrorBody {
-    ErrorBody::new(
-        "store_error",
-        "Routing couldn't read its stored model facts, so it can't list a head's choices right now. Try again.",
-    )
+fn store_error(error: impl fmt::Display) -> ErrorBody {
+    crate::storage_answers::body(&error.to_string()).unwrap_or_else(|| {
+        ErrorBody::new(
+            "store_error",
+            "Routing couldn't read its stored model facts, so it can't list a head's choices right now. Try again.",
+        )
+    })
 }
 
 fn ready_catalog(

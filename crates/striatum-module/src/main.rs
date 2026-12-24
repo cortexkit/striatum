@@ -33,7 +33,6 @@ mod catalog_targets;
 mod catalog_trust;
 mod clock_watch;
 mod concurrency_caps;
-mod config_convert;
 mod config_overrides;
 mod config_policy;
 mod credential_fences;
@@ -93,6 +92,7 @@ mod slow_route_select_timing_tests;
 mod stage_timing;
 mod startup_settings;
 mod startup_wait;
+mod storage_answers;
 mod subscription_economics;
 mod supply_changed;
 mod task_profile_refresh;
@@ -476,15 +476,20 @@ where
     // HELLO_ACK names the database, so the load cannot start before it. Do not
     // start background tasks or dispatch requests until account state is
     // published; early requests wait, not fail.
-    let load = {
-        let (config_path, quota_cache) = (config_path.clone(), Arc::clone(&quota_cache));
-        shutdown.spawn_load(move || load_saved_state(&descriptor, &config_path, &quota_cache))
+    let load = || {
+        let (descriptor, config_path) = (descriptor.clone(), config_path.clone());
+        let quota_cache = Arc::clone(&quota_cache);
+        let load =
+            shutdown.spawn_load(move || load_saved_state(&descriptor, &config_path, &quota_cache));
+        async {
+            load.await.map_err(|error| {
+                ModuleError::Message(format!("load routing's saved state: {error}"))
+            })?
+        }
     };
-    let Some(loaded) = wait.until(load, None).await? else {
+    let Some(loaded) = wait.until_storage_works(None, load).await? else {
         return Ok(());
     };
-    let loaded = loaded
-        .map_err(|error| ModuleError::Message(format!("load routing's saved state: {error}")))??;
     let store = &*store.insert(loaded);
     let (wake, publisher, bus_slot) = preferences_changed::channel();
     let mut settings = if daemon_has_config_gate {
@@ -510,9 +515,15 @@ where
     // Starting the loops reads the whole stored catalog, which is slow from a
     // cold disk, so frames are answered during this step too.
     logging::startup_phase("background startup entered");
+    let restore = || background::restore(store);
+    let Some(restored) = wait.until_storage_works(settings.as_ref(), restore).await? else {
+        store.stop_recorded_demand_reads();
+        return Ok(());
+    };
     let start = background::start(
         config,
         store,
+        restored,
         &quota_cache,
         &catalog_health,
         wake,

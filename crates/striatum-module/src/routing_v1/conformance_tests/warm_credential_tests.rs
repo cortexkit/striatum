@@ -235,7 +235,7 @@ fn legacy_request(id: &str, runner: &str) -> Value {
 async fn legacy_head_import_inside_keep_free_but_above_allocator_reserve_is_honoured() {
     let (subject, runner) = setup("legacy-head-import").await;
     subject.harness().edit_config(|config| {
-        config["model_routing"]["keep_free_percent"] = json!({fixture::SUBSCRIPTION_PROVIDER:20});
+        config["providers"][fixture::SUBSCRIPTION_PROVIDER]["keep_free_percent"] = json!(20);
     });
     quota_used(&subject, 90.0);
     // A session plugin uses CallerKind::Plugin. The model router's keep-free

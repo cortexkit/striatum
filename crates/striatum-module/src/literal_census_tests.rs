@@ -19,7 +19,7 @@
 //!
 //! Out of scope are test code (files whose names end in `_tests.rs`, modules
 //! and items compiled only under `#[cfg(test)]`, and `#[test]` functions), data
-//! files such as `data/config_convert_defaults.json` (only `.rs` files are
+//! files such as `data/head_agents.json` (only `.rs` files are
 //! read), and the items in [`EXEMPTIONS`].
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -879,7 +879,10 @@ fn a_planted_literal_of_each_class_fails() {
             "striatum-core/src/launch_policy.rs",
             "ollama-cloud".to_string(),
         ),
-        ("striatum-module/src/config_convert.rs", "broca".to_string()),
+        (
+            "striatum-module/src/config_overrides.rs",
+            "broca".to_string(),
+        ),
         (
             "striatum-module/src/quota_consumer.rs",
             id_of_class(&ids, IdClass::VaultProvider),
@@ -978,7 +981,7 @@ fn every_scanned_file_is_read_except_test_modules() {
     }
     for required in [
         "striatum-core/src/launch_policy.rs",
-        "striatum-module/src/config_convert.rs",
+        "striatum-module/src/config_overrides.rs",
         "striatum-module/src/main.rs",
     ] {
         assert!(flagged.contains(required), "the census reads {required}");
@@ -1020,10 +1023,10 @@ fn test_code_exempt_functions_and_data_files_pass() {
         assert!(found.is_empty(), "planting {planted:?}: {found:?}");
     }
 
-    // The converter's data file names ids and is not a Rust source.
-    let defaults = Path::new(env!("CARGO_MANIFEST_DIR")).join("data/config_convert_defaults.json");
-    let text = std::fs::read_to_string(&defaults).expect("converter defaults");
-    assert!(text.contains("ollama-cloud"));
+    // This data file names runner ids and is not a Rust source.
+    let agents = Path::new(env!("CARGO_MANIFEST_DIR")).join("data/head_agents.json");
+    let text = std::fs::read_to_string(&agents).expect("head agent names");
+    assert!(text.contains("opencode"));
     assert!(
         scanned_files()
             .iter()

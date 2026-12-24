@@ -138,7 +138,7 @@ async fn start_real_daemon() -> RealDaemon {
         serde_json::to_vec_pretty(&subc_jsonc).unwrap(),
     )
     .unwrap();
-    write_operator_routing_config(&module_bin, &config_dir);
+    write_operator_routing_config(&config_dir);
     score_models(&config_dir.join("striatum.jsonc"));
 
     let child = subc_core

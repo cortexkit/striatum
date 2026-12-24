@@ -6,7 +6,10 @@ use std::sync::Arc;
 use serde_json::{Map, Value};
 use subc_protocol::config::{ConfigView, Layer};
 
-use crate::{config_overrides::ModelLimits, tier_settings::Consumer};
+use crate::{
+    config_overrides::{settings_shape, ModelLimits},
+    tier_settings::Consumer,
+};
 
 #[derive(Default)]
 pub(crate) struct Overrides {
@@ -145,6 +148,8 @@ impl Overrides {
                 fields.insert(key.into(), value);
             }
             if !fields.is_empty() {
+                refuse_padded_names(name, &fields)
+                    .map_err(|(path, reason)| vec![format!("{path}: {reason}")])?;
                 let policy: Consumer =
                     serde_json::from_value(Value::Object(fields)).map_err(|_| fail())?;
                 policy
@@ -170,15 +175,35 @@ fn pointer_token(key: &str) -> String {
     key.replace('~', "~0").replace('/', "~1")
 }
 
-/// Check the runner lists a workspace or project layer sets with the same
-/// rules as a global runner list, naming the offending list. Enrollment is not
-/// checked here: it belongs to the global settings and is applied per request.
-pub(crate) fn validate_scoped_runner_lists(
+fn refuse_padded_names(name: &str, fields: &Map<String, Value>) -> Result<(), (String, String)> {
+    let pointer = format!("/consumers/{}", pointer_token(name));
+    settings_shape::refuse_padded_name(name, &pointer)?;
+    fields.iter().try_for_each(|(key, value)| {
+        settings_shape::refuse_padded_names(value, &format!("{pointer}/{key}"))
+    })
+}
+
+/// Check the names and the runner lists that a workspace or project layer sets
+/// with the same rules as the global ones, naming the offending place.
+/// Enrollment is not checked here: it belongs to the global settings and is
+/// applied per request.
+pub(crate) fn validate_scoped_consumers(
     effective: &Value,
     sources: &BTreeMap<String, Layer>,
 ) -> Result<(), (String, String)> {
     let consumers = effective.get("consumers").and_then(Value::as_object);
     for (name, entry) in consumers.into_iter().flatten() {
+        let scoped: Map<_, _> = ["runners", "service_tiers"]
+            .into_iter()
+            .filter_map(|key| Some((key.to_owned(), entry.get(key)?.clone())))
+            .filter(|(key, _)| {
+                let pointer = format!("/consumers/{}/{key}", pointer_token(name));
+                scoped_source(sources, &pointer, true)
+            })
+            .collect();
+        if !scoped.is_empty() {
+            refuse_padded_names(name, &scoped)?;
+        }
         let Some(runners) = entry.get("runners") else {
             continue;
         };

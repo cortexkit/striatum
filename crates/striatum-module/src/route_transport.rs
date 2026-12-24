@@ -220,7 +220,11 @@ pub(super) async fn handle_frame(
                 catalog_health,
                 broca_credentials,
                 quota_cache,
-                managed_settings::problem(routing_config_path),
+                managed_settings::problem(routing_config_path)
+                    .map(|problem| problem.while_serving())
+                    .into_iter()
+                    .chain(store.failed_write().map(storage_answers::while_serving))
+                    .collect(),
             )
             .await?;
             Ok(true)
@@ -469,7 +473,7 @@ pub(super) async fn handle_control_request(
     catalog_health: &SharedCatalogHealth,
     broca_credentials: &SharedBrocaCredentials,
     quota_cache: &SharedQuotaCache,
-    settings_problem: Option<managed_settings::Problem>,
+    problems: Vec<String>,
 ) -> Result<(), ModuleError> {
     handle_control_request_with_readiness(
         frame,
@@ -479,7 +483,7 @@ pub(super) async fn handle_control_request(
         broca_credentials,
         quota_cache,
         None,
-        settings_problem,
+        problems,
     )
     .await
 }
@@ -492,8 +496,8 @@ pub(super) async fn handle_control_request_with_readiness(
     broca_credentials: &SharedBrocaCredentials,
     quota_cache: &SharedQuotaCache,
     not_ready: Option<String>,
-    // Why newer settings than the ones in use don't apply.
-    settings_problem: Option<managed_settings::Problem>,
+    // Faults to report in health even while routing can handle requests.
+    problems: Vec<String>,
 ) -> Result<(), ModuleError> {
     let request = match serde_json::from_slice::<ModuleControlRequest>(&frame.body) {
         Ok(request) => request,
@@ -650,6 +654,7 @@ pub(super) async fn handle_control_request_with_readiness(
                 ),
             };
             let serving = not_ready.is_none();
+            let problems = problems.into_iter().map(|problem| (true, Some(problem)));
             for (degrades, detail) in [
                 (
                     true,
@@ -659,12 +664,11 @@ pub(super) async fn handle_control_request_with_readiness(
                 ),
                 (true, trust_detail.map(str::to_owned)),
                 (quota_degraded, quota_detail),
-                (
-                    true,
-                    settings_problem.map(|problem| problem.while_serving()),
-                ),
-                (true, not_ready),
-            ] {
+            ]
+            .into_iter()
+            .chain(problems)
+            .chain([(true, not_ready)])
+            {
                 let Some(detail) = detail else { continue };
                 if degrades {
                     report.status = HealthStatus::Degraded;
@@ -829,8 +833,11 @@ pub(super) async fn send_route_error_body(
     channel: u16,
     epoch: u32,
     corr: u64,
-    error: ErrorBody,
+    mut error: ErrorBody,
 ) -> Result<(), ModuleError> {
+    if error.code == "store_error" {
+        error = crate::storage_answers::body(&error.message).unwrap_or(error);
+    }
     let body = serde_json::to_vec(&error).map_err(ModuleError::Json)?;
     let frame = Frame::build_with_version(
         ver,

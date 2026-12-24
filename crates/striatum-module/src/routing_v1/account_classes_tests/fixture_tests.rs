@@ -3,7 +3,7 @@ use super::*;
 pub(super) fn configure_harness(
     harness: Arc<Harness>,
     provider: &str,
-    converted_legacy: bool,
+    synthetic_settings: bool,
     version: Option<u32>,
 ) -> (Arc<Harness>, BrocaCredentials) {
     let fact = account_fact(provider);
@@ -55,9 +55,9 @@ pub(super) fn configure_harness(
         &[provider],
         true,
     );
-    // A legacy settings document chooses Broca rather than the fixture runner.
-    // Both offer the same test provider so settings conversion doesn't change
-    // which account-policy case the test exercises.
+    // The synthetic settings choose Broca rather than the fixture runner. Both
+    // offer the same test provider, so the settings don't change which
+    // account-policy case the test exercises.
     super::super::conformance_tests::publish_fixture_providers(
         &mut credentials,
         "broca",
@@ -66,10 +66,10 @@ pub(super) fn configure_harness(
     );
     harness.set_credentials(credentials.clone());
     harness.edit_config(|config| {
-        if converted_legacy {
-            *config = crate::test_config::convert_archived(include_str!(
-                "../../../fixtures/synthetic-routing-config.jsonc"
-            ));
+        if synthetic_settings {
+            *config =
+                serde_json::from_str(include_str!("../../../fixtures/synthetic-settings.json"))
+                    .unwrap();
         }
         config["runners"] = json!([{"module":RUNNER,"via_vault":true}]);
         config["consumers"] = json!({
