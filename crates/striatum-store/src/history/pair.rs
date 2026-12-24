@@ -106,6 +106,19 @@ pub(crate) enum Problem {
     },
 }
 
+impl Problem {
+    pub(crate) fn code(&self) -> &'static str {
+        match self {
+            Self::Missing => "missing",
+            Self::NotADatabase => "not_a_database",
+            Self::Damaged(_) => "damaged",
+            Self::Incomplete => "incomplete",
+            Self::OtherStore => "other_store",
+            Self::Older { .. } => "older_than_store",
+        }
+    }
+}
+
 impl std::fmt::Display for Problem {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {

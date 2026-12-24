@@ -84,8 +84,16 @@ fn copy_files(archive: &Path) -> io::Result<Vec<CopyFile>> {
     Ok(files)
 }
 
+/// The archives set aside beside `archive`, oldest first.
+pub(crate) fn copies(archive: &Path) -> io::Result<Vec<PathBuf>> {
+    let mut mains = copy_files(archive)?;
+    mains.retain(|file| file.rest.is_empty());
+    mains.sort_by_key(|file| file.stamp);
+    Ok(mains.into_iter().map(|file| file.path).collect())
+}
+
 /// Whether the running process found damage that the next start must look for.
-fn check_is_due(archive: &Path) -> bool {
+pub(crate) fn check_is_due(archive: &Path) -> bool {
     beside(archive, CHECK_MARK).exists()
 }
 
