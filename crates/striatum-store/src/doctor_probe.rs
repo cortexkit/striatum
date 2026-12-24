@@ -25,6 +25,12 @@ pub fn probe_database(path: &Path, kind: DatabaseKind, full: bool) -> io::Result
     if sidecar_exists(path)? {
         return Ok(DatabaseProbe::InUse);
     }
+    if start_undoes_a_write(path) {
+        return Ok(DatabaseProbe::Offline {
+            newer_version: None,
+            integrity_error: None,
+        });
+    }
 
     let mut newer_version = None;
     let mut integrity_error = None;
@@ -98,12 +104,13 @@ pub fn probe_pair(state: &Path) -> io::Result<PairProbe> {
     if in_use()? {
         return Ok(PairProbe::InUse);
     }
+    if start_undoes_a_write(state) {
+        return Ok(PairProbe::Fits);
+    }
     let path = state.to_string_lossy();
     let probe = match history::inspect_state(&path) {
         Err(_) => PairProbe::StoreRefused,
-        // A start undoes an unfinished creation by writing to the file, so
-        // there is nothing to judge without writing.
-        Ok(_) if history::set_aside::beside(&archive, "-journal").exists() => PairProbe::Fits,
+        Ok(_) if start_undoes_a_write(&archive) => PairProbe::Fits,
         Ok(binding) => {
             let owner = history::History::descriptor(&path, false, "").0.module_id;
             match history::set_aside::look_at(&archive, &owner, binding.as_ref(), false) {
@@ -138,6 +145,13 @@ pub fn history_leftovers(state: &Path) -> io::Result<HistoryLeftovers> {
         set_aside,
         check_due: history::set_aside::check_is_due(&archive),
     })
+}
+
+/// Whether routing died while SQLite was creating the file. The next start undoes
+/// the unfinished part, and until then the half-written file only looks damaged.
+/// Undoing it means writing, so a check has nothing to judge here.
+fn start_undoes_a_write(path: &Path) -> bool {
+    history::set_aside::beside(path, "-journal").exists()
 }
 
 fn sidecar_exists(path: &Path) -> io::Result<bool> {
