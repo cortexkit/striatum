@@ -510,6 +510,18 @@ verified before import (manifest SHA-256
 | --- | --- |
 | `thalamus-routing-runner-serves-v3/all-harnesses.json` | `01801d9f365a0ee029dfc0c69df00fadf7ed3debdfd3f9aa9be06231406adef3` |
 
+## Thalamus HELLO with tool-free Pi tasks
+
+`thalamus-routing-pi-one-off-v1/all-harnesses.json` copies the HELLO runner entry
+of the version before the one above byte for byte: Pi already takes tasks without
+tools, Antigravity doesn't yet. Thalamus supplied it on 24 December 2026; its
+`SHA256SUMS` was verified before import (manifest SHA-256
+`c1799b05c18e2a3792d742a3b053653c63563fb1363dc2ff892874f564460e22`).
+
+| Imported path | SHA-256 |
+| --- | --- |
+| `thalamus-routing-pi-one-off-v1/all-harnesses.json` | `6b800c310338d02b21f047c0b5a5316fe3dc59646709095cff66c00698bc4779` |
+
 ## Thalamus Antigravity weekly pool walls
 
 `thalamus-antigravity-pool-walls-v1/` copies the two supplied Thalamus
