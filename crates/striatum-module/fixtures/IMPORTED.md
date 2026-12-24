@@ -946,3 +946,14 @@ are invented. Every copy matched the set's own `SHA256SUMS`.
 | `insula-saved-reset-v1/usage-get-by-hand.json` | `ad32cae3f72b9102ed5e533f5712bc9732a25dbe6ee13cda8404cf6446dbdbca` |
 | `insula-saved-reset-v1/usage-get-each-its-own.json` | `7319691fd6c540032e58b892f7b11903fba1d9729e35da5db70092f290ebd1c1` |
 | `insula-saved-reset-v1/usage-get-without-member.json` | `66e265328e58f690c5f0f6ad7e2d165fd1d1e69d4fb90bc848586c612a1ea737` |
+
+## Model Catalog: search engines, one of them free
+
+`fusiform-search-rows-1224/searxng-free-search.json` is a copy, byte for byte, of the
+sample that Model Catalog's owner handed over on 24 December 2026, written by the
+real `catalog.get` of the version that first serves a stated price of zero for
+SearXNG. It holds seven requests and their replies.
+
+| Imported path | SHA-256 |
+| --- | --- |
+| `fusiform-search-rows-1224/searxng-free-search.json` | `76654544e2e7e0f26f8e0fe79f09d8750499e36e3eb3ea5c1600c8f661ecfc80` |

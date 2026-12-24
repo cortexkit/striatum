@@ -1,0 +1,282 @@
+{
+ "catalog.get \u2014 curated search engines": {
+  "request": [
+   {
+    "arguments": {
+     "model_id": "search",
+     "provider_id": "exa"
+    },
+    "name": "catalog.get"
+   },
+   {
+    "arguments": {
+     "model_id": "search",
+     "provider_id": "tavily"
+    },
+    "name": "catalog.get"
+   },
+   {
+    "arguments": {
+     "model_id": "web-search",
+     "provider_id": "brave"
+    },
+    "name": "catalog.get"
+   },
+   {
+    "arguments": {
+     "model_id": "search",
+     "provider_id": "deepseek"
+    },
+    "name": "catalog.get"
+   },
+   {
+    "arguments": {
+     "model_id": "search",
+     "provider_id": "kimi-for-coding"
+    },
+    "name": "catalog.get"
+   },
+   {
+    "arguments": {
+     "model_id": "web-search",
+     "provider_id": "ollama-cloud"
+    },
+    "name": "catalog.get"
+   },
+   {
+    "arguments": {
+     "model_id": "search",
+     "provider_id": "searxng"
+    },
+    "name": "catalog.get"
+   }
+  ],
+  "response": [
+   {
+    "catalog_version": 0,
+    "curated": [
+     {
+      "auth_methods": [
+       "apikey"
+      ],
+      "model": "exa/search",
+      "review_by_ms": 1799884800000,
+      "source_ref": "Read 2026-11-15. https://exa.ai/pricing: \"Each endpoint has a base price per request that includes up to 10 results.\" The `/search` (`auto`, `fast`) row states \"$7 / 1k requests\" as its base price and \"$1 / 1k results\" for each result above 10. Results above 10 incur that additional charge, which is not served as a rate. https://docs.exa.ai/reference/search, `type`: \"The search mode to use. Defaults to `auto`, a balanced mode recommended for most applications.\" Text and highlights inside `/search` have no separate published charge. https://exa.ai/docs/search/quickstart sets `type=\"auto\"` and `contents={\"highlights\": True}`; its example response itemises `\"costDollars\": { \"total\": 0.007, \"search\": { \"neural\": 0.007 } }`, the base $0.007. AI page summaries are separately priced, not included in this rate. No increment or minimum is stated, so both are unknown."
+     }
+    ],
+    "models": {
+     "exa/search": {
+      "existence": "present",
+      "model.name": "Exa Search",
+      "model.type": "search",
+      "rate.request.per_request": {
+       "currency": "USD",
+       "exponent": 0,
+       "increment": {
+        "kind": "unknown"
+       },
+       "minimum_quantity": {
+        "kind": "unknown"
+       },
+       "per": 1000,
+       "state": "priced",
+       "unit_provenance": {
+        "kind": "stated"
+       },
+       "units": 7
+      }
+     }
+    },
+    "resolved_at_ms": -1,
+    "source": "models.dev"
+   },
+   {
+    "catalog_version": 0,
+    "curated": [
+     {
+      "auth_methods": [
+       "apikey"
+      ],
+      "model": "tavily/search",
+      "review_by_ms": 1799884800000,
+      "source_ref": "Read 2026-11-15. https://docs.tavily.com/documentation/api-credits: \"Basic Search (`basic`):\" \"Each request costs 1 API credit.\" \"Pay-as-you-go: $0.008 per credit (allows you to be charged per credit once your plan\u2019s credit limit is reached).\" Monthly plans include credits; this is the pay-as-you-go price per credit, yielding $8 per 1,000 basic-depth searches, not a monthly-plan effective price or the advanced-depth price. No increment or minimum is stated, so both are unknown."
+     }
+    ],
+    "models": {
+     "tavily/search": {
+      "existence": "present",
+      "model.name": "Tavily Search",
+      "model.type": "search",
+      "rate.request.per_request": {
+       "currency": "USD",
+       "exponent": 0,
+       "increment": {
+        "kind": "unknown"
+       },
+       "minimum_quantity": {
+        "kind": "unknown"
+       },
+       "per": 1000,
+       "state": "priced",
+       "unit_provenance": {
+        "kind": "stated"
+       },
+       "units": 8
+      }
+     }
+    },
+    "resolved_at_ms": -1,
+    "source": "models.dev"
+   },
+   {
+    "catalog_version": 0,
+    "curated": [
+     {
+      "auth_methods": [
+       "apikey"
+      ],
+      "model": "brave/web-search",
+      "review_by_ms": 1799884800000,
+      "source_ref": "Read 2026-11-15. https://brave.com/search/api, Search plan: \"$5 per 1,000 requests\". https://brave.com/search/api/guides/what-sets-brave-search-api-apart: \"Brave Search API paid plans begin at $3 CPM.\" The rate depends on the plan; the served rate is the Search plan displayed on the pricing page, not the guide's starting price. No increment or minimum is stated, so both are unknown."
+     }
+    ],
+    "models": {
+     "brave/web-search": {
+      "existence": "present",
+      "model.name": "Brave Search API (Web Search)",
+      "model.type": "search",
+      "rate.request.per_request": {
+       "currency": "USD",
+       "exponent": 0,
+       "increment": {
+        "kind": "unknown"
+       },
+       "minimum_quantity": {
+        "kind": "unknown"
+       },
+       "per": 1000,
+       "state": "priced",
+       "unit_provenance": {
+        "kind": "stated"
+       },
+       "units": 5
+      }
+     }
+    },
+    "resolved_at_ms": -1,
+    "source": "models.dev"
+   },
+   {
+    "catalog_version": 0,
+    "curated": [
+     {
+      "auth_methods": [
+       "apikey"
+      ],
+      "model": "deepseek/search",
+      "review_by_ms": 1799884800000,
+      "source_ref": "Read 2026-11-15. https://api-docs.deepseek.com/guides/search: \"Search and Fetch are billed per successful request, not by tokens or by the number of returned results:\" Billing table: \"Search | Per 1,000 successful requests | $0.75\". \"Failed requests, empty search results, and timeouts are not billed.\" \"`count` only controls how many results are returned and does not affect the per-request price.\" The served rate is $0.75 per 1,000 successful Search requests. No increment or minimum is stated, so both are unknown."
+     }
+    ],
+    "models": {
+     "deepseek/search": {
+      "existence": "present",
+      "limit.temperature_max": 2,
+      "limit.temperature_min": 0,
+      "model.lineage": "deepseek",
+      "model.name": "DeepSeek Search",
+      "model.type": "search",
+      "rate.request.per_request": {
+       "currency": "USD",
+       "exponent": 2,
+       "increment": {
+        "kind": "unknown"
+       },
+       "minimum_quantity": {
+        "kind": "unknown"
+       },
+       "per": 1000,
+       "state": "priced",
+       "unit_provenance": {
+        "kind": "stated"
+       },
+       "units": 75
+      }
+     }
+    },
+    "resolved_at_ms": -1,
+    "source": "models.dev"
+   },
+   {
+    "catalog_version": 0,
+    "curated": [
+     {
+      "auth_methods": [
+       "apikey"
+      ],
+      "model": "kimi-for-coding/search",
+      "review_by_ms": 1799884800000,
+      "source_ref": "Read 2026-11-15. https://www.kimi.com/code/docs/kimi-code/membership.html: \"Kimi Code \u662f Kimi \u4f1a\u5458\u6743\u76ca \u4e2d\u9762\u5411\u5f00\u53d1\u8005\u7684\u667a\u80fd\u7f16\u7a0b\u670d\u52a1\uff0c\u968f Kimi \u4f1a\u5458\u8ba2\u9605\u4e00\u540c\u63d0\u4f9b\uff0c\u4e0e Kimi \u4f1a\u5458\u5171\u4eab\u540c\u4e00\u5957\u989d\u5ea6\u3002CLI\u3001VS Code\u3001\u684c\u9762\u7aef\u53ca\u7b2c\u4e09\u65b9\u5de5\u5177\u53d1\u8d77\u7684\u8bf7\u6c42\uff0c\u5747\u8ba1\u5165\u8be5\u989d\u5ea6\u3002\" \"\u6240\u6709\u767b\u5f55\u8bbe\u5907\u548c API Key \u5171\u4eab\u540c\u4e00\u5957\u914d\u989d\uff1b\u8d85\u8fc7 30 \u5929\u672a\u6d3b\u8dc3\u7684\u8bbe\u5907\u4f1a\u81ea\u52a8\u89e3\u7ed1\uff0c\u91cd\u65b0 `/login` \u5373\u53ef\u6062\u590d\u3002\" Kimi Code membership requests share the membership quota. No per-search price is published for this endpoint, so no rate is served. The provider id matches the API-key identity `apikey:kimi-for-coding`."
+     }
+    ],
+    "models": {
+     "kimi-for-coding/search": {
+      "existence": "present",
+      "model.name": "Kimi Code Search",
+      "model.type": "search"
+     }
+    },
+    "resolved_at_ms": -1,
+    "source": "models.dev"
+   },
+   {
+    "catalog_version": 0,
+    "curated": [
+     {
+      "auth_methods": [
+       "apikey"
+      ],
+      "model": "ollama-cloud/web-search",
+      "review_by_ms": 1799884800000,
+      "source_ref": "Read 2026-11-15. https://ollama.com/blog/web-search: \"Web search is included with a free Ollama account, with much higher rate limits available by upgrading your Ollama subscription.\" \"Create an API key from your Ollama account.\" No per-search price is published, so no rate is served; included access is not a zero-dollar rate."
+     }
+    ],
+    "models": {
+     "ollama-cloud/web-search": {
+      "existence": "present",
+      "model.name": "Ollama Web Search",
+      "model.type": "search"
+     }
+    },
+    "resolved_at_ms": -1,
+    "source": "models.dev"
+   },
+   {
+    "catalog_version": 0,
+    "curated": [
+     {
+      "auth_methods": [
+       "apikey"
+      ],
+      "model": "searxng/search",
+      "review_by_ms": 1803254400000,
+      "source_ref": "Read 2026-12-24. https://docs.searxng.org/user/about.html: \"SearXNG is free software; the code is 100% open, and everyone is welcome to make it better.\" \"make SearXNG your default search engine or run it on your own server!\" https://docs.searxng.org/dev/search_api.html: \"Two endpoints, `/` and `/search`, are supported for both GET and POST methods.\" SearXNG is free software running on the person's own server, so nobody charges for a search: the price per request is a stated zero. What the server itself costs the person is not part of it."
+     }
+    ],
+    "models": {
+     "searxng/search": {
+      "existence": "present",
+      "model.name": "SearXNG",
+      "model.type": "search",
+      "rate.request.per_request": {
+       "per": 1,
+       "state": "stated_zero"
+      }
+     }
+    },
+    "resolved_at_ms": -1,
+    "source": "models.dev"
+   }
+  ]
+ }
+}

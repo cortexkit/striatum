@@ -182,6 +182,57 @@ async fn unpriced_is_unknown_not_free_and_allowance_does_not_invent_a_quote() {
 }
 
 #[tokio::test]
+async fn a_search_on_the_persons_own_server_costs_nothing_and_comes_first() {
+    let replies: Value = serde_json::from_str(include_str!(
+        "../../fixtures/fusiform-search-rows-1224/searxng-free-search.json"
+    ))
+    .unwrap();
+    let mut models = serde_json::Map::new();
+    for reply in replies["catalog.get \u{2014} curated search engines"]["response"]
+        .as_array()
+        .unwrap()
+    {
+        models.extend(reply["models"].as_object().unwrap().clone());
+    }
+    let routes: Vec<Value> = models
+        .keys()
+        .map(|key| key.split_once('/').unwrap())
+        .map(|(provider, model)| json!({"provider":provider,"model":model}))
+        .collect();
+    assert_eq!(routes.len(), 7);
+    let mut slots = declarations();
+    slots[0]["role_declarations"]["search-provider/v1"]["routes"] = json!(routes);
+
+    let h = Harness::new("search-own-server");
+    super::consumers::replace_catalog(&slots);
+    let mut catalog = json!({"catalog_version":1,"resolved_at_ms":NOW,"models":models});
+    install(&h, &catalog);
+    let route = h.bind(reserved("plexus"), None).await;
+    let mut params = request();
+    params["requirements"] = json!({});
+    params["eligible_routes"] = json!(routes);
+    let own_server = json!({"provider":"searxng","model":"search"});
+    for allowance_left in [json!([]), json!([own_server])] {
+        params["allowance_left"] = allowance_left;
+        let answer = selected(&route, &params).await;
+        assert_eq!(answer["engine"]["provider"], "searxng", "{answer}");
+        assert_eq!(
+            answer["price"],
+            json!({"basis":"metered","rates":{"request.per_request":{"rate":0.0}}})
+        );
+    }
+
+    // Without its unit the zero says nothing about one search, and the cheapest
+    // priced engine comes first.
+    let rate = &mut catalog["models"]["searxng/search"]["rate.request.per_request"];
+    rate.as_object_mut().unwrap().remove("per").unwrap();
+    install(&h, &catalog);
+    params["allowance_left"] = json!([]);
+    let answer = selected(&route, &params).await;
+    assert_eq!(answer["engine"]["provider"], "deepseek", "{answer}");
+}
+
+#[tokio::test]
 async fn search_policy_and_eligible_subset_are_hard_filters() {
     let h = setup(400);
     let route = h.bind(reserved("plexus"), None).await;
