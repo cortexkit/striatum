@@ -980,14 +980,23 @@ fn verified_present_entry(entry: &serde_json::Value) -> bool {
         && (entry["nonce_verified"] == true || entry["first_party"] == true)
 }
 
+/// Whether the service counts the module as present. That is the shared
+/// library's rule, so ask it. The rows here are JSON, and the rule depends on
+/// nothing but the state, so only the state is read as the library's type.
 pub(super) fn catalog_entry_present(entry: &serde_json::Value) -> bool {
-    // Older daemons only list running modules and omit state. Newer daemons
-    // also list modules that are not running. Starting and restarting modules
-    // are expected back; route.open decides admission. In an accepting drain,
-    // the old process can still admit routes even when ready is false.
-    entry
+    use serde::Deserialize;
+    use subc_client_rs::{CatalogEntry, CatalogState};
+
+    let Ok(state) = entry
         .get("state")
-        .is_none_or(|state| matches!(state.as_str(), Some("running" | "starting" | "restarting")))
+        .map(CatalogState::deserialize)
+        .transpose()
+    else {
+        return false;
+    };
+    let mut module = CatalogEntry::new("", Vec::new(), Vec::new());
+    module.state = state;
+    module.is_present()
 }
 
 pub(crate) fn observe_quota_module(modules: &serde_json::Value, cache: &crate::SharedQuotaCache) {
