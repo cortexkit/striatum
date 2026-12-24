@@ -368,6 +368,36 @@ impl Published<'_> {
         state.running_login(principal, provider, *now_ms, hash)
     }
 
+    /// The login that a fork of this admission follows, before the writer reads
+    /// it again and decides: see [`AccountCommand::fork_parent`]. A closed
+    /// parent isn't in memory and takes the same keyed lookups as there.
+    pub(crate) fn fork_login(
+        &self,
+        store: &SqliteRouteStateStore,
+        principal: &str,
+        admission_id: &str,
+        provider: &str,
+    ) -> RouteStateResult<Option<String>> {
+        if let Self::State { state, .. } = self {
+            let admissions = &state.admissions;
+            let current = admissions.latest_used_reservation(principal, admission_id);
+            let login = admissions
+                .open_admission(principal, admission_id)
+                .and_then(|parent| match current {
+                    Some(moved_to) => admissions.open_admission(principal, &moved_to),
+                    None => Some(parent),
+                });
+            if let Some(open) = login {
+                return Ok(Some(open.row.credential_id.to_string()));
+            }
+        }
+        store.account_read(|tx| {
+            let parent =
+                AccountCommand::new(tx, None).fork_parent(principal, admission_id, provider);
+            Ok(parent?.map(|parent| parent.credential_id))
+        })
+    }
+
     /// The login of the run in progress that was admitted with this decision of
     /// `route.select`. A continuation may have moved the run since.
     pub(crate) fn login_of_live_decision(&self, decision_id: &str) -> Option<String> {

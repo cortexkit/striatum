@@ -117,6 +117,14 @@ pub(super) fn prepare_and_admit(
         }
     };
     parsed.fork_unqualified = unqualified;
+    // The fork runs on its parent's login or not at all, so the level is judged
+    // for that login only. Another one with room must not decide it.
+    let parent_login = match (&parsed.fork_of, parsed.service_tier) {
+        (Some(fork), Some(_)) => crate::account_state::published(ctx.store, ctx.now_ms)
+            .and_then(|state| state.fork_login(ctx.store, principal, &fork.admission_id, &provider))
+            .map_err(store_error)?,
+        _ => None,
+    };
     parsed.service_tier_chosen = prepare_service_tier(
         &mut parsed,
         ctx,
@@ -125,7 +133,9 @@ pub(super) fn prepare_and_admit(
         None,
         &mut BTreeMap::new(),
         false,
-        None,
+        parent_login
+            .as_deref()
+            .map_or(OwnLogin::None, OwnLogin::Only),
     )?;
     parsed.continuation_input = Some(continuation::Inputs::prepare(
         &parsed,

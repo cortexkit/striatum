@@ -297,7 +297,7 @@ pub(crate) fn continue_account_with_call(
                 }))
                 .filter(|until| *until > ctx.now_ms)
                 .min();
-            let chosen = prepare_service_tier(&mut params, ctx, &mut roster, class, held_until, &mut fenced, input.is_some(), None)?;
+            let chosen = prepare_service_tier(&mut params, ctx, &mut roster, class, held_until, &mut fenced, input.is_some(), OwnLogin::None)?;
             if input.is_some() && chosen != params.service_tier {
                 return Err(bound_service_tier_refusal(&params));
             }
