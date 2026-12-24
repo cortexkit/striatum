@@ -661,7 +661,7 @@ pub(super) async fn handle_legacy_request(
             )
         };
         let reply = if envelope.method == account_selection::ACCOUNT_FOR_OP
-            && params["mode"].as_str().is_none_or(|mode| mode == "admit")
+            && routing_v1::budget::asks_before_answering(params)
         {
             use routing_v1::budget::{Budget, Surface};
             match (

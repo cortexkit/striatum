@@ -234,7 +234,7 @@ async fn capture_quota_unknown() -> Vec<u8> {
     let (harness, _) = setup("anthropic", false);
     quota_reading(&harness, "anthropic", NOW - 5 * 86_400_000, 100.0);
     harness.set_quota_cache_for_test(crate::QuotaCache {
-        module_present_in_catalog: Some(true),
+        source: crate::quota_cache::QuotaSource::for_test(Some(true)),
         last_error: Some("poll failed".into()),
         ..Default::default()
     });

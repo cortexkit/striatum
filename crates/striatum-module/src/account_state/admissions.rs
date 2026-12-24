@@ -283,6 +283,18 @@ impl AccountDemand {
         }
     }
 
+    /// When the account was last given work. A time after `now` comes from a
+    /// clock that was ahead and has been corrected since. It would make the
+    /// account look like the one used last until the clock gets there.
+    fn last_committed_at(&self, now: i64) -> Option<i64> {
+        self.buckets
+            .range(..=Self::bucket(now))
+            .rev()
+            .flat_map(|(_, entries)| entries.keys().rev())
+            .map(|(at, _, _)| *at)
+            .find(|at| *at <= now)
+    }
+
     /// Entries committed after `floor`, in order.
     fn after(&self, floor: i64) -> impl Iterator<Item = (&DemandKey, &Demand)> {
         // A bucket ending at or before the floor holds nothing newer.
@@ -1851,6 +1863,30 @@ impl AdmissionState {
             .collect()
     }
 
+    /// The started admission of `run` whose continuation made `reservation`,
+    /// or `None` when that is an admission of its own.
+    pub(crate) fn continued_from(
+        &self,
+        principal: &str,
+        run: &str,
+        reservation: &str,
+    ) -> Option<&str> {
+        self.started_by_run
+            .get(&key(principal, run))?
+            .values()
+            .find(|admission| {
+                self.chains
+                    .get(&key(principal, admission))
+                    .and_then(|chain| chain.runs.get(run))
+                    .is_some_and(|offers| {
+                        offers
+                            .values()
+                            .any(|offer| offer.reservation_id == reservation)
+                    })
+            })
+            .map(String::as_str)
+    }
+
     pub(crate) fn open_admission(
         &self,
         principal: &str,
@@ -1936,6 +1972,17 @@ impl AdmissionState {
                 request_bytes: demand.request_bytes,
             })
             .collect()
+    }
+
+    pub(crate) fn last_committed_at(
+        &self,
+        provider: &str,
+        account_id: &str,
+        now: i64,
+    ) -> Option<i64> {
+        self.demand
+            .get(&(provider.into(), account_id.into()))?
+            .last_committed_at(now)
     }
 
     /// `pin_has_started`: whether an admission on `affinity`'s pin and

@@ -5,10 +5,12 @@ use subc_client_rs::SubcConsumer;
 use subc_transport::{authenticate_server, write_frame};
 use tokio::net::{TcpListener, TcpStream};
 
+mod account_change_tests;
 mod budget_request_vectors_tests;
 mod caller_bearing_tests;
 mod catalog_trust_tests;
 mod charge_basis_tests;
+mod credit_conversation_tests;
 mod owner_reply_fixtures_tests;
 mod pricing_tests;
 mod purchased_credit_tests;

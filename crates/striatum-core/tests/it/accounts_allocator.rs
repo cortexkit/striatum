@@ -1345,14 +1345,14 @@ fn weight_is_the_minimum_window_rate_with_clamp_and_window_horizons() {
     assert_eq!(seven.horizon_hours, 168.0);
     assert!((note.weight.unwrap() - 59.0 / 168.0).abs() < 1e-12);
 
-    // A passed reset spreads the old spendable over one full window.
+    // After its reset a window is empty again, whatever was used before.
     let mut r = reading(40.0, 10.0);
     r.five_hour.as_mut().unwrap().resets_at = ResetTime::At(NOW - MINUTE);
     let decision = decide(&request(), &state(vec![account("acct-a", Some(r))]), NOW);
     let five = &decision.account_note("acct-a").unwrap().window_weights[0];
     assert!(five.reset_passed);
     assert_eq!(five.horizon_hours, 5.0);
-    assert!((five.weight - 59.0 / 5.0).abs() < 1e-12);
+    assert!((five.weight - 99.0 / 5.0).abs() < 1e-12);
 }
 
 #[test]
@@ -1401,9 +1401,14 @@ fn age_bands_full_discounted_and_excluded() {
         note(&at(12 * MINUTE + 30_000)),
         (Some(AgeBand::Discounted), Some(0.625))
     );
+    // Past the last band the reading is no measure, but no limit either: the
+    // account serves when no measured one can.
     let excluded = at(20 * MINUTE);
     assert_eq!(note(&excluded).0, Some(AgeBand::Excluded));
-    assert_eq!(refused(&excluded), RefusalCode::AccountQuotaUnknown);
+    assert_eq!(
+        excluded.admission().unwrap().reason,
+        AdmitReason::ColdUnmeasured
+    );
     // The factor scales the weight.
     let full = at(0).account_note("acct-a").unwrap().weight.unwrap();
     let discounted = at(12 * MINUTE + 30_000)
@@ -1814,9 +1819,12 @@ fn reported_topology_checks_every_period_and_window_kind_wins_over_duration() {
         .as_mut()
         .unwrap()
         .general_windows = Some(vec![]);
+    // A plan that reports no window at all isn't used up.
+    let unmeasured = decide(&req, &st, NOW);
+    assert_eq!(admitted(&unmeasured), "acct-new");
     assert_eq!(
-        refused(&decide(&req, &st, NOW)),
-        RefusalCode::AccountQuotaUnknown
+        unmeasured.admission().unwrap().reason,
+        AdmitReason::ColdUnmeasured
     );
 }
 

@@ -536,6 +536,28 @@ impl AccountCommand<'_> {
         })
     }
 
+    /// The admission that the newest live run of a conversation on `account`
+    /// was admitted with. A run that an earlier `continue` moved has a
+    /// reservation there; its own admission is the one it started with.
+    pub(crate) fn live_run_on_pin(
+        &self,
+        principal: &str,
+        conversation: &str,
+        provider: &str,
+        account: &str,
+    ) -> Option<String> {
+        let state = self.state.as_deref()?;
+        let (admission, run) =
+            state
+                .inflight
+                .live_run(provider, account, principal, conversation, self.now_ms)?;
+        Some(
+            run.and_then(|run| state.admissions.continued_from(principal, run, admission))
+                .unwrap_or(admission)
+                .to_owned(),
+        )
+    }
+
     /// The ledger and the waiters of the working state, for the concurrency
     /// check. `None` when this view has no working state (a private copy
     /// built for a preview or a test), which keeps neither.
@@ -814,6 +836,43 @@ impl AccountCommand<'_> {
             Some(state) => Ok(state.demand(provider, account_id, committed_after)),
             None => self.sql.demand(provider, account_id, committed_after),
         }
+    }
+
+    /// Two numbers from the indexes, however long the account's history is.
+    pub(crate) fn account_runs(
+        &self,
+        provider: &str,
+        account: &str,
+    ) -> RouteStateResult<striatum_core::accounts::AccountRuns> {
+        self.visit_account(provider, account);
+        if let Some(state) = self.state.as_deref() {
+            return Ok(striatum_core::accounts::AccountRuns {
+                in_progress: state.inflight.count(
+                    provider,
+                    account,
+                    InflightScope::Account,
+                    self.now_ms,
+                ),
+                last_admitted_ms: state.admissions.last_committed_at(
+                    provider,
+                    account,
+                    self.now_ms,
+                ),
+            });
+        }
+        // A private copy for a preview or a test has no ledger.
+        let rows = self.sql.demand(provider, account, None)?;
+        Ok(striatum_core::accounts::AccountRuns {
+            in_progress: rows
+                .iter()
+                .filter(|row| matches!(row.state.as_str(), "reserved" | "started"))
+                .count(),
+            last_admitted_ms: rows
+                .iter()
+                .map(|row| row.committed_at)
+                .filter(|at| *at <= self.now_ms)
+                .max(),
+        })
     }
 
     /// A continuation's stored request and answer. The state holds no
