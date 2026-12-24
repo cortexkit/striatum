@@ -1193,7 +1193,7 @@ pub(super) fn prepare_and_admit(
             None,
             &mut route_fenced,
             false,
-            running.as_deref(),
+            running.as_deref().map_or(OwnLogin::None, OwnLogin::Running),
         ) {
             Ok(tier) => tier,
             Err(reply) => return Err(reply),

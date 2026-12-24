@@ -6,7 +6,12 @@ use crate::routing_v1::conformance_tests::Route;
 /// How much of the week two sign-ins on the same plan have used, and whether
 /// they hold credits.
 async fn fixture(accounts: [(f64, bool); 2]) -> Arc<Harness> {
-    let (harness, mut credentials) = setup(&["pro_200", "pro_200"], true, true);
+    fixture_on("pro_200", accounts).await
+}
+
+/// Like [`fixture`], but the first sign-in is on the plan `first_plan`.
+async fn fixture_on(first_plan: &str, accounts: [(f64, bool); 2]) -> Arc<Harness> {
+    let (harness, mut credentials) = setup(&[first_plan, "pro_200"], true, true);
     let listing = ScopedCredentialListing {
         view: "tier-accounts-with-usage".into(),
         credentials: credentials
@@ -191,4 +196,147 @@ async fn a_conversation_at_a_level_stays_on_its_credit_account() {
         publish([(100.0, true), (100.0, true)]);
         assert_eq!(serve(&owner, &runner, "next-run", true).await, own);
     }
+}
+
+/// A selection doesn't end the run that is in progress, so it doesn't cost the
+/// conversation its cache either.
+#[tokio::test]
+async fn a_selection_during_a_run_stays_on_its_login() {
+    let _clock = crate::InjectedClock::set(NOW);
+    let harness = fixture([(100.0, true), (100.0, false)]).await;
+    let owner = harness.bind(reserved("tier-owner"), None).await;
+    let runner = harness.bind(reserved(RUNNER), None).await;
+    let runs = ["first", "second", "third"];
+    for id in runs {
+        assert_eq!(serve(&owner, &runner, id, true).await, "oauth:0", "{id}");
+        report(&runner, "admission_started", id).await;
+        publish([(100.0, true), (10.0, false)]);
+    }
+    for id in runs {
+        report(&runner, "run_finished", id).await;
+    }
+    assert_eq!(serve(&owner, &runner, "next", true).await, "oauth:1");
+}
+
+/// Start a conversation on the first sign-in, which only has credit left, and
+/// let the other one have room afterwards.
+async fn parent_on_credit(first_plan: &str, credit_after: bool) -> (Arc<Harness>, Route) {
+    let harness = fixture_on(first_plan, [(100.0, true), (100.0, false)]).await;
+    let runner = harness.bind(reserved(RUNNER), None).await;
+    let parent = account_request("parent", Some("standard"));
+    let (ty, parent) = runner.call("route.account_for", &parent).await;
+    assert_eq!(ty, FrameType::Response, "{parent}");
+    assert_eq!(parent["result"]["account"]["credential_id"], "oauth:0");
+    report(&runner, "admission_started", "parent").await;
+    publish([(100.0, credit_after), (10.0, false)]);
+    (harness, runner)
+}
+
+async fn fork(runner: &Route, tier: Option<&str>) -> (FrameType, Value) {
+    let mut request = account_request("fork", tier);
+    request["fork_of"] = json!({"admission_id":"parent"});
+    request["head_turn"] = json!(true);
+    runner.call("route.account_for", &request).await
+}
+
+/// A fork reuses its parent's cache, so another account with room is no
+/// alternative. It gets the fastest level that the parent's login can serve.
+#[tokio::test]
+async fn a_fork_at_a_level_runs_on_its_parents_login() {
+    let _clock = crate::InjectedClock::set(NOW);
+    for (first_plan, credit, level) in [
+        ("pro_200", true, "fast"),
+        // This plan has no known price for the level.
+        ("unknown", true, "standard"),
+        // As without a level: the provider decides whether the login serves.
+        ("pro_200", false, "standard"),
+    ] {
+        for finished in [false, true] {
+            let (_harness, runner) = parent_on_credit(first_plan, credit).await;
+            if finished {
+                report(&runner, "run_finished", "parent").await;
+            }
+            let case = format!("{first_plan} {credit} {finished}");
+            let (ty, answer) = fork(&runner, Some("fast")).await;
+            assert_eq!(ty, FrameType::Response, "{case}: {answer}");
+            let served = &answer["result"];
+            assert_eq!(served["account"]["credential_id"], "oauth:0", "{case}");
+            assert_eq!(served["service_tier_chosen"], level, "{case}: {served}");
+        }
+    }
+}
+
+/// When the provider refused the parent's account, the fork waits for it.
+#[tokio::test]
+async fn a_fork_at_a_level_waits_for_its_parents_blocked_account() {
+    let _clock = crate::InjectedClock::set(NOW);
+    for tier in [None, Some("fast")] {
+        let (_harness, runner) = parent_on_credit("pro_200", false).await;
+        let limit = json!({"kind":"account_limit_exhausted","event_id":"limit",
+            "admission_id":"parent","limit_window":"seven_day",
+            "resets_at_ms":NOW + 86_400_000,"resets_at_source":"header"});
+        let (ty, answer) = runner.call("route.account_observe", &limit).await;
+        assert_eq!(ty, FrameType::Response, "{answer}");
+        let (ty, held) = fork(&runner, tier).await;
+        assert_eq!(ty, FrameType::Error, "{tier:?}: {held}");
+        assert_eq!(held["code"], "account_hold", "{tier:?}: {held}");
+        assert_eq!(
+            held["detail"]["reason"], "fork_parent_account_unavailable",
+            "{tier:?}"
+        );
+    }
+}
+
+/// A continuation moved the run to another login. That one counts from then on,
+/// not the one that the run was selected with, although it has room again.
+#[tokio::test]
+async fn a_moved_run_is_followed_to_its_new_login() {
+    let clock = crate::InjectedClock::set(NOW);
+    let harness = fixture([(10.0, false), (50.0, false)]).await;
+    let owner = harness.bind(reserved("tier-owner"), None).await;
+    let runner = harness.bind(reserved(RUNNER), None).await;
+    let mut select = select_sol("fast");
+    select["affinity"] = json!("chat");
+    let (ty, selected) = owner.call("route.select", &select).await;
+    assert_eq!(ty, FrameType::Response, "{selected}");
+    let decision = &selected["result"]["decision_id"];
+    let mut first = account_request("first", None);
+    first["conversation_key"] = json!("chat");
+    first["decision_id"] = decision.clone();
+    let (ty, served) = runner.call("route.account_for", &first).await;
+    assert_eq!(ty, FrameType::Response, "{served}");
+    assert_eq!(served["result"]["account"]["credential_id"], "oauth:0");
+    report(&runner, "admission_started", "first").await;
+    let (ty, offer) = runner
+        .call(
+            "route.account_for",
+            &json!({"mode":"continue","run_id":"first","admission_id":"first",
+                "conversation_key":"chat","previous_decision_id":decision,"selection_id":"move",
+                "exhausted":{"credential_id":"oauth:0","account":"account-0",
+                    "limit_window":"five_hour","observed_at_ms":NOW,"resets_at_ms":NOW + 60_000}}),
+        )
+        .await;
+    assert_eq!(ty, FrameType::Response, "{offer}");
+    assert_eq!(offer["result"]["credential_id"], "oauth:1", "{offer}");
+    let moved = json!({"kind":"admission_started","event_id":"moved","admission_id":"first",
+        "run_id":"first","served_account_id":"account-1","credential_id":"oauth:1"});
+    let (ty, answer) = runner.call("route.account_observe", &moved).await;
+    assert_eq!(ty, FrameType::Response, "{answer}");
+    drop(clock);
+    let _after_the_reset = crate::InjectedClock::set(NOW + 61_000);
+    publish([(10.0, false), (100.0, true)]);
+
+    let mut request = account_request("fork", Some("fast"));
+    request["fork_of"] = json!({"admission_id":"first"});
+    request["head_turn"] = json!(true);
+    let (ty, forked) = runner.call("route.account_for", &request).await;
+    assert_eq!(ty, FrameType::Response, "{forked}");
+    assert_eq!(forked["result"]["account"]["credential_id"], "oauth:1");
+    assert_eq!(forked["result"]["service_tier_chosen"], "fast", "{forked}");
+    assert_eq!(serve(&owner, &runner, "second", true).await, "oauth:1");
+    for id in ["first", "second"] {
+        report(&runner, "admission_started", id).await;
+        report(&runner, "run_finished", id).await;
+    }
+    assert_eq!(serve(&owner, &runner, "next", true).await, "oauth:0");
 }

@@ -15,7 +15,7 @@
 //! route and runner of the answer, and nothing selects a second time.
 
 use crate::account_selection::admission::preflight_model_for_class_with_reset;
-use crate::account_selection::class_context::AccountBlock;
+use crate::account_selection::class_context::{AccountBlock, OwnLogin};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::time::Duration;
 
@@ -344,7 +344,7 @@ pub(super) async fn evaluate_with_inputs(
         deps,
         profile_lookup,
         None,
-        None,
+        OwnLogin::None,
         &mut TierTrace::default(),
         &preview_layers,
         panel_seat,
@@ -496,7 +496,7 @@ async fn select_with_tier_fallback(
             deps,
             profile_lookup,
             None,
-            None,
+            OwnLogin::None,
             &mut trace,
             settings_layers,
             panel_seat,
@@ -530,6 +530,14 @@ async fn select_with_tier_fallback(
                     .decision_provider_identity(&previous.decision_id)
                     .map_err(store_refusal)?
                     .and_then(|identity| identity.credential_id);
+                let running = crate::account_state::published(deps.store, inputs.now as i64)
+                    .map_err(store_refusal)?
+                    .login_of_live_decision(&previous.decision_id);
+                let own_login = match (&running, &credential) {
+                    (Some(login), _) => OwnLogin::Only(login),
+                    (None, Some(login)) => OwnLogin::LastRun(login),
+                    (None, None) => OwnLogin::None,
+                };
                 trace.affinity = true;
                 match select_at_tier(
                     params,
@@ -537,7 +545,7 @@ async fn select_with_tier_fallback(
                     deps,
                     profile_lookup,
                     Some(tier),
-                    credential.as_deref(),
+                    own_login,
                     &mut trace,
                     settings_layers,
                     panel_seat,
@@ -562,7 +570,7 @@ async fn select_with_tier_fallback(
             deps,
             profile_lookup,
             Some(tier),
-            None,
+            OwnLogin::None,
             &mut trace,
             settings_layers,
             panel_seat,
@@ -603,7 +611,7 @@ async fn select_with_tier_fallback(
             deps,
             profile_lookup,
             Some(requested.min(ServiceTier::Standard)),
-            None,
+            OwnLogin::None,
             &mut trace,
             settings_layers,
             panel_seat,
@@ -1439,7 +1447,7 @@ async fn select_at_tier(
     deps: &Deps<'_>,
     profile_lookup: &ProfileLookup,
     service_tier: Option<cortexkit_role_routing::service_tier::ServiceTier>,
-    sticky_credential: Option<&str>,
+    own_login: OwnLogin<'_>,
     tier_trace: &mut TierTrace,
     tier_settings: &crate::tier_settings::Layers,
     panel_seat: bool,
@@ -1466,7 +1474,7 @@ async fn select_at_tier(
             deps,
             profile_lookup,
             service_tier,
-            sticky_credential,
+            own_login,
             tier_trace,
             tier_settings,
             panel_seat,
@@ -1520,7 +1528,7 @@ async fn select_at_tier_attempt(
     deps: &Deps<'_>,
     profile_lookup: &ProfileLookup,
     service_tier: Option<cortexkit_role_routing::service_tier::ServiceTier>,
-    sticky_credential: Option<&str>,
+    own_login: OwnLogin<'_>,
     tier_trace: &mut TierTrace,
     tier_settings: &crate::tier_settings::Layers,
     panel_seat: bool,
@@ -1554,7 +1562,7 @@ async fn select_at_tier_attempt(
             caller,
             deps,
             service_tier,
-            sticky_credential,
+            own_login,
             tier_trace,
             tier_settings,
             evaluation,

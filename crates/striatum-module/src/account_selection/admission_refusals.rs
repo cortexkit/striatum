@@ -177,9 +177,8 @@ pub(super) fn prepare_service_tier(
     held_until: Option<i64>,
     route_fenced: &mut BTreeMap<String, i64>,
     continuing: bool,
-    running: Option<&str>,
+    own_login: OwnLogin<'_>,
 ) -> Result<Option<cortexkit_role_routing::service_tier::ServiceTier>, OpReply> {
-    use super::class_context::OwnLogin;
     use cortexkit_role_routing::service_tier::{fallback, ServiceTier};
     let bound = parsed
         .model_decision_id
@@ -270,7 +269,7 @@ pub(super) fn prepare_service_tier(
             &runners,
             &registry,
             class == striatum_core::accounts::AllowedAccountClass::PricedPerTokenOnly,
-            running.map_or(OwnLogin::None, OwnLogin::Running),
+            own_login,
             false,
         );
         let allowed =

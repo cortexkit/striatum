@@ -2,7 +2,6 @@
 //! before a pin or a demand is looked at.
 
 use super::*;
-use crate::account_selection::class_context::OwnLogin;
 use cortexkit_role_routing::service_tier::ServiceTier;
 
 pub(super) struct Attempt {
@@ -202,7 +201,7 @@ pub(super) fn prepare(
     caller: &Caller,
     deps: &Deps<'_>,
     service_tier: Option<ServiceTier>,
-    sticky_credential: Option<&str>,
+    own_login: OwnLogin<'_>,
     tier_trace: &mut TierTrace,
     tier_settings: &crate::tier_settings::Layers,
     evaluation: Option<&Evaluation<'_>>,
@@ -280,7 +279,7 @@ pub(super) fn prepare(
             runners,
             registry,
             priced_per_token,
-            sticky_credential.map_or(OwnLogin::None, OwnLogin::LastRun),
+            own_login,
             inputs.judges_used_up,
         );
     }

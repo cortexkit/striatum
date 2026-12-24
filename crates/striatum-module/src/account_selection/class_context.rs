@@ -18,6 +18,8 @@ pub(crate) enum OwnLogin<'a> {
     /// A run in progress uses this login. It stays among the others, also when
     /// it draws credit, so that the allocator can keep the run there.
     Running(&'a str),
+    /// This login or none, whatever it costs and whoever else has room.
+    Only(&'a str),
 }
 
 #[derive(Clone, Default)]
@@ -1124,8 +1126,11 @@ impl ClassContext {
                         continue;
                     }
                     let on_credits = self.admitted_on_credits(row, fact, true);
-                    let only_own =
-                        !own_on_credits && matches!(own, OwnLogin::LastRun(own) if own != row.id);
+                    let only_own = match own {
+                        OwnLogin::Only(own) => own != row.id,
+                        OwnLogin::LastRun(own) => !own_on_credits && own != row.id,
+                        OwnLogin::Running(_) | OwnLogin::None => false,
+                    };
                     if only_own || !(keep_used_up || on_credits.is_some()) {
                         rejections.push(reject("account", Some(row)));
                         continue;
