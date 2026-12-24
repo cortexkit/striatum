@@ -413,6 +413,7 @@ where
             "[striatum] settings source: file (daemon did not advertise config.gate)".into(),
         );
         check_config_at(config_path)?;
+        settings_page::hold_nothing(config_path);
         logging::startup_phase("file settings loaded");
     }
 
