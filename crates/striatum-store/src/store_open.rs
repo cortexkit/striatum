@@ -801,8 +801,19 @@ pub(super) mod tests {
         let migrated = SqliteRouteStateStore::open(&descriptor).unwrap();
         for (route_key, _, expected) in fixtures {
             assert_eq!(
-                migrated.get_model_family(route_key).unwrap(),
-                Some((Some(expected), FamilySource::Curated))
+                migrated
+                    .store
+                    .with_conn(|connection: &Connection| connection.query_row(
+                        "SELECT family, family_source FROM model_facts WHERE route_key = ?1",
+                        [route_key],
+                        |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+                    ))
+                    .map(|(family, source)| (
+                        GrandFamily::from_wire(&family),
+                        FamilySource::from_wire(&source)
+                    ))
+                    .unwrap(),
+                (Some(expected), Some(FamilySource::Curated))
             );
         }
         drop(migrated);

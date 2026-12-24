@@ -1,5 +1,4 @@
 use super::*;
-use crate::account_writer as writer;
 use striatum_core::route_state_store::{DecisionOutcomeUpdate, RouteOutcome};
 use striatum_core::RouteStateStore;
 use striatum_store::V1Recorded;
@@ -59,8 +58,6 @@ impl World {
         self.adapter("history/terminal model failure", |store| {
             store.set_decision_outcome(&original, &update)
         });
-        self.adapter("history/operator failure clear", |store| {
-            writer::clear_failure_backoff(store, &route)
-        });
+        self.complete_a_later_run(&route).await;
     }
 }

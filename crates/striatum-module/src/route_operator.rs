@@ -3,14 +3,6 @@
 
 use super::*;
 
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct CooldownStatusParams {
-    pub(super) route_key: String,
-    pub(super) capacity_key: String,
-    pub(super) now: i64,
-}
-
 #[derive(Debug, Default, Deserialize)]
 struct RouteExplainParams {
     #[serde(
@@ -24,35 +16,6 @@ struct RouteExplainParams {
     pub(super) send_id: Option<String>,
 }
 
-#[derive(Debug, Default, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct RouteDecisionsListParams {
-    #[serde(default, rename = "sendID", alias = "sendId", alias = "send_id")]
-    pub(super) send_id: Option<String>,
-    #[serde(default, alias = "target_agent")]
-    pub(super) target_agent: Option<String>,
-    #[serde(default, alias = "route_key")]
-    pub(super) route_key: Option<String>,
-    #[serde(default, alias = "since_ms")]
-    since_ms: Option<i64>,
-    #[serde(default, alias = "until_ms")]
-    pub(super) until_ms: Option<i64>,
-    #[serde(default)]
-    pub(super) limit: Option<usize>,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct ClearFailureBackoffParams {
-    pub(super) route_key: String,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct ClearCooldownParams {
-    pub(super) route_key: String,
-}
-
 /// Decode persisted evidence without supplying a current-day fallback. If a legacy
 /// row contains malformed JSON, return its exact text rather than inventing a value.
 fn recorded_json(raw: &str) -> serde_json::Value {
@@ -63,106 +26,10 @@ fn recorded_optional_json(raw: Option<&str>) -> serde_json::Value {
     raw.map(recorded_json).unwrap_or(serde_json::Value::Null)
 }
 
-pub(super) async fn handle_cooldown_status(
-    frame: Frame,
-    writer: &mpsc::Sender<Frame>,
-    store: &SharedStore,
-) -> Result<(), ModuleError> {
-    let (ver, channel, epoch, corr) = (
-        frame.header.ver,
-        frame.header.channel,
-        frame.header.epoch,
-        frame.header.corr,
-    );
-    let params: CooldownStatusParams =
-        match serde_json::from_slice::<MethodParamsBody<_>>(&frame.body) {
-            Ok(body) => body.params,
-            Err(error) => {
-                return send_route_error(
-                    writer,
-                    ver,
-                    channel,
-                    epoch,
-                    corr,
-                    "invalid_request",
-                    &format!("cooldown_status params not decodable: {error}"),
-                )
-                .await;
-            }
-        };
-    // The provider row and the route-state snapshot both come from one
-    // published account state, which holds every route and provider row.
-    let blocks = match account_state::published(store, crate::account_selection::now_ms()) {
-        Ok(blocks) => blocks,
-        Err(error) => {
-            return send_route_error(
-                writer,
-                ver,
-                channel,
-                epoch,
-                corr,
-                "store_error",
-                &format!("cooldown_status: {error}"),
-            )
-            .await;
-        }
-    };
-    let provider_state = if let Some(provider_key) =
-        derive_provider_key(&params.route_key).or_else(|| derive_provider_key(&params.capacity_key))
-    {
-        match blocks.provider_cooldown(provider_key) {
-            Ok(state) => state,
-            Err(error) => {
-                return send_route_error(
-                    writer,
-                    ver,
-                    channel,
-                    epoch,
-                    corr,
-                    "store_error",
-                    &format!("cooldown_status provider lookup: {error}"),
-                )
-                .await;
-            }
-        }
-    } else {
-        None
-    };
-    let snapshot = match blocks.route_state_snapshot(params.now as f64) {
-        Ok(snapshot) => snapshot,
-        Err(error) => {
-            return send_route_error(
-                writer,
-                ver,
-                channel,
-                epoch,
-                corr,
-                "store_error",
-                &format!("cooldown_status: {error}"),
-            )
-            .await;
-        }
-    };
-    let cooled = striatum_core::route_state_store::route_cooled(
-        provider_state.as_ref(),
-        &snapshot,
-        &params.route_key,
-        &params.capacity_key,
-        params.now as f64,
-    );
-    let body =
-        serde_json::to_vec(&json!({"result": {"cooled": cooled}})).map_err(ModuleError::Json)?;
-    let response = Frame::build_with_version(
-        ver,
-        FrameType::Response,
-        Flags::new(false, Priority::Interactive, false),
-        channel,
-        epoch,
-        corr,
-        body,
-    )
-    .map_err(|error| ModuleError::Message(error.to_string()))?;
-    send(writer, response).await
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ClearCooldownParams {
+    pub(super) route_key: String,
 }
 
 pub(super) async fn handle_route_explain(
@@ -312,291 +179,6 @@ pub(super) async fn handle_route_explain(
     send(writer, response).await
 }
 
-pub(super) async fn handle_route_decisions_list(
-    frame: Frame,
-    writer: &mpsc::Sender<Frame>,
-    store: &SharedStore,
-) -> Result<(), ModuleError> {
-    let (ver, channel, epoch, corr) = (
-        frame.header.ver,
-        frame.header.channel,
-        frame.header.epoch,
-        frame.header.corr,
-    );
-    let params: RouteDecisionsListParams =
-        match serde_json::from_slice::<MethodParamsBody<_>>(&frame.body) {
-            Ok(body) => body.params,
-            Err(error) => {
-                return send_route_error(
-                    writer,
-                    ver,
-                    channel,
-                    epoch,
-                    corr,
-                    "invalid_request",
-                    &format!("route.decisions_list params not decodable: {error}"),
-                )
-                .await;
-            }
-        };
-    let limit = params.limit.unwrap_or(20);
-    if !(1..=100).contains(&limit) {
-        return send_route_error(
-            writer,
-            ver,
-            channel,
-            epoch,
-            corr,
-            "invalid_request",
-            "route.decisions_list limit must be between 1 and 100",
-        )
-        .await;
-    }
-    if params
-        .since_ms
-        .zip(params.until_ms)
-        .is_some_and(|(since_ms, until_ms)| since_ms > until_ms)
-    {
-        return send_route_error(
-            writer,
-            ver,
-            channel,
-            epoch,
-            corr,
-            "invalid_request",
-            "route.decisions_list sinceMs must not be after untilMs",
-        )
-        .await;
-    }
-    let decisions = match store.list_decisions(&DecisionListFilter {
-        send_id: params.send_id.filter(|value| !value.trim().is_empty()),
-        target_agent: params.target_agent.filter(|value| !value.trim().is_empty()),
-        route_key: params.route_key.filter(|value| !value.trim().is_empty()),
-        since_ms: params.since_ms,
-        until_ms: params.until_ms,
-        limit,
-    }) {
-        Ok(decisions) => decisions,
-        Err(error) => {
-            return send_route_error(
-                writer,
-                ver,
-                channel,
-                epoch,
-                corr,
-                "store_error",
-                &format!("route.decisions_list: {error}"),
-            )
-            .await;
-        }
-    };
-    let rows: Vec<serde_json::Value> = decisions
-        .into_iter()
-        .map(|decision| {
-            json!({
-                "decisionID": decision.id,
-                "createdAtMs": decision.created_at,
-                "selectedRouteKey": decision.selected_route_key,
-                "decisionKind": decision.decision_kind,
-                "topRejectionReason": decision.top_rejection_reason,
-                "topRejectionCount": decision.top_rejection_count,
-            })
-        })
-        .collect();
-    let body = serde_json::to_vec(&json!({ "result": { "decisions": rows } }))
-        .map_err(ModuleError::Json)?;
-    let response = Frame::build_with_version(
-        ver,
-        FrameType::Response,
-        Flags::new(false, Priority::Interactive, false),
-        channel,
-        epoch,
-        corr,
-        body,
-    )
-    .map_err(|error| ModuleError::Message(error.to_string()))?;
-    send(writer, response).await
-}
-
-pub(super) async fn handle_clear_failure_backoff(
-    frame: Frame,
-    writer: &mpsc::Sender<Frame>,
-    store: &SharedStore,
-) -> Result<(), ModuleError> {
-    let (ver, channel, epoch, corr) = (
-        frame.header.ver,
-        frame.header.channel,
-        frame.header.epoch,
-        frame.header.corr,
-    );
-    let params: ClearFailureBackoffParams =
-        match serde_json::from_slice::<MethodParamsBody<_>>(&frame.body) {
-            Ok(body) => body.params,
-            Err(error) => {
-                return send_route_error(
-                    writer,
-                    ver,
-                    channel,
-                    epoch,
-                    corr,
-                    "invalid_request",
-                    &format!("route.clear_failure_backoff params not decodable: {error}"),
-                )
-                .await;
-            }
-        };
-    if params.route_key.trim().is_empty() {
-        return send_route_error(
-            writer,
-            ver,
-            channel,
-            epoch,
-            corr,
-            "invalid_request",
-            "route.clear_failure_backoff routeKey must not be empty",
-        )
-        .await;
-    }
-    let prior = match crate::account_writer::clear_failure_backoff(store, &params.route_key) {
-        Ok(prior) => prior,
-        Err(error) => {
-            return send_route_error(
-                writer,
-                ver,
-                channel,
-                epoch,
-                corr,
-                "store_error",
-                &format!("route.clear_failure_backoff: {error}"),
-            )
-            .await;
-        }
-    };
-    let prior = prior.map(|state| {
-        json!({
-            "consecutiveTerminalFailures": state.consecutive_terminal_failures,
-            "failureBackoffUntil": state.failure_backoff_until,
-            "failureBackoffReason": state.failure_backoff_reason,
-        })
-    });
-    let body =
-        serde_json::to_vec(&json!({ "result": { "prior": prior } })).map_err(ModuleError::Json)?;
-    let response = Frame::build_with_version(
-        ver,
-        FrameType::Response,
-        Flags::new(false, Priority::Interactive, false),
-        channel,
-        epoch,
-        corr,
-        body,
-    )
-    .map_err(|error| ModuleError::Message(error.to_string()))?;
-    send(writer, response).await
-}
-
-pub(super) async fn handle_clear_cooldown(
-    frame: Frame,
-    writer: &mpsc::Sender<Frame>,
-    store: &SharedStore,
-) -> Result<(), ModuleError> {
-    let (ver, channel, epoch, corr) = (
-        frame.header.ver,
-        frame.header.channel,
-        frame.header.epoch,
-        frame.header.corr,
-    );
-    let params: ClearCooldownParams =
-        match serde_json::from_slice::<MethodParamsBody<_>>(&frame.body) {
-            Ok(body) => body.params,
-            Err(error) => {
-                return send_route_error(
-                    writer,
-                    ver,
-                    channel,
-                    epoch,
-                    corr,
-                    "invalid_request",
-                    &format!("route.clear_cooldown params not decodable: {error}"),
-                )
-                .await;
-            }
-        };
-    if params.route_key.trim().is_empty() {
-        return send_route_error(
-            writer,
-            ver,
-            channel,
-            epoch,
-            corr,
-            "invalid_request",
-            "route.clear_cooldown routeKey must not be empty",
-        )
-        .await;
-    }
-    let prior = match crate::account_writer::clear_route_cooldowns(store, &params.route_key) {
-        Ok(Some(prior)) => prior,
-        Ok(None) => {
-            return send_route_error(
-                writer,
-                ver,
-                channel,
-                epoch,
-                corr,
-                "unknown_route",
-                &format!("unknown route key {:?}", params.route_key),
-            )
-            .await;
-        }
-        Err(error) => {
-            return send_route_error(
-                writer,
-                ver,
-                channel,
-                epoch,
-                corr,
-                "store_error",
-                &format!("route.clear_cooldown: {error}"),
-            )
-            .await;
-        }
-    };
-    let cooldown = prior
-        .routes
-        .iter()
-        .filter_map(|(_, row)| row.cooldown_until)
-        .max_by(f64::total_cmp);
-    let quota = prior
-        .routes
-        .iter()
-        .filter_map(|(_, row)| row.quota_exhausted_until)
-        .max_by(f64::total_cmp);
-    let body = serde_json::to_vec(&json!({ "result": {
-        "routeKey": prior.route_key,
-        "clearedCooldownUntil": cooldown,
-        "clearedQuotaExhaustedUntil": quota,
-        "clearedRoutes": prior.routes.iter().map(|(key, row)| json!({
-            "routeKey": key, "clearedCooldownUntil": row.cooldown_until,
-            "clearedQuotaExhaustedUntil": row.quota_exhausted_until,
-        })).collect::<Vec<_>>(),
-        "clearedAccountFences": prior.account_fences.iter().map(|fence| json!({
-            "provider": fence.provider, "model": fence.model,
-            "credentialId": fence.credential_id, "clearedUntil": fence.until_ms,
-        })).collect::<Vec<_>>(),
-    } }))
-    .map_err(ModuleError::Json)?;
-    let response = Frame::build_with_version(
-        ver,
-        FrameType::Response,
-        Flags::new(false, Priority::Interactive, false),
-        channel,
-        epoch,
-        corr,
-        body,
-    )
-    .map_err(|error| ModuleError::Message(error.to_string()))?;
-    send(writer, response).await
-}
-
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct ClearCredentialFencesParams {
@@ -700,6 +282,109 @@ pub(super) async fn clear_credential_fences_for(
         "lifted": lifted.iter().map(|fence| json!({
             "providerId": fence.provider_id,
             "code": fence.code,
+        })).collect::<Vec<_>>(),
+    } }))
+    .map_err(ModuleError::Json)?;
+    let response = Frame::build_with_version(
+        ver,
+        FrameType::Response,
+        Flags::new(false, Priority::Interactive, false),
+        channel,
+        epoch,
+        corr,
+        body,
+    )
+    .map_err(|error| ModuleError::Message(error.to_string()))?;
+    send(writer, response).await
+}
+
+pub(super) async fn handle_clear_cooldown(
+    frame: Frame,
+    writer: &mpsc::Sender<Frame>,
+    store: &SharedStore,
+) -> Result<(), ModuleError> {
+    let (ver, channel, epoch, corr) = (
+        frame.header.ver,
+        frame.header.channel,
+        frame.header.epoch,
+        frame.header.corr,
+    );
+    let params: ClearCooldownParams =
+        match serde_json::from_slice::<MethodParamsBody<_>>(&frame.body) {
+            Ok(body) => body.params,
+            Err(error) => {
+                return send_route_error(
+                    writer,
+                    ver,
+                    channel,
+                    epoch,
+                    corr,
+                    "invalid_request",
+                    &format!("route.clear_cooldown params not decodable: {error}"),
+                )
+                .await;
+            }
+        };
+    if params.route_key.trim().is_empty() {
+        return send_route_error(
+            writer,
+            ver,
+            channel,
+            epoch,
+            corr,
+            "invalid_request",
+            "route.clear_cooldown routeKey must not be empty",
+        )
+        .await;
+    }
+    let prior = match crate::account_writer::clear_route_cooldowns(store, &params.route_key) {
+        Ok(Some(prior)) => prior,
+        Ok(None) => {
+            return send_route_error(
+                writer,
+                ver,
+                channel,
+                epoch,
+                corr,
+                "unknown_route",
+                &format!("unknown route key {:?}", params.route_key),
+            )
+            .await;
+        }
+        Err(error) => {
+            return send_route_error(
+                writer,
+                ver,
+                channel,
+                epoch,
+                corr,
+                "store_error",
+                &format!("route.clear_cooldown: {error}"),
+            )
+            .await;
+        }
+    };
+    let cooldown = prior
+        .routes
+        .iter()
+        .filter_map(|(_, row)| row.cooldown_until)
+        .max_by(f64::total_cmp);
+    let quota = prior
+        .routes
+        .iter()
+        .filter_map(|(_, row)| row.quota_exhausted_until)
+        .max_by(f64::total_cmp);
+    let body = serde_json::to_vec(&json!({ "result": {
+        "routeKey": prior.route_key,
+        "clearedCooldownUntil": cooldown,
+        "clearedQuotaExhaustedUntil": quota,
+        "clearedRoutes": prior.routes.iter().map(|(key, row)| json!({
+            "routeKey": key, "clearedCooldownUntil": row.cooldown_until,
+            "clearedQuotaExhaustedUntil": row.quota_exhausted_until,
+        })).collect::<Vec<_>>(),
+        "clearedAccountFences": prior.account_fences.iter().map(|fence| json!({
+            "provider": fence.provider, "model": fence.model,
+            "credentialId": fence.credential_id, "clearedUntil": fence.until_ms,
         })).collect::<Vec<_>>(),
     } }))
     .map_err(ModuleError::Json)?;

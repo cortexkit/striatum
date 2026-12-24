@@ -5,7 +5,6 @@ mod catalog_targets_contract {
     include!("catalog_targets_tests.rs");
 }
 include!("panel_policy_tests.rs");
-include!("replay_model_facts_tests.rs");
 use super::*;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -284,17 +283,6 @@ pub(super) fn authorize_legacy_policy_fixture(params: &serde_json::Value, config
     }
 }
 
-async fn run_select_panel_wire_request(label: &str, request: &str) -> (Frame, Rig, SharedStore) {
-    let rig = Rig::new(label);
-    let store = Arc::new(rig.open_store());
-    let response = run_route_wire_request(
-        &store,
-        serde_json::from_str(request).expect("select-panel request JSON"),
-    )
-    .await;
-    (response, rig, store)
-}
-
 /// UTC RFC 3339 for a Unix-millisecond instant (civil-from-days), so quota
 /// fixtures can place resets relative to the clock selection reads.
 fn rfc3339_utc(ms: u64) -> String {
@@ -353,7 +341,6 @@ fn set_config_mtime(path: &Path, seconds: u64) {
     .unwrap();
 }
 
-mod catalog_tests;
 mod operator_tests;
 mod outcome_tests;
 mod quota_cache_tests;

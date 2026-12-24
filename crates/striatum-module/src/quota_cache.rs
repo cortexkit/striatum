@@ -22,7 +22,7 @@ pub(super) struct QuotaCache {
     pub(super) windows: Vec<ProviderUsage>,
     pub(super) refreshed_at_ms: u64,
     pub(super) available: bool,
-    /// Last connect/fetch error (observability: surfaced via route.quota_status).
+    /// Last connect/fetch error (observability: shown in the health report).
     pub(super) last_error: Option<String>,
     pub(super) module_present_in_catalog: Option<bool>,
     pub(super) module_absent_at_route_open: bool,
@@ -114,8 +114,8 @@ pub(super) fn quota_health(cache: &QuotaCache, now_ms: u64) -> (Option<String>, 
 }
 
 /// The per-account quota state, set once when the store opens. It is a process
-/// global rather than a handler argument because only the read-only
-/// `route.account_quota_status` operation reads it; `None` until boot restores it.
+/// global rather than a handler argument because selection, admission and
+/// diagnostics all read it; `None` until boot restores it.
 pub(super) static ACCOUNT_QUOTA: std::sync::OnceLock<account_quota::SharedAccountQuota> =
     std::sync::OnceLock::new();
 

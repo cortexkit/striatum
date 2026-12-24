@@ -1749,55 +1749,6 @@ pub(crate) fn apply_mapped_catalog(
     Ok(())
 }
 
-/// `route.model_upsert` places operator-supplied quality scores on a model. First
-/// apply the facts cached from Fusiform, fetching them if the model is not cached.
-/// An operator can then onboard a provider before the background import runs
-/// without creating a score-only row missing prices or allowed login methods.
-pub(crate) async fn ingest_before_upsert(
-    store: &SqliteRouteStateStore,
-    credentials: &crate::broca_credentials::SharedBrocaCredentials,
-    provider: &str,
-    model: &str,
-) -> Result<(), FusiformCatalogError> {
-    let (snapshot, connection) = {
-        let guard = credentials
-            .lock()
-            .map_err(|_| error("credential cache poisoned"))?;
-        (
-            guard.catalog_snapshot.clone(),
-            guard.connection_file_path.clone(),
-        )
-    };
-    let cached = snapshot.as_ref().is_some_and(|snapshot| {
-        snapshot
-            .facts
-            .iter()
-            .any(|fact| fact.provider_id == provider && fact.model_id == model)
-    });
-    let snapshot = if !cached {
-        if let Some(connection) = connection {
-            let mut client = FusiformCatalogConsumer::connect(&connection).await?;
-            client.credentials = Some(Arc::clone(credentials));
-            let snapshot = media_grades::refresh_snapshot(&mut client).await?;
-            client.close().await?;
-            Some(snapshot)
-        } else {
-            snapshot
-        }
-    } else {
-        snapshot
-    };
-    if let Some(snapshot) = snapshot {
-        apply_mapped_catalog(store, &snapshot, Some(credentials), Some(provider))?;
-        credentials
-            .lock()
-            .map_err(|_| error("credential cache poisoned"))?
-            .catalog_wake
-            .notify_one();
-    }
-    Ok(())
-}
-
 /// Run one cycle's store work (catalog apply, family rules, pruning) on the
 /// thread for heavy jobs, so the SQLite writes never hold an async worker.
 async fn on_blocking_thread<T: Send + 'static>(

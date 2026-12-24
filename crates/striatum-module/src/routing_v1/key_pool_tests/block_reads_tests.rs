@@ -4,9 +4,8 @@
 //! readers while real handlers run, and check that none of the request
 //! readers that now answer from the state reads SQL.
 //!
-//! The route-state snapshot that `route.select` scores against and
-//! `route.cooldown_status` answers from, with the provider cooldown row, is
-//! built from the state's route and provider rows; pool key states from the
+//! The route-state snapshot that `route.select` scores against is built from
+//! the state's route and provider rows; pool key states from the
 //! state's key rows and clocks, with only the live lease counts read from the
 //! lease table, which is no block table.
 //!
@@ -516,13 +515,6 @@ async fn request_paths_read_no_block_table_outside_the_writer() {
     check("observe credential refused");
     ok(&owner, "route.report", json!({"decision_id":plain["decision_id"],"outcome":"refused","credential_id":plain_key,"runner_code":"size_shaped_429","request_input_tokens":169_000,"reset_at_ms":now+60_000})).await;
     check("report size refusal");
-    ok(
-        &owner,
-        "route.cooldown_status",
-        json!({"routeKey":format!("{POOL}/{POOL_MODEL_SHORT}"),"capacityKey":format!("{POOL}/{POOL_MODEL_SHORT}"),"now":now}),
-    )
-    .await;
-    check("cooldown status");
     // A transient backoff observed for the plain admission's account.
     ok(&runner, "route.account_observe", json!({"event_id":"block-backoff","kind":"transient_backoff","admission_id":"block-plain",
         "served_account_id":plain_admission["account"]["account_id"],"credential_id":plain_key,"retry_at_ms":now+60_000})).await;

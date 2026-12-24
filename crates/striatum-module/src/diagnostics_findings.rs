@@ -609,7 +609,7 @@ fn whole_route_blocks(rows: &[DiagnosticRouteWall], now_ms: i64) -> Vec<Finding>
             let hint = if billing {
                 format!("A billing wall: the provider wants payment on this account. Top it up, then route.clear_cooldown {} lifts the wall for this model and all its variants.", json!({"routeKey": model}))
             } else if longest.reason == "backoff_active" {
-                format!("Repeated terminal failures backed this route off. Fix the cause the reason names, then route.clear_failure_backoff {} lifts it.", json!({"routeKey": longest.row.route_key}))
+                "Repeated terminal failures backed this route off. Fix the cause the reason names; routing tries the route again when the backoff expires, after at most an hour.".into()
             } else {
                 format!("Routing returns to the route when the wall expires. If the provider's quota view shows headroom, route.clear_cooldown {} lifts the wall for this model and all its variants now.", json!({"routeKey": model}))
             };

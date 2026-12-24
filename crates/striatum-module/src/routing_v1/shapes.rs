@@ -3,7 +3,7 @@
 //! | Operation | Legacy marker | Contract marker | Markerless |
 //! | --- | --- | --- | --- |
 //! | select | none (legacy members are refused) | all bodies | v1 |
-//! | select_panel | panelSpec, selection, roster and camelCase launch members | class, consumer, replace and select's shared contract members | v1 |
+//! | select_panel | none (legacy members are refused) | all bodies | v1 |
 //! | explain | decisionID, decisionId, sendID, sendId, send_id | decision_id | v1 |
 //! | account_status | none (same provider/account_id request) | same request; additive answer | v1 |
 //! | account_for | caller | mode: continue; otherwise the legacy members overlap | v1 |
@@ -138,8 +138,7 @@ pub(super) fn claims(method: &str, params: &Value) -> bool {
         | crate::ROUTE_SETTINGS_SIMULATE_OP
         | crate::ROUTE_ACCOUNT_CHOICES_OP => true,
         ops::ROUTE_CONSUMER_MODELS | ops::ROUTE_MEDIA_CHOICES => true,
-        ops::ROUTE_SELECT => true,
-        ops::ROUTE_SELECT_PANEL => !has(params, PANEL_LEGACY) || has(params, PANEL_CONTRACT),
+        ops::ROUTE_SELECT | ops::ROUTE_SELECT_PANEL => true,
         ops::ROUTE_EXPLAIN => !has(params, EXPLAIN_LEGACY) || has(params, &["decision_id"]),
         ops::ROUTE_ACCOUNT_FOR => !has(params, &["caller"]) || params["mode"] == "continue",
         ops::ROUTE_ACCOUNT_OBSERVE => {

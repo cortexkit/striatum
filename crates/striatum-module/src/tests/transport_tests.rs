@@ -179,7 +179,7 @@ async fn a_queued_frame_keeps_its_attested_flow_after_goodbye() {
             channel,
             epoch,
             2,
-            br#"{"method":"route.decisions_list","params":{}}"#.to_vec(),
+            br#"{"method":"route.explain","params":{}}"#.to_vec(),
         )
         .unwrap(),
         Frame::build(FrameType::Goodbye, flags, channel, epoch, 0, Vec::new()).unwrap(),
@@ -218,7 +218,7 @@ async fn a_queued_frame_keeps_its_attested_flow_after_goodbye() {
     assert_eq!(error.code, "flow_scope_not_supported");
     let rows = store.routing_call_counts().unwrap().counts;
     assert!(
-        rows.iter().any(|row| row.method == "route.decisions_list"
+        rows.iter().any(|row| row.method == "route.explain"
             && row.principal == "reserved:broca"
             && row.calls == 1),
         "{rows:?}"

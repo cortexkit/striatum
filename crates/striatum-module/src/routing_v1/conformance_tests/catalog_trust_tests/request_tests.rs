@@ -82,7 +82,6 @@ impl Ready {
                 "route.select_panel",
                 json!({"consumer":consumer,"class":"audit","estimate":true}),
             ),
-            ("route.select_panel", json!({"panelSpec":{"size":1}})),
             ("route.ladder_choices", json!({"consumer":consumer})),
             ("route.what_if", json!({"consumer":consumer})),
             ("route.consumer_models", json!({"consumer":consumer})),
@@ -90,8 +89,6 @@ impl Ready {
                 "route.budget_quote",
                 json!({"decisions":[self.continuation["previous_decision_id"]]}),
             ),
-            ("route.model_facts", json!({})),
-            ("route.model_fact", json!({"routeKey":fixture::HOLD_FIRST})),
         ] {
             replies.push((op, self.caller.call(op, &params).await));
         }

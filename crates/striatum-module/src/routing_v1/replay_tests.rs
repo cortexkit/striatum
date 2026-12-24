@@ -110,6 +110,37 @@ pub(super) fn normalize_paths(value: Value, harness: &Harness) -> Value {
     .unwrap()
 }
 
+/// Requests in the core recording whose operations routing no longer serves,
+/// with the number of recorded steps. The recorded requests and states stay as
+/// they were; only the reply is compared as `unknown_method`.
+const REMOVED_CORE_STEPS: &[(&str, usize)] = &[
+    ("routing.available_models_text", 1),
+    ("route.cooldown_status", 7),
+    ("route.model_fact", 1),
+    ("route.model_facts", 1),
+];
+
+fn answer_as_unknown_method(recorded: &mut Value, method: &str) -> usize {
+    match recorded {
+        Value::Array(values) => values
+            .iter_mut()
+            .map(|value| answer_as_unknown_method(value, method))
+            .sum(),
+        Value::Object(step) if step.get("method").is_some_and(|name| name == method) => {
+            assert_eq!(step["frame_type"], "Response");
+            step["frame_type"] = json!("Error");
+            step["reply"] = json!({"code":"unknown_method",
+                "message":format!("unknown method '{method}'")});
+            1
+        }
+        Value::Object(members) => members
+            .values_mut()
+            .map(|value| answer_as_unknown_method(value, method))
+            .sum(),
+        _ => 0,
+    }
+}
+
 async fn replay(file: &str) {
     let path = Path::new(ROOT).join(format!("{file}.requests.json"));
     let corpus: Corpus = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
@@ -245,24 +276,28 @@ pub(super) fn assert_or_record_with_fingerprint(
         }
         if file == "core" {
             project_removed_spend_policy(&mut expected);
-            // Difference 10 removes only routing's text operation. Keep its
-            // historical request and state, and every other reply, unchanged.
-            let mut removed = 0;
-            for case in expected["cases"].as_array_mut().unwrap() {
-                for step in case["steps"].as_array_mut().unwrap() {
-                    if step["method"] == "routing.available_models_text" {
-                        assert_eq!(step["frame_type"], "Response");
-                        assert!(step["reply"]["result"]["text"].is_string());
-                        step["frame_type"] = json!("Error");
-                        step["reply"] = json!({
-                            "code":"unknown_method",
-                            "message":"unknown method 'routing.available_models_text'"
-                        });
-                        removed += 1;
-                    }
-                }
+            for (method, steps) in REMOVED_CORE_STEPS {
+                assert_eq!(
+                    answer_as_unknown_method(&mut expected, method),
+                    *steps,
+                    "keep the recorded {method} requests"
+                );
             }
-            assert_eq!(removed, 1, "retain the historical text-operation probe");
+        }
+        if file == "client-shapes" {
+            assert_eq!(
+                answer_as_unknown_method(&mut expected, "route.model_facts"),
+                1
+            );
+        }
+        if file == "availability" {
+            for case in expected["cases"].as_array_mut().unwrap() {
+                assert!(case
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("cooldown_status")
+                    .is_some());
+            }
         }
         apply_report_outcome_difference(&mut expected);
         apply_fence_lifetime_difference(&mut expected);
@@ -772,20 +807,6 @@ fn project_additive_shape_members(value: &mut Value) {
                     result.remove("reset_at_ms");
                 }
             }
-            if object.get("method").and_then(Value::as_str) == Some("route.model_facts") {
-                if let Some(result) = object
-                    .get_mut("reply")
-                    .and_then(|reply| reply.get_mut("result"))
-                    .and_then(Value::as_object_mut)
-                {
-                    if result.get("engine_speed_samples") == Some(&json!([]))
-                        && result.get("engine_speed_sample_limit") == Some(&json!(20))
-                    {
-                        result.remove("engine_speed_samples");
-                        result.remove("engine_speed_sample_limit");
-                    }
-                }
-            }
             object.values_mut().for_each(project_additive_shape_members);
         }
         _ => {}
@@ -908,31 +929,6 @@ fn additive_signed_out_projection_keeps_legacy_capabilities_and_sign_in_evidence
         json!(["account_continue"])
     );
     assert_eq!(observed["continuation"], evidence);
-}
-
-#[test]
-fn additive_engine_inspection_projection_keeps_nonempty_or_changed_windows() {
-    let mut empty = json!({"method":"route.model_facts", "reply":{"result":{
-        "facts":[{"model_id":"kept"}],
-        "engine_speed_samples":[], "engine_speed_sample_limit":20
-    }}});
-    let mut changed_bound = empty.clone();
-    changed_bound["reply"]["result"]["engine_speed_sample_limit"] = json!(21);
-    let expected_changed_bound = changed_bound.clone();
-    let mut measured = empty.clone();
-    measured["reply"]["result"]["engine_speed_samples"] = json!([{"wall_ms":250}]);
-    let expected_measured = measured.clone();
-    for response in [&mut empty, &mut changed_bound, &mut measured] {
-        project_additive_shape_members(response);
-    }
-    assert_eq!(
-        empty,
-        json!({"method":"route.model_facts", "reply":{"result":{
-            "facts":[{"model_id":"kept"}]
-        }}})
-    );
-    assert_eq!(changed_bound, expected_changed_bound);
-    assert_eq!(measured, expected_measured);
 }
 
 fn first_difference(path: &str, actual: &Value, expected: &Value) -> String {
@@ -1315,8 +1311,6 @@ async fn replay_availability_cases() {
             }
             setup = json!({"quota_readings": readings});
         }
-        let status_params = json!({"routeKey":key, "capacityKey":key, "now":NOW});
-        let (_, status) = route.call("route.cooldown_status", &status_params).await;
         let mut launches = Vec::new();
         for kind in ["fallback", "no-fallback", "probe"] {
             let mut request =
@@ -1366,7 +1360,7 @@ async fn replay_availability_cases() {
         }
         cases.push(normalize_paths(
             json!({"name":scenario, "setup":setup, "prior_affinity":{"params":affinity_request,"reply":affinity},
-            "cooldown_status":{"params":status_params, "reply":status}, "launches":launches}),
+            "launches":launches}),
             &harness,
         ));
     }

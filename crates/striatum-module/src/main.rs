@@ -28,7 +28,6 @@ mod background_loop_supervision_tests;
 #[cfg(test)]
 mod baseline_tests;
 mod broca_credentials;
-mod catalog_handlers;
 mod catalog_targets;
 mod catalog_trust;
 mod concurrency_caps;
@@ -115,7 +114,7 @@ use std::{
     error::Error,
     fmt,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, Once, OnceLock},
+    sync::{Arc, Mutex, OnceLock},
     time::Duration,
 };
 
@@ -124,19 +123,15 @@ use background::next_frame_or_loop_stop;
 use background::BackgroundLoops;
 #[cfg(test)]
 use select::price_selection_inputs;
-#[cfg(test)]
-use select::{
-    claim_ignored_caller_policy_warning, handle_select_request, panel_availability,
-    panel_decision_input, quota_signal_json, select_availability, QuotaSignalView, SelectPanelBody,
-};
 use select::{
     decision_input_for, policy_sources_line, prepare_selection_inputs, provider_auth_types,
-    remember_provider_identity, warn_ignored_caller_policy_once, DecisionProvenance,
-    PreparedSelectionInputs, SelectParams, SelectionPolicySources,
+    remember_provider_identity, DecisionProvenance, PreparedSelectionInputs, SelectParams,
+    SelectionPolicySources,
 };
+#[cfg(test)]
+use select::{handle_select_request, quota_signal_json, select_availability, QuotaSignalView};
 
 use broca_credentials::{BrocaCredentials, SharedBrocaCredentials};
-use catalog_handlers::*;
 use cortexkit_store_types::StorageDescriptor;
 use fusiform_catalog::{CatalogReachHealth, SharedCatalogHealth};
 use quota_cache::*;
@@ -154,20 +149,16 @@ use startup_settings::{check_config_at, ModuleConfig};
 use striatum_core::launch_policy::resolve_routing_policy_with_catalog_targets;
 #[cfg(test)]
 use striatum_core::model_facts::RoutePricing;
-use striatum_core::model_facts::{Confidence, ModelScores, ScoreProvenance};
-use striatum_core::model_router::{
-    ModelRouteStateSnapshot, NoRouteError, RequiredCapabilities, SelectedModelRoute,
-};
+#[cfg(test)]
+use striatum_core::model_facts::ScoreProvenance;
+use striatum_core::model_router::{ModelRouteStateSnapshot, NoRouteError, SelectedModelRoute};
 use striatum_core::quota::ProviderUsage;
-use striatum_core::route_state_store::FactSource;
 use striatum_core::routing_config::ANCHOR_VERSION;
 use striatum_core::{
-    derive_provider_key, fact_route_key, fact_route_keys, make_route_key, resolve_routing_policy,
-    AvailabilitySubstrate, CatalogFactField, DecisionInput, ExclusionPolicy, ExclusionSpecs,
-    ModelFact, ModelRequirements, ModelRoute, ModelRoutingPolicyInput, PanelSelection,
-    RouteOutcome, RouteStateStore, RouteWallClass, SelectPanelInput, SelectedPanel,
+    derive_provider_key, DecisionInput, ModelFact, ModelRequirements, ModelRoutingPolicyInput,
+    RouteOutcome, RouteStateStore, RouteWallClass,
 };
-use striatum_store::{DecisionListFilter, SqliteRouteStateStore};
+use striatum_store::SqliteRouteStateStore;
 use subc_client_rs::config::{CONFIG_GATE_CAPABILITY, CONFIG_REVIEW_OP};
 use subc_protocol::manifest::Concurrency;
 use subc_protocol::{
@@ -191,19 +182,9 @@ use tokio::{
 
 const DEFAULT_MODULE_ID: &str = "striatum";
 const ROUTE_SELECT_OP: &str = "route.select";
-const ROUTE_RESOLVE_POLICY_OP: &str = "route.resolve_policy";
 const ROUTE_SELECT_PANEL_OP: &str = "route.select_panel";
-/// Historical classification on legacy panel ledger rows, not a settings key
-/// or a routing consumer declaration.
-const PANEL_DECISION_CONSUMER: &str = "athena";
 /// Render one retained routing decision without requiring local SQLite access.
 const ROUTE_EXPLAIN_OP: &str = "route.explain";
-/// List recent routing decisions using only compact diagnostic fields.
-const ROUTE_DECISIONS_LIST_OP: &str = "route.decisions_list";
-/// Read one model capability fact from the live route-state catalog.
-const ROUTE_MODEL_FACT_OP: &str = "route.model_fact";
-/// Read the complete durable model catalog for display and observation consumers.
-const ROUTE_MODEL_FACTS_OP: &str = "route.model_facts";
 const ROUTE_CATALOG_TARGETS_OP: &str = "route.catalog_targets";
 const ROUTE_HEAD_CHOICES_OP: &str = "route.head_choices";
 /// The accounts routing ranks for each provider, named by the ids
@@ -214,21 +195,12 @@ const ROUTE_SETTINGS_PAGE_OP: &str = "route.settings_page";
 /// Which model would take one job under settings that may not be saved yet, for
 /// the settings page's Simulation tab. It records nothing.
 const ROUTE_SETTINGS_SIMULATE_OP: &str = "route.settings_simulate";
-/// Live catalog write: add a model or adjust its scores/metadata without a
-/// store migration or module deploy. Merge semantics against the stored fact;
-/// writes land as FactSource::Override so a re-seed never reverts them.
-const ROUTE_MODEL_UPSERT_OP: &str = "route.model_upsert";
 /// Set a recorded decision's terminal outcome (idempotent UPDATE by id).
 const ROUTE_SET_DECISION_OUTCOME_OP: &str = "route.set_decision_outcome";
 /// Record one observed-TPS usage sample (idempotent by message id).
 const ROUTE_RECORD_USAGE_OP: &str = "route.record_usage";
 /// Record a route cooldown / quota-error increment (best-effort soft state).
 const ROUTE_RECORD_COOLDOWN_OP: &str = "route.record_cooldown";
-/// Query only cooldown state for a frozen route without re-running admission.
-const ROUTE_COOLDOWN_STATUS_OP: &str = "route.cooldown_status";
-/// Clear an operator-identified route-local terminal-failure backoff without changing
-/// provider cooldown or quota state.
-const ROUTE_CLEAR_FAILURE_BACKOFF_OP: &str = "route.clear_failure_backoff";
 /// Lift a route-local cooldown and quota wall without resetting failure backoff.
 const ROUTE_CLEAR_COOLDOWN_OP: &str = "route.clear_cooldown";
 /// Lift every credential entitlement fence on one named vault credential at
@@ -236,19 +208,6 @@ const ROUTE_CLEAR_COOLDOWN_OP: &str = "route.clear_cooldown";
 /// and `reserved:callosum` principals may call it.
 const ROUTE_CLEAR_CREDENTIAL_FENCES_OP: &str = "route.clear_credential_fences";
 const ROUTE_WHAT_IF_OP: &str = "route.what_if";
-/// Observability op: reports whether the outbound quota-consumer connection is
-/// live and how fresh its windows are. Lets a consumer (and the e2e) confirm the
-/// module->module quota path actually round-tripped, not just that it didn't hang.
-const QUOTA_STATUS_OP: &str = "route.quota_status";
-/// Observability op: each subscription account's current quota view, its age
-/// band, its vault join and why its reading can or cannot be used for cold work,
-/// plus roster gaps. Read-only; nothing selects an account from it yet.
-const ROUTE_ACCOUNT_QUOTA_STATUS_OP: &str = "route.account_quota_status";
-/// Operator worklist for served catalog rows still awaiting a score.
-const ROUTE_LIST_UNSCORED_OP: &str = "route.list_unscored";
-/// Operator worklist for Fusiform: scored routes whose catalog row states no
-/// canonical model id, so their score is not shared across the model's routes.
-const ROUTE_LIST_CANONICAL_GAPS_OP: &str = "route.list_canonical_gaps";
 const HELLO_CORR: u64 = 1;
 const EGRESS_BUFFER: usize = 64;
 /// Retry bus attachment and failed fallback snapshots promptly during startup
@@ -751,32 +710,21 @@ pub(crate) fn handles(method: &str) -> bool {
     matches!(
         method,
         ROUTE_SELECT_OP
-            | ROUTE_RESOLVE_POLICY_OP
-            | ROUTE_MODEL_FACT_OP
-            | ROUTE_MODEL_FACTS_OP
             | ROUTE_CATALOG_TARGETS_OP
             | ROUTE_HEAD_CHOICES_OP
             | ROUTE_ACCOUNT_CHOICES_OP
             | ROUTE_LADDER_CHOICES_OP
             | ROUTE_SETTINGS_PAGE_OP
             | ROUTE_SETTINGS_SIMULATE_OP
-            | ROUTE_MODEL_UPSERT_OP
-            | ROUTE_LIST_UNSCORED_OP
-            | ROUTE_LIST_CANONICAL_GAPS_OP
             | ROUTE_SELECT_PANEL_OP
             | ROUTE_SET_DECISION_OUTCOME_OP
             | ROUTE_RECORD_USAGE_OP
             | ROUTE_RECORD_COOLDOWN_OP
-            | ROUTE_CLEAR_FAILURE_BACKOFF_OP
             | ROUTE_CLEAR_COOLDOWN_OP
             | ROUTE_CLEAR_CREDENTIAL_FENCES_OP
             | ROUTE_WHAT_IF_OP
-            | ROUTE_COOLDOWN_STATUS_OP
             | ROUTE_EXPLAIN_OP
-            | ROUTE_DECISIONS_LIST_OP
             | diagnostics_findings::OP
-            | QUOTA_STATUS_OP
-            | ROUTE_ACCOUNT_QUOTA_STATUS_OP
             | account_selection::ACCOUNT_FOR_OP
             | account_selection::ACCOUNT_STATUS_OP
             | account_selection::ACCOUNT_OBSERVE_OP
@@ -825,21 +773,6 @@ pub(crate) fn served_operations() -> Vec<ManagementOperation> {
             ),
         },
         ManagementOperation {
-            name: ROUTE_RESOLVE_POLICY_OP.to_string(),
-            kind: ManagementOperationKind::Query,
-            description: None,
-        },
-        ManagementOperation {
-            name: ROUTE_MODEL_FACT_OP.to_string(),
-            kind: ManagementOperationKind::Query,
-            description: None,
-        },
-        ManagementOperation {
-            name: ROUTE_MODEL_FACTS_OP.to_string(),
-            kind: ManagementOperationKind::Query,
-            description: None,
-        },
-        ManagementOperation {
             name: ROUTE_CATALOG_TARGETS_OP.to_string(),
             kind: ManagementOperationKind::Query,
             description: None,
@@ -876,25 +809,6 @@ pub(crate) fn served_operations() -> Vec<ManagementOperation> {
             ),
         },
         ManagementOperation {
-            name: ROUTE_MODEL_UPSERT_OP.to_string(),
-            kind: ManagementOperationKind::Mutate,
-            description: None,
-        },
-        ManagementOperation {
-            name: ROUTE_LIST_UNSCORED_OP.to_string(),
-            kind: ManagementOperationKind::Query,
-            description: Some(
-                "List Fusiform-discovered catalog rows awaiting operator scores".to_string(),
-            ),
-        },
-        ManagementOperation {
-            name: ROUTE_LIST_CANONICAL_GAPS_OP.to_string(),
-            kind: ManagementOperationKind::Query,
-            description: Some(
-                "List scored routes whose Fusiform row states no canonical model id".to_string(),
-            ),
-        },
-        ManagementOperation {
             name: ROUTE_SELECT_PANEL_OP.to_string(),
             kind: ManagementOperationKind::Mutate,
             description: None,
@@ -915,14 +829,6 @@ pub(crate) fn served_operations() -> Vec<ManagementOperation> {
             description: None,
         },
         ManagementOperation {
-            name: ROUTE_CLEAR_FAILURE_BACKOFF_OP.to_string(),
-            kind: ManagementOperationKind::Mutate,
-            description: Some(
-                "Clear one route's terminal-failure backoff without changing cooldown or quota state"
-                    .to_string(),
-            ),
-        },
-        ManagementOperation {
             name: ROUTE_CLEAR_COOLDOWN_OP.to_string(),
             kind: ManagementOperationKind::Mutate,
             description: Some("Clear one route's cooldown and quota wall without changing failure backoff".to_string()),
@@ -941,17 +847,7 @@ pub(crate) fn served_operations() -> Vec<ManagementOperation> {
             description: Some("Evaluate routing with call-local model policy changes, without recording anything (operator-only: direct and reserved:callosum routes)".to_string()),
         },
         ManagementOperation {
-            name: ROUTE_COOLDOWN_STATUS_OP.to_string(),
-            kind: ManagementOperationKind::Query,
-            description: None,
-        },
-        ManagementOperation {
             name: ROUTE_EXPLAIN_OP.to_string(),
-            kind: ManagementOperationKind::Query,
-            description: None,
-        },
-        ManagementOperation {
-            name: ROUTE_DECISIONS_LIST_OP.to_string(),
             kind: ManagementOperationKind::Query,
             description: None,
         },
@@ -960,19 +856,6 @@ pub(crate) fn served_operations() -> Vec<ManagementOperation> {
             kind: ManagementOperationKind::Query,
             description: Some(
                 "Routing self-diagnosis: credential fences, route and account blocks, refusal-heavy consumers and one-model candidate sets (head routes and flow scopes only)"
-                    .to_string(),
-            ),
-        },
-        ManagementOperation {
-            name: QUOTA_STATUS_OP.to_string(),
-            kind: ManagementOperationKind::Query,
-            description: None,
-        },
-        ManagementOperation {
-            name: ROUTE_ACCOUNT_QUOTA_STATUS_OP.to_string(),
-            kind: ManagementOperationKind::Query,
-            description: Some(
-                "Show each subscription account's quota view, age band, vault join and cold-work eligibility"
                     .to_string(),
             ),
         },

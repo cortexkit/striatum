@@ -231,7 +231,7 @@ impl Rig {
         self.check_route_state(&memory, times, context);
     }
 
-    /// The route-state snapshot and `route.cooldown_status` answer from
+    /// The route-state snapshot and the provider cooldown rows answer from
     /// memory exactly as from SQL, for a request at each time against probe
     /// clocks evaluated at each time (the SQL reader evaluates them at the
     /// wall clock, which a request's `now` need not equal).
@@ -2480,7 +2480,7 @@ fn block_rows(conn: &Connection) -> RouteStateResult<Vec<String>> {
 }
 
 thread_local! {
-    /// The `route.cooldown_status` answers `check_route_state` compared.
+    /// The cooled-route answers `check_route_state` compared.
     static COOLED: std::cell::RefCell<std::collections::BTreeSet<bool>> =
         const { std::cell::RefCell::new(std::collections::BTreeSet::new()) };
     /// Each decision `decide_both` compared: its name, whether the state
@@ -2545,7 +2545,7 @@ fn fact(provider: &str, model: &str) -> striatum_core::model_facts::ModelFact {
 /// Route and provider rows the main sequence does not write: variants
 /// sharing one capacity, every stored wall class, credential refusals and
 /// transient errors, route data alone, and clocks claimed by a probe. After
-/// every step the route-state snapshot and `route.cooldown_status` must
+/// every step the route-state snapshot and the provider cooldown rows must
 /// answer from memory exactly as from SQL (`Rig::check_route_state`).
 #[test]
 fn the_route_state_snapshot_from_memory_equals_sql_over_generated_route_writes() {
@@ -2993,8 +2993,6 @@ fn every_production_block_writer_writes_inside_an_account_command() {
         "set_decision_outcome (terminal failures start a backoff)",
         &rig,
     );
-    rig.store.clear_failure_backoff(route).unwrap();
-    step("clear_failure_backoff", &rig);
     rig.store.clear_route_cooldowns(route).unwrap();
     step("clear_route_cooldowns", &rig);
     let refusal = CredentialRefusal {
@@ -3111,7 +3109,7 @@ fn every_production_block_writer_writes_inside_an_account_command() {
         reloads,
         "the tick's reconcile found the state differing from SQL"
     );
-    assert_eq!(ran.len(), 21, "{ran:?}");
+    assert_eq!(ran.len(), 20, "{ran:?}");
     // Lease renewal and release write only the lease tables, the key-state
     // read syncs clocks only when their evidence changed, and the final tick
     // has nothing left to do: those may change no block row.
@@ -4947,7 +4945,7 @@ fn every_native_exempt_read_is_keyed() {
         "exempt reads that scan:\n{}",
         scans.join("\n")
     );
-    assert_eq!(reviewed_exempt_reads().len(), 23);
+    assert_eq!(reviewed_exempt_reads().len(), 22);
 }
 
 /// A new clock's schedule computed on the state equals SQLite's, up to the
@@ -5122,10 +5120,8 @@ fn the_route_state_writers_read_only_their_own_rows_through_reviewed_statements(
         )
         .unwrap();
     expect("set_decision_outcome", 1, &["p1/m1"]);
-    rig.store.clear_failure_backoff("p1/m1").unwrap();
-    expect("clear_failure_backoff", 1, &["p1/m1"]);
-    assert_eq!(seen_writers.len(), 4);
-    // Every one of the eight marked statements ran.
+    assert_eq!(seen_writers.len(), 3);
+    // Every marked statement ran.
     let marked: std::collections::BTreeSet<String> = reviewed_exempt_reads()
         .iter()
         .filter(|sql| sql.contains(crate::ROUTE_WRITE_READ))
@@ -5136,7 +5132,7 @@ fn the_route_state_writers_read_only_their_own_rows_through_reviewed_statements(
             .iter()
             .filter(|sql| sql.contains(crate::ROUTE_WRITE_READ))
             .count(),
-        8
+        7
     );
     assert_eq!(ran, marked);
 }

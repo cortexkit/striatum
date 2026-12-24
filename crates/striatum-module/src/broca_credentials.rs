@@ -12,7 +12,9 @@ use std::{
 };
 
 use cortexkit_claustrum_client::{ListedCredential, ScopedCredentialListing};
-use striatum_core::{make_route_key, ModelFact};
+#[cfg(test)]
+use striatum_core::make_route_key;
+use striatum_core::ModelFact;
 use subc_protocol::session::{HealthReport, HealthStatus};
 
 use crate::shared::Shared;
@@ -1628,6 +1630,7 @@ impl CredentialData {
         report
     }
 
+    #[cfg(test)]
     pub(crate) fn statically_served_routes(&self, facts: &[ModelFact]) -> HashSet<String> {
         let catalog = facts.iter().collect();
         facts
@@ -1647,6 +1650,7 @@ impl CredentialData {
     /// listing also resolves membership through uniquely matching `serves` vendors.
     /// Restricted models cannot use the catalog fallback: an active credential
     /// in a fresh listing must join the provider and satisfy the login allowlist.
+    #[cfg(test)]
     pub fn served_routes(&self, facts: &[ModelFact], now_ms: u64) -> (Vec<String>, Option<String>) {
         let fallback = self.fallback_reason(now_ms);
         let catalog = facts.iter().collect();
@@ -2709,7 +2713,7 @@ mod tests {
     }
 
     #[test]
-    fn mapped_credentials_join_exact_provider_ids_for_routes_and_panels() {
+    fn mapped_credentials_join_exact_provider_ids_for_routes() {
         let mut cache = BrocaCredentials::default();
         let mut inactive = credential("revoked", &["uncredentialed"]);
         inactive.state = "needs_reauth".into();
@@ -2741,14 +2745,6 @@ mod tests {
         );
         assert_eq!(selection.models, ["anthropic/m1"]);
         assert!(!selection.note.unwrap().contains("unknown"));
-        let (substrate, available) = crate::panel_availability(
-            Some("broca"),
-            HashSet::from(["uncredentialed/m2".into()]),
-            &facts,
-            &shared,
-        );
-        assert_eq!(substrate, striatum_core::AvailabilitySubstrate::Broca);
-        assert_eq!(available, HashSet::from(["anthropic/m1".into()]));
     }
 
     #[tokio::test]
@@ -2783,10 +2779,6 @@ mod tests {
             let selection = crate::select_availability(Some("broca"), Vec::new(), &facts, &shared);
             assert_eq!(selection.models, ["anthropic/m1"]);
             assert!(!selection.note.unwrap().contains("unmapped"));
-            let (substrate, available) =
-                crate::panel_availability(Some("broca"), HashSet::new(), &facts, &shared);
-            assert_eq!(substrate, striatum_core::AvailabilitySubstrate::Broca);
-            assert_eq!(available, HashSet::from(["anthropic/m1".into()]));
 
             // The unmapped row remains visible, but it cannot widen the routes
             // past providers whose IDs are explicitly mapped.

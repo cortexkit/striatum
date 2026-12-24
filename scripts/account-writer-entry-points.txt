@@ -35,7 +35,6 @@ record_model_retirement
 record_provider_cooldown
 update_route_state
 set_decision_outcome
-clear_failure_backoff
 apply_fusiform_catalog
 apply_fusiform_catalog_for_providers
 apply_fusiform_catalog_snapshot_for_providers

@@ -205,19 +205,7 @@ mod account_writer {
             inherited,
             "the catalogue insert must create inherited route state"
         );
-        ok(
-            &operator,
-            "route.model_upsert",
-            json!({"providerID":BORROWED,"modelID":"writer-new-model","elo":1000,"eq":1000}),
-        )
-        .await;
         ok(&operator, "route.clear_cooldown", json!({"routeKey":PLAIN})).await;
-        ok(
-            &operator,
-            "route.clear_failure_backoff",
-            json!({"routeKey":PLAIN}),
-        )
-        .await;
         crate::fusiform_catalog::report_unserved_routes(
             store,
             &Arc::new(std::sync::Mutex::new(

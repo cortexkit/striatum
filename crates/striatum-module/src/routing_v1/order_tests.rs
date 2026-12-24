@@ -1353,17 +1353,43 @@ async fn third_session_error_writes_backoff_active_into_refusal_decision_ledger(
     let explanation: Value =
         serde_json::from_str(row.explanation_json.as_deref().unwrap()).unwrap();
     assert!(explanation["earliestReset"].as_f64().is_some());
-    let cleared = caller
-        .call("route.clear_failure_backoff", &json!({"routeKey":CHEAP}))
-        .await;
-    assert_eq!(cleared.0, FrameType::Response, "{cleared:?}");
-    let prior = &cleared.1["result"]["prior"];
-    assert_eq!(prior["consecutiveTerminalFailures"], 3);
-    assert!(prior["failureBackoffUntil"].as_f64().is_some());
-    assert!(prior["failureBackoffReason"]
-        .as_str()
+    let prior = harness
+        .store()
+        .build_snapshot(crate::now_ms() as f64)
         .unwrap()
-        .contains(message));
+        .by_route[CHEAP]
+        .clone();
+    assert!(prior.failure_backoff_until.is_some());
+    assert!(prior.failure_backoff_reason.unwrap().contains(message));
+    // A later run that completes ends the backoff.
+    let completed = harness
+        .store()
+        .record_decision(&striatum_core::DecisionInput {
+            decision_id: Some("completed-later".into()),
+            target_agent: "prefrontal.mason".into(),
+            requirements_json: "{}".into(),
+            selected_route_key: Some(CHEAP.into()),
+            selected_provider_id: Some("cheap-provider".into()),
+            selected_model_id: Some("model-a".into()),
+            score_json: "{}".into(),
+            rejected_json: "[]".into(),
+            anchor_version: striatum_core::routing_config::ANCHOR_VERSION,
+            ..Default::default()
+        })
+        .unwrap();
+    harness
+        .store()
+        .set_decision_outcome(
+            &completed,
+            &striatum_core::DecisionOutcomeUpdate {
+                provider_outcome: None,
+                outcome: striatum_core::RouteOutcome::Completed,
+                last_error: None,
+                observed_at_ms: crate::now_ms() as i64 + 1,
+                failure_backoff: Default::default(),
+            },
+        )
+        .unwrap();
     assert_eq!(
         route_of(
             &caller

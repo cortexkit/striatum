@@ -521,9 +521,7 @@ fn guards(method: &str, params: &Value) -> bool {
         | ops::ROUTE_CONSUMER_MODELS
         | ops::ROUTE_BUDGET_QUOTE
         | crate::ROUTE_LADDER_CHOICES_OP
-        | crate::ROUTE_WHAT_IF_OP
-        | crate::ROUTE_MODEL_FACT_OP
-        | crate::ROUTE_MODEL_FACTS_OP => true,
+        | crate::ROUTE_WHAT_IF_OP => true,
         _ => false,
     }
 }

@@ -16,8 +16,8 @@ impl World {
             .expect("the shared subscription model exists");
         fact.provider_id = "whole-writer-catalogue".into();
         fact.model_id = format!("generated-{nonce}");
-        self.adapter("catalogue/upsert adapter", |store| {
-            writer::upsert_fact(store, &fact, FactSource::Override)
+        self.adapter("catalogue/operator row", |store| {
+            store.upsert_fact(&fact, FactSource::Override)
         });
         let update = FusiformFactUpdate {
             auth_methods: None,

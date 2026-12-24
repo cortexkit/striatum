@@ -360,6 +360,26 @@ impl World {
         .await;
     }
 
+    /// Whether requests see `route` as cooled now, by its own state or its
+    /// provider's.
+    fn cooled(&self, route: &str) -> bool {
+        let store = self.harness.store();
+        let now = self.now as f64;
+        let provider = striatum_core::derive_provider_key(route).unwrap();
+        striatum_core::route_state_store::route_cooled(
+            striatum_core::RouteStateStore::get_provider_cooldown(store.as_ref(), provider)
+                .unwrap()
+                .as_ref(),
+            &crate::account_state::published(store, self.now as i64)
+                .unwrap()
+                .route_state_snapshot(now)
+                .unwrap(),
+            route,
+            route,
+            now,
+        )
+    }
+
     async fn request_group(&mut self, draw: u8, nonce: u64) {
         let key = format!("generated-{nonce}-{}", self.sequence);
         let subscription = format!("{}/model-c", fixture::SUBSCRIPTION_PROVIDER);
@@ -440,16 +460,9 @@ impl World {
                 self.advance(1);
                 let deadline = self.now + 1_000 + nonce % 100;
                 self.ok(Caller::Operator,"route.record_cooldown",json!({"routeKey":subscription,"capacityKey":subscription,"cooldownUntil":deadline,"providerWide":draw==5,"lastError":"HTTP 503 provider maintenance"})).await;
-                let standing = self
-                    .ok(
-                        Caller::Operator,
-                        "route.cooldown_status",
-                        json!({"routeKey":subscription,"capacityKey":subscription,"now":self.now}),
-                    )
-                    .await;
-                assert_eq!(
-                    standing["cooled"], true,
-                    "the recorded wall did not enforce: {standing}"
+                assert!(
+                    self.cooled(&subscription),
+                    "the recorded wall did not enforce"
                 );
                 let kind = if draw == 5 { "provider" } else { "route" };
                 let key = if draw == 5 {
@@ -733,12 +746,12 @@ async fn generated_request_groups_compare_all_state_after_every_real_step() {
         );
         // Each of 24 paired charge witnesses starts an admission in
         // both the charged and uncharged worlds, adding 24 * 2 comparisons
-        // to the original count of 6,547. The separate rate-limit reopening
+        // to the 6,517 steps of the generated groups. The separate rate-limit reopening
         // case adds another 55 comparisons. Each seed also compares the three
         // steps that admit, report and clear a model retirement. The catalogue
         // group runs 14 times and each time also stores or clears the mark that
         // the model catalog was withdrawn, adding 14 comparisons.
-        assert_eq!((seeds, groups, states), (6, 264, 6_682));
+        assert_eq!((seeds, groups, states), (6, 264, 6_652));
         println!("compared {states} whole states across {seeds} seeds and {groups} generated request groups");
         return;
     };

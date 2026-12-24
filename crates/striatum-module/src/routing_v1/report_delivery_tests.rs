@@ -329,10 +329,7 @@ async fn routing_consumer_legacy_calls_and_mixed_shapes_are_counted_by_principal
         .await;
     let other = harness.bind(reserved("prefrontal"), None).await;
     other
-        .call(
-            "route.model_fact",
-            &json!({"providerID":"example","modelID":"m"}),
-        )
+        .call("route.explain", &json!({"decisionID":"unknown-decision"}))
         .await;
     let counts = harness.store().routing_call_counts().unwrap();
     assert!(counts.counts.iter().any(|c| c.method == "route.select"
@@ -343,7 +340,7 @@ async fn routing_consumer_legacy_calls_and_mixed_shapes_are_counted_by_principal
         .counts
         .iter()
         .any(|c| c.method == "route.select" && c.shape == "mixed" && c.calls == 1));
-    assert!(counts.counts.iter().any(|c| c.method == "route.model_fact"
+    assert!(counts.counts.iter().any(|c| c.method == "route.explain"
         && c.shape == "legacy"
         && c.principal == "reserved:prefrontal"
         && c.calls == 1));
