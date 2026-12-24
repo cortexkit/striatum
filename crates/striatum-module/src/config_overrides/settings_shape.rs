@@ -1,4 +1,4 @@
-//! Reject outdated settings spellings, or translate them when conversion is requested.
+//! Reject outdated settings spellings and name the current ones.
 
 use serde_json::Value;
 
@@ -52,24 +52,8 @@ pub(crate) fn pointer(path: &str, key: &str) -> String {
     format!("{path}/{}", key.replace('~', "~0").replace('/', "~1"))
 }
 
-#[derive(Debug, PartialEq, Eq)]
-pub(crate) enum Edit {
-    Remove(String),
-    Rename { from: String, to: String },
-    Duration(String),
-}
-
-pub(super) fn validate(value: &mut Value) -> Result<(), String> {
-    visit(value, Site::Root, "", &mut None)
-}
-
-/// Convert the most recent pre-managed settings shape. Paths use JSON Pointer;
-/// array removals are reported in descending index order so they can be replayed.
-#[allow(dead_code, reason = "reserved for managed settings conversion")]
-pub(crate) fn convert(mut value: Value) -> Result<(Value, Vec<Edit>), String> {
-    let mut edits = Some(Vec::new());
-    visit(&mut value, Site::Root, "", &mut edits)?;
-    Ok((value, edits.unwrap()))
+pub(super) fn validate(value: &Value) -> Result<(), String> {
+    visit(value, Site::Root, "")
 }
 
 pub(super) fn null_error(path: &str) -> String {
@@ -80,70 +64,31 @@ pub(super) fn null_error(path: &str) -> String {
     }
 }
 
-// Without an edit list, report the first outdated setting without changing it.
-fn visit(
-    value: &mut Value,
-    site: Site,
-    path: &str,
-    edits: &mut Option<Vec<Edit>>,
-) -> Result<(), String> {
+fn visit(value: &Value, site: Site, path: &str) -> Result<(), String> {
     match value {
         Value::Object(fields) => {
             for &(old, new) in site.renames() {
-                let Some(existing) = fields.get(old) else {
-                    continue;
-                };
-                let from = pointer(path, old);
-                let to = pointer(path, new);
-                let Some(edits) = edits else {
-                    return Err(format!("old routing config key {from}; use {to}"));
-                };
-                if fields.contains_key(new) {
+                if fields.contains_key(old) {
                     return Err(format!(
-                        "cannot rename {from} to {to}: both keys are present"
+                        "old routing config key {}; use {}",
+                        pointer(path, old),
+                        pointer(path, new)
                     ));
                 }
-                if !existing.is_null() {
-                    let value = fields.remove(old).unwrap();
-                    fields.insert(new.into(), value);
-                    edits.push(Edit::Rename { from, to });
-                }
-            }
-            if let Some(edits) = edits {
-                fields.retain(|key, value| {
-                    if value.is_null() {
-                        edits.push(Edit::Remove(pointer(path, key)));
-                        false
-                    } else {
-                        true
-                    }
-                });
             }
             for (key, child) in fields {
                 let child_path = pointer(path, key);
                 if let Some(text) = site.duration(key, child) {
-                    if let Some(edits) = edits {
-                        *child = Value::String(text);
-                        edits.push(Edit::Duration(child_path));
-                    } else {
-                        return Err(format!(
-                            "{child_path} must use a duration string; use {text:?}"
-                        ));
-                    }
-                } else {
-                    visit(child, site.child(key), &child_path, edits)?;
+                    return Err(format!(
+                        "{child_path} must use a duration string; use {text:?}"
+                    ));
                 }
+                visit(child, site.child(key), &child_path)?;
             }
         }
         Value::Array(items) => {
-            for index in (0..items.len()).rev() {
-                let child_path = pointer(path, &index.to_string());
-                if let Some(edits) = edits.as_mut().filter(|_| items[index].is_null()) {
-                    items.remove(index);
-                    edits.push(Edit::Remove(child_path));
-                } else {
-                    visit(&mut items[index], Site::Other, &child_path, edits)?;
-                }
+            for (index, item) in items.iter().enumerate() {
+                visit(item, Site::Other, &pointer(path, &index.to_string()))?;
             }
         }
         Value::Null => return Err(null_error(path)),

@@ -755,14 +755,9 @@ async fn remote_engine_operator_rules_refuse_by_consumer_but_ignore_pin_only() {
         selected(&route, &request()).await["engine"]["model"],
         "remote"
     );
-    // The old exclude grammar converts to pin-only entity rules, which are
-    // likewise not a refusal for an engine.
-    let excluded = crate::config_convert::convert_value(
-        json!({"model_routing":{"exclude":{"all":["media-vendor"]}}}),
-    )
-    .unwrap();
+    // A provider rule alone is likewise not a refusal for an engine.
     harness.edit_config(|config| {
-        config["providers"] = excluded["providers"].clone();
+        config["providers"] = json!({"media-vendor":{"pin_only":true}});
         config["models"] = json!({});
     });
     assert_eq!(

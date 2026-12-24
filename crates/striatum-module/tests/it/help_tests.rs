@@ -23,7 +23,6 @@ const KNOWN_FLAGS: &[&str] = &[
     "--version",
     "--help",
     "-h",
-    "config-convert",
     "doctor <command>",
 ];
 

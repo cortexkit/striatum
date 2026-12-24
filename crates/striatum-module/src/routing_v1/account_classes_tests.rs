@@ -37,10 +37,7 @@ mod transient_backoff_select_tests;
 
 fn assert_configured_runner_caller_without_writer(harness: &Harness, frame: &subc_protocol::Frame) {
     let path = harness.store_path().with_extension("caller.jsonc");
-    let config = crate::config_convert::convert_value(json!({
-        "runners": [{"module": RUNNER, "via_vault": true}]
-    }))
-    .unwrap();
+    let config = json!({"runners": [{"module": RUNNER, "via_vault": true}]});
     crate::test_config::write(&path, serde_json::to_vec(&config).unwrap()).unwrap();
     let credentials = harness.credentials();
     let quota_cache = Default::default();
@@ -655,8 +652,8 @@ pub(super) fn catalog_fact(harness: &Harness, fact: &striatum_core::ModelFact) {
         .unwrap();
 }
 
-pub(super) fn setup(provider: &str, converted_live: bool) -> (Arc<Harness>, BrocaCredentials) {
-    setup_at_version(provider, converted_live, None)
+pub(super) fn setup(provider: &str, synthetic_settings: bool) -> (Arc<Harness>, BrocaCredentials) {
+    setup_at_version(provider, synthetic_settings, None)
 }
 
 pub(super) fn account_fact(provider: &str) -> striatum_core::ModelFact {
@@ -676,20 +673,20 @@ pub(super) fn account_fact(provider: &str) -> striatum_core::ModelFact {
 
 pub(super) fn setup_at_version(
     provider: &str,
-    converted_live: bool,
+    synthetic_settings: bool,
     version: Option<u32>,
 ) -> (Arc<Harness>, BrocaCredentials) {
     let harness = Harness::new_at_version("account-classes", version);
-    configure_harness(harness, provider, converted_live, version)
+    configure_harness(harness, provider, synthetic_settings, version)
 }
 
 pub(super) fn setup_from_template(
     provider: &str,
-    converted_live: bool,
+    synthetic_settings: bool,
     template: &std::path::Path,
 ) -> (Arc<Harness>, BrocaCredentials) {
     let harness = Harness::from_template("account-classes", template);
-    configure_harness(harness, provider, converted_live, None)
+    configure_harness(harness, provider, synthetic_settings, None)
 }
 
 fn account_request(provider: &str, id: &str) -> Value {
@@ -980,9 +977,9 @@ async fn pinned_paid_pool_decision_requires_the_selected_provider_not_the_runner
 #[tokio::test]
 async fn ten_default_admissions_never_spend_after_subscription_exhaustion_or_entitlement_refusal() {
     let _clock = crate::InjectedClock::set(NOW);
-    for (provider, converted_live) in [("synthetic", false), ("openai", true)] {
+    for (provider, synthetic_settings) in [("synthetic", false), ("openai", true)] {
         for entitlement in [false, true] {
-            let (harness, _) = setup(provider, converted_live);
+            let (harness, _) = setup(provider, synthetic_settings);
             // Opt automatic spending in while testing the separate account
             // fallback fence after subscription exhaustion.
             harness.edit_config(|config| config["providers"][provider]["pin_only"] = json!(false));
@@ -2791,7 +2788,7 @@ async fn pin_availability_reserve_case(weekly_reset: u64, expected_retry: u64) {
     let _clock = crate::InjectedClock::set(NOW);
     let (harness, _) = setup("synthetic", false);
     harness.edit_config(|config| {
-        config["model_routing"]["keep_free_percent"] = json!({"synthetic":20});
+        config["providers"]["synthetic"]["keep_free_percent"] = json!(20);
     });
     let mut quota = crate::account_quota::AccountQuotaState::default();
     crate::account_quota::apply_provider_reply(

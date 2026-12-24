@@ -260,7 +260,7 @@ async fn route_model_facts_reads_a_live_store_row_with_catalog_fields() {
     let operator_config = rig.dir.join("striatum.jsonc");
     crate::test_config::write(
         &operator_config,
-        r#"{ "model_routing": { "exclude": {"all": ["fixture/wire-only"]} } }"#,
+        r#"{"models":{"fixture/wire-only":{"pin_only":true}}}"#,
     )
     .unwrap();
 

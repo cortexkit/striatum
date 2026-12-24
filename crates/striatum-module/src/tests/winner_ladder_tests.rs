@@ -452,7 +452,7 @@ fn config_reload_excluding_the_winner_announces_once_and_an_unchanged_config_is_
     crate::test_config::write(
         &rig.sources.routing_config,
         serde_json::to_vec(&json!({
-            "model_routing": { "exclude": {"all": [rig.route("incumbent")]} }
+            "models": { (rig.route("incumbent")): {"pin_only": true} }
         }))
         .unwrap(),
     )

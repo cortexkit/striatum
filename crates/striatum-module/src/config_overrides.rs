@@ -99,10 +99,7 @@ mod heap_measurements {
     #[ignore = "repository settings snapshot heap profile; run alone"]
     fn repository_settings_heap() {
         use crate::memory_measurements::{operation, profiler, release};
-        let document = crate::test_config::convert_archived(include_str!(
-            "../fixtures/synthetic-routing-config.jsonc"
-        ))
-        .to_string();
+        let document = include_str!("../fixtures/synthetic-settings.json").to_owned();
         println!(
             "COUNTS repository_settings_document_bytes={}",
             document.len()
@@ -607,6 +604,36 @@ fn parse_config_with_reporter(
     parse_config_with_paths(document, report, |_| {})
 }
 
+/// Quota families come from the usage service now. A settings file that still
+/// maps models to them keeps working: the table is taken out, and the returned
+/// paths let the caller warn about it.
+fn remove_ignored_quota_families(
+    root: &mut serde_json::Map<String, serde_json::Value>,
+) -> Vec<String> {
+    let mut removed = Vec::new();
+    let mut remove = |accounts: Option<&mut serde_json::Value>, path: String| {
+        if accounts
+            .and_then(serde_json::Value::as_object_mut)
+            .is_some_and(|accounts| accounts.remove("model_families").is_some())
+        {
+            removed.push(path);
+        }
+    };
+    remove(root.get_mut("accounts"), "accounts.model_families".into());
+    if let Some(providers) = root
+        .get_mut("providers")
+        .and_then(serde_json::Value::as_object_mut)
+    {
+        for (name, provider) in providers {
+            remove(
+                provider.get_mut("accounts"),
+                format!("providers.{name}.accounts.model_families"),
+            );
+        }
+    }
+    removed
+}
+
 fn parse_config_with_paths(
     document: &str,
     mut report: impl FnMut(&str),
@@ -615,58 +642,8 @@ fn parse_config_with_paths(
     let mut json = jsonc_to_json(document)?;
     let mut value: serde_json::Value =
         serde_json::from_str(&json).map_err(|error| error.to_string())?;
-    if value.get("substrates").is_some()
-        || value
-            .get("model_routing")
-            .is_some_and(|section| section.get("substrates").is_some())
-    {
-        return Err("config_key_removed: substrates; removed along with legacy route.select; delete this key".into());
-    }
-    if value.get("model_naming").is_some()
-        || value
-            .get("model_routing")
-            .is_some_and(|section| section.get("model_naming").is_some())
-    {
-        return Err("config_key_removed: model_naming; removed with the retired plugin model-resolution operations; delete this key".into());
-    }
-    if value.get("model_families").is_some() {
-        return Err("config_key_removed: model_families; families now come from Fusiform's model.lineage; delete this section".into());
-    }
-    if value.get("elo_overrides").is_some() {
-        return Err(
-            "config_key_removed: elo_overrides; move each entry to models.<id>.elo, or run `ck-striatum config-convert`"
-                .into(),
-        );
-    }
-    if value
-        .get("accounts")
-        .and_then(|accounts| accounts.get("enabled"))
-        .is_some()
-    {
-        return Err(format!(
-            "old routing config key accounts.enabled; run {} <input> <output>",
-            crate::config_convert::COMMAND
-        ));
-    }
-    if value
-        .get("accounts")
-        .and_then(|accounts| accounts.get("shadow"))
-        .is_some()
-    {
-        return Err("invalid routing config: unknown field `shadow` under accounts; delete the retired setting".into());
-    }
-    crate::config_convert::reject_removed_variants(&value)?;
-    crate::config_convert::reject_flat_pins(&value)?;
-    for key in ["model_routing", "account_selection", "score_alias"] {
-        if value.get(key).is_some() {
-            return Err(format!(
-                "old routing config key {key}; run {} <input> <output>",
-                crate::config_convert::COMMAND
-            ));
-        }
-    }
     if let Some(root) = value.as_object_mut() {
-        let removed = crate::config_convert::remove_account_model_families(root);
+        let removed = remove_ignored_quota_families(root);
         if !removed.is_empty() {
             // Re-serialize only the edited sections. Every other section keeps
             // its raw text, because a round trip through Value reorders map keys.
@@ -709,7 +686,7 @@ fn parse_config_with_paths(
             }
         }
     }
-    settings_shape::validate(&mut value)?;
+    settings_shape::validate(&value)?;
     let mut config: RoutingConfigFile =
         serde_json::from_str(&json).map_err(|error| format!("invalid routing config: {error}"))?;
     config.model_limits.validate()?;
@@ -744,6 +721,7 @@ fn parse_config_with_paths(
     Ok(config)
 }
 
+#[cfg(test)]
 pub(crate) fn validate_document(document: &str) -> Result<(), String> {
     parse_config(document).map(|_| ())
 }
@@ -1539,7 +1517,8 @@ mod live_snapshot_tests {
     fn compiled_policy_is_snapshot_owned_and_revision_detects_same_stamp_edits() {
         let scratch = cortexkit_test_support::ScratchDir::new("compiled-policy-revision");
         let path = scratch.path().join("routing.jsonc");
-        crate::test_config::write(&path, r#"{"model_routing":{"subscription":["aaaa"]}}"#).unwrap();
+        crate::test_config::write(&path, r#"{"providers":{"aaaa":{"subscription":true}}}"#)
+            .unwrap();
         let metadata = std::fs::metadata(&path).unwrap();
         let now = Instant::now();
         let old = live_config_at(&path, now).unwrap();
@@ -1561,7 +1540,8 @@ mod live_snapshot_tests {
         ));
         assert!(Arc::ptr_eq(&old, &live_config_at(&path, now).unwrap()));
 
-        crate::test_config::write(&path, r#"{"model_routing":{"subscription":["bbbb"]}}"#).unwrap();
+        crate::test_config::write(&path, r#"{"providers":{"bbbb":{"subscription":true}}}"#)
+            .unwrap();
         std::fs::File::options()
             .write(true)
             .open(&path)
@@ -1592,14 +1572,18 @@ mod live_snapshot_tests {
             .join(format!("routing-config-debounce-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("routing.jsonc");
-        crate::test_config::write(&path, r#"{"model_routing":{"subscription":["meta"]}}"#).unwrap();
+        let subscribed = |provider: &str| {
+            serde_json::json!({"providers": {
+                (provider): {"subscription": true},
+                "ollama-cloud": {"subscription": true},
+                "opencode-go": {"subscription": true}
+            }})
+            .to_string()
+        };
         let now = Instant::now();
+        crate::test_config::write(&path, subscribed("meta")).unwrap();
         let held = live_config_at(&path, now).unwrap();
-        crate::test_config::write(
-            &path,
-            r#"{"model_routing":{"subscription":["other-provider"]}}"#,
-        )
-        .unwrap();
+        crate::test_config::write(&path, subscribed("other-provider")).unwrap();
         assert!(Arc::ptr_eq(&held, &live_config_at(&path, now).unwrap()));
         assert!(Arc::ptr_eq(
             &held,
@@ -1720,13 +1704,13 @@ fn default_pin_origin_callers() -> Vec<String> {
 
 /// The agents a person talks to directly. Without them, a computer with no
 /// settings would hold the person's own chats back like background work as soon
-/// as a plan keeps quota free. The converter writes the same names, and they are
-/// data because some are also the names of runners, which code never states.
+/// as a plan keeps quota free. The names are data because some are also the names
+/// of runners, which code never states.
 fn default_head_agents() -> Vec<String> {
     static NAMES: OnceLock<Vec<String>> = OnceLock::new();
     NAMES
         .get_or_init(|| {
-            serde_json::from_value(crate::config_convert::defaults()["head_agents"].take())
+            serde_json::from_str(include_str!("../data/head_agents.json"))
                 .expect("the built-in head agents are a list of names")
         })
         .clone()
@@ -3112,7 +3096,7 @@ mod tests {
 
         crate::test_config::write(
             &config_path,
-            r#"{"model_routing":{"models":{"anthropic/claude-opus-4-5":{"vision":false,"eq":1600}}}}"#,
+            r#"{"models":{"anthropic/claude-opus-4-5":{"vision":false,"eq":1600}}}"#,
         )
         .unwrap();
         apply_overrides_from_config(&store, &config_path).unwrap();
@@ -3122,7 +3106,7 @@ mod tests {
 
         crate::test_config::write(
             &config_path,
-            r#"{"model_routing":{"models":{"anthropic/claude-opus-4-5":{"eq":1600}}}}"#,
+            r#"{"models":{"anthropic/claude-opus-4-5":{"eq":1600}}}"#,
         )
         .unwrap();
         apply_overrides_from_config(&store, &config_path).unwrap();
@@ -3152,7 +3136,7 @@ mod tests {
         store.upsert_fact(&placed, FactSource::Override).unwrap();
         crate::test_config::write(
             &config_path,
-            r#"{"model_routing":{"models":{"anthropic/claude-opus-4-5":{"cost_per_mtok_out":1}}}}"#,
+            r#"{"models":{"anthropic/claude-opus-4-5":{"cost_per_mtok_out":1}}}"#,
         )
         .unwrap();
 
@@ -3195,7 +3179,7 @@ mod tests {
 
         crate::test_config::write(
             &config_path,
-            r#"{"model_routing":{"models":{"anthropic/claude-opus-4-5":{"eq":1600}}}}"#,
+            r#"{"models":{"anthropic/claude-opus-4-5":{"eq":1600}}}"#,
         )
         .unwrap();
         apply_overrides_from_config(&store, &config_path).unwrap();
@@ -3234,13 +3218,13 @@ mod tests {
 
         crate::test_config::write(
             &config_path,
-            r#"{"model_routing":{"models":{"anthropic/claude-opus-4-5":{"vision":false,"cost_per_mtok_out":1}}}}"#,
+            r#"{"models":{"anthropic/claude-opus-4-5":{"vision":false,"cost_per_mtok_out":1}}}"#,
         )
         .unwrap();
         apply_overrides_from_config(&store, &config_path).unwrap();
         crate::test_config::write(
             &config_path,
-            r#"{"model_routing":{"models":{"anthropic/claude-opus-4-5":{"vision":false}}}}"#,
+            r#"{"models":{"anthropic/claude-opus-4-5":{"vision":false}}}"#,
         )
         .unwrap();
         apply_overrides_from_config(&store, &config_path).unwrap();
@@ -3299,9 +3283,7 @@ mod tests {
         crate::test_config::write(
             &config_path,
             serde_json::json!({
-                "model_routing": {
-                    "models": { route_key.clone(): { "output_tokens_per_second": 1200.0 } }
-                }
+                "models": { route_key.clone(): { "output_tokens_per_second": 1200.0 } }
             })
             .to_string(),
         )
@@ -3338,9 +3320,7 @@ mod tests {
         crate::test_config::write(
             &config_path,
             serde_json::json!({
-                "model_routing": {
-                    "models": { route_key.clone(): { "output_tokens_per_second": 1200.0 } }
-                }
+                "models": { route_key.clone(): { "output_tokens_per_second": 1200.0 } }
             })
             .to_string(),
         )
@@ -3354,8 +3334,7 @@ mod tests {
             )
             .unwrap();
         assert!(store.get_fact_by_route_key(&route_key).is_err());
-        crate::test_config::write(&config_path, r#"{ "model_routing": { "models": {} } }"#)
-            .unwrap();
+        crate::test_config::write(&config_path, r#"{"models":{}}"#).unwrap();
         let error = apply_overrides_from_config(&store, &config_path).unwrap_err();
         assert!(error.contains("reading stale override base"), "{error}");
         let _ = std::fs::remove_dir_all(dir);
@@ -3388,16 +3367,15 @@ mod tests {
         let config_path = dir.join("routing.jsonc");
         crate::test_config::write(
             &config_path,
-            r##"{ "model_routing": { "models": {
-                "anthropic/claude-opus-5": { "speed_multiplier": 0.9 }
-            } } }"##,
+            r##"{
+                "models":{"anthropic/claude-opus-5":{"speed_multiplier":0.9}}
+            }"##,
         )
         .unwrap();
         apply_overrides_from_config(&store, &config_path).unwrap();
 
         // Round 2: the override is removed from config entirely.
-        crate::test_config::write(&config_path, r#"{ "model_routing": { "models": {} } }"#)
-            .unwrap();
+        crate::test_config::write(&config_path, r#"{"models":{}}"#).unwrap();
         apply_overrides_from_config(&store, &config_path).unwrap();
 
         // The fact must still exist, demoted to seed, not deleted.
@@ -3439,7 +3417,7 @@ mod tests {
         let config_path = dir.join("routing.jsonc");
         crate::test_config::write(
             &config_path,
-            r#"{ "model_routing": { "consecutive_terminal_failure_threshold": 5 } }"#,
+            r#"{"consecutive_terminal_failure_threshold":5}"#,
         )
         .unwrap();
         assert_eq!(
@@ -3451,7 +3429,7 @@ mod tests {
 
         crate::test_config::write(
             &config_path,
-            r#"{ "model_routing": { "consecutive_terminal_failure_threshold": 0 } }"#,
+            r#"{"consecutive_terminal_failure_threshold":0}"#,
         )
         .unwrap();
         assert!(super::read_failure_backoff_config(&config_path).is_err());
@@ -3479,18 +3457,13 @@ mod tests {
 
         // File with the key → returns clamped value.
         let config_path = dir.join("striatum.jsonc");
-        crate::test_config::write(
-            &config_path,
-            r#"{ "model_routing": { "min_best_effort_adequacy": 0.35 } }"#,
-        )
-        .unwrap();
+        crate::test_config::write(&config_path, r#"{"min_best_effort_adequacy":0.35}"#).unwrap();
         let val = super::read_min_best_effort_adequacy(&config_path).unwrap();
         assert_eq!(val, Some(0.35));
 
         // File without the key → None.
         let config_path2 = dir.join("striatum-empty.jsonc");
-        crate::test_config::write(&config_path2, r#"{ "model_routing": { "models": {} } }"#)
-            .unwrap();
+        crate::test_config::write(&config_path2, r#"{"models":{}}"#).unwrap();
         assert_eq!(
             super::read_min_best_effort_adequacy(&config_path2).unwrap(),
             None
@@ -3498,11 +3471,7 @@ mod tests {
 
         // File with NaN key → error.
         let config_path3 = dir.join("striatum-nan.jsonc");
-        crate::test_config::write(
-            &config_path3,
-            r#"{ "model_routing": { "min_best_effort_adequacy": NaN } }"#,
-        )
-        .unwrap();
+        crate::test_config::write(&config_path3, r#"{"min_best_effort_adequacy":NaN}"#).unwrap();
         assert!(super::read_min_best_effort_adequacy(&config_path3).is_err());
 
         let _ = std::fs::remove_dir_all(&dir);
@@ -3528,7 +3497,7 @@ mod tests {
         let path = dir.join("striatum.jsonc");
         crate::test_config::write(
             &path,
-            r#"{"model_routing":{"providers_without_prompt_cache":["ollama-cloud"," custom ","ollama-cloud"]}}"#,
+            r#"{"providers":{"ollama-cloud":{"prompt_cache":false},"custom":{"prompt_cache":false}}}"#,
         )
         .unwrap();
         assert_eq!(
@@ -3537,7 +3506,7 @@ mod tests {
         );
         crate::test_config::write(
             &path,
-            r#"{"model_routing":{"providers_without_prompt_cache":["cacheless-two"]}}"#,
+            r#"{"providers":{"cacheless-two":{"prompt_cache":false}}}"#,
         )
         .unwrap();
         assert_eq!(
@@ -3573,11 +3542,8 @@ mod tests {
             std::fs::read_to_string(path).map_err(|error| error.to_string())
         };
 
-        crate::test_config::write(
-            &path,
-            r#"{"model_routing":{"providers_without_prompt_cache":["first"]}}"#,
-        )
-        .unwrap();
+        crate::test_config::write(&path, r#"{"providers":{"first":{"prompt_cache":false}}}"#)
+            .unwrap();
         set_mtime(1_700_000_000);
         assert_eq!(
             read_providers_without_prompt_cache_with_reader(&path, read_file).unwrap(),
@@ -3593,11 +3559,8 @@ mod tests {
             "unchanged mtime reused cache"
         );
 
-        crate::test_config::write(
-            &path,
-            r#"{"model_routing":{"providers_without_prompt_cache":["second"]}}"#,
-        )
-        .unwrap();
+        crate::test_config::write(&path, r#"{"providers":{"second":{"prompt_cache":false}}}"#)
+            .unwrap();
         set_mtime(1_700_000_001);
         assert_eq!(
             read_providers_without_prompt_cache_with_reader(&path, read_file).unwrap(),
@@ -3616,7 +3579,7 @@ mod tests {
 
         crate::test_config::write(
             &path,
-            r#"{"model_routing":{"providers_without_prompt_cache":["repaired"]}}"#,
+            r#"{"providers":{"repaired":{"prompt_cache":false}}}"#,
         )
         .unwrap();
         set_mtime(1_700_000_003);
@@ -3672,10 +3635,13 @@ mod tests {
             &path,
             r#"{
               // routing fence
-              "model_routing": {
-                "exclude": {"all": ["anthropic", " ollama-cloud/glm-5.1 ", ""]},
-                "subscription": ["kimi-for-coding"],
+              "providers": {
+                "anthropic": {"pin_only": true},
+                "kimi-for-coding": {"subscription": true},
+                "ollama-cloud": {"subscription": true},
+                "opencode-go": {"subscription": true},
               },
+              "models": {"ollama-cloud/glm-5.1": {"pin_only": true}},
             }"#,
         )
         .unwrap();
@@ -3697,11 +3663,7 @@ mod tests {
         );
 
         // A live edit takes effect on the next read with no restart.
-        crate::test_config::write(
-            &path,
-            r#"{ "model_routing": { "exclude": {"all": ["xai"]} } }"#,
-        )
-        .unwrap();
+        crate::test_config::write(&path, r#"{"providers":{"xai":{"pin_only":true}}}"#).unwrap();
         set_mtime(1_700_000_001);
         let reloaded = read_operator_routing_policy_with_reader(&path, read_file);
         assert_eq!(reloaded.exclude, vec!["xai"]);
@@ -3754,11 +3716,8 @@ mod tests {
             std::fs::read_to_string(path).map_err(|error| error.to_string())
         };
 
-        crate::test_config::write(
-            &path,
-            r#"{ "model_routing": { "exclude": {"all": ["anthropic"]} } }"#,
-        )
-        .unwrap();
+        crate::test_config::write(&path, r#"{"providers":{"anthropic":{"pin_only":true}}}"#)
+            .unwrap();
         set_mtime(1_700_000_000);
         assert_eq!(
             read_operator_routing_policy_with_reader(&path, read_file).exclude,
@@ -3792,11 +3751,7 @@ mod tests {
         );
 
         // Repairing it is an edit, so the new policy is picked up.
-        crate::test_config::write(
-            &path,
-            r#"{ "model_routing": { "exclude": {"all": ["xai"]} } }"#,
-        )
-        .unwrap();
+        crate::test_config::write(&path, r#"{"providers":{"xai":{"pin_only":true}}}"#).unwrap();
         set_mtime(1_700_000_002);
         assert_eq!(
             read_operator_routing_policy_with_reader(&path, read_file).exclude,
@@ -3829,7 +3784,7 @@ mod tests {
 
         crate::test_config::write(
             &path,
-            r#"{"model_routing":{"demand_exponent":0.4,"elo_overrides":{"openai/gpt-5.6-sol":1800,"typo/missing":9999}}}"#,
+            r#"{"models":{"openai/gpt-5.6-sol":{"elo":1800},"typo/missing":{"elo":9999}},"demand_exponent":0.4}"#,
         )
         .unwrap();
         let first = apply_live_selection_config(&path, &mut facts).unwrap();
@@ -3841,7 +3796,7 @@ mod tests {
         facts = model_facts_seed().to_vec();
         crate::test_config::write(
             &path,
-            r#"{"model_routing":{"demand_exponent":0.25,"elo_overrides":{"openai/gpt-5.6-sol":1750}}}"#,
+            r#"{"models":{"openai/gpt-5.6-sol":{"elo":1750}},"demand_exponent":0.25}"#,
         )
         .unwrap();
         let second = apply_live_selection_config(&path, &mut facts).unwrap();
@@ -3883,7 +3838,7 @@ mod overqualification_config_tests {
         };
         assert_eq!(apply(None).unwrap().overqualification.mode, CostScaled);
         assert_eq!(
-            apply(Some(r#"{ "model_routing": { "demand_exponent": 0.35 } }"#))
+            apply(Some(r#"{"demand_exponent":0.35}"#))
                 .unwrap()
                 .overqualification
                 .mode,
@@ -3901,34 +3856,19 @@ mod overqualification_config_tests {
 
     #[test]
     fn overqualification_fields_override_one_at_a_time_and_bad_values_are_refused() {
-        let config = apply(Some(
-            r#"{ "model_routing": { "overqualification": { "threshold": 30, "base": 0.1 } } }"#,
-        ))
-        .unwrap();
+        let config = apply(Some(r#"{"overqualification":{"threshold":30,"base":0.1}}"#)).unwrap();
         assert_eq!(config.overqualification.threshold, 30.0);
         assert_eq!(config.overqualification.doubling, 10.0);
         assert_eq!(config.overqualification.base, 0.1);
 
-        let off = apply(Some(
-            r#"{ "model_routing": { "overqualification": { "base": 0 } } }"#,
-        ))
-        .unwrap();
+        let off = apply(Some(r#"{"overqualification":{"base":0}}"#)).unwrap();
         assert_eq!(off.overqualification.term(70.0), 0.0);
 
-        let error = apply(Some(
-            r#"{ "model_routing": { "overqualification": { "doubling": 0 } } }"#,
-        ))
-        .unwrap_err();
+        let error = apply(Some(r#"{"overqualification":{"doubling":0}}"#)).unwrap_err();
         assert!(error.contains("model_routing.overqualification"), "{error}");
-        assert!(apply(Some(
-            r#"{ "model_routing": { "overqualification": { "base": -1 } } }"#
-        ))
-        .is_err());
+        assert!(apply(Some(r#"{"overqualification":{"base":-1}}"#)).is_err());
         assert!(
-            apply(Some(
-                r#"{ "model_routing": { "overqualification": { "treshold": 30 } } }"#
-            ))
-            .is_err(),
+            apply(Some(r#"{"overqualification":{"treshold":30}}"#)).is_err(),
             "a misspelt field is refused, not silently ignored"
         );
     }
@@ -4056,11 +3996,10 @@ mod route_pricing_tests {
         let path = dir.join("routing.jsonc");
         crate::test_config::write(
             &path,
-            r#"{"model_routing":{
-                "subscription_multipliers":{"openai":40.0},
-                "keep_free_percent":{"anthropic":20},
-                "models":{"openai/special-route":{"subscription_multiplier":5.0,"speed_multiplier":0.5}}
-            }}"#,
+            r#"{
+                "models":{"openai/special-route":{"subscription_multiplier":5.0,"speed_multiplier":0.5}},
+                "providers":{"openai":{"subscription_multiplier":40.0},"anthropic":{"keep_free_percent":20}}
+            }"#,
         )
         .unwrap();
         let held = settle_live_config(&path);
@@ -4084,7 +4023,7 @@ mod route_pricing_tests {
         // An invalid edit is refused whole, so the published pricing stays.
         crate::test_config::write(
             &path,
-            r#"{"model_routing":{"keep_free_percent":{"anthropic":101}}}"#,
+            r#"{"providers":{"anthropic":{"keep_free_percent":101}}}"#,
         )
         .unwrap();
         assert!(Arc::ptr_eq(&held, &settle_live_config(&path)));
@@ -4092,7 +4031,7 @@ mod route_pricing_tests {
         // A valid edit publishes new pricing; the held snapshot is unchanged.
         crate::test_config::write(
             &path,
-            r#"{"model_routing":{"keep_free_percent":{"anthropic":0}}}"#,
+            r#"{"providers":{"anthropic":{"keep_free_percent":0}}}"#,
         )
         .unwrap();
         let next = settle_live_config(&path);

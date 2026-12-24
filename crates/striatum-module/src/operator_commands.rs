@@ -4,7 +4,7 @@
 use std::{ffi::OsString, path::PathBuf};
 
 use crate::{
-    account_quota, config_convert, config_overrides, print_manifest, print_manifest_bare,
+    account_quota, config_overrides, print_manifest, print_manifest_bare,
     quota_consumer::QuotaConsumer, registration_session,
     route_transport::run_route_handler_off_async_workers, routing_cli, routing_clock::now_ms, run,
     shutdown, startup_settings::ModuleConfig, ModuleError, SharedStore,
@@ -24,15 +24,6 @@ pub(super) async fn async_main(
             return Ok(());
         }
         StartupMode::Routing(command) => return command.run().await,
-        StartupMode::ConfigConvert { input, output } => {
-            let input = std::fs::read_to_string(input)
-                .map_err(|error| ModuleError::Message(error.to_string()))?;
-            let converted = config_convert::convert(&input).map_err(ModuleError::Message)?;
-            config_overrides::validate_document(&converted).map_err(ModuleError::Message)?;
-            std::fs::write(output, converted)
-                .map_err(|error| ModuleError::Message(error.to_string()))?;
-            return Ok(());
-        }
         StartupMode::Version => {
             println!("{}", version_text());
             return Ok(());
@@ -123,7 +114,6 @@ pub(super) fn help_text() -> String {
         "  ck-striatum --manifest",
         "  ck-striatum --print-config-schema",
         "  ck-striatum --account-quota-dry-run --subc <connection-file> [--capture <dir>]",
-        "  ck-striatum config-convert <input> <output>",
         "  ck-striatum doctor <command>",
         "  ck-striatum fences <command>",
         "  ck-striatum what-if <consumer> [options]",
@@ -143,7 +133,6 @@ pub(super) fn help_text() -> String {
         "  --print-config-schema: print the routing config JSON Schema and exit.",
         "  --account-quota-dry-run: fetch Insula once as an ordinary consumer and print the account views as JSON; writes no store and consults no vault.",
         "  --capture <dir>: with --account-quota-dry-run, save the raw usage reply under <dir>/usage-get-all.json.",
-        "  config-convert <input> <output>: convert an old-shape routing config file to the current shape.",
         "  --version: print the program name, version and build commit, and exit.",
         "  -h, --help: print this help and exit.",
     ]
@@ -156,10 +145,6 @@ pub(super) enum StartupMode {
     Help,
     RoutingHelp(&'static str),
     Routing(routing_cli::Command),
-    ConfigConvert {
-        input: PathBuf,
-        output: PathBuf,
-    },
     Version,
     PrintManifest,
     /// The bare `ModuleManifest` HELLO registers, for `ck daemon lint`:
@@ -232,10 +217,9 @@ pub(super) fn parse_startup_mode(
 ) -> Result<StartupMode, ModuleError> {
     let args = args.into_iter().collect::<Vec<_>>();
     let help = args.iter().any(|arg| arg == "--help" || arg == "-h");
-    let config_convert = args.first().is_some_and(|arg| arg == "config-convert");
     // Like help, `--version` answers whatever else is on the line: it is a
     // question about the binary, not a mode that needs its arguments.
-    if !help && !config_convert && args.iter().any(|arg| arg == "--version") {
+    if !help && args.iter().any(|arg| arg == "--version") {
         return Ok(StartupMode::Version);
     }
     if let Some(mode) = routing_cli::parse_command(&args, help) {
@@ -243,18 +227,6 @@ pub(super) fn parse_startup_mode(
     }
     if help {
         return Ok(StartupMode::Help);
-    }
-    if config_convert {
-        return match args.as_slice() {
-            [_, input, output] => Ok(StartupMode::ConfigConvert {
-                input: PathBuf::from(input),
-                output: PathBuf::from(output),
-            }),
-            _ => Err(ModuleError::Message(format!(
-                "usage: {} <input> <output>",
-                config_convert::COMMAND
-            ))),
-        };
     }
     if let Some(command) = args
         .first()

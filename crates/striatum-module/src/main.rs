@@ -32,7 +32,6 @@ mod catalog_handlers;
 mod catalog_targets;
 mod catalog_trust;
 mod concurrency_caps;
-mod config_convert;
 mod config_overrides;
 mod config_policy;
 mod credential_fences;

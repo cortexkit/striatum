@@ -924,7 +924,6 @@ Routing adds no commands to `ck`. Its program, `ck-striatum`, is in CortexKit's 
 - `ck-striatum --check-config` checks your routing settings file without starting routing, and prints the file's path and a short summary.
 - `ck-striatum --print-config-schema` prints the settings schema as JSON.
 - `ck-striatum --print-manifest` prints the module's manifest as JSON.
-- `ck-striatum config-convert <input> <output>` converts a settings file written in an older format to the current one, checks the result, and writes it to `<output>`.
 
 ## Troubleshooting
 

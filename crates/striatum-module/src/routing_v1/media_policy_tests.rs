@@ -58,11 +58,9 @@ async fn media_policy_model_pin_only_for_matches_whole_consumer_segments() {
                 });
                 assert_eq!(select(&route, &params).await["engine"]["model"], expected);
             }
-            let converted = crate::config_convert::convert_value(json!({
-                "model_routing":{"exclude":{"all":["media-vendor/a-manual"]}}
-            }))
-            .unwrap();
-            h.edit_config(|config| config["models"] = converted["models"].clone());
+            h.edit_config(|config| {
+                config["models"] = json!({"media-vendor/a-manual":{"pin_only":true}});
+            });
             assert_eq!(select(&route, &params).await["engine"]["model"], "z-auto");
             h.edit_config(|config| {
                 config["models"]["media-vendor/a-manual"] = json!({"pin_only":false});
@@ -119,14 +117,9 @@ async fn media_policy_provider_chat_pin_rules_leave_gemini_automatic() {
             credential.provider_ids = vec!["google".into()];
             h.set_credentials(media_credentials(vec![credential]));
             let route = h.bind(reserved("colliculus"), None).await;
-            let converted = crate::config_convert::convert_value(json!({
-                "model_routing":{"exclude":{"all":["google"]}}
-            }))
-            .unwrap();
             for rules in [
                 json!({"pin_only":true}),
                 json!({"pin_only_for":["colliculus"]}),
-                converted["providers"]["google"].clone(),
             ] {
                 h.edit_config(|config| {
                     config["providers"] = json!({"google":rules});

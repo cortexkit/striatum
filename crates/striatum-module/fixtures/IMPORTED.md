@@ -75,7 +75,9 @@ only on the decoded live rows; the imported replies are unchanged.
 
 ## Synthetic replacements
 
-- `synthetic-routing-config.jsonc`: synthetic legacy `model_routing`/`account_selection` JSONC settings for converter and account-class tests.
+- `synthetic-routing-config.jsonc`: synthetic settings in the form from before the first release. The routing baseline pins its bytes; nothing loads it.
+- `synthetic-settings.json`: the same settings in today's form, for account-class tests.
+- `standard-settings.json`: settings that name one runner and every consumer of a full installation, for tests that need consumers but no limits.
 - `synthetic-head-choices-broca-inputs.json`: synthetic catalog, billing-plane, settings, runner-tier, and vault inputs that reproduce the published `route.head_choices` reply.
 - `synthetic-insula-usage-claude.json`: synthetic Insula `usage.get` reply with five accounts and short, weekly, and per-model windows.
 - `synthetic-insula-usage-opencode-go.json`: synthetic Insula `usage.get` reply for a bare OpenCode Go key, with a monthly window that names its period without declaring a fixed duration.

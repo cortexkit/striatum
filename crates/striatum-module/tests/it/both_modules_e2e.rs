@@ -159,7 +159,7 @@ async fn start_both_modules_daemon(setup: Setup) -> RealDaemon {
         serde_json::to_vec_pretty(&subc_jsonc).unwrap(),
     )
     .unwrap();
-    write_operator_routing_config(&routing_module, &config_dir);
+    write_operator_routing_config(&config_dir);
     score_models(&config_dir.join("striatum.jsonc"));
     (setup.prepare)(&config_dir, &data_home);
 
