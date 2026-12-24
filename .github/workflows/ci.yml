@@ -28,7 +28,7 @@ jobs:
           - platform: macOS
             runner: macos-latest
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
           persist-credentials: false
 
@@ -36,7 +36,7 @@ jobs:
         run: rustup toolchain install --profile minimal
 
       - uses: taiki-e/install-action@cargo-nextest
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:
           python-version: '3.12'
 
@@ -62,7 +62,7 @@ jobs:
           - platform: windows-arm64
             runner: windows-11-arm
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
           persist-credentials: false
 
