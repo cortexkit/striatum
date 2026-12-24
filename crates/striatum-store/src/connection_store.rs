@@ -422,7 +422,7 @@ impl ConnectionStore {
             }
         };
         if let Err(error) = &result {
-            self.note_failed_write(&error.to_string());
+            self.note_failed_write(StorageFault::behind(error), error);
         }
         // Release the writer before formatting or printing a slow-holder line.
         crate::job_timing::writer_held(held.get(), caller);
@@ -431,13 +431,17 @@ impl ConnectionStore {
 
     /// Remember why a write failed, if the disk or the database file is the
     /// reason. An error in one statement says nothing about later writes.
-    pub(crate) fn note_failed_write(&self, error: &str) {
-        let Some(fault) = StorageFault::in_text(error) else {
+    pub(crate) fn note_failed_write(
+        &self,
+        fault: Option<StorageFault>,
+        error: &dyn std::fmt::Display,
+    ) {
+        let Some(fault) = fault else {
             return;
         };
         let mut failed = self.failed_write();
         if failed.replace(fault) != Some(fault) {
-            tracing::warn!(error, "routing's store can't be written");
+            tracing::warn!(%error, "routing's store can't be written");
         }
     }
 

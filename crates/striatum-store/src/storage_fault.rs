@@ -1,11 +1,14 @@
 //! Faults of the disk and the database files, told apart from faults in
 //! routing itself.
 //!
-//! Errors reach routing's answers as text: the shared store library passes on
-//! SQLite's messages, not its codes. SQLite's messages are fixed, so the text is
-//! enough to recognize a fault.
+//! The shared store library says by itself whether the disk is full or the file
+//! is damaged. That only helps where its error is still at hand: the store's
+//! interface hands on every error as text, and so do routing's answers. SQLite's
+//! messages are fixed, so the text is enough to recognize a fault there.
 
 use std::io::ErrorKind;
+
+use cortexkit_store::StoreError;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StorageFault {
@@ -46,6 +49,19 @@ const MESSAGES: [(&str, StorageFault); 13] = [
 ];
 
 impl StorageFault {
+    /// The storage fault behind an error of the store library. SQLite has more
+    /// than one message for damage, such as the one that names a broken table
+    /// definition, but the library goes by SQLite's code.
+    pub(crate) fn behind(error: &StoreError) -> Option<Self> {
+        if error.is_damaged() {
+            Some(Self::Damaged)
+        } else if error.is_storage_full() {
+            Some(Self::DiskFull)
+        } else {
+            Self::in_text(&error.to_string())
+        }
+    }
+
     /// The storage fault that `error` is about, if it is about one.
     pub fn in_text(error: &str) -> Option<Self> {
         MESSAGES
