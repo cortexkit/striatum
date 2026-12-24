@@ -43,6 +43,28 @@ jobs:
       - name: Run the routing test gate
         run: bash scripts/rust-test-gate.sh
 
+  service-test:
+    name: Test (with the CortexKit service)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+
+      - name: Install the pinned Rust toolchain
+        run: rustup toolchain install --profile minimal
+
+      - uses: taiki-e/install-action@cargo-nextest
+
+      # The commit is the first one of the oldest service version that a release
+      # accepts (STRIATUM_REQUIRES_CORE in release.yml), so raise both together.
+      # A fixed commit also keeps another repository's work from failing this run.
+      - name: Run routing under the real service
+        env:
+          SUBCONSCIOUS_REF: 53e8ba1af42cde1f4c75f456e6f74f2972a7fb7a
+        run: bash scripts/real-programs-test.sh 'test(/^real_daemon_e2e::/)'
+
   windows-test:
     name: Test (${{ matrix.platform }}, part ${{ matrix.part }} of 2)
     runs-on: ${{ matrix.runner }}
