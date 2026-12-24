@@ -237,3 +237,42 @@ async fn a_refused_statement_is_not_a_storage_fault() {
         .unwrap_err();
     assert_eq!(harness.store().failed_write(), None);
 }
+
+/// The state holds every admission and affinity. Loading it takes seconds on a
+/// large store, and a full disk fails every request.
+#[tokio::test]
+async fn failed_account_requests_do_not_load_the_account_state_again() {
+    let (harness, _) = setup("synthetic", false);
+    let runner = harness.bind(reserved("class-runner"), None).await;
+    ok(&runner, "route.account_for", &account("before")).await;
+    let loads = harness.store().account_state_loads();
+
+    fill_disk(&harness);
+    let mut failed = 0;
+    for request in 0..200 {
+        let id = format!("full-{request}");
+        let (kind, reply) = runner.call("route.account_for", &account(&id)).await;
+        if kind == FrameType::Error {
+            assert_eq!(reply["message"], DISK_FULL, "{reply}");
+            assert_eq!(reply["detail"]["cause"], "store_unavailable");
+            failed += 1;
+        }
+        if failed == 5 {
+            break;
+        }
+    }
+    assert_eq!(failed, 5, "the file must run out of free pages");
+    free_disk(&harness);
+
+    let other = lock(&harness);
+    for request in 0..3 {
+        let id = format!("locked-{request}");
+        let (_, reply) = runner.call("route.account_for", &account(&id)).await;
+        assert_eq!(reply["message"], LOCKED, "{reply}");
+    }
+    drop(other);
+
+    ok(&runner, "route.account_for", &account("after")).await;
+    crate::account_state::assert_published_equals_fresh_load(harness.store(), "after the faults");
+    assert_eq!(harness.store().account_state_loads(), loads);
+}

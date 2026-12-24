@@ -146,6 +146,7 @@ pub struct StoreStageTiming {
 thread_local! {
     static COMMIT_START: std::cell::Cell<Option<std::time::Instant>> = const { std::cell::Cell::new(None) };
     static COMMIT_NS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    static ROLLBACKS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     static THREAD_TIMING: std::cell::Cell<StoreStageTiming> = const { std::cell::Cell::new(StoreStageTiming { writer_queue_ns: 0, sql_ns: 0, commit_ns: 0 }) };
     static CALL_TIMING: std::cell::Cell<Option<StoreStageTiming>> = const { std::cell::Cell::new(None) };
 }
@@ -211,6 +212,12 @@ pub async fn scope_stage_timing<F: std::future::Future>(
 #[cfg(any(test, feature = "test-support"))]
 pub fn record_stage_timing_for_test(timing: StoreStageTiming) {
     record_stage_timing(timing);
+}
+
+/// How many transactions SQLite has rolled back for this thread. Its hook runs
+/// on the thread that executes the statement.
+pub(crate) fn rollbacks_on_this_thread() -> u64 {
+    ROLLBACKS.with(|count| count.get())
 }
 
 fn finish_commit_timing() {
@@ -338,6 +345,7 @@ impl ConnectionStore {
             }))?;
             let rollbacks = Arc::clone(&metrics);
             conn.rollback_hook(Some(move || {
+                ROLLBACKS.with(|count| count.set(count.get() + 1));
                 // A failed commit may invoke the commit hook before SQLite
                 // rolls it back. Do not publish that attempt as a commit.
                 if COMMIT_START.with(|start| start.get().is_some())
