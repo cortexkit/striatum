@@ -239,6 +239,18 @@ seconds. Routing starts by itself once usable settings arrive. While it serves,
 `health.check` names rejected newer settings in the same way until settings apply,
 and the last good ones stay in use. A goodbye during the load ends
 the process without waiting for it. (`crates/striatum-module/src/startup_wait.rs`)
+
+A store that can't be used for a reason that may pass (a full disk, a lock, an I/O
+error, a missing permission, or another routing process that is still closing) doesn't
+end the process. The start tries again after one second, then after pauses that
+double up to thirty seconds. Damage in `store.db`, a store from a newer build and one
+with another owner still end it. While routing serves, such a fault refuses the
+request or report with `routing_not_ready`, and account operations with
+`account_selection_unavailable`. Both carry `detail.cause: "store_unavailable"`,
+`retryable: true` and `retry_after_ms: 5000`. Other store errors stay `store_error`.
+`health.check` names the last failed write until a write succeeds.
+(`crates/striatum-module/src/storage_answers.rs`, `crates/striatum-store/src/storage_fault.rs`)
+
 After adoption, each extra daemon
 connection presents a fresh claim before sending route traffic. Raw quota and
 catalog consumers mint before dialing; SDK consumers authenticate first, then

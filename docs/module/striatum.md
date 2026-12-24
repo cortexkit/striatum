@@ -959,4 +959,6 @@ The health details also show whether the Model Catalog has been reached, how man
 - **A conversation stays on a nearly full account.** This is intended: routing moves a conversation only when the provider refuses the account for a limit, to keep its prompt cache. Use `/accounts/floors` or `/accounts/soft_quota_remaining_percent` to steer new conversations away from accounts earlier.
 - **A workspace or project settings file has no effect.** Those files may set only `/consumers/runners`, `/consumers/service_tier`, `/consumers/service_tiers` and `/model_limits` without `/model_limits/alfonsos`. If one sets anything else, the CortexKit service refuses the whole file for that project; `ck config status` shows the refusal.
 - **Your settings file is rejected.** Run `ck config status`: the CortexKit service names the setting at fault.
+- **Routing says that the disk is full or that its database is locked.** Free some space, or close the program that holds `store.db` open. Routing tries again by itself, so you don't have to restart it.
+- **A setting is refused because a name starts or ends with a space.** Names are compared exactly, so such a rule would never apply. Remove the space.
 - **More detail in the logs.** Routing writes warnings and errors to its error output. Set `STRIATUM_LOG` (or `RUST_LOG`) to a level such as `info` or `debug` for more.
