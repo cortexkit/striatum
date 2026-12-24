@@ -2714,7 +2714,10 @@ pub(super) fn serve_with_details(
         .map_or_else(|| new_id("acd"), |pass| pass.decision_id().to_owned());
     let mut context = json!({ "roster": roster.context });
     if let Some(estimate) = params.budget.as_ref().and_then(|pass| pass.estimate()) {
-        context["spend_estimate"] = json!({"rule":estimate.rule,"cost_nanos":estimate.nanos});
+        context["spend_estimate"] = json!({"rule":estimate.rule});
+        if let Some(nanos) = estimate.nanos {
+            context["spend_estimate"]["cost_nanos"] = json!(nanos);
+        }
     }
     if let (Some(input), Outcome::Admit(admitted)) = (&params.continuation_input, &decision.outcome)
     {

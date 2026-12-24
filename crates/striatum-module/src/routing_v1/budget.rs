@@ -105,6 +105,8 @@ struct RunHold {
 struct Standing {
     proposal: Proposal,
     request: VerdictRequest,
+    /// The question went out without the estimate that `request` holds.
+    unpriced: bool,
     estimate: Estimate,
     limit: SpendLimitReached,
 }
@@ -166,7 +168,9 @@ pub(crate) struct ServedRun {
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Estimate {
     pub(crate) rule: &'static str,
-    pub(crate) nanos: u64,
+    /// Absent when the Spending Tracker was asked without an amount, because no
+    /// price is known.
+    pub(crate) nanos: Option<u64>,
 }
 
 const CODE: &str = "spend_limit_reached";
@@ -596,7 +600,7 @@ impl Budget {
         let run_hold = run_key
             .as_ref()
             .and_then(|run| self.0.lock().unwrap().holds.get(run).cloned());
-        let (request, estimate) = if let Some(prior) = previous {
+        let (request, mut unpriced, mut estimate) = if let Some(prior) = previous {
             if !continuation && prior.proposal.fingerprint != proposal.fingerprint {
                 return R::refused(admission_conflict());
             }
@@ -609,7 +613,7 @@ impl Budget {
             } else {
                 proposal = prior.proposal;
             }
-            (prior.request, prior.estimate)
+            (prior.request, prior.unpriced, prior.estimate)
         } else {
             let estimate = match self.estimate(&proposal, store, now) {
                 Ok(estimate) => estimate,
@@ -643,7 +647,8 @@ impl Budget {
                     "a spending admission id must be 1–128 printable ASCII bytes",
                 ));
             }
-            let mut request = VerdictRequest::new(request_id, Kind::Model, estimate.nanos);
+            let nanos = estimate.nanos.unwrap_or(estimate::UNPRICED_MINIMUM_NANOS);
+            let mut request = VerdictRequest::new(request_id, Kind::Model, nanos);
             request.decision_id = Some(
                 if surface == Surface::RoutingV1 {
                     proposal.select_id.as_ref().unwrap_or(&proposal.decision_id)
@@ -669,10 +674,16 @@ impl Budget {
             }
             .map(|run| run.hold.hold_id.clone());
             request.card = card;
-            (request, estimate)
+            (request, estimate.nanos.is_none(), estimate)
         };
 
-        let (endpoint, verdict) = self.1.verdict(&request).await;
+        let (endpoint, verdict) = self.1.verdict(&request, &mut unpriced).await;
+        if estimate.nanos.is_none() && !unpriced {
+            estimate = Estimate {
+                rule: "unpriced_minimum",
+                nanos: Some(estimate::UNPRICED_MINIMUM_NANOS),
+            };
+        }
         if let (Some(endpoint), Some(verdict)) = (&endpoint, &verdict) {
             let mut state = self.0.lock().unwrap();
             match verdict {
@@ -685,7 +696,7 @@ impl Budget {
                             request.request_id.clone(),
                             PendingCard {
                                 card_id: card_id.clone(),
-                                owner: endpoint.module.clone(),
+                                owner: endpoint.module().to_owned(),
                                 hold_id: request.hold_id.clone(),
                                 run: run_key.clone(),
                             },
@@ -717,6 +728,7 @@ impl Budget {
                         Standing {
                             proposal: proposal.clone(),
                             request,
+                            unpriced,
                             estimate,
                             limit: limit.clone(),
                         },
@@ -763,6 +775,7 @@ impl Budget {
                     Standing {
                         proposal,
                         request,
+                        unpriced,
                         estimate,
                         limit,
                     },

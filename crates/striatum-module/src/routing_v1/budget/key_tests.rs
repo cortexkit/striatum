@@ -98,7 +98,7 @@ fn a_changed_chosen_tier_cannot_commit_the_original_verdict() {
             hold: None,
             estimate: Estimate {
                 rule: "fixture",
-                nanos: 1,
+                nanos: Some(1),
             },
             changed: Arc::default(),
         },

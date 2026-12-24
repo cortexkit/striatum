@@ -4,12 +4,21 @@ use striatum_core::billing::{BillingPlane, BillingRate};
 
 const ZERO_RATES: &[(&str, f64)] = &[("rate.input", 0.0), ("rate.output", 0.0)];
 
-async fn setup_with_rates(
+pub(super) async fn setup_with_rates(
     single_account: bool,
     fact_rates: [Option<f64>; 2],
     plane_rates: &[(&str, f64)],
 ) -> (KitSubject, Route) {
     let (subject, runner) = setup(true, single_account).await;
+    set_rates(&subject, fact_rates, plane_rates);
+    (subject, runner)
+}
+
+pub(super) fn set_rates(
+    subject: &KitSubject,
+    fact_rates: [Option<f64>; 2],
+    plane_rates: &[(&str, f64)],
+) {
     let catalog = fixture::continue_catalog();
     let (rank, model) = catalog
         .models
@@ -42,7 +51,6 @@ async fn setup_with_rates(
     let catalog =
         PlaneCatalog::ordinary_test_catalog(&[fact]).with_wire_apis(&credentials.wire_apis);
     credentials.publish_billing_catalog(catalog);
-    (subject, runner)
 }
 
 fn zero_limit() -> Value {
