@@ -278,3 +278,56 @@ async fn a_plans_key_never_spends_bought_credit_unasked() {
     assert_eq!(ty, FrameType::Response, "{direct}");
     assert!(owner.calls.lock().unwrap().is_empty());
 }
+
+/// A panel picks its models itself, so it follows the rule for requests that
+/// name none. A model it leaves out for its bought credit is explained like a
+/// refused request.
+#[tokio::test]
+async fn a_panel_spends_bought_credit_only_where_tasks_may_pick_the_key() {
+    let _clock = crate::InjectedClock::set(NOW);
+    let allowed = json!({PROVIDER:{"pin_only":false}});
+    for (settings, seated) in [
+        (Value::Null, false),
+        (json!({"providers":allowed}), true),
+        (
+            json!({"providers":allowed, "purchased_credit_for":{PROVIDER:[]}}),
+            false,
+        ),
+        (
+            json!({"providers":allowed, "purchased_credit_for":{PROVIDER:[WORKER]}}),
+            false,
+        ),
+    ] {
+        let harness = computer(
+            &METERED_KEY,
+            settings.clone(),
+            json!([pool("granted", 0), pool("purchased", 1_300)]),
+        );
+        let caller = harness.bind(reserved("prefrontal"), None).await;
+        let (_, reply) = caller
+            .call(
+                "route.select_panel",
+                &json!({"class":"audit", "consumer":WORKER}),
+            )
+            .await;
+        let seats = reply["result"]["seats"].as_array().unwrap();
+        assert_eq!(!seats.is_empty(), seated, "{settings}: {reply}");
+        if settings.get("purchased_credit_for").is_some() {
+            let cause = reply["result"]["shortfall"]["detail"]["causes"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|cause| cause["model"] == format!("{PROVIDER}/{MODEL}"))
+                .unwrap();
+            assert_eq!(cause["reason"], "quota_exhausted", "{reply}");
+            assert!(cause.get("reset_at_ms").is_none(), "{reply}");
+            assert!(
+                cause["detail"]
+                    .as_str()
+                    .unwrap()
+                    .contains("purchased_credit_for.deepseek"),
+                "{reply}"
+            );
+        }
+    }
+}

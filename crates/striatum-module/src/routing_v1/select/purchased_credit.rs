@@ -74,7 +74,10 @@ impl Rule<'_> {
 
 /// Whether the route's accounts are closed because only bought credit is left,
 /// which the settings keep from this request.
-pub(super) fn is_withheld(snapshot: &ModelRouteStateSnapshot, capacity_key: &str) -> bool {
+pub(in crate::routing_v1) fn is_withheld(
+    snapshot: &ModelRouteStateSnapshot,
+    capacity_key: &str,
+) -> bool {
     snapshot
         .by_capacity
         .get(capacity_key)
