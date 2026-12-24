@@ -73,8 +73,9 @@ def archive_member(archive, target):
     expected = member_name(target)
     entries = {entry.filename: entry for entry in archive.infolist()}
     if target == MAC_TARGET:
-        # The shared step compares every file of the app. It needs a Mac, so
-        # this is what the job that collects all targets can see for itself.
+        # The shared step has compared every file of the app, which takes a Mac.
+        # The job that collects all targets runs on Linux, so it only checks
+        # that the ZIP holds the app and nothing else.
         required = [expected, f"{MAC_APP}/Contents/Resources/{NOTICES}"]
         complete = all(name in entries for name in required) and all(name.startswith(f"{MAC_APP}/") for name in entries)
         inventory = f"only {MAC_APP} with nonempty {BINARY} and {NOTICES} inside"
