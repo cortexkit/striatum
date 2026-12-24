@@ -220,3 +220,41 @@ fn a_walled_key_is_skipped_and_an_all_walled_pool_refuses_with_every_reason() {
         "apikey:anthropic:b"
     );
 }
+
+/// Once a blocked key is due, one run tests it. Until that run ends, the key
+/// takes no other work, and the same conversation must not wait for it.
+#[test]
+fn a_session_whose_last_run_tests_a_blocked_key_takes_a_free_key() {
+    let rig = Rig::new("probe-and-free-key");
+    let store = rig.open();
+    let keys = [
+        PoolKey::new("apikey:anthropic:w1", Some("ws-1"), "active"),
+        PoolKey::new("apikey:anthropic:w2", Some("ws-2"), "active"),
+    ];
+    let bound = leased(acquire(&store, &keys, "ses-1", 1_000));
+    let walled_at = 1_000 + LEASE_MS + 1;
+    let due = walled_at + 10_000;
+    store
+        .pool_wall(
+            PROVIDER,
+            &bound.credential_id,
+            PoolWallKind::Billing,
+            due,
+            "billing_exhausted",
+            walled_at,
+        )
+        .unwrap();
+    let probe = leased(acquire(&store, &keys, "ses-1", due));
+    assert_eq!(
+        probe.credential_id, bound.credential_id,
+        "the session's own key is due for a test"
+    );
+
+    let next = leased(acquire(&store, &keys, "ses-1", due + 1));
+    assert_ne!(next.credential_id, probe.credential_id);
+    assert_eq!(
+        store.pool_key_states(PROVIDER, due + 2).unwrap()[&probe.credential_id].in_flight,
+        1,
+        "the run that tests the blocked key keeps its lease"
+    );
+}
