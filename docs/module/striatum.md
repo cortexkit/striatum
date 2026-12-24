@@ -159,7 +159,7 @@ Retention settings decide how long most records stay (see `/retention`). The fil
 
 **Known limits.**
 
-- The pay-per-use rule above covers language models. Remote speech and transcription engines for Voice and Media are chosen automatically even when they are billed per use, because they have no subscription alternative; a provider's `pin_only` doesn't stop them. To keep one out, set `not_for` on its provider or model, or `pin_only: true` on the model.
+- The pay-per-use rule above covers language models. Remote speech and transcription engines for Voice and Media are chosen automatically even when they are billed per use, because they have no subscription alternative; a provider's `pin_only` doesn't stop them. To keep one out, set `not_for` on its provider or model.
 - Classification requests (short labelling calls that Model Runner makes) don't get the built-in rule that pay-per-use models must be named, so routing can choose a per-token classification model by itself. A classification model that costs nothing still has to be named or allowed. Setting `pin_only: true` on the provider or model, or `not_for`, still keeps it out.
 - Quota readings come from Usage Limits and can be minutes old, so a run can still reach a provider's limit. Routing stops using an account once the provider refuses it, but it can't stop the provider from charging credits you allowed.
 - Concurrency limits hold back requests by default, including limits that a plan's provider publishes. To only count them, set `/concurrency/enforcement_enabled` to `false`.
