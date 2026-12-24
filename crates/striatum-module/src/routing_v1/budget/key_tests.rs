@@ -27,6 +27,8 @@ fn a_paid_subscription_probe_needs_a_spending_verdict() {
             admission_body: Arc::default(),
             standing: None,
             paid_credits: Arc::default(),
+            run: Arc::default(),
+            plans_only: false,
         },
     };
     let result = json!({
@@ -69,6 +71,8 @@ fn a_changed_chosen_tier_cannot_commit_the_original_verdict() {
             admission_body: Arc::default(),
             standing: None,
             paid_credits: Arc::default(),
+            run: Arc::default(),
+            plans_only: false,
         },
     };
     let mut result = json!({

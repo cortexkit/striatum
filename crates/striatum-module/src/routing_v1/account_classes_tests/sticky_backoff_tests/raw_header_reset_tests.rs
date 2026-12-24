@@ -13,7 +13,7 @@ async fn observe_header(broca: &Route, kind: &str, id: &str, admission_id: &str,
 }
 
 #[tokio::test]
-async fn resetless_raw_header_keeps_the_latest_same_admission_pool_reset() {
+async fn headers_and_a_reported_limit_share_one_block_with_the_latest_reset() {
     let _clock = crate::InjectedClock::set(NOW);
     let (harness, _, broca) = fixture().await;
     start_broca_run(&broca).await;
@@ -95,13 +95,9 @@ async fn resetless_raw_header_keeps_the_latest_same_admission_pool_reset() {
     };
     assert_eq!(
         resets("broca-admission", 10_080),
-        [
-            ResetTime::At(FIRST_RESET as i64),
-            ResetTime::At(FIRST_RESET as i64),
-            ResetTime::At(LATER_RESET as i64),
-            ResetTime::At(LATER_RESET as i64),
-        ]
+        [ResetTime::At(LATER_RESET as i64)],
+        "one account has one weekly limit, whichever run reports it"
     );
     assert_eq!(resets("broca-admission", 300), [ResetTime::Missing]);
-    assert_eq!(resets("other-admission", 10_080), [ResetTime::Missing]);
+    assert!(resets("other-admission", 10_080).is_empty());
 }

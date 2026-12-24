@@ -886,3 +886,72 @@ async fn vault_listing_carries_combined_back_to_bare_on_rollback() {
     assert_eq!(after["pin"]["id"], first["pin"]["id"]);
     assert_eq!(after["pin"]["generation"], first["pin"]["generation"]);
 }
+
+/// Routing restarted `hours` after it stored this listing for the first time,
+/// having seen the same one every hour since, or not at all.
+async fn restarted_after(hours: i64, confirmed: bool) -> (Fixture, i64) {
+    const HOUR: i64 = 60 * 60 * 1_000;
+    let fixture = bare_fixture().await;
+    let listing = before_refresh(Some(BARE), 1);
+    let accounts = crate::ACCOUNT_QUOTA.get().unwrap().clone();
+    let mut view = None;
+    for hour in (0..hours).filter(|hour| confirmed || *hour == 0) {
+        account_quota::apply_and_persist_listing(
+            fixture.harness.store(),
+            &accounts,
+            &listing,
+            NOW + hour * HOUR,
+            &mut view,
+        )
+        .unwrap();
+    }
+    let at = NOW + hours * HOUR;
+    let mut restarted = restart_from(&fixture);
+    let mut credentials = BrocaCredentials::default();
+    account_quota::restore_credential_listing(restarted.harness.store(), &mut credentials);
+    credentials.refresh_serving_methods(
+        &accounts.lock().unwrap(),
+        &[restarted.fact.clone()],
+        at,
+        &[],
+    );
+    credentials.publish_billing_catalog(
+        crate::fusiform_catalog::PlaneCatalog::ordinary_test_catalog(&[restarted.fact.clone()]),
+    );
+    credentials.publish_plan_prices(&json!({"prices":[]}));
+    restarted.credentials = credentials;
+    restarted
+        .harness
+        .set_credentials(restarted.credentials.clone());
+    restarted.bind().await;
+    restarted
+        .ingest
+        .snapshot(at, &[usage(BARE, LOGIN, at, 20.0)], true)
+        .await;
+    (restarted, at)
+}
+
+/// Logins rarely change. The vault confirming the same list all the time must
+/// keep it fresh for the restart that comes while the vault is away.
+#[tokio::test]
+async fn a_restart_long_after_the_last_login_change_serves_from_the_confirmed_list() {
+    let _clock = crate::InjectedClock::set(NOW as u64);
+    let (restarted, at) = restarted_after(30, true).await;
+    let _later = crate::InjectedClock::set(at as u64);
+    let (ty, answer) = request(&restarted, at, "after", "new", &[(BARE, LOGIN)]).await;
+    assert_eq!(ty, FrameType::Response, "{answer}");
+    assert_eq!(answer["result"]["account"]["account_id"], BARE);
+}
+
+/// A list nobody confirmed for a day may name logins that are gone. The refusal
+/// says when to ask again, as it does while routing has no list at all.
+#[tokio::test]
+async fn an_unconfirmed_list_of_yesterday_is_refused_with_a_retry_time() {
+    let _clock = crate::InjectedClock::set(NOW as u64);
+    let (restarted, at) = restarted_after(30, false).await;
+    let _later = crate::InjectedClock::set(at as u64);
+    let (ty, answer) = request(&restarted, at, "after", "new", &[(BARE, LOGIN)]).await;
+    assert_eq!(ty, FrameType::Error, "{answer}");
+    assert_eq!(answer["code"], "account_selection_unavailable", "{answer}");
+    assert_eq!(answer["detail"]["retry_after_s"], 3, "{answer}");
+}

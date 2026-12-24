@@ -3,7 +3,7 @@
 
 use super::*;
 use striatum_core::accounts::{
-    AccountStrategy, AccountView, AllocationContext, AllocatorPolicy, AllocatorState,
+    AccountRuns, AccountStrategy, AccountView, AllocationContext, AllocatorPolicy, AllocatorState,
     CredentialRecord, CreditReading, Fence, ModelReach, ObservationSource, QuotaReading,
     QuotaWindow, ResetTime, Roster, ScopedList,
 };
@@ -51,7 +51,7 @@ fn view(account: &str, quota: Option<QuotaReading>) -> AccountView {
 }
 
 /// Finished, started, expired and released work on each account, spread from
-/// two hours before `NOW` up to `NOW`.
+/// a day before `NOW` up to `NOW`.
 fn history(accounts: &[&str]) -> Vec<striatum_store::AccountDemandRow> {
     let states = ["finished", "started", "expired", "released", "reserved"];
     let mut rows = Vec::new();
@@ -60,7 +60,7 @@ fn history(accounts: &[&str]) -> Vec<striatum_store::AccountDemandRow> {
             rows.push(striatum_store::AccountDemandRow {
                 account_id: (*account).into(),
                 state: states[(step as usize + index) % states.len()].into(),
-                committed_at: NOW - 2 * 3_600_000 + step * 30_000 + index as i64 * 7_000,
+                committed_at: NOW - 24 * 3_600_000 + step * 360_000 + index as i64 * 7_000,
                 request_bytes: 1_000 + (step as u64 % 7) * 313 + index as u64 * 101,
             });
         }
@@ -170,6 +170,16 @@ fn bounded_demand_scores_exactly_as_the_whole_history() {
             ..AllocatorPolicy::default()
         };
         let mut context = AllocationContext::default();
+        // The live ledger counts runs, not the history that is read here.
+        context.runs = [("a", 2), ("b", 1)]
+            .map(|(account, in_progress)| {
+                let runs = AccountRuns {
+                    in_progress,
+                    last_admitted_ms: Some(NOW),
+                };
+                (account.to_owned(), runs)
+            })
+            .into();
         for (account, observed_at_ms) in &case.credits {
             context.credits.insert(
                 (*account).into(),
@@ -203,6 +213,7 @@ fn bounded_demand_scores_exactly_as_the_whole_history() {
                 Some(&roster),
                 &policy,
                 &context,
+                NOW,
             )
             .unwrap()
         };
@@ -244,21 +255,12 @@ fn bounded_demand_scores_exactly_as_the_whole_history() {
             bounded.len(),
             whole.len()
         );
-        let counting = matches!(
-            case.strategy,
-            AccountStrategy::RoundRobin | AccountStrategy::Hybrid
+        assert!(
+            bounded.len() < whole.len() / 2,
+            "{}: the read must stay bounded: {} of {}",
+            case.name,
+            bounded.len(),
+            whole.len()
         );
-        let without_quota = roster.accounts.iter().all(|view| view.quota.is_none());
-        if counting || without_quota {
-            assert_eq!(bounded.len(), whole.len(), "{}", case.name);
-        } else {
-            assert!(
-                bounded.len() < whole.len() / 2,
-                "{}: the read must stay bounded: {} of {}",
-                case.name,
-                bounded.len(),
-                whole.len()
-            );
-        }
     }
 }

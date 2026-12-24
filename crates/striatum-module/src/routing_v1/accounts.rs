@@ -129,6 +129,18 @@ fn scoped_admission_key(reference: &str, id: &str) -> String {
     serde_json::to_string(&(reference, id)).unwrap()
 }
 
+/// The admission id a caller sent, from the key it is stored under. For a
+/// session that key is the pair of [`scoped_admission_key`], because two
+/// sessions may send the same id.
+pub(crate) fn sent_admission_id(principal: &str, key: String) -> String {
+    if principal.starts_with("session:") {
+        if let Ok((_, id)) = serde_json::from_str::<(String, String)>(&key) {
+            return id;
+        }
+    }
+    key
+}
+
 /// The v1 row's principal carries the scope, whereas the allocator includes
 /// it in the admission key. Reconstruct that key for the stored explanation.
 pub(super) fn allocator_admission_key(
@@ -298,7 +310,7 @@ pub(super) async fn account_for_with_budget(
     {
         let selection_id = params["selection_id"].as_str().filter(|_| continuation);
         if (continuation && selection_id.is_some())
-            || (!continuation && params["mode"].as_str().is_none_or(|mode| mode == "admit"))
+            || (!continuation && super::budget::asks_before_answering(params))
         {
             let original = (authority.recorded_principal(), id.to_owned());
             let surface = if continuation {

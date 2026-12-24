@@ -229,6 +229,13 @@ impl Harness {
     }
 
     pub(super) fn set_quota_cache_for_test(&self, cache: crate::QuotaCache) {
+        crate::ACCOUNT_QUOTA
+            .get()
+            .unwrap()
+            .lock()
+            .unwrap()
+            .source
+            .clone_from(&cache.source);
         *self.quota_cache.lock().unwrap() = cache;
     }
 

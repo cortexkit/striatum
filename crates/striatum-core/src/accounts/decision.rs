@@ -115,6 +115,8 @@ pub enum ExclusionReason {
         window: ApplicableWindow,
     },
     /// The old period ended; its usage says nothing about the current period.
+    /// Only decisions stored by earlier versions have it: such a window counts
+    /// as open now.
     WindowResetElapsed {
         window: ApplicableWindow,
     },
@@ -175,8 +177,8 @@ pub struct WindowWeight {
     pub spendable: f64,
     pub horizon_hours: f64,
     pub weight: f64,
-    /// The reset had passed but the reading predates it: the old spendable is
-    /// spread over one full window, which can only undercount headroom.
+    /// The reset had passed but the reading predates it: the window counts as
+    /// empty, spread over its full length.
     pub reset_passed: bool,
 }
 
@@ -221,6 +223,8 @@ impl AccountNote {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", tag = "reason")]
 pub enum InvalidationReason {
+    /// The account charges credit, and another one has free quota again.
+    FreeQuotaElsewhere,
     PolicyFloor,
     UserModelChange,
     IdleExpired,
@@ -374,6 +378,11 @@ pub struct Explanation {
     pub requested_account: Option<RequestedAccountNote>,
     /// Per-account evaluation, in roster order.
     pub accounts: Vec<AccountNote>,
+    /// Set when bought credit could serve the request, but an account with free
+    /// quota is only paused: the time the first such account is tried again.
+    /// For the reply to the caller; the stored decision doesn't carry it.
+    #[serde(skip)]
+    pub free_again_at_ms: Option<EpochMs>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -406,6 +415,13 @@ pub enum AdmitReason {
     /// note still lists `below_broca_floor`, so a later mid-run limit can be
     /// traced to this choice.
     ColdBelowBrocaFloor,
+    /// Cold scoring when every account was below the share that a person
+    /// prefers to leave (`soft_quota_remaining_percent`): the one with the most
+    /// room. Its note still lists `policy_floor`.
+    ColdBelowSoftFloor,
+    /// No account with a usable reading could serve, and nothing says that
+    /// this one is closed. The provider's own refusal would teach routing.
+    ColdUnmeasured,
     RequestedAccount,
     OperatorOverride,
     /// The override admitted an account whose quota is unknown.

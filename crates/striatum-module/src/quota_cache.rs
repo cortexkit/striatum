@@ -24,8 +24,8 @@ pub(super) struct QuotaCache {
     pub(super) available: bool,
     /// Last connect/fetch error (observability: surfaced via route.quota_status).
     pub(super) last_error: Option<String>,
-    pub(super) module_present_in_catalog: Option<bool>,
-    pub(super) module_absent_at_route_open: bool,
+    /// Shared with the account readings, which go stale for good without it.
+    pub(super) source: Arc<QuotaSource>,
     /// First degraded time for each provider/account whose healthy window is retained.
     pub(super) retained_degraded_since_ms: HashMap<String, u64>,
     /// Set when `windows` came from the snapshot persisted before the last
@@ -39,7 +39,53 @@ pub(super) struct QuotaCache {
 
 impl QuotaCache {
     pub(super) fn quota_module_absent(&self) -> bool {
-        self.module_present_in_catalog == Some(false) || self.module_absent_at_route_open
+        self.source.absent()
+    }
+}
+
+/// Whether Usage Limits is there to refresh a reading. The quota cache and
+/// every copy of the account readings share one, so whoever reads an account's
+/// quota also knows whether a newer reading can still come.
+#[derive(Debug, Default)]
+pub(super) struct QuotaSource {
+    catalog: Mutex<Option<bool>>,
+    absent_at_route_open: std::sync::atomic::AtomicBool,
+}
+
+impl QuotaSource {
+    fn catalog(&self) -> std::sync::MutexGuard<'_, Option<bool>> {
+        self.catalog
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// What the service's module list last said; `None` before the first one.
+    pub(super) fn in_catalog(&self) -> Option<bool> {
+        *self.catalog()
+    }
+
+    pub(super) fn observe_catalog(&self, present: bool) {
+        *self.catalog() = Some(present);
+    }
+
+    pub(super) fn observe_route_open(&self, absent: bool) {
+        self.absent_at_route_open
+            .store(absent, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    pub(super) fn absent(&self) -> bool {
+        self.in_catalog() == Some(false)
+            || self
+                .absent_at_route_open
+                .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    #[cfg(test)]
+    pub(super) fn for_test(in_catalog: Option<bool>) -> Arc<Self> {
+        Arc::new(Self {
+            catalog: Mutex::new(in_catalog),
+            ..Self::default()
+        })
     }
 }
 
@@ -106,7 +152,7 @@ pub(super) fn quota_health(cache: &QuotaCache, now_ms: u64) -> (Option<String>, 
         }
         detail
     }).or_else(|| {
-        (cache.module_present_in_catalog == Some(true) && !cache.available)
+        (cache.source.in_catalog() == Some(true) && !cache.available)
             .then(|| cache.last_error.as_ref().map(|error| format!("quota refresh failed: {error}")))
             .flatten()
     });
@@ -400,7 +446,7 @@ pub(super) fn apply_quota_refresh(
     cache.refreshed_at_ms = observed_at_ms;
     cache.available = true;
     cache.last_error = None;
-    cache.module_absent_at_route_open = false;
+    cache.source.observe_route_open(false);
 }
 
 /// Test helper for writing a snapshot without a live delivery cursor.

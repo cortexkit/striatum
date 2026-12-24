@@ -241,6 +241,21 @@ impl SqliteRouteStateStore {
         })
     }
 
+    /// When the vault last confirmed the persisted roster, or `None` before the
+    /// first listing.
+    pub fn account_vault_roster_confirmed_at(&self) -> RouteStateResult<Option<i64>> {
+        self.store
+            .with_read(|c: &Connection| {
+                c.query_row(
+                    "SELECT fetched_at FROM account_vault_roster WHERE singleton=1",
+                    [],
+                    |row| row.get(0),
+                )
+                .optional()
+            })
+            .map_err(err)
+    }
+
     /// The last vault roster routing persisted, or `None` before the first listing.
     pub fn account_vault_roster(&self) -> RouteStateResult<Option<PersistedVaultRoster>> {
         self.store

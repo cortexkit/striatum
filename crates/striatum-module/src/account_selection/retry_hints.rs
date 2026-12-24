@@ -65,6 +65,7 @@ impl ClassContext {
         let reset = quota_reset
             .into_iter()
             .chain(fenced.values().copied())
+            .chain(blocked.explanation.free_again_at_ms)
             .min();
         // The allocator recovery above comes only from typed quota exclusions.
         // A route or credential origin at that recovery may instead be non-quota.
@@ -86,7 +87,7 @@ impl ClassContext {
                         )
                     },
                 ));
-        } else {
+        } else if quota_reset == reset {
             block.limit_window = limit_window::decision_window(
                 &blocked,
                 roster.roster.as_ref(),

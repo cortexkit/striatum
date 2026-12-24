@@ -142,7 +142,7 @@ The features are the same on macOS, Linux and Windows. Only file locations diffe
 **Spending.** Routing chooses on its own only routes paid for by a subscription. Specifically:
 
 - Subscription quota is used automatically.
-- Credit balances on a subscription account are used automatically only when every usable subscription account for that provider has used up its quota, or is held back by routing's reserve. Turn this off with `/accounts/paid_credits`.
+- Credit balances on a subscription account are used automatically only when every usable subscription account for that provider has used up its quota, or is held back by routing's reserve. If an account that still has quota is only paused for a short time, the run waits for it. A conversation that runs on credits goes back to an account with quota at its next run. Turn credits off with `/accounts/paid_credits`.
 - Pay-per-use billing (an API key or a gateway billed per token) is used only when a caller names the model, or when you allow it: `pin_only: false` or `subscription: true` on the provider or model, `automatic_for` naming the caller on the provider or model, or `providers.<id>.accounts.metered_fallback` set to `true` for that provider. Speech engines and classification requests are exceptions; see the known limits below. Set per-sign-in spending limits on the Spending page.
 - A model that costs nothing is used only when a caller names it, or when you allow it with `pin_only: false` or `automatic_for`, because some free models train on the texts they get. That means a model that needs no login, or one whose published input and output prices are both zero. If a plan covers the login, a zero counts only when the same provider states a price for another model: some plans list every model at zero because the fee includes the usage.
 
@@ -222,15 +222,15 @@ Allow runs to draw on credits held on a subscription account once every usable s
 
 ### `/accounts/soft_quota_remaining_percent`
 
-Prefer accounts with at least this percentage of quota remaining, from 0 to 100. Default: none.
+Prefer accounts with at least this percentage of quota remaining, from 0 to 100. When no account has that much left, routing uses the one with the most left, before any credits or pay-per-use key. Default: none.
 
 ### `/accounts/strategy`
 
 How routing chooses which of your accounts serves each conversation:
 
 - **Keep conversations on their account** (`sticky`): Keep each conversation on its account, and start new conversations on the account with the most headroom.
-- **Keep conversations, spread new ones** (`hybrid`): Keep each conversation on its account, and start new ones on the account with the fewest runs in progress.
-- **Spread every run** (`round_robin`): Put each run on the account with the fewest runs in progress, without keeping conversations on an account.
+- **Keep conversations, spread new ones** (`hybrid`): Keep each conversation on its account, and start new ones on the account with the fewest runs in progress. Among equals, the one that was used longest ago.
+- **Spread every run** (`round_robin`): Put each run on the account with the fewest runs in progress, without keeping conversations on an account. Among equals, the one that was used longest ago.
 - **Fixed order** (`ordered`): Always try accounts in the order set by `/accounts/order` and `/accounts/ordered`, and never wait for a blocked account.
 
 By default, routing keeps conversations on their account (`sticky`).
@@ -948,7 +948,7 @@ The health details also show whether the Model Catalog has been reached, how man
 
 - **Model Catalog:** routing keeps the models it already knows and retries. Until the first catalog has loaded, model pickers get a "not ready, try again" answer.
 - **Credential Vault:** routing keeps the last list of logins it saw, restored from its store after a restart. Before it has any list, account requests get a "try again in 3 seconds" answer.
-- **Usage Limits:** a missing quota reading doesn't count as an exhausted account, so routing keeps serving without quota information. Readings older than 15 minutes stop counting. If `/providers/keep_free_percent` is above 0, workers are refused on accounts with no reading.
+- **Usage Limits:** routing keeps serving without quota information. An account with no quota reading counts as available. A reading stops counting after 20 minutes, or after 30 minutes when Usage Limits itself passed it on as an older value. From then on the account is used only when no other subscription account can take the work, and not while its last reading shows a used-up limit that hasn't reset yet. Credits and pay-per-use keys still come after that. If `/providers/keep_free_percent` is above 0, workers are refused on accounts with no reading that counts.
 - **Spending Tracker:** routing prices subscriptions with `/providers/subscription_multiplier` or `/subscription_multipliers` instead, or with a value of 1 when neither is set.
 
 **Common problems.**

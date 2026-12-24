@@ -1556,6 +1556,8 @@ pub struct AccountQuotaState {
     pub vault_watch: watch::Health,
     /// Shared by every copy, so an answer about a saved reset counts at once.
     pub(crate) saved_resets: Arc<crate::saved_resets::SavedResets>,
+    /// Shared with the quota cache, which learns whether Usage Limits is there.
+    pub(crate) source: Arc<crate::quota_cache::QuotaSource>,
 }
 
 impl Default for AccountQuotaState {
@@ -1579,6 +1581,7 @@ impl Default for AccountQuotaState {
             restored_readings: 0,
             vault_watch: watch::Health::default(),
             saved_resets: Default::default(),
+            source: Default::default(),
         }
     }
 }
@@ -2461,12 +2464,29 @@ pub(crate) async fn persist_roster_if_changed(
     Ok(())
 }
 
+/// How old the stored confirmation of an unchanged listing may get.
+const ROSTER_CONFIRM_MS: i64 = 60 * 60 * 1_000;
+
+/// Store a changed listing, and an unchanged one once an hour. A restarted
+/// router judges the restored listing by its stored time: without the hourly
+/// write, logins that nobody edited for a day would count as too old to use
+/// until the vault answers.
 fn persist_roster(
     store: &SqliteRouteStateStore,
     row: PersistedVaultRoster,
     persisted_view: &mut Option<String>,
 ) -> Result<(), String> {
-    if persisted_view.as_ref() != Some(&row.view) {
+    let confirmed = || {
+        store
+            .account_vault_roster_confirmed_at()
+            .map_err(|error| error.to_string())
+    };
+    // A stored time ahead of this one comes from a clock that was corrected
+    // since. Left alone, it would keep an old listing in use for longer.
+    if persisted_view.as_ref() != Some(&row.view)
+        || confirmed()?
+            .is_none_or(|at| !(0..ROSTER_CONFIRM_MS).contains(&row.fetched_at.saturating_sub(at)))
+    {
         crate::account_writer::put_account_vault_roster(store, &row).map_err(|e| e.to_string())?;
         *persisted_view = Some(row.view);
     }

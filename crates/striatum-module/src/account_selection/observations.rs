@@ -1064,13 +1064,6 @@ fn apply_confirmation(
             // and the next probe. The original timestamp remains in the
             // append-only observation, separate from this operational fence.
             fence.observed_at_ms = fence.observed_at_ms.min(ctx.now_ms);
-            if fence.source == striatum_core::accounts::ConfirmationSource::RawHeader
-                && fence.reset == ResetTime::Missing
-            {
-                if let Some(reset) = same_admission_pool_reset(tx, admission, &fence)? {
-                    fence.reset = ResetTime::At(reset);
-                }
-            }
             let mut prior = fence.clone();
             prior.observed_at_ms = i64::MIN;
             if reported_limit
@@ -1135,14 +1128,17 @@ fn apply_confirmation(
                 // every pool the account's latest fresh reading reported.
                 fence.recovery_set = recovery_set_from(latest_reading, ctx.now_ms, &ctx.policy);
             }
-            let prior_blocks = if reported_limit {
-                merge_limit_evidence(tx, &admission.provider, &mut fence, ctx.now_ms)?
-            } else {
-                Vec::new()
-            };
+            let prior_blocks =
+                merge_limit_evidence(tx, &admission.provider, &mut fence, ctx.now_ms)?;
             let mut evidence = wire(&fence);
             if let Some(window) = limit_window {
                 evidence["limit_window"] = json!(window);
+            } else if !reported_limit {
+                // A response header names no window. Keep the name that the
+                // provider's refusal gave this block, for the next refusal.
+                if let Some(window) = prior_blocks.iter().find_map(named_window) {
+                    evidence["limit_window"] = window;
+                }
             }
             let evidence = evidence.to_string();
             // Equivalent reports keep the existing recheck schedule and claim.
@@ -1150,7 +1146,8 @@ fn apply_confirmation(
             // claimed on an old row cannot complete against the new evidence.
             // The observation records themselves stay intact.
             let unchanged = prior_blocks.iter().find(|row| {
-                row.evidence.fence_json == evidence && row.recovery_set == fence.recovery_set
+                (row.evidence.fence_json == evidence && row.recovery_set == fence.recovery_set)
+                    || (!reported_limit && repeats_block(row, &fence, admission))
             });
             for row in &prior_blocks {
                 if unchanged.is_none_or(|kept| kept.evidence.fence_id != row.evidence.fence_id) {
@@ -1210,6 +1207,35 @@ fn contradicted_limit(
         window: window.map(str::to_owned),
         used,
     }
+}
+
+/// How long a block stands for the responses that repeat it.
+const HEADER_REPEAT_MS: i64 = 60_000;
+
+/// Whether a response at the limit only repeats a standing block. An account
+/// that goes on serving at its limit, on bought usage for example, says so
+/// with every response, and a replaced block stays in the store as history.
+/// The block still has to be newer than the run: a served test of the account
+/// ends every older one.
+fn repeats_block(
+    row: &AccountPoolFenceRow,
+    fence: &Fence,
+    admission: &AccountAdmissionRow,
+) -> bool {
+    let began = admission.started_at.unwrap_or(admission.committed_at);
+    let observed = row.evidence.observed_at;
+    observed >= began
+        && fence.observed_at_ms.saturating_sub(observed) < HEADER_REPEAT_MS
+        && row.recovery_set == fence.recovery_set
+        && serde_json::from_str::<StoredBlockEvidence>(&row.evidence.fence_json)
+            .is_ok_and(|prior| prior.reset == fence.reset)
+}
+
+fn named_window(row: &AccountPoolFenceRow) -> Option<Value> {
+    serde_json::from_str::<Value>(&row.evidence.fence_json)
+        .ok()?
+        .get("limit_window")
+        .cloned()
 }
 
 fn merge_limit_evidence(

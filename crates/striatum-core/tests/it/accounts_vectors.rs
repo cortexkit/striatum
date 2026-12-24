@@ -184,7 +184,11 @@ fn scope_vectors_family_scope_and_absent_scope_predicate() {
     assert_eq!(rows.len(), 9);
     for row in rows {
         let id = row["id"].as_str().unwrap();
-        let check = scope_check(row["model"].as_str().unwrap(), &adapt_scoped(&row["quota"]));
+        let check = scope_check(
+            row["model"].as_str().unwrap(),
+            &adapt_scoped(&row["quota"]),
+            0,
+        );
         assert_eq!(
             check.matched,
             row["matched"].as_bool().unwrap(),
@@ -197,8 +201,8 @@ fn scope_vectors_family_scope_and_absent_scope_predicate() {
         );
     }
     // The two absent-scope cases pass but stay distinguishable.
-    let missing = scope_check("claude-fable-5", &ScopedList::Missing);
-    let empty = scope_check("claude-fable-5", &ScopedList::Listed(Vec::new()));
+    let missing = scope_check("claude-fable-5", &ScopedList::Missing, 0);
+    let empty = scope_check("claude-fable-5", &ScopedList::Listed(Vec::new()), 0);
     assert_ne!(missing.list_state, empty.list_state);
 }
 
