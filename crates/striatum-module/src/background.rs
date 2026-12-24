@@ -112,6 +112,18 @@ where
     frame_or_loop_stop(read_next_frame(read_half), loops, writer).await
 }
 
+/// The service says goodbye when it wants routing to stop. It takes any other
+/// exit for a wish of routing's own if the exit code is zero, and then leaves
+/// routing stopped. So a connection that just ends must end the process with an
+/// error, which makes the service start it again.
+pub(super) fn closed_without_goodbye() -> ModuleError {
+    ModuleError::Message(
+        "the CortexKit service closed the connection without a goodbye; \
+         exiting so that it starts routing again"
+            .into(),
+    )
+}
+
 pub(super) async fn read_next_frame<R: AsyncRead + Unpin>(
     read_half: &mut R,
 ) -> Result<Option<Frame>, ModuleError> {

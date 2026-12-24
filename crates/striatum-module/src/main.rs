@@ -562,7 +562,9 @@ where
         };
         let frame = match next {
             Ok(Some(frame)) => frame,
-            Ok(None) => break Ok(()),
+            // The writer task has the error that ended it.
+            Ok(None) if writer.is_closed() => break Ok(()),
+            Ok(None) => break Err(background::closed_without_goodbye()),
             Err(error) => break Err(error),
         };
         let frame = if let Some(claims) = &claims {

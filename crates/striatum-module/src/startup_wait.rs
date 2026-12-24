@@ -19,7 +19,7 @@ use serde_json::Value;
 use tokio::{io::AsyncRead, sync::mpsc, time::Instant};
 
 use crate::{
-    background::read_next_frame,
+    background::{closed_without_goodbye, read_next_frame},
     managed_settings::{is_settings_frame, problem, Problem, Session, RETRY_AFTER_S, WAITING},
     registration_session::ClaimSession,
     route_transport::{
@@ -124,7 +124,8 @@ impl<'c, 'r, R: AsyncRead + Unpin + Send + 'r> StartupWait<'c, 'r, R> {
     }
 
     /// Answer frames until `work` is done. `None` means that the service said
-    /// goodbye or closed the connection first; `work` is dropped then.
+    /// goodbye first, or that nothing can be sent any more; `work` is dropped
+    /// then. A connection that ends without a goodbye is an error.
     ///
     /// `work` and the reading of frames take turns in one task, so `work` may
     /// itself wait for a frame, such as the reply to a claim.
@@ -149,7 +150,7 @@ impl<'c, 'r, R: AsyncRead + Unpin + Send + 'r> StartupWait<'c, 'r, R> {
     }
 
     /// Answer frames until the first settings apply. `false` means that the
-    /// service said goodbye or closed the connection first.
+    /// service said goodbye first, or that nothing can be sent any more.
     pub(super) async fn until_settings(
         &mut self,
         session: &mut Session,
@@ -202,7 +203,7 @@ impl<'c, 'r, R: AsyncRead + Unpin + Send + 'r> StartupWait<'c, 'r, R> {
                 output = &mut work => return Ok(Event::Done(output)),
                 (reader, frame) = &mut self.next => {
                     let Some(frame) = frame? else {
-                        return Ok(Event::Closed);
+                        return Err(closed_without_goodbye());
                     };
                     self.next = Box::pin(read_owned(reader));
                     return Ok(Event::Frame(frame));
