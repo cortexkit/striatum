@@ -376,3 +376,66 @@ async fn removed_effort_source_is_not_a_what_if_member() {
         "{answer}"
     );
 }
+
+/// Both forms of `route.explain` answer a fresh decision with the same bytes as
+/// when the row itself held the full JSON, and lose only the dropped detail
+/// after retention.
+#[tokio::test]
+async fn both_explanations_are_unchanged_by_compressed_detail() {
+    let (harness, route) = approved().await;
+    let selected = pick(&route, SIDEKICK, 60, &[LUNA, TERRA]).await;
+    let id = selected["decision_id"].as_str().unwrap().to_owned();
+    let person = harness.bind(json!({"kind":"direct"}), None).await;
+    let explain = || async {
+        let (ty, current) = route
+            .call_raw("route.explain", &json!({"decision_id":id}))
+            .await;
+        assert_eq!(ty, FrameType::Response);
+        let (ty, older) = person
+            .call_raw("route.explain", &json!({"decisionID":id}))
+            .await;
+        assert_eq!(ty, FrameType::Response);
+        (
+            String::from_utf8(current).unwrap(),
+            String::from_utf8(older).unwrap(),
+        )
+    };
+    let store = harness.store();
+    let compressed = explain().await;
+    let full = store.get_decision_with_detail(&id).unwrap().unwrap();
+    let plain = store.get_decision_by_id(&id).unwrap().unwrap();
+    assert!(full.requirements_json.contains("workload_exclusions"));
+    assert!(!plain.requirements_json.contains("workload_exclusions"));
+    assert!(compressed.0.contains("workload_exclusions"));
+    assert!(compressed.1.contains("workload_exclusions"));
+
+    let changed = store
+        .with_writer_for_test(|conn| {
+            conn.execute(
+                "UPDATE model_route_decisions SET requirements_json=?2, score_json=?3,
+                   quota_signal_json=?4, detail_z=NULL WHERE id=?1",
+                rusqlite::params![
+                    id,
+                    full.requirements_json,
+                    full.score_json,
+                    full.quota_signal_json
+                ],
+            )
+        })
+        .unwrap();
+    assert_eq!(changed, 1);
+    assert_eq!(explain().await, compressed);
+
+    // A second decision of the same kind, past its full-detail window.
+    let selected = pick(&route, SIDEKICK, 60, &[LUNA, TERRA]).await;
+    let later = json!({"decision_id":selected["decision_id"]});
+    let mut before = live(&route, "route.explain", later.clone()).await;
+    store.strip_decision_detail(i64::MAX, 0, 16, 1_234).unwrap();
+    let after = live(&route, "route.explain", later).await;
+    let excluded = before
+        .as_object_mut()
+        .unwrap()
+        .remove("workload_exclusions");
+    assert!(excluded.is_some_and(|list| !list.as_array().unwrap().is_empty()));
+    assert_eq!(after, before);
+}

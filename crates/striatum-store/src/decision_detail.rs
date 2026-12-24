@@ -1,40 +1,189 @@
 //! Full and compact scoring detail in the route-decision ledger.
 //!
-//! A selection stores the scorer's whole view: `score_json` lists every
-//! catalog candidate with its quality inputs (about 134 KB a decision on a
-//! live install) and `quota_signal_json` lists every capacity's quota pressure
-//! (about 16 KB). Together they were most of the store. After the full-detail
-//! window the retention pass rewrites both into a compact summary and stamps
-//! `detail_stripped_at`; the rest of the row (requirements, picked route,
-//! rejections, explanation, outcome, policy revision) is never touched.
+//! A selection records the scorer's whole view: every catalog candidate with
+//! its quality inputs (about 190 KB of JSON on a live install), every
+//! capacity's quota pressure (about 20 KB) and the models the task's policy
+//! excluded (about 8 KB). Most readers of a decision need none of it, so the
+//! row itself is compact from the insert on, and the full values go into its
+//! last column, `detail_z`, which only `get_decision_with_detail` selects.
+//!
+//! `detail_z` is zlib over one JSON object with the members `score`, `quota`
+//! and `workload_exclusions`. Each is the full recorded value, and is present
+//! only when the row's own column holds less than that. A decision with nothing
+//! to leave out has no `detail_z`.
 //!
 //! The compact `score_json` keeps every member of the full one except the
 //! candidate list, which it narrows to the picked route, the routes that also
 //! cleared the quality gate (`alsoAdequate`) and, for a panel decision (one
 //! that picks several models at once), the route keys its `explanation_json`
 //! lists under `members`. So the
-//! paths readers use keep resolving on a compacted row: `alsoAdequate`, the
+//! paths readers use resolve on every row: `alsoAdequate`, the
 //! picked route's `metrics` (its fit), `objective` (cost, quota, selection
 //! cost and `taskPricing` with its `valueMultiplier`), `adequacy` and
 //! `pricingMode`. `candidatesOmitted` counts the candidates it dropped. The
 //! compact `quota_signal_json` keeps the summary header (state, availability,
 //! refresh time) and replaces the per-capacity `signals` list with
-//! `signalsOmitted`, its length.
+//! `signalsOmitted`, its length. `requirements_json` loses only its
+//! `workload_exclusions` member.
 //!
-//! A deterministic sample keeps full detail for the whole decision window, so
-//! offline calibration can replay it: a decision is in the sample when the
-//! FNV-1a 64-bit hash of its id's UTF-8 bytes is a multiple of the configured
-//! `one_in`. An offline reader tells full rows from compacted ones by
-//! `detail_stripped_at IS NULL`, and can recompute membership from the id
-//! alone.
+//! After the full-detail window the retention pass clears `detail_z` and stamps
+//! `detail_stripped_at`; the compact columns stay as they are. Rows written
+//! before `detail_z` existed hold the full JSON in the text columns. Retention
+//! rewrites those to the compact form in place, or moves their detail into
+//! `detail_z` when they are in the sample.
+//!
+//! That sample is deterministic and keeps full detail for the whole decision
+//! window, so offline calibration can replay it: a decision is in the sample
+//! when the FNV-1a 64-bit hash of its id's UTF-8 bytes is a multiple of the
+//! configured `one_in`. An offline reader finds the rows that still have their
+//! full detail by `detail_stripped_at IS NULL`, and can recompute membership
+//! from the id alone.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use rusqlite::{params, Connection, OptionalExtension, Transaction};
-use serde_json::Value;
+use serde::{Deserialize, Serialize};
+use serde_json::{value::RawValue, Value};
 use striatum_core::RouteStateResult;
 
-use super::{err, SqliteRouteStateStore};
+use super::{err, DecisionExplainRow, SqliteRouteStateStore};
+
+/// The zlib level of a stored detail. On a large test decision (release build,
+/// `measure_detail_compression`), splitting and compressing took a median of
+/// 1.2 ms at level 1, 1.5 ms at level 2 and 1.7 ms at level 6, for 11.6, 8.6
+/// and 7.4 KB. Level 2 is the lowest that comes within a quarter of level 6.
+const DETAIL_LEVEL: u8 = 2;
+
+/// The most JSON one detail may hold. A real one is about 220 KB; the bound
+/// keeps a damaged blob from filling memory when it is read. A larger decision
+/// is stored uncompressed, because its detail couldn't be read back.
+const MAX_DETAIL_BYTES: usize = 32 * 1024 * 1024;
+
+const EXCLUSIONS_MEMBER: &str = "workload_exclusions";
+
+/// What `detail_z` holds once decompressed. The members are the recorded JSON
+/// texts themselves, so a number reads back with the digits it was written with.
+#[derive(Default, Serialize, Deserialize)]
+struct Detail<'a> {
+    #[serde(borrow, default, skip_serializing_if = "Option::is_none")]
+    score: Option<&'a RawValue>,
+    #[serde(borrow, default, skip_serializing_if = "Option::is_none")]
+    quota: Option<&'a RawValue>,
+    #[serde(borrow, default, skip_serializing_if = "Option::is_none")]
+    workload_exclusions: Option<&'a RawValue>,
+}
+
+/// The columns a decision's scoring is stored in.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct StoredScoring {
+    pub(super) requirements_json: String,
+    pub(super) score_json: String,
+    pub(super) quota_signal_json: Option<String>,
+    pub(super) detail_z: Option<Vec<u8>>,
+}
+
+/// A decision's scoring as it was recorded, before anything is left out.
+#[derive(Clone, Copy)]
+pub(super) struct FullScoring<'a> {
+    pub(super) requirements_json: &'a str,
+    pub(super) score_json: &'a str,
+    pub(super) quota_signal_json: Option<&'a str>,
+    pub(super) selected_route_key: Option<&'a str>,
+    pub(super) explanation_json: Option<&'a str>,
+}
+
+/// Split a full decision into its compact columns and the compressed detail.
+/// This parses and compresses a few hundred kilobytes, so an insert calls it
+/// before it takes the writer connection.
+pub(super) fn split_detail(full: FullScoring<'_>) -> StoredScoring {
+    split_detail_at_level(full, DETAIL_LEVEL)
+}
+
+fn split_detail_at_level(full: FullScoring<'_>, level: u8) -> StoredScoring {
+    let score = compact_score_json(
+        full.score_json,
+        full.selected_route_key,
+        full.explanation_json,
+    );
+    let quota = full.quota_signal_json.map(compact_quota_signal_json);
+    let requirements = without_exclusions(full.requirements_json);
+    // A compact text equal to the recorded one left nothing out.
+    let left_out = |recorded: &str, compact: &str| recorded != compact;
+    let detail = Detail {
+        score: raw_json(full.score_json).filter(|_| left_out(full.score_json, &score)),
+        quota: full
+            .quota_signal_json
+            .zip(quota.as_deref())
+            .filter(|(recorded, compact)| left_out(recorded, compact))
+            .and_then(|(recorded, _)| raw_json(recorded)),
+        workload_exclusions: requirements.as_ref().map(|(_, exclusions)| *exclusions),
+    };
+    let nothing_left_out =
+        detail.score.is_none() && detail.quota.is_none() && detail.workload_exclusions.is_none();
+    let json = (!nothing_left_out)
+        .then(|| serde_json::to_vec(&detail).ok())
+        .flatten()
+        .filter(|json| json.len() <= MAX_DETAIL_BYTES);
+    let Some(json) = json else {
+        return StoredScoring {
+            requirements_json: full.requirements_json.to_owned(),
+            score_json: full.score_json.to_owned(),
+            quota_signal_json: full.quota_signal_json.map(str::to_owned),
+            detail_z: None,
+        };
+    };
+    StoredScoring {
+        requirements_json: requirements.map_or_else(
+            || full.requirements_json.to_owned(),
+            |(requirements, _)| requirements,
+        ),
+        score_json: score,
+        quota_signal_json: quota,
+        detail_z: Some(miniz_oxide::deflate::compress_to_vec_zlib(&json, level)),
+    }
+}
+
+fn raw_json(text: &str) -> Option<&RawValue> {
+    serde_json::from_str(text).ok()
+}
+
+/// The requirements without their exclusion list, and that list. `None` when
+/// they have none.
+fn without_exclusions(requirements_json: &str) -> Option<(String, &RawValue)> {
+    // Most requirements name no exclusion; don't parse those.
+    if !requirements_json.contains(EXCLUSIONS_MEMBER) {
+        return None;
+    }
+    let mut members: BTreeMap<String, &RawValue> = serde_json::from_str(requirements_json).ok()?;
+    let exclusions = members
+        .remove(EXCLUSIONS_MEMBER)
+        .filter(|list| list.get().starts_with('['))?;
+    Some((serde_json::to_string(&members).ok()?, exclusions))
+}
+
+/// Put the full values from `detail_z` back into a compact row. On an error the
+/// row is unchanged.
+pub(super) fn restore_detail(row: &mut DecisionExplainRow, detail_z: &[u8]) -> Result<(), String> {
+    let json = miniz_oxide::inflate::decompress_to_vec_zlib_with_limit(detail_z, MAX_DETAIL_BYTES)
+        .map_err(|error| error.to_string())?;
+    let detail: Detail<'_> = serde_json::from_slice(&json).map_err(|error| error.to_string())?;
+    // The one step below that can fail comes first, so a failure leaves the
+    // whole row compact.
+    if let Some(exclusions) = detail.workload_exclusions {
+        let mut members: BTreeMap<String, &RawValue> =
+            serde_json::from_str(&row.requirements_json).map_err(|error| error.to_string())?;
+        members.insert(EXCLUSIONS_MEMBER.into(), exclusions);
+        let requirements = serde_json::to_string(&members).map_err(|error| error.to_string())?;
+        row.requirements_json = requirements;
+    }
+    if let Some(score) = detail.score {
+        row.score_json = score.get().to_owned();
+    }
+    if let Some(quota) = detail.quota {
+        row.quota_signal_json = Some(quota.get().to_owned());
+    }
+    Ok(())
+}
 
 /// FNV-1a 64-bit hash of `decision_id`'s UTF-8 bytes. Stable across builds and
 /// platforms, so an offline replay can recompute sample membership.
@@ -118,17 +267,18 @@ pub fn compact_quota_signal_json(quota_signal_json: &str) -> String {
 pub struct DetailStripBatch {
     /// Decisions the scan walked past, compacted or not.
     pub examined: usize,
-    /// Decisions rewritten to the compact summary.
+    /// Decisions whose full detail was dropped.
     pub stripped: usize,
     /// Decisions left at full detail because they are in the sample.
     pub sampled: usize,
 }
 
 impl SqliteRouteStateStore {
-    /// Compact the scoring detail of at most `limit` decisions created before
+    /// Drop the full scoring detail of at most `limit` decisions created before
     /// `created_before` (Unix milliseconds), oldest first, continuing from
     /// where the previous batch stopped. Decisions in the 1-in-`sample_one_in`
-    /// sample are passed over at full detail; a row already compacted (a
+    /// sample keep it; one that still holds it as plain JSON gets it compressed.
+    /// A row already without its detail (a
     /// continuation copies its predecessor's columns) is left as it is. The
     /// batch runs in one write transaction, which holds the writer from its
     /// first read.
@@ -194,44 +344,83 @@ fn strip_batch(
         ..DetailStripBatch::default()
     };
     {
-        let mut read = tx.prepare(
-            "SELECT selected_route_key, score_json, quota_signal_json, explanation_json, \
-                    detail_stripped_at \
+        // `typeof` answers from the record header, so SQLite doesn't load the
+        // blob's own pages for it.
+        let mut state = tx.prepare(
+            "SELECT typeof(detail_z) = 'blob', detail_stripped_at \
              FROM model_route_decisions WHERE id = ?1",
         )?;
-        let mut write = tx.prepare(
+        let mut drop_detail = tx.prepare(
+            "UPDATE model_route_decisions SET detail_z = NULL, detail_stripped_at = ?2 \
+             WHERE id = ?1",
+        )?;
+        let mut read = tx.prepare(
+            "SELECT selected_route_key, score_json, quota_signal_json, explanation_json, \
+                    requirements_json \
+             FROM model_route_decisions WHERE id = ?1",
+        )?;
+        let mut compact = tx.prepare(
             "UPDATE model_route_decisions \
              SET score_json = ?2, quota_signal_json = ?3, detail_stripped_at = ?4 \
              WHERE id = ?1",
         )?;
+        let mut compress = tx.prepare(
+            "UPDATE model_route_decisions \
+             SET score_json = ?2, quota_signal_json = ?3, requirements_json = ?4, detail_z = ?5 \
+             WHERE id = ?1",
+        )?;
         for (id, _) in &due {
-            if in_full_detail_sample(id, sample_one_in) {
-                batch.sampled += 1;
+            let sampled = in_full_detail_sample(id, sample_one_in);
+            batch.sampled += usize::from(sampled);
+            let (compressed, stripped_at): (bool, Option<i64>) =
+                state.query_row([id], |row| Ok((row.get(0)?, row.get(1)?)))?;
+            if stripped_at.is_some() || (compressed && sampled) {
                 continue;
             }
-            let row: Option<(
+            if compressed {
+                drop_detail.execute(params![id, now_ms])?;
+                batch.stripped += 1;
+                continue;
+            }
+            // The row holds plain JSON: it was written before details were
+            // compressed, or it has nothing to leave out.
+            let (selected, score, quota, explanation, requirements): (
                 Option<String>,
                 String,
                 Option<String>,
                 Option<String>,
-                Option<i64>,
-            )> = read
-                .query_row([id], |row| {
-                    Ok((
-                        row.get(0)?,
-                        row.get(1)?,
-                        row.get(2)?,
-                        row.get(3)?,
-                        row.get(4)?,
-                    ))
-                })
-                .optional()?;
-            let Some((selected, score, quota, explanation, None)) = row else {
+                String,
+            ) = read.query_row([id], |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                ))
+            })?;
+            if sampled {
+                let stored = split_detail(FullScoring {
+                    requirements_json: &requirements,
+                    score_json: &score,
+                    quota_signal_json: quota.as_deref(),
+                    selected_route_key: selected.as_deref(),
+                    explanation_json: explanation.as_deref(),
+                });
+                if let Some(detail_z) = stored.detail_z {
+                    compress.execute(params![
+                        id,
+                        stored.score_json,
+                        stored.quota_signal_json,
+                        stored.requirements_json,
+                        detail_z
+                    ])?;
+                }
                 continue;
-            };
+            }
             let score = compact_score_json(&score, selected.as_deref(), explanation.as_deref());
             let quota = quota.as_deref().map(compact_quota_signal_json);
-            write.execute(params![id, score, quota, now_ms])?;
+            compact.execute(params![id, score, quota, now_ms])?;
             batch.stripped += 1;
         }
     }
@@ -246,6 +435,9 @@ fn strip_batch(
     }
     Ok(batch)
 }
+
+#[cfg(test)]
+mod storage_tests;
 
 #[cfg(test)]
 mod tests {
@@ -394,8 +586,8 @@ mod tests {
         }
     }
 
-    /// Writer hold time of one compaction batch on live-sized decisions, by
-    /// batch size. Run it in release to size `DETAIL_STRIP_BATCH_ROWS`:
+    /// Writer hold time of one compaction batch on live-sized decisions that
+    /// still hold their detail as plain JSON, by batch size. Run it in release to size `DETAIL_STRIP_BATCH_ROWS`:
     /// `cargo test --release -p striatum-store --lib -- --ignored --nocapture
     /// measure_strip_batch_writer_hold`.
     #[test]
@@ -418,9 +610,9 @@ mod tests {
             sample.quota_signal_json.as_ref().unwrap().len()
         );
         for index in 0..total {
-            store
-                .record_decision(&live_sized_decision(&format!("dec-{index:05}")))
-                .unwrap();
+            let input = live_sized_decision(&format!("dec-{index:05}"));
+            store.record_decision(&input).unwrap();
+            super::storage_tests::store_in_old_form(&store, &input);
         }
         for size in sizes {
             let mut holds: Vec<f64> = (0..rounds)

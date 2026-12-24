@@ -292,6 +292,28 @@ pub(super) fn snapshot(harness: &Harness) -> Value {
             })
             .unwrap()
         };
+        // Recordings hold each decision's scoring in full. The store keeps it
+        // compressed beside a compact row, so compare the values it gives back.
+        if *name == "model_route_decisions" {
+            let recorded =
+                |text: &str| serde_json::from_str::<Value>(text).unwrap_or_else(|_| json!(text));
+            for row in &mut rows {
+                let id = row["id"].as_str().unwrap().to_owned();
+                let full = harness
+                    .store()
+                    .get_decision_with_detail(&id)
+                    .unwrap()
+                    .unwrap();
+                assert!(!full.detail_unreadable, "{id}");
+                row["requirements_json"] = recorded(&full.requirements_json);
+                row["score_json"] = recorded(&full.score_json);
+                row["quota_signal_json"] = full
+                    .quota_signal_json
+                    .as_deref()
+                    .map_or(Value::Null, recorded);
+                row.as_object_mut().unwrap().remove("detail_z").unwrap();
+            }
+        }
         // Keep the old neutral catalogue-row omission exactly: non-neutral
         // stored health fields are never removed from the comparison.
         if *name == "model_route_state" {

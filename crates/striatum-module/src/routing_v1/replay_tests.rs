@@ -629,7 +629,7 @@ fn project_additive_shape_members(value: &mut Value) {
                     "account_admission",
                     &["input_size_class", "model_decision_id", "last_observed_at"][..],
                 ),
-                // When retention compacted the row; recordings predate it.
+                // When retention dropped the row's detail; recordings predate it.
                 ("model_route_decisions", &["detail_stripped_at"][..]),
             ] {
                 if let Some(rows) = object.get_mut(table).and_then(Value::as_array_mut) {

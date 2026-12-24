@@ -184,7 +184,7 @@ pub(super) fn explain(params: &Value, caller: &Caller, deps: &Deps<'_>) -> Resul
     }
     if let Some(decision) = deps
         .store
-        .get_decision_by_id(&request.decision_id)
+        .get_decision_with_detail(&request.decision_id)
         .map_err(store_refusal)?
     {
         let inputs: Value =

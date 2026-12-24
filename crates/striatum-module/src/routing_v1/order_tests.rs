@@ -356,7 +356,7 @@ async fn a_compacted_selection_keeps_the_fields_core_reads() {
         .unwrap()
         .to_owned();
     let store = harness.store();
-    let full = store.get_decision_by_id(&decision).unwrap().unwrap();
+    let full = store.get_decision_with_detail(&decision).unwrap().unwrap();
     let full_score: Value = serde_json::from_str(&full.score_json).unwrap();
     assert!(full_score["objective"]["taskPricing"]["valueMultiplier"].is_number());
     assert!(full_score["alsoAdequate"].is_array());

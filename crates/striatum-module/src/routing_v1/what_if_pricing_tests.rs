@@ -638,14 +638,12 @@ async fn live_route_select_and_what_if_price_kimis_expiring_week_at_zero() {
             .await;
         assert_eq!(frame, FrameType::Response, "{reply}");
         let id = reply["result"]["decision_id"].as_str().unwrap();
-        rusqlite::Connection::open(harness.store_path())
+        harness
+            .store()
+            .get_decision_with_detail(id)
             .unwrap()
-            .query_row(
-                "SELECT score_json FROM model_route_decisions WHERE id = ?1",
-                [id],
-                |row| row.get::<_, String>(0),
-            )
             .unwrap()
+            .score_json
     };
     let before_sweep = live_score().await;
     let score: Value = serde_json::from_str(&before_sweep).unwrap();
