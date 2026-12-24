@@ -998,8 +998,8 @@ pub(crate) fn observe_quota_module(modules: &serde_json::Value, cache: &crate::S
         entry["module_id"].as_str() == Some(crate::quota_consumer::QUOTA_MODULE_ID)
             && catalog_entry_present(entry)
     });
-    if let Ok(mut cache) = cache.lock() {
-        cache.module_present_in_catalog = Some(present);
+    if let Ok(cache) = cache.lock() {
+        cache.source.observe_catalog(present);
     }
 }
 

@@ -751,10 +751,6 @@ fn account_ctx<'a>(
     flags: crate::config_overrides::AccountSelectionFlags,
     policy: &'a striatum_core::accounts::AllocatorPolicy,
 ) -> Result<account_selection::Ctx<'a>, Refusal> {
-    let quota_module_absent = deps
-        .quota_cache
-        .lock()
-        .is_ok_and(|cache| cache.quota_module_absent());
     Ok(account_selection::Ctx {
         store: deps.store.as_ref(),
         accounts: crate::ACCOUNT_QUOTA.get(),
@@ -769,8 +765,7 @@ fn account_ctx<'a>(
                 crate::ACCOUNT_QUOTA.get(),
                 now_ms() as i64,
             )
-            .map_err(store_refusal)?
-            .with_quota_module_absent(quota_module_absent),
+            .map_err(store_refusal)?,
         ),
     })
 }

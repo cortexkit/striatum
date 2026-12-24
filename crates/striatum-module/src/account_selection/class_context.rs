@@ -1403,6 +1403,7 @@ impl ClassContext {
             Some(shared) => shared.quota(read_quota),
             None => read_quota(),
         };
+        let quota_module_absent = quota.source.absent();
         let vendorless_quota = quota_route::vendorless_quota(&quota, &catalog_snapshot.facts);
         let account_ids = credentials.quota_account_ids(&quota);
         let size_clocks = dry_run::published(store, sweep, now_ms)
@@ -1572,7 +1573,7 @@ impl ClassContext {
             facts: facts.into(),
             refusals,
             quota,
-            quota_module_absent: false,
+            quota_module_absent,
             vendorless_quota,
             fences,
             now_ms,
@@ -2095,11 +2096,6 @@ impl ClassContext {
     #[cfg(test)]
     pub(crate) fn revalidate_credential(&mut self, credential: &str) {
         self.continuation_credential = Some(credential.into());
-    }
-
-    pub(crate) fn with_quota_module_absent(mut self, absent: bool) -> Self {
-        self.quota_module_absent = absent;
-        self
     }
 
     pub(super) fn quota_without_source(&self) -> Option<&AccountQuotaState> {

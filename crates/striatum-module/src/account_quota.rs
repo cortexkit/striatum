@@ -1556,6 +1556,8 @@ pub struct AccountQuotaState {
     pub vault_watch: watch::Health,
     /// Shared by every copy, so an answer about a saved reset counts at once.
     pub(crate) saved_resets: Arc<crate::saved_resets::SavedResets>,
+    /// Shared with the quota cache, which learns whether Usage Limits is there.
+    pub(crate) source: Arc<crate::quota_cache::QuotaSource>,
 }
 
 impl Default for AccountQuotaState {
@@ -1579,6 +1581,7 @@ impl Default for AccountQuotaState {
             restored_readings: 0,
             vault_watch: watch::Health::default(),
             saved_resets: Default::default(),
+            source: Default::default(),
         }
     }
 }

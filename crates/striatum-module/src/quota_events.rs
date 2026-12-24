@@ -308,9 +308,8 @@ impl LiveQuota {
             .snapshot_baseline
             .lock()
             .map_err(|_| "quota baseline poisoned")?;
-        // Delivery health and the daemon catalog can change during the store job.
+        // Delivery health can change during the store job.
         let consumer = cache.consumer.clone();
-        let module_present_in_catalog = cache.module_present_in_catalog;
         let mut persistence = cache.snapshot_persistence.clone();
         persistence.publication_generation = persistence
             .publication_generation
@@ -318,7 +317,6 @@ impl LiveQuota {
             .ok_or("quota publication generation exhausted")?;
         *cache = committed.cache;
         cache.consumer = consumer;
-        cache.module_present_in_catalog = module_present_in_catalog;
         cache.snapshot_persistence = persistence;
         let complete = committed.baseline.is_some();
         if let Some(coverage) = committed.baseline {
@@ -943,8 +941,9 @@ async fn snapshot<S: SampleSource>(source: &mut S, live: &LiveQuota) -> bool {
         if let Err(error) = result {
             if let Ok(mut guard) = live.cache.lock() {
                 crate::record_quota_refresh_failure(&mut guard, "usage.get", &error);
-                guard.module_absent_at_route_open =
-                    matches!(&error, QuotaConsumerError::ModuleAbsent(_));
+                guard
+                    .source
+                    .observe_route_open(matches!(&error, QuotaConsumerError::ModuleAbsent(_)));
             }
             if let Ok(mut guard) = live.accounts.lock() {
                 guard.last_insula_error = Some(error.to_string());

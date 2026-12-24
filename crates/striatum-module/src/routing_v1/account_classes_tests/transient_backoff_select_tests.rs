@@ -1,4 +1,5 @@
 use super::*;
+mod quota_source_tests;
 mod tests;
 
 const ACCOUNT: &str = "only-chatgpt-account";

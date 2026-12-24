@@ -21,7 +21,7 @@ fn refresh_logins(harness: &Harness, logins: &[(&str, &str)]) {
 
 fn quota_source(harness: &Harness, present: bool) {
     harness.set_quota_cache_for_test(crate::QuotaCache {
-        module_present_in_catalog: Some(present),
+        source: crate::quota_cache::QuotaSource::for_test(Some(present)),
         last_error: Some(if present { "poll failed" } else { "no module" }.into()),
         ..Default::default()
     });
@@ -45,8 +45,10 @@ fn restore_weekly_reading(harness: &Harness, account: &str, fetched: u64, used: 
         .store()
         .put_account_quota_poll(&rows, &completeness)
         .unwrap();
-    let restored = crate::account_quota::restore_account_state(harness.store());
-    *crate::ACCOUNT_QUOTA.get().unwrap().lock().unwrap() = restored;
+    let mut restored = crate::account_quota::restore_account_state(harness.store());
+    let mut live = crate::ACCOUNT_QUOTA.get().unwrap().lock().unwrap();
+    restored.source = Arc::clone(&live.source);
+    *live = restored;
 }
 
 fn spare_request(id: &str) -> Value {

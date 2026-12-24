@@ -161,7 +161,7 @@ pub(super) async fn start(
     // Restore quota identities, the full credential listing and catalog readiness
     // before requests run. Store reads belong on the blocking pool, not Tokio workers.
     let restore_store = Arc::clone(store);
-    let (restored, mut credentials) = crate::shutdown::spawn_blocking(move || {
+    let (mut restored, mut credentials) = crate::shutdown::spawn_blocking(move || {
         let state = account_quota::restore_account_state(restore_store.as_ref());
         let mut credentials = BrocaCredentials::default();
         account_quota::restore_credential_listing(restore_store.as_ref(), &mut credentials);
@@ -173,6 +173,12 @@ pub(super) async fn start(
     .map_err(|error| ModuleError::Message(format!("restore Fusiform catalog cursor: {error}")))?;
     credentials.connection_file_path = Some(config.connection_file_path.clone());
     let broca_credentials = Arc::new(Mutex::new(credentials));
+    // The cache learns whether Usage Limits is there. The readings restored here
+    // must know it too: without it nothing refreshes them again.
+    restored.source = quota_cache
+        .lock()
+        .map(|cache| Arc::clone(&cache.source))
+        .map_err(|_| ModuleError::Message("quota cache poisoned".into()))?;
     let account_state = Arc::new(Mutex::new(restored));
     // Old audit, usage and account-selection rows are deleted in small batches
     // on their own timer. Each retention pass re-reads how long every table keeps its
