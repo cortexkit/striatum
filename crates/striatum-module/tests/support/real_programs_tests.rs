@@ -81,6 +81,23 @@ pub(super) async fn select_with_runner(
     }
 }
 
+/// What the service and its modules logged last. The service keeps the logs beside
+/// its connection file, and a failed test deletes that folder.
+fn service_logs(connection_file: &Path) -> String {
+    let Ok(files) = std::fs::read_dir(connection_file.parent().unwrap().join("logs")) else {
+        return "(the service has no logs yet)".into();
+    };
+    let mut text = String::new();
+    for path in files.flatten().map(|file| file.path()) {
+        let log = std::fs::read(&path).unwrap_or_default();
+        let log = String::from_utf8_lossy(&log);
+        let lines: Vec<_> = log.lines().collect();
+        let last = &lines[lines.len().saturating_sub(40)..];
+        text += &format!("--- {}\n{}\n", path.display(), last.join("\n"));
+    }
+    text
+}
+
 /// Register Claustrum and Fusiform before restarting routing, so its first
 /// credential and catalog reads can reach the stand-ins rather than retry.
 pub(super) async fn start_routing_fixtures(
@@ -120,7 +137,8 @@ pub(super) async fn start_routing_fixtures(
         }
         assert!(
             tokio::time::Instant::now() < deadline,
-            "routing did not reach the fixture credential listing and catalog: {health}"
+            "routing did not reach the fixture credential listing and catalog: {health}\n{}",
+            service_logs(connection_file)
         );
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
