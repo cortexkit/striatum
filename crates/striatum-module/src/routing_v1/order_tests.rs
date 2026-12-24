@@ -987,6 +987,7 @@ async fn legacy_provider_reset_evidence_schedules_checks_on_select() {
             let harness = harness(&[(CHEAP, true, true, 200_000), (DEAR, true, true, 200_000)]);
             harness.edit_config(|config| {
                 config.as_object_mut().unwrap().remove("accounts");
+                config["consumers"]["prefrontal.mason"] = json!({"owner":"prefrontal"});
             });
             let mut credentials = BrocaCredentials::api_test_credentials(&facts(&[
                 (CHEAP, true, true, 200_000),
@@ -1015,7 +1016,7 @@ async fn legacy_provider_reset_evidence_schedules_checks_on_select() {
             );
             publish_order_runners(&mut credentials, &harness.store().get_facts().unwrap());
             harness.set_credentials(credentials);
-            let route = harness.bind(reserved("example-consumer"), None).await;
+            let route = harness.bind(reserved("prefrontal"), None).await;
             let v1_select = select("prefrontal.mason");
             let first = route.call("route.select", &v1_select).await;
             assert_eq!(route_of(&first), CHEAP);
@@ -1423,7 +1424,8 @@ async fn third_session_error_writes_backoff_active_into_refusal_decision_ledger(
         .call("route.select", &select("prefrontal.mason"))
         .await;
     assert_eq!(blocked.0, FrameType::Error, "{blocked:?}");
-    let cleared = caller
+    let person = harness.bind(json!({"kind":"direct"}), None).await;
+    let cleared = person
         .call("route.clear_cooldown", &json!({"routeKey":CHEAP}))
         .await;
     assert_eq!(cleared.0, FrameType::Response, "{cleared:?}");

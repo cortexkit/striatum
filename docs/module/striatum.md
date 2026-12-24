@@ -153,7 +153,7 @@ The features are the same on macOS, Linux and Windows. Only file locations diffe
 
 Retention settings decide how long most records stay (see `/retention`). The files aren't encrypted; anyone who can read your user account's files can read them.
 
-**Who can change what.** Your own settings file can change everything. A workspace or project settings file can change only a consumer's runners and service speeds; if it sets anything else, the CortexKit service refuses the whole file for that project. A request can't pick a project for itself: routing uses the project the CortexKit service attaches to the caller. Previewing decisions and clearing recorded login refusals are available only to you, from this computer or your phone. Only the callers listed in `/pin_origin_callers` can mark a model choice as made by you.
+**Who can change what.** Your own settings file can change everything. A workspace or project settings file can change only a consumer's runners and service speeds; if it sets anything else, the CortexKit service refuses the whole file for that project. A request can't pick a project for itself: routing uses the project the CortexKit service attaches to the caller. Previewing decisions, and lifting a block on a login or a model, are available only to you: from this computer, but not from an agent's session, or from a paired device. A recorded decision is shown only to the module that asked for it and to you. An agent you talk to can read routing's list of current problems, which names logins by their ID. Only the callers listed in `/pin_origin_callers` can mark a model choice as made by you.
 
 **Approvals.** Routing asks for no approvals. It runs nothing and sends nothing to providers; it only answers which model and account to use.
 

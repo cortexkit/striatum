@@ -32,6 +32,30 @@ struct ClearCooldownParams {
     pub(super) route_key: String,
 }
 
+/// The id of the stored decision that an older `route.explain` request names,
+/// by its own id or by the id of the send that asked for it. `None` when the
+/// request names not exactly one, which the handler refuses; an unknown send
+/// has an empty id.
+pub(super) fn explained_decision(
+    params: &serde_json::Value,
+    store: &SharedStore,
+) -> striatum_core::RouteStateResult<Option<String>> {
+    let Ok(params) = serde_json::from_value::<RouteExplainParams>(params.clone()) else {
+        return Ok(None);
+    };
+    let named = |id: Option<String>| id.filter(|id| !id.trim().is_empty());
+    match (named(params.decision_id), named(params.send_id)) {
+        (Some(decision_id), None) => Ok(Some(decision_id)),
+        (None, Some(send_id)) => Ok(Some(
+            store
+                .get_decision_by_send_id(&send_id)?
+                .map(|decision| decision.id)
+                .unwrap_or_default(),
+        )),
+        _ => Ok(None),
+    }
+}
+
 pub(super) async fn handle_route_explain(
     frame: Frame,
     writer: &mpsc::Sender<Frame>,
@@ -185,32 +209,10 @@ struct ClearCredentialFencesParams {
     pub(super) credential_id: String,
 }
 
-/// Whether the route's daemon-attested principal may lift credential fences:
-/// the operator on a shell on this machine (`direct`) or on the phone
-/// (`reserved:callosum`). Every other module principal, and unverified and
-/// unattested routes, are refused: lifting a fence sends the next request back
-/// to a credential the provider refused, which only the operator may order
-/// after topping it up.
-pub(super) fn is_fence_lift_operator(principal: &str) -> bool {
-    principal == "direct" || principal == "reserved:callosum"
-}
-
 /// Lift every credential entitlement fence on one named vault credential at
-/// once, for use right after topping it up. Operator-only (see
-/// [`is_fence_lift_operator`]); the reply names what was lifted.
-#[cfg(test)]
+/// once, for use right after topping it up; the reply names what was lifted.
 pub(super) async fn handle_clear_credential_fences(
     frame: Frame,
-    writer: &mpsc::Sender<Frame>,
-    store: &SharedStore,
-) -> Result<(), ModuleError> {
-    let principal = route_principal(frame.header.channel, frame.header.epoch);
-    clear_credential_fences_for(frame, &principal, writer, store).await
-}
-
-pub(super) async fn clear_credential_fences_for(
-    frame: Frame,
-    principal: &str,
     writer: &mpsc::Sender<Frame>,
     store: &SharedStore,
 ) -> Result<(), ModuleError> {
@@ -220,20 +222,6 @@ pub(super) async fn clear_credential_fences_for(
         frame.header.epoch,
         frame.header.corr,
     );
-    if !is_fence_lift_operator(principal) {
-        return send_route_error(
-            writer,
-            ver,
-            channel,
-            epoch,
-            corr,
-            "not_permitted",
-            &format!(
-                "route.clear_credential_fences is operator-only: principal '{principal}' may not lift credential fences",
-            ),
-        )
-        .await;
-    }
     let params: ClearCredentialFencesParams =
         match serde_json::from_slice::<MethodParamsBody<_>>(&frame.body) {
             Ok(body) => body.params,

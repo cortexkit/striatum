@@ -687,7 +687,7 @@ async fn credential_refused_extends_never_shortens_and_operator_clears() {
         observe(&runner, delayed).await;
         assert_eq!(deadline(), longer);
 
-        let operator = harness.bind(reserved("core"), None).await;
+        let operator = harness.bind(json!({"kind":"direct"}), None).await;
         let cleared = operator
             .call(
                 "route.clear_cooldown",

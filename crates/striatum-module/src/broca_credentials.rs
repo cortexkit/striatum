@@ -380,6 +380,10 @@ pub struct CredentialData {
     // treated as legacy until it first declares again.
     pub(crate) runner_declarations_seen: BTreeSet<String>,
     pub(crate) runner_retained_declarations: BTreeSet<String>,
+    /// Modules that run and whose declaration, as last read, names no runner
+    /// role. A module that routing hasn't read yet, or whose declaration it
+    /// couldn't read, isn't here, because it may still be a runner.
+    pub(crate) modules_without_runner: BTreeSet<String>,
     // Spawn identities for daemon-verified modules with a live runner declaration.
     pub(crate) catalog_enrolled_runners:
         BTreeMap<String, crate::routing_v1::runners::enrollment::Identity>,

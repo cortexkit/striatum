@@ -277,6 +277,34 @@ pub(super) async fn handle_frame(
                             )
                             .await;
                         }
+                        let deps = routing_v1::Deps {
+                            quota_cache: &quota_cache,
+                            store: &store,
+                            routing_config_path: &routing_config_path,
+                            operator_config_path: &operator_config_path,
+                            broca_credentials: &broca_credentials,
+                        };
+                        if let Some(refusal) = route_access::refusal(op, parsed, &caller, &deps) {
+                            if matches!(op, "route.account_for" | "route.account_observe") {
+                                account_refusal_log::emit(
+                                    op,
+                                    &caller.principal,
+                                    &parsed["params"],
+                                    &refusal.code,
+                                    "caller_check",
+                                    "",
+                                );
+                            }
+                            return send_route_error_body(
+                                &reply,
+                                ver,
+                                channel,
+                                route_epoch,
+                                corr,
+                                refusal,
+                            )
+                            .await;
+                        }
                         // Both request surfaces choose from the same catalog, so
                         // its trust is checked once, before either handler and
                         // before any runner is asked about the request.
@@ -308,13 +336,6 @@ pub(super) async fn handle_frame(
                             )
                             .await;
                         }
-                        let deps = routing_v1::Deps {
-                            quota_cache: &quota_cache,
-                            store: &store,
-                            routing_config_path: &routing_config_path,
-                            operator_config_path: &operator_config_path,
-                            broca_credentials: &broca_credentials,
-                        };
                         routing_v1::runners::refresh_admission_tiers(parsed, &caller, &deps).await;
                         if routing_v1::claims_request(parsed) {
                             return routing_v1::serve_request(

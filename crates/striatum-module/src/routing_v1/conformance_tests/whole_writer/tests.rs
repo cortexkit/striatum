@@ -67,6 +67,7 @@ enum Caller {
     Owner,
     Runner,
     Operator,
+    Coordination,
 }
 
 struct World {
@@ -76,6 +77,7 @@ struct World {
     owner: Route,
     runner: Route,
     operator: Route,
+    coordination: Route,
     now: u64,
     sequence: usize,
     frozen: striatum_store::FrozenBlockData,
@@ -152,6 +154,7 @@ impl World {
         let owner = harness.bind(reserved(fixture::CONSUMER), None).await;
         let runner = harness.bind(reserved(fixture::RUNNER_ONE), None).await;
         let operator = harness.bind(json!({"kind":"direct"}), None).await;
+        let coordination = harness.bind(reserved("prefrontal"), None).await;
         let store = harness.store();
         let trace = striatum_store::writer_entry_trace::Trace::default();
         let trace_install = trace.install();
@@ -171,6 +174,7 @@ impl World {
             owner,
             runner,
             operator,
+            coordination,
             now: START,
             sequence: 0,
             frozen,
@@ -228,6 +232,7 @@ impl World {
             Caller::Owner => self.owner.call(method, &params).await,
             Caller::Runner => self.runner.call(method, &params).await,
             Caller::Operator => self.operator.call(method, &params).await,
+            Caller::Coordination => self.coordination.call(method, &params).await,
         };
         self.sequence += 1;
         self.commands.insert(method.into());
@@ -476,7 +481,7 @@ impl World {
             4 | 5 => {
                 self.advance(1);
                 let deadline = self.now + 1_000 + nonce % 100;
-                self.ok(Caller::Operator,"route.record_cooldown",json!({"routeKey":subscription,"capacityKey":subscription,"cooldownUntil":deadline,"providerWide":draw==5,"lastError":"HTTP 503 provider maintenance"})).await;
+                self.ok(Caller::Coordination,"route.record_cooldown",json!({"routeKey":subscription,"capacityKey":subscription,"cooldownUntil":deadline,"providerWide":draw==5,"lastError":"HTTP 503 provider maintenance"})).await;
                 assert!(
                     self.cooled(&subscription),
                     "the recorded wall did not enforce"

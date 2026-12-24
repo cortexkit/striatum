@@ -28,6 +28,12 @@ async fn core(label: &str) -> (std::sync::Arc<Harness>, Route) {
         .await;
     (harness, route)
 }
+/// The only module that still reports through the older operations.
+async fn coordination(harness: &std::sync::Arc<Harness>) -> Route {
+    harness
+        .bind(json!({"kind":"reserved","module_id":"prefrontal"}), None)
+        .await
+}
 fn report_snapshot(path: &Path) -> Value {
     let conn = rusqlite::Connection::open(path).unwrap();
     let history = rusqlite::Connection::open(path.with_file_name("history.db")).unwrap();
@@ -118,7 +124,8 @@ async fn billing_wall_state(kind: &str) {
     for case in cases(kind) {
         let reset = case["input"]["requests"][0]["params"]["cooldownUntil"].as_f64();
         let _clock = crate::InjectedClock::set(reset.map_or(2_000, |reset| reset as u64 - 60_000));
-        let (harness, route) = core("core-billing-wall-state").await;
+        let (harness, _) = core("core-billing-wall-state").await;
+        let coordination = coordination(&harness).await;
         let provider = case["input"]["provider"].as_str().unwrap();
         let model = case["input"]["model"].as_str().unwrap();
         for (provider, model, cost) in [
@@ -163,7 +170,7 @@ async fn billing_wall_state(kind: &str) {
         };
         assert_eq!(json!(select()), case["expected"]["before"]);
         for request in case["input"]["requests"].as_array().unwrap() {
-            let (ty, reply) = route
+            let (ty, reply) = coordination
                 .call(request["method"].as_str().unwrap(), &request["params"])
                 .await;
             assert_eq!(ty, subc_protocol::FrameType::Response, "{reply}");
@@ -241,9 +248,12 @@ fn broca_account_limits_keep_route_neutral_and_named_accounts_try_fresh_admissio
 
 #[tokio::test]
 async fn broca_generation_multi_entry_keeps_two_speed_samples_without_a_token_total() {
-    let (harness, route) = core("core-generation-speed-samples").await;
+    let (harness, _) = core("core-generation-speed-samples").await;
+    let coordination = coordination(&harness).await;
     for case in cases("speed_usage") {
-        let (ty, reply) = route.call("route.record_usage", &case["input"]).await;
+        let (ty, reply) = coordination
+            .call("route.record_usage", &case["input"])
+            .await;
         assert_eq!(ty, subc_protocol::FrameType::Response, "{reply}");
         assert_eq!(reply["result"]["recorded"], case["expected"]["recorded"]);
         assert_eq!(

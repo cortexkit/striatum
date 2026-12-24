@@ -606,8 +606,7 @@ pub(super) async fn handle_legacy_request(
         .await;
     }
     if envelope.method == ROUTE_CATALOG_TARGETS_OP {
-        return crate::catalog_targets::serve(frame, &caller.principal, writer, broca_credentials)
-            .await;
+        return crate::catalog_targets::serve(frame, writer, broca_credentials).await;
     }
     if envelope.method == ROUTE_HEAD_CHOICES_OP {
         return crate::head_choices::serve(
@@ -766,7 +765,7 @@ pub(super) async fn handle_legacy_request(
         return handle_clear_cooldown(frame, writer, store).await;
     }
     if envelope.method == ROUTE_CLEAR_CREDENTIAL_FENCES_OP {
-        return clear_credential_fences_for(frame, &caller.principal, writer, store).await;
+        return handle_clear_credential_fences(frame, writer, store).await;
     }
     if envelope.method == ROUTE_EXPLAIN_OP {
         return handle_route_explain(frame, writer, store, operator_config_path).await;

@@ -6,6 +6,7 @@ struct Ready {
     harness: Arc<Harness>,
     runner: Route,
     caller: Route,
+    person: Route,
     continuation: Value,
     admitted: Value,
     trust: Arc<CatalogTrust>,
@@ -18,10 +19,12 @@ impl Ready {
         harness.credentials().lock().unwrap().stamp_trust(id);
         let trust = install_trust(&harness);
         let caller = harness.bind(reserved(fixture::CONSUMER), None).await;
+        let person = harness.bind(json!({"kind":"direct"}), None).await;
         Self {
             harness,
             runner,
             caller,
+            person,
             continuation,
             admitted,
             trust,
@@ -90,7 +93,12 @@ impl Ready {
                 json!({"decisions":[self.continuation["previous_decision_id"]]}),
             ),
         ] {
-            replies.push((op, self.caller.call(op, &params).await));
+            let caller = if op == "route.what_if" {
+                &self.person
+            } else {
+                &self.caller
+            };
+            replies.push((op, caller.call(op, &params).await));
         }
         for params in [
             json!({"mode":"reassign"}),

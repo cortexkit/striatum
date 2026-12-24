@@ -186,6 +186,8 @@ mod task_ref_tests;
 mod wire_pair_tests;
 
 #[cfg(test)]
+mod route_access_tests;
+#[cfg(test)]
 mod route_fact_tests;
 
 /// The `routing/v1` capability a routing provider lists in its manifest.
@@ -358,7 +360,7 @@ impl Caller {
     }
 
     /// The module the daemon verified this caller to be, if it did.
-    fn attested_module(&self) -> Option<&str> {
+    pub(crate) fn attested_module(&self) -> Option<&str> {
         self.principal
             .strip_prefix("reserved:")
             .filter(|module| !module.is_empty())

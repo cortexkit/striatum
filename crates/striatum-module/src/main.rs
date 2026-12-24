@@ -67,6 +67,7 @@ mod quota_consumer;
 mod quota_events;
 mod registration_session;
 mod retention;
+mod route_access;
 mod route_facts;
 mod route_operator;
 mod route_outcomes;

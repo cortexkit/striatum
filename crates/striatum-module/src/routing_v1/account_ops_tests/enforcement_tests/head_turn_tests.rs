@@ -99,16 +99,16 @@ async fn head_turn_nonrunner_and_direct_caller_are_ignored_not_granted_body_runn
                 .call("route.account_for", &flagged(on(A, "untrusted"), legacy))
                 .await;
             assert_eq!(reply.0, FrameType::Error, "{}", reply.1);
-            if legacy {
-                assert_caller_bearing_concurrency_full(reply, NOW + 30_000);
-            } else {
-                // The routing/v1 path still applies its separate caller authorization.
-                assert_eq!(reply.1["code"], "account_not_authorized", "{}", reply.1);
-            }
+            assert_eq!(reply.1["code"], "account_not_authorized", "{}", reply.1);
             let (calls, _) = lines();
-            assert_eq!(calls.len(), 1);
-            assert_eq!(calls[0]["head_call"], false);
-            assert_eq!(calls[0].get("head_call_source"), Some(&Value::Null));
+            if legacy {
+                // Turned away before the account handler, which logs the calls.
+                assert!(calls.is_empty(), "{calls:?}");
+            } else {
+                assert_eq!(calls.len(), 1);
+                assert_eq!(calls[0]["head_call"], false);
+                assert_eq!(calls[0].get("head_call_source"), Some(&Value::Null));
+            }
             assert_eq!(count(&harness, A, NOW), 1);
         }
     }

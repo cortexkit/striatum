@@ -47,6 +47,7 @@ mod account_writer {
         let owner = harness.bind(reserved("example-consumer"), None).await;
         let runner = harness.bind(reserved("zeta-runner"), None).await;
         let operator = harness.bind(json!({"kind":"direct"}), None).await;
+        let coordination = harness.bind(reserved("prefrontal"), None).await;
         let store = harness.store();
         let outside = store.outside_account_writer_count_for_test();
         let history_reads = store.watch_history_reads_for_test().unwrap();
@@ -181,7 +182,7 @@ mod account_writer {
         quota.next().await;
         assert_eq!(quota.applied_bodies(), 2);
         for provider_wide in [false, true] {
-            ok(&operator, "route.record_cooldown", json!({"routeKey":PLAIN,"capacityKey":PLAIN,"cooldownUntil":now+60_000,"providerWide":provider_wide,"lastError":"HTTP 503 provider maintenance"})).await;
+            ok(&coordination, "route.record_cooldown", json!({"routeKey":PLAIN,"capacityKey":PLAIN,"cooldownUntil":now+60_000,"providerWide":provider_wide,"lastError":"HTTP 503 provider maintenance"})).await;
         }
 
         let snapshot = crate::fusiform_catalog::decode_catalog_get(&serde_json::to_vec(&json!({

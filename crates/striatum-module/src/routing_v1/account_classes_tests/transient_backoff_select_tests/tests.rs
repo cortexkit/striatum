@@ -74,6 +74,7 @@ async fn legacy_record_cooldown_keeps_exactly_one_recovery_request() {
         let _clock = crate::InjectedClock::set(NOW);
         let harness = one_account();
         let runner = harness.bind(reserved("broca"), None).await;
+        let coordination = harness.bind(reserved("prefrontal"), None).await;
         let route = format!("openai/{}", MODELS[0]);
         for (event, wall_class) in [("first", Some("transient")), ("second", None)] {
             let mut params = json!({
@@ -86,7 +87,7 @@ async fn legacy_record_cooldown_keeps_exactly_one_recovery_request() {
             if let Some(wall_class) = wall_class {
                 params["wallClass"] = json!(wall_class);
             }
-            let reply = runner.call("route.record_cooldown", &params).await;
+            let reply = coordination.call("route.record_cooldown", &params).await;
             assert_eq!(reply.0, FrameType::Response, "{}", reply.1);
         }
         let _due = crate::InjectedClock::set(NOW + 5_001);

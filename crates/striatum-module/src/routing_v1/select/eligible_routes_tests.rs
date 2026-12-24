@@ -6,7 +6,7 @@ use serde_json::{json, Value};
 use striatum_core::RouteStateStore;
 use subc_protocol::FrameType;
 
-use super::super::conformance_tests::Route;
+use super::super::conformance_tests::{reserved, Route};
 use super::super::dispatch_tests::configured;
 
 const A: &str = "example-provider/model-a";
@@ -329,9 +329,10 @@ async fn affinity_on_an_ineligible_variant_does_not_override_automatic_preferenc
 #[tokio::test]
 async fn subset_refusal_preserves_candidate_state_reason_and_reset_only() {
     let _clock = crate::InjectedClock::set(1_800_000_000_000);
-    let (_harness, route) = configured().await;
+    let (harness, route) = configured().await;
+    let coordination = harness.bind(reserved("prefrontal"), None).await;
     for (key, delay) in [(A, 600_000), (B, 100_000)] {
-        let cooldown = route
+        let cooldown = coordination
             .call(
                 "route.record_cooldown",
                 &json!({

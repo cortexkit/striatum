@@ -1242,6 +1242,7 @@ async fn replay_availability_cases() {
         let _clock = crate::InjectedClock::set(NOW as u64);
         let _inputs = striatum_store::replay::Inputs::new(NOW).install();
         let (harness, route) = configured().await;
+        let coordination = harness.bind(reserved("prefrontal"), None).await;
         let digest = cleared_catalog_fingerprint(&harness);
         assert_eq!(digest, builtin_grades_delta::CATALOG_FINGERPRINT);
         fingerprint = Some(digest);
@@ -1254,7 +1255,7 @@ async fn replay_availability_cases() {
             let mut updates = Vec::new();
             for model in fixture::catalog().models {
                 let params = json!({"routeKey":model.route_key(),"capacityKey":model.route_key(),"cooldownUntil":NOW+600_000});
-                let (_, reply) = route.call("route.record_cooldown", &params).await;
+                let (_, reply) = coordination.call("route.record_cooldown", &params).await;
                 updates.push(json!({"params":params,"reply":reply}));
             }
             setup = json!(updates);
@@ -1264,7 +1265,7 @@ async fn replay_availability_cases() {
                 "cooldownUntil": if scenario == "route-cooldown" {json!(NOW+600_000)} else {Value::Null},
                 "quotaExhaustedUntil": if scenario != "route-cooldown" {json!(NOW+600_000)} else {Value::Null},
                 "providerWide":scenario == "provider-wall", "wallClass":"quota"});
-            let (_, reply) = route.call("route.record_cooldown", &params).await;
+            let (_, reply) = coordination.call("route.record_cooldown", &params).await;
             setup = json!({"params":params, "reply":reply});
         }
         if scenario == "credential-fence" {
