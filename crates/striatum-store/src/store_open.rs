@@ -157,6 +157,16 @@ impl SqliteRouteStateStore {
             maintenance
                 .pragma_update(None, "synchronous", "NORMAL")
                 .map_err(err)?;
+            // This connection runs the store's checkpoints. A plain fsync on a
+            // Mac leaves the data in the drive's cache, which the drive writes
+            // in any order. After a power cut the database could then hold
+            // half of the copied pages while the log they came from is gone,
+            // which damages the file for good. So flush the drive's cache here.
+            // Commits don't: losing the last seconds is harmless. The setting
+            // does nothing on other systems.
+            maintenance
+                .pragma_update(None, "checkpoint_fullfsync", true)
+                .map_err(err)?;
             result.maintenance = Some(Mutex::new(maintenance));
         }
         Ok(result)
