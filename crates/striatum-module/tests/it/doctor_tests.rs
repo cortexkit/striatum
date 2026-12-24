@@ -48,6 +48,7 @@ fn production_doctor_passes_read_only_conformance() {
         [
             "check.full",
             "check.read_only",
+            "check.unasked_members",
             "cli.help",
             "manifest.digest",
             "manifest.valid",
