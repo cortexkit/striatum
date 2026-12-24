@@ -151,6 +151,8 @@ The features are the same on macOS, Linux and Windows. Only file locations diffe
 - `store.db`, the live state: routing decisions with their explanations, which account serves each conversation, usage records (token counts, timings and cost estimates), reports from runners, the latest quota readings, the login metadata described above, and model facts including any scores you set.
 - `history.db`, the history of account limits: refusals and limit evidence for each account, waits, and a log of quota readings kept for three days.
 
+Routing doesn't need `history.db` to work. If the file is missing, damaged, or doesn't belong to `store.db` (after a restore, for example), routing starts an empty one, writes one warning to its log, and keeps the old file next to it as `history.db.set-aside-<time>`. Only the newest such file is kept. You can delete it.
+
 Retention settings decide how long most records stay (see `/retention`). The files aren't encrypted; anyone who can read your user account's files can read them.
 
 **Who can change what.** Your own settings file can change everything. A workspace or project settings file can change only a consumer's runners and service speeds; if it sets anything else, the CortexKit service refuses the whole file for that project. A request can't pick a project for itself: routing uses the project the CortexKit service attaches to the caller. Previewing decisions and clearing recorded login refusals are available only to you, from this computer or your phone. Only the callers listed in `/pin_origin_callers` can mark a model choice as made by you.
