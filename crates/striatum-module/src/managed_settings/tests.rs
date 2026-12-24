@@ -110,6 +110,36 @@ fn review_refuses_a_duplicate_field_even_after_the_tuple_collapses_it() {
     assert!(refusal.reasons[0].contains("duplicate field `poll_ms`"));
 }
 
+#[test]
+fn the_offline_check_names_a_key_that_stands_twice() {
+    let check = |document| validate_user_file("striatum", Some(document));
+    for (document, path) in [
+        (
+            r#"{"providers":{"google":{"pin_only":true},"google":{"pin_only":false}}}"#,
+            "/providers/google",
+        ),
+        (
+            r#"{"providers":{"google":{"pin_only":true,"pin_only":true}}}"#,
+            "/providers/google/pin_only",
+        ),
+        (
+            r#"{"models":{"p/m":{}, /* again */ "p/m":{},}}"#,
+            "/models/p~1m",
+        ),
+        (
+            r#"{"runners":[{"module":"a"},{"module":"b","module":"c"}]}"#,
+            "/runners/1/module",
+        ),
+    ] {
+        assert_eq!(
+            check(document).unwrap_err(),
+            format!("{path} stands twice; keep one of the two")
+        );
+    }
+    // The same name in two different places is fine.
+    check(r#"{"providers":{"google":{"pin_only":true},"openai":{"pin_only":true}}}"#).unwrap();
+}
+
 fn live_settings_source() -> String {
     let sample = r#"{
         // Keep the non-export case executable in ordinary test runs.

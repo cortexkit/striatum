@@ -2,6 +2,7 @@
 
 mod problem;
 mod projects;
+mod repeated_key;
 mod session;
 #[cfg(test)]
 #[path = "managed_settings/test_daemon/tests.rs"]
@@ -18,9 +19,9 @@ use std::sync::OnceLock;
 
 use serde_json::Value;
 use subc_client_rs::config::{
-    ApplyKind, ConfigDeclareRequest, ConfigLayerSnapshot, ConfigReviewRefusal, ConfigReviewReply,
-    ConfigReviewRequest, ConfigStatus, ConfigView, FieldChange, Layer, LayerValue, RecordedValue,
-    Schema, ValidationContext,
+    parse_layer, ApplyKind, ConfigDeclareRequest, ConfigLayerSnapshot, ConfigReviewRefusal,
+    ConfigReviewReply, ConfigReviewRequest, ConfigStatus, ConfigView, FieldChange, Layer,
+    LayerValue, RecordedValue, Schema, ValidationContext,
 };
 
 use crate::{config_overrides, startup_settings::check_config_at, ModuleError};
@@ -43,6 +44,22 @@ pub(super) fn parse_layer_document(document: &str) -> Result<Value, String> {
     serde_json::from_str(&json).map_err(|error| error.to_string())
 }
 
+/// Read a settings file by the rules of the CortexKit service, which refuses more
+/// than a plain JSON reader does. Its error names no place, so look for one.
+fn parse_as_the_service(document: &str) -> Result<Value, String> {
+    let value = parse_layer_document(document)?;
+    parse_layer(document.as_bytes()).map_err(|error| {
+        subc_jsonc::jsonc_to_json(document)
+            .ok()
+            .and_then(|json| repeated_key::find(&json))
+            .map_or_else(
+                || error.to_string(),
+                |path| format!("{path} stands twice; keep one of the two"),
+            )
+    })?;
+    Ok(value)
+}
+
 fn is_global_fleet_snapshot(snapshot: &ConfigLayerSnapshot) -> bool {
     snapshot.path.is_none() && snapshot.project_id.is_none() && snapshot.workspace_id.is_none()
 }
@@ -50,7 +67,7 @@ fn is_global_fleet_snapshot(snapshot: &ConfigLayerSnapshot) -> bool {
 /// Validate the local file offline, without a fleet snapshot from the daemon.
 pub(super) fn validate_user_file(module_id: &str, document: Option<&str>) -> Result<(), String> {
     let user_layer = document
-        .map(parse_layer_document)
+        .map(parse_as_the_service)
         .transpose()?
         .map(|value| LayerValue::new(Layer::User, value));
     let tuple = Schema::new(emitted_schema().clone())
