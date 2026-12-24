@@ -24,8 +24,8 @@ use crate::routing_v1::{consumers, runners::DescribeCache};
 use crate::settings_page::test_support_tests::{view, MODULE};
 
 pub(super) const NOW: u64 = 1_800_000_000_000;
-const RUNNER: &str = "broca";
-const WORKER: &str = "prefrontal.mason";
+pub(super) const RUNNER: &str = "broca";
+pub(super) const WORKER: &str = "prefrontal.mason";
 /// A plan whose fee includes the usage, so the catalog lists every model at
 /// zero. The recorded catalog shows the Kimi plan like that.
 const ZERO_PLAN: &str = "example-zero-plan";
@@ -49,7 +49,7 @@ pub(super) struct Customer {
 const UNKNOWN: (ChargeBasis, ChargeBasisSource) =
     (ChargeBasis::Unknown, ChargeBasisSource::Unknown);
 
-const fn customer(
+pub(super) const fn customer(
     name: &'static str,
     provider: &'static str,
     method: &'static str,
@@ -65,13 +65,13 @@ const fn customer(
     }
 }
 
-const PLAN_BY_METHOD: (ChargeBasis, ChargeBasisSource) =
+pub(super) const PLAN_BY_METHOD: (ChargeBasis, ChargeBasisSource) =
     (ChargeBasis::SubscriptionIncluded, ChargeBasisSource::Method);
 const PLAN_BY_PERSON: (ChargeBasis, ChargeBasisSource) = (
     ChargeBasis::SubscriptionIncluded,
     ChargeBasisSource::Override,
 );
-const METERED: (ChargeBasis, ChargeBasisSource) =
+pub(super) const METERED: (ChargeBasis, ChargeBasisSource) =
     (ChargeBasis::MeteredApi, ChargeBasisSource::Method);
 
 pub(super) const CUSTOMERS: [Customer; 13] = [
@@ -446,6 +446,7 @@ fn enroll_runner(credentials: &mut BrocaCredentials) {
         "xai",
         "kimi-code-plan-global",
         "ollama-cloud",
+        "deepseek",
         ZERO_PLAN,
         MIXED_PLAN,
     ] {
@@ -682,6 +683,40 @@ async fn a_dollar_cap_changes_no_pick_and_states_the_catalogs_price() {
                 Some(stated(key)),
                 "{}, {model}: {price}",
                 customer.name
+            );
+        }
+    }
+}
+
+/// Every customer here has a model that costs nothing, which only a request that
+/// names it may use. The refusal must still say that the cap excluded the paid
+/// models, not that no model is available.
+#[tokio::test]
+async fn a_cap_below_every_paid_model_is_named() {
+    let _clock = crate::InjectedClock::set(NOW);
+    for customer in &CUSTOMERS {
+        let harness = computer(customer);
+        let caller = harness.bind(reserved(RUNNER), None).await;
+        let request = json!({"consumer": "broca.complete", "runners": [RUNNER], "requirements":
+            {"iq": 60, "eq": 20, "input_tokens": 535, "max_cost_usd": 0.000_000_1}});
+        let (frame, reply) = caller.call("route.select", &request).await;
+        if customer.name == "plan listed at zero" {
+            assert_eq!(frame, FrameType::Response, "{reply}");
+            continue;
+        }
+        assert_eq!(frame, FrameType::Error, "{}: {reply}", customer.name);
+        let named = reply["message"].as_str().unwrap().contains("max_cost_usd");
+        assert_eq!(
+            named,
+            customer.login.is_some(),
+            "{}: {reply}",
+            customer.name
+        );
+        if named {
+            assert_eq!(
+                refusal(&reply),
+                "refused: no_route (all_inadequate)",
+                "{reply}"
             );
         }
     }

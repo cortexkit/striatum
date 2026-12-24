@@ -1413,7 +1413,11 @@ pub(super) fn budget_checked(
         fingerprint,
         params.model_decision_id.as_deref(),
         |credential| {
-            route.is_some_and(|(classes, fact)| classes.subscription_covers(fact, credential))
+            route.is_some_and(|(classes, fact)| {
+                // A plan pays for its key's usage, but not for bought credit.
+                classes.subscription_covers(fact, credential)
+                    && !classes.spends_bought_credit(credential, &fact.provider_id)
+            })
         },
         || {
             (

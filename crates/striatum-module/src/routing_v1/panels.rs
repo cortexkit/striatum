@@ -1052,6 +1052,11 @@ fn field(
                 "capability",
                 "catalog modalities do not meet requirements.modalities",
             ))
+        } else if fact.supports_tool_use != Some(true) {
+            // Panel seats read code with tools, and a panel request has no field
+            // to say so. A model that may not take tools would win a seat and
+            // then fail its run, so it isn't ranked at all.
+            Some(("capability", "the catalog doesn't confirm tool support"))
         } else if standing_families.contains(&family(fact.family.as_deref())) {
             Some((
                 "family_duplicate",
@@ -1330,8 +1335,16 @@ async fn candidates(
         catalog
     };
     let mut evidence = HashMap::new();
+    // By the names a rejected model can have, what to say when only bought
+    // credit is left on its key and the settings keep it from this task.
+    let mut withheld = HashMap::new();
     for fact in &facts {
         let route = fact_route_keys(fact);
+        if super::select::purchased_credit::is_withheld(&snapshot, &route.capacity_key) {
+            let sentence = super::withheld_credit_sentence(&fact.provider_id);
+            withheld.insert(route.route_key.clone(), sentence.clone());
+            withheld.insert(route.capacity_key.clone(), sentence);
+        }
         catalog
             .capacities
             .insert(route.route_key.clone(), route.capacity_key.clone());
@@ -1443,6 +1456,14 @@ async fn candidates(
             ) {
                 candidate.reset_at_ms = reset.or(candidate.reset_at_ms);
             }
+        }
+        if let Some(sentence) = withheld
+            .get(&cause.model)
+            .filter(|_| matches!(cause.reason, scoring::PanelCauseReason::QuotaExhausted))
+        {
+            // Waiting doesn't open such a key, so no time is named.
+            candidate.detail = Some(json!(sentence));
+            candidate.reset_at_ms = None;
         }
         candidate
     }));

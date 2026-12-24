@@ -1090,59 +1090,104 @@ fn model_pools() -> Vec<striatum_core::quota_extract::ModelPool> {
     .unwrap()
 }
 
-/// Bought credit lifts a wall made only by an empty granted pool, and only for
-/// the provider the request names. An empty or closed bought pool walls as
-/// before, and so does every request that names no provider.
+/// Bought credit opens an account whose granted balance is used up, for a
+/// request that may spend it. An empty or closed bought pool opens nothing.
 #[test]
-fn purchased_credit_lifts_only_the_named_providers_empty_grant_wall() {
-    use striatum_core::quota::merge_quota_overlay_with_weekly_reserve;
+fn purchased_credit_lifts_the_empty_grant_wall_where_it_may_be_spent() {
+    use striatum_core::quota::{merge_quota_overlay_with_weekly_reserve, PurchasedCredit};
     let facts = [fact("example-key", "model-a", 1.0)];
     let capacity = make_capacity_key("example-key", "model-a");
-    let walled = |purchased: serde_json::Value, provider: Option<&str>| {
-        let entry = usage_from_json(serde_json::json!({
-            "provider":"test-source", "apiProvider":"example-key", "spend":[
-                {"id":"granted","label":"Granted","funding":"granted","basis":"reported",
-                 "remaining":{"minor":0,"exponent":2,"unit":"USD"}},
-                purchased
-            ]
-        }));
+    let pool = |funding: &str, minor: i64| {
+        serde_json::json!({"id":funding,"label":funding,"funding":funding,
+            "basis":"reported","remaining":{"minor":minor,"exponent":2,"unit":"USD"}})
+    };
+    // Whether the route is closed, and whether only the settings keep it so.
+    let walled = |accounts: &[serde_json::Value], credit: PurchasedCredit| {
+        let entries: Vec<_> = accounts
+            .iter()
+            .enumerate()
+            .map(|(index, spend)| {
+                usage_from_json(serde_json::json!({
+                    "provider":"test-source", "apiProvider":"example-key",
+                    "credentialRef":format!("apikey:{index}"), "spend":spend
+                }))
+            })
+            .collect();
         let mut snap = ModelRouteStateSnapshot {
             now: NOW,
             ..Default::default()
         };
         merge_quota_overlay_with_weekly_reserve(
             &mut snap,
-            &[entry],
+            &entries,
             &facts,
             &[],
             |_| 0.0,
-            provider,
+            |_, asked| {
+                assert_eq!(asked, capacity);
+                credit
+            },
         );
         snap.by_capacity
             .get(&capacity)
-            .is_some_and(|state| state.quota_exhausted_until.is_some())
+            .map_or((false, false), |state| {
+                (
+                    state.quota_exhausted_until.is_some(),
+                    state.needs_purchased_credit,
+                )
+            })
     };
-    let bought = |minor: i64| {
-        serde_json::json!({"id":"purchased","label":"Purchased","funding":"purchased",
-            "basis":"reported","remaining":{"minor":minor,"exponent":2,"unit":"USD"}})
-    };
-    let mut closed = bought(1_300);
+    let mut closed = pool("purchased", 1_300);
     closed["spendable"] = serde_json::json!(false);
-
-    assert!(
-        walled(bought(1_300), None),
-        "no allowance: walled as before"
-    );
-    assert!(
-        walled(bought(1_300), Some("other-key")),
-        "another provider's allowance"
-    );
-    assert!(
-        !walled(bought(1_300), Some("example-key")),
-        "allowed and funded"
-    );
-    assert!(walled(bought(0), Some("example-key")), "empty bought pool");
-    assert!(walled(closed, Some("example-key")), "closed bought pool");
+    let bought = serde_json::json!([pool("granted", 0), pool("purchased", 1_300)]);
+    let only_bought = serde_json::json!([pool("purchased", 1_300)]);
+    let granted = serde_json::json!([pool("granted", 500), pool("purchased", 1_300)]);
+    let empty = serde_json::json!([pool("granted", 0), pool("purchased", 0)]);
+    let closed = serde_json::json!([pool("granted", 0), closed]);
+    use PurchasedCredit::{Ignore, Spend, Withhold};
+    for (case, accounts, credit, expected) in [
+        ("may spend", vec![&bought], Spend, (false, false)),
+        ("a plan pays", vec![&bought], Ignore, (true, false)),
+        ("withheld", vec![&bought], Withhold, (true, true)),
+        (
+            "nothing else, withheld",
+            vec![&only_bought],
+            Withhold,
+            (true, true),
+        ),
+        (
+            "nothing else, a plan pays",
+            vec![&only_bought],
+            Ignore,
+            (false, false),
+        ),
+        ("grant left", vec![&granted], Withhold, (false, false)),
+        ("all empty", vec![&empty], Spend, (true, false)),
+        ("all empty, withheld", vec![&empty], Withhold, (true, false)),
+        ("closed", vec![&closed], Spend, (true, false)),
+        // One account decides for its provider only when it can serve.
+        (
+            "beside an empty one",
+            vec![&empty, &bought],
+            Spend,
+            (false, false),
+        ),
+        (
+            "beside a granted one",
+            vec![&bought, &granted],
+            Withhold,
+            (false, false),
+        ),
+        (
+            "one may return",
+            vec![&empty, &bought],
+            Withhold,
+            (true, false),
+        ),
+    ] {
+        let accounts: Vec<_> = accounts.into_iter().cloned().collect();
+        assert_eq!(walled(&accounts, credit), expected, "{case}");
+    }
 }
 
 #[test]

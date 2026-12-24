@@ -73,6 +73,35 @@ async fn absent_settings_selects_and_admits_pinned_openai_platform_key() {
     );
 }
 
+/// The key's provider has no catalog rows and borrows those of `openai`, so a cap
+/// is checked with the price stated there.
+#[tokio::test]
+async fn a_dollar_cap_reads_the_price_of_a_borrowed_model() {
+    let harness = bench_fixture("capped-platform-key");
+    publish_openai_plane(&harness);
+    load_catalog(&harness, &catalog());
+    let bench = harness.bind(reserved("ck-bench"), None).await;
+    let mut request = select_pin();
+    // A thousand tokens cost half a cent.
+    request["requirements"]["input_tokens"] = json!(1_000);
+    request["requirements"]["max_cost_usd"] = json!(0.005);
+    let (ty, reply) = bench.call("route.select", &request).await;
+    assert_eq!(ty, FrameType::Response, "{reply}");
+    assert_eq!(reply["result"]["route"]["provider"], PLATFORM, "{reply}");
+    assert_eq!(
+        reply["result"]["price"],
+        json!({"basis":"metered", "rates_per_mtok":{"input":5, "output":30}}),
+        "{reply}"
+    );
+    request["requirements"]["max_cost_usd"] = json!(0.004);
+    let (ty, reply) = bench.call("route.select", &request).await;
+    assert_eq!(ty, FrameType::Error, "{reply}");
+    assert!(
+        reply["message"].as_str().unwrap().contains("max_cost_usd"),
+        "{reply}"
+    );
+}
+
 #[tokio::test]
 async fn absent_settings_pin_refusal_names_missing_catalog_row() {
     let harness = bench_fixture("pinned-platform-key-no-model");

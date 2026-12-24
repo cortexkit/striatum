@@ -62,6 +62,7 @@ mod price_answer;
 #[cfg(test)]
 mod price_answer_tests;
 mod priced_routes;
+pub(crate) mod purchased_credit;
 pub(super) mod readiness;
 mod refusals;
 mod saved_reset;
@@ -847,12 +848,18 @@ impl RequestInputs {
             .then(|| crate::stale_quota_age_ms(refreshed_at_ms, now as u64))
             .flatten();
         if stale_age_ms.is_none() {
+            let rule = purchased_credit::Rule {
+                config: &self.operator_config,
+                credentials: deps.broca_credentials,
+                listed: purchased_credit_provider,
+                view: Default::default(),
+            };
             crate::select::merge_live_quota_overlay(
                 &mut snapshot,
                 &windows,
                 &self.facts,
                 &self.live_config,
-                purchased_credit_provider,
+                |entry, capacity| rule.decide(entry, capacity),
             );
         }
         crate::subscription_economics::overlay(
@@ -1167,8 +1174,8 @@ async fn prepare_selection(
         &shared.catalog_targets,
     )?;
     let priced_per_token = select_policy::priced_per_token(&consumer_policy, legacy_consumer);
-    // Bought API credit is spent only for a consumer the operator listed for
-    // the provider of the route this request pins; never for an unpinned one.
+    // The settings can list the tasks that may spend a provider's bought credit.
+    // The list is for requests that name one of its models, never for others.
     let purchased_credit_provider = [&request.pin, &slot_pin, &project_pin]
         .into_iter()
         .flatten()
@@ -1587,6 +1594,7 @@ async fn select_at_tier_attempt(
         account_blocks,
         subscription_keys,
         key_plan_covered,
+        paid_over_cap,
     } = &*attempt;
     let at_tier = attempt::AtTier::new(
         registry,
@@ -1917,7 +1925,12 @@ async fn select_at_tier_attempt(
             }
             return Ok(SelectionAttempt::Opened(opened));
         }
-        Err(failure) => return Err(selection.refusal(failure)),
+        Err(failure) => {
+            return Err(price_answer::name_cap(
+                selection.refusal(failure),
+                *paid_over_cap,
+            ))
+        }
     };
     if consumer_policy.operator_ladder() {
         selection.check_ladder_variant(&selected, explicit_variant.as_deref())?;
@@ -3334,6 +3347,14 @@ impl<'a> Selection<'a> {
             }
             if reason == PinUnavailableReason::QuotaExhausted {
                 reset = super::quota_retry_hint(reset, self.now as u64);
+            }
+            if reason == PinUnavailableReason::QuotaExhausted
+                && purchased_credit::is_withheld(&snapshot, &pin_capacity)
+            {
+                return purchased_credit::name_setting(
+                    Refusal::pin_unavailable(pin, reason, None),
+                    crate::select::provider_of(&pin_capacity),
+                );
             }
             let mut refusal = Refusal::pin_unavailable(pin, reason, reset);
             if unknown {

@@ -210,10 +210,14 @@ impl SpendPool {
             .is_some_and(SpendBalance::is_non_positive)
     }
 
+    /// The pool can pay nothing more. A derived remainder is a ceiling rather
+    /// than an authoritative balance, so it never proves that.
+    fn is_used_up(&self) -> bool {
+        self.is_known_empty() && self.basis != "derived"
+    }
+
     /// A bought-credit pool (`purchased`) with a stated positive balance that
-    /// the producer has not closed. Routing spends it only for a request the
-    /// operator explicitly allowed to (see `purchased_credit_provider` on
-    /// [`merge_quota_overlay_with_weekly_reserve`]).
+    /// the producer has not closed. [`PurchasedCredit`] says who may spend it.
     pub fn holds_open_purchased_credit(&self) -> bool {
         self.funding == "purchased"
             && self.producer_allows_spend()
@@ -406,6 +410,15 @@ struct CapacitySignal {
     abundance: Option<f64>,
     abundance_window: Option<String>,
     exhausted_until: Option<f64>,
+    /// Only bought credit is left, and the settings keep it from this request.
+    /// Waiting doesn't change that.
+    needs_purchased_credit: bool,
+}
+
+impl CapacitySignal {
+    fn is_walled(&self) -> bool {
+        self.exhausted_until.is_some() || self.needs_purchased_credit
+    }
 }
 
 /// One window's abundance reading with the identity and length the fold needs.
@@ -548,19 +561,17 @@ pub fn merge_quota_overlay(
 /// Apply the provider allocator's reserve to weekly account quota walls only.
 /// Short windows and extra per-model windows keep the normal hard-block threshold.
 ///
-/// `purchased_credit_provider` names the one provider whose bought credit this
-/// request may spend, when the operator allowed it (a listed consumer pinning
-/// that provider's route). For that provider only, an account whose granted
-/// or subscription pools are empty is not walled by them while it still holds
-/// open purchased credit. Every other wall is unchanged. The snapshot is the
-/// request's own copy, so other requests keep the ordinary walls.
+/// `purchased_credit` says what this request may do with an account's bought
+/// credit on one capacity. It is asked only about accounts that hold some, and
+/// changes no other wall. The snapshot is the request's own copy, so other
+/// requests keep theirs.
 pub fn merge_quota_overlay_with_weekly_reserve(
     snapshot: &mut ModelRouteStateSnapshot,
     windows: &[ProviderUsage],
     facts: &[ModelFact],
     model_pools: &[ModelPool],
     weekly_reserve_percent: impl Fn(&str) -> f64,
-    purchased_credit_provider: Option<&str>,
+    purchased_credit: impl Fn(&ProviderUsage, &str) -> PurchasedCredit,
 ) {
     let week_ms = f64::from(crate::accounts::GeneralWindow::SevenDay.window_minutes()) * 60_000.0;
     merge_quota_overlay_by_window(
@@ -582,7 +593,7 @@ pub fn merge_quota_overlay_with_weekly_reserve(
             }
         },
         model_pools,
-        purchased_credit_provider,
+        purchased_credit,
     );
 }
 
@@ -590,6 +601,45 @@ fn now_default(snapshot: &ModelRouteStateSnapshot) -> f64 {
     // The snapshot carries the `now` the store built it with; reuse it so the
     // overlay's reset-cutoff/pace anchor matches the rest of the selection.
     snapshot.now
+}
+
+/// What a request may do with the credit that a person bought on an account.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PurchasedCredit {
+    /// It's ordinary pay-per-use money, so an empty granted or subscription
+    /// balance is no wall while it lasts.
+    Spend,
+    /// A plan pays for the account's usage, and a plan's usage isn't checked
+    /// against a spending limit. Bought credit doesn't keep it open.
+    Ignore,
+    /// The settings keep it from this request.
+    Withhold,
+}
+
+/// Whether a granted or subscription balance of the account is used up.
+pub fn balance_is_used_up(spend: &[SpendPool]) -> bool {
+    spend
+        .iter()
+        .any(|pool| pool.has_supported_funding() && pool.is_used_up())
+}
+
+/// Whether bought credit pays for the account's next request: it's all the
+/// account has, or a granted or subscription balance beside it is used up.
+pub fn next_request_spends_purchased_credit(spend: &[SpendPool], usage: Option<&Usage>) -> bool {
+    if !spend.iter().any(SpendPool::holds_open_purchased_credit) {
+        return false;
+    }
+    let mut others = spend
+        .iter()
+        .filter(|pool| pool.has_supported_funding())
+        .peekable();
+    if others.peek().is_some() {
+        return others.any(SpendPool::is_used_up);
+    }
+    // A plan's windows can stand beside a bought balance. They pay first.
+    !usage.is_some_and(|usage| {
+        usage.has_usable_windows() || crate::accounts::unmetered::usage_names_unmetered_pools(usage)
+    })
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -768,7 +818,7 @@ pub fn merge_quota_overlay_with(
         pace_config,
         |_, _| hard_block_threshold,
         model_pools,
-        None,
+        |_, _| PurchasedCredit::Ignore,
     );
 }
 
@@ -780,7 +830,7 @@ fn merge_quota_overlay_by_window(
     pace_config: &PaceConfig,
     hard_block_threshold: impl Fn(&str, &ExtractedWindow) -> f64,
     model_pools: &[ModelPool],
-    purchased_credit_provider: Option<&str>,
+    purchased_credit: impl Fn(&ProviderUsage, &str) -> PurchasedCredit,
 ) {
     // provider_id -> its capacity keys present in the catalog (for window scoping +
     // the antigravity per-model title match).
@@ -954,26 +1004,48 @@ fn merge_quota_overlay_by_window(
             }
         }
 
-        // Bought credit pays for this request once the granted or subscription
-        // balance is used up, so an empty pool of those kinds is no wall while
-        // an open purchased pool remains. Only an explicitly allowed request
-        // gets this; when the purchased pool is empty or closed the account
-        // walls exactly as it would without the allowance.
-        let purchased_credit_pays = purchased_credit_provider == Some(join.provider_id)
-            && entry
-                .spend
-                .iter()
-                .any(SpendPool::holds_open_purchased_credit);
+        // Where bought credit may pay, an empty granted or subscription pool is
+        // no wall. When the purchased pool is empty or closed the account walls
+        // as it would without one.
+        let mut paid_caps = Vec::new();
+        let mut unpaid_caps = Vec::new();
+        let mut withheld_caps = Vec::new();
+        let holds_purchased_credit = entry
+            .spend
+            .iter()
+            .any(SpendPool::holds_open_purchased_credit);
+        if holds_purchased_credit {
+            for cap in provider_caps {
+                match purchased_credit(entry, cap) {
+                    PurchasedCredit::Spend => {
+                        paid_caps.push(cap.clone());
+                        continue;
+                    }
+                    PurchasedCredit::Ignore => {}
+                    PurchasedCredit::Withhold => withheld_caps.push(cap.clone()),
+                }
+                unpaid_caps.push(cap.clone());
+            }
+            if !next_request_spends_purchased_credit(&entry.spend, entry.usage.as_ref()) {
+                withheld_caps.clear();
+            }
+            // This account can serve, so one beside it that is used up must not
+            // close the provider.
+            record_capacity_signal(&mut signals, &account_key, &paid_caps, None, None, None);
+        }
         for pool in &entry.spend {
             if !pool.has_supported_funding() {
                 continue;
             }
-            if purchased_credit_pays && pool.is_known_empty() {
-                continue;
-            }
+            let caps = if holds_purchased_credit && pool.is_known_empty() {
+                &unpaid_caps
+            } else {
+                provider_caps
+            };
             // A derived remainder is a ceiling rather than an authoritative account
             // balance. It can raise soft pressure, but must never manufacture a wall.
-            let exhausted_until = (pool.is_known_empty() && pool.basis != "derived")
+            let exhausted_until = pool
+                .is_used_up()
                 .then_some(now_ms + NO_RESET_REPROBE_HORIZON_MS);
             if !pool.can_inform_pacing() && exhausted_until.is_none() {
                 continue;
@@ -999,11 +1071,17 @@ fn merge_quota_overlay_by_window(
             record_capacity_signal(
                 &mut signals,
                 &account_key,
-                provider_caps,
+                caps,
                 Some((pressure, window_model)),
                 None,
                 exhausted_until,
             );
+        }
+        if !withheld_caps.is_empty() {
+            let account = signals.entry(account_key).or_default();
+            for cap in withheld_caps {
+                account.entry(cap).or_default().needs_purchased_credit = true;
+            }
         }
     }
 
@@ -1026,13 +1104,12 @@ fn merge_quota_overlay_by_window(
     }
 
     for (cap, accounts) in accounts_by_capacity {
-        let earliest_wall = accounts
+        let returning_wall = accounts
             .iter()
+            .filter(|signal| !signal.needs_purchased_credit)
             .filter_map(|signal| signal.exhausted_until)
             .min_by(f64::total_cmp);
-        let all_walled = accounts
-            .iter()
-            .all(|signal| signal.exhausted_until.is_some());
+        let all_walled = accounts.iter().all(CapacitySignal::is_walled);
 
         // When at least one account is unwalled, compute serving pressure and
         // abundance from the unwalled accounts only: a walled sibling's
@@ -1043,7 +1120,7 @@ fn merge_quota_overlay_by_window(
         } else {
             accounts
                 .into_iter()
-                .filter(|signal| signal.exhausted_until.is_none())
+                .filter(|signal| !signal.is_walled())
                 .collect()
         };
 
@@ -1106,12 +1183,12 @@ fn merge_quota_overlay_by_window(
             }
         }
         if all_walled {
-            if let Some(e) = earliest_wall {
-                state.quota_exhausted_until = Some(match state.quota_exhausted_until {
-                    Some(existing) => existing.max(e),
-                    None => e,
-                });
-            }
+            state.needs_purchased_credit = returning_wall.is_none();
+            let e = returning_wall.unwrap_or(now_ms + NO_RESET_REPROBE_HORIZON_MS);
+            state.quota_exhausted_until = Some(match state.quota_exhausted_until {
+                Some(existing) => existing.max(e),
+                None => e,
+            });
         }
     }
 }
@@ -1255,7 +1332,7 @@ mod tests {
                 &[fact(provider, model, 1.0)],
                 &[],
                 |_| 0.0,
-                None,
+                |_, _| PurchasedCredit::Ignore,
             );
             let capacity = &snapshot.by_capacity[&format!("{provider}/{model}")];
             assert_eq!(

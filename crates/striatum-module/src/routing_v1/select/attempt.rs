@@ -23,6 +23,8 @@ pub(super) struct Attempt {
     pub key_plan_covered: HashSet<String>,
     /// The routes that cost nothing, see [`crate::plan_coverage::free_routes`].
     pub free_routes: HashSet<String>,
+    /// The caller's cap excluded every model that costs something.
+    pub paid_over_cap: bool,
 }
 
 /// Give back the account view that a live attempt took from its selection.
@@ -305,8 +307,9 @@ pub(super) fn prepare(
                 || fact.supports_tool_use == Some(true)
         })
         .collect();
+    let mut paid_over_cap = false;
     if let Some(cap) = &requirements.max_cost_usd {
-        price_answer::apply_max_cost(
+        paid_over_cap = price_answer::apply_max_cost(
             &mut capable,
             deps.broca_credentials.lock().ok().as_deref(),
             cap.as_f64(),
@@ -436,12 +439,24 @@ pub(super) fn prepare(
     let mut account_blocks = HashMap::new();
     if let Some(classes) = &priced.classes {
         let reported_walls = std::cell::OnceCell::new();
+        let used_up_keys = std::cell::OnceCell::new();
         for fact in &facts {
             if keyless_routes.contains(&fact_route_key(fact)) {
                 continue;
             }
             let admission = classes.admission(&fact.provider_id, &fact.model_id, priced_per_token);
-            if admission.is_ok() && classes.class(fact, priced_per_token).subscription {
+            // The allocator doesn't know a key's balances, so one without money
+            // left must not open the route.
+            let opens = || {
+                let class = classes.class(fact, priced_per_token);
+                class.subscription
+                    && classes.admits_beyond(
+                        fact,
+                        &class.rows,
+                        used_up_keys.get_or_init(|| classes.keys_with_used_up_balance()),
+                    )
+            };
+            if admission.is_ok() && opens() {
                 open_to_unmeasured_accounts(&mut snapshot, fact, now, |capacity| {
                     reported_walls
                         .get_or_init(|| {
@@ -516,5 +531,6 @@ pub(super) fn prepare(
         account_blocks,
         subscription_keys: candidates.subscription_keys,
         key_plan_covered: candidates.key_plan_covered,
+        paid_over_cap,
     })
 }

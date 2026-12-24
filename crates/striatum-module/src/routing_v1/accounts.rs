@@ -412,8 +412,24 @@ pub(super) async fn account_for_with_budget(
     account_for_pass(params, caller, deps, None, &limits, selection.as_ref())
 }
 
-/// A run admitted through the operator's `purchased_credit_for` allowance
-/// spends bought API credit under a hard cap: the Spending Tracker refuses at
+/// Leave out the keys whose bought credit the settings keep from this request.
+/// A request without a decision names no task, so no list can allow it.
+fn withhold_credit(ctx: &mut account_selection::Ctx<'_>, deps: &Deps<'_>, consumer: Option<&str>) {
+    let Some(classes) = &mut ctx.classes else {
+        return;
+    };
+    let config = super::operator_config(deps);
+    if !config.limits_any_purchased_credit() {
+        return;
+    }
+    classes.withhold_credit(|provider| {
+        config.limits_purchased_credit(provider)
+            && !consumer.is_some_and(|consumer| config.purchased_credit_for(provider, consumer))
+    });
+}
+
+/// A run of a task that the operator listed in `purchased_credit_for` spends
+/// bought API credit under a hard cap: the Spending Tracker refuses at
 /// the limit instead of opening an approval card. Every other admission sends
 /// no card policy, so its verdict request is unchanged.
 ///
@@ -504,7 +520,7 @@ fn account_for_pass(
         "route.account_for",
         &caller.principal,
         params,
-        || account_for_inner(params, caller, deps, &call, budget, limits),
+        || account_for_inner(params, caller, deps, &call, budget, limits, selection),
         || !budget_trace.as_ref().is_some_and(|pass| pass.rolled_back()),
     );
     call.finish();
@@ -518,6 +534,7 @@ fn account_for_inner(
     call: &account_selection::call_log::AccountCall,
     budget: Option<super::budget::Pass>,
     limits: &AccountLimits,
+    selection: Option<&V1Decision>,
 ) -> Result<Value, Refusal> {
     let authority = account_caller(caller, deps)?;
     if params.get("fork_of").is_some_and(|fork| !fork.is_null())
@@ -550,7 +567,9 @@ fn account_for_inner(
                 "Media engine jobs don't continue an earlier admission. Admit each job with its own engine decision (mode admit).",
             ));
         }
-        return continue_account(params, caller, &authority, deps, call, budget, limits);
+        return continue_account(
+            params, caller, &authority, deps, call, budget, limits, selection,
+        );
     }
     checking("account_for_shape");
     super::refuse_unknown_members(params, FOR_MEMBERS)?;
@@ -742,6 +761,7 @@ fn account_for_inner(
             .is_ok_and(|credentials| credentials.awaiting_first_catalog());
         let mut ctx = account_ctx(deps, flags, &policy)
             .map_err(|refusal| account_unavailable(refusal.message))?;
+        withhold_credit(&mut ctx, deps, consumer.as_deref());
         if engine_decision || media_caller {
             let credentials = deps.broca_credentials.lock().map_err(store_unavailable)?;
             if !credentials.media_listing_ready(now_ms()) {
@@ -1017,6 +1037,7 @@ fn continue_account(
     call: &account_selection::call_log::AccountCall,
     budget: Option<super::budget::Pass>,
     limits: &AccountLimits,
+    selection: Option<&V1Decision>,
 ) -> Result<Value, Refusal> {
     checking("continuation_parse");
     super::refuse_unknown_members(
@@ -1062,7 +1083,12 @@ fn continue_account(
     let flags = config_overrides::live_config(deps.routing_config_path).account_flags();
     let policy = config_overrides::live_config(deps.routing_config_path).allocator_policy("");
     checking("account_context");
-    let ctx = account_ctx(deps, flags, &policy).map_err(|r| account_unavailable(r.message))?;
+    let mut ctx = account_ctx(deps, flags, &policy).map_err(|r| account_unavailable(r.message))?;
+    withhold_credit(
+        &mut ctx,
+        deps,
+        selection.map(|selection| selection.consumer.as_str()),
+    );
     checking("continuation_allocation");
     account_selection::continue_account_with_call(
         &request,

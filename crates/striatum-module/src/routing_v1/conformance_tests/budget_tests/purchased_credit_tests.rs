@@ -1,5 +1,5 @@
-//! A provider's bought API credit is spent only for a consumer the operator
-//! listed under `purchased_credit_for`, and only on a request that pins that
+//! With a list under `purchased_credit_for`, a provider's bought API credit is
+//! spent only for a consumer on it, and only on a request that pins that
 //! provider's route. Such a run stops hard at the spending limit.
 
 use super::*;
@@ -162,6 +162,13 @@ async fn unlisted_consumer_keeps_the_wall_and_the_ordinary_verdict() {
     publish_spend_pools(&harness, 1_300, None);
     let (ty, walled) = select(&harness, &child(), true, "unlisted-walled").await;
     assert_walled("unlisted", ty, &walled);
+    // Waiting doesn't help here, so the setting is named instead of a time.
+    assert!(walled["detail"].get("reset_at_ms").is_none(), "{walled}");
+    let setting = format!("purchased_credit_for.{PROVIDER}");
+    assert!(
+        walled["message"].as_str().unwrap().contains(&setting),
+        "{walled}"
+    );
 }
 
 #[tokio::test]
