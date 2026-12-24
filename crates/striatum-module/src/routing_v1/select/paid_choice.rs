@@ -9,9 +9,21 @@ impl Selection<'_> {
     /// Name the plans whose key could take this job if the person allowed it,
     /// in the detail and in one more sentence of the message.
     pub(super) fn with_paid_choice(&self, mut refusal: Refusal) -> Refusal {
-        let plans = self.undecided_paid_plans();
+        let mut plans = self.undecided_paid_plans();
+        // A yes wouldn't help a key whose last credit is withheld.
+        let withheld: Vec<_> = plans
+            .iter()
+            .filter(|plan| self.withholds_credit_of(plan))
+            .copied()
+            .collect();
+        plans.retain(|plan| !withheld.contains(plan));
         if plans.is_empty() {
-            return refusal;
+            return match withheld.first() {
+                Some(plan) if refusal.wait_until_ms().is_none() => {
+                    purchased_credit::name_setting(refusal, plan)
+                }
+                _ => refusal,
+            };
         }
         let named: Vec<String> = plans.iter().map(|plan| format!("\"{plan}\"")).collect();
         let sentence = if named.len() == 1 {
@@ -38,6 +50,15 @@ impl Selection<'_> {
             .detail
             .insert("paid_choice".into(), json!({ "plans": plans }));
         refusal
+    }
+
+    fn withholds_credit_of(&self, plan: &str) -> bool {
+        self.facts
+            .iter()
+            .filter(|fact| fact.provider_id == plan)
+            .any(|fact| {
+                purchased_credit::is_withheld(self.snapshot, &fact_route_keys(fact).capacity_key)
+            })
     }
 
     /// The pay-per-use plans nobody has decided about that have a model for

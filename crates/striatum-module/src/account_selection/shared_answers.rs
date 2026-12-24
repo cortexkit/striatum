@@ -408,6 +408,8 @@ impl ClassContext {
             selection_probes: _,
             // Only live selections open accounts beyond their readings.
             opened: _,
+            // Only account requests withhold credit, and they share no answers.
+            withheld_credit: _,
             rechecks,
             probe_authorizations,
             account_ids,

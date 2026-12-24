@@ -556,7 +556,7 @@ fn map_entry(owner: &str, field: &str) -> (&'static str, &'static str) {
         ),
         ("", "purchased_credit_for") => (
             PROVIDER,
-            "Tasks whose pinned runs may spend this provider's bought API credit.",
+            "The only tasks that may spend this provider's bought API credit, on runs that name its model. An empty list means no task.",
         ),
         ("ConsumerPolicy", "projects") => (r"^.+$", "Model preference in this project."),
         ("ConsumerPolicy", "service_tiers") => (NAME, "Service speed for this provider or model."),

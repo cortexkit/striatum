@@ -346,7 +346,13 @@ Whether this provider's API keys count as a flat-rate subscription (`true`) or a
 
 ## purchased_credit_for
 
-Tasks whose pinned runs may spend a provider's bought API credit, as a map from provider ID to a list of consumer names, for example `{"deepseek": ["magic-context.dream.lab"]}`. Routing otherwise spends only granted or subscription balances. A listed consumer's request that pins a route of that provider may use the provider's bought balance while it holds a positive amount the provider hasn't closed. Names match exactly; dotted children are not included. Requests that don't pin the provider, and every other consumer, are unaffected. Quota windows, provider billing refusals, concurrency limits and the Spending Tracker check still apply, and the run is priced as pay-per-use. This permission belongs to this computer's accounts, so it is never taken from a fleet value. Default: empty.
+Who may spend the API credit you bought at a provider, as a map from provider ID to a list of consumer names, for example `{"deepseek": ["magic-context.dream.lab"]}`. This is about API keys whose granted or subscription balance is used up while a balance you bought remains.
+
+- No entry for the provider (the default): bought credit is ordinary pay-per-use money. A request may spend it by naming one of the provider's models. Tasks use it by themselves only where you allow that for the key, as for every other pay-per-use key. The Spending Tracker is asked before each run.
+- An empty list (`{"deepseek": []}`): nobody spends it. A request that needs it is refused, and the refusal names this setting.
+- A list of consumers: only they may spend it, and only when their request names one of the provider's models. The Spending Tracker then refuses at the limit instead of asking you. Everybody else is refused as with an empty list.
+
+Names match exactly; dotted children are not included. Granted and subscription balances stay open to everybody. A key that a plan covers keeps its bought credit closed unless a listed consumer asks for it. When every balance is empty, the key is used up whatever this setting says. Quota windows, provider billing refusals and concurrency limits still apply. This permission belongs to this computer's accounts, so it is never taken from a fleet value. Default: empty.
 
 ## quality_at_100
 

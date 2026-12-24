@@ -277,11 +277,13 @@ pub(crate) fn meets_capabilities(
     true
 }
 
+/// The input price the catalog states for a model. A provider without catalog
+/// rows of its own pays the price of the provider whose rows it borrows.
 pub(crate) fn input_price(credentials: &BrocaCredentials, fact: &ModelFact) -> Option<f64> {
     credentials
         .catalog_snapshot
         .as_ref()?
-        .input_price(&format!("{}/{}", fact.provider_id, fact.model_id))
+        .input_price(&credentials.catalog_route_key(fact))
 }
 
 pub(super) struct RankedRoutes {

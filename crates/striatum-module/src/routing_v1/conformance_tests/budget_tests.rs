@@ -12,6 +12,7 @@ mod catalog_trust_tests;
 mod charge_basis_tests;
 mod credit_conversation_tests;
 mod owner_reply_fixtures_tests;
+mod prepaid_key_tests;
 mod pricing_tests;
 mod purchased_credit_tests;
 mod service_level_tests;

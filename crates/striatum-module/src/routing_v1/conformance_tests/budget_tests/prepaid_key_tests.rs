@@ -1,0 +1,333 @@
+//! An API key whose granted balance is used up and that still holds credit a
+//! person bought, on a computer without settings and with each form of
+//! `purchased_credit_for`.
+
+use super::super::new_customer_tests::{
+    computer_with, customer, Customer, METERED, NOW, PLAN_BY_METHOD, RUNNER, WORKER,
+};
+use super::*;
+use crate::settings_page::test_support_tests::{view, MODULE};
+use cortexkit_role_routing::errors::Refusal;
+
+const PROVIDER: &str = "deepseek";
+const MODEL: &str = "deepseek-v4.1";
+const KEY: &str = "apikey:deepseek";
+const OTHER_TASK: &str = "prefrontal.sidekick";
+const METERED_KEY: Customer = customer("DeepSeek key", PROVIDER, "apikey", PROVIDER, METERED);
+const PLAN_KEY: Customer = customer(
+    "DeepSeek key marked as covered by a plan",
+    PROVIDER,
+    "apikey",
+    PROVIDER,
+    PLAN_BY_METHOD,
+);
+
+fn pool(funding: &str, minor: i64) -> Value {
+    json!({"id":funding, "label":funding, "funding":funding, "basis":"reported",
+        "remaining":{"minor":minor, "exponent":2, "unit":"USD"}})
+}
+
+/// A computer with this key, whose latest reading names these balances.
+fn computer(customer: &Customer, settings: Value, spend: Value) -> Arc<Harness> {
+    let harness = computer_with(customer, |_| {});
+    if !settings.is_null() {
+        harness.edit_config(|config| *config = settings);
+        let path = harness.config_path_for_test();
+        let text = std::fs::read_to_string(&path).unwrap();
+        crate::settings_page::hold(&path, MODULE, &view(1, Some(&text), None));
+    }
+    let entry = json!({"provider":PROVIDER, "apiProvider":PROVIDER, "credentialRef":KEY,
+        "source":"apikey", "fetchedAt":crate::account_selection::rfc3339(NOW as i64), "spend":spend});
+    harness.set_quota_cache_for_test(crate::QuotaCache {
+        windows: vec![serde_json::from_value(entry.clone()).unwrap()],
+        refreshed_at_ms: NOW,
+        available: true,
+        ..Default::default()
+    });
+    crate::account_quota::apply_provider_reply(
+        &mut crate::ACCOUNT_QUOTA.get().unwrap().lock().unwrap(),
+        PROVIDER,
+        &serde_json::to_vec(&json!({"result":[entry], "completeProviders":[PROVIDER]})).unwrap(),
+        NOW as i64,
+    )
+    .unwrap();
+    harness
+}
+
+async fn select(harness: &Arc<Harness>, task: &str, named: bool) -> (FrameType, Value) {
+    let caller = harness.bind(reserved("prefrontal"), None).await;
+    let mut request = json!({"consumer":task, "requirements":{"iq":30}});
+    if named {
+        request["pin"] = json!(format!("{PROVIDER}/{MODEL}"));
+    }
+    caller.call("route.select", &request).await
+}
+
+/// The model that the settings page's simulation gives a job of this task.
+async fn simulated(harness: &Arc<Harness>, task: &str) -> Value {
+    let person = harness.bind(json!({"kind":"direct"}), None).await;
+    let (_, page) = person.call("route.settings_page", &json!({})).await;
+    let request = json!({"base":page["result"]["base"], "edits":[], "task":task, "iq":30, "eq":0});
+    let (ty, reply) = person.call("route.settings_simulate", &request).await;
+    assert_eq!(ty, FrameType::Response, "{reply}");
+    reply["result"]["pick"]["model"].clone()
+}
+
+async fn admit(harness: &Arc<Harness>, id: &str, selected: Option<&Value>) -> (FrameType, Value) {
+    let runner = harness.bind(reserved(RUNNER), None).await;
+    let mut request = json!({"provider":PROVIDER, "model":MODEL, "conversation_key":id,
+        "admission_id":id, "initial_input_bytes":4096});
+    if let Some(selected) = selected {
+        request["decision_id"] = selected["result"]["decision_id"].clone();
+    }
+    runner.call("route.account_for", &request).await
+}
+
+/// Select the named model and admit the run, and return what the Spending
+/// Tracker was asked.
+async fn run(harness: &Arc<Harness>, task: &str) -> Value {
+    let owner = Provider::register(harness, running_owner(), vec![Some(allow())]).await;
+    let (ty, selected) = select(harness, task, true).await;
+    assert_eq!(ty, FrameType::Response, "{selected}");
+    assert_eq!(
+        selected["result"]["price"]["basis"], "metered",
+        "{selected}"
+    );
+    let (ty, admitted) = admit(harness, "prepaid-run", Some(&selected)).await;
+    assert_eq!(ty, FrameType::Response, "{admitted}");
+    assert_eq!(
+        admitted["result"]["account"]["credential_id"], KEY,
+        "{admitted}"
+    );
+    let calls = owner.calls.lock().unwrap();
+    assert_eq!(calls.len(), 1, "{calls:?}");
+    assert!(
+        calls[0]["params"]["est_cost_nanos"].as_u64().unwrap() > 0,
+        "{calls:?}"
+    );
+    calls[0]["params"].clone()
+}
+
+/// Waiting doesn't help, so the refusal has no time and names the setting.
+fn assert_withheld(case: &str, reply: &(FrameType, Value)) {
+    let (ty, answer) = reply;
+    assert_eq!(*ty, FrameType::Error, "{case}: {answer}");
+    let refusal: Refusal = serde_json::from_value(answer.clone()).unwrap();
+    assert_eq!(refusal.wait_until_ms(), None, "{case}: {answer}");
+    assert!(
+        refusal.message.contains("purchased_credit_for.deepseek"),
+        "{case}: {answer}"
+    );
+    assert!(
+        answer["detail"].get("paid_choice").is_none(),
+        "{case}: {answer}"
+    );
+}
+
+fn assert_exhausted(case: &str, reply: &(FrameType, Value)) {
+    let (ty, answer) = reply;
+    assert_eq!(*ty, FrameType::Error, "{case}: {answer}");
+    assert_eq!(
+        answer["detail"]["reason"], "quota_exhausted",
+        "{case}: {answer}"
+    );
+    assert!(answer["detail"]["reset_at_ms"].is_u64(), "{case}: {answer}");
+    assert!(
+        !answer["message"]
+            .as_str()
+            .unwrap()
+            .contains("purchased_credit_for"),
+        "{case}: {answer}"
+    );
+}
+
+#[tokio::test]
+async fn bought_credit_is_ordinary_pay_per_use_money() {
+    let _clock = crate::InjectedClock::set(NOW);
+    for spend in [
+        json!([pool("granted", 0), pool("purchased", 1_300)]),
+        json!([pool("purchased", 1_300)]),
+    ] {
+        let harness = computer(&METERED_KEY, Value::Null, spend.clone());
+        assert!(run(&harness, WORKER).await.get("card").is_none());
+
+        // Without a name the person is asked first, as for every paid key.
+        let (ty, unnamed) = select(&harness, WORKER, false).await;
+        assert_eq!(ty, FrameType::Error, "{unnamed}");
+        assert_eq!(
+            unnamed["detail"]["paid_choice"],
+            json!({"plans":[PROVIDER]}),
+            "{unnamed}"
+        );
+        let person = harness.bind(json!({"kind":"direct"}), None).await;
+        let (_, page) = person.call("route.settings_page", &json!({})).await;
+        assert_eq!(
+            page["result"]["paid_choice"]["plans"][0]["id"], PROVIDER,
+            "{page}"
+        );
+
+        let allowed = json!({"providers":{PROVIDER:{"pin_only":false}}});
+        let harness = computer(&METERED_KEY, allowed, spend);
+        let (ty, unnamed) = select(&harness, WORKER, false).await;
+        assert_eq!(ty, FrameType::Response, "{unnamed}");
+        assert_eq!(
+            simulated(&harness, WORKER).await,
+            format!("{PROVIDER}/{MODEL}")
+        );
+        assert_eq!(
+            unnamed["result"]["route"]["provider"], PROVIDER,
+            "{unnamed}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn an_empty_list_keeps_bought_credit_from_everybody() {
+    let _clock = crate::InjectedClock::set(NOW);
+    for spend in [
+        json!([pool("granted", 0), pool("purchased", 1_300)]),
+        json!([pool("purchased", 1_300)]),
+    ] {
+        for automatic in [false, true] {
+            let mut settings = json!({"purchased_credit_for":{PROVIDER:[]}});
+            if automatic {
+                settings["providers"] = json!({PROVIDER:{"pin_only":false}});
+            }
+            let harness = computer(&METERED_KEY, settings, spend.clone());
+            assert_withheld("named", &select(&harness, WORKER, true).await);
+            assert_withheld("unnamed", &select(&harness, WORKER, false).await);
+            assert_eq!(simulated(&harness, WORKER).await, Value::Null);
+            let bare = admit(&harness, "prepaid-bare", None).await;
+            assert_withheld("a run without a decision", &bare);
+            assert_eq!(bare.1["code"], "account_pool_exhausted", "{}", bare.1);
+        }
+    }
+    // What was granted is still there for everybody.
+    let harness = computer(
+        &METERED_KEY,
+        json!({"purchased_credit_for":{PROVIDER:[]}}),
+        json!([pool("granted", 500), pool("purchased", 1_300)]),
+    );
+    run(&harness, WORKER).await;
+}
+
+#[tokio::test]
+async fn a_list_lets_only_its_tasks_spend_bought_credit_and_only_by_name() {
+    let _clock = crate::InjectedClock::set(NOW);
+    let harness = computer(
+        &METERED_KEY,
+        json!({"purchased_credit_for":{PROVIDER:[WORKER]}, "providers":{PROVIDER:{"pin_only":false}}}),
+        json!([pool("granted", 0), pool("purchased", 1_300)]),
+    );
+    assert_eq!(run(&harness, WORKER).await["card"], "never");
+    assert_withheld("listed, unnamed", &select(&harness, WORKER, false).await);
+    assert_withheld("unlisted", &select(&harness, OTHER_TASK, true).await);
+    assert_withheld("no task", &admit(&harness, "prepaid-bare", None).await);
+}
+
+#[tokio::test]
+async fn a_key_without_any_balance_is_used_up_whatever_the_setting() {
+    let _clock = crate::InjectedClock::set(NOW);
+    for settings in [
+        Value::Null,
+        json!({"purchased_credit_for":{PROVIDER:[]}}),
+        json!({"purchased_credit_for":{PROVIDER:[WORKER]}}),
+    ] {
+        let spend = json!([pool("granted", 0), pool("purchased", 0)]);
+        let harness = computer(&METERED_KEY, settings.clone(), spend);
+        assert_exhausted(&settings.to_string(), &select(&harness, WORKER, true).await);
+    }
+}
+
+/// Nobody asks the Spending Tracker about a plan's key, and tasks pick it by
+/// themselves. So its bought credit stays closed, and whoever may still spend it
+/// asks first.
+#[tokio::test]
+async fn a_plans_key_never_spends_bought_credit_unasked() {
+    let _clock = crate::InjectedClock::set(NOW);
+    let spend = || json!([pool("granted", 0), pool("purchased", 1_300)]);
+    let harness = computer(&PLAN_KEY, Value::Null, spend());
+    assert_exhausted("named", &select(&harness, WORKER, true).await);
+    let (ty, unnamed) = select(&harness, WORKER, false).await;
+    assert_eq!(ty, FrameType::Error, "{unnamed}");
+    // A direct run is admitted as before, but not without the question.
+    let owner = Provider::register(&harness, running_owner(), vec![Some(allow())]).await;
+    let (ty, direct) = admit(&harness, "prepaid-direct", None).await;
+    assert_eq!(ty, FrameType::Response, "{direct}");
+    assert_eq!(owner.calls.lock().unwrap().len(), 1);
+
+    let listed = json!({"purchased_credit_for":{PROVIDER:[WORKER]}});
+    let harness = computer(&PLAN_KEY, listed, spend());
+    let owner = Provider::register(&harness, running_owner(), vec![Some(allow())]).await;
+    let (ty, selected) = select(&harness, WORKER, true).await;
+    assert_eq!(ty, FrameType::Response, "{selected}");
+    let (ty, admitted) = admit(&harness, "prepaid-listed", Some(&selected)).await;
+    assert_eq!(ty, FrameType::Response, "{admitted}");
+    let calls = owner.calls.lock().unwrap().clone();
+    assert_eq!(calls.len(), 1, "{calls:?}");
+    assert_eq!(calls[0]["params"]["card"], "never", "{calls:?}");
+
+    // While the plan pays, nobody is asked.
+    let harness = computer(
+        &PLAN_KEY,
+        Value::Null,
+        json!([pool("granted", 500), pool("purchased", 1_300)]),
+    );
+    let owner = Provider::register(&harness, running_owner(), vec![]).await;
+    let (ty, direct) = admit(&harness, "prepaid-granted", None).await;
+    assert_eq!(ty, FrameType::Response, "{direct}");
+    assert!(owner.calls.lock().unwrap().is_empty());
+}
+
+/// A panel picks its models itself, so it follows the rule for requests that
+/// name none. A model it leaves out for its bought credit is explained like a
+/// refused request.
+#[tokio::test]
+async fn a_panel_spends_bought_credit_only_where_tasks_may_pick_the_key() {
+    let _clock = crate::InjectedClock::set(NOW);
+    let allowed = json!({PROVIDER:{"pin_only":false}});
+    for (settings, seated) in [
+        (Value::Null, false),
+        (json!({"providers":allowed}), true),
+        (
+            json!({"providers":allowed, "purchased_credit_for":{PROVIDER:[]}}),
+            false,
+        ),
+        (
+            json!({"providers":allowed, "purchased_credit_for":{PROVIDER:[WORKER]}}),
+            false,
+        ),
+    ] {
+        let harness = computer(
+            &METERED_KEY,
+            settings.clone(),
+            json!([pool("granted", 0), pool("purchased", 1_300)]),
+        );
+        let caller = harness.bind(reserved("prefrontal"), None).await;
+        let (_, reply) = caller
+            .call(
+                "route.select_panel",
+                &json!({"class":"audit", "consumer":WORKER}),
+            )
+            .await;
+        let seats = reply["result"]["seats"].as_array().unwrap();
+        assert_eq!(!seats.is_empty(), seated, "{settings}: {reply}");
+        if settings.get("purchased_credit_for").is_some() {
+            let cause = reply["result"]["shortfall"]["detail"]["causes"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|cause| cause["model"] == format!("{PROVIDER}/{MODEL}"))
+                .unwrap();
+            assert_eq!(cause["reason"], "quota_exhausted", "{reply}");
+            assert!(cause.get("reset_at_ms").is_none(), "{reply}");
+            assert!(
+                cause["detail"]
+                    .as_str()
+                    .unwrap()
+                    .contains("purchased_credit_for.deepseek"),
+                "{reply}"
+            );
+        }
+    }
+}
