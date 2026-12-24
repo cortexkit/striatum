@@ -1232,3 +1232,29 @@ async fn failed_report_retry_still_fetches_the_change_that_triggered_it() {
     })
     .await;
 }
+
+#[tokio::test]
+async fn settings_refused_for_a_passing_reason_are_asked_for_again() {
+    use super::test_daemon::{Advertise, Daemon};
+    use std::time::Duration;
+
+    let dir = ScratchDir::new("settings-get-retry");
+    let path = dir.join("striatum.jsonc");
+    let (daemon, _connection) = Daemon::connect(&path, json!({}), Advertise::Hello).await;
+    let before = config_overrides::live_config(&path);
+    let mut view = test_daemon::active(json!({"catalog":{"poll_ms":54_321}}), None);
+    view.generation = 2;
+    daemon.set_global(view);
+    daemon.refuse_global_gets(2);
+    // One notice. The service sends no other once its store can be read.
+    daemon.notify_global_changed();
+    tokio::time::timeout(Duration::from_secs(5), wait_for_new_global(&path, &before))
+        .await
+        .expect("the change was lost with the refusal");
+    assert_eq!(
+        daemon.global_gets(),
+        4,
+        "one at the start, two refused, one served"
+    );
+    assert_eq!(problem(&path), None);
+}

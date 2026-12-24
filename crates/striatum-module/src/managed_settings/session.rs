@@ -76,6 +76,7 @@ impl Session {
             ready: Some(ready_tx),
             has_view: false,
             report: None,
+            ask_again: false,
         };
         crate::info_operator(format!("[striatum] {WAITING}"));
         let connection_file = connection_file.to_owned();
@@ -141,9 +142,17 @@ impl Session {
                         InitialGet::Probed(reply) => driver.apply_reply(reply).await,
                         InitialGet::WaitForChange => {}
                     }
+                    let mut pause = RetryDelay::new();
                     loop {
-                        driver.wire.changed.notified().await;
+                        let wire = Arc::clone(&driver.wire);
+                        tokio::select! {
+                            () = wire.changed.notified() => {}
+                            () = pause.wait(), if driver.ask_again => {}
+                        }
                         driver.refresh().await;
+                        if !driver.ask_again {
+                            pause = RetryDelay::new();
+                        }
                     }
                 },
             );
@@ -311,6 +320,9 @@ struct Driver {
     ready: Option<oneshot::Sender<Result<(), ModuleError>>>,
     has_view: bool,
     report: Option<ConfigAppliedRequest>,
+    /// The last request for settings was refused, and no notice will say when
+    /// asking again is worthwhile.
+    ask_again: bool,
 }
 
 #[derive(PartialEq)]
@@ -363,6 +375,11 @@ impl Driver {
     }
 
     async fn apply_reply(&mut self, reply: Result<ConfigGetReply, ConfigError>) {
+        // Settings that wait for an approval are announced once they have it.
+        // The service announces nothing after other refusals, such as a store
+        // it couldn't read for a moment.
+        self.ask_again =
+            matches!(&reply, Err(ConfigError::Refused(refusal)) if refusal.code != "config_gated");
         let reply = match reply {
             Ok(reply) => reply,
             Err(error) => {
