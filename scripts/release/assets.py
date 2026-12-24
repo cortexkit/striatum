@@ -17,6 +17,10 @@ from zipfile import ZIP_DEFLATED, BadZipFile, ZipFile, ZipInfo
 BINARY = "ck-striatum"
 NOTICES = "THIRD-PARTY-NOTICES.md"
 TARGETS = ("darwin-arm64", "linux-x64", "linux-arm64", "windows-x64", "windows-arm64")
+# The macOS program comes inside an app, which the workflow makes with CortexKit's
+# shared step. Its signature covers the whole app, so the program never runs alone.
+MAC_TARGET = "darwin-arm64"
+MAC_APP = "AI Model Routing.app"
 GLIBC_FLOOR = (2, 28)
 TRIPLET = r"(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)"
 # The public documentation page ships with every release so the documentation
@@ -36,6 +40,8 @@ def archive_path(directory, target):
 
 
 def member_name(target):
+    if target == MAC_TARGET:
+        return f"{MAC_APP}/Contents/MacOS/{BINARY}"
     return f"{BINARY}.exe" if target.startswith("windows-") else BINARY
 
 
@@ -65,14 +71,42 @@ def checksum(archive):
 
 def archive_member(archive, target):
     expected = member_name(target)
-    entries = archive.infolist()
-    if [entry.filename for entry in entries] != [expected, NOTICES] or not all(entry.file_size for entry in entries):
-        raise ValueError(f"{archive.filename}: expected only nonempty {expected} and {NOTICES} at the ZIP root")
+    entries = {entry.filename: entry for entry in archive.infolist()}
+    if target == MAC_TARGET:
+        # The shared step compares every file of the app. It needs a Mac, so
+        # this is what the job that collects all targets can see for itself.
+        required = [expected, f"{MAC_APP}/Contents/Resources/{NOTICES}"]
+        complete = all(name in entries for name in required) and all(name.startswith(f"{MAC_APP}/") for name in entries)
+        inventory = f"only {MAC_APP} with nonempty {BINARY} and {NOTICES} inside"
+    else:
+        required = [expected, NOTICES]
+        complete = list(entries) == required
+        inventory = f"only nonempty {expected} and {NOTICES} at the ZIP root"
+    if not complete or not all(entries[name].file_size for name in required):
+        raise ValueError(f"{archive.filename}: expected {inventory}")
     if not target.startswith("windows-"):
-        mode = entries[0].external_attr >> 16
+        mode = entries[expected].external_attr >> 16
         if not stat.S_ISREG(mode) or not mode & stat.S_IXUSR:
             raise ValueError(f"{archive.filename}: {expected} must be a regular executable")
-    return entries[0]
+    return entries[expected]
+
+
+def extract(path, target, scratch):
+    """Unpack what a customer starts and return the program's path."""
+    with ZipFile(path) as archive:
+        member = archive_member(archive, target)
+        if target != MAC_TARGET:
+            executable = scratch / f"ckdev-{member.filename.removeprefix('ck-')}"
+            with archive.open(member) as source, executable.open("xb") as destination:
+                shutil.copyfileobj(source, destination)
+            executable.chmod(0o755)
+            return executable
+    # macOS ends a program that was copied out of its app. ZipFile would also
+    # drop the file modes.
+    subprocess.run(["ditto", "-x", "-k", str(path), str(scratch)], check=True)
+    # Another folder name keeps this run apart from an installed module.
+    app = (scratch / MAC_APP).rename(scratch / "ckdev-striatum.app")
+    return app / "Contents" / "MacOS" / BINARY
 
 
 def probe(path, flag):
@@ -104,17 +138,14 @@ def verify_target(args):
     path = archive_path(args.directory, args.target)
     # Test the extracted release bytes, including the effect of hardened
     # runtime on macOS, not just the pre-signing build in target/release.
-    with ZipFile(path) as archive, tempfile.TemporaryDirectory() as scratch:
-        member = archive_member(archive, args.target)
-        executable = Path(scratch) / f"ckdev-{member.filename.removeprefix('ck-')}"
-        with archive.open(member) as source, executable.open("xb") as destination:
-            shutil.copyfileobj(source, destination)
-        executable.chmod(0o755)
+    # macOS can take minutes to let a new program in $TMPDIR start, but not in /tmp.
+    with tempfile.TemporaryDirectory(dir="/tmp" if args.target == MAC_TARGET else None) as scratch:
+        executable = extract(path, args.target, Path(scratch))
         if args.target.startswith("windows-"):
             checker = Path(__file__).with_name("check_windows_imports.py")
             subprocess.run([sys.executable, str(checker), str(executable)], check=True)
         if args.target.startswith("linux-"):
-            check_glibc(executable, label=f"{path.name}:{member.filename}")
+            check_glibc(executable, label=f"{path.name}:{BINARY}")
         manifest = json.loads(probe(executable, "--print-manifest"))["manifest"]
         version = manifest["module_version"]
         revision = manifest["provenance"]["build_git_sha"]
@@ -208,7 +239,7 @@ def main():
     packaging = commands.add_parser("pack")
     packaging.add_argument("source", type=Path)
     packaging.add_argument("directory", type=Path)
-    packaging.add_argument("target", choices=TARGETS)
+    packaging.add_argument("target", choices=[target for target in TARGETS if target != MAC_TARGET])
     verification = commands.add_parser("verify-target")
     verification.add_argument("directory", type=Path)
     verification.add_argument("target", choices=TARGETS)

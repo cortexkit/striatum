@@ -8,7 +8,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from zipfile import ZipFile
+from zipfile import ZipFile, ZipInfo
 
 
 ASSETS = Path(__file__).resolve().parents[1] / "release" / "assets.py"
@@ -138,6 +138,45 @@ class ReleaseGlibcTests(unittest.TestCase):
             self.assertEqual(archive.getinfo(NOTICES).external_attr >> 16, 0o100644)
 
 
+def write_mac_app(path, *, left_out=None, beside=None, mode=0o100755):
+    program = ZipInfo(assets.member_name(assets.MAC_TARGET))
+    program.create_system = 3
+    program.external_attr = mode << 16
+    files = {
+        program: b"fixture program",
+        ZipInfo(f"{assets.MAC_APP}/Contents/Info.plist"): b"<plist/>",
+        ZipInfo(f"{assets.MAC_APP}/Contents/Resources/{NOTICES}"): b"Fixture notices\n",
+    }
+    if beside:
+        files[ZipInfo(beside)] = b"stray"
+    with ZipFile(path, "w") as archive:
+        for entry, content in files.items():
+            if not (left_out and entry.filename.endswith(left_out)):
+                archive.writestr(entry, content)
+
+
+class MacAppTests(unittest.TestCase):
+    def setUp(self):
+        scratch = tempfile.TemporaryDirectory()
+        self.addCleanup(scratch.cleanup)
+        self.path = Path(scratch.name) / "ck-striatum-darwin-arm64.zip"
+
+    def member(self, **changes):
+        write_mac_app(self.path, **changes)
+        with ZipFile(self.path) as archive:
+            return assets.archive_member(archive, assets.MAC_TARGET).filename
+
+    def test_finds_the_program_inside_the_app(self):
+        self.assertEqual(self.member(), "AI Model Routing.app/Contents/MacOS/ck-striatum")
+
+    def test_refuses_an_app_without_its_parts_or_with_a_file_beside_it(self):
+        for changes in ({"left_out": "ck-striatum"}, {"left_out": NOTICES}, {"beside": "ck-striatum"}):
+            with self.subTest(changes=changes), self.assertRaisesRegex(ValueError, "expected only AI Model Routing.app"):
+                self.member(**changes)
+        with self.assertRaisesRegex(ValueError, "must be a regular executable"):
+            self.member(mode=0o100644)
+
+
 class ReleaseManifestTests(unittest.TestCase):
     def setUp(self):
         scratch = tempfile.TemporaryDirectory()
@@ -148,11 +187,15 @@ class ReleaseManifestTests(unittest.TestCase):
         (self.root / NOTICES).write_text("Fixture notices\n", encoding="utf-8")
         (self.root / "page.md").write_text("# Fixture page\n", encoding="utf-8")
         for target in assets.TARGETS:
-            program = self.root / assets.member_name(target)
-            program.write_bytes(b"fixture program")
-            program.chmod(0o755)
-            self.invoke("pack", self.root, self.built, target)
             path = assets.archive_path(self.built, target)
+            if target == assets.MAC_TARGET:
+                self.built.mkdir()
+                write_mac_app(path)
+            else:
+                program = self.root / assets.member_name(target)
+                program.write_bytes(b"fixture program")
+                program.chmod(0o755)
+                self.invoke("pack", self.root, self.built, target)
             path.with_suffix(".zip.sha256").write_bytes(assets.checksum(path))
 
     def invoke(self, *args):
@@ -227,7 +270,7 @@ class ReleaseWorkflowTests(unittest.TestCase):
             return next(index for index, step in enumerate(steps) if marker in step)
 
         self.assertLess(step_index('scripts/release-build.sh "$RUST_TARGET"'), generate_index)
-        for pack in ("macos-sign-notarize.sh", "scripts/release/assets.py pack"):
+        for pack in ("actions/macos-module-app@", "scripts/release/assets.py pack"):
             with self.subTest(pack=pack):
                 self.assertLess(generate_index, step_index(pack))
                 self.assertLess(step_index(pack), check_index)
