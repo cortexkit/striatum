@@ -353,3 +353,81 @@ async fn a_short_pause_is_waited_for_instead_of_paying_credit() {
     let _later = crate::InjectedClock::set(pause_end + 1);
     assert_eq!(fixture.account("after").await.as_deref(), Ok("account-b"));
 }
+
+/// Runs in progress decide, and among equals the account that rested longest.
+/// How much an account ever did plays no part.
+#[tokio::test]
+async fn round_robin_counts_runs_in_progress() {
+    let _clock = crate::InjectedClock::set(NOW);
+    let fixture = accounts(2).await;
+    fixture.harness.edit_config(|config| {
+        config["providers"]["openai"]["accounts"] = json!({"strategy":"round_robin"});
+    });
+    let observe = |kind: &'static str, id: &'static str| {
+        let runner = &fixture.runner;
+        async move {
+            let (ty, answer) = runner
+                .call(
+                    "route.account_observe",
+                    &json!({"kind":kind,"event_id":format!("{kind}-{id}"),
+                        "admission_id":id,"run_id":id}),
+                )
+                .await;
+            assert_eq!(ty, FrameType::Response, "{answer}");
+        }
+    };
+    // (run, account it must get, whether it ends at once)
+    for (step, (id, expected, ends)) in [
+        ("first", "account-a", true),
+        ("second", "account-b", true),
+        ("third", "account-a", true),
+        ("fourth", "account-b", false),
+        ("fifth", "account-a", true),
+        ("sixth", "account-a", true),
+        ("seventh", "account-a", false),
+        ("eighth", "account-b", false),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let _at = crate::InjectedClock::set(NOW + step as u64 * 1_000);
+        assert_eq!(fixture.account(id).await.as_deref(), Ok(expected), "{id}");
+        observe("admission_started", id).await;
+        if ends {
+            observe("run_finished", id).await;
+        }
+    }
+}
+
+/// Work that was stored while the clock ran ahead must not make its account
+/// look like the one used last until the clock gets there.
+#[tokio::test]
+async fn round_robin_ignores_work_dated_after_a_corrected_clock() {
+    let _clock = crate::InjectedClock::set(NOW);
+    let fixture = accounts(2).await;
+    fixture.harness.edit_config(|config| {
+        config["providers"]["openai"]["accounts"] = json!({"strategy":"round_robin"});
+    });
+    let run = async |id: &str, at: u64| {
+        let _at = crate::InjectedClock::set(at);
+        let account = fixture.account(id).await.unwrap();
+        for kind in ["admission_started", "run_finished"] {
+            let (ty, answer) = fixture
+                .runner
+                .call(
+                    "route.account_observe",
+                    &json!({"kind":kind,"event_id":format!("{kind}-{id}"),
+                        "admission_id":id,"run_id":id}),
+                )
+                .await;
+            assert_eq!(ty, FrameType::Response, "{answer}");
+        }
+        account
+    };
+    assert_eq!(run("ahead", NOW + DAY as u64 / 2).await, "account-a");
+    let mut served = Vec::new();
+    for step in 0..4 {
+        served.push(run(&format!("corrected-{step}"), NOW + step * 1_000).await);
+    }
+    assert_eq!(served, ["account-a", "account-b", "account-a", "account-b"]);
+}

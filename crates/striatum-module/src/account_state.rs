@@ -838,6 +838,43 @@ impl AccountCommand<'_> {
         }
     }
 
+    /// Two numbers from the indexes, however long the account's history is.
+    pub(crate) fn account_runs(
+        &self,
+        provider: &str,
+        account: &str,
+    ) -> RouteStateResult<striatum_core::accounts::AccountRuns> {
+        self.visit_account(provider, account);
+        if let Some(state) = self.state.as_deref() {
+            return Ok(striatum_core::accounts::AccountRuns {
+                in_progress: state.inflight.count(
+                    provider,
+                    account,
+                    InflightScope::Account,
+                    self.now_ms,
+                ),
+                last_admitted_ms: state.admissions.last_committed_at(
+                    provider,
+                    account,
+                    self.now_ms,
+                ),
+            });
+        }
+        // A private copy for a preview or a test has no ledger.
+        let rows = self.sql.demand(provider, account, None)?;
+        Ok(striatum_core::accounts::AccountRuns {
+            in_progress: rows
+                .iter()
+                .filter(|row| matches!(row.state.as_str(), "reserved" | "started"))
+                .count(),
+            last_admitted_ms: rows
+                .iter()
+                .map(|row| row.committed_at)
+                .filter(|at| *at <= self.now_ms)
+                .max(),
+        })
+    }
+
     /// A continuation's stored request and answer. The state holds no
     /// bodies, and an answer that made no offer (a hold or refusal) or an
     /// offer already used or released is not in memory at all, so with a

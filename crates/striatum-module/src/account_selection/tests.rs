@@ -3386,9 +3386,10 @@ fn a_fence_stored_before_pool_keys_blocks_by_its_migrated_key() {
 
 /// Demand is read per roster account from the commit time the allocator still
 /// charges: the quota reading time minus the delay allowed for admissions to
-/// appear in that reading. Read all history when the account has no reading,
-/// may use paid credits, or the strategy counts admissions of any age. Accounts
-/// outside the roster are not read.
+/// appear in that reading, or the last five hours when the account has no
+/// reading. The strategies that count runs in progress read no more than that:
+/// their counts come from the ledger of live runs. Accounts outside the roster
+/// are not read.
 #[test]
 fn demand_reads_each_roster_account_only_from_the_admissions_that_can_count() {
     use striatum_core::accounts::AllocationContext;
@@ -3401,6 +3402,7 @@ fn demand_reads_each_roster_account_only_from_the_admissions_that_can_count() {
         ("reflected", ACCOUNT_A, floor - 1),
         ("at-floor", ACCOUNT_A, floor),
         ("pending", ACCOUNT_A, floor + 1),
+        ("forgotten", ACCOUNT_B, NOW - 5 * 3_600_000),
         ("unread", ACCOUNT_B, floor - 3_600_000),
         ("outside-roster", INSULA_ONLY, NOW),
     ];
@@ -3478,7 +3480,9 @@ fn demand_reads_each_roster_account_only_from_the_admissions_that_can_count() {
     };
     let loaded = |policy: &AllocatorPolicy, context: &AllocationContext| {
         store
-            .account_transaction(|tx| load_demand(tx, "anthropic", Some(&roster), policy, context))
+            .account_transaction(|tx| {
+                load_demand(tx, "anthropic", Some(&roster), policy, context, NOW)
+            })
             .unwrap()
             .into_iter()
             .map(|demand| (demand.account_id, demand.committed_at_ms))
@@ -3497,7 +3501,7 @@ fn demand_reads_each_roster_account_only_from_the_admissions_that_can_count() {
         ..AllocationContext::default()
     };
 
-    // A reading bounds its account; an account without one is read whole.
+    // A reading bounds its account; one without is read for its recent work.
     // A credit reading the allocator cannot spend changes nothing.
     let bounded = vec![row(ACCOUNT_A, floor + 1), row(ACCOUNT_B, floor - 3_600_000)];
     assert_eq!(loaded(&sticky, &AllocationContext::default()), bounded);
@@ -3530,13 +3534,6 @@ fn demand_reads_each_roster_account_only_from_the_admissions_that_can_count() {
             row(ACCOUNT_B, floor - 3_600_000),
         ]
     );
-    // Counting strategies charge admissions of any age.
-    let every_roster_admission = vec![
-        row(ACCOUNT_A, floor - 1),
-        row(ACCOUNT_A, floor),
-        row(ACCOUNT_A, floor + 1),
-        row(ACCOUNT_B, floor - 3_600_000),
-    ];
     for strategy in [AccountStrategy::RoundRobin, AccountStrategy::Hybrid] {
         let policy = AllocatorPolicy {
             strategy,
@@ -3544,7 +3541,7 @@ fn demand_reads_each_roster_account_only_from_the_admissions_that_can_count() {
         };
         assert_eq!(
             loaded(&policy, &AllocationContext::default()),
-            every_roster_admission,
+            bounded,
             "{strategy:?}"
         );
     }

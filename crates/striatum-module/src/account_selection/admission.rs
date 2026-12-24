@@ -146,6 +146,7 @@ pub(super) fn load_demand(
     roster: Option<&Roster>,
     policy: &AllocatorPolicy,
     context: &striatum_core::accounts::AllocationContext,
+    now: EpochMs,
 ) -> RouteStateResult<Vec<AdmissionDemand>> {
     demand_with(
         |provider, account, floor| tx.demand(provider, account, floor),
@@ -154,6 +155,7 @@ pub(super) fn load_demand(
         roster,
         policy,
         context,
+        now,
     )
 }
 
@@ -172,9 +174,10 @@ pub(super) fn demand_with(
     allocator_roster: Option<&Roster>,
     policy: &AllocatorPolicy,
     context: &striatum_core::accounts::AllocationContext,
+    now: EpochMs,
 ) -> RouteStateResult<Vec<AdmissionDemand>> {
     // One read per account; a repeated account keeps its lowest floor.
-    let mut floors: BTreeMap<&str, Option<EpochMs>> = BTreeMap::new();
+    let mut floors: BTreeMap<&str, EpochMs> = BTreeMap::new();
     for view in roster.map_or(&[][..], |roster| &roster.accounts) {
         let scored = allocator_roster
             .and_then(|roster| {
@@ -184,16 +187,16 @@ pub(super) fn demand_with(
                     .find(|scored| scored.account_id == view.account_id)
             })
             .unwrap_or(view);
-        let floor = demand_floor(view, scored, policy, context);
+        let floor = demand_floor(view, scored, policy, context, now);
         floors
             .entry(view.account_id.as_str())
-            .and_modify(|kept| *kept = kept.zip(floor).map(|(a, b)| a.min(b)))
+            .and_modify(|kept| *kept = (*kept).min(floor))
             .or_insert(floor);
     }
     let mut demand = Vec::new();
     for (account_id, floor) in floors {
         demand.extend(
-            read(provider, account_id, floor)?
+            read(provider, account_id, Some(floor))?
                 .into_iter()
                 .filter_map(|row| {
                     let state = match row.state.as_str() {
@@ -217,7 +220,7 @@ pub(super) fn demand_with(
 }
 
 /// The commit time an admission charged to `view` must be after to still
-/// count in the allocator, or `None` when one of any age counts.
+/// count in the allocator.
 ///
 /// The allocator charges an account's non-released admissions committed
 /// after its observation point less `reflection_lag_ms`: an older one is
@@ -227,35 +230,30 @@ pub(super) fn demand_with(
 /// placement needs `paid_credits` and a spendable credit reading; when both
 /// hold, the earlier of the two times bounds the read. Whether the allocator
 /// then actually enters credit mode isn't checked here: the earlier floor reads
-/// every row either outcome can count. `scored` is the view the
-/// allocator scores: when it carries no quota reading time, every admission
-/// can count. The round-robin and hybrid strategies order accounts by how many
-/// admissions each holds, whatever their age, so they need the whole history.
+/// every row either outcome can count. `scored` is the view the allocator
+/// scores: when it carries no quota reading time, the work of the last hours
+/// counts. Nothing before that counts for any account: a reading that old
+/// scores nothing.
 fn demand_floor(
     view: &AccountView,
     scored: &AccountView,
     policy: &AllocatorPolicy,
     context: &striatum_core::accounts::AllocationContext,
-) -> Option<EpochMs> {
-    if matches!(
-        policy.strategy,
-        AccountStrategy::RoundRobin | AccountStrategy::Hybrid
-    ) {
-        return None;
-    }
+    now: EpochMs,
+) -> EpochMs {
+    let recent = now.saturating_sub(striatum_core::accounts::RECENT_WORK_MS);
+    let read_at = |view: &AccountView| view.quota.as_ref()?.observed_at_ms;
     let credit = context
         .credits
         .get(&view.account_id)
         .filter(|credit| policy.paid_credits && credit.spendable);
     let observed_at = match credit {
-        Some(credit) => scored
-            .quota
-            .as_ref()?
-            .observed_at_ms?
-            .min(credit.observed_at_ms),
-        None => view.quota.as_ref()?.observed_at_ms?,
+        Some(credit) => read_at(scored).map(|at| at.min(credit.observed_at_ms)),
+        None => read_at(view),
     };
-    Some(observed_at.saturating_sub(policy.reflection_lag_ms))
+    observed_at.map_or(recent, |at| {
+        at.saturating_sub(policy.reflection_lag_ms).max(recent)
+    })
 }
 fn load_exclusions(
     tx: &(impl BlockReads + ?Sized),
@@ -1723,6 +1721,7 @@ pub(crate) fn preflight_model_for_class_with_reset(
             roster.roster.as_ref(),
             &policy,
             &inputs,
+            ctx.now_ms,
         ),
         None => ctx.store.account_read(|tx| {
             demand_with(
@@ -1732,6 +1731,7 @@ pub(crate) fn preflight_model_for_class_with_reset(
                 roster.roster.as_ref(),
                 &policy,
                 &inputs,
+                ctx.now_ms,
             )
         }),
     }
@@ -2248,8 +2248,20 @@ pub(super) fn serve_with_details(
             probe_roster.as_ref(),
             &policy,
             &inputs,
+            now,
         )?
     };
+    if matches!(
+        policy.strategy,
+        AccountStrategy::RoundRobin | AccountStrategy::Hybrid
+    ) {
+        for view in roster.roster.iter().flat_map(|roster| &roster.accounts) {
+            inputs.runs.insert(
+                view.account_id.clone(),
+                tx.account_runs(provider, &view.account_id)?,
+            );
+        }
+    }
     let mut fences = load_fences(tx, provider)?;
     fences.retain(|fence| {
         if params.fork_of.is_some() {

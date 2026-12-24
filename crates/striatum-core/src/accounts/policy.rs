@@ -34,6 +34,19 @@ pub struct CreditReading {
     pub prepaid: bool,
 }
 
+/// How busy an account is and when it was last given work.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct AccountRuns {
+    pub in_progress: usize,
+    /// `None` for an account that never had any.
+    pub last_admitted_ms: Option<EpochMs>,
+}
+
+/// How far back an account's work counts when nothing says when its usage was
+/// last measured. API keys never have a reading: with their whole history
+/// counted, a new key would get every new conversation until it caught up.
+pub const RECENT_WORK_MS: EpochMs = 5 * 60 * 60 * 1_000;
+
 /// Facts that vary by admission, rather than operator policy. Unknown facts
 /// are left absent; in particular no report fabricates a credit balance.
 #[derive(Debug, Clone, Default)]
@@ -64,6 +77,9 @@ pub struct AllocationContext {
     pub hold_ok: Option<bool>,
     pub parent_account_id: Option<String>,
     pub credits: BTreeMap<String, CreditReading>,
+    /// For the strategies that spread work by runs in progress. Without them,
+    /// the admissions of [`super::types::AllocatorState`] are counted.
+    pub runs: BTreeMap<String, AccountRuns>,
     /// Accounts that work which would otherwise stop may use up to the
     /// provider's own limit: routing's built-in reserves don't count there.
     pub last_percent: BTreeSet<String>,

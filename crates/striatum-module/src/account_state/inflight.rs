@@ -423,10 +423,6 @@ impl InflightLedger {
 
     /// Reads visit only this account's entries, never admission bodies or SQL.
     /// Filtering deadlines on read makes an idle account lapse without a write.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "cap enforcement will consume ledger counts")
-    )]
     pub(crate) fn count(
         &self,
         provider: &str,

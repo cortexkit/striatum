@@ -887,3 +887,91 @@ fn a_conversation_on_credit_is_marked_and_returns_to_a_free_plan() {
     state.roster.as_mut().unwrap().accounts[1].quota = Some(weekly(10.0));
     assert_eq!(placed(&state, &inputs), ("a".into(), StickyHit, false));
 }
+
+fn finished_long_ago(account: &str, count: i64) -> Vec<AdmissionDemand> {
+    (1..=count)
+        .map(|n| AdmissionDemand {
+            account_id: account.into(),
+            state: AdmissionState::Finished,
+            request_bytes: 4_096,
+            committed_at_ms: NOW - RECENT_WORK_MS - n * 600_000,
+        })
+        .collect()
+}
+
+/// A key or account that was just added must share new work with the old ones.
+/// With their whole history counted, it got every new conversation until it
+/// had caught up with weeks of work.
+#[test]
+fn a_new_account_shares_new_work_with_a_long_used_one() {
+    for strategy in [
+        AccountStrategy::Sticky,
+        AccountStrategy::RoundRobin,
+        AccountStrategy::Hybrid,
+    ] {
+        let mut state = state(&["a", "b"]);
+        state.policy.strategy = strategy;
+        state.admissions = finished_long_ago("a", 1_000);
+        let mut served = std::collections::BTreeMap::<String, usize>::new();
+        for n in 0..10 {
+            let account = chosen(decide(&request(), &state, NOW + n));
+            *served.entry(account.clone()).or_default() += 1;
+            state.admissions.push(AdmissionDemand {
+                account_id: account,
+                state: AdmissionState::Finished,
+                request_bytes: 4_096,
+                committed_at_ms: NOW + n,
+            });
+        }
+        assert_eq!(
+            served,
+            [("a".into(), 5), ("b".into(), 5)].into(),
+            "{strategy:?}"
+        );
+    }
+}
+
+/// `round_robin` and `hybrid` look at runs in progress, not at how much an
+/// account ever did.
+#[test]
+fn work_spreads_by_runs_in_progress_then_by_the_longest_rest() {
+    for strategy in [AccountStrategy::RoundRobin, AccountStrategy::Hybrid] {
+        let mut state = state(&["a", "b", "c"]);
+        state.policy.strategy = strategy;
+        let mut inputs = AllocationContext::default();
+        let runs = |in_progress, last_admitted_ms| AccountRuns {
+            in_progress,
+            last_admitted_ms,
+        };
+        for (a, b, c, expected) in [
+            (
+                runs(1, Some(NOW - 9)),
+                runs(0, Some(NOW - 1)),
+                runs(2, None),
+                "b",
+            ),
+            (
+                runs(1, Some(NOW - 1)),
+                runs(1, Some(NOW - 9)),
+                runs(1, Some(NOW - 5)),
+                "b",
+            ),
+            (
+                runs(0, Some(NOW - 9)),
+                runs(0, Some(NOW - 9)),
+                runs(0, None),
+                "c",
+            ),
+            (runs(0, None), runs(0, None), runs(0, None), "a"),
+        ] {
+            inputs.runs = [("a", a), ("b", b), ("c", c)]
+                .map(|(id, runs)| (id.to_owned(), runs))
+                .into();
+            assert_eq!(
+                chosen(decide_with_context(&request(), &state, NOW, &inputs)),
+                expected,
+                "{strategy:?} {a:?} {b:?} {c:?}"
+            );
+        }
+    }
+}

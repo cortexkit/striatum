@@ -227,8 +227,8 @@ Prefer accounts with at least this percentage of quota remaining, from 0 to 100.
 How routing chooses which of your accounts serves each conversation:
 
 - **Keep conversations on their account** (`sticky`): Keep each conversation on its account, and start new conversations on the account with the most headroom.
-- **Keep conversations, spread new ones** (`hybrid`): Keep each conversation on its account, and start new ones on the account with the fewest runs in progress.
-- **Spread every run** (`round_robin`): Put each run on the account with the fewest runs in progress, without keeping conversations on an account.
+- **Keep conversations, spread new ones** (`hybrid`): Keep each conversation on its account, and start new ones on the account with the fewest runs in progress. Among equals, the one that was used longest ago.
+- **Spread every run** (`round_robin`): Put each run on the account with the fewest runs in progress, without keeping conversations on an account. Among equals, the one that was used longest ago.
 - **Fixed order** (`ordered`): Always try accounts in the order set by `/accounts/order` and `/accounts/ordered`, and never wait for a blocked account.
 
 By default, routing keeps conversations on their account (`sticky`).

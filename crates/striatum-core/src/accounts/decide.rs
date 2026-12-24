@@ -3,6 +3,8 @@
 //! (`docs/designs/account-selection.md`). It performs no I/O: the caller loads
 //! [`AllocatorState`] inside its selection transaction and commits the result.
 
+use std::collections::BTreeMap;
+
 use super::decision::{
     AccountNote, Admission, AdmitReason, AffinityNote, AffinityOutcome, ApplicableWindow, Decision,
     ExclusionReason, ExclusionTier, Explanation, Hold, HoldBasis, ImportNote, InvalidationReason,
@@ -13,7 +15,7 @@ use super::eligibility::{
     age_band, evaluate_quota, fable_freshly_exhausted, reset_over, QuotaEval,
 };
 use super::evidence::{hold_until, retry_after_with_jitter};
-use super::policy::{AccountStrategy, AllocationContext};
+use super::policy::{AccountRuns, AccountStrategy, AllocationContext, RECENT_WORK_MS};
 use super::pools::{block_end, PoolKey, PoolScope};
 use super::types::{
     AccountRef, AccountRequest, AccountView, AdmissionState, AllocatorPolicy, AllocatorState,
@@ -1341,19 +1343,50 @@ impl<'a> Allocator<'a> {
         // An admission counts until a reading taken `reflection_lag` after its
         // commit could reflect it. Released admissions never count; expired
         // ones keep counting so a lost `started` report cannot hide a run.
-        // Without a reading, none of the admitted work is known to have been
-        // reflected yet. Keep charging it so new conversations still spread.
-        let cutoff = observation_point.map(|point| point - self.policy.reflection_lag_ms);
+        // Without a reading, nothing says which work is reflected yet. Charge
+        // the recent work, so new conversations still spread.
+        let cutoff = observation_point.map_or(self.now - RECENT_WORK_MS, |point| {
+            point - self.policy.reflection_lag_ms
+        });
         self.state
             .admissions
             .iter()
             .filter(|admission| {
                 admission.account_id == account_id
                     && admission.state != AdmissionState::Released
-                    && cutoff.is_none_or(|cutoff| admission.committed_at_ms > cutoff)
+                    && admission.committed_at_ms > cutoff
             })
             .map(|admission| admission.request_bytes)
             .sum()
+    }
+
+    fn runs(&self, account_id: &str) -> AccountRuns {
+        self.context
+            .runs
+            .get(account_id)
+            .copied()
+            .unwrap_or_else(|| {
+                let own = || {
+                    self.state
+                        .admissions
+                        .iter()
+                        .filter(|admission| admission.account_id == account_id)
+                };
+                AccountRuns {
+                    in_progress: own()
+                        .filter(|admission| {
+                            matches!(
+                                admission.state,
+                                AdmissionState::Reserved | AdmissionState::Started
+                            )
+                        })
+                        .count(),
+                    last_admitted_ms: own()
+                        .map(|admission| admission.committed_at_ms)
+                        .filter(|at| *at <= self.now)
+                        .max(),
+                }
+            })
     }
 
     fn order_index(&self, account_id: &str) -> usize {
@@ -1540,6 +1573,13 @@ impl<'a> Allocator<'a> {
                 }
             }
         }
+        let runs: BTreeMap<String, AccountRuns> = eligible
+            .iter()
+            .map(|eval| {
+                let id = &eval.view.account_id;
+                (id.clone(), self.runs(id))
+            })
+            .collect();
         eligible.sort_by(|a, b| {
             if floor_fallback && !unmeasured {
                 // Below the floor, the most spendable points left wins first:
@@ -1569,15 +1609,11 @@ impl<'a> Allocator<'a> {
                 self.policy.strategy,
                 AccountStrategy::RoundRobin | AccountStrategy::Hybrid
             ) {
-                let count = |id: &str| {
-                    self.state
-                        .admissions
-                        .iter()
-                        .filter(|admission| admission.account_id == id)
-                        .count()
-                };
-                return count(&a.view.account_id)
-                    .cmp(&count(&b.view.account_id))
+                // The account with the fewest runs in progress; among equals,
+                // the one that was given work longest ago.
+                let (a, b) = (&runs[&a.view.account_id], &runs[&b.view.account_id]);
+                return (a.in_progress, a.last_admitted_ms)
+                    .cmp(&(b.in_progress, b.last_admitted_ms))
                     .then_with(order);
             }
             if unmeasured {
