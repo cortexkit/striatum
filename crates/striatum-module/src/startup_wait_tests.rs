@@ -482,3 +482,125 @@ async fn a_step_that_needs_a_claim_gets_its_reply() {
     within(write_frame(&mut wire, &reply)).await.unwrap();
     assert_eq!(within(start).await.unwrap(), token);
 }
+
+/// Every attempt at the load, as the test wants it to end.
+struct FailingStart {
+    wire: DuplexStream,
+    replies: mpsc::Receiver<Frame>,
+    attempts: mpsc::UnboundedReceiver<(Instant, oneshot::Sender<Result<(), ModuleError>>)>,
+    start: JoinHandle<Result<Option<()>, ModuleError>>,
+}
+
+impl FailingStart {
+    fn new() -> Self {
+        let (wire, reader) = tokio::io::duplex(4096);
+        let (writer, replies) = mpsc::channel(16);
+        let (tried, attempts) = mpsc::unbounded_channel();
+        let start = tokio::spawn(async move {
+            let health = Arc::new(Mutex::new(crate::CatalogReachHealth::new(60_000)));
+            let quota = Arc::new(Mutex::new(crate::QuotaCache::default()));
+            let mut wait = StartupWait::new(reader, &writer, None, false, &health, &quota);
+            wait.until_storage_works(None, || {
+                let (end, ended) = oneshot::channel();
+                tried.send((Instant::now(), end)).unwrap();
+                async { ended.await.unwrap() }
+            })
+            .await
+        });
+        Self {
+            wire,
+            replies,
+            attempts,
+            start,
+        }
+    }
+
+    async fn fail(&mut self, error: &str) -> Instant {
+        let (at, end) = within(self.attempts.recv()).await.unwrap();
+        end.send(Err(ModuleError::Message(error.into()))).unwrap();
+        at
+    }
+
+    async fn ask(&mut self, channel: u16, corr: u64, request: Value) -> Value {
+        let epoch = u32::from(channel != 0);
+        self.send(&frame(FrameType::Request, channel, epoch, corr, &request))
+            .await;
+        body(&within(self.replies.recv()).await.unwrap())
+    }
+
+    async fn send(&mut self, frame: &Frame) {
+        write_frame(&mut self.wire, frame).await.unwrap();
+    }
+}
+
+const FULL: &str = "open route-state store: route-state store: /data/striatum/store.db: storage backend: database or disk is full";
+
+#[tokio::test(start_paused = true)]
+async fn a_start_waits_for_a_fault_to_pass_with_growing_pauses() {
+    let mut start = FailingStart::new();
+    let mut before = start.fail(FULL).await;
+    for pause in [1, 2, 4, 8, 16, 30, 30] {
+        let at = start.fail(FULL).await;
+        assert_eq!((at - before).as_secs(), pause);
+        before = at;
+    }
+    let (_, end) = within(start.attempts.recv()).await.unwrap();
+    end.send(Ok(())).unwrap();
+    assert!(within(start.start).await.unwrap().unwrap().is_some());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_start_that_waits_for_the_disk_says_so() {
+    let mut start = FailingStart::new();
+    start.fail(FULL).await;
+    let health = start.ask(0, 72, json!({"op":"health.check"})).await;
+    assert_eq!(health["status"], "degraded", "{health}");
+    assert_eq!(health["metrics"]["serving"], false, "{health}");
+    let detail = health["detail"].as_str().unwrap();
+    assert!(
+        detail.contains("routing can't start yet, because the disk is full"),
+        "{detail}"
+    );
+    assert!(!detail.contains("store.db"), "{detail}");
+
+    let bind = json!({"op":"route.bind", "route_channel":CHANNEL, "epoch":1,
+        "target":{"kind":"management_surface", "module_id":"striatum"},
+        "identity":{"project_root":cortexkit_test_support::scratch_root(), "harness":"test", "session":"start"}});
+    start.ask(0, 70, bind).await;
+    let message =
+        "Routing can't start yet, because the disk is full. It tries again by itself until it can.";
+    let explain = json!({"method":"route.explain", "params":{"decisionID":"absent"}});
+    for (request, code) in [
+        (explain, "routing_not_ready"),
+        (account_for(), "account_selection_unavailable"),
+    ] {
+        let refused = start.ask(CHANNEL, 200, request).await;
+        assert_eq!(refused["code"], code);
+        assert_eq!(refused["message"], message);
+        assert_eq!(refused["detail"]["cause"], "store_unavailable");
+        assert_eq!(refused["detail"]["retry_after_ms"], 5000);
+        assert_eq!(retry_class(code, &refused["detail"]), RetryClass::Transient);
+    }
+    start
+        .send(&frame(FrameType::Goodbye, 0, 0, 0, &Value::Null))
+        .await;
+    assert!(
+        within(start.start).await.unwrap().unwrap().is_none(),
+        "a goodbye ends the wait"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_start_ends_for_a_fault_that_cannot_pass() {
+    for error in [
+        "open route-state store: store.db: storage backend: database disk image is malformed",
+        "open route-state store: store.db: file is not a database",
+        "open route-state store: store.db: database ownership mismatch: recorded owner",
+        "open route-state store: store.db was written by a newer build",
+    ] {
+        let mut start = FailingStart::new();
+        start.fail(error).await;
+        let ended = within(start.start).await.unwrap();
+        assert_eq!(ended.err().unwrap().to_string(), error);
+    }
+}

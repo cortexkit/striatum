@@ -35,6 +35,22 @@ pub(crate) const fn sentence(fault: StorageFault) -> &'static str {
     }
 }
 
+/// For health while the start waits for the fault to pass.
+pub(crate) fn while_starting(fault: StorageFault) -> String {
+    format!(
+        "routing can't start yet, because {}. It tries again by itself until it can",
+        fault.reason()
+    )
+}
+
+/// For a request that comes while the start waits for the fault to pass.
+pub(crate) fn before_start(fault: StorageFault) -> String {
+    format!(
+        "Routing can't start yet, because {}. It tries again by itself until it can.",
+        fault.reason()
+    )
+}
+
 /// The sentence for a fault that can pass, if `error` is about one. An answer
 /// may pass through here twice, so the sentences are recognized as well.
 pub(crate) fn passing(error: &str) -> Option<&'static str> {
