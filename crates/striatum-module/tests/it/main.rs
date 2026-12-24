@@ -6,6 +6,8 @@ mod help_tests;
 mod managed_settings;
 mod module_page_tests;
 mod real_daemon_e2e;
+#[path = "../support/real_programs_tests.rs"]
+mod real_programs;
 mod registration_channel;
 mod resident_memory_tests;
 mod routing_child_tests;

@@ -15,19 +15,19 @@ use subc_protocol::manifest::{
     TrustTier,
 };
 
-#[path = "../../../src/test_exe/tests.rs"]
+#[path = "../../src/test_exe/tests.rs"]
 mod test_exe;
 
-pub(super) const MODULE: &str = "broca";
+pub(crate) const MODULE: &str = "broca";
 const CONNECTION_FILE: &str = "STRIATUM_TEST_BROCA_CONNECTION_FILE";
 
 /// The entry for the service's settings. The service adds `--subc <file>` to
 /// the arguments, which a test program doesn't take, so a shell turns it into
 /// an environment variable.
-pub(super) fn settings() -> Value {
+pub(crate) fn settings() -> Value {
     let script = format!(
         "{CONNECTION_FILE}=\"$2\"; export {CONNECTION_FILE}; exec \"$STAND_IN\" --exact \
-         both_modules_e2e::broca_stand_in::serves_as_broca --ignored --nocapture"
+         real_programs::broca_stand_in::serves_as_broca --ignored --nocapture"
     );
     json!({
         "program": "/bin/sh",
@@ -50,9 +50,9 @@ impl ModuleHandler for Broca {
         }
         // Broca's own recorded answers.
         let recorded = if request["params"]["serves"] == true {
-            include_str!("../../../fixtures/broca-one-harness-1203/role-describe-serves.json")
+            include_str!("../../fixtures/broca-one-harness-1203/role-describe-serves.json")
         } else {
-            include_str!("../../../fixtures/broca-one-harness-1203/role-describe.json")
+            include_str!("../../fixtures/broca-one-harness-1203/role-describe.json")
         };
         HandlerOutcome::Response(format!(r#"{{"result":{recorded}}}"#).into_bytes())
     }
@@ -66,7 +66,7 @@ async fn serves_as_broca() {
         return;
     };
     let slot = serde_json::from_str(include_str!(
-        "../../../fixtures/broca-one-harness-1203/hello-routing-slot.json"
+        "../../fixtures/broca-one-harness-1203/hello-routing-slot.json"
     ))
     .unwrap();
     let manifest = ModuleManifest::builder(MODULE, "0.0.0")

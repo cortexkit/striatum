@@ -162,28 +162,6 @@ pub async fn route_close(stream: &mut TcpStream, route: TestRoute) {
     write_frame(stream, &frame).await.unwrap();
 }
 
-/// Send an executor selection using the fixture's availability list, unless the
-/// fixture explicitly supplies another executor value.
-pub async fn route_select(
-    stream: &mut TcpStream,
-    route: TestRoute,
-    corr: u64,
-    mut params: Value,
-) -> Value {
-    params
-        .as_object_mut()
-        .unwrap()
-        .entry("executor")
-        .or_insert(serde_json::json!("broca"));
-    raw_route_request(
-        stream,
-        route,
-        corr,
-        serde_json::json!({ "method": "route.select", "params": params }),
-    )
-    .await
-}
-
 /// Send a `route.quota_status` request; returns the decoded body (observability:
 /// whether the outbound quota-consumer connection is live + how fresh).
 pub async fn route_quota_status(stream: &mut TcpStream, route: TestRoute, corr: u64) -> Value {

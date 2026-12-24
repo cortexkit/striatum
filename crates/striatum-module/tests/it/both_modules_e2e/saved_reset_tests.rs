@@ -12,10 +12,12 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde_json::{json, Value};
 use striatum_store::{dev_descriptor, PersistedAccountReading, SqliteRouteStateStore};
+use subc_protocol::FrameType;
 use tokio::net::TcpStream;
 
 use super::common::{control_rpc, raw_route_request};
 use super::*;
+use crate::real_programs::routing_health_reached_fixtures;
 
 const CONSUMER: &str = "mason";
 /// The account that each of the vault's Claude sign-ins belongs to.
@@ -138,7 +140,7 @@ async fn routing_ready(consumer: &mut TcpStream) -> TestRoute {
         )
         .await;
         let health: Value = serde_json::from_slice(&frame.body).unwrap();
-        if crate::real_daemon_e2e::routing_health_reached_fixtures(&health) {
+        if routing_health_reached_fixtures(&health) {
             break;
         }
         assert!(tokio::time::Instant::now() < deadline, "{health}");
