@@ -84,7 +84,7 @@ To allow it for some callers only, name them in `automatic_for` instead. Every o
 }
 ```
 
-**Choose which runner a project uses.** Runner placement and service speed are the only settings a workspace or project may change. Put them in `.cortexkit/striatum.jsonc` at the workspace or project root. The runner must either be listed in your own settings or be enrolled automatically from the CortexKit service's list of modules. A workspace file counts only when the workspace's folder is approved in Agents and Projects (`ck workspaces root` approves it after you confirm); an unapproved workspace's file is ignored:
+**Choose which runner a project uses.** A workspace or project may change runner placement, service speed and token limits (see `/model_limits`), and nothing else. Put them in `.cortexkit/striatum.jsonc` at the workspace or project root. The runner must either be listed in your own settings or be enrolled automatically from the CortexKit service's list of modules. A workspace file counts only when the workspace's folder is approved in Agents and Projects (`ck workspaces root` approves it after you confirm); an unapproved workspace's file is ignored:
 
 ```jsonc
 {
@@ -155,7 +155,7 @@ Routing doesn't need `history.db` to work. If the file is missing, damaged, or d
 
 Retention settings decide how long most records stay (see `/retention`). The files aren't encrypted; anyone who can read your user account's files can read them.
 
-**Who can change what.** Your own settings file can change everything. A workspace or project settings file can change only a consumer's runners and service speeds; if it sets anything else, the CortexKit service refuses the whole file for that project. A request can't pick a project for itself: routing uses the project the CortexKit service attaches to the caller. Previewing decisions and clearing recorded login refusals are available only to you, from this computer or your phone. Only the callers listed in `/pin_origin_callers` can mark a model choice as made by you.
+**Who can change what.** Your own settings file can change everything. A workspace or project settings file can change only a consumer's runners and service speeds, and the token limits of providers and models; if it sets anything else, the CortexKit service refuses the whole file for that project. A request can't pick a project for itself: routing uses the project the CortexKit service attaches to the caller. Previewing decisions and clearing recorded login refusals are available only to you, from this computer or your phone. Only the callers listed in `/pin_origin_callers` can mark a model choice as made by you.
 
 **Approvals.** Routing asks for no approvals. It runs nothing and sends nothing to providers; it only answers which model and account to use.
 
@@ -168,7 +168,7 @@ Retention settings decide how long most records stay (see `/retention`). The fil
 
 ## Settings
 
-Change these settings in the desktop app's Settings screen, or in the settings file: `~/.config/cortexkit/striatum.jsonc` on macOS and Linux, `%APPDATA%\cortexkit\striatum.jsonc` on Windows (see [Features](#features)). The file is JSON with comments. A workspace or project can add `.cortexkit/striatum.jsonc` at its root, but only for `/consumers/runners`, `/consumers/service_tier` and `/consumers/service_tiers`. A workspace file counts only when the workspace's folder is approved in Agents and Projects; an unapproved workspace's file is ignored. The CortexKit service merges defaults, your file, the workspace file and the project file, in that order; lists replace each other whole and objects merge key by key.
+Change these settings in the desktop app's Settings screen, or in the settings file: `~/.config/cortexkit/striatum.jsonc` on macOS and Linux, `%APPDATA%\cortexkit\striatum.jsonc` on Windows (see [Features](#features)). The file is JSON with comments. A workspace or project can add `.cortexkit/striatum.jsonc` at its root, but only for `/consumers/runners`, `/consumers/service_tier`, `/consumers/service_tiers` and `/model_limits` without `/model_limits/alfonsos`. A workspace file counts only when the workspace's folder is approved in Agents and Projects; an unapproved workspace's file is ignored. The CortexKit service merges defaults, your file, the workspace file and the project file, in that order; lists replace each other whole and objects merge key by key.
 
 Every setting applies live: routing picks up a saved change without a restart and uses it from the next request. A decision already made keeps the values it was made with.
 
@@ -958,6 +958,6 @@ The health details also show whether the Model Catalog has been reached, how man
 - **A new model is never chosen automatically.** Routing chooses a model automatically only once it has a quality score from the Model Catalog or from `/models/elo`. Models the catalog marks as deprecated are refused.
 - **A model or provider is skipped for a while.** After `/consecutive_terminal_failure_threshold` failed sends in a row, routing avoids the route for ten minutes, doubling up to one hour. A successful run resets the count.
 - **A conversation stays on a nearly full account.** This is intended: routing moves a conversation only when the provider refuses the account for a limit, to keep its prompt cache. Use `/accounts/floors` or `/accounts/soft_quota_remaining_percent` to steer new conversations away from accounts earlier.
-- **A workspace or project settings file has no effect.** Those files may set only `/consumers/runners`, `/consumers/service_tier` and `/consumers/service_tiers`. If one sets anything else, the CortexKit service refuses the whole file for that project; `ck config status` shows the refusal.
+- **A workspace or project settings file has no effect.** Those files may set only `/consumers/runners`, `/consumers/service_tier`, `/consumers/service_tiers` and `/model_limits` without `/model_limits/alfonsos`. If one sets anything else, the CortexKit service refuses the whole file for that project; `ck config status` shows the refusal.
 - **Your settings file is rejected.** Run `ck config status`: the CortexKit service names the setting at fault.
 - **More detail in the logs.** Routing writes warnings and errors to its error output. Set `STRIATUM_LOG` (or `RUST_LOG`) to a level such as `info` or `debug` for more.
