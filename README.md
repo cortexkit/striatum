@@ -97,16 +97,14 @@ cargo nextest run --locked -p striatum-module --bin ck-striatum \
 
 ### Optional sibling end-to-end tests
 
-Six real-daemon end-to-end tests are ignored by default. They are optional and
-are not part of a normal clean-checkout build. They expect Subconscious and
-Insula source checkouts plus the shared support checkout in the sibling
-locations `../subconscious`, `../insula` and `../commons`.
-`AI_PROVIDER_QUOTA_REPO` can override the Insula checkout location. On a machine
-with those optional dependencies, run:
+Seven end-to-end tests run `ck-striatum` under the real Subconscious service.
+They are ignored by default. On Linux, run all seven with
+[`scripts/real-programs-test.sh`](scripts/real-programs-test.sh). It fetches
+Subconscious and Commons, plus the private Insula repository needed by the two
+Usage Limits integration tests. To run just the other five without Insula:
 
 ```sh
-cargo nextest run --locked -p striatum-module --test it --run-ignored only \
-  -E 'test(/^(both_modules_e2e|real_daemon_e2e)::/)'
+scripts/real-programs-test.sh 'test(/^real_daemon_e2e::/)'
 ```
 
 ## More documentation

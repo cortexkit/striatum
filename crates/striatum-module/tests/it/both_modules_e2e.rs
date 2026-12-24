@@ -14,13 +14,8 @@
 //!       identically to an external consumer;
 //!   (c) no deadlock when the serve loop's selection path consults quota.
 //!
-//! `#[ignore]` by default: builds subc-core AND insula (the quota module) from sibling
-//! repos and binds real loopback ports. Run:
-//!   cargo test -p striatum-module --test it both_modules_e2e:: -- --ignored --nocapture
-//! `scripts/real-programs-test.sh` also fetches the sibling repos.
-
-#[path = "../common/mod.rs"]
-mod common;
+//! Ignored by default because they build sibling programs and bind loopback
+//! ports. Run with `scripts/real-programs-test.sh` on Linux.
 
 use std::{
     path::{Path, PathBuf},
@@ -29,14 +24,16 @@ use std::{
 };
 
 use cortexkit_test_support::TestDaemon as Child;
-use subc_protocol::FrameType;
 
+use crate::real_programs::{
+    api_key_listing, broca_stand_in, build_insula, build_subc, common, score_models,
+    select_with_runner, start_routing_fixtures, write_operator_routing_config, RoutingFixtures,
+};
 use common::{
-    catalog_list, connect_consumer, raw_route_frame, route_open, route_quota_status,
-    unique_temp_dir, wait_for_catalog, TestRoute, MODULE_ID, SETUP_TIMEOUT,
+    catalog_list, connect_consumer, route_open, route_quota_status, unique_temp_dir,
+    wait_for_catalog, TestRoute, MODULE_ID, SETUP_TIMEOUT,
 };
 
-mod broca_stand_in;
 mod saved_reset_tests;
 
 const QUOTA_REPO_REL: &str = "../../../insula";
@@ -47,7 +44,7 @@ struct RealDaemon {
     child: Child,
     rig: PathBuf,
     connection_file: PathBuf,
-    fixtures: Option<crate::real_daemon_e2e::RoutingFixtures>,
+    fixtures: Option<RoutingFixtures>,
 }
 
 impl RealDaemon {
@@ -107,10 +104,6 @@ fn sibling(rel: &str) -> PathBuf {
         .unwrap_or_else(|| panic!("sibling repo {rel} must exist for the both-modules test"))
 }
 
-fn build_bin(repo: &Path, bin: &str) -> PathBuf {
-    cortexkit_test_support::build_sibling_binary(repo, "insula", bin, &["commons", "subconscious"])
-}
-
 /// What a test changes before the service starts.
 struct Setup {
     /// Environment variables for insula alone.
@@ -126,27 +119,16 @@ impl Default for Setup {
     fn default() -> Self {
         Self {
             quota_env: serde_json::json!({}),
-            listing: crate::real_daemon_e2e::api_key_listing(),
+            listing: api_key_listing(),
             prepare: |_, _| (),
         }
     }
 }
 
-/// Routing picks only models with a score, and the stand-in catalog has none.
-/// A model that costs money per use also needs a person's permission.
-fn score_models(settings: &Path) {
-    let mut written: serde_json::Value =
-        serde_json::from_str(&std::fs::read_to_string(settings).unwrap()).unwrap();
-    for model in ["anthropic/claude-opus-4-8", "openai/gpt-5.5"] {
-        written["models"][model] = serde_json::json!({ "elo": 1400, "eq": 120, "pin_only": false });
-    }
-    std::fs::write(settings, written.to_string()).unwrap();
-}
-
 /// Stand up a real subc-core daemon supervising BOTH modules from one subc.jsonc.
 async fn start_both_modules_daemon(setup: Setup) -> RealDaemon {
-    let subc_core = cortexkit_test_support::SubcDaemonBinary::build(&["commons"]);
-    let quota_module = build_bin(&sibling(QUOTA_REPO_REL), "ck-insula");
+    let subc_core = build_subc();
+    let quota_module = build_insula(&sibling(QUOTA_REPO_REL));
     let routing_module =
         cortexkit_test_support::stage_test_binary(Path::new(env!("CARGO_BIN_EXE_ck-striatum")));
     cortexkit_test_support::warm_exec_fenced(&routing_module);
@@ -177,7 +159,7 @@ async fn start_both_modules_daemon(setup: Setup) -> RealDaemon {
         serde_json::to_vec_pretty(&subc_jsonc).unwrap(),
     )
     .unwrap();
-    crate::real_daemon_e2e::write_operator_routing_config(&routing_module, &config_dir);
+    write_operator_routing_config(&routing_module, &config_dir);
     score_models(&config_dir.join("striatum.jsonc"));
     (setup.prepare)(&config_dir, &data_home);
 
@@ -207,36 +189,8 @@ async fn start_both_modules_daemon(setup: Setup) -> RealDaemon {
     }
     // Routing selects only after its first billing-plane load, which needs the
     // Claustrum credential listing and the Fusiform catalog every production daemon runs.
-    daemon.fixtures = Some(
-        crate::real_daemon_e2e::start_routing_fixtures_listing(&connection_file, setup.listing)
-            .await,
-    );
+    daemon.fixtures = Some(start_routing_fixtures(&connection_file, setup.listing).await);
     daemon
-}
-
-/// Send a selection as soon as routing has read what the runner serves and
-/// whether the model list is trusted. Until then its refusal says what's missing.
-async fn select_with_runner(
-    consumer: &mut tokio::net::TcpStream,
-    route: TestRoute,
-    corr: u64,
-    params: serde_json::Value,
-) -> (FrameType, serde_json::Value) {
-    let request = serde_json::json!({ "method": "route.select", "params": params });
-    let deadline = tokio::time::Instant::now() + SETUP_TIMEOUT;
-    loop {
-        let frame = raw_route_frame(consumer, route, corr, request.clone()).await;
-        let reply: serde_json::Value = serde_json::from_slice(&frame.body).unwrap();
-        if reply["detail"]["reason"] != "missing_capability" && reply["code"] != "routing_not_ready"
-        {
-            return (frame.header.ty, reply);
-        }
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "routing never got ready to select: {reply}"
-        );
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
 }
 
 /// Both modules register; striatum serves route.select on its INBOUND

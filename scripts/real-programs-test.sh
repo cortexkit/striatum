@@ -8,6 +8,7 @@
 # versions with INSULA_REF, SUBCONSCIOUS_REF and COMMONS_REF: a branch, a tag
 # or a commit. Without one, Usage Limits (insula) is the build that is released
 # as 0.11.0, and the others are the newest commit of their default branch.
+# Use 'test(/^real_daemon_e2e::/)' to run the five daemon tests without Insula.
 #
 # Needs git, python3, cargo-nextest and, for cloning and building, the
 # internet. It takes about 12 minutes on 4 cores, nearly all of it building.
@@ -24,7 +25,8 @@ fi
 insula_ref=${INSULA_REF:-3fea84d5f0e57a5127f18b2757ccac453bb58afe}
 subconscious_ref=${SUBCONSCIOUS_REF:-HEAD}
 commons_ref=${COMMONS_REF:-HEAD}
-filter=${1:-'test(/^both_modules_e2e::/)'}
+daemon_only_filter='test(/^real_daemon_e2e::/)'
+filter=${1:-'test(/^(real_daemon_e2e|both_modules_e2e)::/)'}
 
 cd "$(dirname "$0")/.."
 siblings=$(mktemp -d)
@@ -40,7 +42,12 @@ fetch() {
   git -C "$siblings/$name" checkout --quiet --detach "$commit"
   echo "real-programs-test: $name at $commit ($ref)"
 }
-fetch insula "$insula_ref"
+if [ "$filter" != "$daemon_only_filter" ]; then
+  fetch insula "$insula_ref"
+  export AI_PROVIDER_QUOTA_REPO=$siblings/insula
+else
+  unset AI_PROVIDER_QUOTA_REPO
+fi
 fetch subconscious "$subconscious_ref"
 fetch commons "$commons_ref"
 
@@ -48,7 +55,9 @@ fetch commons "$commons_ref"
 # own parent folder may not be writable, so they get one of their own.
 mkdir "$siblings/striatum"
 export CORTEXKIT_TEST_WORKSPACE_ROOT=$siblings/striatum
-export AI_PROVIDER_QUOTA_REPO=$siblings/insula
 
+# Keep cold sibling builds outside nextest's per-test timeout.
+cargo test --locked -p striatum-module --test it real_programs::build_siblings -- \
+  --ignored --exact --nocapture
 cargo nextest run --locked -p striatum-module --test it --run-ignored only \
   --no-fail-fast --no-capture -E "$filter"
