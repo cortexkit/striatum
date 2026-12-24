@@ -97,7 +97,11 @@ pub fn decide_with_context(
         .flat_map(|roster| roster.accounts.iter())
         .filter(|view| view.routing_provider == provider)
         .collect();
-    if context.fork_parent.is_none() && state.roster.is_some() && views.is_empty() {
+    if context.fork_parent.is_none()
+        && !context.renewal
+        && state.roster.is_some()
+        && views.is_empty()
+    {
         return refuse(explanation, RefusalCode::AccountSelectionUnsupported, None);
     }
     Allocator {
@@ -284,6 +288,14 @@ impl<'a> Allocator<'a> {
         if let Some(parent) = &self.context.fork_parent {
             return self.fork(parent);
         }
+        if let Some(affinity) = self
+            .state
+            .affinity
+            .as_ref()
+            .filter(|_| self.context.renewal)
+        {
+            return self.renew(affinity);
+        }
         if let Some(override_) = &self.state.operator_override {
             return self.operator_override(override_);
         }
@@ -410,6 +422,33 @@ impl<'a> Allocator<'a> {
             affinity,
             view.and_then(|view| view.quota.as_ref()),
         )
+    }
+
+    /// The work already runs on this login, so nothing is placed. Limits, pauses
+    /// and the quota kept in reserve decide about new requests; whether running
+    /// work goes on is the provider's to say. An answer that names another
+    /// account would count the work where it doesn't run.
+    fn renew(mut self, affinity: &ConversationAffinity) -> Decision {
+        let record = self.view_for(&affinity.account_id).and_then(|view| {
+            view.credentials
+                .iter()
+                .find(|record| record.credential_id == affinity.credential_id)
+        });
+        let usable = self.state.roster.is_none() || record.is_some_and(|it| !it.needs_reauth);
+        // `plans_only` asks for a plan after the renewal itself was refused for
+        // its cost. A renewal has nowhere else to go.
+        if usable && !self.context.plans_only {
+            return self.sticky_hit(affinity, Vec::new());
+        }
+        self.explanation.affinity = AffinityNote::Invalidated {
+            account_id: affinity.account_id.clone(),
+            reason: if record.is_some() {
+                InvalidationReason::ReauthRequired
+            } else {
+                InvalidationReason::IdentityWithdrawn
+            },
+        };
+        refuse(self.explanation, RefusalCode::AccountReauthRequired, None)
     }
 
     // ---- lookups -------------------------------------------------------

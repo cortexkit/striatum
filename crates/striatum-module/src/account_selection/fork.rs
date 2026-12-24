@@ -1,4 +1,5 @@
-//! Forks reuse a granted parent's credential instead of scoring a new account.
+//! Requests that keep a login instead of scoring a new account: a fork runs on
+//! its granted parent's credential, a renewal on the one its work already uses.
 
 use super::*;
 use striatum_core::accounts::decision::ForkNote;
@@ -22,23 +23,23 @@ pub(super) enum Unqualified {
     Tier,
 }
 
-/// A fork is refused, not held, when its parent's exact login can never
-/// serve the child's decision: waiting would not change the answer, and a
-/// fork never moves to another login.
+/// A request that keeps its login is refused, not held, when that exact login
+/// can never serve its decision: waiting would not change the answer, and the
+/// request never moves to another login.
 pub(super) fn unqualified_refusal(
     params: &AccountForParams,
-    parent: &ForkParent,
+    credential_id: &str,
 ) -> Option<OpReply> {
     use cortexkit_role_routing::errors::AccountUnservableReason;
-    let why = params.fork_unqualified.get(&parent.credential_id)?;
-    checking("fork_parent_unqualified");
+    let why = params.unqualified_logins.get(credential_id)?;
+    checking("kept_login_unqualified");
     let reason = match why {
         Unqualified::Tier => AccountUnservableReason::BoundTierUnavailable,
         Unqualified::Class | Unqualified::ModelReach => AccountUnservableReason::NoEligibleAccount,
     };
     Some(unservable_refusal(
         reason,
-        vec![parent.credential_id.clone()],
+        vec![credential_id.to_owned()],
         Vec::new(),
     ))
 }
@@ -57,10 +58,10 @@ pub(super) fn prepare_and_admit(
     let bound = BoundTier::read(&parsed, ctx, &provider, selection.as_ref())?;
     let model = normalize(&parsed.model);
     let mut unqualified = BTreeMap::new();
-    // Keep unavailable credentials in this roster. The allocator must hold on
-    // the parent's exact binding, not silently choose a healthy sibling.
-    // Logins the child's decision can never use are left out and remembered,
-    // so a parent on one of them is refused instead.
+    // Keep unavailable credentials in this roster. The allocator must stay on
+    // the exact login, not silently choose a healthy sibling. Logins the
+    // request's decision can never use are left out and remembered, so work on
+    // one of them is refused instead.
     let mut roster = match &ctx.classes {
         Some(classes) => {
             let mut accounts = Vec::new();
@@ -116,14 +117,20 @@ pub(super) fn prepare_and_admit(
             roster
         }
     };
-    parsed.fork_unqualified = unqualified;
-    // The fork runs on its parent's login or not at all, so the level is judged
-    // for that login only. Another one with room must not decide it.
-    let parent_login = match (&parsed.fork_of, parsed.service_tier) {
-        (Some(fork), Some(_)) => crate::account_state::published(ctx.store, ctx.now_ms)
-            .and_then(|state| state.fork_login(ctx.store, principal, &fork.admission_id, &provider))
-            .map_err(store_error)?,
-        _ => None,
+    parsed.unqualified_logins = unqualified;
+    // The request runs on this login or not at all, so the level is judged for
+    // it only. Another one with room must not decide it.
+    let own_login = if parsed.service_tier.is_some() {
+        crate::account_state::published(ctx.store, ctx.now_ms)
+            .and_then(|state| match &parsed.fork_of {
+                Some(fork) => state.fork_login(ctx.store, principal, &fork.admission_id, &provider),
+                None => Ok(state.running_login(principal, &provider, |salt| {
+                    conversation_hash(salt, principal, &parsed.conversation_key)
+                })),
+            })
+            .map_err(store_error)?
+    } else {
+        None
     };
     parsed.service_tier_chosen = prepare_service_tier(
         &mut parsed,
@@ -133,9 +140,7 @@ pub(super) fn prepare_and_admit(
         None,
         &mut BTreeMap::new(),
         false,
-        parent_login
-            .as_deref()
-            .map_or(OwnLogin::None, OwnLogin::Only),
+        own_login.as_deref().map_or(OwnLogin::None, OwnLogin::Only),
     )?;
     parsed.continuation_input = Some(continuation::Inputs::prepare(
         &parsed,

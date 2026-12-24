@@ -4,8 +4,8 @@ use striatum_core::route_state_store::CredentialRefusal;
 
 mod thalamus_reader_tests;
 
-const PARENT: &str = "oauth:anthropic:bob";
-const MODEL: &str = "claude-opus-5-5";
+pub(super) const PARENT: &str = "oauth:anthropic:bob";
+pub(super) const MODEL: &str = "claude-opus-5-5";
 const MOVED: &str = "oauth:anthropic:alice";
 
 fn fork_request(id: &str, parent: &str) -> Value {
@@ -37,7 +37,7 @@ fn parent_reads(
     .unwrap();
 }
 
-fn fixture() -> (Arc<Harness>, crate::broca_credentials::BrocaCredentials) {
+pub(super) fn fixture() -> (Arc<Harness>, crate::broca_credentials::BrocaCredentials) {
     let (harness, mut credentials) = setup("anthropic", false);
     let mut fact = super::super::account_classes_tests::account_fact("anthropic");
     fact.model_id = MODEL.into();
@@ -74,7 +74,7 @@ fn fixture() -> (Arc<Harness>, crate::broca_credentials::BrocaCredentials) {
     (harness, credentials)
 }
 
-async fn parent(runner: &Route) -> Value {
+pub(super) async fn parent(runner: &Route) -> Value {
     parent_with_id(runner, "parent").await
 }
 
