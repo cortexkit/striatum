@@ -395,3 +395,28 @@ async fn colliculus_later_start_does_not_name_an_anonymously_started_run() {
         assert_eq!(row.last_observed_at, row.started_at);
     }
 }
+
+/// Another job's rate limit pauses the only key while a call runs on it. The
+/// call must keep its permission; a new job must wait.
+#[tokio::test]
+async fn a_running_call_renews_while_its_only_key_is_paused() {
+    let _clock = crate::InjectedClock::set(BACKOFF_AT);
+    let harness = google();
+    let route = harness.bind(reserved("colliculus"), None).await;
+    let (frame, call) = admit(&route, "call", None).await;
+    assert_eq!(frame, FrameType::Response, "{call}");
+    observe(&route, "call", "admission_started", BACKOFF_AT, json!({})).await;
+    assert_eq!(admit(&route, "job", None).await.0, FrameType::Response);
+    backoff(&route, "job", BACKOFF_AT, RETRY_AT).await;
+    let (frame, refused) = admit(&route, "next-job", None).await;
+    assert_eq!(frame, FrameType::Error, "{refused}");
+
+    let pin = &call["result"]["pin"];
+    let renewal = json!({"caller":{"runner":"colliculus"}, "provider":"google", "model":MODEL,
+        "admission_id":"call/renew/1", "conversation_key":"call", "mode":"renew",
+        "expected_pin":{"id":pin["id"], "generation":pin["generation"]}, "hold_wait_max_s":0});
+    let (frame, renewed) = route.call("route.account_for", &renewal).await;
+    assert_eq!(frame, FrameType::Response, "{renewed}");
+    assert_eq!(renewed["result"]["account"], call["result"]["account"]);
+    assert_eq!(renewed["result"]["pin"]["generation"], pin["generation"]);
+}

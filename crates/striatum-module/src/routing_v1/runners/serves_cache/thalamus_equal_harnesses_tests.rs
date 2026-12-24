@@ -12,6 +12,8 @@ const BEFORE: &[u8] = include_bytes!(
 );
 const HELLO: &[u8] =
     include_bytes!("../../../../fixtures/thalamus-routing-runner-serves-v3/all-harnesses.json");
+const PI_ONLY: &[u8] =
+    include_bytes!("../../../../fixtures/thalamus-routing-pi-one-off-v1/all-harnesses.json");
 const HARNESSES: [&str; 4] = ["opencode2", "pi", "claude-code", "antigravity"];
 
 /// Ask for a task without tools and with an output limit on each harness in
@@ -83,6 +85,28 @@ async fn every_harness_takes_a_task_without_tools() {
             );
         } else {
             assert_eq!(frame, FrameType::Response, "{harness}: {answer}");
+        }
+    }
+}
+
+/// The version of Third-Party Harnesses between the two above: Pi takes tasks
+/// without tools already, Antigravity doesn't yet.
+#[tokio::test]
+async fn pi_takes_a_task_without_tools_before_antigravity_does() {
+    assert_eq!(
+        format!("{:x}", Sha256::digest(PI_ONLY)),
+        "6b800c310338d02b21f047c0b5a5316fe3dc59646709095cff66c00698bc4779"
+    );
+    for (harness, (frame, answer)) in HARNESSES.iter().zip(one_off_on_each(PI_ONLY).await) {
+        if *harness == "antigravity" {
+            assert_eq!(frame, FrameType::Error, "{harness}: {answer}");
+            assert_eq!(
+                answer["detail"]["reason"], "harness_unavailable",
+                "{answer}"
+            );
+        } else {
+            assert_eq!(frame, FrameType::Response, "{harness}: {answer}");
+            assert_eq!(answer["result"]["runner"]["harness"], *harness, "{answer}");
         }
     }
 }

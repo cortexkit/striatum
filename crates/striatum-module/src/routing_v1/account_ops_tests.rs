@@ -11,6 +11,7 @@ use super::conformance_tests::{reserved, Harness, Route};
 mod enforcement_tests;
 mod fork_tests;
 mod model_retired_tests;
+mod renewal_tests;
 mod session_continue_tests;
 mod shadow_lines_tests;
 mod sticky_full_tests;

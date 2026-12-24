@@ -497,29 +497,37 @@ async fn a_repeated_question_counts_with_its_newest_accounts() {
     given(&rig.ask(&request).await, SECOND);
 }
 
-/// In the middle of a turn a plugin asks with its pin, and may ask to move.
+/// Work whose account is used up may ask to move, and waits for the reset like
+/// a new request. A renewal only extends what already runs there, so it neither
+/// waits nor spends a reset.
 #[tokio::test]
-async fn every_mode_waits_and_goes_on() {
+async fn a_move_waits_for_the_reset_and_a_renewal_does_not() {
     let _clock = crate::InjectedClock::set(NOW);
-    for mode in ["renew", "reassign"] {
-        let mut rig = Rig::new(&[FIRST]).await;
-        let turn = rig.ask_id("turn").await;
-        given(&turn, FIRST);
-        rig.start("turn").await;
-        rig.read(Reading::new(FIRST, NOW - 1_000, 100.0));
-        rig.refuse("turn", FIRST, "seven_day").await;
-        let mut request = rig.request("turn");
-        request["admission_id"] = json!("next-request");
-        request["mode"] = json!(mode);
+    let mut rig = Rig::new(&[FIRST]).await;
+    let turn = rig.ask_id("turn").await;
+    given(&turn, FIRST);
+    rig.start("turn").await;
+    rig.read(Reading::new(FIRST, NOW - 1_000, 100.0));
+    rig.refuse("turn", FIRST, "seven_day").await;
+    let under_pin = |id: &str, mode: &str| {
         let pin = &turn.1["result"]["pin"];
+        let mut request = rig.request("turn");
+        request["admission_id"] = json!(id);
+        request["mode"] = json!(mode);
         request["expected_pin"] = json!({"id":pin["id"],"generation":pin["generation"]});
-        waits(&rig.ask(&request).await);
-        let asked = rig.question();
-        rig.answer(&asked, USED());
-        let _reset = crate::InjectedClock::set(NOW + 10_000);
-        rig.read(Reading::new(FIRST, NOW + 9_000, 0.0));
-        given(&rig.ask(&request).await, FIRST);
-    }
+        request
+    };
+    let (renewal, move_) = (under_pin("renewal", "renew"), under_pin("move", "reassign"));
+
+    given(&rig.ask(&renewal).await, FIRST);
+    rig.no_question();
+
+    waits(&rig.ask(&move_).await);
+    let asked = rig.question();
+    rig.answer(&asked, USED());
+    let _reset = crate::InjectedClock::set(NOW + 10_000);
+    rig.read(Reading::new(FIRST, NOW + 9_000, 0.0));
+    given(&rig.ask(&move_).await, FIRST);
 }
 
 /// The older request shape, which names its runner in the body.

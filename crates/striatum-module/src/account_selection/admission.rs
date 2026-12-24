@@ -502,11 +502,12 @@ pub(crate) struct AccountForParams {
     pub(super) service_tier_chosen: Option<cortexkit_role_routing::service_tier::ServiceTier>,
     #[serde(skip)]
     pub(super) bound_tier: Option<BoundTier>,
-    /// For a fork: listed logins the child's own decision can never use (its
-    /// account class, model reach or bound service tier rule them out), with
-    /// the reason. A parent on one of them is refused, never replaced.
+    /// For a request that [keeps its login](Self::keeps_login): listed logins
+    /// its own decision can never use (its account class, model reach or bound
+    /// service tier rule them out), with the reason. Work on one of them is
+    /// refused, never moved.
     #[serde(skip)]
-    pub(super) fork_unqualified: BTreeMap<String, fork::Unqualified>,
+    pub(super) unqualified_logins: BTreeMap<String, fork::Unqualified>,
     /// Routing generated `admission_id` itself (a continuation's reservation),
     /// so no earlier admission can hold it and the writer skips its keyed
     /// existence check.
@@ -580,6 +581,12 @@ impl AccountForParams {
         value
     }
 
+    /// A fork runs on its parent's login and a renewal on the login its work
+    /// already uses. Neither is placed anywhere else.
+    pub(super) fn keeps_login(&self) -> bool {
+        self.fork_of.is_some() || self.mode == RequestMode::Renew
+    }
+
     pub(crate) fn scope_fork_parent(&mut self, key: impl FnOnce(&str) -> String) {
         if let Some(parent) = &mut self.fork_of {
             parent.admission_id = key(&parent.admission_id);
@@ -607,7 +614,7 @@ impl AccountForParams {
             service_tier: request.service_tier,
             service_tier_chosen: None,
             bound_tier: None,
-            fork_unqualified: BTreeMap::new(),
+            unqualified_logins: BTreeMap::new(),
             admission_id_generated: false,
             parent_conversation_key: serde_json::from_value(optional("parent_conversation_key"))
                 .map_err(|e| invalid(e.to_string()))?,
@@ -1087,13 +1094,14 @@ pub(super) fn prepare_and_admit(
     limits: Option<&crate::routing_v1::resolved_limits::CallerBearingLimits>,
 ) -> Result<OpReply, OpReply> {
     let published = crate::account_state::published(ctx.store, ctx.now_ms).map_err(store_error)?;
-    if published
-        .block_state()
-        .is_some_and(|blocks| blocks.model_is_retired(&provider, &normalize(&parsed.model)))
+    if parsed.mode != RequestMode::Renew
+        && published
+            .block_state()
+            .is_some_and(|blocks| blocks.model_is_retired(&provider, &normalize(&parsed.model)))
     {
         return Err(retired_model_refusal(&provider, &parsed.model));
     }
-    if parsed.fork_of.is_some() {
+    if parsed.keeps_login() {
         return fork::prepare_and_admit(
             parsed,
             principal,
@@ -1985,7 +1993,9 @@ pub(super) fn serve_with_details(
         details.replayed_move = replayed_move;
         return Ok(reply);
     }
-    if tx.model_is_retired(provider, &normalize(&params.model))? {
+    if params.mode != RequestMode::Renew
+        && tx.model_is_retired(provider, &normalize(&params.model))?
+    {
         // A report may have committed between request preparation and this admit.
         return Ok(retired_model_refusal(provider, &params.model));
     }
@@ -1998,7 +2008,7 @@ pub(super) fn serve_with_details(
     }
     if let Some(refusal) = fork_parent
         .as_ref()
-        .and_then(|parent| fork::unqualified_refusal(params, parent))
+        .and_then(|parent| fork::unqualified_refusal(params, &parent.credential_id))
     {
         return Ok(refusal);
     }
@@ -2015,7 +2025,7 @@ pub(super) fn serve_with_details(
     let transient_pauses = ctx
         .classes
         .as_ref()
-        .filter(|_| !established && params.candidates.is_none() && params.fork_of.is_none())
+        .filter(|_| !established && params.candidates.is_none() && !params.keeps_login())
         .map(|classes| classes.transient_pauses(roster, provider, &params.model))
         .unwrap_or_default();
     if let Some(expected) = &params.expected_pin {
@@ -2027,6 +2037,14 @@ pub(super) fn serve_with_details(
         {
             return Ok(pin_conflict(affinity_row.as_ref(), expected));
         }
+    }
+    let renewal = params.mode == RequestMode::Renew;
+    if let Some(refusal) = affinity_row
+        .as_ref()
+        .filter(|_| renewal)
+        .and_then(|pin| fork::unqualified_refusal(params, &pin.credential_id))
+    {
+        return Ok(refusal);
     }
     let quota_without_source = ctx
         .classes
@@ -2052,6 +2070,7 @@ pub(super) fn serve_with_details(
             classes.allocation_context(provider, &params.model)
         });
     inputs.hold_ok = params.hold_ok;
+    inputs.renewal = renewal;
     inputs.continuation_pin_view = continuation_pin_view;
     inputs.last_percent.clone_from(&params.opened.last_percent);
     inputs.at_limit.clone_from(&params.opened.at_limit);
@@ -2246,7 +2265,7 @@ pub(super) fn serve_with_details(
     }
     // Read after the probe roster: an account whose reading is set aside for
     // a due probe is scored without that reading's time.
-    let admissions = if params.fork_of.is_some() {
+    let admissions = if params.keeps_login() {
         Vec::new()
     } else {
         demand_with(
@@ -2272,7 +2291,7 @@ pub(super) fn serve_with_details(
     }
     let mut fences = load_fences(tx, provider)?;
     fences.retain(|fence| {
-        if params.fork_of.is_some() {
+        if params.keeps_login() {
             return true;
         }
         let due = origins.iter().find(|origin| {
@@ -2306,6 +2325,17 @@ pub(super) fn serve_with_details(
     let decision = loop {
         let mut decision =
             striatum_core::accounts::decide_with_context(&request, &state, now, &inputs);
+        if renewal {
+            // Nothing new is sent, so a renewal tests no block. Only one that
+            // comes after its work gave up its place in a limit on simultaneous
+            // runs needs a place again, and it never tries another account.
+            if let Outcome::Admit(admission) = &decision.outcome {
+                gate.check(
+                    tx, ctx, params, principal, &hash, provider, admission, &mut state,
+                );
+            }
+            break decision;
+        }
         let Outcome::Admit(admission) = &decision.outcome else {
             if let (Some(parent), Some(until), Outcome::Hold(hold)) =
                 (&inputs.fork_parent, fork_retry, &decision.outcome)
@@ -2591,7 +2621,7 @@ pub(super) fn serve_with_details(
     }
     // An account the class context left out because another selection holds
     // its probe reserved is a lost race as well.
-    if params.fork_of.is_none() && !matches!(decision.outcome, Outcome::Admit(_)) {
+    if !params.keeps_login() && !matches!(decision.outcome, Outcome::Admit(_)) {
         if let Some(classes) = &ctx.classes {
             for (account, until) in
                 classes.reserved_probe_accounts(provider, &normalize(&params.model), params)
