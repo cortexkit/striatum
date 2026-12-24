@@ -439,12 +439,24 @@ pub(super) fn prepare(
     let mut account_blocks = HashMap::new();
     if let Some(classes) = &priced.classes {
         let reported_walls = std::cell::OnceCell::new();
+        let used_up_keys = std::cell::OnceCell::new();
         for fact in &facts {
             if keyless_routes.contains(&fact_route_key(fact)) {
                 continue;
             }
             let admission = classes.admission(&fact.provider_id, &fact.model_id, priced_per_token);
-            if admission.is_ok() && classes.class(fact, priced_per_token).subscription {
+            // The allocator doesn't know a key's balances, so one without money
+            // left must not open the route.
+            let opens = || {
+                let class = classes.class(fact, priced_per_token);
+                class.subscription
+                    && classes.admits_beyond(
+                        fact,
+                        &class.rows,
+                        used_up_keys.get_or_init(|| classes.keys_with_used_up_balance()),
+                    )
+            };
+            if admission.is_ok() && opens() {
                 open_to_unmeasured_accounts(&mut snapshot, fact, now, |capacity| {
                     reported_walls
                         .get_or_init(|| {

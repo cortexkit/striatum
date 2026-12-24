@@ -616,6 +616,13 @@ pub enum PurchasedCredit {
     Withhold,
 }
 
+/// Whether a granted or subscription balance of the account is used up.
+pub fn balance_is_used_up(spend: &[SpendPool]) -> bool {
+    spend
+        .iter()
+        .any(|pool| pool.has_supported_funding() && pool.is_used_up())
+}
+
 /// Whether bought credit pays for the account's next request: it's all the
 /// account has, or a granted or subscription balance beside it is used up.
 pub fn next_request_spends_purchased_credit(spend: &[SpendPool], usage: Option<&Usage>) -> bool {
