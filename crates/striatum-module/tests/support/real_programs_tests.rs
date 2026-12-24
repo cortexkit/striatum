@@ -81,19 +81,24 @@ pub(super) async fn select_with_runner(
     }
 }
 
-/// What the service and its modules logged last. The service keeps the logs beside
-/// its connection file, and a failed test deletes that folder.
+/// What the service and its modules logged last. A failed test deletes the folder
+/// that holds these logs, and which place in it depends on the service's version.
 fn service_logs(connection_file: &Path) -> String {
-    let Ok(files) = std::fs::read_dir(connection_file.parent().unwrap().join("logs")) else {
-        return "(the service has no logs yet)".into();
-    };
+    let mut folders = vec![connection_file.ancestors().nth(2).unwrap().to_owned()];
     let mut text = String::new();
-    for path in files.flatten().map(|file| file.path()) {
-        let log = std::fs::read(&path).unwrap_or_default();
-        let log = String::from_utf8_lossy(&log);
-        let lines: Vec<_> = log.lines().collect();
-        let last = &lines[lines.len().saturating_sub(40)..];
-        text += &format!("--- {}\n{}\n", path.display(), last.join("\n"));
+    while let Some(folder) = folders.pop() {
+        for entry in std::fs::read_dir(folder).into_iter().flatten().flatten() {
+            let path = entry.path();
+            if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+                folders.push(path);
+            } else if path.extension().is_some_and(|extension| extension == "log") {
+                let log = std::fs::read(&path).unwrap_or_default();
+                let log = String::from_utf8_lossy(&log);
+                let lines: Vec<_> = log.lines().collect();
+                let last = &lines[lines.len().saturating_sub(60)..];
+                text += &format!("--- {}\n{}\n", path.display(), last.join("\n"));
+            }
+        }
     }
     text
 }
