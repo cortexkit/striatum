@@ -52,60 +52,64 @@ async fn a_pin_needs_tool_support_only_when_the_request_requires_tools() {
     }
 }
 
-/// A panel can't state that it needs tools, so a model whose catalog row says
-/// nothing about them keeps its seat.
+/// Panel seats read code with tools. A model that doesn't surely take them is
+/// left out before the ranking, so its seat goes to the next model.
 #[tokio::test]
-async fn a_panel_seats_a_model_without_known_tool_support() {
-    let harness = Harness::new("panel-tool-need");
-    let mut catalog = fixture::catalog();
-    let original = catalog.models[0].clone();
-    catalog.models = ["claude", "gpt", "gemini"]
-        .iter()
-        .enumerate()
-        .map(|(index, family)| {
-            let mut model = original.clone();
-            model.model = format!("panel-{index}");
-            model.family = Some((*family).into());
-            model.iq = 90;
-            model
-        })
-        .collect();
-    let routes: Vec<_> = catalog.models.iter().map(|m| m.route_key()).collect();
-    for runner in &mut catalog.runners {
-        runner.route_keys = routes.clone();
+async fn a_panel_is_full_without_the_models_that_may_not_take_tools() {
+    for unconfirmed in [None, Some(false)] {
+        let harness = Harness::new("panel-tool-need");
+        let mut catalog = fixture::catalog();
+        let original = catalog.models[0].clone();
+        // The best model is the one without tools.
+        catalog.models = [("claude", 95), ("gpt", 90), ("gemini", 85), ("qwen", 80)]
+            .iter()
+            .enumerate()
+            .map(|(index, (family, iq))| {
+                let mut model = original.clone();
+                model.model = format!("panel-{index}");
+                model.family = Some((*family).into());
+                model.iq = *iq;
+                model
+            })
+            .collect();
+        let routes: Vec<_> = catalog.models.iter().map(|m| m.route_key()).collect();
+        for runner in &mut catalog.runners {
+            runner.route_keys = routes.clone();
+        }
+        install_catalog(&harness, &catalog);
+        install_panel_families(&harness, &catalog);
+        let mut fact = harness
+            .store()
+            .get_facts()
+            .unwrap()
+            .into_iter()
+            .find(|fact| fact.model_id == "panel-0")
+            .unwrap();
+        fact.supports_tool_use = unconfirmed;
+        harness
+            .store()
+            .upsert_fact(&fact, FactSource::Override)
+            .unwrap();
+        harness.edit_config(|config| {
+            config["panels"]["audit"] = json!({"top_k":3,"by":"iq","extra":0,"floor":0});
+            config["consumers"][fixture::SUMMARY] = json!({"owner":"prefrontal"});
+        });
+        let route = harness.bind(reserved("prefrontal"), None).await;
+        let (ty, reply) = route
+            .call(
+                "route.select_panel",
+                &json!({"class":"audit", "consumer":fixture::SUMMARY}),
+            )
+            .await;
+        assert_eq!(ty, FrameType::Response, "{reply}");
+        let mut seated: Vec<&Value> = reply["result"]["seats"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|seat| &seat["answer"]["route"]["model"])
+            .collect();
+        seated.sort_by_key(|model| model.as_str());
+        assert_eq!(seated, ["panel-1", "panel-2", "panel-3"], "{reply}");
+        assert!(reply["result"].get("shortfall").is_none(), "{reply}");
     }
-    install_catalog(&harness, &catalog);
-    install_panel_families(&harness, &catalog);
-    let mut fact = harness
-        .store()
-        .get_facts()
-        .unwrap()
-        .into_iter()
-        .find(|fact| fact.model_id == "panel-1")
-        .unwrap();
-    fact.supports_tool_use = None;
-    harness
-        .store()
-        .upsert_fact(&fact, FactSource::Override)
-        .unwrap();
-    harness.edit_config(|config| {
-        config["panels"]["audit"] = json!({"top_k":3,"by":"iq","extra":0,"floor":0});
-        config["consumers"][fixture::SUMMARY] = json!({"owner":"prefrontal"});
-    });
-    let route = harness.bind(reserved("prefrontal"), None).await;
-    let (ty, reply) = route
-        .call(
-            "route.select_panel",
-            &json!({"class":"audit", "consumer":fixture::SUMMARY}),
-        )
-        .await;
-    assert_eq!(ty, FrameType::Response, "{reply}");
-    let mut seated: Vec<&Value> = reply["result"]["seats"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|seat| &seat["answer"]["route"]["model"])
-        .collect();
-    seated.sort_by_key(|model| model.as_str());
-    assert_eq!(seated, ["panel-0", "panel-1", "panel-2"], "{reply}");
 }

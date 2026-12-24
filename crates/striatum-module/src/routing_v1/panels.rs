@@ -1052,6 +1052,11 @@ fn field(
                 "capability",
                 "catalog modalities do not meet requirements.modalities",
             ))
+        } else if fact.supports_tool_use != Some(true) {
+            // Panel seats read code with tools, and a panel request has no field
+            // to say so. A model that may not take tools would win a seat and
+            // then fail its run, so it isn't ranked at all.
+            Some(("capability", "the catalog doesn't confirm tool support"))
         } else if standing_families.contains(&family(fact.family.as_deref())) {
             Some((
                 "family_duplicate",
