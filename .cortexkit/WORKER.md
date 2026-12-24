@@ -9,8 +9,8 @@ Run every command from the worktree root. Run one cargo command at a time, never
 - **Builds and tests run on remote Linux build servers,** through the `runon` parameter of your bash tool (it names the server and the CPUs and memory the job reserves). Use `runon: "linux,4c,10gb"` for `cargo check` and focused tests, and `runon: "linux,8c,12gb"` for the full gate, with a timeout of one hour or less. Jobs here use at most about 7.5 GB; asking for 16 GB or more, or for a longer time limit, waits much longer when the servers are busy. Add `--locked` to cargo commands.
 - **Focused tests:** filter by name, for example `cargo nextest run --locked -p striatum-module --bin ck-striatum -E 'test(/account_selection::/)'`. A filtered run that takes more than about 15 minutes means the filter is too broad.
 - **Full gate:** `scripts/rust-test-gate.sh`. It passed when it prints `gate summary: source checks and routing tests passed` and an `N tests run: N passed` line with no failures. Run it on your committed tree when your brief asks for it, and quote both lines in your report.
-- **Remote jobs can't change tracked files.** Run `cargo fmt --all` locally in your worktree, not in a remote job. Regenerate samples and goldens locally, or in a remote job that names each changed file in `return_paths`.
-- **Local compiles:** if you must compile locally (only to regenerate samples), set `CARGO_TARGET_DIR` to a unique directory under your user cache, never the checkout's `target/`. The checkout's `target/` directory links to an external drive, and each new test program built there raises a macOS permission prompt that stalls the build. Delete the temporary build directory when you are done.
+- **Never compile on this computer:** no `cargo check`, `clippy`, `test` or `build` without `runon`. A person works on it, and compilers slow it down until it can't be used. If the servers are full, wait or continue with other work.
+- **Remote jobs can't change tracked files.** Run `cargo fmt --all` locally in your worktree; it doesn't compile anything. Regenerate samples and goldens in a remote job that names each changed file in `return_paths`.
 
 ## Proving a change
 
