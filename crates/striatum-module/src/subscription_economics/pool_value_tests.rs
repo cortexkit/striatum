@@ -311,3 +311,69 @@ fn pool_value_report_preserves_latest_and_does_not_price_from_legacy_history() {
         OPERATOR_VALUE
     );
 }
+
+macro_rules! replaced_limit {
+    ($name:literal) => {
+        include_bytes!(concat!(
+            "../../fixtures/astrocyte-replaced-limit-v1/",
+            $name
+        ))
+    };
+}
+
+#[test]
+fn pool_value_survives_the_replacement_of_a_plans_only_limit() {
+    let report = |bytes| QuotaConsumer::decode_query_reply(bytes).unwrap();
+    let before = report(replaced_limit!("report-before.json"));
+    let after = report(replaced_limit!("report-after.json"));
+    let keys: Value = serde_json::from_slice(replaced_limit!("bus-keys.json")).unwrap();
+    let old_key = keys["deleted"].as_str().unwrap();
+    let new_key = keys["put"].as_str().unwrap();
+    let old_row = serde_json::to_vec(&before["latest"][0]).unwrap();
+    let new_row = replaced_limit!("kv-put.json");
+    assert_eq!(
+        after["latest"],
+        json!([serde_json::from_slice::<Value>(new_row).unwrap()])
+    );
+
+    // The account's reading has a total for the month and no week any more.
+    let state = || {
+        quota(
+            "kimi",
+            "kimi-code-plan-global",
+            Value::Null,
+            vec![json!({"id":"kimi-monthly","window":{"usedPercent":10.0,
+                "windowKind":"monthly","resetsAt":"1970-01-31T00:00:00Z"}})],
+        )
+    };
+    let value = |runtime: &Runtime| {
+        let price = price(runtime, "kimi-code-plan-global", "k3.2-flash", NOW);
+        (price.value_multiplier, price.value_source)
+    };
+    let kept = (
+        SUBSET_VALUE,
+        "astrocyte last eligible 1970-01-09".to_owned(),
+    );
+
+    let mut polled = runtime(state(), vec![]);
+    polled.poll_report(after, 0, false);
+    polled.rebuild(NOW);
+    assert_eq!(value(&polled), kept);
+
+    let delete = || BucketItem::Delete {
+        key: old_key.into(),
+        revision: 2,
+    };
+    for changes in [
+        [delete(), put(new_key, new_row)],
+        [put(new_key, new_row), delete()],
+    ] {
+        let mut watched = from_kv(runtime(state(), vec![]), [put(old_key, &old_row)]);
+        assert_eq!(value(&watched).0, SUBSET_VALUE);
+        for change in changes {
+            watched.bucket_batch(vec![change], NOW);
+        }
+        assert_eq!(watched.multipliers.rows().len(), 1);
+        assert_eq!(value(&watched), kept);
+    }
+}

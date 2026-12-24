@@ -957,3 +957,19 @@ SearXNG. It holds seven requests and their replies.
 | Imported path | SHA-256 |
 | --- | --- |
 | `fusiform-search-rows-1224/searxng-free-search.json` | `76654544e2e7e0f26f8e0fe79f09d8750499e36e3eb3ea5c1600c8f661ecfc80` |
+
+## Spending Tracker: a plan's limit is replaced by another one
+
+`astrocyte-replaced-limit-v1/` copies, byte for byte, the sample set
+`spend-multiplier-replaced-limit-v1` that the Spending Tracker's owner handed over on
+24 December 2026. It comes from the real report and a real NATS server; all figures
+and ids are invented. Every copy matched the set's own `SHA256SUMS`.
+
+| Imported path | SHA-256 |
+| --- | --- |
+| `astrocyte-replaced-limit-v1/README.md` | `8de6d3ef16db0175d9c6120a02934823cee60b65d85539462cce83b49272bb84` |
+| `astrocyte-replaced-limit-v1/SHA256SUMS` | `addfd68e9c405e82e5a7449228541adaffd4641eeb69fe16c8366dee4986f837` |
+| `astrocyte-replaced-limit-v1/bus-keys.json` | `3809ef615a1c65a37ba126e3d5e37d24a4aa4a70fb9e9234a73690aa6e205a6c` |
+| `astrocyte-replaced-limit-v1/kv-put.json` | `57129454fe4acc90a7542c186fc64303def52e8a2488f294c4ec55150e12fabd` |
+| `astrocyte-replaced-limit-v1/report-after.json` | `ef44c776d5e93832c309a3443813f6283ec641f679f63f217aed0b9bd701a876` |
+| `astrocyte-replaced-limit-v1/report-before.json` | `94273b02c7ea94a43ffb3c4de87eb230ece0ea82bdda95a06b41172f4d1e9d7f` |
