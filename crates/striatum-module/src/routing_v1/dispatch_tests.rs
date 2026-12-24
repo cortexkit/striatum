@@ -212,24 +212,6 @@ fn admission(admission_id: &str) -> Value {
 }
 
 #[tokio::test]
-async fn converted_disabled_account_selection_serves_after_one_conversion() {
-    let (harness, _) = configured().await;
-    let converted = crate::config_convert::convert_value(json!({
-        "account_selection": {"enabled": false}
-    }))
-    .unwrap();
-    // The converter writes the shipped account families into `accounts`, but
-    // never the retired flag.
-    assert!(converted["accounts"].get("enabled").is_none());
-    assert!(harness.operator_config().account_flags().enabled);
-    let runner = harness.bind(reserved(fixture::RUNNER_ONE), None).await;
-    let response = runner
-        .call("route.account_for", &admission("disabled"))
-        .await;
-    assert_eq!(response.0, FrameType::Response, "{}", response.1);
-}
-
-#[tokio::test]
 async fn named_model_cannot_bypass_operator_not_for() {
     let (harness, route) = configured().await;
     harness.edit_config(|config| {

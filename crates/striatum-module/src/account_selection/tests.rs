@@ -2,13 +2,13 @@
 
 use super::*;
 
-/// The model-specific quota pools the config converter writes.
+/// The model-specific quota pools in the standard test settings.
 fn shipped_model_pools() -> Vec<striatum_core::quota_extract::ModelPool> {
-    serde_json::from_value(crate::config_convert::defaults()["quota_model_pools"].clone())
-        .expect("converter quota model pools")
+    serde_json::from_value(crate::test_config::standard()["quota_model_pools"].take())
+        .expect("quota model pools")
 }
 
-/// Default account tuning with the converter's model-specific quota pools.
+/// Default account tuning with model-specific quota pools.
 fn default_account_policy() -> striatum_core::accounts::AllocatorPolicy {
     striatum_core::accounts::AllocatorPolicy {
         model_pools: shipped_model_pools(),

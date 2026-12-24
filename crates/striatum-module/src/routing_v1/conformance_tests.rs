@@ -188,12 +188,7 @@ impl Harness {
             ))),
             catalog_health: Arc::new(Mutex::new(CatalogReachHealth::new(600_000))),
             config_path: Mutex::new(dir.join("routing-0.jsonc")),
-            config: Mutex::new(with_recorded_defaults(
-                crate::config_convert::convert_value(json!({
-                    "model_routing": {}, "account_selection": {"enabled": true},
-                }))
-                .unwrap(),
-            )),
+            config: Mutex::new(with_recorded_defaults(crate::test_config::standard())),
             config_generation: AtomicU64::new(0),
             route_epochs: tokio::sync::Mutex::new(RouteEpochs::new()),
             next_channel: AtomicU16::new(100),

@@ -28,7 +28,6 @@ python3 -m unittest scripts/tests/test_subc_daemon_env.py
 python3 scripts/subc-daemon-env.py
 python3 -m unittest scripts/tests/test_write_transactions.py
 python3 scripts/write-transactions.py
-python3 -m unittest scripts/tests/test_convert_consumer_names.py
 python3 -m unittest scripts/tests/test_release_assets.py
 python3 -m unittest scripts/tests/test_release_paths.py
 

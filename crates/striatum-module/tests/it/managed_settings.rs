@@ -1074,3 +1074,45 @@ async fn settings_that_routing_cannot_use_are_named_everywhere_until_they_are_co
     assert_eq!(detail(&health), detail(&settled));
     rig.finish().await;
 }
+
+/// The service would start an exiting process again three times within a second
+/// or two and then leave routing off for ten minutes, so the same process has to
+/// wait.
+#[tokio::test]
+async fn a_start_waits_for_a_locked_store_and_for_a_routing_process_that_is_closing() {
+    let descriptor = |root: &Path| {
+        striatum_store::dev_descriptor("striatum", root.join("store.db").to_string_lossy())
+    };
+    type Hold = Box<dyn Fn(&Path) -> Box<dyn std::any::Any>>;
+    let cases: [(&str, Hold); 2] = [
+        (
+            "its database is locked or busy",
+            Box::new(|root| {
+                let conn = rusqlite::Connection::open(root.join("store.db")).unwrap();
+                conn.execute_batch(
+                    "PRAGMA locking_mode=EXCLUSIVE; BEGIN IMMEDIATE; PRAGMA user_version=0; COMMIT",
+                )
+                .unwrap();
+                Box::new(conn)
+            }),
+        ),
+        (
+            "another routing process still uses its database",
+            Box::new(move |root| {
+                Box::new(striatum_store::SqliteRouteStateStore::open(&descriptor(root)).unwrap())
+            }),
+        ),
+    ];
+    for (reason, hold) in cases {
+        let mut holder = None;
+        let mut rig = Rig::start_with(false, "{}", |root| holder = Some(hold(root))).await;
+        let health = wait_for_health(&mut rig, reason, |health| {
+            health["detail"].as_str().unwrap_or("").contains(reason)
+        })
+        .await;
+        assert_eq!(health["metrics"]["serving"], false, "{health}");
+        drop(holder);
+        wait_until_serving(&mut rig.peer, rig.ver).await;
+        rig.finish().await;
+    }
+}

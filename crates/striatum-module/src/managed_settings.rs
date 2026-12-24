@@ -268,7 +268,7 @@ pub(super) fn review_layers(
     // A project list cannot change global runner enrollment, but its own
     // entries must still be well formed.
     if project.is_some() {
-        crate::project_settings::validate_scoped_runner_lists(&tuple.effective, &tuple.sources)
+        crate::project_settings::validate_scoped_consumers(&tuple.effective, &tuple.sources)
             .map_err(|(path, reason)| refuse("value_invalid", vec![path], reason))?;
         return Ok(fields);
     }

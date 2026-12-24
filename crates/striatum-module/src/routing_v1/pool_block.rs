@@ -30,11 +30,12 @@ fn authorize(caller: &Caller) -> Result<(), Refusal> {
     }
 }
 
-fn unavailable<T>(_: T) -> Refusal {
-    super::provider_refusal(
-        "store_error",
-        "The pool check could not read routing state.",
-    )
+fn unavailable(error: impl std::fmt::Display) -> Refusal {
+    let mut refusal = super::store_refusal(error);
+    if refusal.code.as_str() == "store_error" {
+        refusal.message = "The pool check could not read routing state.".into();
+    }
+    refusal
 }
 
 pub(super) fn read(body: &[u8], caller: &Caller, deps: &Deps<'_>) -> Result<Value, Refusal> {

@@ -16,10 +16,7 @@ mod class_panel_policy {
             mut config: serde_json::Value,
             install: impl FnOnce(&SqliteRouteStateStore),
         ) -> Self {
-            if config.get("model_routing").is_none() {
-                config["model_routing"] = json!({});
-            }
-            config["model_routing"]["demand_exponent"] = json!(1.0);
+            config["demand_exponent"] = json!(1.0);
             let rig = Rig::new("class-panel-policy");
             let store: SharedStore = Arc::new(rig.open_store());
             install(&store);
@@ -109,9 +106,10 @@ mod class_panel_policy {
 
     #[tokio::test]
     async fn every_automatic_request_runs_audit_policy_and_ignores_classifier_hints() {
-        let rig = PanelRig::new(json!({"model_routing": {"exclude": {
-            "mason": ["openai/gpt-6-astra", "kimi-code-plan-global/k3"]
-        }}}));
+        let rig = PanelRig::new(json!({"models": {
+            "openai/gpt-6-astra": {"not_for": ["mason"]},
+            "kimi-code-plan-global/k3": {"not_for": ["mason"]}
+        }}));
         for selection in [None, Some("n_pick")] {
             for size in [1, 5, 99] {
                 let mut params = rig.params("AUDIT");
@@ -207,9 +205,9 @@ mod class_panel_policy {
 
     #[tokio::test]
     async fn explicit_seed_and_lab_round_seeds_drive_golden_draws() {
-        let rig = PanelRig::new(json!({"model_routing": {"panels": {"lab": {
+        let rig = PanelRig::new(json!({"panels": {"lab": {
             "top_k": 2, "by": "iq", "extra": 1, "extra_by": "random", "floor": 80
-        }}}}));
+        }}}));
         for (class, seed, extra) in [
             ("AUDIT", "explicit-seed", "anthropic/b"),
             ("lab", "lab-consult#1", "anthropic/a"),
@@ -284,9 +282,10 @@ mod class_panel_policy {
 
     #[tokio::test]
     async fn class_exclusions_follow_lab_or_athena_and_never_mason() {
-        let rig = PanelRig::new(json!({"model_routing": {"exclude": {
-            "prefrontal.athena": ["openai/gpt-6-astra"], "prefrontal.lab": ["kimi-code-plan-global/k3"]
-        }}}));
+        let rig = PanelRig::new(json!({"models": {
+            "openai/gpt-6-astra": {"not_for": ["prefrontal.athena"]},
+            "kimi-code-plan-global/k3": {"not_for": ["prefrontal.lab"]}
+        }}));
         for class in [
             "AUDIT",
             "DESIGN_REVIEW",
@@ -328,10 +327,10 @@ mod class_panel_policy {
     }
 
     #[tokio::test]
-    async fn migrated_provider_exclude_cannot_be_lifted_by_group_or_caller_negations() {
-        let rig = PanelRig::new(json!({"model_routing": {"exclude": {
-            "all": ["anthropic"], "athena": ["-anthropic"], "lab": ["-anthropic"]
-        }}}));
+    async fn a_pin_only_provider_cannot_be_lifted_by_caller_negations() {
+        let rig = PanelRig::new(json!({"providers": {
+            "anthropic": {"pin_only": true, "not_for": []}
+        }}));
         for class in ["AUDIT", "lab"] {
             let mut params = rig.params(class);
             params["excludeRouteKeys"] = json!(["-anthropic"]);
@@ -370,10 +369,11 @@ mod class_panel_policy {
     }
 
     #[tokio::test]
-    async fn last_match_within_a_group_still_allows_a_route_exception() {
-        let rig = PanelRig::new(json!({"model_routing": {"exclude": {
-            "prefrontal.athena": ["anthropic", "-anthropic/b"]
-        }}}));
+    async fn a_model_entry_still_allows_an_exception_from_its_provider() {
+        let rig = PanelRig::new(json!({
+            "providers": {"anthropic": {"not_for": ["prefrontal.athena"]}},
+            "models": {"anthropic/b": {"not_for": []}}
+        }));
         let mut params = rig.params("AUDIT");
         params["availableModels"] = json!(["anthropic/a", "anthropic/b"]);
         let reply = rig.select(params).await;
@@ -382,9 +382,7 @@ mod class_panel_policy {
 
     #[tokio::test]
     async fn live_policy_and_synthesizer_pin_edits_change_the_next_selection_after_debounce() {
-        let rig = PanelRig::new(json!({"model_routing": {
-            "panels": {"audit": {"top_k": 1, "by": "iq"}}
-        }, "consumers":{"prefrontal.athena.synthesizer":{"pin":{"model":"synth/old","variant":"high"}}}}));
+        let rig = PanelRig::new(json!({"panels": {"audit": {"top_k": 1, "by": "iq"}}, "consumers":{"prefrontal.athena.synthesizer":{"pin":{"model":"synth/old","variant":"high"}}}}));
         let params = rig.params("AUDIT");
         let before = rig.select(params.clone()).await;
         assert_eq!(routes(&before).len(), 1);
@@ -394,9 +392,7 @@ mod class_panel_policy {
         );
         assert_eq!(before["result"]["policy"]["floor"], serde_json::Value::Null);
         rig.edit(
-            json!({"model_routing": {
-                "panels": {"audit": {"top_k": 2, "by": "eq"}}
-            }, "consumers":{"prefrontal.athena.synthesizer":{"pin":{"model":"synth/new"}}}}),
+            json!({"panels": {"audit": {"top_k": 2, "by": "eq"}}, "consumers":{"prefrontal.athena.synthesizer":{"pin":{"model":"synth/new"}}}}),
             2_000_000_001,
         );
         let pending = rig.select(params.clone()).await;
@@ -424,7 +420,7 @@ mod class_panel_policy {
             serde_json::from_str(recorded.explanation_json.as_ref().unwrap()).unwrap();
         assert_eq!(stored["policy"], before["result"]["policy"]);
         rig.edit(
-            json!({"model_routing": {"panels": {"audit": {"top_k": 0, "by": "iq"}}}}),
+            json!({"panels": {"audit": {"top_k": 0, "by": "iq"}}}),
             2_000_000_002,
         );
         crate::config_overrides::settle_live_config(&rig.path);

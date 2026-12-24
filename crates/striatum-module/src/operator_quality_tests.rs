@@ -190,12 +190,12 @@ fn quality_precedence_for_mapping(catalog_provider: &str, mapped_provider: &str)
     apply_mapped_catalog(&store, &snapshot, Some(&credentials), None).unwrap();
     assert_eq!(store.operator_quality().unwrap()[&mapped_route], snapshot.grades[&catalog_route]);
     let config_path = rig.dir.join("routing.jsonc");
-    crate::test_config::write(&config_path, &json!({"model_routing": {
+    crate::test_config::write(&config_path, &json!({
         "models": {
             (catalog_route.clone()): {"elo": 900, "eq": 950},
             (mapped_route.clone()): {"elo": 1400}
         }
-    }}).to_string()).unwrap();
+    }).to_string()).unwrap();
     let config = crate::config_overrides::settle_live_config(&config_path);
     let mut facts = store.get_facts().unwrap();
     let targets = credentials.lock().unwrap().catalog_targets(&facts);

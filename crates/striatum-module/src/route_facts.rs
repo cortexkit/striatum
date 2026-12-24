@@ -404,10 +404,12 @@ pub(crate) fn retry_delay(delivery_count: u64) -> Duration {
     Duration::from_secs((1u64 << delivery_count.saturating_sub(1).min(5)).min(30))
 }
 
-fn transient(code: &str) -> bool {
+/// Whether the same fact can be applied later, so the bus must deliver it again.
+pub(crate) fn transient(code: &str) -> bool {
     matches!(
         code,
         "internal_error"
+            | "routing_not_ready"
             | "store_error"
             | "store_unavailable"
             | "account_selection_unavailable"

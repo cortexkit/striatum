@@ -146,15 +146,14 @@ async fn invalid_startup(document: &str, token: &str) {
     assert!(!message.contains("missing-connection-file"), "{message}");
 }
 
-// The in-process `refusal_case!` contract tests and old-shape tests in
-// `config_overrides` check every refusal message, including the converter
-// remedy, on first load and on reload. This spawn verifies that file mode
+// The in-process `refusal_case!` contract tests and old-key tests in
+// `config_overrides` check every refusal message, on first load and on reload. This spawn verifies that file mode
 // refuses to serve after an invalid startup document.
 #[tokio::test]
-async fn old_explicit_only_providers_refuses_startup_with_converter() {
+async fn an_old_key_refuses_startup_by_name() {
     invalid_startup(
         r#"{"model_routing":{"explicit_only_providers":["anthropic-platform"]}}"#,
-        "ck-striatum config-convert",
+        "unknown field `model_routing`",
     )
     .await;
 }
@@ -323,12 +322,7 @@ fn empty_xdg_config_home_falls_back_to_home() {
 
 #[tokio::test]
 async fn removed_model_naming_refuses_startup_and_check_config() {
-    for document in [
-        r#"{"model_naming":{}}"#,
-        r#"{"model_naming":null}"#,
-        r#"{"model_routing":{"model_naming":{}}}"#,
-        r#"{"model_routing":{"model_naming":null}}"#,
-    ] {
+    for document in [r#"{"model_naming":{}}"#, r#"{"model_naming":null}"#] {
         let home = Home::new();
         let primary = home.config_dir(true).join("striatum.jsonc");
         std::fs::write(&primary, document).unwrap();
@@ -337,11 +331,7 @@ async fn removed_model_naming_refuses_startup_and_check_config() {
             home.run_with_args(true, &["--check-config"]),
         ] {
             let message = stderr(output);
-            assert!(
-                message.contains("config_key_removed: model_naming"),
-                "{message}"
-            );
-            assert!(message.contains("removed"), "{message}");
+            assert!(message.contains("model_naming"), "{message}");
             assert!(message.contains("striatum.jsonc"), "{message}");
             assert!(!message.contains("missing-connection-file"), "{message}");
         }

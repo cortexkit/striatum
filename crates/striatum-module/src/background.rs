@@ -162,38 +162,56 @@ pub(super) struct BackgroundState {
     pub(super) operator_config_path: PathBuf,
 }
 
+/// What the loops start from: the quota identities, the full credential listing
+/// and how far the model catalog was read.
+pub(super) struct Restored {
+    accounts: account_quota::AccountQuotaState,
+    credentials: BrocaCredentials,
+}
+
+/// Read it before requests run. Store reads belong on the blocking pool, not
+/// Tokio workers.
+pub(super) async fn restore(store: &SharedStore) -> Result<Restored, ModuleError> {
+    let store = Arc::clone(store);
+    crate::shutdown::spawn_blocking(move || {
+        let accounts = account_quota::restore_account_state(store.as_ref());
+        let mut credentials = BrocaCredentials::default();
+        account_quota::restore_credential_listing(store.as_ref(), &mut credentials);
+        credentials.restore_catalog_cursor(store.as_ref())?;
+        Ok::<_, striatum_core::RouteStateStoreError>(Restored {
+            accounts,
+            credentials,
+        })
+    })
+    .await
+    .map_err(|error| ModuleError::Message(format!("restore routing startup state: {error}")))?
+    .map_err(|error| ModuleError::Message(format!("restore Fusiform catalog cursor: {error}")))
+}
+
 pub(super) async fn start(
     config: &ModuleConfig,
     store: &SharedStore,
+    restored: Restored,
     quota_cache: &SharedQuotaCache,
     catalog_health: &SharedCatalogHealth,
     wake: crate::preferences_changed::Wake,
     publisher: crate::preferences_changed::Publisher,
     bus_slot: crate::preferences_changed::BusSlot,
 ) -> Result<BackgroundState, ModuleError> {
-    // Restore quota identities, the full credential listing and catalog readiness
-    // before requests run. Store reads belong on the blocking pool, not Tokio workers.
-    let restore_store = Arc::clone(store);
-    let (mut restored, mut credentials) = crate::shutdown::spawn_blocking(move || {
-        let state = account_quota::restore_account_state(restore_store.as_ref());
-        let mut credentials = BrocaCredentials::default();
-        account_quota::restore_credential_listing(restore_store.as_ref(), &mut credentials);
-        credentials.restore_catalog_cursor(restore_store.as_ref())?;
-        Ok::<_, striatum_core::RouteStateStoreError>((state, credentials))
-    })
-    .await
-    .map_err(|error| ModuleError::Message(format!("restore routing startup state: {error}")))?
-    .map_err(|error| ModuleError::Message(format!("restore Fusiform catalog cursor: {error}")))?;
+    let Restored {
+        mut accounts,
+        mut credentials,
+    } = restored;
     credentials.connection_file_path = Some(config.connection_file_path.clone());
     credentials.awaiting_runners = true;
     let broca_credentials = Arc::new(Mutex::new(credentials));
-    // The cache learns whether Usage Limits is there. The readings restored here
-    // must know it too: without it nothing refreshes them again.
-    restored.source = quota_cache
+    // The cache learns whether Usage Limits is there. The readings restored
+    // before must know it too: without it nothing refreshes them again.
+    accounts.source = quota_cache
         .lock()
         .map(|cache| Arc::clone(&cache.source))
         .map_err(|_| ModuleError::Message("quota cache poisoned".into()))?;
-    let account_state = Arc::new(Mutex::new(restored));
+    let account_state = Arc::new(Mutex::new(accounts));
     // Old audit, usage and account-selection rows are deleted in small batches
     // on their own timer. Each retention pass re-reads how long every table keeps its
     // rows from the routing file's `retention` block.
@@ -390,6 +408,8 @@ async fn account_tick_loop(store: SharedStore, period: std::time::Duration) {
             // pool instead.
             let store = Arc::clone(&store);
             let outcome = crate::stage_timing::spawn_job_blocking(move || {
+                // If it fails again, the store has noted that.
+                let _ = store.retry_failed_write();
                 crate::account_writer::tick(&store, crate::now_ms() as i64)
             })
             .await;

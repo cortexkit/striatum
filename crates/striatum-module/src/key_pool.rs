@@ -54,6 +54,15 @@ pub struct PoolRefusal {
 }
 
 fn refusal(code: &str, message: String) -> PoolRefusal {
+    if code == "store_error" {
+        if let Some(body) = crate::storage_answers::body(&message) {
+            return PoolRefusal {
+                code: body.code,
+                message: body.message,
+                detail: body.detail,
+            };
+        }
+    }
     PoolRefusal {
         code: code.into(),
         message,

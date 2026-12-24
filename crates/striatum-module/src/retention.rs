@@ -1313,13 +1313,13 @@ mod tests {
             .join(format!("striatum-retention-config-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("striatum.jsonc");
-        // `model_routing.demand_exponent` has the wrong type, which fails the
+        // `demand_exponent` has the wrong type, which fails the
         // typed routing config; the retention block is still read.
         crate::test_config::write(
             &path,
             r#"{
                 // comment
-                "model_routing": { "demand_exponent": "steep" },
+                "demand_exponent": "steep",
                 "retention": { "account_selection_days": 12 }
             }"#,
         )

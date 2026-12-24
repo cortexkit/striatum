@@ -224,9 +224,6 @@ fn catalog_lineage_replaces_stale_rules_on_variants_and_clears_on_absence() {
 
 #[test]
 fn routing_has_no_config_glob_family_readers() {
-    let defaults: Value =
-        serde_json::from_str(include_str!("../data/config_convert_defaults.json")).unwrap();
-    assert!(defaults.get("model_families").is_none());
     let schema: Value =
         serde_json::from_str(&crate::config_overrides::routing_config_schema()).unwrap();
     assert!(schema["properties"].get("model_families").is_none());
@@ -234,7 +231,6 @@ fn routing_has_no_config_glob_family_readers() {
     // mappings under accounts remain independent of catalog lineage.
     for source in [
         include_str!("config_overrides.rs"),
-        include_str!("config_convert.rs"),
         include_str!("fusiform_catalog.rs"),
     ] {
         for reader in [

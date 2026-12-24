@@ -89,12 +89,11 @@ async fn subsets_never_widen_operator_consumer_or_request_policy() {
     );
     for policy in ["operator", "consumer", "request"] {
         harness.edit_config(|config| {
-            config["model_routing"]["exclude"] = json!({"all":[]});
-            if policy == "operator" {
-                config["model_routing"]["exclude"] = json!({"all":[A]});
-            } else if policy == "consumer" {
-                config["model_routing"]["exclude"][fixture::SUMMARY] = json!([A]);
-            }
+            config["models"][A] = match policy {
+                "operator" => json!({"pin_only":true}),
+                "consumer" => json!({"not_for":[fixture::SUMMARY]}),
+                _ => json!({}),
+            };
         });
         let mut extra = json!({"eligible_routes":[route_ref(A)]});
         if policy == "request" {

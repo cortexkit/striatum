@@ -47,11 +47,24 @@ pub trait AccountStateBridge: Send + Sync {
 /// still running at the end of its wait.
 pub const ACCOUNT_STATE_LOAD_PENDING: &str = "account state not loaded within";
 
+/// What the running batch did to the state so far.
+#[derive(Default)]
+enum Batch {
+    /// Its transaction isn't open, so no command has run.
+    #[default]
+    NotBegun,
+    /// Its commands may have changed the state. This is the state before them.
+    Begun(Option<Box<dyn AccountWorkingState>>),
+}
+
 pub(crate) struct WriterAccountState {
     bridge: std::sync::Arc<std::sync::OnceLock<std::sync::Arc<dyn AccountStateBridge>>>,
     pub(crate) working: Option<Box<dyn AccountWorkingState>>,
     data_version: Option<i64>,
     generation: u64,
+    batch: Batch,
+    /// `working` was loaded inside a batch's transaction and not published yet.
+    unpublished: bool,
     /// Set by the update hook when a block table changed outside an account
     /// command, which no captured row reports.
     block_reload: std::sync::Arc<std::sync::atomic::AtomicBool>,
@@ -70,6 +83,8 @@ impl WriterAccountState {
             working: None,
             data_version: None,
             generation: 0,
+            batch: Batch::NotBegun,
+            unpublished: false,
             block_reload,
             loads,
         }
@@ -172,6 +187,7 @@ impl WriterAccountState {
             Ok(state) => {
                 self.working = Some(state);
                 self.data_version = Some(version);
+                self.unpublished = true;
                 Ok(())
             }
             Err(error) => {
@@ -181,7 +197,31 @@ impl WriterAccountState {
         }
     }
 
+    /// The batch's transaction is open, and its commands run next.
+    pub(crate) fn begin_batch(&mut self) {
+        self.batch = Batch::Begun(self.working.as_ref().map(|state| state.fork()));
+    }
+
+    /// The batch failed. `rolled_back` means that SQLite reported the rollback
+    /// of its transaction. Then the stored rows are the ones from before the
+    /// batch, and so is the state. Loading it again would take seconds on a
+    /// large store, for every batch while the disk is full.
+    pub(crate) fn batch_failed(&mut self, rolled_back: bool) {
+        match std::mem::take(&mut self.batch) {
+            Batch::NotBegun => {}
+            Batch::Begun(before) if rolled_back => {
+                self.working = before;
+                if self.unpublished {
+                    self.publish();
+                }
+            }
+            Batch::Begun(_) => self.invalidate(),
+        }
+    }
+
     pub(crate) fn publish(&mut self) {
+        self.batch = Batch::NotBegun;
+        self.unpublished = false;
         if let (Some(bridge), Some(state)) = (self.bridge.get(), self.working.as_deref()) {
             self.generation += 1;
             bridge.publish(state, self.generation);
@@ -189,9 +229,10 @@ impl WriterAccountState {
     }
 
     pub(crate) fn invalidate(&mut self) {
-        // A failed COMMIT may have an ambiguous outcome. Keep the old published
+        // Nothing proves which rows are stored now. Keep the old published
         // snapshot, but reload durable rows before computing another command.
         self.working = None;
+        self.batch = Batch::NotBegun;
     }
 }
 

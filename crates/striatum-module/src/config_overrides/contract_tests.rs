@@ -36,7 +36,7 @@ impl Drop for Rig {
     }
 }
 
-const GOOD: &str = r#"{"model_routing":{"exclude":{"all":["anthropic"]},"panels":{"audit":{"top_k":1,"by":"iq"}},"pins":{"synthesizer":{"model":"openai/gpt-6","variant":"high"}}}}"#;
+const GOOD: &str = r#"{"providers":{"anthropic":{"pin_only":true}},"consumers":{"synthesizer":{"pin":{"model":"openai/gpt-6","variant":"high"}}},"panels":{"audit":{"top_k":1,"by":"iq"}}}"#;
 
 fn first_load_refuses(document: &str, message: &str) {
     let mut rig = Rig::new();
@@ -91,7 +91,7 @@ fn reload_refuses(document: &str, message: &str) {
         2,
         "a second edit must produce a second refusal report"
     );
-    rig.write(r#"{"model_routing":{"exclude":{"all":["xai"]}}}"#);
+    rig.write(r#"{"providers":{"xai":{"pin_only":true}}}"#);
     let repaired = settle_live_config(&rig.path);
     assert_eq!(repaired.operator_policy().exclude, ["xai"]);
     assert!(
@@ -120,22 +120,18 @@ macro_rules! refusal_case {
 
 refusal_case!(
     floor_null,
-    r#"{"model_routing":{"panels":{"audit":{"top_k":1,"by":"iq","floor":null}}}}"#,
+    r#"{"panels":{"audit":{"top_k":1,"by":"iq","floor":null}}}"#,
     "invalid type"
 );
-refusal_case!(
-    policy_null,
-    r#"{"model_routing":{"panels":{"audit":null}}}"#,
-    "invalid type"
-);
+refusal_case!(policy_null, r#"{"panels":{"audit":null}}"#, "invalid type");
 refusal_case!(
     pin_null,
-    r#"{"model_routing":{"pins":{"synthesizer":null}}}"#,
+    r#"{"consumers":{"synthesizer":{"pin":null}}}"#,
     "invalid type"
 );
 refusal_case!(
     variant_null,
-    r#"{"model_routing":{"pins":{"synthesizer":{"model":"p/m","variant":null}}}}"#,
+    r#"{"consumers":{"synthesizer":{"pin":{"model":"p/m","variant":null}}}}"#,
     "invalid type"
 );
 
@@ -172,23 +168,48 @@ refusal_case!(
 );
 refusal_case!(
     removed_explicit_only_providers,
-    r#"{"model_routing":{"explicit_only_providers":["anthropic-platform"],"exclude":{"all":["xai"]}}}"#,
+    r#"{"providers":{"xai":{"pin_only":true}},"explicit_only_providers":["anthropic-platform"]}"#,
     "unknown field `explicit_only_providers`"
 );
 refusal_case!(
     removed_explicit_only_providers_empty,
-    r#"{"model_routing":{"explicit_only_providers":[]}}"#,
+    r#"{"explicit_only_providers":[]}"#,
     "unknown field `explicit_only_providers`"
 );
 refusal_case!(
     removed_account_selection_shadow,
-    r#"{"account_selection":{"enabled":true,"shadow":false}}"#,
+    r#"{"accounts":{"shadow":false}}"#,
     "unknown field `shadow`"
 );
 refusal_case!(
     removed_account_selection_shadow_null,
-    r#"{"account_selection":{"shadow":null}}"#,
-    "unknown field `shadow`"
+    r#"{"accounts":{"shadow":null}}"#,
+    "/accounts/shadow"
+);
+refusal_case!(
+    removed_routing_section,
+    r#"{"model_routing":{"demand_exponent":0.5}}"#,
+    "unknown field `model_routing`"
+);
+refusal_case!(
+    removed_account_section,
+    r#"{"account_selection":{"enabled":true}}"#,
+    "unknown field `account_selection`"
+);
+refusal_case!(
+    removed_root_pins,
+    r#"{"pins":{"spec_designer":{"model":"p/m"}}}"#,
+    "unknown field `pins`"
+);
+refusal_case!(
+    removed_root_variants,
+    r#"{"variants":{"openai/gpt-6":"high"}}"#,
+    "unknown field `variants`"
+);
+refusal_case!(
+    removed_consumer_variants,
+    r#"{"consumers":{"prefrontal.athena":{"variants":{}}}}"#,
+    "unknown field `variants`"
 );
 refusal_case!(
     unknown_root,
@@ -197,7 +218,7 @@ refusal_case!(
 );
 refusal_case!(
     unknown_routing_key,
-    r#"{"model_routing":{"surprise":true}}"#,
+    r#"{"surprise":true}"#,
     "unknown field `surprise`"
 );
 refusal_case!(
@@ -217,102 +238,102 @@ refusal_case!(
 );
 refusal_case!(
     unknown_account_key,
-    r#"{"account_selection":{"surprise":true}}"#,
+    r#"{"accounts":{"surprise":true}}"#,
     "unknown field `surprise`"
 );
 refusal_case!(
     unknown_model_key,
-    r#"{"model_routing":{"models":{"p/m":{"surprise":1}}}}"#,
+    r#"{"models":{"p/m":{"surprise":1}}}"#,
     "unknown field `surprise`"
 );
 refusal_case!(
     unknown_overqualification_key,
-    r#"{"model_routing":{"overqualification":{"surprise":1}}}"#,
+    r#"{"overqualification":{"surprise":1}}"#,
     "unknown field `surprise`"
 );
 refusal_case!(
     unknown_class,
-    r#"{"model_routing":{"panels":{"surprise":{"top_k":1,"by":"iq"}}}}"#,
+    r#"{"panels":{"surprise":{"top_k":1,"by":"iq"}}}"#,
     "unknown field `surprise`"
 );
 refusal_case!(
     unknown_policy_key,
-    r#"{"model_routing":{"panels":{"audit":{"top_k":1,"by":"iq","surprise":1}}}}"#,
+    r#"{"panels":{"audit":{"top_k":1,"by":"iq","surprise":1}}}"#,
     "unknown field `surprise`"
 );
 refusal_case!(
     top_k_required,
-    r#"{"model_routing":{"panels":{"audit":{"by":"iq"}}}}"#,
+    r#"{"panels":{"audit":{"by":"iq"}}}"#,
     "missing field `top_k`"
 );
 refusal_case!(
     top_k_zero,
-    r#"{"model_routing":{"panels":{"audit":{"top_k":0,"by":"iq"}}}}"#,
+    r#"{"panels":{"audit":{"top_k":0,"by":"iq"}}}"#,
     "top_k"
 );
 refusal_case!(
     top_k_negative,
-    r#"{"model_routing":{"panels":{"audit":{"top_k":-1,"by":"iq"}}}}"#,
+    r#"{"panels":{"audit":{"top_k":-1,"by":"iq"}}}"#,
     "invalid value"
 );
 refusal_case!(
     top_k_fraction,
-    r#"{"model_routing":{"panels":{"audit":{"top_k":1.5,"by":"iq"}}}}"#,
+    r#"{"panels":{"audit":{"top_k":1.5,"by":"iq"}}}"#,
     "invalid type"
 );
 refusal_case!(
     by_required,
-    r#"{"model_routing":{"panels":{"audit":{"top_k":1}}}}"#,
+    r#"{"panels":{"audit":{"top_k":1}}}"#,
     "missing field `by`"
 );
 refusal_case!(
     by_enum,
-    r#"{"model_routing":{"panels":{"audit":{"top_k":1,"by":"random"}}}}"#,
+    r#"{"panels":{"audit":{"top_k":1,"by":"random"}}}"#,
     "unknown variant"
 );
 refusal_case!(
     extra_negative,
-    r#"{"model_routing":{"panels":{"audit":{"top_k":1,"by":"iq","extra":-1}}}}"#,
+    r#"{"panels":{"audit":{"top_k":1,"by":"iq","extra":-1}}}"#,
     "invalid value"
 );
 refusal_case!(
     extra_fraction,
-    r#"{"model_routing":{"panels":{"audit":{"top_k":1,"by":"iq","extra":0.5}}}}"#,
+    r#"{"panels":{"audit":{"top_k":1,"by":"iq","extra":0.5}}}"#,
     "invalid type"
 );
 refusal_case!(
     extra_by_required,
-    r#"{"model_routing":{"panels":{"audit":{"top_k":1,"by":"iq","extra":1}}}}"#,
+    r#"{"panels":{"audit":{"top_k":1,"by":"iq","extra":1}}}"#,
     "extra_by is required"
 );
 refusal_case!(
     extra_by_null,
-    r#"{"model_routing":{"panels":{"audit":{"top_k":1,"by":"iq","extra":1,"extra_by":null}}}}"#,
+    r#"{"panels":{"audit":{"top_k":1,"by":"iq","extra":1,"extra_by":null}}}"#,
     "invalid routing config"
 );
 refusal_case!(
     extra_by_enum,
-    r#"{"model_routing":{"panels":{"audit":{"top_k":1,"by":"iq","extra_by":"shuffle"}}}}"#,
+    r#"{"panels":{"audit":{"top_k":1,"by":"iq","extra_by":"shuffle"}}}"#,
     "unknown variant"
 );
 refusal_case!(
     width_cap,
-    r#"{"model_routing":{"panels":{"audit":{"top_k":7,"by":"iq","extra":2,"extra_by":"random"}}}}"#,
+    r#"{"panels":{"audit":{"top_k":7,"by":"iq","extra":2,"extra_by":"random"}}}"#,
     "top_k + extra"
 );
 refusal_case!(
     floor_negative,
-    r#"{"model_routing":{"panels":{"audit":{"top_k":1,"by":"iq","floor":-1}}}}"#,
+    r#"{"panels":{"audit":{"top_k":1,"by":"iq","floor":-1}}}"#,
     "invalid value"
 );
 refusal_case!(
     floor_over_100,
-    r#"{"model_routing":{"panels":{"audit":{"top_k":1,"by":"iq","floor":101}}}}"#,
+    r#"{"panels":{"audit":{"top_k":1,"by":"iq","floor":101}}}"#,
     "floor must be"
 );
 refusal_case!(
     floor_fraction,
-    r#"{"model_routing":{"panels":{"audit":{"top_k":1,"by":"iq","floor":80.5}}}}"#,
+    r#"{"panels":{"audit":{"top_k":1,"by":"iq","floor":80.5}}}"#,
     "invalid type"
 );
 refusal_case!(
@@ -322,32 +343,32 @@ refusal_case!(
 );
 refusal_case!(
     synthesizer_unknown_key,
-    r#"{"model_routing":{"pins":{"synthesizer":{"model":"p/m","temperature":1}}}}"#,
+    r#"{"consumers":{"synthesizer":{"pin":{"model":"p/m","temperature":1}}}}"#,
     "unknown field `temperature`"
 );
 refusal_case!(
     synthesizer_model_required,
-    r#"{"model_routing":{"pins":{"synthesizer":{"variant":"high"}}}}"#,
+    r#"{"consumers":{"synthesizer":{"pin":{"variant":"high"}}}}"#,
     "missing field `model`"
 );
 refusal_case!(
     synthesizer_model_shape,
-    r#"{"model_routing":{"pins":{"synthesizer":{"model":"bare"}}}}"#,
+    r#"{"consumers":{"synthesizer":{"pin":{"model":"bare"}}}}"#,
     "must be provider/model"
 );
 refusal_case!(
     synthesizer_variant_type,
-    r#"{"model_routing":{"pins":{"synthesizer":{"model":"p/m","variant":1}}}}"#,
+    r#"{"consumers":{"synthesizer":{"pin":{"model":"p/m","variant":1}}}}"#,
     "invalid type"
 );
 refusal_case!(
     synthesizer_variant_empty,
-    r#"{"model_routing":{"pins":{"synthesizer":{"model":"p/m","variant":" "}}}}"#,
+    r#"{"consumers":{"synthesizer":{"pin":{"model":"p/m","variant":" "}}}}"#,
     "variant must be non-empty"
 );
 refusal_case!(
     planner_model_required,
-    r#"{"model_routing":{"pins":{"lab_planner":{}}}}"#,
+    r#"{"consumers":{"lab_planner":{"pin":{}}}}"#,
     "missing field `model`"
 );
 refusal_case!(
@@ -358,37 +379,37 @@ refusal_case!(
 // The designer pin is checked exactly as the synthesizer pin is.
 refusal_case!(
     spec_designer_null,
-    r#"{"model_routing":{"pins":{"spec_designer":null}}}"#,
+    r#"{"consumers":{"spec_designer":{"pin":null}}}"#,
     "invalid type"
 );
 refusal_case!(
     spec_designer_variant_null,
-    r#"{"model_routing":{"pins":{"spec_designer":{"model":"p/m","variant":null}}}}"#,
+    r#"{"consumers":{"spec_designer":{"pin":{"model":"p/m","variant":null}}}}"#,
     "invalid type"
 );
 refusal_case!(
     spec_designer_unknown_key,
-    r#"{"model_routing":{"pins":{"spec_designer":{"model":"p/m","temperature":1}}}}"#,
+    r#"{"consumers":{"spec_designer":{"pin":{"model":"p/m","temperature":1}}}}"#,
     "unknown field `temperature`"
 );
 refusal_case!(
     spec_designer_model_required,
-    r#"{"model_routing":{"pins":{"spec_designer":{"variant":"high"}}}}"#,
+    r#"{"consumers":{"spec_designer":{"pin":{"variant":"high"}}}}"#,
     "missing field `model`"
 );
 refusal_case!(
     spec_designer_model_shape,
-    r#"{"model_routing":{"pins":{"spec_designer":{"model":"bare"}}}}"#,
+    r#"{"consumers":{"spec_designer":{"pin":{"model":"bare"}}}}"#,
     "consumers.spec_designer.pin.model must be provider/model"
 );
 refusal_case!(
     spec_designer_variant_type,
-    r#"{"model_routing":{"pins":{"spec_designer":{"model":"p/m","variant":1}}}}"#,
+    r#"{"consumers":{"spec_designer":{"pin":{"model":"p/m","variant":1}}}}"#,
     "invalid type"
 );
 refusal_case!(
     spec_designer_variant_empty,
-    r#"{"model_routing":{"pins":{"spec_designer":{"model":"p/m","variant":" "}}}}"#,
+    r#"{"consumers":{"spec_designer":{"pin":{"model":"p/m","variant":" "}}}}"#,
     "consumers.spec_designer.pin.variant must be non-empty"
 );
 refusal_case!(
@@ -400,12 +421,12 @@ refusal_case!(
 // invalid multiplier or reserve never reaches a selection's pricing snapshot.
 refusal_case!(
     speed_multiplier_above_two,
-    r#"{"model_routing":{"models":{"openai/gpt-6":{"speed_multiplier":2.5}}}}"#,
+    r#"{"models":{"openai/gpt-6":{"speed_multiplier":2.5}}}"#,
     "invalid cost/speed override for openai/gpt-6"
 );
 refusal_case!(
     speed_multiplier_zero,
-    r#"{"model_routing":{"models":{"openai/gpt-6":{"speed_multiplier":0}}}}"#,
+    r#"{"models":{"openai/gpt-6":{"speed_multiplier":0}}}"#,
     "invalid cost/speed override for openai/gpt-6"
 );
 #[test]
@@ -425,88 +446,15 @@ fn route_subscription_multiplier_zero_loads_with_a_named_warning() {
 }
 refusal_case!(
     provider_subscription_multiplier_negative,
-    r#"{"model_routing":{"subscription_multipliers":{"openai":-1}}}"#,
+    r#"{"providers":{"openai":{"subscription_multiplier":-1}}}"#,
     "invalid subscription_multiplier for openai"
 );
 refusal_case!(
     keep_free_percent_above_hundred,
-    r#"{"model_routing":{"keep_free_percent":{"anthropic":101}}}"#,
+    r#"{"providers":{"anthropic":{"keep_free_percent":101}}}"#,
     "invalid keep_free_percent for anthropic"
 );
 
-#[test]
-fn flat_pins_are_refused_by_the_loader_and_converter_instead_of_dropped() {
-    let moved = "config_key_moved: pins; move each pin to consumers.<slot>.pin";
-    for document in [
-        r#"{"pins":{"spec_designer":{"model":"p/m"}}}"#,
-        // An entity-shaped key sends the converter down its other branch.
-        r#"{"pins":{"spec_designer":{"model":"p/m"}},"providers":{}}"#,
-        r#"{"pins":{"spec_designer":{"model":"p/m"}},"model_routing":{}}"#,
-    ] {
-        let mut fresh = Rig::new();
-        fresh.write(document);
-        let error = initialize_config(&fresh.path).unwrap_err();
-        assert!(error.contains(moved), "{document}: {error}");
-        let converted =
-            crate::config_convert::convert_value(serde_json::from_str(document).unwrap());
-        assert!(
-            converted.as_ref().is_err_and(|error| error.contains(moved)),
-            "{document}: {converted:?}"
-        );
-    }
-    // The nested spelling still converts to consumer pins.
-    let converted = crate::config_convert::convert_value(
-        serde_json::from_str(r#"{"model_routing":{"pins":{"spec_designer":{"model":"p/m"}}}}"#)
-            .unwrap(),
-    )
-    .unwrap();
-    assert_eq!(
-        converted["consumers"]["spec_designer"]["pin"],
-        serde_json::json!({"model":"p/m"})
-    );
-}
-
-#[test]
-fn retired_variant_keys_are_refused_at_startup_and_reload_with_exact_paths() {
-    let cases = [
-        (r#"{"variants":{"openai/gpt-6":"high"}}"#, "variants"),
-        (
-            r#"{"model_routing":{"variants":null}}"#,
-            "model_routing.variants",
-        ),
-        (
-            r#"{"consumers":{"prefrontal.athena":{"variants":{}}}}"#,
-            r#"consumers."prefrontal.athena".variants"#,
-        ),
-    ];
-    for (document, path) in cases {
-        let expected = format!("config_key_removed: {path}; delete this key");
-        let mut fresh = Rig::new();
-        fresh.write(document);
-        let error = initialize_config(&fresh.path).unwrap_err();
-        assert!(error.contains(&expected), "{error}");
-        let error = crate::config_convert::convert_value(serde_json::from_str(document).unwrap())
-            .unwrap_err();
-        assert!(error.contains(&expected), "{error}");
-
-        let mut rig = Rig::new();
-        rig.write(r#"{"consumers":{"prefrontal.athena":{"workload":"reason"}}}"#);
-        initialize_config(&rig.path).unwrap();
-        let held = live_config(&rig.path);
-        rig.write(document);
-        let now = Instant::now();
-        let mut reports = Vec::new();
-        for elapsed in [Duration::ZERO, RELOAD_DEBOUNCE] {
-            let next = live_config_at_with_reporter(&rig.path, now + elapsed, |error| {
-                reports.push(error.to_owned())
-            })
-            .unwrap();
-            assert!(Arc::ptr_eq(&held, &next));
-        }
-        assert_eq!(reports.len(), 1, "{reports:?}");
-        assert!(reports[0].contains(&expected), "{reports:?}");
-    }
-}
 #[test]
 fn check_config_counts_are_anonymous_and_available_without_variants_or_store() {
     let mut rig = Rig::new();
@@ -576,17 +524,14 @@ fn check_config_counts_are_anonymous_and_available_without_variants_or_store() {
 }
 
 #[test]
-fn converted_keys_load_and_camel_case_spellings_are_refused() {
+fn every_key_loads_and_camel_case_spellings_are_refused() {
     let document = include_str!("../../fixtures/preserved-routing.jsonc");
     for camel in [
         document.replace(
             "consecutive_terminal_failure_threshold",
             "consecutiveTerminalFailureThreshold",
         ),
-        document.replace(
-            "providers_without_prompt_cache",
-            "providersWithoutPromptCache",
-        ),
+        document.replace("prompt_cache", "promptCache"),
     ] {
         let mut rig = Rig::new();
         rig.write(&camel);
@@ -607,8 +552,8 @@ fn converted_keys_load_and_camel_case_spellings_are_refused() {
             active.exclude_groups().all,
             ["anthropic", "-anthropic/claude-5", "openai/gpt-6/high"]
         );
-        // The explicit converter keeps old consumer keys literally: a rule
-        // for mason does not become a rule for prefrontal.mason.
+        // Consumer names are literal: a rule for mason isn't one for
+        // prefrontal.mason.
         for (consumer, route) in [
             ("mason", "kimi-code-plan-global/k3"),
             ("mason", "openai/gpt-6-astra"),
@@ -740,16 +685,10 @@ fn vanished_file_keeps_last_good_pin_only_policy_and_reports_once() {
 fn valid_panel_boundaries_all_classes_and_strict_pins() {
     let mut rig = Rig::new();
     rig.write(
-        r#"{"model_routing":{"panels":{
-        "audit":{"top_k":1,"by":"iq"},
-        "design_review":{"top_k":8,"by":"eq","extra":0},
-        "diagnose":{"top_k":1,"by":"cost","extra":7,"extra_by":"random","floor":0},
-        "evaluate":{"top_k":2,"by":"iq","extra":1,"extra_by":"eq","floor":100},
-        "explain":{"top_k":1,"by":"cost","extra_by":"cost"},
-        "spec":{"top_k":3,"by":"iq","extra":1,"extra_by":"iq"},
-        "lab":{"top_k":4,"by":"iq"}},
-        "pins":{"synthesizer":{"model":"p/m","variant":"high"},"lab_planner":{"model":"q/n"},
-            "spec_designer":{"model":"r/o","variant":"xhigh"}}}}"#,
+        r#"{
+            "consumers":{"synthesizer":{"pin":{"model":"p/m","variant":"high"}},"lab_planner":{"pin":{"model":"q/n"}},"spec_designer":{"pin":{"model":"r/o","variant":"xhigh"}}},
+            "panels":{"audit":{"top_k":1,"by":"iq"},"design_review":{"top_k":8,"by":"eq","extra":0},"diagnose":{"top_k":1,"by":"cost","extra":7,"extra_by":"random","floor":0},"evaluate":{"top_k":2,"by":"iq","extra":1,"extra_by":"eq","floor":100},"explain":{"top_k":1,"by":"cost","extra_by":"cost"},"spec":{"top_k":3,"by":"iq","extra":1,"extra_by":"iq"},"lab":{"top_k":4,"by":"iq"}}
+        }"#,
     );
     initialize_config(&rig.path).unwrap();
     let active = live_config(&rig.path);
@@ -867,8 +806,7 @@ fn generated_schema_is_current_and_closed() {
         .get("model_families")
         .is_none());
     let retired = super::validate_document(r#"{"accounts":{"enabled":false}}"#).unwrap_err();
-    assert!(retired.contains("accounts.enabled"));
-    assert!(retired.contains(crate::config_convert::COMMAND));
+    assert!(retired.contains("unknown field `enabled`"), "{retired}");
     assert_eq!(
         schema["$defs"]["ProviderAccountsPolicy"]["properties"]["max_hold"]["type"],
         "string"
@@ -887,38 +825,10 @@ fn generated_schema_is_current_and_closed() {
 }
 
 #[test]
-fn conversion_materializes_consumers_and_a_listing_replaces_them() {
-    let defaults = LiveConfig::new(
-        parse_config(&crate::config_convert::convert("{}").unwrap()).unwrap(),
-        None,
-    )
-    .v1_consumers();
-    let mut expected = vec![
-        "athena",
-        "codemode",
-        "core",
-        "flow",
-        "lab",
-        "mason",
-        "mc_dream",
-        "mc_dream_verify",
-        "mc_dream_map",
-        "mc_dream_curate",
-        "mc_dream_classify",
-        "mc_dream_review_user",
-        "mc_dream_retrospective",
-        "mc_dream_primers",
-        "mc_dream_compress_cues",
-        "mc_dream_docs",
-        "mc_summary",
-        "sidekick",
-    ];
-    expected.sort();
-    assert_eq!(defaults, expected);
-
+fn the_settings_list_the_consumers_that_are_served() {
     let mut rig = Rig::new();
-    rig.write(r#"{"model_routing":{}}"#);
-    rig.write(r#"{"model_routing":{"consumers":["summary","codemode"]}}"#);
+    rig.write("{}");
+    rig.write(r#"{"consumers":{"summary":{},"codemode":{}}}"#);
     initialize_config(&rig.path).unwrap();
     assert_eq!(
         live_config(&rig.path).v1_consumers(),
@@ -927,19 +837,10 @@ fn conversion_materializes_consumers_and_a_listing_replaces_them() {
 }
 
 #[test]
-fn conversion_materializes_runner_and_exclusions_follow_the_consumer_group() {
-    let config = LiveConfig::new(
-        parse_config(&crate::config_convert::convert("{}").unwrap()).unwrap(),
-        None,
-    );
-    let runners = config.v1_runners();
-    assert_eq!(runners.len(), 1);
-    assert_eq!(runners[0].module, "broca");
-    assert!(runners[0].routes.is_none());
-
+fn exclusions_follow_the_consumer_group() {
     let mut rig = Rig::new();
-    rig.write(r#"{"model_routing":{}}"#);
-    rig.write(r#"{"model_routing":{"exclude":{"all":["a"],"mason":["b"]}}}"#);
+    rig.write(r#"{}"#);
+    rig.write(r#"{"providers":{"a":{"pin_only":true},"b":{"not_for":["mason"]}}}"#);
     initialize_config(&rig.path).unwrap();
     let groups = live_config(&rig.path).exclude_groups().clone();
     assert!(!live_config(&rig.path).route_allowed("mason", "b/model", true));
@@ -959,17 +860,14 @@ fn conversion_materializes_runner_and_exclusions_follow_the_consumer_group() {
 #[test]
 fn routing_v1_sections_refuse_malformed_entries_by_path() {
     for (document, message) in [
-        (
-            r#"{"model_routing":{"consumers":["two words"]}}"#,
-            "consumer id",
-        ),
+        (r#"{"consumers":{"two words":{}}}"#, "consumer id"),
         (r#"{"consumers":{"a":{"mode":"other"}}}"#, "unknown variant"),
         (
-            r#"{"model_routing":{"runners":[{"module":"r"},{"module":"r"}]}}"#,
+            r#"{"runners":[{"module":"r"},{"module":"r"}]}"#,
             "listed once",
         ),
         (
-            r#"{"model_routing":{"runners":[{"module":"r","routes":["-p"]}]}}"#,
+            r#"{"runners":[{"module":"r","routes":["-p"]}]}"#,
             "model_routing.runners.r",
         ),
         (
@@ -977,14 +875,14 @@ fn routing_v1_sections_refuse_malformed_entries_by_path() {
             "must be provider/model[:variant]",
         ),
         (
-            r#"{"model_routing":{"project_pins":{"p":{"mason":"model-only"}}}}"#,
+            r#"{"consumers":{"mason":{"projects":{"p":{"pin":"model-only"}}}}}"#,
             "must be provider/model[:variant]",
         ),
     ] {
         first_load_refuses(document, message);
     }
     let mut rig = Rig::new();
-    rig.write(r#"{"model_routing":{"project_pins":{"p1":{"mc_dream":"a/b:high"}}}}"#);
+    rig.write(r#"{"consumers":{"mc_dream":{"projects":{"p1":{"pin":"a/b:high"}}}}}"#);
     initialize_config(&rig.path).unwrap();
     assert_eq!(
         live_config(&rig.path).project_pin("p1", "mc_dream"),

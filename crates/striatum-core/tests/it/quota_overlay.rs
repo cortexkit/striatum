@@ -1082,13 +1082,12 @@ fn an_exhausted_rolling_window_still_walls_its_route() {
     );
 }
 
-/// The model-specific quota pools the config converter writes.
+/// A model-specific quota pool as settings name one.
 fn model_pools() -> Vec<striatum_core::quota_extract::ModelPool> {
-    let defaults: serde_json::Value = serde_json::from_str(include_str!(
-        "../../../striatum-module/data/config_convert_defaults.json"
-    ))
-    .unwrap();
-    serde_json::from_value(defaults["quota_model_pools"].clone()).unwrap()
+    serde_json::from_value(serde_json::json!([
+        {"model_prefix": "antigravity-gemini-4-argon", "pool": "gemini-argon"}
+    ]))
+    .unwrap()
 }
 
 /// Bought credit lifts a wall made only by an empty granted pool, and only for

@@ -776,25 +776,12 @@ async fn pay_per_token_follows_the_consumer_flag_not_the_name() {
 }
 
 /// Runner choice is the consumer's runner, otherwise the first array entry,
-/// including when the module ids are in reverse alphabetical order. A converted
-/// two-runner array keeps that order. Session data does not choose the runner.
+/// including when the module ids are in reverse alphabetical order. Session data does not choose the runner.
 #[tokio::test]
 async fn runner_choice_is_the_consumer_or_the_first_array_entry() {
-    let converted = crate::config_convert::convert_value(json!({
-        "model_routing": {
-            "runners": [
-                { "module": "zeta-runner" },
-                { "module": "alpha-runner" }
-            ]
-        }
-    }))
-    .unwrap();
-    assert_eq!(converted["runners"][0]["module"], "zeta-runner");
-    assert_eq!(converted["runners"][1]["module"], "alpha-runner");
-
     let harness = harness(&[(CHEAP, true, true, 200_000), (DEAR, true, true, 200_000)]);
     harness.edit_config(|config| {
-        config["runners"] = converted["runners"].clone();
+        config["runners"] = json!([{"module":"zeta-runner"}, {"module":"alpha-runner"}]);
     });
     let route = harness
         .bind(reserved("example-consumer"), Some("project-1"))

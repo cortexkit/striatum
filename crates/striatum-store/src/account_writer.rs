@@ -113,6 +113,7 @@ fn write_batch(
             "reload account state: {error}"
         )));
     }
+    writer.begin_batch();
     let state = &mut writer.working;
     for queued in batch.iter_mut() {
         conn.execute_batch("SAVEPOINT account_command")?;
@@ -155,7 +156,7 @@ fn write_batch(
             // transaction, including savepoints. Never run a sibling in
             // autocommit after such a failure.
             if conn.is_autocommit() {
-                return Err(rusqlite::Error::InvalidQuery);
+                return Err(rusqlite::Error::ToSqlConversionFailure(Box::new(error)));
             }
             conn.execute_batch("ROLLBACK TO account_command")?;
             if conn.is_autocommit() {
@@ -188,6 +189,7 @@ fn run_batch(
         if let Err(error) = state.refresh(conn) {
             return Err(format!("load account state: {error}"));
         }
+        let rollbacks = connection_store::rollbacks_on_this_thread();
         let outcome = write_batch(
             conn,
             batch,
@@ -209,7 +211,9 @@ fn run_batch(
                 tracing::warn!(%error, "account state diverged; reloading and running the batch again");
             }
             Err(error) => {
-                state.invalidate();
+                let rolled_back = conn.is_autocommit()
+                    && connection_store::rollbacks_on_this_thread() != rollbacks;
+                state.batch_failed(rolled_back);
                 return Err(error.to_string());
             }
         }
@@ -557,6 +561,9 @@ impl AccountWriter {
                                 crash_for_test("after_commit");
                             }
                             let failure = result.err();
+                            if let Some(failure) = &failure {
+                                store.note_failed_write(failure);
+                            }
                             for queued in batch {
                                 queued.command.publish(failure.as_deref(), timing);
                             }

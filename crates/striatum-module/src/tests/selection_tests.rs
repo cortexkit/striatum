@@ -79,13 +79,13 @@ fn prepared_inputs_price_and_reserve_every_candidate_on_the_held_configuration()
     let path = rig.dir.join("routing.jsonc");
     crate::test_config::write(
             &path,
-            r#"{"model_routing":{"models":{"held-a/model":{"speed_multiplier":0.5}},"keep_free_percent":{"held-b":20}}}"#,
+            r#"{"models":{"held-a/model":{"speed_multiplier":0.5}},"providers":{"held-b":{"keep_free_percent":20}}}"#,
         )
         .unwrap();
     let held = config_overrides::settle_live_config(&path);
     crate::test_config::write(
             &path,
-            r#"{"model_routing":{"models":{"held-a/model":{"speed_multiplier":2.0}},"keep_free_percent":{"held-b":0}}}"#,
+            r#"{"models":{"held-a/model":{"speed_multiplier":2.0}},"providers":{"held-b":{"keep_free_percent":0}}}"#,
         )
         .unwrap();
     let published = config_overrides::settle_live_config(&path);
@@ -736,15 +736,15 @@ async fn select_panel_refuses_rosters_even_with_legacy_slot_metadata() {
 
 /// The routing file for the paid Anthropic API key: a provider with no
 /// catalog rows, which borrows `anthropic`'s rows through its keys' `serves`
-/// vendor and which `exclude.all` keeps out of automatic choice. Naming one
+/// vendor and which `pin_only` keeps out of automatic choice. Naming one
 /// of its models still admits it.
 fn platform_operator_config(rig: &Rig) -> PathBuf {
     let path = rig.dir.join("striatum.jsonc");
     crate::test_config::write(
         &path,
-        r#"{ "model_routing": {
-                "exclude": { "all": ["anthropic-platform"] }
-            } }"#,
+        r#"{
+            "providers":{"anthropic-platform":{"pin_only":true}}
+        }"#,
     )
     .unwrap();
     path
@@ -820,10 +820,18 @@ async fn panel_replaces_an_exhausted_claude_pool_and_records_blocked_keys() {
         store.upsert_fact(&row, FactSource::Override).unwrap();
     }
     let config = rig.dir.join("striatum.jsonc");
-    crate::test_config::write(&config, json!({"model_routing": {
-            "exclude": {"all": ["anthropic/claude-opus-5-5", "anthropic-platform/claude-sonnet-fallback"]},
+    crate::test_config::write(
+        &config,
+        json!({
+            "models": {
+                "anthropic/claude-opus-5-5": {"pin_only": true},
+                "anthropic-platform/claude-sonnet-fallback": {"pin_only": true}
+            },
             "panels": {"audit": {"top_k": 2, "extra": 0, "by": "iq"}}
-        }}).to_string()).unwrap();
+        })
+        .to_string(),
+    )
+    .unwrap();
     let credentials = platform_listing(&[
         ("apikey:anthropic:empty", &["anthropic-platform"]),
         ("apikey:anthropic:limited", &["anthropic-platform"]),

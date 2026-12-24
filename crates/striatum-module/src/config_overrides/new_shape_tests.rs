@@ -162,18 +162,6 @@ fn dotted_consumer_settings_keep_the_existing_operator_ancestor_walk() {
 }
 
 #[test]
-fn top_level_elo_overrides_is_refused_by_name() {
-    for value in [json!(null), json!({}), json!({"p/model": 1400})] {
-        let error = parse_config(&json!({"elo_overrides": value}).to_string()).unwrap_err();
-        assert!(
-            error.contains("config_key_removed: elo_overrides"),
-            "{error}"
-        );
-        assert!(error.contains("models.<id>.elo"), "{error}");
-    }
-}
-
-#[test]
 fn nested_quality_overrides_beat_operator_grades() {
     let config = config(json!({"models": {"p/model": {"elo": 1400, "eq": 1500}}}));
     let mut facts = vec![serde_json::from_value(json!({
@@ -261,44 +249,24 @@ fn absent_model_config_is_dormant_and_reported_without_creating_candidates() {
 }
 
 #[test]
-fn converter_moves_elo_overrides_to_models_with_their_original_precedence() {
-    for input in [
-        json!({"model_routing": {
-            "elo_overrides": {"p/model": 1400},
-            "models": {"p/model": {"elo": 900, "eq": 1200}}
-        }}),
-        json!({
-            "elo_overrides": {"p/model": 1400},
-            "models": {"p/model": {"elo": 900, "eq": 1200}}
-        }),
+fn old_keys_are_refused_by_name_like_any_unknown_setting() {
+    for key in [
+        "model_routing",
+        "account_selection",
+        "score_alias",
+        "pins",
+        "variants",
+        "elo_overrides",
+        "model_families",
+        "model_naming",
+        "substrates",
+        "never_a_setting",
     ] {
-        let converted = crate::config_convert::convert_value(input).unwrap();
-        assert!(converted.get("elo_overrides").is_none());
-        assert_eq!(converted["models"]["p/model"]["elo"], 1400);
-        assert_eq!(converted["models"]["p/model"]["eq"], 1200);
-        parse_config(&converted.to_string()).unwrap();
-        assert_eq!(
-            crate::config_convert::convert_value(converted.clone()).unwrap(),
-            converted
-        );
+        for value in [json!({}), json!({"p/model": 1400}), json!(null)] {
+            let error = parse_config(&json!({key: value}).to_string()).unwrap_err();
+            assert!(error.contains(key), "{key}: {error}");
+        }
     }
-}
-
-#[test]
-fn old_shape_is_refused_even_when_empty_or_null() {
-    for value in [
-        json!({"model_routing": {}}),
-        json!({"model_routing": null}),
-        json!({"account_selection": {"enabled": false}}),
-        json!({"score_alias": {}}),
-    ] {
-        let error = parse_config(&value.to_string()).unwrap_err();
-        assert!(error.contains(crate::config_convert::COMMAND), "{error}");
-    }
-    // The converter cannot convert a top-level pins object, so the loader
-    // names the manual move instead of sending the operator to it.
-    let error = parse_config(&json!({"pins": {}}).to_string()).unwrap_err();
-    assert!(error.contains("config_key_moved: pins"), "{error}");
 }
 
 #[test]
@@ -341,32 +309,27 @@ fn source_is_chosen_before_specificity_for_each_consumer_key() {
 }
 
 #[test]
-fn conversion_round_trip_keeps_every_policy_and_materializes_data_defaults() {
-    let old = json!({"model_routing": {
-        "consumers": ["mc.dream.curate", "mason", "codemode"],
-        "exclude": {"all": ["p", "-p/open"], "mason": ["p/blocked"]},
-        "subscription": ["fireworks-ai", "-fireworks-ai/metered"],
-        "pins": {"synthesizer": {"model": "p/model", "variant": "high"}, "lab_planner": {"model": "p/model"}, "spec_designer": {"model": "p/model", "variant": "medium"}},
-        "project_pins": {"project": {"mason": "p/model:low"}},
-        "score_alias": {"alias": "p"}
-    }, "account_selection": {"enabled": false}});
-    let converted = crate::config_convert::convert_value(old).unwrap();
-    assert_eq!(
-        converted["consumers"]["mason"]["projects"]["project"]["pin"],
-        "p/model:low"
-    );
-    assert_eq!(
-        converted["models"]["p/blocked"]["not_for"],
-        json!(["mason"])
-    );
-    assert!(converted["consumers"]["codemode"]["pay_per_token"].is_null());
-    assert!(converted["consumers"]["flow"]["pay_per_token"].is_null());
-    assert!(converted.get("score_alias").is_none());
-    assert!(converted.get("pins").is_none());
-    let in_memory = parse_config(&converted.to_string()).unwrap();
-    let scratch = cortexkit_test_support::ScratchDir::new("converted-round-trip");
+fn settings_loaded_from_a_file_keep_every_policy() {
+    let settings = json!({
+        "consumers": {
+            "mc.dream.curate": {},
+            "codemode": {},
+            "mason": {"projects": {"project": {"pin": "p/model:low"}}},
+            "synthesizer": {"pin": {"model": "p/model", "variant": "high"}},
+            "lab_planner": {"pin": {"model": "p/model"}},
+            "spec_designer": {"pin": {"model": "p/model", "variant": "medium"}}
+        },
+        "providers": {"p": {"pin_only": true}, "fireworks-ai": {"subscription": true}},
+        "models": {
+            "p/open": {"pin_only": false},
+            "p/blocked": {"not_for": ["mason"]},
+            "fireworks-ai/metered": {"subscription": false}
+        }
+    });
+    let in_memory = parse_config(&crate::test_config::document(&settings.to_string())).unwrap();
+    let scratch = cortexkit_test_support::ScratchDir::new("settings-from-a-file");
     let path = scratch.join("routing.jsonc");
-    crate::test_config::write(&path, converted.to_string()).unwrap();
+    crate::test_config::write(&path, settings.to_string()).unwrap();
     initialize_config(&path).unwrap();
     let loaded = live_config(&path);
     assert_eq!(
@@ -387,29 +350,12 @@ fn conversion_round_trip_keeps_every_policy_and_materializes_data_defaults() {
     );
     assert_eq!(loaded.project_pin("project", "mason"), Some("p/model:low"));
     assert!(loaded.account_flags().enabled);
-    assert!(converted
-        .get("accounts")
-        .and_then(|accounts| accounts.get("enabled"))
-        .is_none());
     let error = parse_config(r#"{"accounts":{"enabled":false}}"#).unwrap_err();
-    assert!(error.contains("accounts.enabled"), "{error}");
-    assert!(error.contains(crate::config_convert::COMMAND), "{error}");
+    assert!(error.contains("unknown field `enabled`"), "{error}");
     assert!(loaded
         .v1_consumers()
         .iter()
         .all(|name| !crate::config_policy::is_slot(name)));
-    let defaults: serde_json::Value =
-        serde_json::from_str(include_str!("../../data/config_convert_defaults.json")).unwrap();
-    assert_eq!(converted["runners"], defaults["runners"]);
-    for provider in defaults["providers_without_prompt_cache"]
-        .as_array()
-        .unwrap()
-    {
-        assert_eq!(
-            converted["providers"][provider.as_str().unwrap()]["prompt_cache"],
-            false
-        );
-    }
     let operator = loaded.operator_policy();
     let result = striatum_core::launch_policy::resolve_routing_policy(
         [
@@ -426,32 +372,11 @@ fn conversion_round_trip_keeps_every_policy_and_materializes_data_defaults() {
     assert!(!result
         .subscription_keys
         .contains(&"fireworks-ai/metered".to_owned()));
-    assert_eq!(
-        crate::config_convert::convert_value(converted.clone()).unwrap(),
-        converted
-    );
 }
 
 #[test]
-fn earlier_entity_config_loses_the_retired_flag_in_one_conversion() {
-    for enabled in [json!(false), json!(true), json!(null)] {
-        let input = json!({"providers":{"p":{}}, "accounts":{"enabled":enabled}});
-        let error = parse_config(&input.to_string()).unwrap_err();
-        assert!(error.contains("accounts.enabled"), "{error}");
-        assert!(error.contains(crate::config_convert::COMMAND), "{error}");
-        let converted = crate::config_convert::convert_value(input).unwrap();
-        assert!(converted.get("accounts").is_none());
-        assert!(parse_config(&converted.to_string()).is_ok());
-    }
-}
-
-#[test]
-fn converter_preserves_runner_order_and_rejects_map_shape() {
-    let converted = crate::config_convert::convert_value(
-        json!({"model_routing": {"runners": [{"module": "z-last"}, {"module": "a-first"}]}}),
-    )
-    .unwrap();
-    let config = config(converted);
+fn runner_order_is_kept_and_a_map_is_refused() {
+    let config = config(json!({"runners": [{"module": "z-last"}, {"module": "a-first"}]}));
     assert_eq!(
         config
             .v1_runners()
@@ -463,75 +388,90 @@ fn converter_preserves_runner_order_and_rejects_map_shape() {
     assert!(parse_config(r#"{"runners":{"p/*":["runner"]}}"#).is_err());
 }
 
+/// Routing compares names exactly, so a rule under a name with a space around it
+/// would never apply, and nobody would be told.
 #[test]
-fn conversion_discards_removed_family_rules_and_retired_quota_families() {
-    let document = crate::config_convert::convert(
-        r#"{
-        "model_routing": {},
-        "model_families": {"other": ["*"], "gpt": ["p/*"]},
-        "accounts": {"model_families": [{"model": "claude-fake", "family": "opus"}]}
-    }"#,
-    )
-    .unwrap();
-    parse_config(&document).unwrap();
-    let value: serde_json::Value = serde_json::from_str(&document).unwrap();
-    assert!(value.get("model_families").is_none());
-    // Quota families now come from Insula's window ids, so the converter
-    // drops the old per-model table as well.
-    assert!(value.pointer("/accounts/model_families").is_none());
-}
-
-#[test]
-fn top_level_family_rules_are_refused_with_catalog_cutover_guidance() {
-    for value in [json!(null), json!({}), json!({"gpt": ["*"]}), json!([])] {
-        let error = parse_config(&json!({"model_families": value}).to_string()).unwrap_err();
-        assert!(error.contains("model_families"), "{error}");
-        assert!(error.contains("Fusiform's model.lineage"), "{error}");
-        assert!(error.contains("delete this section"), "{error}");
-    }
-    parse_config(r#"{"accounts":{"model_families":[{"model":"claude-fake","family":"opus"}]}}"#)
-        .unwrap();
-}
-
-#[test]
-fn converter_never_emits_retired_account_model_families() {
-    for input in [
-        json!({"model_routing": {}, "accounts": {"model_families": []}}),
-        json!({"model_routing": {}, "account_selection": {"model_families": []}}),
-        json!({"accounts": {"model_families": []}, "providers": {
-            "anthropic": {"accounts": {"model_families": []}}
-        }}),
-        json!({"model_routing": {}}),
+fn a_name_with_a_space_at_either_end_is_refused_by_name() {
+    type Place = fn(&str) -> serde_json::Value;
+    let models: [Place; 6] = [
+        |name| json!({"models": {name: {"not_for": ["mason"]}}}),
+        |name| json!({"concurrency": {"models": {name: {"limit": 1}}}}),
+        |name| json!({"model_limits": {name: {"context_tokens": 4096}}}),
+        |name| json!({"consumers": {"mason": {"service_tiers": {name: "fast"}}}}),
+        |name| json!({"consumers": {"mason": {"ladder": [name]}}}),
+        |name| json!({"runners": [{"module": "broca", "routes": [name]}]}),
+    ];
+    let providers: [Place; 5] = [
+        |name| json!({"providers": {name: {"pin_only": true}}}),
+        |name| json!({"concurrency": {"providers": {name: {"limit": 1}}}}),
+        |name| json!({"model_limits": {name: {"context_tokens": 4096}}}),
+        |name| json!({"purchased_credit_for": {name: ["mason"]}}),
+        |name| json!({"providers": {"openai": {"models": [name]}}}),
+    ];
+    let consumers: [Place; 8] = [
+        |name| json!({"consumers": {name: {"iq": 50}}}),
+        |name| json!({"consumer_priorities": {name: "interactive"}}),
+        |name| json!({"purchased_credit_for": {"openai": [name]}}),
+        |name| json!({"providers": {"openai": {"only_for": [name]}}}),
+        |name| json!({"providers": {"openai": {"not_for": [name]}}}),
+        |name| json!({"models": {"openai/gpt-x": {"pin_only_for": [name]}}}),
+        |name| json!({"models": {"openai/gpt-x": {"automatic_for": [name]}}}),
+        |name| json!({"model_limits": {"openai": {"workloads": {name: {"context_tokens": 4096}}}}}),
+    ];
+    for (places, name, padded) in [
+        (
+            models.as_slice(),
+            "openai/gpt-x",
+            [
+                "openai/gpt-x ",
+                " openai/gpt-x",
+                "openai /gpt-x",
+                "openai/ gpt-x",
+            ]
+            .as_slice(),
+        ),
+        (&providers, "openai", &["openai ", " openai", "openai\t"]),
+        (&consumers, "mason", &["mason ", " mason", "mason\n"]),
     ] {
-        let converted = crate::config_convert::convert_value(input).unwrap();
-        assert!(converted["accounts"].get("model_families").is_none());
-        assert!(converted["providers"]["anthropic"]["accounts"]
-            .get("model_families")
-            .is_none());
+        for place in places {
+            let settings = place(name);
+            parse_config(&settings.to_string())
+                .unwrap_or_else(|error| panic!("{settings}: {error}"));
+            for name in padded {
+                let settings = place(name).to_string();
+                let error = parse_config(&settings).expect_err(&settings);
+                assert!(
+                    error.contains(&format!("{name:?} starts or ends with a space")),
+                    "{settings}: {error}"
+                );
+            }
+        }
     }
-    assert!(crate::config_convert::defaults()
-        .get("account_model_families")
-        .is_none());
+    // These names are compared without the spaces around them.
+    parse_config(r#"{"head_agents": [" alfonso "]}"#).unwrap();
+}
+
+/// Files that worked before quota families came from the usage service still do.
+#[test]
+fn account_model_families_are_ignored_instead_of_refused() {
+    for document in [
+        r#"{"accounts":{"model_families":[{"model":"claude-fake","family":"opus"}]}}"#,
+        r#"{"providers":{"p":{"accounts":{"model_families":[]}}}}"#,
+    ] {
+        parse_config(document).unwrap();
+    }
 }
 
 #[test]
-fn conversion_keeps_other_consumers_provider_restrictions_on_model_exceptions() {
-    let converted = crate::config_convert::convert_value(json!({"model_routing": {
-        "exclude": {
-            "mason": ["p"],
-            "sidekick": ["p", "-p/exception", "p/sidekick-too", "q/sidekick-only"]
+fn a_model_entry_replaces_its_providers_consumer_list() {
+    let config = config(json!({
+        "providers": {"p": {"not_for": ["mason", "sidekick"]}},
+        "models": {
+            "p/exception": {"not_for": ["mason"]},
+            "p/sidekick-too": {"not_for": ["mason", "sidekick"]},
+            "q/sidekick-only": {"not_for": ["sidekick"]}
         }
-    }}))
-    .unwrap();
-    assert_eq!(
-        converted["models"]["p/exception"]["not_for"],
-        json!(["mason"])
-    );
-    assert_eq!(
-        converted["models"]["p/sidekick-too"]["not_for"],
-        json!(["mason", "sidekick"])
-    );
-    let config = config(converted);
+    }));
     assert!(!config.route_allowed("mason", "p/exception", true));
     assert!(config.route_allowed("sidekick", "p/exception", false));
     assert!(!config.route_allowed("sidekick", "p/other", false));
@@ -585,18 +525,16 @@ fn consumer_pins_load_when_the_config_does_not_refuse_them_for_their_consumer() 
 }
 
 #[test]
-fn config_convert_refuses_a_pin_the_converted_exclusions_would_refuse() {
-    // An old-shape exclusion becomes a `not_for`, which also refuses explicit
-    // pins, so the converted config must not load with the synthesizer pinned
-    // to a route the athena exclusion names.
-    let converted = crate::config_convert::convert(
-        r#"{"model_routing": {
-            "exclude": {"prefrontal.athena": ["anthropic/claude-opus-5-5"]},
-            "pins": {"synthesizer": {"model": "anthropic/claude-opus-5-5"}}
-        }}"#,
+fn a_pin_that_not_for_refuses_is_refused() {
+    // `not_for` also refuses explicit pins, so the settings must not load with
+    // the synthesizer pinned to a route that they refuse for Athena.
+    let error = validate_document(
+        r#"{
+            "models": {"anthropic/claude-opus-5-5": {"not_for": ["prefrontal.athena"]}},
+            "consumers": {"synthesizer": {"pin": {"model": "anthropic/claude-opus-5-5"}}}
+        }"#,
     )
-    .unwrap();
-    let error = validate_document(&converted).unwrap_err();
+    .unwrap_err();
     assert!(
         error.contains("consumers.synthesizer.pin")
             && error.contains("anthropic/claude-opus-5-5")
@@ -861,64 +799,11 @@ fn module_consumer_policy_inherits_without_legacy_aliases() {
 }
 
 #[test]
-fn removed_model_naming_setting_is_a_clear_config_error() {
-    for document in [
-        json!({"model_naming":{}}),
-        json!({"model_naming":null}),
-        json!({"model_routing":{"model_naming":{}}}),
-        json!({"model_routing":{"model_naming":null}}),
-    ] {
-        let error = parse_config(&document.to_string()).unwrap_err();
-        assert!(
-            error.contains("config_key_removed: model_naming"),
-            "{error}"
-        );
-        assert!(error.contains("removed"), "{error}");
-        let error = crate::config_convert::convert_value(document).unwrap_err();
-        assert!(
-            error.contains("model_naming") && error.contains("removed"),
-            "{error}"
-        );
-    }
-    let converted = crate::config_convert::convert_value(json!({"model_routing":{}})).unwrap();
-    assert!(converted.get("model_naming").is_none());
-    parse_config(&converted.to_string()).unwrap();
-}
-
-#[test]
-fn removed_substrates_setting_is_a_clear_config_error() {
-    let error = parse_config(r#"{"model_routing":{"substrates":{"all":{"default":"broca"}}}}"#)
-        .unwrap_err();
-    assert!(
-        error.contains("config_key_removed: substrates") && error.contains("legacy route.select"),
-        "{error}"
-    );
-    for document in [
-        json!({"substrates":{}}),
-        json!({"model_routing":{"substrates":{}}}),
-    ] {
-        let error = crate::config_convert::convert_value(document).unwrap_err();
-        assert!(
-            error.contains("substrates") && error.contains("legacy route.select"),
-            "{error}"
-        );
-    }
-}
-
-#[test]
-fn converter_dropped_scoped_policy_entry_changes_v1_document_and_policy() {
+fn a_scoped_policy_entry_changes_what_its_consumer_may_use() {
     let consumer = "prefrontal.mason";
-    let source = json!({"model_routing":{"exclude":{consumer:["p/m"]}}});
-    let converted = crate::config_convert::convert_value(source.clone()).unwrap();
-    assert_eq!(converted["models"]["p/m"]["not_for"], json!([consumer]));
-    assert!(!config(converted.clone()).route_allowed(consumer, "p/m", true));
-
-    let mut without_entry = source;
-    without_entry["model_routing"]["exclude"][consumer] = json!([]);
-    let converted_without = crate::config_convert::convert_value(without_entry).unwrap();
-    assert_ne!(converted["models"], converted_without["models"]);
-    assert!(converted_without["models"].get("p/m").is_none());
-    assert!(config(converted_without).route_allowed(consumer, "p/m", true));
+    let with_entry = json!({"models": {"p/m": {"not_for": [consumer]}}});
+    assert!(!config(with_entry).route_allowed(consumer, "p/m", true));
+    assert!(config(json!({"models": {}})).route_allowed(consumer, "p/m", true));
 }
 
 #[test]
