@@ -2,7 +2,7 @@ name: Release
 
 on:
   push:
-    tags: ['v*']
+    tags: ['v[0-9]*']
   # A manual run rehearses the same build, signing and verification without
   # writing to GitHub Releases, even when the core floor is not set yet.
   workflow_dispatch:
