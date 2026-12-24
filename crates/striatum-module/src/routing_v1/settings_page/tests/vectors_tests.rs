@@ -166,6 +166,44 @@ async fn account_state_samples() -> BTreeMap<String, Value> {
     cases
 }
 
+/// A new computer before anybody has written a setting: first without any
+/// login, then with one key that has a price per use, and one whose model list
+/// hasn't arrived yet.
+async fn new_computer_samples() -> BTreeMap<String, Value> {
+    let mut cases = BTreeMap::new();
+    let without_logins = |harness: &Harness| {
+        let empty = cortexkit_claustrum_client::ScopedCredentialListing {
+            view: "example-empty-vault".into(),
+            ..Default::default()
+        };
+        let credentials = harness.credentials();
+        credentials.lock().unwrap().apply_listing(&empty, NOW);
+    };
+    let unwritten = |harness: &Harness, generation| {
+        let path = harness.config_path_for_test();
+        crate::settings_page::hold(&path, MODULE, &view(generation, None, None));
+    };
+
+    let (harness, person, _) = computer(&[PAID_ONE], &[]).await;
+    unwritten(&harness, 27);
+    let name = "one-paid-key";
+    let page = sample(&mut cases, name, &person, OP, json!({}), None).await;
+    assert_eq!(page["paid_choice"]["plans"][0]["id"], NOVA);
+    without_logins(&harness);
+    unwritten(&harness, 28);
+    let page = sample(&mut cases, "no-login", &person, OP, json!({}), None).await;
+    assert!(page.get("paid_choice").is_none());
+
+    let harness = Harness::new("settings-sample-new-computer");
+    without_logins(&harness);
+    unwritten(&harness, 29);
+    let person = direct(&harness).await;
+    let name = "no-model-list-yet";
+    let page = sample(&mut cases, name, &person, OP, json!({}), None).await;
+    assert_eq!(page["catalog"]["state"], "not_loaded");
+    cases
+}
+
 /// What the settings schema says about `paid_keys`.
 fn paid_keys_schema() -> BTreeMap<String, Value> {
     let schema: Value =
@@ -441,6 +479,10 @@ async fn settings_page_frames_match_the_desktop_samples() {
     record_set(
         "route-settings-page-v1.3",
         [("page.json", account_state_samples().await)],
+    );
+    record_set(
+        "route-settings-page-v1.4",
+        [("page.json", new_computer_samples().await)],
     );
 }
 
