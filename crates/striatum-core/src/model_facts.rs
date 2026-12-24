@@ -183,7 +183,7 @@ pub enum Confidence {
 /// Closed score provenance on a catalog row.
 ///
 /// `curated` is a migration or operator seed (`source='seed'` in the store).
-/// `override` is `route.model_upsert` or config. `unscored` is a model known to
+/// `override` comes from the settings. `unscored` is a model known to
 /// the catalog with no score yet and is not eligible for automatic selection.
 /// `operator_grade` and `elo_override` are read-time overlays from Fusiform and
 /// live configuration, respectively; they never replace stored curated scores.

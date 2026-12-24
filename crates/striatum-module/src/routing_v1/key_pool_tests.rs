@@ -47,6 +47,7 @@ mod account_writer {
         let owner = harness.bind(reserved("example-consumer"), None).await;
         let runner = harness.bind(reserved("zeta-runner"), None).await;
         let operator = harness.bind(json!({"kind":"direct"}), None).await;
+        let coordination = harness.bind(reserved("prefrontal"), None).await;
         let store = harness.store();
         let outside = store.outside_account_writer_count_for_test();
         let history_reads = store.watch_history_reads_for_test().unwrap();
@@ -79,15 +80,17 @@ mod account_writer {
         let admitted = ok(&runner, "route.account_for", admission.clone()).await;
         assert_eq!(ok(&runner, "route.account_for", admission).await, admitted);
         ok(&runner, "route.account_observe", json!({"kind":"admission_started","event_id":"writer-start","admission_id":"writer-coverage","run_id":"writer-run"})).await;
-        let lease = ok(
-            &operator,
-            "route.pool_acquire",
-            json!({"provider":POOL,"model":POOL_MODEL_SHORT,"session":"writer-session"}),
-        )
-        .await;
-        ok(&operator, "route.pool_renew", json!({"provider":POOL,"session":"writer-session","leaseId":lease["leaseId"],"credentialId":lease["credentialId"]})).await;
-        ok(&operator, "route.pool_wall", json!({"provider":POOL,"credentialId":lease["credentialId"],"kind":"rate_limited","untilMs":now+60_000})).await;
-        ok(&operator, "route.pool_release", json!({"provider":POOL,"session":"writer-session","leaseId":lease["leaseId"],"endSession":true})).await;
+        harness
+            .store()
+            .pool_wall(
+                POOL,
+                "apikey:pool-vendor:main",
+                striatum_store::PoolWallKind::RateLimited,
+                now as i64 + 60_000,
+                "rate_limited",
+                now as i64,
+            )
+            .unwrap();
         ok(&runner, "route.account_for", json!({"mode":"continue","run_id":"writer-run","admission_id":"writer-coverage","conversation_key":"writer-coverage","previous_decision_id":selected["decision_id"],"selection_id":"writer-continuation",
             "exhausted":{"credential_id":admitted["account"]["credential_id"],"account":admitted["account"]["account_id"],"limit_window":"five_hour","observed_at_ms":now,"resets_at_ms":now+300_000}})).await;
         ok(&runner, "route.account_observe", json!({"kind":"run_finished","event_id":"writer-finish","admission_id":"writer-coverage","run_id":"writer-run"})).await;
@@ -179,7 +182,7 @@ mod account_writer {
         quota.next().await;
         assert_eq!(quota.applied_bodies(), 2);
         for provider_wide in [false, true] {
-            ok(&operator, "route.record_cooldown", json!({"routeKey":PLAIN,"capacityKey":PLAIN,"cooldownUntil":now+60_000,"providerWide":provider_wide,"lastError":"HTTP 503 provider maintenance"})).await;
+            ok(&coordination, "route.record_cooldown", json!({"routeKey":PLAIN,"capacityKey":PLAIN,"cooldownUntil":now+60_000,"providerWide":provider_wide,"lastError":"HTTP 503 provider maintenance"})).await;
         }
 
         let snapshot = crate::fusiform_catalog::decode_catalog_get(&serde_json::to_vec(&json!({
@@ -205,19 +208,7 @@ mod account_writer {
             inherited,
             "the catalogue insert must create inherited route state"
         );
-        ok(
-            &operator,
-            "route.model_upsert",
-            json!({"providerID":BORROWED,"modelID":"writer-new-model","elo":1000,"eq":1000}),
-        )
-        .await;
         ok(&operator, "route.clear_cooldown", json!({"routeKey":PLAIN})).await;
-        ok(
-            &operator,
-            "route.clear_failure_backoff",
-            json!({"routeKey":PLAIN}),
-        )
-        .await;
         crate::fusiform_catalog::report_unserved_routes(
             store,
             &Arc::new(std::sync::Mutex::new(
@@ -491,6 +482,30 @@ fn answered_route(reply: &(FrameType, Value)) -> String {
         "{}/{}",
         route["provider"].as_str().unwrap(),
         route["model"].as_str().unwrap()
+    )
+}
+
+/// Lease a pool key as `route.select` does for a runner that doesn't admit API
+/// keys itself.
+fn lease_for(
+    harness: &Harness,
+    session: &str,
+) -> Result<crate::key_pool::PoolGrant, crate::key_pool::PoolRefusal> {
+    let credentials = harness.credentials();
+    let facts = striatum_core::RouteStateStore::get_facts(harness.store().as_ref()).unwrap();
+    let catalog_targets = credentials.lock().unwrap().catalog_targets(&facts);
+    crate::key_pool::acquire(
+        &crate::key_pool::PoolCtx {
+            config: Some(&harness.operator_config()),
+            store: harness.store(),
+            credentials: &credentials,
+            catalog_targets: &catalog_targets,
+            now_ms: crate::now_ms() as i64,
+        },
+        POOL,
+        POOL_MODEL_SHORT,
+        None,
+        session,
     )
 }
 
@@ -864,7 +879,7 @@ pub(super) fn before_select_lease(
             .is_some()
     };
     if wall {
-        crate::account_writer::pool_wall(
+        striatum_store::SqliteRouteStateStore::pool_wall_with_listing(
             store,
             POOL,
             "apikey:pool-vendor:main",
@@ -1346,8 +1361,17 @@ async fn s8c_pool_wall_and_open_offer_match_the_sql_reference() {
             .any(|row| row["pick"]["route"] == format!("{POOL}/{POOL_MODEL_SHORT}")),
         "{plain}"
     );
-    let (ty, wall) = operator.call("route.pool_wall", &json!({"provider":POOL,"credentialId":"apikey:pool-vendor:main","kind":"rate_limited","untilMs":now+60_000})).await;
-    assert_eq!(ty, FrameType::Response, "{wall}");
+    harness
+        .store()
+        .pool_wall(
+            POOL,
+            "apikey:pool-vendor:main",
+            striatum_store::PoolWallKind::RateLimited,
+            now as i64 + 60_000,
+            "rate_limited",
+            now as i64,
+        )
+        .unwrap();
     super::what_if_tests::seed_open_offer(
         &harness,
         POOL,

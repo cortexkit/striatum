@@ -1093,6 +1093,7 @@ fn v1_consumer_ids(section: &ModelRoutingSection) -> Vec<String> {
 }
 
 impl LiveConfig {
+    #[cfg(test)]
     pub fn exclude_groups(&self) -> &ExcludeGroups {
         &self.config.model_routing.exclude
     }
@@ -1105,6 +1106,7 @@ impl LiveConfig {
         self.revision.clone()
     }
 
+    #[cfg(test)]
     pub fn operator_policy(&self) -> ModelRoutingPolicyInput {
         self.operator_policy_ref().clone()
     }
@@ -2703,6 +2705,7 @@ fn operator_policy_cache() -> &'static Mutex<HashMap<PathBuf, OperatorPolicyCach
 /// file is re-read only after its mtime or length changes, so selection reads it
 /// on the hot path without re-parsing per request and an operator edit takes
 /// effect on the next selection with no restart.
+#[cfg(test)]
 pub fn read_operator_routing_policy(path: &Path) -> ModelRoutingPolicyInput {
     live_config(path).operator_policy()
 }
@@ -2907,14 +2910,15 @@ fn apply_overrides<S: RouteStateStore>(
                 mode_of: None,
                 named_only: false,
             });
-        // Score provenance does not distinguish config from route.model_upsert.
+        // Score provenance does not say whether settings or another writer placed it.
         // Preserving absent score fields avoids erasing an upsert placement on restart;
         // withdrawing a config-authored score remains ambiguous until origin is stored.
         // The store retains Fusiform provenance, but not a shadow copy of the value
         // replaced by an override. Restore only stamps that were actually withdrawn,
         // using the seed when it has the route and otherwise the unknown value.
         restore_withdrawn_catalog_fields(&mut base, seed_fact, &withdrawn_fact_fields);
-        crate::account_writer::upsert_fact(store, &merge_override(&base, ov), FactSource::Override)
+        store
+            .upsert_fact(&merge_override(&base, ov), FactSource::Override)
             .map_err(|e| format!("upsert override {route_key}: {e}"))?;
         store
             .mark_operator_fact_fields(&route_key, &named_fact_fields)
@@ -2943,7 +2947,8 @@ fn apply_overrides<S: RouteStateStore>(
                         })?
                         .and_then(|fact| fact.max_output_tokens);
                 }
-                crate::account_writer::upsert_fact(store, &restored, FactSource::Seed)
+                store
+                    .upsert_fact(&restored, FactSource::Seed)
                     .map_err(|e| format!("reverting {route_key} to seed: {e}"))?
             }
             // Not in the JSON seed: DEMOTE the source stamp, never delete the

@@ -89,37 +89,42 @@ impl Saved {
     }
 }
 
-fn views() -> &'static Mutex<HashMap<PathBuf, Arc<Saved>>> {
-    static VIEWS: OnceLock<Mutex<HashMap<PathBuf, Arc<Saved>>>> = OnceLock::new();
+/// The applied view by settings path, or `None` when routing's settings can't
+/// be edited from the page.
+type Views = HashMap<PathBuf, Option<Arc<Saved>>>;
+
+fn views() -> &'static Mutex<Views> {
+    static VIEWS: OnceLock<Mutex<Views>> = OnceLock::new();
     VIEWS.get_or_init(Default::default)
 }
 
 /// Remember an applied view as the base for drafts. Call it only after the
 /// view's settings went live, so a draft never starts from refused settings.
 pub(crate) fn hold(path: &Path, module_id: &str, view: &ConfigView) {
-    let saved = Saved::new(module_id, view, config_overrides::live_config(path));
-    let mut views = views().lock().unwrap();
-    match saved {
-        Ok(saved) => {
-            views.insert(path.into(), Arc::new(saved));
-        }
-        Err(error) => {
-            // The older view no longer describes the settings that apply.
-            views.remove(path);
+    let saved = Saved::new(module_id, view, config_overrides::live_config(path))
+        .map(Arc::new)
+        // The older view no longer describes the settings that apply.
+        .inspect_err(|error| {
             tracing::warn!(%error, "the applied routing settings can't be edited from the settings page");
-        }
-    }
+        })
+        .ok();
+    views().lock().unwrap().insert(path.into(), saved);
 }
 
-/// The settings a draft starts from, or a refusal before the first view.
+/// Routing reads its settings from the file, because the daemon doesn't manage
+/// them on this connection. No view will come, so waiting for one is pointless.
+pub(crate) fn hold_nothing(path: &Path) {
+    views().lock().unwrap().insert(path.into(), None);
+}
+
+/// The settings a draft starts from, or why there are none.
 pub(crate) fn held(path: &Path) -> Result<Arc<Saved>, Refusal> {
-    views()
-        .lock()
-        .unwrap()
-        .get(path)
-        .cloned()
-        .ok_or_else(|| match problem(path) {
+    match views().lock().unwrap().get(path) {
+        Some(Some(saved)) => Ok(Arc::clone(saved)),
+        Some(None) => Err(Refusal::NotEditable),
+        None => Err(match problem(path) {
             Some(problem) => Refusal::SettingsNotUsable(problem),
             None => Refusal::NotReady,
-        })
+        }),
+    }
 }

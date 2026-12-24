@@ -16,16 +16,9 @@ impl World {
                 ..Default::default()
             };
             self.write_ordered_wall(provider_wide, &route, &update);
-            let status = self
-                .ok(
-                    Caller::Operator,
-                    "route.cooldown_status",
-                    json!({"routeKey":route,"capacityKey":route,"now":self.now}),
-                )
-                .await;
-            assert_eq!(
-                status["cooled"], true,
-                "the ordering witness must start with an enforcing wall: {status}"
+            assert!(
+                self.cooled(&route),
+                "the ordering witness must start with an enforcing wall"
             );
             self.advance(1);
             let admitted_at = self.now as i64;
@@ -42,16 +35,9 @@ impl World {
                     now,
                 )
             });
-            let healed = self
-                .ok(
-                    Caller::Operator,
-                    "route.cooldown_status",
-                    json!({"routeKey":route,"capacityKey":route,"now":self.now}),
-                )
-                .await;
-            assert_eq!(
-                healed["cooled"], false,
-                "a real serving heal must remove the wall first: {healed}"
+            assert!(
+                !self.cooled(&route),
+                "a real serving heal must remove the wall first"
             );
             if reload {
                 self.reload();
@@ -63,17 +49,9 @@ impl World {
                 ..update
             };
             self.write_ordered_wall(provider_wide, &route, &delayed);
-            let after = self
-                .ok(
-                    Caller::Operator,
-                    "route.cooldown_status",
-                    json!({"routeKey":route,"capacityKey":route,"now":self.now}),
-                )
-                .await;
-            assert_eq!(
-                after["cooled"],
-                false,
-                "an older {} wall report cannot recreate healed evidence: {after}",
+            assert!(
+                !self.cooled(&route),
+                "an older {} wall report cannot recreate healed evidence",
                 if provider_wide { "provider" } else { "route" }
             );
             self.witness(format!(
@@ -141,21 +119,45 @@ impl World {
         }
         self.advance(1);
         self.native_health_outcome(&selected[0], RouteOutcome::Completed, None);
-        let prior = self
-            .adapter("late completion/inspect and clear actual streak", |store| {
-                writer::clear_failure_backoff(store, &route)
+        let (failures, backoff_until): (i64, Option<i64>) = self
+            .harness
+            .store()
+            .with_reader_for_test(|conn| {
+                conn.query_row(
+                    "SELECT s.consecutive_terminal_failures,
+                        (SELECT deadline FROM block WHERE kind='failure' AND is_origin=1
+                            AND source_present=1 AND origin_key=json_array(s.route_key))
+                     FROM model_route_state s WHERE s.route_key=?1",
+                    [&route],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
             })
             .expect("the failed report must create route ordering state");
         assert_eq!(
-            prior.consecutive_terminal_failures, 1,
+            failures, 1,
             "a completion launched before a later failure cannot reset its sub-threshold streak"
         );
         assert_eq!(
-            prior.failure_backoff_until, None,
+            backoff_until, None,
             "one terminal failure must stay below the backoff threshold"
         );
-        assert_eq!(prior.failure_backoff_reason, None);
+        self.complete_a_later_run(&route).await;
         self.witness(format!("outside/late_completion/reload={reload}"));
+    }
+
+    /// End a failure streak as production does: a run launched after the last
+    /// failure completes.
+    pub(in super::super::super) async fn complete_a_later_run(&mut self, route: &str) {
+        self.advance(1);
+        let later = self
+            .ok(
+                Caller::Owner,
+                "route.select",
+                json!({"consumer":self.consumer,"requirements":{"iq":30},"pin":route}),
+            )
+            .await;
+        self.advance(1);
+        self.native_health_outcome(&later, RouteOutcome::Completed, None);
     }
 
     fn native_health_outcome(

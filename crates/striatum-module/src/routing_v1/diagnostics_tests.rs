@@ -174,11 +174,11 @@ async fn a_flow_scoped_route_reaches_only_the_allowlisted_ops() {
     hosts(&[("prefrontal", true)]);
     let flow = scoped(&harness, "broca", flow_scope(true)).await;
     // The exact refusal Basal maps as final and never retries.
-    let (ty, body) = flow.call_raw("route.decisions_list", &json!({})).await;
+    let (ty, body) = flow.call_raw("route.explain", &json!({})).await;
     assert_eq!(ty, FrameType::Error);
     assert_eq!(
         String::from_utf8(body).unwrap(),
-        r#"{"code":"flow_scope_not_supported","message":"route.decisions_list does not run under a flow scope; flows may call: diagnostics.findings","detail":{"allowed_ops":["diagnostics.findings"],"op":"route.decisions_list"}}"#
+        r#"{"code":"flow_scope_not_supported","message":"route.explain does not run under a flow scope; flows may call: diagnostics.findings","detail":{"allowed_ops":["diagnostics.findings"],"op":"route.explain"}}"#
     );
     for (method, params) in [
         ("route.select", json!({"consumer": "flow"})),
@@ -205,7 +205,7 @@ async fn a_flow_scoped_route_reaches_only_the_allowlisted_ops() {
     assert_eq!(reply.0, FrameType::Response, "{}", reply.1);
     // A head route is not fenced.
     let head = scoped(&harness, "bridge-relay", head_scope("prefrontal")).await;
-    let reply = head.call("route.decisions_list", &json!({})).await;
+    let reply = head.call("role.describe", &json!({})).await;
     assert_eq!(reply.0, FrameType::Response, "{}", reply.1);
 }
 
@@ -237,8 +237,6 @@ async fn basal_unscoped_routing_calls_are_not_fenced() {
         "{}",
         outcome.1
     );
-    let listed = basal.call("route.decisions_list", &json!({})).await;
-    assert_eq!(listed.0, FrameType::Response, "{}", listed.1);
     // An unscoped route is no flow scope, so the diagnosis stays closed to it.
     let diagnosis = basal.call(OP, &json!({})).await;
     assert_eq!(diagnosis.1["code"], "not_permitted", "{}", diagnosis.1);

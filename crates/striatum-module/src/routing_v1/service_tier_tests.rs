@@ -1466,60 +1466,6 @@ async fn service_tier_refused_pin_records_its_real_reason_once() {
 }
 
 #[tokio::test]
-async fn stamped_legacy_panel_inherits_daemon_project_tier() {
-    use crate::managed_settings::test_daemon::ID;
-
-    let _clock = crate::InjectedClock::set(NOW);
-    let (harness, _) = setup(&["pro_500"], true, true);
-    harness.edit_config(|config| {
-        config["panels"]["audit"] = json!({"top_k":1,"by":"iq"});
-    });
-    let daemon = harness.project_daemon().await;
-    daemon.set(
-        ID,
-        json!({"consumers":{"prefrontal.athena":{"service_tier":"fast"}}}),
-    );
-    let excluded: Vec<_> = harness
-        .store()
-        .get_facts()
-        .unwrap()
-        .iter()
-        .filter(|fact| fact.provider_id != "openai" || fact.model_id != MODEL)
-        .map(|fact| striatum_core::fact_to_route(fact).route_key)
-        .collect();
-    let route = harness.bind(reserved("tier-owner"), Some(ID)).await;
-    let reply = route.call("route.select_panel", &json!({"taskId":"tier-panel","substrate":"broca","panelSpec":{"class":"AUDIT","diversity":"family"},"excludeRouteKeys":excluded})).await;
-    assert_eq!(reply.0, FrameType::Response, "{}", reply.1);
-    let members = reply.1["result"]["members"].as_array().unwrap();
-    assert_eq!(members.len(), 1, "{}", reply.1);
-    assert_eq!(members[0]["promptParams"]["service_tier_chosen"], "fast");
-}
-
-#[tokio::test]
-async fn service_tier_user_settings_reach_legacy_panel_members() {
-    let _clock = crate::InjectedClock::set(NOW);
-    let (harness, _) = setup(&["pro_500"], true, true);
-    harness.edit_config(|config| {
-        config["panels"]["audit"] = json!({"top_k":1,"by":"iq"});
-        config["consumers"]["prefrontal.athena"]["service_tier"] = json!("fast");
-    });
-    let excluded: Vec<_> = harness
-        .store()
-        .get_facts()
-        .unwrap()
-        .iter()
-        .filter(|fact| fact.provider_id != "openai" || fact.model_id != MODEL)
-        .map(|fact| striatum_core::fact_to_route(fact).route_key)
-        .collect();
-    let route = harness.bind(reserved("tier-owner"), None).await;
-    let reply = route.call("route.select_panel", &json!({"taskId":"tier-panel","substrate":"broca","panelSpec":{"class":"AUDIT","diversity":"family"},"excludeRouteKeys":excluded})).await;
-    assert_eq!(reply.0, FrameType::Response, "{}", reply.1);
-    let members = reply.1["result"]["members"].as_array().unwrap();
-    assert_eq!(members.len(), 1, "{}", reply.1);
-    assert_eq!(members[0]["promptParams"]["service_tier_chosen"], "fast");
-}
-
-#[tokio::test]
 async fn service_tier_ultrafast_pro_200_falls_back_to_fast() {
     let _clock = crate::InjectedClock::set(NOW);
     let (harness, _) = setup(&["pro_200"], true, true);

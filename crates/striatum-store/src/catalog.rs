@@ -329,26 +329,12 @@ fn read_catalog_fingerprint_key(
     })
 }
 
+#[cfg(any(test, feature = "test-support"))]
 /// A catalog row with no score, waiting for Fusiform or a hand placement.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UnscoredRow {
     pub route_key: String,
-}
-
-/// An operator-scored route whose catalog row states no canonical model id,
-/// so its score cannot be shared with other routes of the same model.
-#[derive(Debug, Clone, PartialEq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct CanonicalGapRow {
-    pub route_key: String,
-    /// `curated` (migration seed) or `override` (operator write).
-    pub source: String,
-    pub elo: f64,
-    pub eq: f64,
-    /// Whether Fusiform serves this route at all. `false` means the catalog has
-    /// no row for it, so there is nothing for Fusiform to annotate yet.
-    pub fusiform_served: bool,
 }
 
 pub(super) fn row_to_fact(row: &Row<'_>) -> rusqlite::Result<ModelFact> {
@@ -975,67 +961,6 @@ impl SqliteRouteStateStore {
             .map_err(err)
     }
 
-    /// Every routable route key carrying an operator score whose catalog row
-    /// states no canonical id. These routes neither lend nor borrow a shared
-    /// score; the list is what to ask Fusiform to identify. Deprecated routes
-    /// are left out: they are never offered.
-    pub fn list_canonical_gaps(&self) -> RouteStateResult<Vec<CanonicalGapRow>> {
-        let rows = self
-            .store
-            .with_conn(|c: &Connection| {
-                let mut stmt = c.prepare(
-                    "SELECT route_key, source, scores_json, facts_source
-                     FROM model_facts
-                     WHERE (canonical_id IS NULL OR trim(canonical_id) = '')
-                       AND source IN ('seed', 'override')
-                       AND COALESCE(fusiform_present, 1) = 1
-                       AND COALESCE(upstream_status, '') != 'deprecated'
-                     ORDER BY route_key",
-                )?;
-                let rows = stmt.query_map([], |row| {
-                    let scores = stored_scores(&row.get::<_, String>(2)?);
-                    Ok(CanonicalGapRow {
-                        route_key: row.get(0)?,
-                        source: FactSource::parse(&row.get::<_, String>(1)?)
-                            .provenance()
-                            .as_str()
-                            .to_string(),
-                        elo: scores.elo,
-                        eq: scores.eq,
-                        fusiform_served: row.get::<_, Option<String>>(3)?.as_deref()
-                            == Some("fusiform"),
-                    })
-                })?;
-                rows.collect::<rusqlite::Result<Vec<_>>>()
-            })
-            .map_err(err)?;
-        // Same test as score sharing: a curated stamp with no Elo is not a score.
-        Ok(rows
-            .into_iter()
-            .filter(|row| row.elo.is_finite() && row.elo > 0.0)
-            .collect())
-    }
-
-    /// Route keys of one model (all rows with this canonical id) at `variant`,
-    /// for a score placement that covers every route of the model.
-    pub fn route_keys_for_canonical_id(
-        &self,
-        canonical_id: &str,
-        variant: Option<&str>,
-    ) -> RouteStateResult<Vec<String>> {
-        self.store
-            .with_conn(|c: &Connection| {
-                let mut stmt = c.prepare(
-                    "SELECT route_key FROM model_facts
-                     WHERE canonical_id = ?1 AND variant IS ?2
-                     ORDER BY route_key",
-                )?;
-                let rows = stmt.query_map(params![canonical_id, variant], |row| row.get(0))?;
-                rows.collect::<rusqlite::Result<Vec<String>>>()
-            })
-            .map_err(err)
-    }
-
     /// Read the last Fusiform snapshot cursor committed with catalog facts.
     pub fn fusiform_catalog_cursor(&self) -> RouteStateResult<Option<FusiformCatalogCursor>> {
         self.store
@@ -1100,7 +1025,7 @@ impl SqliteRouteStateStore {
         })
     }
 
-    /// Credential metadata's `provider_ids` and explicit `route.model_upsert`
+    /// Credential metadata's `provider_ids` and explicit settings
     /// requests name providers the operator intends to use. Admit their rows
     /// without importing thousands of models under unrelated providers.
     pub fn apply_fusiform_catalog_for_providers(
@@ -1146,6 +1071,7 @@ impl SqliteRouteStateStore {
     /// Routable catalog rows that still have no score after same-model sharing:
     /// a route that borrows its model's placement is not awaiting one, and a
     /// route the upstream marks deprecated will never be offered.
+    #[cfg(any(test, feature = "test-support"))]
     pub fn list_unscored_rows(&self) -> RouteStateResult<Vec<UnscoredRow>> {
         let mut rows = self
             .read_resolved_fact_rows()?
@@ -1319,9 +1245,8 @@ impl crate::AccountTx<'_> {
                         }
                         // Discover models only under providers already in the store
                         // or authorized by credential metadata or a score placement.
-                        // Importing every provider would turn route.list_unscored
-                        // into thousands of unrelated rows instead of an operator
-                        // worklist, and deepen every selection's candidate scan.
+                        // Importing every provider would store thousands of
+                        // unrelated rows and deepen every selection's candidate scan.
                         let known_provider = stored_models.contains_key(&fact.provider_id);
                         if !known_provider && !mapped_providers.contains(&fact.provider_id) {
                             continue;

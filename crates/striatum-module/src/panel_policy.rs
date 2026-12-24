@@ -1,39 +1,8 @@
-//! Translate the panel wire request and the live operator policy into routing inputs.
+//! Translate the live operator policy into panel inputs.
 
 use crate::config_policy::{ExtraRanking, PanelPolicies, Ranking};
-use serde::{Deserialize, Serialize};
-use striatum_core::panel::{
-    ClassPanelPolicy, PanelClass, PanelDiversity, PanelExtraOrder, PanelOrder, PanelSpec,
-};
+use striatum_core::panel::{ClassPanelPolicy, PanelClass, PanelExtraOrder, PanelOrder};
 use striatum_core::{fact_route_key, ExclusionPolicy, ExclusionSpecs, ModelFact};
-
-/// Decode retired size, IQ-floor and diversity hints without letting them
-/// override the width, quality bar or family rule in the operator's class policy.
-#[derive(Debug, Clone, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub(crate) struct PanelRequestSpec {
-    pub class: PanelClass,
-    #[serde(default)]
-    size: usize,
-    #[serde(default)]
-    iq_floor: f64,
-    #[serde(default)]
-    diversity: Option<PanelDiversity>,
-    #[serde(default)]
-    temperature_spread: Option<Vec<f64>>,
-}
-
-impl PanelRequestSpec {
-    pub(crate) fn selection_spec(&self) -> PanelSpec {
-        PanelSpec {
-            class: self.class,
-            size: 1,
-            iq_floor: 0.0,
-            diversity: PanelDiversity::Family,
-            temperature_spread: self.temperature_spread.clone(),
-        }
-    }
-}
 
 /// The operator's own policy for a class, when settings name one; otherwise the
 /// class runs on `ClassPanelPolicy::default_for_class`.

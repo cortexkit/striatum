@@ -246,65 +246,6 @@ async fn route_explain_serves_core_fields_from_a_compacted_decision() {
 }
 
 #[tokio::test]
-async fn route_decisions_list_composes_target_agent_and_since_filters() {
-    let rig = Rig::new("route-decisions-list-filters");
-    let store = Arc::new(rig.open_store());
-    for (id, target_agent, route_key) in [
-        ("dec-old-mason", "mason", "p/old"),
-        ("dec-new-mason", "mason", "p/new"),
-        ("dec-new-explore", "explore", "p/other"),
-    ] {
-        store
-            .record_decision(&DecisionInput {
-                decision_id: Some(id.into()),
-                target_agent: target_agent.into(),
-                requirements_json: "{}".into(),
-                selected_route_key: Some(route_key.into()),
-                score_json: "null".into(),
-                rejected_json: "[]".into(),
-                anchor_version: ANCHOR_VERSION,
-                ..Default::default()
-            })
-            .unwrap();
-    }
-    let connection = rusqlite::Connection::open(rig.dir.join("store.db")).unwrap();
-    for (id, created_at) in [
-        ("dec-old-mason", 1_000_i64),
-        ("dec-new-mason", 6_000_i64),
-        ("dec-new-explore", 7_000_i64),
-    ] {
-        connection
-            .execute(
-                "UPDATE model_route_decisions SET created_at=?1 WHERE id=?2",
-                rusqlite::params![created_at, id],
-            )
-            .unwrap();
-    }
-
-    let response = run_route_wire_request(
-        &store,
-        json!({
-            "method": ROUTE_DECISIONS_LIST_OP,
-            "params": { "target_agent": "mason", "since_ms": 5_000 },
-        }),
-    )
-    .await;
-    assert_eq!(response.header.ty, FrameType::Response);
-    let body: serde_json::Value = serde_json::from_slice(&response.body).unwrap();
-    assert_eq!(
-        body["result"]["decisions"],
-        json!([{
-            "decisionID": "dec-new-mason",
-            "createdAtMs": 6_000,
-            "selectedRouteKey": "p/new",
-            "decisionKind": "single",
-            "topRejectionReason": null,
-            "topRejectionCount": 0,
-        }])
-    );
-}
-
-#[tokio::test]
 async fn route_explain_unknown_id_names_key_and_retention() {
     let rig = Rig::new("route-explain-missing");
     let store = Arc::new(rig.open_store());
@@ -347,40 +288,10 @@ async fn route_explain_exactly_one_key_validation_does_not_mutate_decisions() {
             .contains("exactly one of decisionID or sendID"));
     }
     assert!(store
-        .list_decisions(&DecisionListFilter {
+        .list_decisions(&striatum_store::DecisionListFilter {
             limit: 20,
             ..Default::default()
         })
         .unwrap()
         .is_empty());
-}
-
-#[tokio::test]
-async fn route_resolve_policy_dispatches_as_a_read_only_wire_query() {
-    let request = json!({
-        "method": ROUTE_RESOLVE_POLICY_OP,
-        "params": {
-            "availableModels": ["fixture/a", "fixture/b"],
-            "routingPolicy": {
-                "exclude": ["fixture/a"],
-                "subscription": ["fixture"],
-            },
-            "providerAuthTypes": { "fixture": "api" }
-        }
-    });
-    let (response, _rig, _store) = run_select_panel_wire_request(
-        "resolve-policy-wire",
-        &serde_json::to_string(&request).unwrap(),
-    )
-    .await;
-    assert_eq!(response.header.ty, FrameType::Response);
-    let body: serde_json::Value = serde_json::from_slice(&response.body).unwrap();
-    assert_eq!(
-        body["result"],
-        json!({
-            "availableModels": ["fixture/a", "fixture/b"],
-            "subscriptionKeys": [],
-            "connectedModelCount": 2,
-        })
-    );
 }

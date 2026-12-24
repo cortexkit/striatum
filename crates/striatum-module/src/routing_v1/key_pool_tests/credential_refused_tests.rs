@@ -295,18 +295,28 @@ async fn replaced_api_key_ends_reported_pool_billing_wall_not_rate_limit() {
     let _clock = crate::InjectedClock::set(1_800_000_000_000);
     let harness = harness_with_routed_accounts(Some(&["apikey"]));
     relist_key(&harness, POOL_KEY, "v2", |row| row.record_version = 2);
-    let operator = harness.bind(json!({"kind":"direct"}), None).await;
     let now = crate::now_ms() as i64;
-    for kind in ["billing_exhausted", "rate_limited"] {
-        result(
-            operator
-                .call(
-                    "route.pool_wall",
-                    &json!({"provider":POOL,"credentialId":POOL_KEY,
-            "kind":kind,"untilMs":now+60_000}),
-                )
-                .await,
-        );
+    let listed = harness
+        .credentials()
+        .lock()
+        .unwrap()
+        .pool_billing_fingerprint(POOL_KEY);
+    for (kind, reason, listing) in [
+        (
+            striatum_store::PoolWallKind::Billing,
+            "billing_exhausted",
+            listed.as_deref(),
+        ),
+        (
+            striatum_store::PoolWallKind::RateLimited,
+            "rate_limited",
+            None,
+        ),
+    ] {
+        harness
+            .store()
+            .pool_wall_with_listing(POOL, POOL_KEY, kind, now + 60_000, reason, now, listing)
+            .unwrap();
     }
     let states = harness.store().pool_key_states(POOL, now).unwrap();
     assert_eq!(states[POOL_KEY].walled_until_ms, Some(now + 60_000));
@@ -677,7 +687,7 @@ async fn credential_refused_extends_never_shortens_and_operator_clears() {
         observe(&runner, delayed).await;
         assert_eq!(deadline(), longer);
 
-        let operator = harness.bind(reserved("core"), None).await;
+        let operator = harness.bind(json!({"kind":"direct"}), None).await;
         let cleared = operator
             .call(
                 "route.clear_cooldown",

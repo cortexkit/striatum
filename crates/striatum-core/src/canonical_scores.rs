@@ -75,7 +75,7 @@ pub struct CanonicalScoreResolution {
 }
 
 /// Whether a fact carries a score an operator placed (a migration seed or a
-/// `route.model_upsert`/config override). A row stamped curated with no Elo
+/// a settings override). A row stamped curated with no Elo
 /// has nothing to share and may borrow instead.
 pub fn has_operator_score(fact: &ModelFact) -> bool {
     matches!(

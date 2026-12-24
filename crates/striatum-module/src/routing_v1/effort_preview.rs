@@ -246,17 +246,6 @@ pub(crate) struct Grade {
 }
 
 impl Choice {
-    pub fn source(&self) -> &'static str {
-        match self.effort_source {
-            Source::Pin => "pin",
-            Source::WorkloadDefault => "workload_default",
-            Source::Graded => "graded",
-            Source::VendorDefault => "vendor_default",
-            Source::None => "none",
-            Source::MinimumRaised => "minimum_raised",
-        }
-    }
-
     pub fn apply_prompt_map(&self, params: &mut serde_json::Map<String, Value>) {
         params.remove("variant");
         params.remove("reasoningEffort");

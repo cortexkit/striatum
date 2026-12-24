@@ -192,7 +192,13 @@ async fn explicit_harness_needs_report_each_pairs_missing_names() {
         let eligible = selected(route.call("route.select", &params).await);
         assert_eq!(eligible["runner"]["harness"], "primary");
         let reset = crate::now_ms() as u64 + 60_000;
-        let cooldown = route
+        let coordination = harness
+            .bind(
+                crate::routing_v1::conformance_tests::reserved("prefrontal"),
+                None,
+            )
+            .await;
+        let cooldown = coordination
             .call(
                 "route.record_cooldown",
                 &json!({

@@ -58,52 +58,6 @@ impl SelectParams {
     }
 }
 
-#[derive(Debug, Deserialize)]
-pub(super) struct SelectPanelBody {
-    pub(super) params: SelectPanelParams,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub(super) struct SelectPanelParams {
-    #[serde(default, rename = "service_tier")]
-    pub(super) service_tier: Option<cortexkit_role_routing::service_tier::ServiceTier>,
-    #[serde(default, rename = "workspace_root", alias = "workspaceRoot")]
-    pub(super) _workspace_root: Option<String>,
-    #[serde(default)]
-    pub(super) package_tokens: Option<usize>,
-    pub(super) panel_spec: panel_policy::PanelRequestSpec,
-    /// The substrate this panel's legs will dispatch on, resolved by the caller
-    /// at launch. It decides which availability list the seats are judged
-    /// against; absent or unknown keeps the caller's host provider list.
-    #[serde(default)]
-    pub(super) substrate: Option<String>,
-    #[serde(default)]
-    pub(super) selection: Option<PanelSelection>,
-    #[serde(default)]
-    pub(super) roster: Vec<serde_json::Value>,
-    #[serde(default)]
-    pub(super) available_models: Vec<String>,
-    #[serde(default)]
-    pub(super) exclude_route_keys: Vec<String>,
-    #[serde(default)]
-    pub(super) required_capabilities: Option<RequiredCapabilities>,
-    #[serde(default)]
-    pub(super) subscription_keys: Vec<String>,
-    #[serde(default)]
-    pub(super) task_id: Option<String>,
-    #[serde(default)]
-    pub(super) seed: Option<String>,
-    #[serde(default)]
-    pub(super) parent_session_id: Option<String>,
-    #[serde(default)]
-    pub(super) harness: Option<String>,
-    #[serde(default, alias = "project_root")]
-    pub(super) project_root: Option<String>,
-    #[serde(default, rename = "sendID")]
-    pub(super) send_id: Option<String>,
-}
-
 /// Host auth facts come only from the request. Non-host selection classifies
 /// each serving credential directly from the vault in the shared candidate pass.
 pub(super) fn provider_auth_types(
@@ -120,24 +74,6 @@ pub(super) fn policy_sources_line(operator: &ModelRoutingPolicyInput) -> String 
         config_overrides::operator_policy_revision(operator),
         operator.exclude.len(),
     )
-}
-
-pub(super) fn claim_ignored_caller_policy_warning(sent: bool, warned: &Once) -> bool {
-    if !sent {
-        return false;
-    }
-    let mut claimed = false;
-    warned.call_once(|| claimed = true);
-    claimed
-}
-
-pub(super) fn warn_ignored_caller_policy_once(sent: bool) {
-    static WARNED: Once = Once::new();
-    if claim_ignored_caller_policy_warning(sent, &WARNED) {
-        eprintln!(
-            "[striatum] ignoring caller-supplied model routing policy; configure model_routing in ~/.config/cortexkit/striatum.jsonc"
-        );
-    }
 }
 
 pub(super) struct PreparedSelectionInputs {
@@ -669,16 +605,8 @@ pub(super) async fn handle_legacy_request(
         )
         .await;
     }
-    if envelope.method == ROUTE_SELECT_PANEL_OP {
-        crate::info_operator(format!(
-            "[routing] legacy panel call principal={}",
-            caller.principal
-        ));
-    }
-
     if envelope.method == ROUTE_CATALOG_TARGETS_OP {
-        return crate::catalog_targets::serve(frame, &caller.principal, writer, broca_credentials)
-            .await;
+        return crate::catalog_targets::serve(frame, writer, broca_credentials).await;
     }
     if envelope.method == ROUTE_HEAD_CHOICES_OP {
         return crate::head_choices::serve(
@@ -689,65 +617,6 @@ pub(super) async fn handle_legacy_request(
             broca_credentials,
         )
         .await;
-    }
-
-    if envelope.method == QUOTA_STATUS_OP {
-        let consumer = quota_cache.lock().ok().map(|cache| cache.consumer.clone());
-        let (available, refreshed_at_ms, providers, healthy, last_error, restored_from_ms) =
-            match quota_cache.lock() {
-                Ok(g) => (
-                    g.available,
-                    g.refreshed_at_ms,
-                    g.windows.len(),
-                    g.windows.iter().filter(|w| w.is_healthy()).count(),
-                    g.last_error.clone(),
-                    g.restored_from_ms,
-                ),
-                Err(_) => (false, 0, 0, 0, Some("cache poisoned".to_string()), None),
-            };
-        let body = serde_json::to_vec(&json!({ "result": {
-            "available": available,
-            "refreshedAtMs": refreshed_at_ms,
-            "providerCount": providers,
-            "healthyCount": healthy,
-            "lastError": last_error,
-            "restoredFromMs": restored_from_ms,
-            "staleAfterMs": QUOTA_STALE_AFTER_MS,
-            "staleAgeMs": stale_quota_age_ms(refreshed_at_ms, now_ms()),
-            "consumer": consumer,
-        }}))
-        .map_err(ModuleError::Json)?;
-        let response = Frame::build_with_version(
-            ver,
-            FrameType::Response,
-            Flags::new(false, Priority::Interactive, false),
-            channel,
-            epoch,
-            corr,
-            body,
-        )
-        .map_err(|e| ModuleError::Message(e.to_string()))?;
-        return send(writer, response).await;
-    }
-
-    if envelope.method == ROUTE_ACCOUNT_QUOTA_STATUS_OP {
-        let status = match ACCOUNT_QUOTA.get().map(|state| state.lock()) {
-            Some(Ok(guard)) => account_quota::status_json(&guard, now_ms() as i64),
-            Some(Err(_)) => json!({ "error": "account quota state poisoned" }),
-            None => json!({ "error": "account quota state not initialized yet" }),
-        };
-        let body = serde_json::to_vec(&json!({ "result": status })).map_err(ModuleError::Json)?;
-        let response = Frame::build_with_version(
-            ver,
-            FrameType::Response,
-            Flags::new(false, Priority::Interactive, false),
-            channel,
-            epoch,
-            corr,
-            body,
-        )
-        .map_err(|e| ModuleError::Message(e.to_string()))?;
-        return send(writer, response).await;
     }
 
     if account_selection::handles(&envelope.method) {
@@ -892,23 +761,14 @@ pub(super) async fn handle_legacy_request(
         )
         .await;
     }
-    if envelope.method == ROUTE_CLEAR_FAILURE_BACKOFF_OP {
-        return handle_clear_failure_backoff(frame, writer, store).await;
-    }
     if envelope.method == ROUTE_CLEAR_COOLDOWN_OP {
         return handle_clear_cooldown(frame, writer, store).await;
     }
     if envelope.method == ROUTE_CLEAR_CREDENTIAL_FENCES_OP {
-        return clear_credential_fences_for(frame, &caller.principal, writer, store).await;
-    }
-    if envelope.method == ROUTE_COOLDOWN_STATUS_OP {
-        return handle_cooldown_status(frame, writer, store).await;
+        return handle_clear_credential_fences(frame, writer, store).await;
     }
     if envelope.method == ROUTE_EXPLAIN_OP {
         return handle_route_explain(frame, writer, store, operator_config_path).await;
-    }
-    if envelope.method == ROUTE_DECISIONS_LIST_OP {
-        return handle_route_decisions_list(frame, writer, store).await;
     }
     if envelope.method == diagnostics_findings::OP {
         return diagnostics_findings::handle(
@@ -922,103 +782,6 @@ pub(super) async fn handle_legacy_request(
         )
         .await;
     }
-    if envelope.method == ROUTE_RESOLVE_POLICY_OP {
-        return handle_resolve_policy(frame, writer, operator_config_path).await;
-    }
-    if envelope.method == ROUTE_MODEL_FACT_OP {
-        return handle_model_fact(frame, writer, store).await;
-    }
-    if envelope.method == ROUTE_MODEL_FACTS_OP {
-        return handle_model_facts(frame, writer, store, operator_config_path).await;
-    }
-    if envelope.method == ROUTE_MODEL_UPSERT_OP {
-        let ladder_sources =
-            winner_ladder::LadderSources::live(routing_config_path, operator_config_path);
-        return handle_model_upsert(frame, writer, store, &ladder_sources, broca_credentials).await;
-    }
-    if envelope.method == ROUTE_LIST_UNSCORED_OP {
-        return handle_list_unscored(frame, writer, store).await;
-    }
-    if envelope.method == ROUTE_LIST_CANONICAL_GAPS_OP {
-        return handle_list_canonical_gaps(frame, writer, store).await;
-    }
-    if key_pool::handles(&envelope.method) {
-        // The pool's providers resolve from the stored catalog rows and the
-        // vault listing.
-        let facts = match store.get_facts() {
-            Ok(facts) => facts,
-            Err(error) => {
-                return send_route_error(
-                    writer,
-                    ver,
-                    channel,
-                    epoch,
-                    corr,
-                    "store_error",
-                    &format!("key pool: {error}"),
-                )
-                .await;
-            }
-        };
-        let catalog_targets = broca_credentials
-            .lock()
-            .map(|credentials| credentials.catalog_targets(&facts))
-            .unwrap_or_default();
-        let reply = key_pool::handle(
-            &envelope.method,
-            &frame.body,
-            &key_pool::PoolCtx {
-                config: Some(&live_config),
-                store: store.as_ref(),
-                credentials: broca_credentials,
-                catalog_targets: &catalog_targets,
-                now_ms: now_ms() as i64,
-            },
-        );
-        return send_pool_reply(writer, ver, channel, epoch, corr, reply).await;
-    }
-    let billing_ready = if envelope.method == ROUTE_SELECT_PANEL_OP {
-        broca_credentials::wait_for_billing_catalog(broca_credentials, Duration::from_secs(3)).await
-    } else {
-        true
-    };
-    if !billing_ready {
-        let body = serde_json::to_vec(&ErrorBody {
-            code: "routing_not_ready".into(),
-            message: "routing pricing is awaiting its first billing-plane load; retry shortly"
-                .into(),
-            detail: Some(json!({"retryable": true, "retry_after_ms": 1000})),
-        })
-        .map_err(ModuleError::Json)?;
-        return send(
-            writer,
-            Frame::build_with_version(
-                ver,
-                FrameType::Error,
-                Flags::new(false, Priority::Interactive, false),
-                channel,
-                epoch,
-                corr,
-                body,
-            )
-            .map_err(|e| ModuleError::Message(e.to_string()))?,
-        )
-        .await;
-    }
-    if envelope.method == ROUTE_SELECT_PANEL_OP {
-        return handle_select_panel(
-            frame,
-            caller,
-            writer,
-            quota_cache,
-            store,
-            routing_config_path,
-            operator_config_path,
-            broca_credentials,
-        )
-        .await;
-    }
-
     send_route_error(
         writer,
         ver,
@@ -1029,34 +792,6 @@ pub(super) async fn handle_legacy_request(
         &format!("unknown method '{}'", envelope.method),
     )
     .await
-}
-
-/// Panel legs use the substrate that sends. Claustrum's complete mappings
-/// restrict Broca to credentialed providers; incomplete/stale listings fall
-/// back to the served catalog, just like single-route Broca selection.
-pub(super) fn panel_availability(
-    requested_substrate: Option<&str>,
-    host_available_models: HashSet<String>,
-    facts: &[ModelFact],
-    broca_credentials: &SharedBrocaCredentials,
-) -> (AvailabilitySubstrate, HashSet<String>) {
-    if !is_broca_substrate(requested_substrate) {
-        return (AvailabilitySubstrate::Host, host_available_models);
-    }
-    let (available, fallback) = broca_served_routes(facts, broca_credentials);
-    let substrate = if fallback.is_some() {
-        AvailabilitySubstrate::BrocaServedCatalog
-    } else {
-        AvailabilitySubstrate::Broca
-    };
-    (substrate, available.into_iter().collect())
-}
-
-pub(crate) fn needs_runner_pin(
-    catalog_targets: &std::collections::BTreeMap<String, String>,
-    provider: &str,
-) -> bool {
-    key_pool::is_pool_provider(catalog_targets, provider)
 }
 
 /// The Broca launch target for a selected route: the plain translation for an
@@ -1083,7 +818,7 @@ pub(crate) fn runner_for_route(
     ),
     LaunchRefusal,
 > {
-    if !needs_runner_pin(catalog_targets, provider) {
+    if !key_pool::is_pool_provider(catalog_targets, provider) {
         if let Some(classes) = classes {
             // The claim answers whether the launch must pin its credential,
             // decided on the state it claimed on, not on the selection's
@@ -1133,17 +868,6 @@ pub(crate) fn runner_for_route(
     Ok((grant.runner.clone(), Some(grant)))
 }
 
-/// The session a selection's pool lease belongs to: the caller's task, else its
-/// send, else this decision alone (its lease then simply expires).
-fn pool_session(task_id: Option<&str>, send_id: Option<&str>, fallback: &str) -> String {
-    task_id
-        .or(send_id)
-        .map(str::trim)
-        .filter(|id| !id.is_empty())
-        .unwrap_or(fallback)
-        .to_string()
-}
-
 /// A runner's name as prose capitalizes it: `broca` reads as `Broca`.
 #[cfg(test)]
 fn runner_title(runner: &str) -> String {
@@ -1154,11 +878,8 @@ fn runner_title(runner: &str) -> String {
         .unwrap_or_default()
 }
 
-fn is_broca_substrate(requested_substrate: Option<&str>) -> bool {
-    requested_substrate.map(str::trim) == Some(legacy_wire::BROCA)
-}
-
 /// Read the cached metadata only; selection never waits on the vault.
+#[cfg(test)]
 fn broca_served_routes(
     facts: &[ModelFact],
     broca_credentials: &SharedBrocaCredentials,
@@ -1183,8 +904,7 @@ impl SelectAvailability {
     }
 }
 
-/// Test probe for caller-list versus Broca-served availability. Production
-/// panel availability reads the same credential mapping through panel_availability.
+/// Test probe for caller-list versus Broca-served availability.
 #[cfg(test)]
 pub(super) fn select_availability(
     requested_substrate: Option<&str>,
@@ -1192,7 +912,7 @@ pub(super) fn select_availability(
     facts: &[ModelFact],
     broca_credentials: &SharedBrocaCredentials,
 ) -> SelectAvailability {
-    if !is_broca_substrate(requested_substrate) {
+    if requested_substrate.map(str::trim) != Some(legacy_wire::BROCA) {
         return SelectAvailability::host(host_available_models);
     }
     let (models, fallback) = broca_served_routes(facts, broca_credentials);
@@ -1209,597 +929,6 @@ pub(super) fn select_availability(
         models,
         note: Some(note),
     }
-}
-
-async fn handle_select_panel(
-    frame: Frame,
-    caller: &routing_v1::Caller,
-    writer: &mpsc::Sender<Frame>,
-    quota_cache: &SharedQuotaCache,
-    store: &SharedStore,
-    routing_config_path: &Path,
-    operator_config_path: &Path,
-    broca_credentials: &SharedBrocaCredentials,
-) -> Result<(), ModuleError> {
-    let channel = frame.header.channel;
-    let epoch = frame.header.epoch;
-    let corr = frame.header.corr;
-    let ver = frame.header.ver;
-    let live_config = config_overrides::live_config(routing_config_path);
-    let operator_config = if operator_config_path == routing_config_path {
-        Arc::clone(&live_config)
-    } else {
-        config_overrides::live_config(operator_config_path)
-    };
-    let operator_policy = operator_config.operator_policy_ref();
-    let params = match serde_json::from_slice::<SelectPanelBody>(&frame.body) {
-        Ok(body) => body.params,
-        Err(e) => {
-            return send_route_error(
-                writer,
-                ver,
-                channel,
-                epoch,
-                corr,
-                "invalid_request",
-                &format!("route.select_panel params not decodable: {e}"),
-            )
-            .await;
-        }
-    };
-    if params.selection == Some(PanelSelection::Roster) || !params.roster.is_empty() {
-        return send_route_error(
-            writer,
-            ver,
-            channel,
-            epoch,
-            corr,
-            "roster_removed",
-            "route.select_panel rosters are removed; configure model_routing.panels instead",
-        )
-        .await;
-    }
-    let mut prepared = match prepare_selection_inputs(quota_cache, store, &live_config) {
-        Ok(prepared) => prepared,
-        Err(e) => {
-            return send_route_error(writer, ver, channel, epoch, corr, "store_error", &e).await;
-        }
-    };
-    let outcome = live_config.apply(&mut prepared.facts);
-    let (routing_config, policy_revision) = (outcome.routing_config, outcome.policy_revision);
-    let provenance = DecisionProvenance {
-        quota_signal_json: prepared.quota_signal_json.clone(),
-        policy_revision,
-        anchor_version: routing_config.overqualification.mode.anchor_version(),
-    };
-    // Providers with no catalog rows borrow their catalog provider's rows;
-    // the operator's subscription coverage, never the caller's
-    // subscriptionKeys, prices and admits panel candidates.
-    let catalog_targets = broca_credentials
-        .lock()
-        .map(|credentials| {
-            credentials.catalog_retirements.overlay(&mut prepared.facts);
-            credentials.catalog_targets(&prepared.facts)
-        })
-        .unwrap_or_default();
-    striatum_core::score_alias::append_alias_rows(&mut prepared.facts, &catalog_targets);
-    crate::account_state::published(store, now_ms() as i64)
-        .map_err(|error| ModuleError::Message(error.to_string()))?
-        .overlay_model_retirements(&mut prepared.facts);
-    prepared.facts.retain(|fact| fact.mode_of.is_none());
-    if let Ok(credentials) = broca_credentials.lock() {
-        credentials.price_facts(&mut prepared.facts, live_config.pricing());
-    }
-    live_config.apply(&mut prepared.facts);
-    let panel_consumer = if params.panel_spec.class == striatum_core::panel::PanelClass::Lab {
-        select_policy::Consumer::Lab
-    } else {
-        select_policy::Consumer::Athena
-    };
-    let mut classes = account_selection::ClassContext::read_with_catalog(
-        store,
-        broca_credentials,
-        live_config.clone(),
-        ACCOUNT_QUOTA.get(),
-        prepared.facts.clone(),
-        &prepared.catalog_snapshot,
-        now_ms() as i64,
-    )
-    .map_err(ModuleError::Message)?;
-    let registry = broca_credentials
-        .lock()
-        .map(|credentials| {
-            routing_v1::runners::Registry::build(
-                operator_config.as_ref(),
-                &credentials,
-                &prepared.facts,
-                now_ms(),
-            )
-        })
-        .unwrap_or_default();
-    let tier_settings = match caller.stamped_project() {
-        Some(project) => crate::managed_settings::project_view(routing_config_path, project)
-            .await
-            .map(|view| crate::tier_settings::Layers::new(view.consumers.clone(), None))
-            .unwrap_or_default(),
-        None => crate::tier_settings::Layers::default(),
-    };
-    let resolver = tier_settings.tier_resolver(&operator_config, panel_consumer.id());
-    let tiers = classes.apply_configured_service_tiers(
-        &mut prepared.facts,
-        |fact| {
-            params
-                .service_tier
-                .or_else(|| resolver.resolve(&fact.provider_id, &fact.model_id))
-        },
-        &registry.policies(),
-        &registry,
-        false,
-    );
-    // Broca seats acquire their pool lease below. Defer those account gates so
-    // a refused lease records the exact blocked keys before panel reselection.
-    let defer_pool_pin = is_broca_substrate(params.substrate.as_deref());
-    classes.apply_eligibility(
-        &mut prepared.snapshot,
-        &prepared.facts,
-        false,
-        defer_pool_pin,
-    );
-    classes.apply_legacy_route_fences(
-        &mut prepared.snapshot,
-        &prepared.facts,
-        false,
-        defer_pool_pin,
-    );
-    warn_ignored_caller_policy_once(!params.subscription_keys.is_empty());
-    let resolved_policy = striatum_core::launch_policy::resolve_compiled_routing_policy(
-        params.available_models.iter().cloned(),
-        operator_config.compiled_routing_policy(),
-        &ModelRoutingPolicyInput::default(),
-        &provider_auth_types(None),
-        &catalog_targets,
-        false,
-    );
-    let mut subscription_keys: HashSet<String> =
-        resolved_policy.subscription_keys.into_iter().collect();
-    if let Ok(credentials) = broca_credentials.lock() {
-        let key_plan_covered = crate::plan_coverage::key_plan_covered_routes(
-            &credentials,
-            &prepared.facts,
-            &catalog_targets,
-        );
-        crate::plan_coverage::extend_subscription_keys(
-            &mut subscription_keys,
-            &operator_config.compiled_routing_policy().subscription,
-            &key_plan_covered,
-        );
-    }
-    let (availability_substrate, available_models) = panel_availability(
-        params.substrate.as_deref(),
-        resolved_policy.available_models.into_iter().collect(),
-        &prepared.facts,
-        broca_credentials,
-    );
-    #[derive(Default)]
-    struct PanelAvailability {
-        models: HashSet<String>,
-        rejected: HashMap<String, String>,
-    }
-    let mut mapped_availability = PanelAvailability::default();
-    for fact in &prepared.facts {
-        let route = fact_route_keys(fact);
-        if available_models.contains(&route.route_key)
-            || available_models.contains(&route.capacity_key)
-        {
-            mapped_availability.models.insert(route.route_key);
-        } else {
-            mapped_availability.rejected.insert(
-                route.route_key,
-                format!(
-                    "harness {} does not serve this route for this request",
-                    legacy_wire::BROCA
-                ),
-            );
-        }
-    }
-    if availability_substrate != AvailabilitySubstrate::Host {
-        if let Ok(credentials) = broca_credentials.lock() {
-            let served = credentials.statically_served_routes(&prepared.facts);
-            let registry = routing_v1::runners::Registry::build(
-                operator_config.as_ref(),
-                &credentials,
-                &prepared.facts,
-                prepared.now as u64,
-            );
-            let runners = registry.policies();
-            for fact in &prepared.facts {
-                let route = fact_route_keys(fact);
-                let can_run = runners.iter().any(|runner| {
-                    registry.can_run(&runner.module, &route.route_key, &route.capacity_key)
-                });
-                let state = prepared
-                    .snapshot
-                    .by_route
-                    .entry(route.route_key.clone())
-                    .or_default();
-                if !served.contains(&route.route_key) || !can_run {
-                    state.statically_routable = Some(false);
-                } else if served.contains(&route.route_key)
-                    && (!mapped_availability.models.contains(&route.route_key)
-                        || mapped_availability.rejected.contains_key(&route.route_key))
-                {
-                    state.statically_routable.get_or_insert(true);
-                }
-            }
-        }
-    }
-    // Broca legs have no route.select of their own, so their availability is
-    // recorded here for the winner ladder. Host-list panels are not recorded:
-    // the host's ladder follows route.select, whose list is already fenced by
-    // the operator's exclusions, and alternating two differently fenced lists
-    // would read as an availability change on every other request.
-    if availability_substrate != AvailabilitySubstrate::Host {
-        winner_ladder::observed_selections().record(
-            winner_ladder::LadderKey::new(
-                winner_ladder::SUBSTRATE_BROCA,
-                winner_ladder::CALLER_CLASS_PANEL,
-            ),
-            mapped_availability.models.iter().cloned(),
-            subscription_keys.iter().cloned(),
-            prepared.snapshot.clone(),
-        );
-    }
-    let class = params.panel_spec.class;
-    let groups = live_config.exclude_groups();
-    let group = if class == striatum_core::panel::PanelClass::Lab {
-        &groups.lab
-    } else {
-        &groups.athena
-    };
-    let operator_exclude_keys = panel_policy::operator_exclusions(
-        &prepared.facts,
-        &operator_config
-            .routing_policy_for(panel_consumer.id())
-            .input
-            .exclude,
-        group,
-    );
-    let policy = panel_policy::class_policy(live_config.panels(), class);
-    let canonical_ids = match panel_canonical_ids(store, &prepared.facts, &catalog_targets) {
-        Ok(canonical_ids) => canonical_ids,
-        Err(e) => {
-            return send_route_error(
-                writer,
-                ver,
-                channel,
-                epoch,
-                corr,
-                "store_error",
-                &format!("reading canonical model ids: {e}"),
-            )
-            .await;
-        }
-    };
-    let context = striatum_core::panel::PanelSelectionContext {
-        seed: params
-            .seed
-            .as_ref()
-            .or(params.task_id.as_ref())
-            .cloned()
-            .unwrap_or_default(),
-        pins: striatum_core::panel::PanelPins {
-            synthesizer: live_config
-                .slot_pin(crate::config_policy::ATHENA_SYNTHESIZER_CONSUMER)
-                .map(|pin| striatum_core::panel::PanelSynthesizerPin {
-                    model: pin.model.clone(),
-                    variant: pin.variant.clone(),
-                }),
-        },
-        canonical_ids,
-    };
-    let efforts = routing_v1::effort_preview::Efforts {
-        models: prepared.catalog_snapshot.efforts.clone(),
-        ..Default::default()
-    };
-    let workload = efforts.workload(panel_consumer.id(), &operator_config, None, None);
-    let mut choices = HashMap::new();
-    let mut workload_exclusions = Vec::new();
-    prepared.facts.retain_mut(|fact| {
-        let key = fact_route_key(fact);
-        match efforts.resolve(fact, &catalog_targets, workload, false, None) {
-            Ok(choice) => {
-                choice.apply_scores(fact);
-                choices.insert(key, choice);
-                true
-            }
-            Err(reason) => {
-                let mut rejected = json!(reason);
-                rejected["route"] = json!(key);
-                workload_exclusions.push(rejected);
-                false
-            }
-        }
-    });
-    let mut availability_rejections = mapped_availability.rejected;
-    let session_root = pool_session(
-        params.task_id.as_deref(),
-        params.send_id.as_deref(),
-        &format!("route.select_panel:{}", now_ms()),
-    );
-    let mut panel = loop {
-        let mut panel = match striatum_core::panel::select_panel_with_availability(
-            SelectPanelInput {
-                package_tokens: params.package_tokens,
-                panel_spec: params.panel_spec.selection_spec(),
-                selection: PanelSelection::NPick,
-                roster: Vec::new(),
-                facts: prepared.facts.clone(),
-                runtime_snapshot: Some(prepared.snapshot.clone()),
-                exclude_route_keys: params.exclude_route_keys.clone(),
-                operator_exclude_keys: operator_exclude_keys.clone(),
-                required_capabilities: params.required_capabilities,
-                available_models: mapped_availability.models.clone(),
-                availability_substrate,
-                availability_label: legacy_wire::availability_label(availability_substrate)
-                    .to_string(),
-                is_subscription_route: Some(Box::new(|route: &ModelRoute| {
-                    subscription_keys.contains(&route.route_key)
-                        || subscription_keys.contains(&route.capacity_key)
-                })),
-            },
-            &routing_config,
-            &policy,
-            &context,
-            &availability_rejections,
-        ) {
-            Ok(panel) => panel,
-            Err(e) => {
-                return send_route_error(
-                    writer,
-                    ver,
-                    channel,
-                    epoch,
-                    corr,
-                    "invalid_request",
-                    &e.0,
-                )
-                .await;
-            }
-        };
-        for member in &mut panel.members {
-            if let Some(choice) = choices.get(&member.route_key) {
-                choice.apply_prompt_map(&mut member.prompt_params);
-            }
-        }
-        for spare in &mut panel.runner_up {
-            if let Some(choice) = choices.get(&spare.route_key) {
-                choice.apply_prompt_map(&mut spare.prompt_params);
-            }
-        }
-        if let Some(policy) = &mut panel.policy {
-            for (seated, member) in policy.seated_variants.iter_mut().zip(&panel.members) {
-                if let Some(choice) = choices.get(&member.route_key) {
-                    seated.reasoning_variant = choice.variant.clone();
-                    seated.reasoning_variant_source =
-                        (choice.source() != "none").then(|| choice.source().into());
-                }
-            }
-        }
-        // Vault-mapped providers need the selected credential and launch target in
-        // promptParams.runner so core can persist and dispatch each member correctly.
-        let mut leases = Vec::new();
-        let mut refusal = None;
-        if is_broca_substrate(params.substrate.as_deref()) {
-            for (slot, member) in panel.members.iter_mut().enumerate() {
-                let Some((provider, model)) = member.route_key.split_once('/') else {
-                    continue;
-                };
-                if !needs_runner_pin(&catalog_targets, provider) {
-                    continue;
-                }
-                let variant = member
-                    .prompt_params
-                    .get("variant")
-                    .and_then(serde_json::Value::as_str)
-                    .map(str::to_string);
-                // Each seat is its own session for the key pool: seats spread over
-                // the keys and each keeps its own prompt-cache workspace.
-                let session = format!("{session_root}#seat{slot}");
-                match key_pool::acquire(
-                    &key_pool::PoolCtx {
-                        config: Some(&live_config),
-                        store: store.as_ref(),
-                        credentials: broca_credentials,
-                        catalog_targets: &catalog_targets,
-                        now_ms: now_ms() as i64,
-                    },
-                    provider,
-                    model,
-                    variant.as_deref(),
-                    &session,
-                ) {
-                    Ok(grant) => {
-                        member
-                            .prompt_params
-                            .insert("runner".into(), json!(grant.runner));
-                        leases.push((provider.to_string(), session, grant.lease_id.clone()));
-                        member
-                            .prompt_params
-                            .insert("poolLease".into(), grant.lease_json());
-                    }
-                    Err(error) => {
-                        refusal = Some((member.route_key.clone(), error));
-                        break;
-                    }
-                }
-            }
-        }
-        let Some((route_key, error)) = refusal else {
-            break panel;
-        };
-        // A discarded panel must not keep leases for seats that may move or vanish
-        // on reselection. Keep affinity so a surviving seat can reuse its workspace.
-        for (provider, session, lease_id) in leases {
-            if let Err(error) = crate::account_writer::pool_release(
-                store,
-                &provider,
-                &session,
-                Some(&lease_id),
-                false,
-                now_ms() as i64,
-            ) {
-                return send_route_error(
-                    writer,
-                    ver,
-                    channel,
-                    epoch,
-                    corr,
-                    "store_error",
-                    &error.to_string(),
-                )
-                .await;
-            }
-        }
-        if error.code != striatum_core::key_pool::EXPLICIT_PROVIDER_POOL_EXHAUSTED {
-            return send_route_error(
-                writer,
-                ver,
-                channel,
-                epoch,
-                corr,
-                &error.code,
-                &error.message,
-            )
-            .await;
-        }
-        // Pool exhaustion is route-local unavailability for a panel, not a refusal
-        // of the entire request. Rerun all class rules so sibling/family candidates
-        // skipped for the failed seat can compete, with the blocked keys recorded.
-        // Every model and variant on this provider draws from the same key pool.
-        let detail = json!({
-            "code": error.code, "message": error.message, "pool": error.detail,
-        })
-        .to_string();
-        let provider = route_key
-            .split_once('/')
-            .expect("pool route has a provider")
-            .0;
-        for fact in prepared
-            .facts
-            .iter()
-            .filter(|fact| fact.provider_id == provider)
-        {
-            let route = fact_route_keys(fact);
-            if (mapped_availability.models.contains(&route.route_key)
-                || mapped_availability.models.contains(&route.capacity_key))
-                && !availability_rejections.contains_key(&route.route_key)
-            {
-                let state = prepared
-                    .snapshot
-                    .by_route
-                    .entry(route.route_key.clone())
-                    .or_default();
-                state.statically_routable.get_or_insert(true);
-            }
-            availability_rejections.insert(route.route_key, detail.clone());
-        }
-    };
-    for member in &mut panel.members {
-        let fact = prepared
-            .facts
-            .iter()
-            .find(|fact| fact_route_key(fact) == member.route_key);
-        let key = fact
-            .map(|fact| fact_route_keys(fact).capacity_key)
-            .unwrap_or_else(|| member.route_key.clone());
-        if let Some(tier) = tiers.get(&key) {
-            member
-                .prompt_params
-                .insert("service_tier_chosen".into(), json!(tier));
-        }
-        if let Some(requested) = fact.and_then(|fact| {
-            tier_settings.resolve(
-                &operator_config,
-                panel_consumer.id(),
-                &fact.provider_id,
-                &fact.model_id,
-                params.service_tier,
-            )
-        }) {
-            member
-                .prompt_params
-                .insert("service_tier_requested".into(), json!(requested));
-        }
-    }
-    let mut decision = panel_decision_input(
-        &params,
-        &panel,
-        availability_substrate,
-        &provenance,
-        &policy_sources_line(&operator_policy),
-    );
-    let mut inputs: serde_json::Value = serde_json::from_str(&decision.requirements_json)
-        .map_err(|e| ModuleError::Message(e.to_string()))?;
-    inputs["seat_efforts"] = json!(panel
-        .members
-        .iter()
-        .map(|member| choices.get(&member.route_key))
-        .collect::<Vec<_>>());
-    if !workload_exclusions.is_empty() {
-        inputs["workload_exclusions"] = json!(workload_exclusions);
-    }
-    decision.requirements_json = inputs.to_string();
-    let decision_id =
-        match store.record_decision_with_selection(&decision, Some(legacy_wire::BROCA), None) {
-            Ok(id) => id,
-            Err(e) => {
-                return send_route_error(
-                    writer,
-                    ver,
-                    channel,
-                    epoch,
-                    corr,
-                    "store_error",
-                    &format!("recording panel decision: {e}"),
-                )
-                .await;
-            }
-        };
-    let mut result = json!({
-        "members": &panel.members,
-        "runnerUp": &panel.runner_up,
-        "decisionID": decision_id,
-    });
-    for member in result["members"]
-        .as_array_mut()
-        .expect("panel members are an array")
-    {
-        member["harness"] = json!(legacy_wire::BROCA);
-    }
-    if let Some(shortfall) = &panel.shortfall {
-        result
-            .as_object_mut()
-            .expect("panel result is an object")
-            .insert("shortfall".into(), json!(shortfall));
-    }
-    if let Some(policy) = &panel.policy {
-        result
-            .as_object_mut()
-            .expect("panel result is an object")
-            .insert("policy".into(), json!(policy));
-    }
-    let body = serde_json::to_vec(&json!({ "result": result })).map_err(ModuleError::Json)?;
-    let response = Frame::build_with_version(
-        ver,
-        FrameType::Response,
-        Flags::new(false, Priority::Interactive, false),
-        channel,
-        epoch,
-        corr,
-        body,
-    )
-    .map_err(|e| ModuleError::Message(e.to_string()))?;
-    send(writer, response).await
 }
 
 pub(super) fn remember_provider_identity(
@@ -1835,72 +964,6 @@ pub(super) fn remember_provider_identity(
         }
     }
     Ok(())
-}
-
-pub(super) fn panel_decision_input(
-    params: &SelectPanelParams,
-    panel: &SelectedPanel,
-    availability: AvailabilitySubstrate,
-    provenance: &DecisionProvenance,
-    policy_sources: &str,
-) -> DecisionInput {
-    let mut causes = panel
-        .shortfall
-        .as_ref()
-        .map(|shortfall| shortfall.causes.clone())
-        .unwrap_or_default();
-    for cause in &panel.availability_rejections {
-        if !causes.iter().any(|existing| existing.model == cause.model) {
-            causes.push(cause.clone());
-        }
-    }
-    let member_route_keys: Vec<&str> = panel
-        .members
-        .iter()
-        .map(|member| member.route_key.as_str())
-        .collect();
-    let explanation = json!({
-        "members": member_route_keys,
-        "causes": causes,
-        "selection": "class_policy",
-        "policy": panel.policy,
-        "policySources": policy_sources,
-        "availability": legacy_wire::availability_label(availability),
-        "workload": "workload: athena",
-    });
-    DecisionInput {
-        consumer: Some(PANEL_DECISION_CONSUMER.into()),
-        allowed_account_class: Default::default(),
-        allowed_providers_json: None,
-        decision_id: None,
-        decision_kind: "panel".into(),
-        task_id: params.task_id.clone(),
-        parent_session_id: params.parent_session_id.clone(),
-        harness: params.harness.as_deref().map(str::to_owned),
-        project_root: params
-            .project_root
-            .as_deref()
-            .filter(|value| !value.trim().is_empty())
-            .map(str::to_owned),
-        // A panel decision keeps no scope attribution: it names no single
-        // caller route to read one from.
-        project_id: None,
-        workdir: None,
-        send_id: params.send_id.clone(),
-        target_agent: "athena-panel".into(),
-        requirements_json: serde_json::to_string(&params.panel_spec)
-            .unwrap_or_else(|_| "null".into()),
-        selected_route_key: None,
-        selected_provider_id: None,
-        selected_model_id: None,
-        selected_variant: None,
-        score_json: serde_json::to_string(&json!({"candidates": panel.candidates})).unwrap(),
-        rejected_json: serde_json::to_string(&causes).unwrap_or_else(|_| "[]".into()),
-        explanation_json: Some(serde_json::to_string(&explanation).unwrap_or_else(|_| "{}".into())),
-        quota_signal_json: Some(provenance.quota_signal_json.clone()),
-        policy_revision: Some(provenance.policy_revision.clone()),
-        anchor_version: provenance.anchor_version,
-    }
 }
 
 /// Build the decision audit row from a selection or the refusal that prevented one.

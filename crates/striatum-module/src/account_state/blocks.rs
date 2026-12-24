@@ -22,7 +22,6 @@ use striatum_core::model_router::ModelRouteStateSnapshot;
 use striatum_core::route_state_store::{
     CredentialEntitlementFence, RouteStateResult, RouteStateStoreError,
 };
-use striatum_core::ProviderCooldownState;
 use striatum_store::{
     AccountEligibilityFact, AccountExclusionRow, AccountFenceRow, AccountPoolFenceRow,
     AccountRouteFence, AccountSizeRefusal, AccountTx, BlockState, FenceRecheck,
@@ -414,19 +413,6 @@ impl Published<'_> {
         match self.blocks() {
             Some(blocks) => blocks.route_state_snapshot(now, wall_now()),
             None => striatum_core::RouteStateStore::build_snapshot(self.store(), now),
-        }
-    }
-
-    /// One provider's cooldown row, for `route.cooldown_status`.
-    pub(crate) fn provider_cooldown(
-        &self,
-        provider_key: &str,
-    ) -> RouteStateResult<Option<ProviderCooldownState>> {
-        match self.blocks() {
-            Some(blocks) => blocks.provider_cooldown(provider_key),
-            None => {
-                striatum_core::RouteStateStore::get_provider_cooldown(self.store(), provider_key)
-            }
         }
     }
 

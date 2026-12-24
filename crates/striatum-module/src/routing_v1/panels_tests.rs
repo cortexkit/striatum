@@ -578,6 +578,24 @@ async fn panel_constraints_filter_vision_context_and_excluded_routes() {
 }
 
 #[tokio::test]
+async fn a_model_kept_from_panels_is_never_seated() {
+    let (h, route, mut request) = configured().await;
+    request.as_object_mut().unwrap().remove("temperatures");
+    let kept_out = request["available_routes"][0].as_str().unwrap().to_owned();
+    assert!(serde_json::to_string(&panel(&route, &request).await)
+        .unwrap()
+        .contains("panel-0"));
+    h.edit_config(|config| {
+        config["panels"]["audit"] = json!({"top_k":5,"by":"iq","extra":0,"floor":0});
+        config["models"][&kept_out] = json!({"not_for":["prefrontal.athena"]});
+    });
+    let answer = panel(&route, &request).await;
+    assert_eq!(answer.seats.len(), 4, "{answer:?}");
+    let shown = serde_json::to_string(&answer.seats).unwrap();
+    assert!(!shown.contains("panel-0"), "{shown}");
+}
+
+#[tokio::test]
 async fn panel_package_ceiling_matches_budget_quote_for_placeholder_output() {
     for (output, expected_ceiling) in [(16_000, 16_768), (65_536, 8_768)] {
         let (h, route, mut request) = configured().await;

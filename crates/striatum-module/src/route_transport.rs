@@ -282,6 +282,34 @@ pub(super) async fn handle_frame(
                             )
                             .await;
                         }
+                        let deps = routing_v1::Deps {
+                            quota_cache: &quota_cache,
+                            store: &store,
+                            routing_config_path: &routing_config_path,
+                            operator_config_path: &operator_config_path,
+                            broca_credentials: &broca_credentials,
+                        };
+                        if let Some(refusal) = route_access::refusal(op, parsed, &caller, &deps) {
+                            if matches!(op, "route.account_for" | "route.account_observe") {
+                                account_refusal_log::emit(
+                                    op,
+                                    &caller.principal,
+                                    &parsed["params"],
+                                    &refusal.code,
+                                    "caller_check",
+                                    "",
+                                );
+                            }
+                            return send_route_error_body(
+                                &reply,
+                                ver,
+                                channel,
+                                route_epoch,
+                                corr,
+                                refusal,
+                            )
+                            .await;
+                        }
                         // Both request surfaces choose from the same catalog, so
                         // its trust is checked once, before either handler and
                         // before any runner is asked about the request.
@@ -313,13 +341,6 @@ pub(super) async fn handle_frame(
                             )
                             .await;
                         }
-                        let deps = routing_v1::Deps {
-                            quota_cache: &quota_cache,
-                            store: &store,
-                            routing_config_path: &routing_config_path,
-                            operator_config_path: &operator_config_path,
-                            broca_credentials: &broca_credentials,
-                        };
                         routing_v1::runners::refresh_admission_tiers(parsed, &caller, &deps).await;
                         if routing_v1::claims_request(parsed) {
                             return routing_v1::serve_request(
@@ -762,45 +783,6 @@ pub(super) async fn send_ok(
     )
     .map_err(|e| ModuleError::Message(e.to_string()))?;
     send(writer, response).await
-}
-
-/// Send a key-pool reply: a `{"result": ...}` response, or an error frame
-/// carrying the typed refusal code and its detail (for an exhausted pool, every
-/// key with its reason and reset).
-pub(super) async fn send_pool_reply(
-    writer: &mpsc::Sender<Frame>,
-    ver: u8,
-    channel: u16,
-    epoch: u32,
-    corr: u64,
-    reply: Result<serde_json::Value, key_pool::PoolRefusal>,
-) -> Result<(), ModuleError> {
-    let (ty, body) = match reply {
-        Ok(result) => (
-            FrameType::Response,
-            serde_json::to_vec(&json!({ "result": result })).map_err(ModuleError::Json)?,
-        ),
-        Err(refusal) => (
-            FrameType::Error,
-            serde_json::to_vec(&ErrorBody {
-                code: refusal.code,
-                message: refusal.message,
-                detail: refusal.detail,
-            })
-            .map_err(ModuleError::Json)?,
-        ),
-    };
-    let frame = Frame::build_with_version(
-        ver,
-        ty,
-        Flags::new(false, Priority::Interactive, false),
-        channel,
-        epoch,
-        corr,
-        body,
-    )
-    .map_err(|e| ModuleError::Message(e.to_string()))?;
-    send(writer, frame).await
 }
 
 pub(super) async fn send_route_error(

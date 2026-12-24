@@ -13,7 +13,6 @@ checksums here are those of the shortened files.
 
 | Source path | SHA-256 |
 | --- | --- |
-| `test-vectors/select-panel-wire.json` | `9d4e7e7b2ed4df9a762894e1adbe784eba322509ee6163edac3b9c9c3b971326` |
 | `test-vectors/broca-service-tiers-v1/role-describe-live.json` | `dd0ef1d533f267ea3422e508c7e16f7ece51239fcc93580924572c610bf8e581` |
 | `test-vectors/broca-turn-system-v1/before/role-describe.response.json` | `8eaaed6189f1b126f6896e5de87471b9a03291f1b56dea50ab7ba6273d6b0572` |
 | `test-vectors/broca-turn-system-v1/after/role-describe.response.json` | `e9f31acc936fd1dc3e5d81240baaa2b62e9d028beed05b2d60215394592676f1` |

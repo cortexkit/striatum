@@ -1,14 +1,12 @@
 //! The key pool of API-key providers with no catalog rows of their own
-//! (`anthropic-platform`): the routing operations core calls before every send
-//! that starts a run.
+//! (`anthropic-platform`).
 //!
-//! - `route.pool_acquire` picks a key for one session's next run, sticking to
-//!   the session's prompt-cache workspace, and returns the launch target with
-//!   that key's pin. A session whose live lease is still admissible keeps it.
-//! - `route.pool_renew` keeps a live run's lease counting (and reinstates one
-//!   that expired while its run was still live, on the same key).
-//! - `route.pool_release` ends a run's lease, and optionally the session.
-//! - `route.pool_wall` walls one key: out of credit, or a 429 with retry-after.
+//! `route.select` leases a key here for a runner that doesn't admit API keys
+//! itself: such a runner refuses a send whose answer names no credential. The
+//! lease sticks to the session's prompt-cache workspace. Nothing renews or ends
+//! it; it counts as a run in flight until [`LEASE_MS`] has passed, which only
+//! moves other sessions to a less busy key and never blocks one. A runner that
+//! admits API keys gets the pool's name alone and asks `route.account_for`.
 //!
 //! A pool with no admissible key refuses `explicit_provider_pool_exhausted`
 //! naming every key's reason. There is no fallback to the subscription logins.
@@ -16,34 +14,21 @@
 use std::collections::BTreeMap;
 use striatum_core::key_pool::{PoolBlockedKey, EXPLICIT_PROVIDER_POOL_EXHAUSTED};
 
-use serde::Deserialize;
 use serde_json::{json, Value};
 use striatum_core::runner::RunnerModel;
-use striatum_store::{PoolAcquire, PoolAcquireOutcome, PoolWallKind, SqliteRouteStateStore};
+use striatum_store::{PoolAcquire, PoolAcquireOutcome, SqliteRouteStateStore};
 
 use crate::broca_credentials::{SharedBrocaCredentials, EXPLICIT_PROVIDER_CREDENTIAL_UNRESOLVED};
-
-pub const POOL_ACQUIRE_OP: &str = "route.pool_acquire";
-pub const POOL_RENEW_OP: &str = "route.pool_renew";
-pub const POOL_RELEASE_OP: &str = "route.pool_release";
-pub const POOL_WALL_OP: &str = "route.pool_wall";
 
 /// A provider that is not a key-pool provider asked for a key.
 pub const NOT_A_POOL_PROVIDER: &str = "not_a_pool_provider";
 
-/// How long a lease counts as a run in flight without a renewal. Core renews
-/// while the run lives; a lease from a core that died stops counting after this.
+/// How long a lease counts as a run in flight. The run may be longer or
+/// shorter: the count only spreads new sessions across the keys.
 pub const LEASE_MS: i64 = 10 * 60_000;
 /// How long an idle session keeps its workspace (the account-selection affinity
 /// uses the same seven days).
 pub const AFFINITY_IDLE_MS: i64 = 7 * 24 * 60 * 60_000;
-
-pub fn handles(method: &str) -> bool {
-    matches!(
-        method,
-        POOL_ACQUIRE_OP | POOL_RENEW_OP | POOL_RELEASE_OP | POOL_WALL_OP
-    )
-}
 
 /// A typed refusal: the error frame's code, message and detail.
 #[derive(Debug, Clone, PartialEq)]
@@ -89,17 +74,6 @@ pub struct PoolGrant {
     pub workspace: String,
     pub valid_until_ms: i64,
     pub runner: RunnerModel,
-}
-
-impl PoolGrant {
-    pub fn lease_json(&self) -> Value {
-        json!({
-            "leaseId": self.lease_id,
-            "credentialId": self.credential_id,
-            "workspace": self.workspace,
-            "validUntilMs": self.valid_until_ms,
-        })
-    }
 }
 
 pub struct PoolCtx<'a> {
@@ -327,10 +301,8 @@ pub fn acquire(
             lease.workspace
         );
     }
-    let mut runner = RunnerModel::pinned(&lease.credential_id, model, variant)
+    let runner = RunnerModel::pinned(&lease.credential_id, model, variant)
         .expect("pool keys were checked to parse as credential ids");
-    runner.pool = Some(provider.to_string());
-    runner.pool_session = Some(session.to_string());
     Ok(PoolGrant {
         lease_id: lease.lease_id,
         credential_id: lease.credential_id,
@@ -338,147 +310,4 @@ pub fn acquire(
         valid_until_ms: lease.valid_until_ms,
         runner,
     })
-}
-
-#[derive(Debug, Deserialize)]
-struct Body<T> {
-    params: T,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct AcquireParams {
-    provider: String,
-    model: String,
-    #[serde(default)]
-    variant: Option<String>,
-    session: String,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct RenewParams {
-    provider: String,
-    session: String,
-    lease_id: String,
-    #[serde(default)]
-    credential_id: Option<String>,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct ReleaseParams {
-    provider: String,
-    session: String,
-    #[serde(default)]
-    lease_id: Option<String>,
-    #[serde(default)]
-    end_session: bool,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct WallParams {
-    provider: String,
-    credential_id: String,
-    /// `billing_exhausted` or `rate_limited`.
-    kind: String,
-    until_ms: i64,
-    #[serde(default)]
-    reason: Option<String>,
-}
-
-fn decode<T: for<'de> Deserialize<'de>>(method: &str, body: &[u8]) -> Result<T, PoolRefusal> {
-    serde_json::from_slice::<Body<T>>(body)
-        .map(|body| body.params)
-        .map_err(|error| {
-            refusal(
-                "invalid_request",
-                format!("{method} params not decodable: {error}"),
-            )
-        })
-}
-
-/// Serve one pool operation: the `result` value, or a typed refusal.
-pub fn handle(method: &str, body: &[u8], ctx: &PoolCtx<'_>) -> Result<Value, PoolRefusal> {
-    match method {
-        POOL_ACQUIRE_OP => {
-            let params: AcquireParams = decode(method, body)?;
-            let grant = acquire(
-                ctx,
-                &params.provider,
-                &params.model,
-                params.variant.as_deref(),
-                &params.session,
-            )?;
-            let mut result = grant.lease_json();
-            result["runner"] = json!(grant.runner);
-            Ok(result)
-        }
-        POOL_RENEW_OP => {
-            let params: RenewParams = decode(method, body)?;
-            let renewed = crate::account_writer::pool_renew(
-                ctx.store,
-                &params.provider,
-                &params.session,
-                &params.lease_id,
-                params.credential_id.as_deref(),
-                ctx.now_ms,
-                LEASE_MS,
-            )
-            .map_err(|error| refusal("store_error", format!("key pool: {error}")))?;
-            Ok(json!({"live": renewed.is_some(), "validUntilMs": renewed}))
-        }
-        POOL_RELEASE_OP => {
-            let params: ReleaseParams = decode(method, body)?;
-            let released = crate::account_writer::pool_release(
-                ctx.store,
-                &params.provider,
-                &params.session,
-                params.lease_id.as_deref(),
-                params.end_session,
-                ctx.now_ms,
-            )
-            .map_err(|error| refusal("store_error", format!("key pool: {error}")))?;
-            Ok(json!({"released": released}))
-        }
-        POOL_WALL_OP => {
-            let params: WallParams = decode(method, body)?;
-            let kind = match params.kind.as_str() {
-                striatum_core::key_pool::POOL_KEY_BILLING_EXHAUSTED => PoolWallKind::Billing,
-                striatum_core::key_pool::POOL_KEY_RATE_LIMITED => PoolWallKind::RateLimited,
-                other => {
-                    return Err(refusal(
-                        "invalid_request",
-                        format!(
-                        "{method} kind must be billing_exhausted or rate_limited, got {other:?}"
-                    ),
-                    ))
-                }
-            };
-            let fingerprint = if kind == PoolWallKind::Billing {
-                ctx.credentials.lock().ok().and_then(|credentials| {
-                    credentials.pool_billing_fingerprint(&params.credential_id)
-                })
-            } else {
-                None
-            };
-            crate::account_writer::pool_wall(
-                ctx.store,
-                &params.provider,
-                &params.credential_id,
-                kind,
-                params.until_ms,
-                params.reason.as_deref().unwrap_or(&params.kind),
-                ctx.now_ms,
-                fingerprint.as_deref(),
-            )
-            .map_err(|error| refusal("store_error", format!("key pool: {error}")))?;
-            Ok(json!({"ok": true}))
-        }
-        other => Err(refusal(
-            "unknown_method",
-            format!("unknown method '{other}'"),
-        )),
-    }
 }

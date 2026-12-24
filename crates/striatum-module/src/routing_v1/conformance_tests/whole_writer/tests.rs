@@ -67,6 +67,7 @@ enum Caller {
     Owner,
     Runner,
     Operator,
+    Coordination,
 }
 
 struct World {
@@ -76,6 +77,7 @@ struct World {
     owner: Route,
     runner: Route,
     operator: Route,
+    coordination: Route,
     now: u64,
     sequence: usize,
     frozen: striatum_store::FrozenBlockData,
@@ -152,6 +154,7 @@ impl World {
         let owner = harness.bind(reserved(fixture::CONSUMER), None).await;
         let runner = harness.bind(reserved(fixture::RUNNER_ONE), None).await;
         let operator = harness.bind(json!({"kind":"direct"}), None).await;
+        let coordination = harness.bind(reserved("prefrontal"), None).await;
         let store = harness.store();
         let trace = striatum_store::writer_entry_trace::Trace::default();
         let trace_install = trace.install();
@@ -171,6 +174,7 @@ impl World {
             owner,
             runner,
             operator,
+            coordination,
             now: START,
             sequence: 0,
             frozen,
@@ -228,6 +232,7 @@ impl World {
             Caller::Owner => self.owner.call(method, &params).await,
             Caller::Runner => self.runner.call(method, &params).await,
             Caller::Operator => self.operator.call(method, &params).await,
+            Caller::Coordination => self.coordination.call(method, &params).await,
         };
         self.sequence += 1;
         self.commands.insert(method.into());
@@ -360,6 +365,55 @@ impl World {
         .await;
     }
 
+    /// Lease a pool key as `route.select` does for a runner that doesn't admit
+    /// API keys itself.
+    fn lease_pool_key(
+        &mut self,
+        session: &str,
+    ) -> Result<crate::key_pool::PoolGrant, crate::key_pool::PoolRefusal> {
+        let credentials = self.harness.credentials();
+        let config = self.harness.operator_config();
+        let facts =
+            striatum_core::RouteStateStore::get_facts(self.harness.store().as_ref()).unwrap();
+        let catalog_targets = credentials.lock().unwrap().catalog_targets(&facts);
+        let now_ms = self.now as i64;
+        self.adapter("pool/lease for select", |store| {
+            Ok(crate::key_pool::acquire(
+                &crate::key_pool::PoolCtx {
+                    config: Some(&config),
+                    store,
+                    credentials: &credentials,
+                    catalog_targets: &catalog_targets,
+                    now_ms,
+                },
+                POOL_PROVIDER,
+                POOL_MODEL,
+                None,
+                session,
+            ))
+        })
+    }
+
+    /// Whether requests see `route` as cooled now, by its own state or its
+    /// provider's.
+    fn cooled(&self, route: &str) -> bool {
+        let store = self.harness.store();
+        let now = self.now as f64;
+        let provider = striatum_core::derive_provider_key(route).unwrap();
+        striatum_core::route_state_store::route_cooled(
+            striatum_core::RouteStateStore::get_provider_cooldown(store.as_ref(), provider)
+                .unwrap()
+                .as_ref(),
+            &crate::account_state::published(store, self.now as i64)
+                .unwrap()
+                .route_state_snapshot(now)
+                .unwrap(),
+            route,
+            route,
+            now,
+        )
+    }
+
     async fn request_group(&mut self, draw: u8, nonce: u64) {
         let key = format!("generated-{nonce}-{}", self.sequence);
         let subscription = format!("{}/model-c", fixture::SUBSCRIPTION_PROVIDER);
@@ -417,39 +471,20 @@ impl World {
                 );
             }
             3 => {
-                let reply = self
-                    .request(
-                        Caller::Operator,
-                        "route.pool_acquire",
-                        json!({"provider":POOL_PROVIDER,"model":POOL_MODEL,"session":key}),
-                    )
-                    .await;
-                if reply.0 == FrameType::Error {
+                if let Err(refusal) = self.lease_pool_key(&key) {
                     assert_eq!(
-                        reply.1["code"], "explicit_provider_pool_exhausted",
-                        "unexpected generated pool refusal: {}",
-                        reply.1
+                        refusal.code, "explicit_provider_pool_exhausted",
+                        "unexpected generated pool refusal: {refusal:?}"
                     );
-                    return;
                 }
-                let lease = reply.1["result"].clone();
-                self.ok(Caller::Operator,"route.pool_renew",json!({"provider":POOL_PROVIDER,"session":key,"leaseId":lease["leaseId"],"credentialId":lease["credentialId"]})).await;
-                self.ok(Caller::Operator,"route.pool_release",json!({"provider":POOL_PROVIDER,"session":key,"leaseId":lease["leaseId"],"endSession":true})).await;
             }
             4 | 5 => {
                 self.advance(1);
                 let deadline = self.now + 1_000 + nonce % 100;
-                self.ok(Caller::Operator,"route.record_cooldown",json!({"routeKey":subscription,"capacityKey":subscription,"cooldownUntil":deadline,"providerWide":draw==5,"lastError":"HTTP 503 provider maintenance"})).await;
-                let standing = self
-                    .ok(
-                        Caller::Operator,
-                        "route.cooldown_status",
-                        json!({"routeKey":subscription,"capacityKey":subscription,"now":self.now}),
-                    )
-                    .await;
-                assert_eq!(
-                    standing["cooled"], true,
-                    "the recorded wall did not enforce: {standing}"
+                self.ok(Caller::Coordination,"route.record_cooldown",json!({"routeKey":subscription,"capacityKey":subscription,"cooldownUntil":deadline,"providerWide":draw==5,"lastError":"HTTP 503 provider maintenance"})).await;
+                assert!(
+                    self.cooled(&subscription),
+                    "the recorded wall did not enforce"
                 );
                 let kind = if draw == 5 { "provider" } else { "route" };
                 let key = if draw == 5 {
@@ -558,30 +593,21 @@ async fn whole_writer_shared_seed_drives_real_requests_and_matches_a_fresh_load(
             json!({"decision_id":selected["decision_id"],"outcome":"completed"}),
         )
         .await;
-    let lease = world
-        .ok(
-            Caller::Operator,
-            "route.pool_acquire",
-            json!({"provider":POOL_PROVIDER,"model":POOL_MODEL,"session":"whole-writer-pool"}),
-        )
-        .await;
-    world.ok(Caller::Operator,"route.pool_renew",json!({"provider":POOL_PROVIDER,"session":"whole-writer-pool","leaseId":lease["leaseId"],"credentialId":lease["credentialId"]})).await;
-    world.ok(Caller::Operator,"route.pool_release",json!({"provider":POOL_PROVIDER,"session":"whole-writer-pool","leaseId":lease["leaseId"],"endSession":true})).await;
+    world
+        .lease_pool_key("whole-writer-pool")
+        .expect("the pool's key is free");
     world.advance(60_001);
     world.reload();
     assert_trace_is_declared(&world.trace);
     let entries = world.trace.entries();
-    for name in [
-        "module_adapter::pool_acquire_for_route",
-        "module_adapter::pool_renew",
-        "module_adapter::pool_release",
-    ] {
-        assert!(
-            entries.iter().any(|entry| entry.name == name
+    let name = "module_adapter::pool_acquire_for_route";
+    assert!(
+        entries
+            .iter()
+            .any(|entry| entry.name == name
                 && entry.account_rows_written.is_some_and(|rows| rows > 0)),
-            "real producer was not traced across the handler/writer threads: {name}"
-        );
-    }
+        "real producer was not traced across the handler/writer threads: {name}"
+    );
 }
 
 fn declared_adapters() -> BTreeSet<String> {
@@ -733,12 +759,12 @@ async fn generated_request_groups_compare_all_state_after_every_real_step() {
         );
         // Each of 24 paired charge witnesses starts an admission in
         // both the charged and uncharged worlds, adding 24 * 2 comparisons
-        // to the original count of 6,547. The separate rate-limit reopening
+        // to the 6,380 steps of the generated groups. The separate rate-limit reopening
         // case adds another 55 comparisons. Each seed also compares the three
         // steps that admit, report and clear a model retirement. The catalogue
         // group runs 14 times and each time also stores or clears the mark that
         // the model catalog was withdrawn, adding 14 comparisons.
-        assert_eq!((seeds, groups, states), (6, 264, 6_682));
+        assert_eq!((seeds, groups, states), (6, 264, 6_515));
         println!("compared {states} whole states across {seeds} seeds and {groups} generated request groups");
         return;
     };

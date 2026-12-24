@@ -16,7 +16,7 @@ use striatum_core::model_router::{
 use striatum_core::panel::{ClassPanelPolicy, PanelExtraOrder};
 use striatum_core::{make_route_key, ModelFact};
 
-use super::{operator_config, provider_refusal, select, store_refusal, Caller, Deps};
+use super::{operator_config, select, store_refusal, Caller, Deps};
 use crate::config_overrides::{LiveConfig, RouteCost};
 
 #[path = "concurrency_snapshot.rs"]
@@ -174,12 +174,6 @@ pub(super) async fn what_if_with_profile_lookup(
     deps: &Deps<'_>,
     profile_lookup: &select::ProfileLookup,
 ) -> Result<Value, Refusal> {
-    if !crate::is_fence_lift_operator(&caller.principal) {
-        return Err(provider_refusal(
-            "not_permitted",
-            "route.what_if is operator-only (direct or reserved:callosum)",
-        ));
-    }
     // The absent-kind request keeps its original parser and evaluation path.
     // Media previews accept no policy, price or runner overrides, so they rank
     // only the engines that modules actually declare under the person's rules.

@@ -265,7 +265,6 @@ impl Peer {
             }
         });
         let config = harness.config_path_for_test();
-        let ladder = crate::winner_ladder::LadderSources::live(&config, &config);
         let credentials = harness.credentials();
         // The vault listing is already in place, and loading it woke the
         // catalog loop's non-forcing channel. Measure the timer without a
@@ -279,7 +278,6 @@ impl Peer {
             harness.store().clone(),
             harness.catalog_health.clone(),
             config,
-            ladder,
             credentials,
             Default::default(),
         ));

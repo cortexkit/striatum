@@ -75,7 +75,16 @@ fn frozen_columns_survive_real_writers_heals_and_operator_clears() {
     assert_eq!(cleared.routes.len(), 1);
     rig.store
         .account_command(crate::AccountCommandKind::Maintenance, move |tx| {
-            assert!(tx.clear_failure_backoff("frozen/old")?.is_some());
+            tx.command_sql(|conn| {
+                crate::block_storage::remove_source(
+                    conn,
+                    "failure",
+                    &serde_json::json!(["frozen/old"]).to_string(),
+                    now + 100,
+                    "completed run",
+                )
+            })
+            .map_err(crate::err)?;
             tx.heal_serving_fences(
                 "frozen",
                 "account",

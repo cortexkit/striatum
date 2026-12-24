@@ -92,6 +92,7 @@ impl DescribeCache {
             }
         }
         super::enrollment::replace_catalog(modules, credentials);
+        credentials.modules_without_runner = super::enrollment::without_runner(modules);
         let auto_enrolled: BTreeSet<_> = credentials
             .catalog_enrolled_runners
             .keys()

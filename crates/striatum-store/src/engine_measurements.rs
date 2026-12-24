@@ -186,20 +186,4 @@ impl SqliteRouteStateStore {
             Ok((evaluations, samples))
         }).map_err(err)
     }
-
-    /// Raw, bounded engine windows for the router's catalog inspection interface.
-    pub fn engine_speed_samples(&self) -> RouteStateResult<Vec<EngineSpeedSample>> {
-        self.store
-            .with_read(|conn| {
-                let mut query = conn.prepare(
-                    "SELECT kind, provider, model, outcome, duration_ms, wall_ms, first_output_ms
-                 FROM routing_engine_speed ORDER BY kind, provider, model, sequence DESC",
-                )?;
-                let samples = query
-                    .query_map([], speed_sample)?
-                    .collect::<rusqlite::Result<Vec<_>>>()?;
-                Ok(samples)
-            })
-            .map_err(err)
-    }
 }

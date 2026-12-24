@@ -1,6 +1,6 @@
 //! Catalog enrollment is discovery; each outbound open must attest the same spawn.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::Value;
 use subc_client_rs::{RouteOpenTarget, RouteOpenTargetKind};
@@ -125,6 +125,41 @@ pub(crate) fn enrolled(
         }
     }
     policies
+}
+
+/// Whether `module` is a runner by the settings, or by a verified declaration
+/// that routing has read since it started. A runner stays known while its
+/// declaration is missing, for example during its own restart, and stops being
+/// one when it runs without declaring the role.
+pub(crate) fn known(
+    module: &str,
+    settings: &[RunnerPolicy],
+    credentials: &BrocaCredentials,
+) -> bool {
+    settings.iter().any(|policy| policy.module == module)
+        || (!credentials.modules_without_runner.contains(module)
+            && (credentials.catalog_enrolled_runners.contains_key(module)
+                || credentials.runner_declarations_seen.contains(module)))
+}
+
+/// The running modules that declare no runner role. A module that is starting
+/// has sent no declaration yet, and an unreadable one says nothing either way.
+pub(super) fn without_runner(modules: &Value) -> BTreeSet<String> {
+    modules
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|entry| {
+            // Older daemons list only running modules and omit the state.
+            entry.get("state").is_none_or(|state| state == "running")
+                && entry["role_declarations"]
+                    .get(cortexkit_role_routing::ROLE_DECLARATIONS_KEY)
+                    .is_none_or(|slot| {
+                        slot.is_object() && slot.get("runner").is_none_or(Value::is_null)
+                    })
+        })
+        .filter_map(|entry| entry["module_id"].as_str().map(str::to_owned))
+        .collect()
 }
 
 pub(super) fn declaration_available_at(

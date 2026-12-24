@@ -25,7 +25,7 @@ pub struct PoolAcquire<'a> {
     /// The pool's members from the current vault listing.
     pub keys: &'a [PoolKey],
     pub now_ms: i64,
-    /// How long a lease counts as a run in flight without a renewal.
+    /// How long a lease counts as a run in flight.
     pub lease_ms: i64,
     /// How long an idle session keeps its workspace.
     pub affinity_idle_ms: i64,
@@ -320,60 +320,7 @@ impl SqliteRouteStateStore {
         })
     }
 
-    /// Keep a live run's lease counting. A lease that expired while its run was
-    /// still live (a core restart outlasted it) is reinstated on the same key: a
-    /// running run never changes key. Returns false for a released lease, and
-    /// for a lease routing never issued unless `credential_id` is given, in
-    /// which case it is recorded as that run's lease.
-    pub fn pool_renew(
-        &self,
-        provider: &str,
-        session_id: &str,
-        lease_id: &str,
-        credential_id: Option<&str>,
-        now_ms: i64,
-        lease_ms: i64,
-    ) -> RouteStateResult<Option<i64>> {
-        let provider = provider.to_owned();
-        let session_id = session_id.to_owned();
-        let lease_id = lease_id.to_owned();
-        let credential_id = credential_id.map(str::to_owned);
-        self.account_command(crate::AccountCommandKind::Maintenance, move |tx| {
-            tx.pool_renew(
-                &provider,
-                &session_id,
-                &lease_id,
-                credential_id.as_deref(),
-                now_ms,
-                lease_ms,
-            )
-        })
-    }
-
-    /// Release a session's live leases (or one lease), idempotently. With
-    /// `end_session` the session's workspace affinity ends too.
-    pub fn pool_release(
-        &self,
-        provider: &str,
-        session_id: &str,
-        lease_id: Option<&str>,
-        end_session: bool,
-        now_ms: i64,
-    ) -> RouteStateResult<usize> {
-        let provider = provider.to_owned();
-        let session_id = session_id.to_owned();
-        let lease_id = lease_id.map(str::to_owned);
-        self.account_command(crate::AccountCommandKind::Maintenance, move |tx| {
-            tx.pool_release(
-                &provider,
-                &session_id,
-                lease_id.as_deref(),
-                end_session,
-                now_ms,
-            )
-        })
-    }
-
+    #[cfg(any(test, feature = "test-support"))]
     /// Record a key refusal, replacing the same kind's older horizon when the
     /// evidence is newer. The deadline is capped at one hour from receipt.
     pub fn pool_wall(
@@ -396,6 +343,7 @@ impl SqliteRouteStateStore {
         )
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     #[allow(clippy::too_many_arguments)]
     pub fn pool_wall_with_listing(
         &self,
@@ -912,13 +860,6 @@ impl crate::AccountTx<'_> {
                             .is_none()
                 });
                 let probe=crate::fence_rechecks::enabled(conn)? && conn.query_row("SELECT fence_probe FROM pool_key_lease WHERE lease_id=?1",[lease],|row|row.get::<_,bool>(0))?;
-                if probe && !still_admissible {
-                    let blocked=request.keys.iter().filter(|key|key.credential_id==*credential).flat_map(|key|
-                        pick_pool_key(std::slice::from_ref(key),&states,Some(credential),now).err().unwrap_or_default()).collect();
-                    // An acquire is another send authorization, not a renewal.
-                    // Keep the original probe lease alive for its holder.
-                    return Ok(PoolAcquireOutcome::Exhausted(blocked));
-                }
                 if still_admissible {
                     let origins:Vec<_>=origins.iter().filter(|origin|applies(origin,workspace,credential)).cloned().collect();
                     if !self.claim_for_lease(&origins,now,lease).map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))? {return Err(rusqlite::Error::InvalidQuery);}
@@ -939,10 +880,15 @@ impl crate::AccountTx<'_> {
                         move_reason: None,
                     }));
                 }
-                conn.execute(
-                    "UPDATE pool_key_lease SET released_at = ?2 WHERE lease_id = ?1",
-                    params![lease, now],
-                )?;
+                // An acquire is another send authorization, not a renewal. A
+                // lease that is testing a blocked key stays with its holder,
+                // and this send takes another key, if one is free.
+                if !probe {
+                    conn.execute(
+                        "UPDATE pool_key_lease SET released_at = ?2 WHERE lease_id = ?1",
+                        params![lease, now],
+                    )?;
+                }
             }
             let bound: Option<String> = conn
                 .query_row(
@@ -978,97 +924,6 @@ impl crate::AccountTx<'_> {
                 moved_from: pick.moved_from,
                 move_reason: pick.move_reason,
             }))
-        })
-    }
-
-    pub fn pool_renew(
-        &self,
-        provider: &str,
-        session_id: &str,
-        lease_id: &str,
-        credential_id: Option<&str>,
-        now_ms: i64,
-        lease_ms: i64,
-    ) -> RouteStateResult<Option<i64>> {
-        #[cfg(any(test, feature = "test-support"))]
-        let _writer_entry = crate::writer_entry_trace::enter("account_tx::key_pool::pool_renew");
-        self.pool_sql(|conn| {
-            let valid_until = now_ms.saturating_add(lease_ms);
-            let released: Option<Option<i64>> = conn
-                .query_row(
-                    "SELECT released_at FROM pool_key_lease WHERE lease_id = ?1",
-                    params![lease_id],
-                    |row| row.get(0),
-                )
-                .optional()?;
-            match released {
-                Some(Some(_)) => Ok(None),
-                Some(None) => {
-                    conn.execute(
-                        "UPDATE pool_key_lease SET valid_until = ?2 WHERE lease_id = ?1",
-                        params![lease_id, valid_until],
-                    )?;
-                    Ok(Some(valid_until))
-                }
-                None => {
-                    let Some(credential_id) = credential_id else {
-                        return Ok(None);
-                    };
-                    crate::fence_rechecks::sync_on(self, now_ms)?;
-                    // The refusal below and the grant both rest on the
-                    // provider's rows as the state shows them.
-                    self.check_lease_inputs(&[provider])?;
-                    if self.clock_rechecks_on()?.iter().any(|origin|origin.provider==provider) {
-                        // Rehydrating an unknown lease cannot prove that it
-                        // owns a fenced account's one probe authorization.
-                        return Ok(None);
-                    }
-                    let workspace: String = conn
-                        .query_row(
-                            "SELECT workspace FROM pool_session_affinity
-                             WHERE provider = ?1 AND session_id = ?2",
-                            params![provider, session_id],
-                            |row| row.get(0),
-                        )
-                        .optional()?
-                        .unwrap_or_else(|| format!("key:{credential_id}"));
-                    conn.execute(
-                        "INSERT INTO pool_key_lease
-                           (lease_id, provider, session_id, credential_id, workspace, acquired_at, valid_until)
-                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-                        params![lease_id, provider, session_id, credential_id, workspace, now_ms, valid_until],
-                    )?;
-                    Ok(Some(valid_until))
-                }
-            }
-        })
-    }
-
-    pub fn pool_release(
-        &self,
-        provider: &str,
-        session_id: &str,
-        lease_id: Option<&str>,
-        end_session: bool,
-        now_ms: i64,
-    ) -> RouteStateResult<usize> {
-        #[cfg(any(test, feature = "test-support"))]
-        let _writer_entry = crate::writer_entry_trace::enter("account_tx::key_pool::pool_release");
-        self.pool_sql(|conn| {
-            let released = conn.execute(
-                "UPDATE pool_key_lease SET released_at = ?4
-                 WHERE provider = ?1 AND session_id = ?2 AND released_at IS NULL
-                   AND (?3 IS NULL OR lease_id = ?3)",
-                params![provider, session_id, lease_id, now_ms],
-            )?;
-            if end_session {
-                conn.execute(
-                    "UPDATE pool_session_affinity SET ended_at = ?3
-                     WHERE provider = ?1 AND session_id = ?2 AND ended_at IS NULL",
-                    params![provider, session_id, now_ms],
-                )?;
-            }
-            Ok(released)
         })
     }
 }

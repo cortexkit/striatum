@@ -217,7 +217,7 @@ pub(crate) fn report(evidence: &Evidence, now_ms: i64, window_ms: i64) -> Value 
             last_seen_ms: report.observed_at_ms,
             summary: clip(&format!("{} reported that {} is retired: {}{status}", report.provider, report.model, report.provider_code), MAX_SUMMARY_CHARS),
             samples: vec![json!(report)],
-            hint: format!("Verify the retirement with the provider and mark {route} deprecated or absent in the model catalog; if the report is wrong, clear the route's fences."),
+            hint: format!("Verify the retirement with the provider and mark {route} deprecated or absent in the model catalog; if the report is wrong, run `ck striatum fences clear --model {route}`."),
         }
     }));
     findings.extend(refusal_rate(evidence));
@@ -609,7 +609,7 @@ fn whole_route_blocks(rows: &[DiagnosticRouteWall], now_ms: i64) -> Vec<Finding>
             let hint = if billing {
                 format!("A billing wall: the provider wants payment on this account. Top it up, then route.clear_cooldown {} lifts the wall for this model and all its variants.", json!({"routeKey": model}))
             } else if longest.reason == "backoff_active" {
-                format!("Repeated terminal failures backed this route off. Fix the cause the reason names, then route.clear_failure_backoff {} lifts it.", json!({"routeKey": longest.row.route_key}))
+                "Repeated terminal failures backed this route off. Fix the cause the reason names; routing tries the route again when the backoff expires, after at most an hour.".into()
             } else {
                 format!("Routing returns to the route when the wall expires. If the provider's quota view shows headroom, route.clear_cooldown {} lifts the wall for this model and all its variants now.", json!({"routeKey": model}))
             };
@@ -790,7 +790,7 @@ fn account_pool_blocks(blocks: &[DiagnosticAccountBlock], now_ms: i64) -> Vec<Fi
                     "expires_at_ms": expires_ms,
                     "observed_at_ms": block.observed_at,
                 })],
-                hint: "The account's quota pool is confirmed exhausted; routing serves the pool's models from other accounts until it resets. Check route.account_quota_status if it outlasts its reset.".to_owned(),
+                hint: "The account's quota pool is confirmed exhausted; routing serves the pool's models from other accounts until it resets. If it outlasts its reset, check with `ck health striatum` that quota readings still arrive.".to_owned(),
             })
         })
         .collect()

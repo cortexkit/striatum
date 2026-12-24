@@ -59,15 +59,15 @@ fn apply_catalog(harness: &Harness, version: u64, models: Value) {
     .unwrap();
 }
 
-async fn place_override(operator: &Route, key: &str) {
-    let (provider, model) = key.split_once('/').unwrap();
-    let reply = operator
-        .call(
-            "route.model_upsert",
-            &json!({"providerID":provider,"modelID":model,"elo":1789,"eq":1654,"notes":"operator placement"}),
-        )
-        .await;
-    assert_eq!(reply.0, FrameType::Response, "{reply:?}");
+fn place_override(harness: &Harness, key: &str) {
+    let store = harness.store();
+    let mut fact = store.get_fact_by_route_key(key).unwrap().unwrap();
+    fact.scores.elo = 1789.0;
+    fact.scores.eq = 1654.0;
+    fact.notes = Some("operator placement".into());
+    store
+        .upsert_fact(&fact, striatum_core::FactSource::Override)
+        .unwrap();
 }
 
 async fn head_choices_include(harness: &Arc<Harness>, key: &str) -> bool {
@@ -95,9 +95,8 @@ async fn head_choices_include(harness: &Arc<Harness>, key: &str) -> bool {
 #[tokio::test]
 async fn catalog_retirement_disables_overridden_route_in_head_choices_selection_and_pins() {
     let (harness, route) = configured().await;
-    let operator = harness.bind(json!({"kind":"direct"}), None).await;
     apply_retirement_catalog(&harness, 91, Some("present"));
-    place_override(&operator, MODEL_B).await;
+    place_override(&harness, MODEL_B);
     assert!(head_choices_include(&harness, MODEL_B).await);
     assert_eq!(route_key(&answered(&route, json!({})).await), MODEL_B);
     assert_eq!(
@@ -126,8 +125,7 @@ async fn catalog_retirement_disables_overridden_route_in_head_choices_selection_
 #[tokio::test]
 async fn announced_model_is_offered_only_when_its_api_opens() {
     let (harness, route) = configured().await;
-    let operator = harness.bind(json!({"kind":"direct"}), None).await;
-    place_override(&operator, MODEL_B).await;
+    place_override(&harness, MODEL_B);
     let row = |status: Option<&str>| {
         let mut row = json!({
             "existence": "present", "capability.tool_call": true,
@@ -179,10 +177,9 @@ async fn announced_model_is_offered_only_when_its_api_opens() {
 #[tokio::test]
 async fn catalog_does_not_retire_an_override_it_never_served() {
     let (harness, route) = configured().await;
-    let operator = harness.bind(json!({"kind":"direct"}), None).await;
     apply_retirement_catalog(&harness, 91, Some("present"));
-    place_override(&operator, MODEL_A).await;
-    place_override(&operator, MODEL_B).await;
+    place_override(&harness, MODEL_A);
+    place_override(&harness, MODEL_B);
     harness.edit_config(|config| {
         for key in [MODEL_A, MODEL_B] {
             config["models"][key] = json!({"pin_only":false});
@@ -210,9 +207,8 @@ async fn catalog_does_not_retire_an_override_it_never_served() {
 #[tokio::test]
 async fn catalog_relisting_lifts_retirement_and_preserves_override_scores_and_notes() {
     let (harness, route) = configured().await;
-    let operator = harness.bind(json!({"kind":"direct"}), None).await;
     apply_retirement_catalog(&harness, 91, Some("present"));
-    place_override(&operator, MODEL_B).await;
+    place_override(&harness, MODEL_B);
     apply_retirement_catalog(&harness, 92, Some("absent"));
     for (version, existence) in [(93, None), (94, Some("unknown"))] {
         apply_retirement_catalog(&harness, version, existence);
@@ -251,9 +247,8 @@ async fn catalog_relisting_lifts_retirement_and_preserves_override_scores_and_no
 async fn catalog_apply_rebuilds_retirement_after_restore() {
     let (harness, _) = configured().await;
     let restored_credentials = harness.credentials().lock().unwrap().clone();
-    let operator = harness.bind(json!({"kind":"direct"}), None).await;
     apply_retirement_catalog(&harness, 91, Some("present"));
-    place_override(&operator, MODEL_B).await;
+    place_override(&harness, MODEL_B);
     apply_retirement_catalog(&harness, 92, Some("absent"));
 
     let template = cortexkit_test_support::ScratchDir::new("catalog-retirement-restore");
@@ -265,7 +260,6 @@ async fn catalog_apply_rebuilds_retirement_after_restore() {
     }
     let config =
         serde_json::from_slice(&std::fs::read(harness.config_path_for_test()).unwrap()).unwrap();
-    drop(operator);
     drop(harness);
     let restored = Harness::from_template("catalog-retirement", &template.join("store.db"));
     restored.edit_config(|out| *out = config);

@@ -336,13 +336,37 @@ impl Harness {
                 &test_serves(&route_keys, None, "test-catalog"),
             );
         }
-        *self.broca_credentials.lock().unwrap() = Arc::new(Mutex::new(credentials));
+        self.replace_credentials(credentials);
     }
 
     /// Serve requests with `credentials` as Broca's credential and billing
     /// view.
     pub(super) fn set_credentials(&self, credentials: BrocaCredentials) {
-        *self.broca_credentials.lock().unwrap() = Arc::new(Mutex::new(credentials));
+        self.replace_credentials(credentials);
+    }
+
+    fn replace_credentials(&self, mut credentials: BrocaCredentials) {
+        let mut shared = self.broca_credentials.lock().unwrap();
+        let mut listed = shared.lock().unwrap().modules_without_runner.clone();
+        listed.retain(|module| !credentials.runner_declarations.contains_key(module));
+        credentials.modules_without_runner.extend(listed);
+        *shared = Arc::new(Mutex::new(credentials));
+    }
+
+    /// The daemon lists every module that can bind a route. Unless a fixture
+    /// makes it a runner, routing has read that it declares no such role.
+    fn list_running_module(&self, principal: &Value) {
+        let Some(module) = principal["module_id"].as_str() else {
+            return;
+        };
+        let settings = self.operator_config().v1_runners();
+        let shared = self.credentials();
+        let mut credentials = shared.lock().unwrap();
+        if !settings.iter().any(|runner| runner.module == module)
+            && !credentials.runner_declarations.contains_key(module)
+        {
+            credentials.modules_without_runner.insert(module.into());
+        }
     }
 
     pub(super) fn credentials(&self) -> crate::SharedBrocaCredentials {
@@ -378,6 +402,7 @@ impl Harness {
     ) -> Route {
         let channel = self.next_channel.fetch_add(1, Ordering::Relaxed);
         let epoch = 1;
+        self.list_running_module(&principal);
         let mut bind = json!({
             "op": "route.bind",
             "route_channel": channel,
@@ -438,6 +463,7 @@ impl Harness {
         channel: u16,
         epoch: u32,
     ) -> Route {
+        self.list_running_module(&bind["principal"]);
         let frame = Frame::build(
             FrameType::Request,
             Flags::new(false, Priority::Passive, false),

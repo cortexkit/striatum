@@ -497,7 +497,7 @@ fn print_manifest_carries_the_whole_manifest_and_the_operation_kinds() {
 }
 
 #[test]
-fn manifest_exposes_policy_query_alongside_selection() {
+fn manifest_exposes_explain_as_a_query() {
     let manifest = manifest(DEFAULT_MODULE_ID);
     let operations = manifest
         .provides
@@ -507,17 +507,9 @@ fn manifest_exposes_policy_query_alongside_selection() {
             _ => None,
         })
         .unwrap();
-    assert!(operations
-        .iter()
-        .any(|operation| operation.name == ROUTE_RESOLVE_POLICY_OP));
-    assert!(operations
-        .iter()
-        .any(|operation| operation.name == ROUTE_MODEL_FACT_OP));
-    for operation_name in [ROUTE_EXPLAIN_OP, ROUTE_DECISIONS_LIST_OP] {
-        assert!(operations.iter().any(|operation| {
-            operation.name == operation_name && operation.kind == ManagementOperationKind::Query
-        }));
-    }
+    assert!(operations.iter().any(|operation| {
+        operation.name == ROUTE_EXPLAIN_OP && operation.kind == ManagementOperationKind::Query
+    }));
 }
 
 #[tokio::test]
@@ -554,14 +546,29 @@ async fn removed_routing_available_models_text_is_unknown_method() {
 }
 
 #[tokio::test]
-async fn removed_opencode_plugin_operations_are_unknown_methods() {
-    let rig = Rig::new("removed-opencode-plugin-wire");
+async fn removed_operations_are_unknown_methods() {
+    let rig = Rig::new("removed-operations-wire");
     let store = Arc::new(rig.open_store());
     let operations = served_operations();
     for method in [
         "route.resolve_model",
         "route.model_capabilities",
         "route.agent_model_requirements",
+        "route.quota_status",
+        "route.account_quota_status",
+        "route.model_upsert",
+        "route.model_fact",
+        "route.model_facts",
+        "route.resolve_policy",
+        "route.list_unscored",
+        "route.list_canonical_gaps",
+        "route.cooldown_status",
+        "route.clear_failure_backoff",
+        "route.decisions_list",
+        "route.pool_acquire",
+        "route.pool_renew",
+        "route.pool_release",
+        "route.pool_wall",
     ] {
         assert!(!handles(method), "{method}");
         assert!(operations.iter().all(|op| op.name != method), "{method}");
@@ -585,9 +592,6 @@ fn census_gated_routing_operations_remain_registered() {
     // caller census, these methods and their legacy shapes must stay.
     let operations = served_operations();
     for method in [
-        ROUTE_COOLDOWN_STATUS_OP,
-        ROUTE_MODEL_FACT_OP,
-        ROUTE_MODEL_FACTS_OP,
         ROUTE_SET_DECISION_OUTCOME_OP,
         ROUTE_RECORD_USAGE_OP,
         ROUTE_RECORD_COOLDOWN_OP,
@@ -597,10 +601,6 @@ fn census_gated_routing_operations_remain_registered() {
         account_selection::ACCOUNT_FOR_OP,
         account_selection::ACCOUNT_OBSERVE_OP,
         account_selection::ACCOUNT_STATUS_OP,
-        "route.pool_acquire",
-        "route.pool_renew",
-        "route.pool_release",
-        "route.pool_wall",
     ] {
         assert!(handles(method), "{method}");
         assert!(operations.iter().any(|op| op.name == method), "{method}");
@@ -640,7 +640,6 @@ fn handles_covers_every_manifest_operation() {
     assert!(operations
         .iter()
         .all(|operation| operation.name != "route.list_inferred"));
-    assert!(handles(ROUTE_LIST_UNSCORED_OP));
     assert!(handles(ROUTE_CATALOG_TARGETS_OP));
     assert!(!handles("route.unknown"));
 }

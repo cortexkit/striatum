@@ -12,7 +12,6 @@ fn not_ready() -> ErrorBody {
 
 pub(super) async fn serve(
     frame: Frame,
-    principal: &str,
     writer: &mpsc::Sender<Frame>,
     credentials: &SharedBrocaCredentials,
 ) -> Result<(), ModuleError> {
@@ -22,18 +21,6 @@ pub(super) async fn serve(
         frame.header.epoch,
         frame.header.corr,
     );
-    if principal != "reserved:occipital" && !is_fence_lift_operator(principal) {
-        return send_route_error(
-            writer,
-            ver,
-            channel,
-            epoch,
-            corr,
-            "not_permitted",
-            &format!("route.catalog_targets: principal '{principal}' is not permitted"),
-        )
-        .await;
-    }
     let params = serde_json::from_slice::<MethodParamsBody<BTreeMap<String, serde_json::Value>>>(
         &frame.body,
     );

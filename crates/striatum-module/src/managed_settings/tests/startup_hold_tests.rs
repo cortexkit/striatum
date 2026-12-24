@@ -24,7 +24,8 @@ struct Daemon {
 }
 
 impl Daemon {
-    async fn start() -> Self {
+    /// Start routing up to its `config.declare`, and return that request's id.
+    async fn declaring() -> (Self, u64) {
         let scratch = ScratchDir::new("settings-startup-hold");
         let (wire, reader) = tokio::io::duplex(128 * 1024);
         let (writer, replies) = mpsc::channel(16);
@@ -54,12 +55,17 @@ impl Daemon {
         };
         let declare = daemon.recv().await;
         assert_eq!(body(&declare)["op"], "config.declare");
+        (daemon, declare.header.corr)
+    }
+
+    async fn start() -> Self {
+        let (mut daemon, declare) = Self::declaring().await;
         daemon
             .send(
                 FrameType::Response,
                 0,
                 0,
-                declare.header.corr,
+                declare,
                 json!({"op":"config.declare"}),
             )
             .await;
@@ -179,6 +185,30 @@ fn assert_settings_refusal(frame: Frame, corr: u64) {
         retry_class(reply["code"].as_str().unwrap(), &reply["detail"]),
         RetryClass::Transient
     );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_refused_declaration_leaves_nothing_to_wait_for() {
+    use crate::settings_page::{held, Refusal};
+
+    let (mut daemon, declare) = Daemon::declaring().await;
+    let path = daemon._scratch.join("routing.jsonc");
+    assert_eq!(held(&path).err(), Some(Refusal::NotReady));
+    daemon
+        .send(
+            FrameType::Error,
+            0,
+            0,
+            declare,
+            json!({"code":"config_gated","message":"configuration store is in recovery"}),
+        )
+        .await;
+    tokio::time::timeout(Duration::from_secs(8), &mut daemon.waiting)
+        .await
+        .expect("routing serves with its settings file")
+        .unwrap()
+        .expect("module ready");
+    assert_eq!(held(&path).err(), Some(Refusal::NotEditable));
 }
 
 #[tokio::test(start_paused = true)]

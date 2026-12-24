@@ -89,19 +89,6 @@ fn assert_chair(answer: &Value) {
 }
 
 #[tokio::test]
-async fn chair_setting_reaches_legacy_panel_policy() {
-    let (harness, _) = configured("prefrontal.athena.synthesizer").await;
-    let route = harness.bind(reserved("prefrontal"), None).await;
-    assert_chair(&answered(&route, &request("prefrontal.athena.synthesizer")).await);
-    let reply = route.call("route.select_panel", &json!({"panelSpec":{"class":"AUDIT"},"substrate":"broca","availableModels":[OPUS,FABLE],"packageTokens":1000})).await;
-    assert_eq!(reply.0, FrameType::Response, "{reply:?}");
-    assert_eq!(
-        reply.1["result"]["policy"]["pins"]["synthesizer"],
-        json!({"model":OPUS,"variant":"medium"})
-    );
-}
-
-#[tokio::test]
 async fn settings_pin_selects_exact_model_and_variant_through_hard_admission() {
     let (harness, route) = configured(CHAIR).await;
     for pin_only in [false, true] {
@@ -190,34 +177,8 @@ async fn opus_stays_out_of_automatic_athena_panel_seats() {
 }
 
 #[tokio::test]
-async fn canonical_athena_chair_pin_reaches_panel_and_picker_policy_view() {
-    let (harness, panel_caller) = configured(CHAIR).await;
-    let picker = harness.bind(reserved("occipital"), None).await;
-    // Model pickers read the configured synthesizer pin from the panel policy
-    // view; route.head_choices lists models, not configured pins.
-    let request = json!({"panelSpec":{"class":"AUDIT"}, "substrate":"broca",
-        "availableModels":[OPUS,FABLE], "packageTokens":1000});
-    for (caller, principal) in [
-        (&panel_caller, "reserved:prefrontal"),
-        (&picker, "reserved:occipital"),
-    ] {
-        crate::take_operator_infos();
-        let reply = caller.call("route.select_panel", &request).await;
-        assert_eq!(reply.0, FrameType::Response, "{reply:?}");
-        assert_eq!(
-            reply.1["result"]["policy"]["pins"]["synthesizer"],
-            json!({"model":"anthropic/claude-opus-5-5","variant":"medium"}),
-            "{reply:?}"
-        );
-        let logs: Vec<_> = crate::take_operator_infos()
-            .into_iter()
-            .filter(|line| line.starts_with("[routing] legacy panel call "))
-            .collect();
-        assert_eq!(
-            logs,
-            [format!("[routing] legacy panel call principal={principal}")]
-        );
-    }
+async fn the_chair_pin_is_kept_under_its_canonical_consumer() {
+    let (harness, _) = configured(CHAIR).await;
     let config = harness.operator_config();
     let pin = config
         .slot_pin(crate::config_policy::ATHENA_SYNTHESIZER_CONSUMER)

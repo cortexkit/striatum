@@ -231,7 +231,7 @@ impl Rig {
         self.check_route_state(&memory, times, context);
     }
 
-    /// The route-state snapshot and `route.cooldown_status` answer from
+    /// The route-state snapshot and the provider cooldown rows answer from
     /// memory exactly as from SQL, for a request at each time against probe
     /// clocks evaluated at each time (the SQL reader evaluates them at the
     /// wall clock, which a request's `now` need not equal).
@@ -2480,7 +2480,7 @@ fn block_rows(conn: &Connection) -> RouteStateResult<Vec<String>> {
 }
 
 thread_local! {
-    /// The `route.cooldown_status` answers `check_route_state` compared.
+    /// The cooled-route answers `check_route_state` compared.
     static COOLED: std::cell::RefCell<std::collections::BTreeSet<bool>> =
         const { std::cell::RefCell::new(std::collections::BTreeSet::new()) };
     /// Each decision `decide_both` compared: its name, whether the state
@@ -2545,7 +2545,7 @@ fn fact(provider: &str, model: &str) -> striatum_core::model_facts::ModelFact {
 /// Route and provider rows the main sequence does not write: variants
 /// sharing one capacity, every stored wall class, credential refusals and
 /// transient errors, route data alone, and clocks claimed by a probe. After
-/// every step the route-state snapshot and `route.cooldown_status` must
+/// every step the route-state snapshot and the provider cooldown rows must
 /// answer from memory exactly as from SQL (`Rig::check_route_state`).
 #[test]
 fn the_route_state_snapshot_from_memory_equals_sql_over_generated_route_writes() {
@@ -2993,8 +2993,6 @@ fn every_production_block_writer_writes_inside_an_account_command() {
         "set_decision_outcome (terminal failures start a backoff)",
         &rig,
     );
-    rig.store.clear_failure_backoff(route).unwrap();
-    step("clear_failure_backoff", &rig);
     rig.store.clear_route_cooldowns(route).unwrap();
     step("clear_route_cooldowns", &rig);
     let refusal = CredentialRefusal {
@@ -3061,7 +3059,7 @@ fn every_production_block_writer_writes_inside_an_account_command() {
         )
         .unwrap();
     step("pool_wall", &rig);
-    let lease = match rig
+    match rig
         .store
         .pool_acquire(&crate::PoolAcquire {
             provider: "p1",
@@ -3073,18 +3071,10 @@ fn every_production_block_writer_writes_inside_an_account_command() {
         })
         .unwrap()
     {
-        crate::PoolAcquireOutcome::Leased(lease) => lease,
+        crate::PoolAcquireOutcome::Leased(_) => {}
         other => panic!("one key is free: {other:?}"),
-    };
+    }
     step("pool_acquire", &rig);
-    rig.store
-        .pool_renew("p1", "s0", &lease.lease_id, None, now + 1, 60_000)
-        .unwrap();
-    step("pool_renew", &rig);
-    rig.store
-        .pool_release("p1", "s0", Some(&lease.lease_id), true, now + 2)
-        .unwrap();
-    step("pool_release", &rig);
     rig.store.pool_key_states("p1", now + 3).unwrap();
     step("pool_key_states (syncs clocks when evidence changed)", &rig);
     // A seed fact no decision selected is pruned with its route row.
@@ -3111,13 +3101,11 @@ fn every_production_block_writer_writes_inside_an_account_command() {
         reloads,
         "the tick's reconcile found the state differing from SQL"
     );
-    assert_eq!(ran.len(), 21, "{ran:?}");
-    // Lease renewal and release write only the lease tables, the key-state
+    assert_eq!(ran.len(), 18, "{ran:?}");
+    // The key-state
     // read syncs clocks only when their evidence changed, and the final tick
     // has nothing left to do: those may change no block row.
     let may_be_silent = [
-        "pool_renew",
-        "pool_release",
         "pool_key_states (syncs clocks when evidence changed)",
         "final tick (reconciles the state with SQL)",
     ];
@@ -4540,36 +4528,6 @@ fn a_pool_decision_on_a_state_stale_in_any_one_input_runs_again_on_a_fresh_load(
             },
             "leased k0 reused=true",
         ),
-        (
-            "the rehydration of an unknown lease on a provider SQL has since walled",
-            |_| {},
-            |rig| provider_wall(rig, "p1"),
-            |rig| {
-                format!(
-                    "{:?}",
-                    rig.store
-                        .pool_renew("p1", "s9", "lease-unknown", Some("k0"), NOW, 60_000)
-                        .unwrap()
-                )
-            },
-            "None",
-        ),
-        (
-            "a refusal to rehydrate on a clock SQL has since cleared",
-            |rig| provider_wall(rig, "p1"),
-            |rig| {
-                rig.sql("DELETE FROM provider_cooldown_state; DELETE FROM model_route_state; DELETE FROM block WHERE kind IN ('provider','route','failure');".into())
-            },
-            |rig| {
-                format!(
-                    "{:?}",
-                    rig.store
-                        .pool_renew("p1", "s9", "lease-unknown", Some("k0"), NOW, 60_000)
-                        .unwrap()
-                )
-            },
-            "Some(1800000060000)",
-        ),
     ];
     // Case labels name the former source tables. Their refusal rows now live
     // in block; pool-success evidence lives in success_proof. SQL holds a row
@@ -4947,7 +4905,7 @@ fn every_native_exempt_read_is_keyed() {
         "exempt reads that scan:\n{}",
         scans.join("\n")
     );
-    assert_eq!(reviewed_exempt_reads().len(), 23);
+    assert_eq!(reviewed_exempt_reads().len(), 22);
 }
 
 /// A new clock's schedule computed on the state equals SQLite's, up to the
@@ -5122,10 +5080,8 @@ fn the_route_state_writers_read_only_their_own_rows_through_reviewed_statements(
         )
         .unwrap();
     expect("set_decision_outcome", 1, &["p1/m1"]);
-    rig.store.clear_failure_backoff("p1/m1").unwrap();
-    expect("clear_failure_backoff", 1, &["p1/m1"]);
-    assert_eq!(seen_writers.len(), 4);
-    // Every one of the eight marked statements ran.
+    assert_eq!(seen_writers.len(), 3);
+    // Every marked statement ran.
     let marked: std::collections::BTreeSet<String> = reviewed_exempt_reads()
         .iter()
         .filter(|sql| sql.contains(crate::ROUTE_WRITE_READ))
@@ -5136,7 +5092,7 @@ fn the_route_state_writers_read_only_their_own_rows_through_reviewed_statements(
             .iter()
             .filter(|sql| sql.contains(crate::ROUTE_WRITE_READ))
             .count(),
-        8
+        7
     );
     assert_eq!(ran, marked);
 }

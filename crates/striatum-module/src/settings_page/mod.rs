@@ -28,7 +28,7 @@ pub(crate) use draft::{Draft, Edit};
 pub(crate) use paid_choice::{waits_for_answer, PaidChoice, Pickable};
 pub(crate) use request::open_draft;
 pub(crate) use rules::{Cell, CellState, Target};
-pub(crate) use saved::{held, hold};
+pub(crate) use saved::{held, hold, hold_nothing};
 pub(crate) use settings::{panel_classes, Choice, Locked, Setting, Source, View};
 pub(crate) use {
     effects::{Changes, Warning},
@@ -166,6 +166,9 @@ pub(crate) enum ChangeProblem {
 pub(crate) enum Refusal {
     /// No settings view was applied yet.
     NotReady,
+    /// The settings that apply can't be edited from the page, and waiting
+    /// doesn't change that.
+    NotEditable,
     /// No settings view was applied, because routing can't use the one it has.
     SettingsNotUsable(crate::managed_settings::Problem),
     /// The draft was made from other settings than the ones held now.
@@ -207,6 +210,11 @@ impl From<Refusal> for ErrorBody {
                 "routing_not_ready",
                 "Routing is still waiting for its settings. Try again in a second.",
                 serde_json::json!({"retryable": true, "retry_after_ms": 1000}),
+            ),
+            Refusal::NotEditable => (
+                "settings_not_editable",
+                "The CortexKit service isn't managing routing's settings, so this page can't show or change them. Routing works with the settings file as it is. Change the file itself, or run `ck config status` to see what's wrong, then restart CortexKit.",
+                serde_json::json!({"retryable": false}),
             ),
             Refusal::SettingsChanged { base } => (
                 "settings_changed",

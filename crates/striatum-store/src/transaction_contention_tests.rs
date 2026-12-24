@@ -241,24 +241,6 @@ fn set_decision_outcome_waits_for_the_writer() {
 }
 
 #[test]
-fn clear_failure_backoff_waits_for_the_writer() {
-    let (scratch, store) = test_store("clear-backoff-contention");
-    seed_route(&store);
-    store.store.with_conn(|connection| connection.execute("UPDATE model_route_state SET consecutive_terminal_failures=3,failure_backoff_until=123456,failure_backoff_reason='failure' WHERE route_key='test-provider/test-model'", [])).unwrap();
-    let store = assert_writer_waits(store, &scratch.path().join("store.db"), |store| {
-        assert_eq!(
-            store
-                .clear_failure_backoff("test-provider/test-model")?
-                .unwrap()
-                .consecutive_terminal_failures,
-            3
-        );
-        Ok(())
-    });
-    assert_eq!(integer(&store, "SELECT consecutive_terminal_failures FROM model_route_state WHERE route_key='test-provider/test-model'"), 0);
-}
-
-#[test]
 fn clear_all_account_route_fences_waits_for_the_writer() {
     let (scratch, store) = test_store("clear-account-fences-contention");
     store

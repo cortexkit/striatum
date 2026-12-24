@@ -1920,9 +1920,9 @@ pub(crate) fn report_admission_state(store: &SqliteRouteStateStore) {
         "the request mix wrote block tables outside an account command: {:?}",
         store.block_tables_written_outside_command()
     );
-    // The route-state snapshot and the provider rows `route.cooldown_status`
-    // reads answer from the state as from SQL, for requests an hour either
-    // side of now against clocks evaluated at each of those times.
+    // The route-state snapshot answers from the state as from SQL, for
+    // requests an hour either side of now against clocks evaluated at each of
+    // those times.
     let wall = crate::now_ms() as i64;
     let times = [wall - 3_600_000, wall, wall + 3_600_000];
     for now in times {
@@ -1939,19 +1939,6 @@ pub(crate) fn report_admission_state(store: &SqliteRouteStateStore) {
                 "route-state snapshot at {now} with clocks at {recheck}"
             );
         }
-    }
-    let routes = store.build_snapshot_at_for_test(wall as f64, wall).unwrap();
-    let providers: std::collections::BTreeSet<&str> = routes
-        .by_route
-        .keys()
-        .filter_map(|route| striatum_core::derive_provider_key(route))
-        .collect();
-    for provider in providers {
-        assert_eq!(
-            published.blocks.provider_cooldown(provider).unwrap(),
-            striatum_core::RouteStateStore::get_provider_cooldown(store, provider).unwrap(),
-            "provider cooldown of {provider}"
-        );
     }
     let state = &published.admissions;
     let demand_entries: usize = state.demand.iter().map(|(_, rows)| rows.len()).sum();

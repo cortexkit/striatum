@@ -281,6 +281,31 @@ async fn settings_that_were_never_delivered_are_not_ready() {
     assert_eq!(reply["detail"]["retryable"], true);
 }
 
+/// Without the daemon's settings gate no view ever comes, so the page must not
+/// ask the person to try again.
+#[tokio::test]
+async fn settings_that_only_the_file_holds_are_never_going_to_be_ready() {
+    let (harness, _) = configured().await;
+    crate::settings_page::hold_nothing(&harness.config_path_for_test());
+    let person = direct(&harness).await;
+    for (operation, params) in [
+        ("route.settings_page", json!({})),
+        (
+            "route.settings_simulate",
+            json!({"base": {"generation": 1, "digest": null}, "edits": [],
+                "task": SUMMARY, "iq": 50, "eq": 0}),
+        ),
+    ] {
+        let (_, reply) = person.call(operation, &params).await;
+        assert_eq!(
+            reply["code"], "settings_not_editable",
+            "{operation}: {reply}"
+        );
+        assert_eq!(reply["detail"], json!({"retryable": false}));
+        assert!(!reply["message"].as_str().unwrap().contains("again"));
+    }
+}
+
 #[tokio::test]
 async fn a_page_as_saved_names_its_facts_and_writes_nothing() {
     let (harness, _) = opened(|_| {}).await;

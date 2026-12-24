@@ -155,13 +155,13 @@ Routing doesn't need `history.db` to work. If the file is missing, damaged, or d
 
 Retention settings decide how long most records stay (see `/retention`). The files aren't encrypted; anyone who can read your user account's files can read them.
 
-**Who can change what.** Your own settings file can change everything. A workspace or project settings file can change only a consumer's runners and service speeds, and the token limits of providers and models; if it sets anything else, the CortexKit service refuses the whole file for that project. A request can't pick a project for itself: routing uses the project the CortexKit service attaches to the caller. Previewing decisions and clearing recorded login refusals are available only to you, from this computer or your phone. Only the callers listed in `/pin_origin_callers` can mark a model choice as made by you.
+**Who can change what.** Your own settings file can change everything. A workspace or project settings file can change only a consumer's runners and service speeds, and the token limits of providers and models; if it sets anything else, the CortexKit service refuses the whole file for that project. A request can't pick a project for itself: routing uses the project the CortexKit service attaches to the caller. Previewing decisions, and lifting a block on a login or a model, are available only to you: from this computer, but not from an agent's session, or from a paired device. A recorded decision is shown only to the module that asked for it and to you. An agent you talk to can read routing's list of current problems, which names logins by their ID. Only the callers listed in `/pin_origin_callers` can mark a model choice as made by you.
 
 **Approvals.** Routing asks for no approvals. It runs nothing and sends nothing to providers; it only answers which model and account to use.
 
 **Known limits.**
 
-- The pay-per-use rule above covers language models. Remote speech and transcription engines for Voice and Media are chosen automatically even when they are billed per use, because they have no subscription alternative; a provider's `pin_only` doesn't stop them. To keep one out, set `not_for` on its provider or model, or `pin_only: true` on the model.
+- The pay-per-use rule above covers language models. Remote speech and transcription engines for Voice and Media are chosen automatically even when they are billed per use, because they have no subscription alternative; a provider's `pin_only` doesn't stop them. To keep one out, set `not_for` on its provider or model.
 - Classification requests (short labelling calls that Model Runner makes) don't get the built-in rule that pay-per-use models must be named, so routing can choose a per-token classification model by itself. A classification model that costs nothing still has to be named or allowed. Setting `pin_only: true` on the provider or model, or `not_for`, still keeps it out.
 - Quota readings come from Usage Limits and can be minutes old, so a run can still reach a provider's limit. Routing stops using an account once the provider refuses it, but it can't stop the provider from charging credits you allowed.
 - Concurrency limits hold back requests by default, including limits that a plan's provider publishes. To only count them, set `/concurrency/enforcement_enabled` to `false`.
@@ -919,7 +919,12 @@ If a computer sets any part of one of these settings locally, its own value wins
 
 ## Commands
 
-Routing adds no commands to `ck`. Its program, `ck-striatum`, is in CortexKit's program folder rather than on your `PATH`, and has these one-off modes for checking it by hand:
+Two commands work on the running module. Both are for you alone, so run them from your own shell:
+
+- `ck striatum fences clear <credential-id>` lifts routing's blocks on one login at once, for example right after you topped up its balance. `ck striatum fences clear --model <provider/model>` does the same for one model: it also undoes a report that the model is retired, which otherwise has no time limit.
+- `ck striatum what-if <consumer>` shows which models routing would choose, without starting anything.
+
+Routing's program, `ck-striatum`, is in CortexKit's program folder rather than on your `PATH`, and has these one-off modes for checking it by hand:
 
 - `ck-striatum --check-config` checks your routing settings file without starting routing, and prints the file's path and a short summary.
 - `ck-striatum --print-config-schema` prints the settings schema as JSON.
@@ -956,6 +961,7 @@ The health details also show whether the Model Catalog has been reached, how man
 - **A free model is never chosen.** Models that cost nothing are used only when named, because some of them train on the texts they get. Allow one in the same way.
 - **A new model is never chosen automatically.** Routing chooses a model automatically only once it has a quality score from the Model Catalog or from `/models/elo`. Models the catalog marks as deprecated are refused.
 - **A model or provider is skipped for a while.** After `/consecutive_terminal_failure_threshold` failed sends in a row, routing avoids the route for ten minutes, doubling up to one hour. A successful run resets the count.
+- **A model isn't chosen because it was reported as retired, but it still works.** Routing stops using a model when a provider answers that it's gone. If that was wrong, run `ck striatum fences clear --model <provider/model>`.
 - **A conversation stays on a nearly full account.** This is intended: routing moves a conversation only when the provider refuses the account for a limit, to keep its prompt cache. Use `/accounts/floors` or `/accounts/soft_quota_remaining_percent` to steer new conversations away from accounts earlier.
 - **A workspace or project settings file has no effect.** Those files may set only `/consumers/runners`, `/consumers/service_tier`, `/consumers/service_tiers` and `/model_limits` without `/model_limits/alfonsos`. If one sets anything else, the CortexKit service refuses the whole file for that project; `ck config status` shows the refusal.
 - **Your settings file is rejected.** Run `ck config status`: the CortexKit service names the setting at fault.

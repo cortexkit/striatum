@@ -78,7 +78,6 @@ pub fn reviewed_exempt_reads() -> Vec<String> {
             crate::ROUTE_READ_ROUTE_EXISTING,
             crate::ROUTE_READ_ROUTE_PROVIDER_ROW,
             crate::ROUTE_READ_OUTCOME_FAILURE_STATE,
-            crate::ROUTE_READ_CLEAR_FAILURE_STATE,
         ]
         .map(str::to_owned),
     );

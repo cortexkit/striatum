@@ -7,11 +7,13 @@ It does not deploy, change settings, run a model, or reserve an account.
 
 ## Authority and invocation
 
-The daemon-attested route principal must be `direct` (the local operator) or
-`reserved:callosum` (the phone operator), exactly as for
-`route.clear_credential_fences`. All other principals, including ordinary
-unverified clients and other reserved modules, receive `not_permitted`. A JSON
-parameter cannot grant operator authority.
+The route must be the person's own, by the same rule as for
+`route.clear_credential_fences`. The CortexKit service states for each route who
+opened it. Either it is `direct`, a program that you started on this computer,
+and not one that works for an agent, or it is `reserved:callosum`, Connected
+Devices speaking for your paired device. All other callers, including an agent's
+session, ordinary unverified clients and other modules, receive
+`not_permitted`. A JSON parameter cannot grant operator authority.
 
 Send the following management request to module `striatum` on an
 operator route. An operator client configured with `moduleId: "striatum"` can
