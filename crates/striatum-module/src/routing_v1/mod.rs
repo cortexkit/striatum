@@ -19,12 +19,13 @@ use std::path::Path;
 
 use cortexkit_role_routing::errors::{Refusal, RefusalCode};
 use cortexkit_role_routing::ops;
-use serde_json::{Map, Value};
+use serde_json::{json, Map, Value};
 use subc_protocol::{ErrorBody, Flags, Frame, FrameType, Priority};
 use tokio::sync::mpsc;
 
 use crate::{
-    account_selection, send, ModuleError, SharedBrocaCredentials, SharedQuotaCache, SharedStore,
+    account_selection, send, storage_answers, ModuleError, SharedBrocaCredentials,
+    SharedQuotaCache, SharedStore,
 };
 
 mod account_choices;
@@ -47,6 +48,8 @@ mod ladder_choices_tests;
 mod pool_block;
 #[cfg(test)]
 mod pool_block_tests;
+#[cfg(test)]
+mod storage_fault_tests;
 #[cfg(test)]
 pub(crate) use describe::inherit_capabilities;
 mod engines;
@@ -641,7 +644,9 @@ pub(crate) async fn answer(
     caller: &Caller,
     deps: &Deps<'_>,
 ) -> Result<Value, Refusal> {
-    let answer = answer_inner(method, params, caller, deps).await;
+    let answer = answer_inner(method, params, caller, deps)
+        .await
+        .map_err(|refusal| name_storage_fault(method, refusal));
     if !matches!(
         method,
         ops::ROUTE_ACCOUNT_FOR
@@ -744,7 +749,48 @@ fn provider_refusal(code: &str, message: impl Into<String>) -> Refusal {
 }
 
 fn store_refusal(error: impl std::fmt::Display) -> Refusal {
-    provider_refusal("store_error", format!("route-state store: {error}"))
+    let error = error.to_string();
+    match storage_answers::passing(&error) {
+        Some(sentence) => Refusal {
+            code: RefusalCode::parse("routing_not_ready"),
+            message: sentence.into(),
+            detail: storage_answers::detail(),
+        },
+        None => provider_refusal("store_error", format!("route-state store: {error}")),
+    }
+}
+
+/// Give every answer about a passing storage fault the same form, also where an
+/// operation built the refusal itself and kept only the code or the text.
+fn name_storage_fault(method: &str, refusal: Refusal) -> Refusal {
+    if !matches!(
+        refusal.code.as_str(),
+        "store_error" | "routing_not_ready" | "account_selection_unavailable"
+    ) {
+        return refusal;
+    }
+    let Some(sentence) = storage_answers::passing(&refusal.message) else {
+        return refusal;
+    };
+    let for_account = refusal.code == RefusalCode::AccountSelectionUnavailable
+        || matches!(method, ops::ROUTE_ACCOUNT_FOR | ops::ROUTE_ACCOUNT_OBSERVE);
+    let mut detail = refusal.detail;
+    detail.extend(storage_answers::detail());
+    if for_account {
+        detail.insert(
+            "retry_after_s".into(),
+            json!(storage_answers::RETRY_AFTER_S),
+        );
+    }
+    Refusal {
+        code: if for_account {
+            RefusalCode::AccountSelectionUnavailable
+        } else {
+            RefusalCode::parse("routing_not_ready")
+        },
+        message: sentence.into(),
+        detail,
+    }
 }
 
 /// The account-selection context the runner ops and pin admission read.

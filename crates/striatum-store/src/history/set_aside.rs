@@ -218,7 +218,7 @@ pub(crate) fn look_at(
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
             // A link into a folder that isn't mounted right now.
             return if std::fs::symlink_metadata(archive).is_ok() {
-                Err(refuse(&"the file this link points to is not there"))
+                Err(refuse(&crate::storage_fault::LINK_TARGET_MISSING))
             } else {
                 Ok(Found::Unusable(Problem::Missing))
             };

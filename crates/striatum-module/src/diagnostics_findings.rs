@@ -1219,6 +1219,11 @@ pub(crate) async fn handle(
     send(writer, response).await
 }
 
+fn store_error(message: String) -> ErrorBody {
+    crate::storage_answers::body(&message)
+        .unwrap_or_else(|| ErrorBody::new("store_error", format!("{OP}: {message}")))
+}
+
 fn answer(
     request: &Value,
     caller: &routing_v1::Caller,
@@ -1232,17 +1237,16 @@ fn answer(
     let window_ms =
         window_ms(&request).map_err(|message| ErrorBody::new("invalid_request", message))?;
     let now_ms = crate::now_ms() as i64;
-    let mut evidence = Evidence::gather(store, now_ms, window_ms)
-        .map_err(|message| ErrorBody::new("store_error", format!("{OP}: {message}")))?;
+    let mut evidence = Evidence::gather(store, now_ms, window_ms).map_err(store_error)?;
     let config = crate::config_overrides::live_config(config_path);
     let presence = config
         .model_config_presence(store, Some(credentials))
-        .map_err(|message| ErrorBody::new("store_error", format!("{OP}: {message}")))?;
+        .map_err(store_error)?;
     evidence.dormant_model_keys = presence.dormant_keys;
     evidence.manual_upsert_model_keys = presence.manual_upsert_keys.into_iter().collect();
     evidence.unscored_reachable_models =
         crate::unscored_reachable::findings(store, &config, credentials, &evidence.fences, now_ms)
-            .map_err(|message| ErrorBody::new("store_error", format!("{OP}: {message}")))?;
+            .map_err(store_error)?;
     Ok(report(&evidence, now_ms, window_ms))
 }
 

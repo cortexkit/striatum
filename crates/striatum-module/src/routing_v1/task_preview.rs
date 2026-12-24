@@ -75,7 +75,9 @@ pub(in crate::routing_v1) struct PickedRoute {
     pub following: Vec<RouteChoice>,
 }
 
-/// A refusal's code and `detail.reason`, as `route.what_if` reports them.
+/// A refusal's code and `detail.reason`, as `route.what_if` reports them. For a
+/// storage fault that can pass, the reason is its `detail.cause`: the code alone
+/// also means that routing still waits for its first prices.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(in crate::routing_v1) struct PreviewRefusal {
     pub code: String,
@@ -104,6 +106,12 @@ impl From<&Refusal> for PreviewRefusal {
             reason: refusal
                 .detail
                 .get("reason")
+                .or_else(|| {
+                    refusal
+                        .detail
+                        .get("cause")
+                        .filter(|cause| *cause == crate::storage_answers::CAUSE)
+                })
                 .and_then(serde_json::Value::as_str)
                 .map(str::to_owned),
             temporary: refusal.wait_until_ms().is_some(),

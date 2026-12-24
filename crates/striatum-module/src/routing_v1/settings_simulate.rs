@@ -760,6 +760,9 @@ const NO_MODEL_ALLOWED: &str = "no_model_allowed";
 pub(super) fn refused_code(refusal: &PreviewRefusal) -> Result<Option<String>, Refusal> {
     Ok(Some(
         match (refusal.code.as_str(), refusal.reason.as_deref()) {
+            ("routing_not_ready", Some(crate::storage_answers::CAUSE)) => {
+                return Err(store_refusal(crate::storage_answers::UNNAMED))
+            }
             ("routing_not_ready", _) => return Ok(None),
             ("store_error", _) => {
                 return Err(store_refusal("the simulation could not read its inputs"))

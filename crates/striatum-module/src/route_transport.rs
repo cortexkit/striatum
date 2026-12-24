@@ -829,8 +829,11 @@ pub(super) async fn send_route_error_body(
     channel: u16,
     epoch: u32,
     corr: u64,
-    error: ErrorBody,
+    mut error: ErrorBody,
 ) -> Result<(), ModuleError> {
+    if error.code == "store_error" {
+        error = crate::storage_answers::body(&error.message).unwrap_or(error);
+    }
     let body = serde_json::to_vec(&error).map_err(ModuleError::Json)?;
     let frame = Frame::build_with_version(
         ver,

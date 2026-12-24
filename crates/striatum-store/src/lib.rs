@@ -72,9 +72,11 @@ pub use block_state::{count_recheck_rows, recheck_row_visits};
 mod block_storage;
 mod catalog_efforts;
 mod doctor_probe;
+mod storage_fault;
 pub use doctor_probe::{
     history_leftovers, probe_database, probe_pair, DatabaseKind, DatabaseProbe, PairProbe,
 };
+pub use storage_fault::StorageFault;
 mod engine_measurements;
 mod fence_rechecks;
 #[cfg(any(test, feature = "test-support"))]
