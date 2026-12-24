@@ -45,7 +45,21 @@ impl World {
             writer::prune_retired_fence_origins(store, before, 10)
         });
         self.adapter("retention/catalogue", writer::prune_unserved_unpicked_facts);
-        self.adapter("tick adapter", |store| writer::tick(store, now));
+        self.adapter("tick adapter", |store| {
+            // A key was refused while the clock was a day ahead.
+            writer::pool_wall(
+                store,
+                POOL_PROVIDER,
+                "refused-ahead",
+                striatum_store::PoolWallKind::RateLimited,
+                now + DAY_MS + 30_000,
+                "rate_limited",
+                now + DAY_MS,
+                None,
+            )?;
+            writer::pull_back_future_times(store, now)?;
+            writer::tick(store, now)
+        });
         self.adapter("repair adapter", |store| {
             writer::repair(store, move |tx| tx.tick(now))
         });

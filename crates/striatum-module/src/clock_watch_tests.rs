@@ -66,8 +66,13 @@ async fn small_corrections_and_a_short_time_off_delay_nothing() {
     let clock = ClockWatch::new(None, NOW);
     wall.set(NOW + 2 * 60 * MINUTE);
     assert_eq!(clock.deletion_time(), Some(wall.ms));
+    assert_eq!(clock.times_set_back(), 0);
+    wall.set(NOW + 118 * MINUTE);
+    assert_eq!(clock.times_set_back(), 0, "a small difference is normal");
     wall.set(NOW);
     assert_eq!(clock.deletion_time(), Some(NOW));
+    assert_eq!(clock.times_set_back(), 1);
+    assert_eq!(clock.times_set_back(), 1);
 }
 
 struct Kept {

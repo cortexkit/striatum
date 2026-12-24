@@ -9,7 +9,7 @@ use striatum_store::{AccountAdmissionRow, ContinuationSourceRow, PrunedContinuat
 
 use super::admissions::{AdmissionState, Effect, ShardedMap};
 
-const STARTED_WINDOW_MS: i64 = 30 * 60 * 1_000;
+pub(super) const STARTED_WINDOW_MS: i64 = 30 * 60 * 1_000;
 type AccountKey = (String, String);
 // Only active runs and reservations need these keys, so keep their strings
 // owned rather than interning them.
@@ -36,6 +36,17 @@ struct InflightEntry {
     started: bool,
     started_at: Option<i64>,
     until_ms: i64,
+}
+
+impl InflightEntry {
+    /// Whether the entry takes a slot at `now`. One that would last longer than
+    /// any lease was stored while the clock ran ahead, and takes none. It isn't
+    /// removed: after a clock that was only set back for a while, the run still
+    /// has its slot.
+    fn holds(&self, now: i64) -> bool {
+        let longest = now.saturating_add(STARTED_WINDOW_MS + striatum_store::CLOCK_SKEW_MS);
+        now < self.until_ms && self.until_ms <= longest
+    }
 }
 
 /// A run can link different conversations, and a conversation can link
@@ -413,7 +424,7 @@ impl InflightLedger {
             .iter()
             .filter(|(_, entry)| {
                 !entry.renewal
-                    && now < entry.until_ms
+                    && entry.holds(now)
                     && entry.principal == principal
                     && entry.conversation_hash == conversation
             })
@@ -468,7 +479,7 @@ impl InflightLedger {
             .get(&(provider.to_owned(), account.to_owned()))
             .is_some_and(|entries| {
                 entries.values().any(|entry| {
-                    now < entry.until_ms
+                    entry.holds(now)
                         && entry.principal == principal
                         && entry.conversation_hash == conversation
                         && caps.cap_count(provider, account, &entry.model) == scope
@@ -511,7 +522,7 @@ impl InflightLedger {
         let mut deadlines: Vec<i64> = entries
             .values()
             .filter(|entry| {
-                now < entry.until_ms && caps.cap_count(provider, account, &entry.model) == scope
+                entry.holds(now) && caps.cap_count(provider, account, &entry.model) == scope
             })
             .map(|entry| entry.until_ms)
             .collect();
@@ -538,8 +549,7 @@ impl InflightLedger {
                 entries
                     .values()
                     .filter(|entry| {
-                        now < entry.until_ms
-                            && caps.cap_count(provider, account, &entry.model) == scope
+                        entry.holds(now) && caps.cap_count(provider, account, &entry.model) == scope
                     })
                     .map(|entry| entry.until_ms)
                     .collect()
@@ -554,7 +564,7 @@ impl InflightLedger {
             .map(|(key, entries)| {
                 let models = entries
                     .values()
-                    .filter(|entry| now < entry.until_ms)
+                    .filter(|entry| entry.holds(now))
                     .map(|entry| entry.model.clone())
                     .collect();
                 (key.clone(), models)
@@ -581,7 +591,7 @@ impl InflightLedger {
         let mut renewals = BTreeSet::new();
         for entry in entries
             .values()
-            .filter(|entry| now < entry.until_ms && includes(entry))
+            .filter(|entry| entry.holds(now) && includes(entry))
         {
             // An empty stored hash provides no conversation identity, so
             // it cannot link two admissions.

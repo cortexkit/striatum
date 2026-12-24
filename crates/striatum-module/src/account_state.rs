@@ -340,7 +340,19 @@ pub(crate) fn published_at(
     store: &SqliteRouteStateStore,
     now: i64,
 ) -> RouteStateResult<Arc<AccountState>> {
-    Ok(snapshot(store)?.as_of(now))
+    let mut state = snapshot(store)?;
+    // The clock was ahead and has been corrected since. Blocks from that time
+    // would hold until the clock gets there again, so they are set right before
+    // anything is decided on them.
+    if state.blocks.has_future_times(now) && !store.is_private_account_copy() {
+        match crate::account_writer::pull_back_future_times(store, now) {
+            Ok(()) => state = snapshot(store)?,
+            Err(error) => {
+                tracing::warn!(%error, "stored times ahead of the clock could not be set right");
+            }
+        }
+    }
+    Ok(state.as_of(now))
 }
 
 #[cfg(test)]
@@ -1668,6 +1680,16 @@ impl AccountCommand<'_> {
             self.sql.sync_fence_rechecks(now)?;
         }
         Ok(())
+    }
+
+    pub(crate) fn pull_back_future_times(
+        &mut self,
+        now_ms: i64,
+    ) -> RouteStateResult<Option<striatum_store::FutureTimes>> {
+        #[cfg(test)]
+        let _writer_entry =
+            striatum_store::writer_entry_trace::enter("account_command::pull_back_future_times");
+        self.sql.pull_back_future_times(now_ms)
     }
 
     pub(crate) fn tick(&mut self, now_ms: i64) -> RouteStateResult<()> {

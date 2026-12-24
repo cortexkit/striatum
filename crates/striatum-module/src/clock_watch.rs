@@ -25,6 +25,8 @@ struct Watched {
     at: Instant,
     /// Deletion waits until then.
     waits_until: Option<Instant>,
+    /// How often the clock was set back.
+    set_back: u64,
 }
 
 impl ClockWatch {
@@ -35,6 +37,7 @@ impl ClockWatch {
             wall_ms: now_ms,
             at: Instant::now(),
             waits_until: None,
+            set_back: 0,
         };
         if let Some(newest) = newest_ms {
             watched.judge(now_ms.saturating_sub(newest).max(0));
@@ -67,6 +70,13 @@ impl ClockWatch {
         Some(watched.wall_ms)
     }
 
+    /// A number that changes when the clock is set back by more than other
+    /// programs' clocks may differ. What was stored before then can lie in the
+    /// future.
+    pub(crate) fn times_set_back(&self) -> u64 {
+        self.look().set_back
+    }
+
     /// Compare the two clocks now.
     fn look(&self) -> std::sync::MutexGuard<'_, Watched> {
         let mut watched = self
@@ -79,6 +89,9 @@ impl ClockWatch {
             .saturating_sub(watched.wall_ms)
             .saturating_sub(passed);
         (watched.wall_ms, watched.at) = (now_ms, at);
+        if jump < -striatum_store::CLOCK_SKEW_MS {
+            watched.set_back += 1;
+        }
         watched.judge(jump);
         watched
     }

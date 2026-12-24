@@ -203,7 +203,7 @@ pub(super) async fn start(
     loops.spawn("routing preferences publisher", publisher.run());
     loops.spawn(
         "account maintenance",
-        account_tick_loop(Arc::clone(store), ACCOUNT_TICK_PERIOD),
+        account_tick_loop(Arc::clone(store), ACCOUNT_TICK_PERIOD, clock.clone()),
     );
     loops.spawn(
         "WAL checkpoints",
@@ -369,12 +369,17 @@ fn account_ticks(period: std::time::Duration) -> tokio::time::Interval {
     ticks
 }
 
-async fn account_tick_loop(store: SharedStore, period: std::time::Duration) {
+async fn account_tick_loop(store: SharedStore, period: std::time::Duration, clock: ClockWatch) {
     let mut ticks = account_ticks(period);
     let failures = RepeatedFailures::default();
     let mut bypasses = 0;
+    // None before the first pass: the clock may have been corrected while
+    // routing wasn't running.
+    let mut corrected = None;
     loop {
         ticks.tick().await;
+        let set_back = Some(clock.times_set_back());
+        let correct = corrected != set_back;
         striatum_store::job_timing::run("account_maintenance", async {
             // Production writes block tables only through account commands. A
             // write outside one makes the writer reload its whole state; report
@@ -396,11 +401,18 @@ async fn account_tick_loop(store: SharedStore, period: std::time::Duration) {
             // pool instead.
             let store = Arc::clone(&store);
             let outcome = crate::stage_timing::spawn_job_blocking(move || {
-                crate::account_writer::tick(&store, crate::now_ms() as i64)
+                let now = crate::now_ms() as i64;
+                if correct {
+                    crate::account_writer::pull_back_future_times(&store, now)?;
+                }
+                crate::account_writer::tick(&store, now)
             })
             .await;
             match outcome {
-                Ok(Ok(())) => failures.worked("account maintenance"),
+                Ok(Ok(())) => {
+                    corrected = set_back;
+                    failures.worked("account maintenance");
+                }
                 Ok(Err(error)) => {
                     if failures.is_new("account maintenance", &error) {
                         tracing::warn!(%error, "account maintenance failed");
@@ -744,6 +756,7 @@ mod tests {
                 Box::pin(account_tick_loop(
                     store,
                     std::time::Duration::from_millis(20),
+                    ClockWatch::new(None, crate::now_ms() as i64),
                 ))
             },
         );
