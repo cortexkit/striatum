@@ -1587,6 +1587,7 @@ async fn select_at_tier_attempt(
         account_blocks,
         subscription_keys,
         key_plan_covered,
+        paid_over_cap,
     } = &*attempt;
     let at_tier = attempt::AtTier::new(
         registry,
@@ -1917,7 +1918,12 @@ async fn select_at_tier_attempt(
             }
             return Ok(SelectionAttempt::Opened(opened));
         }
-        Err(failure) => return Err(selection.refusal(failure)),
+        Err(failure) => {
+            return Err(price_answer::name_cap(
+                selection.refusal(failure),
+                *paid_over_cap,
+            ))
+        }
     };
     if consumer_policy.operator_ladder() {
         selection.check_ladder_variant(&selected, explicit_variant.as_deref())?;

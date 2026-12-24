@@ -4,7 +4,7 @@
 use std::collections::BTreeSet;
 
 use cortexkit_role_routing::{
-    errors::{NoRouteReason, Refusal},
+    errors::{NoRouteReason, Refusal, RefusalCode},
     price::{Price, RatesPerMtok},
     select::SelectRequest,
     service_tier::ServiceTier,
@@ -28,34 +28,61 @@ pub(super) fn unknown_refusal() -> Refusal {
     Refusal::no_route(NoRouteReason::parse(UNKNOWN), None)
 }
 
+/// Drop the models that the caller's cap doesn't allow. Refuses when that leaves
+/// nothing, and answers `true` when it leaves only models that cost nothing, so
+/// that a later refusal can still name the cap.
 pub(super) fn apply_max_cost(
     candidates: &mut Vec<&ModelFact>,
     credentials: Option<&BrocaCredentials>,
     cap: Option<f64>,
     input_tokens: u64,
     otherwise_capable: impl Fn(&ModelFact) -> bool,
-) -> Result<(), Refusal> {
+) -> Result<bool, Refusal> {
     let mut any_over_cap = false;
-    let mut all_over_cap = true;
+    let mut all_paid_over_cap = true;
+    let mut any_free = false;
     candidates.retain(|fact| {
-        let fits = credentials
-            .and_then(|credentials| super::super::classifier::input_price(credentials, fact))
+        let price = credentials
+            .and_then(|credentials| super::super::classifier::input_price(credentials, fact));
+        let fits = price
             .zip(cap)
             .map(|(price, cap)| price * input_tokens as f64 / 1_000_000.0 <= cap);
         if otherwise_capable(fact) {
-            any_over_cap |= fits == Some(false);
-            all_over_cap &= fits == Some(false);
+            if price == Some(0.0) {
+                any_free = true;
+            } else {
+                any_over_cap |= fits == Some(false);
+                all_paid_over_cap &= fits == Some(false);
+            }
         }
         fits == Some(true)
     });
     // An unknown price must fail closed, but it does not prove a model costs too much.
-    if any_over_cap && all_over_cap {
-        let mut refusal = Refusal::no_route(NoRouteReason::AllInadequate, None);
-        refusal.message =
-            "no route meets the request: all eligible models exceed max_cost_usd".into();
-        return Err(refusal);
+    let over_cap = any_over_cap && all_paid_over_cap;
+    if over_cap && !any_free {
+        return Err(over_cap_refusal());
     }
-    Ok(())
+    Ok(over_cap)
+}
+
+pub(super) fn over_cap_refusal() -> Refusal {
+    let mut refusal = Refusal::no_route(NoRouteReason::AllInadequate, None);
+    refusal.message = "no route meets the request: all eligible models exceed max_cost_usd".into();
+    refusal
+}
+
+/// Name the cap as the cause when it excluded every paid model and none of the
+/// free ones could take the request. A refusal with a time stands, because a
+/// free model returns then.
+pub(super) fn name_cap(refusal: Refusal, over_cap: bool) -> Refusal {
+    let nothing_left = matches!(
+        refusal.code,
+        RefusalCode::NoRoute | RefusalCode::PinUnavailable
+    ) && refusal.wait_until_ms().is_none();
+    if over_cap && nothing_left {
+        return over_cap_refusal();
+    }
+    refusal
 }
 
 pub(super) fn record_rejections(rejected: &mut Vec<RejectedRoute>, unpriceable: &BTreeSet<String>) {

@@ -23,6 +23,8 @@ pub(super) struct Attempt {
     pub key_plan_covered: HashSet<String>,
     /// The routes that cost nothing, see [`crate::plan_coverage::free_routes`].
     pub free_routes: HashSet<String>,
+    /// The caller's cap excluded every model that costs something.
+    pub paid_over_cap: bool,
 }
 
 /// Give back the account view that a live attempt took from its selection.
@@ -271,8 +273,9 @@ pub(super) fn prepare(
                 || fact.supports_tool_use == Some(true)
         })
         .collect();
+    let mut paid_over_cap = false;
     if let Some(cap) = &requirements.max_cost_usd {
-        price_answer::apply_max_cost(
+        paid_over_cap = price_answer::apply_max_cost(
             &mut capable,
             deps.broca_credentials.lock().ok().as_deref(),
             cap.as_f64(),
@@ -466,5 +469,6 @@ pub(super) fn prepare(
         account_blocks,
         subscription_keys: candidates.subscription_keys,
         key_plan_covered: candidates.key_plan_covered,
+        paid_over_cap,
     })
 }

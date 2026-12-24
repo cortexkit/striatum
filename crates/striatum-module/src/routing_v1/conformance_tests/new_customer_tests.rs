@@ -686,3 +686,37 @@ async fn a_dollar_cap_changes_no_pick_and_states_the_catalogs_price() {
         }
     }
 }
+
+/// Every customer here has a model that costs nothing, which only a request that
+/// names it may use. The refusal must still say that the cap excluded the paid
+/// models, not that no model is available.
+#[tokio::test]
+async fn a_cap_below_every_paid_model_is_named() {
+    let _clock = crate::InjectedClock::set(NOW);
+    for customer in &CUSTOMERS {
+        let harness = computer(customer);
+        let caller = harness.bind(reserved(RUNNER), None).await;
+        let request = json!({"consumer": "broca.complete", "runners": [RUNNER], "requirements":
+            {"iq": 60, "eq": 20, "input_tokens": 535, "max_cost_usd": 0.000_000_1}});
+        let (frame, reply) = caller.call("route.select", &request).await;
+        if customer.name == "plan listed at zero" {
+            assert_eq!(frame, FrameType::Response, "{reply}");
+            continue;
+        }
+        assert_eq!(frame, FrameType::Error, "{}: {reply}", customer.name);
+        let named = reply["message"].as_str().unwrap().contains("max_cost_usd");
+        assert_eq!(
+            named,
+            customer.login.is_some(),
+            "{}: {reply}",
+            customer.name
+        );
+        if named {
+            assert_eq!(
+                refusal(&reply),
+                "refused: no_route (all_inadequate)",
+                "{reply}"
+            );
+        }
+    }
+}
