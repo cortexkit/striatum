@@ -134,10 +134,26 @@ pub struct DecisionExplainRow {
     pub outcome: Option<String>,
     pub outcome_at: Option<i64>,
     pub outcome_error: Option<String>,
-    /// When retention replaced the full scoring detail with the compact
-    /// summary (see `decision_detail`); `None` while the row holds full detail.
+    /// When retention dropped the decision's full scoring detail (see
+    /// `decision_detail`); `None` while the store still has it.
     pub detail_stripped_at: Option<i64>,
+    /// The store still has the full detail, but it couldn't be read, so this
+    /// row is the compact one. Only `get_decision_with_detail` looks.
+    pub detail_unreadable: bool,
 }
+
+/// The columns `decision_explain_row` reads, in its order. The compressed
+/// `detail_z` is deliberately not one of them.
+const DECISION_COLUMNS: &str =
+    "id, decision_kind, task_id, parent_session_id, harness, project_root,
+     send_id, target_agent, requirements_json, selected_route_key,
+     selected_provider_id, selected_model_id, selected_variant, score_json,
+     rejected_json, explanation_json, quota_signal_json, policy_revision,
+     anchor_version, catalog_fingerprint, created_at, outcome, outcome_at,
+     outcome_error, selected_harness, selected_workload, allowed_providers_json,
+     project_id, workdir, detail_stripped_at";
+/// Where a query that appends `detail_z` to `DECISION_COLUMNS` finds it.
+const DETAIL_COLUMN: usize = 30;
 
 #[cfg(any(test, feature = "test-support"))]
 /// Optional predicates for the compact decision-ledger list.
@@ -196,6 +212,7 @@ fn decision_explain_row(row: &Row<'_>) -> rusqlite::Result<DecisionExplainRow> {
         project_id: row.get(27)?,
         workdir: row.get(28)?,
         detail_stripped_at: row.get(29)?,
+        detail_unreadable: false,
     })
 }
 
@@ -382,6 +399,13 @@ impl SqliteRouteStateStore {
         let id_ret = id.clone();
         let created_at = now_ms();
         let rejected_json = bound_rejected_json(&input.rejected_json);
+        let stored = decision_detail::split_detail(decision_detail::FullScoring {
+            requirements_json: &input.requirements_json,
+            score_json: &input.score_json,
+            quota_signal_json: input.quota_signal_json.as_deref(),
+            selected_route_key: input.selected_route_key.as_deref(),
+            explanation_json: input.explanation_json.as_deref(),
+        });
         self.store
             .with_conn(|c: &Connection| {
                 let catalog_fingerprint = self.current_catalog_fingerprint(c)?;
@@ -392,8 +416,8 @@ impl SqliteRouteStateStore {
                          selected_model_id, selected_variant, score_json, rejected_json, explanation_json,
                          quota_signal_json, policy_revision, anchor_version, catalog_fingerprint, created_at,
                          selected_harness, selected_workload, consumer, allowed_providers_json,
-                         project_id, workdir, allowed_account_class, provider_identity_json
-                       ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25,?26,?27,?28,?29)",
+                         project_id, workdir, allowed_account_class, provider_identity_json, detail_z
+                       ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25,?26,?27,?28,?29,?30)",
                     params![
                         id,
                         if input.decision_kind.is_empty() { "single" } else { &input.decision_kind },
@@ -403,15 +427,15 @@ impl SqliteRouteStateStore {
                         input.project_root,
                         input.send_id,
                         input.target_agent,
-                        input.requirements_json,
+                        stored.requirements_json,
                         input.selected_route_key,
                         input.selected_provider_id,
                         input.selected_model_id,
                         input.selected_variant,
-                        input.score_json,
+                        stored.score_json,
                         rejected_json,
                         input.explanation_json,
-                        input.quota_signal_json,
+                        stored.quota_signal_json,
                         input.policy_revision,
                         input.anchor_version,
                         catalog_fingerprint,
@@ -424,8 +448,10 @@ impl SqliteRouteStateStore {
                         input.workdir,
                         input.allowed_account_class.as_str(),
                         identity_json,
+                        stored.detail_z,
                     ],
                 )?;
+                // The full score: the compact one lacks most candidates.
                 operator_quality::observe_decision(c, &input.score_json, created_at)?;
                 Ok(())
             })
@@ -454,7 +480,8 @@ impl SqliteRouteStateStore {
             .transpose()
     }
 
-    /// Look up one decision by its durable id for a diagnostic explanation.
+    /// Look up one decision by its durable id. The scoring columns are the
+    /// compact ones; `get_decision_with_detail` returns them in full.
     pub fn get_decision_by_id(
         &self,
         decision_id: &str,
@@ -463,15 +490,9 @@ impl SqliteRouteStateStore {
             .with_conn(|connection: &Connection| {
                 connection
                     .query_row(
-                        "SELECT id, decision_kind, task_id, parent_session_id, harness, project_root,
-                                send_id, target_agent, requirements_json, selected_route_key,
-                                selected_provider_id, selected_model_id, selected_variant, score_json,
-                                rejected_json, explanation_json, quota_signal_json, policy_revision,
-                                anchor_version, catalog_fingerprint, created_at, outcome, outcome_at,
-                                outcome_error, selected_harness, selected_workload, allowed_providers_json,
-                                project_id, workdir, detail_stripped_at
-                         FROM model_route_decisions
-                         WHERE id=?1",
+                        &format!(
+                            "SELECT {DECISION_COLUMNS} FROM model_route_decisions WHERE id=?1"
+                        ),
                         [decision_id],
                         decision_explain_row,
                     )
@@ -480,7 +501,8 @@ impl SqliteRouteStateStore {
             .map_err(err)
     }
 
-    /// Look up the most recent decision correlated to one launch attempt.
+    /// Look up the most recent decision correlated to one launch attempt, with
+    /// compact scoring columns like `get_decision_by_id`.
     pub fn get_decision_by_send_id(
         &self,
         send_id: &str,
@@ -489,23 +511,62 @@ impl SqliteRouteStateStore {
             .with_conn(|connection: &Connection| {
                 connection
                     .query_row(
-                        "SELECT id, decision_kind, task_id, parent_session_id, harness, project_root,
-                                send_id, target_agent, requirements_json, selected_route_key,
-                                selected_provider_id, selected_model_id, selected_variant, score_json,
-                                rejected_json, explanation_json, quota_signal_json, policy_revision,
-                                anchor_version, catalog_fingerprint, created_at, outcome, outcome_at,
-                                outcome_error, selected_harness, selected_workload, allowed_providers_json,
-                                project_id, workdir, detail_stripped_at
-                         FROM model_route_decisions
-                         WHERE send_id=?1
-                         ORDER BY created_at DESC, id DESC
-                         LIMIT 1",
+                        &format!(
+                            "SELECT {DECISION_COLUMNS} FROM model_route_decisions
+                             WHERE send_id=?1
+                             ORDER BY created_at DESC, id DESC
+                             LIMIT 1"
+                        ),
                         [send_id],
                         decision_explain_row,
                     )
                     .optional()
             })
             .map_err(err)
+    }
+
+    /// Look up one decision with the scoring it was recorded with, for a
+    /// diagnostic explanation. It decompresses a few hundred kilobytes, so
+    /// request paths use `get_decision_by_id`. Once retention dropped the
+    /// detail, or when it can't be read, the scoring columns are the compact ones.
+    pub fn get_decision_with_detail(
+        &self,
+        decision_id: &str,
+    ) -> RouteStateResult<Option<DecisionExplainRow>> {
+        let found = self
+            .store
+            .with_conn(|connection: &Connection| {
+                connection
+                    .query_row(
+                        &format!(
+                            "SELECT {DECISION_COLUMNS}, detail_z
+                             FROM model_route_decisions WHERE id=?1"
+                        ),
+                        [decision_id],
+                        |row| {
+                            Ok((
+                                decision_explain_row(row)?,
+                                row.get::<_, Option<Vec<u8>>>(DETAIL_COLUMN)?,
+                            ))
+                        },
+                    )
+                    .optional()
+            })
+            .map_err(err)?;
+        // Decompress only after the connection is free for other requests.
+        Ok(found.map(|(mut row, detail_z)| {
+            if let Some(detail_z) = detail_z {
+                if let Err(error) = decision_detail::restore_detail(&mut row, &detail_z) {
+                    tracing::warn!(
+                        decision_id,
+                        %error,
+                        "a decision's full scoring detail can't be read; answering with its compact form"
+                    );
+                    row.detail_unreadable = true;
+                }
+            }
+            row
+        }))
     }
 
     /// List recent decisions without returning their full audit payloads.

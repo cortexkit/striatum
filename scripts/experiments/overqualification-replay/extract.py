@@ -10,10 +10,12 @@ Writes one JSON object per full-detail decision of the window to
 decision row recorded; nothing here re-derives routing state. The Rust replay
 (replay.rs) turns these into SelectModelRouteInput values.
 
-Routing retention compacts a decision's scoring detail (the full candidate
-list and the per-capacity quota signals) after two days, except for a 1-in-20
+Routing keeps a decision's full scoring detail (the full candidate list, the
+per-capacity quota signals and the excluded models) compressed in `detail_z`,
+beside a compact row. Retention drops it after two days, except for a 1-in-20
 sample chosen by a hash of the decision id, which keeps full detail for the
-whole 30-day decision window. Only full-detail rows (`detail_stripped_at IS
+whole 30-day decision window. Rows from before `detail_z` existed hold the full
+JSON in the text columns. Only full-detail rows (`detail_stripped_at IS
 NULL`: the sample plus the last two days) are written, since the replay needs
 their quota pressure. Compacted rows still feed the per-provider abundance
 series, which reads only the explanation lines every row keeps. Each written
@@ -28,6 +30,7 @@ import re
 import sqlite3
 import sys
 import time
+import zlib
 from collections import defaultdict
 
 HOME = os.path.expanduser("~")
@@ -68,6 +71,30 @@ def jload(text, default=None):
         return json.loads(text)
     except ValueError:
         return default
+
+
+def restore_detail(req_json, score_json, quota_json, detail_z):
+    """The recorded requirements, score and quota texts of a full-detail row.
+
+    `detail_z` is zlib over one JSON object whose members are the full values
+    the row's own columns only hold in part. Raises ValueError when it can't be
+    read.
+    """
+    if detail_z is None:
+        return req_json, score_json, quota_json
+    try:
+        detail = json.loads(zlib.decompress(detail_z))
+        if "workload_exclusions" in detail:
+            requirements = json.loads(req_json)
+            requirements["workload_exclusions"] = detail["workload_exclusions"]
+            req_json = json.dumps(requirements)
+    except zlib.error as error:
+        raise ValueError(str(error)) from error
+    if "score" in detail:
+        score_json = json.dumps(detail["score"])
+    if "quota" in detail:
+        quota_json = json.dumps(detail["quota"])
+    return req_json, score_json, quota_json
 
 
 ABUNDANCE_RE = re.compile(r"^quota abundance ([0-9.]+) \(window ([^)]+)\)$")
@@ -153,11 +180,12 @@ def main():
     columns = {row[1] for row in routing.execute("PRAGMA table_info(model_route_decisions)")}
     # Stores from before compaction existed hold full detail in every row.
     full = "detail_stripped_at IS NULL" if "detail_stripped_at" in columns else "1"
+    detail = "detail_z" if "detail_z" in columns else "NULL"
     rows = routing.execute(
         f"""SELECT id, task_id, target_agent, requirements_json, selected_route_key,
                   selected_provider_id, score_json, rejected_json, explanation_json,
                   created_at, outcome, outcome_error, quota_signal_json, harness, decision_kind,
-                  {full}
+                  {full}, {detail}
              FROM model_route_decisions
             WHERE created_at > ? AND created_at <= ?
             ORDER BY created_at""",
@@ -201,9 +229,14 @@ def main():
     counts = defaultdict(int)
     for (dec_id, task_id, agent, req_json, winner, winner_provider, score_json, rejected_json,
          explanation_json, created_at, outcome, outcome_error, quota_json, harness, kind,
-         full_detail) in rows:
+         full_detail, detail_z) in rows:
         if not full_detail:
             counts["compacted (skipped)"] += 1
+            continue
+        try:
+            req_json, score_json, quota_json = restore_detail(req_json, score_json, quota_json, detail_z)
+        except ValueError:
+            counts["unreadable detail (skipped)"] += 1
             continue
         counts[kind] += 1
         req = jload(req_json, {}) or {}

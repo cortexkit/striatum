@@ -111,9 +111,11 @@ async fn prices_are_unconditional_and_only_change_the_stored_answer_member() {
         priced["price"],
         json!({"basis":"metered","rates_per_mtok":{"input":4,"output":20,"cache_read":1,"cache_write":5,"cache_write_ttl":{"5m":5,"1h":8}}})
     );
-    let connection = rusqlite::Connection::open(h.store_path()).unwrap();
-    let stored = |answer: &Value| -> (String, String, String) {
-        connection.query_row("SELECT requirements_json, score_json, allowed_account_class FROM model_route_decisions WHERE id=?1", [answer["decision_id"].as_str().unwrap()], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?))).unwrap()
+    let stored = |answer: &Value| {
+        let id = answer["decision_id"].as_str().unwrap();
+        let row = h.store().get_decision_with_detail(id).unwrap().unwrap();
+        let class = h.store().decision_account_class(id).unwrap().unwrap();
+        (row.requirements_json, row.score_json, class.as_str())
     };
     assert_eq!(stored(&plain), stored(&priced));
     let selection = h

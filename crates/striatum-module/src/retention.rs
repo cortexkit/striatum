@@ -26,11 +26,12 @@
 //!   send id, the decision list and per-task reads walk recent rows, and the
 //!   health sentinel scans the last day. `model_route_parent_failures`, its
 //!   per-head failure copy, follows the same window.
-//! - The scoring detail inside a decision (`score_json`'s full candidate list
-//!   and `quota_signal_json`'s per-capacity signals) is kept for
-//!   `model_route_decisions_full_detail_days`, then compacted in place (see
-//!   the store's `decision_detail.rs`). The compact record keeps what readers
-//!   use for the whole decision window: the picked route's fit and pricing
+//! - The full scoring detail of a decision (every candidate, every capacity's
+//!   quota signal and the excluded models) sits compressed in a column of its
+//!   own. It is kept for `model_route_decisions_full_detail_days`, then
+//!   dropped (see the store's `decision_detail.rs`). The row beside it keeps
+//!   what readers use for the whole decision window: the picked route's fit and
+//!   pricing
 //!   (`objective.taskPricing.valueMultiplier` among them), `alsoAdequate` with
 //!   those routes' candidate rows, `rejected_json`, the explanation and
 //!   `policy_revision`. One decision in
@@ -96,9 +97,11 @@ pub const RETENTION_MAX_BATCHES_PER_TABLE: usize = 16;
 /// second a minute on average, in short slices, and that backlog clears in
 /// about three and a half hours.
 pub const SHADOW_PURGE_MAX_BATCHES: usize = 32;
-/// Decisions one compaction batch walks. Each compacted decision is read
-/// whole, parsed and rewritten while the batch holds the writer. Measured on
-/// live-sized rows (177 KB of scoring, 17 KB of quota signals; the ignored
+/// Decisions one compaction batch walks. A decision with a compressed detail
+/// only has that column cleared. One recorded before details were compressed is
+/// read whole, parsed and rewritten while the batch holds the writer, and the
+/// batch is sized for those. Measured on such rows at live size (177 KB of
+/// scoring, 17 KB of quota signals; the ignored
 /// `measure_strip_batch_writer_hold` test in the store, release build, warm
 /// page cache), a batch held the writer for a median of about 1.2 ms per row
 /// plus 1 ms: 9.7 ms for 8 rows, 18 ms for 16, 37 ms for 32. Eight rows keep a
@@ -1867,7 +1870,7 @@ mod tests {
             assert_eq!(row.requirements_json, r#"{"iq":70}"#);
         }
         for id in [&plain[2], &sampled[0], &sampled[1]] {
-            let row = store.get_decision_by_id(id).unwrap().unwrap();
+            let row = store.get_decision_with_detail(id).unwrap().unwrap();
             assert_eq!(row.detail_stripped_at, None, "{id}");
             let score: serde_json::Value = serde_json::from_str(&row.score_json).unwrap();
             assert_eq!(score, full_score(), "{id}");

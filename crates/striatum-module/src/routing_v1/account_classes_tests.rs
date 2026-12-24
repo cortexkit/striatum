@@ -4215,9 +4215,13 @@ async fn codex_selected_provider(used: [f64; 3], legacy: bool) -> String {
             .store()
             .get_decisions_for_task("codex-availability")
             .unwrap();
+        let decision = harness
+            .store()
+            .get_decision_with_detail(&rows.last().unwrap().id)
+            .unwrap()
+            .unwrap();
         let signals: Value =
-            serde_json::from_str(rows.last().unwrap().quota_signal_json.as_deref().unwrap())
-                .unwrap();
+            serde_json::from_str(decision.quota_signal_json.as_deref().unwrap()).unwrap();
         let luna = signals["signals"]
             .as_array()
             .unwrap()

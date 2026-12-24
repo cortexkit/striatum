@@ -44,15 +44,17 @@ async fn a_lifted_mark_is_named_in_the_decision_and_every_preview() {
         explanation.contains("no other model could do it"),
         "{explanation}"
     );
-    let input: String = rusqlite::Connection::open(harness.store_path())
+    let id: String = rusqlite::Connection::open(harness.store_path())
         .unwrap()
-        .query_row(
-            "SELECT requirements_json FROM model_route_decisions",
-            [],
-            |row| row.get(0),
-        )
+        .query_row("SELECT id FROM model_route_decisions", [], |row| row.get(0))
         .unwrap();
-    let input: Value = serde_json::from_str(&input).unwrap();
+    // The excluded models are part of the detail kept apart from the row.
+    let decision = harness
+        .store()
+        .get_decision_with_detail(&id)
+        .unwrap()
+        .unwrap();
+    let input: Value = serde_json::from_str(&decision.requirements_json).unwrap();
     assert_eq!(input["workload_mark_lifted"], true, "{input}");
     assert_eq!(input["workload_exclusions"], Value::Null, "{input}");
 

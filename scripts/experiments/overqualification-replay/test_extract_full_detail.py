@@ -4,6 +4,7 @@ from pathlib import Path
 import sqlite3
 import tempfile
 import unittest
+import zlib
 
 
 SPEC = importlib.util.spec_from_file_location("overqualification_extract", Path(__file__).with_name("extract.py"))
@@ -54,6 +55,37 @@ class FullDetailExtractTests(unittest.TestCase):
         self.assertEqual([row["id"] for row in rows], ["full"])
         self.assertEqual(rows[0]["pressure"], {"p": 0.4})
         self.assertEqual(rows[0]["full_detail_sample"], module.in_full_detail_sample("full"))
+
+    def test_compressed_detail_is_put_back(self):
+        routing = sqlite3.connect(self.routing_path)
+        routing.execute("ALTER TABLE model_route_decisions ADD COLUMN detail_z BLOB")
+        detail = {
+            "score": {"candidates": [{"routeKey": "p/m"}], "selectionCost": 0.5},
+            "quota": {"state": "present", "signals": [{"capacityKey": "q", "pressure": 0.7}]},
+            "workload_exclusions": [{"route": "p/n", "reason": "workload_excluded"}],
+        }
+        for decision_id, kind, blob in (
+            ("compressed", "single", zlib.compress(json.dumps(detail).encode())),
+            ("compressed-panel", "panel", zlib.compress(json.dumps(detail).encode())),
+            ("damaged", "single", b"damaged"),
+        ):
+            routing.execute(
+                "INSERT INTO model_route_decisions VALUES (?,NULL,'mason','{\"iq\":70}','p/m','p',"
+                "'{\"candidatesOmitted\":1}','[]','[]',?,NULL,NULL,'{\"signalsOmitted\":1}',NULL,?,NULL,?)",
+                (decision_id, module.WINDOW_END_MS - 500, kind, blob),
+            )
+        routing.commit()
+        routing.close()
+        module.ROUTING, module.CORE, module.OUT = self.routing_path, self.core_path, self.out_path
+        module.main()
+        rows = {row["id"]: row for row in map(json.loads, self.out_path.read_text().splitlines())}
+        self.assertEqual(sorted(rows), ["compressed", "compressed-panel", "full"])
+        self.assertEqual(rows["compressed"]["pressure"], {"q": 0.7})
+        self.assertEqual(rows["compressed"]["rec_selection_cost"], 0.5)
+        self.assertEqual(
+            rows["compressed-panel"]["requirements"],
+            {"iq": 70, "workload_exclusions": detail["workload_exclusions"]},
+        )
 
     def test_the_sample_hash_matches_routing(self):
         # The FNV-1a 64-bit vectors routing's own tests pin.

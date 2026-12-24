@@ -90,9 +90,18 @@ pub(super) async fn handle_route_explain(
         (Some(decision_id), None) => (
             "decisionID",
             decision_id,
-            store.get_decision_by_id(decision_id),
+            store.get_decision_with_detail(decision_id),
         ),
-        (None, Some(send_id)) => ("sendID", send_id, store.get_decision_by_send_id(send_id)),
+        (None, Some(send_id)) => (
+            "sendID",
+            send_id,
+            store
+                .get_decision_by_send_id(send_id)
+                .and_then(|decision| match decision {
+                    Some(decision) => store.get_decision_with_detail(&decision.id),
+                    None => Ok(None),
+                }),
+        ),
         _ => {
             return send_route_error(
                 writer,
@@ -170,10 +179,12 @@ pub(super) async fn handle_route_explain(
         },
         "quotaSignalSnapshot": recorded_optional_json(decision.quota_signal_json.as_deref()),
         // Past the full-detail window the score keeps only the picked and
-        // adequate candidates and the quota snapshot only its header; every
-        // other member is as recorded. `strippedAtMs` says when that happened.
+        // adequate candidates, the quota snapshot only its header and the
+        // requirements no excluded models; every other member is as recorded.
+        // `strippedAtMs` says when that happened. A detail that can't be read
+        // is answered in the same compact form, without a time.
         "detailRetention": {
-            "detail": if decision.detail_stripped_at.is_some() { "compact" } else { "full" },
+            "detail": if decision.detail_stripped_at.is_some() || decision.detail_unreadable { "compact" } else { "full" },
             "strippedAtMs": decision.detail_stripped_at,
         },
         "catalogFingerprint": decision.catalog_fingerprint,

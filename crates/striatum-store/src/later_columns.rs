@@ -1,9 +1,10 @@
 //! Test support for stores opened at an older schema version.
 //!
-//! Current code reads and writes these columns in every catalog query, but only
-//! the migration named beside each one adds it. Tests open stores at versions
-//! 102 and later to use rows a later migration removes, and then call current
-//! code on them. Production never does: it always migrates first.
+//! Current code reads and writes these columns in every catalog query and in
+//! every decision it records, but only the migration named beside each one adds
+//! it. Tests open stores at versions 102 and later to use rows a later migration
+//! removes, and then call current code on them. Production never does: it always
+//! migrates first.
 //! So the test-only open adds the columns early, and the next upgrade drops them
 //! again so that each real migration runs on the schema it was written for.
 
@@ -16,7 +17,7 @@ struct Column {
     kind: &'static str,
 }
 
-const COLUMNS: [Column; 3] = [
+const COLUMNS: [Column; 4] = [
     Column {
         added_by: 109,
         table: "model_facts",
@@ -34,6 +35,12 @@ const COLUMNS: [Column; 3] = [
         table: "fusiform_catalog_cursor",
         name: "trust_withdrawn",
         kind: "INTEGER",
+    },
+    Column {
+        added_by: 112,
+        table: "model_route_decisions",
+        name: "detail_z",
+        kind: "BLOB",
     },
 ];
 /// Below this version `model_facts` lacks other columns current code needs,
@@ -106,6 +113,7 @@ mod tests {
                 crate::history::version(&raw, crate::ROUTE_STATE_NAMESPACE).unwrap(),
                 COLUMNS
                     .iter()
+                    .filter(|column| column.added_by <= 110)
                     .map(|column| column.exists(&raw).unwrap())
                     .collect::<Vec<_>>(),
             )

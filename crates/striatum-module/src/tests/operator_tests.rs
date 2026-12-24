@@ -210,6 +210,30 @@ async fn route_explain_serves_core_fields_from_a_compacted_decision() {
     );
     assert_eq!(full["why"]["score"], score);
 
+    // A detail that can't be read is answered in the compact form and says so.
+    let set_detail = |detail_z: Option<Vec<u8>>| -> Option<Vec<u8>> {
+        store
+            .with_writer_for_test(|conn| {
+                let was =
+                    conn.query_row("SELECT detail_z FROM model_route_decisions", [], |row| {
+                        row.get(0)
+                    })?;
+                conn.execute("UPDATE model_route_decisions SET detail_z = ?1", [detail_z])?;
+                Ok(was)
+            })
+            .unwrap()
+    };
+    let detail_z = set_detail(Some(b"damaged".to_vec()));
+    assert!(detail_z.is_some());
+    let damaged = explain(&store).await;
+    assert_eq!(
+        damaged["detailRetention"],
+        json!({"detail": "compact", "strippedAtMs": null})
+    );
+    assert_eq!(damaged["why"]["score"]["candidatesOmitted"], 200);
+    set_detail(detail_z);
+    assert_eq!(explain(&store).await, full);
+
     // The full-detail window has passed and the decision is not sampled.
     let batch = store.strip_decision_detail(i64::MAX, 0, 16, 1_234).unwrap();
     assert_eq!(batch.stripped, 1);
