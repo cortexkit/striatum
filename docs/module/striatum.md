@@ -220,7 +220,7 @@ Allow runs to draw on credits held on a subscription account once every usable s
 
 ### `/accounts/soft_quota_remaining_percent`
 
-Prefer accounts with at least this percentage of quota remaining, from 0 to 100. Default: none.
+Prefer accounts with at least this percentage of quota remaining, from 0 to 100. When no account has that much left, routing uses the one with the most left, before any credits or pay-per-use key. Default: none.
 
 ### `/accounts/strategy`
 

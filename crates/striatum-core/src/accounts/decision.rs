@@ -406,6 +406,10 @@ pub enum AdmitReason {
     /// note still lists `below_broca_floor`, so a later mid-run limit can be
     /// traced to this choice.
     ColdBelowBrocaFloor,
+    /// Cold scoring when every account was below the share that a person
+    /// prefers to leave (`soft_quota_remaining_percent`): the one with the most
+    /// room. Its note still lists `policy_floor`.
+    ColdBelowSoftFloor,
     RequestedAccount,
     OperatorOverride,
     /// The override admitted an account whose quota is unknown.

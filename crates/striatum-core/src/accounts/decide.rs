@@ -166,12 +166,12 @@ impl ColdEval<'_> {
         self.hard.reasons.is_empty() && self.quota.as_ref().is_some_and(QuotaEval::eligible)
     }
 
-    fn eligible_below_broca_floor(&self) -> bool {
+    fn eligible_below_preference(&self) -> bool {
         self.hard.reasons.is_empty()
             && self
                 .quota
                 .as_ref()
-                .is_some_and(QuotaEval::eligible_below_broca_floor)
+                .is_some_and(QuotaEval::eligible_below_preference)
     }
 }
 
@@ -623,8 +623,10 @@ impl<'a> Allocator<'a> {
                                 .filter_map(|id| reading.window(*id))
                                 .any(|window| 100.0 - window.used_percent < floor)
                         });
-                if soft || self.pool_floor_failed(view) {
+                let floor = self.pool_floor_failed(view);
+                if soft || floor {
                     quota.reserve.push(ExclusionReason::PolicyFloor);
+                    quota.soft_floor = !floor;
                 }
             }
         }
@@ -675,15 +677,16 @@ impl<'a> Allocator<'a> {
 
     /// The account passes every hard filter and has a usable reading, but its
     /// remaining free quota sits inside routing's reserve for this caller: the
-    /// kept-back points, the Broca floor, a soft or pool floor, or an exhausted
-    /// family scope. Only evaluated before credit mode is decided, so the quota
+    /// kept-back points, the Broca floor, a pool floor, or an exhausted family
+    /// scope. A soft floor holds nothing back: that quota is used before any
+    /// paid credit. Only evaluated before credit mode is decided, so the quota
     /// evaluation here never sets the reading aside for credits.
     fn held_by_reserve(&self, view: &AccountView) -> bool {
         if !self.hard_filters(view, None).reasons.is_empty() {
             return false;
         }
         let quota = self.evaluate_quota(view);
-        quota.unknown.is_empty() && !quota.reserve.is_empty()
+        quota.unknown.is_empty() && !quota.reserve.is_empty() && !quota.only_below_soft_floor()
     }
 
     /// Every hard filter passes except a confirmed block: the account would
@@ -992,7 +995,7 @@ impl<'a> Allocator<'a> {
             .copied()
             .filter(|view| &view.account_id != account)
             .map(|view| self.evaluate_cold(view))
-            .any(|eval| eval.eligible() || eval.eligible_below_broca_floor())
+            .any(|eval| eval.eligible() || eval.eligible_below_preference())
             .then(|| InvalidationReason::ConfirmedExhaustion {
                 pool: fence.pool.clone(),
             })
@@ -1254,14 +1257,14 @@ impl<'a> Allocator<'a> {
             );
         }
 
-        // The Broca floor is a preference, not a wall: accounts that clear it
-        // compete as usual, and only when none does are accounts held back by
-        // the floor alone admitted, most headroom first. A refused run fails
-        // for certain; a run on a nearly used account fails only if it reaches
-        // the limit. Every other limit still excludes.
+        // The Broca floor and the soft floor are preferences, not walls:
+        // accounts that clear them compete as usual, and only when none does
+        // are accounts held back by them alone admitted, most headroom first.
+        // A refused run fails for certain; a run on a nearly used account fails
+        // only if it reaches the limit. Every other limit still excludes.
         let floor_fallback = !evals.iter().any(ColdEval::eligible);
         let admissible = |eval: &ColdEval| {
-            eval.eligible() || (floor_fallback && eval.eligible_below_broca_floor())
+            eval.eligible() || (floor_fallback && eval.eligible_below_preference())
         };
 
         // Score every admissible account (cold placement steps 5-7 in the
@@ -1475,10 +1478,16 @@ impl<'a> Allocator<'a> {
                 .credential_id
                 .clone()
                 .expect("eligible has a record"),
-            if floor_fallback {
-                AdmitReason::ColdBelowBrocaFloor
-            } else {
+            if !floor_fallback {
                 AdmitReason::ColdScored
+            } else if best
+                .quota
+                .as_ref()
+                .is_some_and(QuotaEval::only_below_soft_floor)
+            {
+                AdmitReason::ColdBelowSoftFloor
+            } else {
+                AdmitReason::ColdBelowBrocaFloor
             },
         );
         if let Some(requested) = &self.request.requested_account {

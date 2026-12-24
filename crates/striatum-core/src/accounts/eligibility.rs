@@ -170,6 +170,9 @@ pub struct QuotaEval {
     pub unknown: Vec<ExclusionReason>,
     /// Reserve-tier exclusions: scope exhausted, below reserve, below the Broca floor.
     pub reserve: Vec<ExclusionReason>,
+    /// The `PolicyFloor` in `reserve` is the soft share a person prefers to
+    /// leave, not a floor that work may never use.
+    pub soft_floor: bool,
     pub scoped_list: Option<ScopedListState>,
     pub age_band: Option<AgeBand>,
     pub age_factor: Option<f64>,
@@ -188,20 +191,30 @@ impl QuotaEval {
             && self.weight.is_some()
     }
 
-    /// Eligible except for the Broca floor: every reserve-tier reason is
-    /// `BelowBrocaFloor`, and every other check (reserve, scope, policy
+    /// Eligible except for shares that are preferred to stay free: the Broca
+    /// floor and the soft floor. Every other check (reserve, scope, policy
     /// floors, quota freshness) passed with a positive weight. Cold placement
-    /// falls back to such an account only when no account clears the floor.
-    pub fn eligible_below_broca_floor(&self) -> bool {
+    /// falls back to such an account only when no account leaves them free.
+    pub fn eligible_below_preference(&self) -> bool {
         self.unknown
             .iter()
             .all(|reason| matches!(reason, ExclusionReason::QuotaMissing))
             && !self.reserve.is_empty()
+            && self.reserve.iter().all(|reason| match reason {
+                ExclusionReason::BelowBrocaFloor { .. } => true,
+                ExclusionReason::PolicyFloor => self.soft_floor,
+                _ => false,
+            })
+            && self.weight.is_some()
+    }
+
+    /// Only the soft floor keeps new work away.
+    pub fn only_below_soft_floor(&self) -> bool {
+        self.eligible_below_preference()
             && self
                 .reserve
                 .iter()
-                .all(|reason| matches!(reason, ExclusionReason::BelowBrocaFloor { .. }))
-            && self.weight.is_some()
+                .all(|reason| matches!(reason, ExclusionReason::PolicyFloor))
     }
 
     /// The fewest spendable points left on any of the account's windows: the
@@ -245,6 +258,7 @@ pub fn assess_reading(
     let mut eval = QuotaEval {
         unknown: Vec::new(),
         reserve: Vec::new(),
+        soft_floor: false,
         scoped_list: None,
         age_band: None,
         age_factor: None,
@@ -408,7 +422,7 @@ pub fn evaluate_quota(
         // way a plugin session can. It is now a preference: the reason still
         // keeps the account out of normal scoring, but when no account clears
         // the floor, cold placement admits the one with the most headroom
-        // (`eligible_below_broca_floor`) rather than refusing every new run
+        // (`eligible_below_preference`) rather than refusing every new run
         // while real quota remains.
         if caller == CallerKind::Broca && weight.spendable < policy.broca_floor_points {
             eval.reserve.push(ExclusionReason::BelowBrocaFloor {

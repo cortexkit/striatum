@@ -623,3 +623,48 @@ fn a_fork_of_a_parent_on_paid_credits_is_admitted_on_credits() {
         Outcome::Hold(_)
     ));
 }
+
+/// The setting says "prefer accounts with at least this much left". With every
+/// account below it, work goes on where the most is left, and before any
+/// credit is paid. A floor set for a pool stays a wall.
+#[test]
+fn a_soft_floor_that_no_account_clears_does_not_stop_work() {
+    let mut state = state(&["a", "b", "c"]);
+    state.policy.soft_quota_remaining_percent = Some(20.0);
+    let accounts = &mut state.roster.as_mut().unwrap().accounts;
+    for (account, used) in accounts.iter_mut().zip([90.0, 84.0, 100.0]) {
+        account.quota = Some(weekly(used));
+    }
+    let mut inputs = AllocationContext::default();
+    inputs.credits.insert("c".into(), credit(true));
+    let admitted = |decision: Decision| match decision.outcome {
+        Outcome::Admit(admission) => (
+            admission.account_id,
+            admission.reason,
+            admission.uses_paid_credits,
+        ),
+        other => panic!("{other:?}"),
+    };
+    for request in [request(), broca_request()] {
+        assert_eq!(
+            admitted(decide_with_context(&request, &state, NOW, &inputs)),
+            ("b".into(), AdmitReason::ColdBelowSoftFloor, false),
+        );
+    }
+    // An account that leaves the preferred share still comes first.
+    state.roster.as_mut().unwrap().accounts[0].quota = Some(weekly(79.0));
+    assert_eq!(
+        admitted(decide_with_context(&request(), &state, NOW, &inputs)),
+        ("a".into(), AdmitReason::ColdScored, false),
+    );
+    // The same share as a floor closes both accounts, so credit may pay.
+    state.roster.as_mut().unwrap().accounts[0].quota = Some(weekly(90.0));
+    state.policy.pool_floors = vec![PoolFloor {
+        key: PoolKey::general(GeneralWindow::SevenDay),
+        remaining_percent: 20.0,
+    }];
+    assert_eq!(
+        admitted(decide_with_context(&request(), &state, NOW, &inputs)),
+        ("c".into(), AdmitReason::PaidCredits, true),
+    );
+}

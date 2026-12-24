@@ -1,5 +1,6 @@
 use super::*;
 mod quota_source_tests;
+mod several_accounts_tests;
 mod tests;
 
 const ACCOUNT: &str = "only-chatgpt-account";
@@ -15,6 +16,10 @@ fn one_probe_account() -> Arc<Harness> {
 }
 
 fn account_with_models(models: &[&str]) -> Arc<Harness> {
+    accounts_with_models(&[(ACCOUNT, CREDENTIAL)], models)
+}
+
+fn accounts_with_models(logins: &[(&str, &str)], models: &[&str]) -> Arc<Harness> {
     let harness = Harness::new("transient-backoff-select");
     let mut credentials = BrocaCredentials::default();
     // Only these OpenAI routes can serve this demand, so a refusal can come
@@ -48,17 +53,20 @@ fn account_with_models(models: &[&str]) -> Arc<Harness> {
     credentials.apply_listing(
         &ScopedCredentialListing {
             view: "one-account".into(),
-            credentials: vec![ListedCredential {
-                id: CREDENTIAL.into(),
-                account_id: Some(ACCOUNT.into()),
-                state: "active".into(),
-                categories: vec!["llm-provider".into()],
-                provider_ids: vec!["openai".into()],
-                serves: vec!["openai".into()],
-                credential_type: "oauth".into(),
-                auth_method: Some("oauth".into()),
-                ..Default::default()
-            }],
+            credentials: logins
+                .iter()
+                .map(|(account, credential)| ListedCredential {
+                    id: (*credential).into(),
+                    account_id: Some((*account).into()),
+                    state: "active".into(),
+                    categories: vec!["llm-provider".into()],
+                    provider_ids: vec!["openai".into()],
+                    serves: vec!["openai".into()],
+                    credential_type: "oauth".into(),
+                    auth_method: Some("oauth".into()),
+                    ..Default::default()
+                })
+                .collect(),
             ..Default::default()
         },
         NOW,
