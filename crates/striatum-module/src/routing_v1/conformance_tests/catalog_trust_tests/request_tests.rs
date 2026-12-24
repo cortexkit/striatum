@@ -205,7 +205,7 @@ async fn a_different_id_refuses_every_choice_and_wakes_the_refresh() {
         let _ = tokio::time::timeout(Duration::ZERO, wake.notified()).await;
         for (op, reply) in ready.choose("changed").await {
             println!("{op}");
-            assert_not_ready(&reply);
+            assert_choice_not_ready(op, &reply, "catalog_changed");
         }
         tokio::time::timeout(Duration::from_secs(5), wake.notified())
             .await
@@ -218,17 +218,7 @@ async fn a_pending_first_release_ignores_an_older_stored_copy() {
     let ready = Ready::new(Some(VERIFIED)).await;
     ready.trust.put(Some(sample!("first-release-pending-file")));
     for (op, reply) in ready.choose("pending").await {
-        if op == "route.account_for" {
-            assert_eq!(reply.0, FrameType::Error, "{}", reply.1);
-            assert_eq!(
-                reply.1["code"], "account_selection_unavailable",
-                "{}",
-                reply.1
-            );
-            assert_eq!(reply.1["detail"]["retry_after_s"], 3, "{}", reply.1);
-        } else {
-            assert_not_ready(&reply);
-        }
+        assert_choice_not_ready(op, &reply, "first_catalog_pending");
     }
 }
 
@@ -345,8 +335,8 @@ async fn an_older_model_catalog_stays_older_until_a_file_appears() {
 #[tokio::test]
 async fn no_file_and_no_answer_is_not_ready() {
     let ready = Ready::new(Some(VERIFIED)).await;
-    for (_, reply) in ready.choose("unanswered").await {
-        assert_not_ready(&reply);
+    for (op, reply) in ready.choose("unanswered").await {
+        assert_choice_not_ready(op, &reply, "catalog_unchecked");
     }
     let producer = Producer::start(&ready.harness, None).await;
     producer.set(|served| {

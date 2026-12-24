@@ -764,12 +764,14 @@ fn saved_resets_can_help() -> bool {
 
 /// Admission's refusal when there is no model catalog routing may use yet. It
 /// keeps the code and retry time callers already get on a new computer.
-pub(crate) fn first_catalog_pending(params: &Value) -> Refusal {
+pub(crate) fn catalog_not_ready(
+    params: &Value,
+    message: &str,
+    cause: &str,
+    reason: &str,
+) -> Refusal {
     op_refusal(crate::broca_credentials::not_loaded(
-        params,
-        "Routing hasn't loaded its first model catalog yet. Retry in 3 seconds.",
-        "first_catalog_pending",
-        "routing hasn't loaded its first model catalog yet",
+        params, message, cause, reason,
     ))
 }
 

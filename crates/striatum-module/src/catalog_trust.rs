@@ -643,21 +643,33 @@ fn refusal(refused: Refused, method: &str, params: &Value) -> Refusal {
             &json!({ "state": state }),
         )
     };
-    match refused {
-        Refused::Withdrawn => withdrawn("withdrawn"),
-        Refused::Unknown => withdrawn("unknown"),
-        Refused::Changed => not_ready(
-            "Model Catalog has a new model list and routing is loading it. Retry shortly.",
+    let (message, cause, reason) = match refused {
+        Refused::Withdrawn => return withdrawn("withdrawn"),
+        Refused::Unknown => return withdrawn("unknown"),
+        Refused::Changed => (
+            "Model Catalog has a new model list and routing is loading it.",
+            "catalog_changed",
+            "routing is loading a new model list",
         ),
-        Refused::Unchecked => not_ready(
-            "Routing can't check yet whether this computer's model list is still trusted, so it chose nothing. Retry shortly.",
+        Refused::Unchecked => (
+            "Routing can't check yet whether this computer's model list is still trusted, so it chose nothing.",
+            "catalog_unchecked",
+            "routing can't check yet whether the model list is still trusted",
         ),
-        Refused::Pending if method == ops::ROUTE_ACCOUNT_FOR => {
-            crate::routing_v1::accounts::first_catalog_pending(params)
-        }
-        Refused::Pending => {
-            not_ready("Routing hasn't loaded its first model catalog yet. Retry shortly.")
-        }
+        Refused::Pending => (
+            "Routing hasn't loaded its first model catalog yet.",
+            "first_catalog_pending",
+            "routing hasn't loaded its first model catalog yet",
+        ),
+    };
+    // A runner asks this one right before it sends a person's message. It gets
+    // the code that it already gets for every other passing cause, so that it
+    // waits and asks again also when it doesn't know `routing_not_ready`.
+    if method == ops::ROUTE_ACCOUNT_FOR {
+        let message = format!("{message} Retry in 3 seconds.");
+        crate::routing_v1::accounts::catalog_not_ready(params, &message, cause, reason)
+    } else {
+        not_ready(&format!("{message} Retry shortly."))
     }
 }
 
