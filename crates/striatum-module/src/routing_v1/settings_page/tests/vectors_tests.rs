@@ -4,7 +4,9 @@ use super::super::super::conformance_tests::{
     note_settings, with_recorded_digests, without_recorded_defaults,
 };
 use super::draft_effects_tests::*;
-use super::paid_choice_tests::{answer, computer, job, save, ATLAS, NOVA, PAID_ONE, PAID_TWO};
+use super::paid_choice_tests::{
+    answer, computer, declare_tasks, job, save, ATLAS, NOVA, PAID_ONE, PAID_TWO,
+};
 use super::plan_quota_tests::{simulated_job, use_up_the_week, ONLY_PLAN, RESET};
 use super::*;
 use sha2::{Digest, Sha256};
@@ -195,6 +197,9 @@ async fn new_computer_samples() -> BTreeMap<String, Value> {
     assert!(page.get("paid_choice").is_none());
 
     let harness = Harness::new("settings-sample-new-computer");
+    // The harness names tasks of its own in the settings it writes.
+    harness.edit_config(|config| config["consumers"] = json!({}));
+    declare_tasks();
     without_logins(&harness);
     unwritten(&harness, 29);
     let person = direct(&harness).await;
