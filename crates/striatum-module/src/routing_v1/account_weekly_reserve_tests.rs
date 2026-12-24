@@ -304,3 +304,37 @@ async fn a_kept_free_share_still_holds_after_the_five_hour_reset() {
         reply.1
     );
 }
+
+/// The caller was told to come back at the reset. The reading that shows the
+/// free window arrives a little later.
+#[tokio::test]
+async fn a_used_up_window_past_its_reset_names_when_to_look_again() {
+    let clock = crate::InjectedClock::set(NOW);
+    let harness = weekly_quota_fixture(PROVIDER);
+    harness.edit_config(|config| config["providers"][PROVIDER]["pin_only"] = json!(false));
+    publish_uses(&harness, 100.0, 20.0, RESET);
+    let caller = harness.bind(reserved(OWNER), None).await;
+    let runner = harness.bind(reserved(RUNNER), None).await;
+    for reply in [select_any(&caller).await, select(&caller, PROVIDER).await] {
+        assert_eq!(reply.1["detail"]["reset_at_ms"], NOW + 60_000, "{reply:?}");
+    }
+    drop(clock);
+    let _clock = crate::InjectedClock::set(AFTER_RESET);
+    for built_at in [NOW, NOW + 60_500] {
+        let _pools = pools_built_at(built_at);
+        for reply in [select_any(&caller).await, select(&caller, PROVIDER).await] {
+            assert_eq!(reply.0, FrameType::Error, "{reply:?}");
+            assert_eq!(
+                reply.1["detail"]["reset_at_ms"],
+                AFTER_RESET + 60_000,
+                "{built_at}: {reply:?}"
+            );
+        }
+    }
+    let refused = account_for(&runner, PROVIDER, "early", None).await;
+    assert_eq!(
+        refused.1["detail"]["reset_at_ms"],
+        AFTER_RESET + 60_000,
+        "{refused:?}"
+    );
+}

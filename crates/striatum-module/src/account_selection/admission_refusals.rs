@@ -941,7 +941,8 @@ fn empty_roster_refusal_scoped(
 
 /// A pool recovers when its first eligible account clears every dated blocker.
 /// Read only the windows that actually excluded each account: an unrelated
-/// short-window reset must not shorten a weekly reserve hold.
+/// short-window reset must not shorten a weekly reserve hold. For a reset that
+/// has passed already, the answer is when to look for a newer reading.
 pub(super) fn pool_recovery_reset(
     decision: &Decision,
     roster: Option<&Roster>,
@@ -1024,7 +1025,10 @@ pub(super) fn pool_recovery_reset(
             }
             let release = resets.into_iter().max()?;
             if release <= now {
-                return None;
+                // The limit has ended, and only a newer reading is missing. A
+                // caller that waited for this reset comes back at this moment,
+                // and a refusal without a time would tell it to give up.
+                return Some(now + policy.quota_unknown_retry_s as i64 * 1_000);
             }
             Some(release)
         })();
