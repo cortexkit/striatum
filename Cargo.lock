@@ -578,11 +578,12 @@ dependencies = [
 
 [[package]]
 name = "cortexkit-doctor"
-version = "0.7.0"
+version = "0.7.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bc8fef88c58628111df1be90ec6239e1aef1c592f95f74245a5cc89cf5675003"
+checksum = "9913be58cf496c6a81ae7ab20ef1356270a22082a7487b7aeb85de7bb3443a85"
 dependencies = [
  "chrono",
+ "cortexkit-lease",
  "cortexkit-log",
  "cortexkit-store-types",
  "hmac",
@@ -598,9 +599,9 @@ dependencies = [
 
 [[package]]
 name = "cortexkit-doctor-conformance"
-version = "0.7.0"
+version = "0.7.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "583b40ff96c3730ea4a91fc148594f46cc102062bcd189855a213c635bf82165"
+checksum = "2ab30b44b04b6cca7898a3c41441a60dcb09e394ade6b4997320d8e56b84db74"
 dependencies = [
  "cortexkit-doctor",
  "rustix",
@@ -611,9 +612,9 @@ dependencies = [
 
 [[package]]
 name = "cortexkit-lease"
-version = "0.1.10"
+version = "0.1.15"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "084964b697d999a77237bca132153a68e7e48a02a0612a23335f302c98863338"
+checksum = "7a9af594f94e40bdc462eedac801ee33e846f5173c2d05a46fd73795c8f5b199"
 dependencies = [
  "fs2",
  "libc",
@@ -724,9 +725,9 @@ dependencies = [
 
 [[package]]
 name = "cortexkit-role-routing"
-version = "0.10.7"
+version = "0.10.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e2d75655a8d2bbf3389f4c8340d85017f69f0117914b0fface21b825cd0cef42"
+checksum = "7043a83fb816123f05c75327ed331e707ad8103283080a74562572af63ec528b"
 dependencies = [
  "cortexkit-role-budget",
  "cortexkit-role-media",
@@ -736,9 +737,9 @@ dependencies = [
 
 [[package]]
 name = "cortexkit-role-routing-conformance"
-version = "0.12.11"
+version = "0.12.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "17454e98d5d786ceca744e719f100dd39a71ff43c8c90aa68e6fdcb61fb54b35"
+checksum = "8696132613f5fa18548e8c136c92cdd447d6e00b0fa492f53c31383b5703272d"
 dependencies = [
  "async-trait",
  "cortexkit-role-routing",
