@@ -1259,5 +1259,12 @@ async fn settings_refused_for_a_passing_reason_are_asked_for_again() {
         4,
         "one at the start, two refused, one served"
     );
-    assert_eq!(problem(&path), None);
+    // The settings go live a moment before the problem is forgotten.
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while problem(&path).is_some() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the problem stays after the settings apply");
 }
