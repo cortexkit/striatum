@@ -41,6 +41,16 @@ pub struct AllocationContext {
     pub fork_parent: Option<ForkParent>,
     /// Account-wide route fences exclude cold placement without hiding vault identities.
     pub route_fenced: BTreeSet<String>,
+    /// Accounts that are only paused, after a transient error or a route fence,
+    /// each with the time routing tries it again. One of them comes back by
+    /// itself, so its free quota is waited for before credit is paid. An
+    /// account can be named here after it lost its login for this decision.
+    pub pauses: BTreeMap<String, EpochMs>,
+    /// The conversation has a run in progress. It stays where it is: only its
+    /// next run leaves an account that charges credit.
+    pub mid_run: bool,
+    /// Place this request on a plan or not at all, because paying is refused.
+    pub plans_only: bool,
     /// The retry time of a short observation backoff on the established pin.
     pub pinned_backoff_until_ms: Option<EpochMs>,
     /// A live account view excluded from continuation placement, used only to

@@ -2777,14 +2777,23 @@ impl ClassContext {
         roster
     }
 
-    /// A new conversation has no cache to preserve. Prefer an open account,
-    /// but a blocked credential must not hide an unblocked sibling credential.
-    pub(super) fn avoid_transient_accounts(
+    /// A new conversation has no cache to preserve, so it avoids accounts that
+    /// are paused after a transient error while another one is open.
+    fn avoid_transient_accounts(&self, build: &mut RosterBuild, provider: &str, model: &str) {
+        let paused = self.transient_pauses(build, provider, model);
+        build.skip_route_fenced(&paused);
+    }
+
+    /// The accounts that a new conversation avoids because they are paused
+    /// after a transient error, each with the end of its pause. None when every
+    /// account is: the request then needs the one that is tried first. A
+    /// blocked credential doesn't hide an unblocked sibling credential.
+    pub(super) fn transient_pauses(
         &self,
-        roster: &mut RosterBuild,
+        roster: &RosterBuild,
         provider: &str,
         model: &str,
-    ) {
+    ) -> BTreeMap<String, i64> {
         let accounts = self.accounts_fenced_by(&self.transient_route_fences, provider, model);
         let fenced = |account: &AccountView| {
             accounts.contains_key(&account.account_id)
@@ -2801,11 +2810,14 @@ impl ClassContext {
                     })
                 })
         };
-        if let Some(roster) = &mut roster.roster {
-            if roster.accounts.iter().any(|account| !fenced(account)) {
-                roster.accounts.retain(|account| !fenced(account));
-            }
+        let views = roster.roster.iter().flat_map(|roster| &roster.accounts);
+        if views.clone().all(&fenced) {
+            return BTreeMap::new();
         }
+        views
+            .filter(|view| fenced(view))
+            .map(|view| (view.account_id.clone(), accounts[&view.account_id]))
+            .collect()
     }
 
     /// The roster for one route and accounts temporarily excluded by its
@@ -3262,7 +3274,27 @@ impl ClassContext {
                 lease_active: true,
             })
         });
+        inputs.mid_run = affinity.is_some();
         let mut roster = self.roster_for(provider, model, priced);
+        // The allocator has to know of a paused account that will serve again:
+        // it waits for that account's free quota instead of paying credit.
+        let (open, mut paused) = self.roster_and_fences_for(provider, model, priced);
+        let fenced = !paused.is_empty();
+        paused.extend(self.transient_pauses(&open, provider, model));
+        if !paused.is_empty()
+            && roster
+                .roster
+                .as_ref()
+                .is_some_and(|roster| !roster.accounts.is_empty())
+        {
+            roster = if fenced {
+                self.build_route_roster(provider, model, priced, false).0
+            } else {
+                open
+            };
+            inputs.route_fenced.extend(paused.keys().cloned());
+            inputs.pauses = paused;
+        }
         if let Some((params, credential)) = admission {
             self.restrict_size(
                 &mut roster,

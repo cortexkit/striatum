@@ -802,3 +802,88 @@ fn an_unmeasured_account_is_the_last_resort_before_credit() {
         Err(RefusalCode::AccountQuotaUnknown)
     );
 }
+
+/// Paid credit is for when no plan can do the job. An account that is only
+/// paused gives its free quota back by itself, so the request waits for it.
+#[test]
+fn a_pause_of_a_free_account_does_not_open_paid_credit() {
+    let mut state = state(&["a", "b"]);
+    state.policy.paid_credits = true;
+    let mut inputs = AllocationContext::default();
+    inputs.credits.insert("a".into(), credit(true));
+    inputs.route_fenced.insert("b".into());
+    inputs.pauses.insert("b".into(), NOW + 240_000);
+    let with = |state: &mut AllocatorState, used: Option<QuotaReading>| {
+        let accounts = &mut state.roster.as_mut().unwrap().accounts;
+        accounts[0].quota = Some(weekly(100.0));
+        accounts[1].quota = used;
+    };
+    for free in [
+        Some(weekly(10.0)),
+        None,
+        Some(unmeasured(40.0, ResetTime::At(NOW + 3_600_000))),
+    ] {
+        with(&mut state, free);
+        let decision = decide_with_context(&request(), &state, NOW, &inputs);
+        assert!(
+            !matches!(decision.outcome, Outcome::Admit(_)),
+            "{decision:?}"
+        );
+        assert_eq!(decision.explanation.free_again_at_ms, Some(NOW + 240_000));
+    }
+    // The paused account has nothing free either, or lost its login for good.
+    with(&mut state, Some(weekly(100.0)));
+    assert_eq!(
+        outcome(&decide_with_context(&request(), &state, NOW, &inputs)),
+        Ok(("a", AdmitReason::PaidCredits))
+    );
+    with(&mut state, Some(weekly(10.0)));
+    state.roster.as_mut().unwrap().accounts[1].credentials[0].needs_reauth = true;
+    assert_eq!(
+        outcome(&decide_with_context(&request(), &state, NOW, &inputs)),
+        Ok(("a", AdmitReason::PaidCredits))
+    );
+}
+
+/// A conversation that charges credit is always marked, so spending is checked,
+/// and its next run goes back to a plan that has room.
+#[test]
+fn a_conversation_on_credit_is_marked_and_returns_to_a_free_plan() {
+    let mut state = state(&["a", "b"]);
+    state.policy.paid_credits = true;
+    state.affinity = Some(affinity());
+    let accounts = &mut state.roster.as_mut().unwrap().accounts;
+    accounts[0].quota = Some(weekly(100.0));
+    accounts[1].quota = Some(weekly(10.0));
+    let mut inputs = AllocationContext::default();
+    inputs.credits.insert("a".into(), credit(true));
+    let placed = |state: &AllocatorState, inputs: &AllocationContext| {
+        let decision = decide_with_context(&request(), state, NOW, inputs);
+        match decision.outcome {
+            Outcome::Admit(admission) => (
+                admission.account_id,
+                admission.reason,
+                admission.uses_paid_credits,
+            ),
+            other => panic!("{other:?}"),
+        }
+    };
+    use AdmitReason::{ColdScored, PaidCredits, StickyHit};
+    inputs.mid_run = true;
+    assert_eq!(placed(&state, &inputs), ("a".into(), StickyHit, true));
+    inputs.mid_run = false;
+    assert_eq!(placed(&state, &inputs), ("b".into(), ColdScored, false));
+    // When the spending limit refuses the credit, the plan takes over at once.
+    inputs.mid_run = true;
+    inputs.plans_only = true;
+    assert_eq!(placed(&state, &inputs), ("b".into(), ColdScored, false));
+    inputs.plans_only = false;
+    inputs.mid_run = false;
+    // Without a plan that has room, it stays and pays.
+    state.roster.as_mut().unwrap().accounts[1].quota = Some(weekly(100.0));
+    assert_eq!(placed(&state, &inputs), ("a".into(), PaidCredits, true));
+    // Without credit to charge, a full reading alone moves nothing.
+    inputs.credits.clear();
+    state.roster.as_mut().unwrap().accounts[1].quota = Some(weekly(10.0));
+    assert_eq!(placed(&state, &inputs), ("a".into(), StickyHit, false));
+}

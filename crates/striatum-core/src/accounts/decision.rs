@@ -223,6 +223,8 @@ impl AccountNote {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", tag = "reason")]
 pub enum InvalidationReason {
+    /// The account charges credit, and another one has free quota again.
+    FreeQuotaElsewhere,
     PolicyFloor,
     UserModelChange,
     IdleExpired,
@@ -376,6 +378,11 @@ pub struct Explanation {
     pub requested_account: Option<RequestedAccountNote>,
     /// Per-account evaluation, in roster order.
     pub accounts: Vec<AccountNote>,
+    /// Set when bought credit could serve the request, but an account with free
+    /// quota is only paused: the time the first such account is tried again.
+    /// For the reply to the caller; the stored decision doesn't carry it.
+    #[serde(skip)]
+    pub free_again_at_ms: Option<EpochMs>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

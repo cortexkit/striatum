@@ -311,3 +311,45 @@ async fn a_share_kept_free_closes_unmeasured_accounts_to_workers() {
         assert_eq!(fixture.selects().await, serves, "{known:?}");
     }
 }
+
+/// Plans come first: credit pays only when no plan can do the job. An account
+/// that is paused for a moment can, so the caller waits for it.
+#[tokio::test]
+async fn a_short_pause_is_waited_for_instead_of_paying_credit() {
+    let _clock = crate::InjectedClock::set(NOW);
+    let fixture = accounts(2).await;
+    let mut paid = used(100.0);
+    paid.credit = true;
+    let _pools = publish(
+        &fixture.harness,
+        &[
+            Some(entry(LOGINS[0].0, &paid)),
+            Some(entry(LOGINS[1].0, &used(10.0))),
+        ],
+        true,
+    );
+    assert_eq!(fixture.account("before").await.as_deref(), Ok("account-b"));
+    let pause_end = NOW + 4 * 60_000;
+    let observed = fixture
+        .runner
+        .call(
+            "route.account_observe",
+            &json!({"kind":"transient_backoff","event_id":"overloaded","admission_id":"before",
+                "retry_at_ms":pause_end}),
+        )
+        .await;
+    assert_eq!(observed.0, FrameType::Response, "{}", observed.1);
+    let (ty, waits) = fixture
+        .runner
+        .call("route.account_for", &request("during"))
+        .await;
+    assert_eq!(ty, FrameType::Error, "{waits}");
+    assert_eq!(waits["code"], "account_pool_exhausted", "{waits}");
+    assert_eq!(waits["detail"]["reset_at_ms"], pause_end, "{waits}");
+    let (ty, refused) = fixture.owner.call("route.select", &select()).await;
+    assert_eq!(ty, FrameType::Error, "{refused}");
+    assert_eq!(refused["detail"]["reset_at_ms"], pause_end, "{refused}");
+
+    let _later = crate::InjectedClock::set(pause_end + 1);
+    assert_eq!(fixture.account("after").await.as_deref(), Ok("account-b"));
+}

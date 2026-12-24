@@ -1388,6 +1388,11 @@ pub(super) fn budget_checked(
     fingerprint: &str,
 ) -> Result<OpReply, crate::routing_v1::accounts::AdmissionError> {
     let (Some(pass), OpReply::Result(result)) = (&params.budget, &reply) else {
+        // The caller is told that the spending limit was reached. A stored
+        // refusal from looking for a plan instead would contradict that.
+        if params.budget.as_ref().is_some_and(|pass| pass.plans_only()) {
+            return Err(crate::routing_v1::accounts::AdmissionError::Budget);
+        }
         return Ok(reply);
     };
     let route = std::cell::LazyCell::new(|| {
@@ -1996,16 +2001,15 @@ pub(super) fn serve_with_details(
     if let Some(reply) = route_refusal.filter(|_| !established) {
         return Ok(reply.clone());
     }
-    let offered_roster = roster;
-    let mut roster = roster.clone();
-    // Explicit candidates already bound the choice. Keep their blocked
-    // credentials until the atomic probe check can preserve the refusal cause.
-    if !established && params.candidates.is_none() && params.fork_of.is_none() {
-        if let Some(classes) = &ctx.classes {
-            classes.avoid_transient_accounts(&mut roster, provider, &params.model);
-        }
-    }
-    let roster = &roster;
+    // When the runner named the accounts, avoiding the paused ones here could
+    // leave none, and the refusal would no longer say why. They stay in, and
+    // the claim of the recovery test below refuses them with the pause's end.
+    let transient_pauses = ctx
+        .classes
+        .as_ref()
+        .filter(|_| !established && params.candidates.is_none() && params.fork_of.is_none())
+        .map(|classes| classes.transient_pauses(roster, provider, &params.model))
+        .unwrap_or_default();
     if let Some(expected) = &params.expected_pin {
         let current = affinity_row
             .as_ref()
@@ -2121,6 +2125,19 @@ pub(super) fn serve_with_details(
             .unwrap_or_else(|| params.initial_input_bytes.div_ceil(4)),
     ) as i64;
     let mut skipped_until = route_fenced.cloned().unwrap_or_default();
+    for (account, until) in transient_pauses {
+        inputs.route_fenced.insert(account.clone());
+        skipped_until.entry(account).or_insert(until);
+    }
+    inputs.pauses.clone_from(&skipped_until);
+    inputs.plans_only = params
+        .budget
+        .as_ref()
+        .is_some_and(|budget| budget.plans_only());
+    inputs.mid_run = affinity_row.as_ref().is_some_and(|pin| {
+        tx.live_run_on_pin(principal, &hash, provider, &pin.account_id)
+            .is_some()
+    });
     if let Some(route_fenced) = route_fenced {
         inputs.route_fenced.extend(route_fenced.keys().cloned());
         if let Some(pin) = affinity_row.as_ref().filter(|_| established) {
@@ -2487,6 +2504,12 @@ pub(super) fn serve_with_details(
                 );
                 lost_probe_windows.insert(admission.account_id.clone(), window);
                 inputs.credential_probe_notes.remove(&credential);
+                if applicable
+                    .iter()
+                    .all(|origin| matches!(origin.kind.as_str(), "observation" | "transient_route"))
+                {
+                    inputs.pauses.insert(admission.account_id.clone(), until);
+                }
                 if let Some(roster) = &mut state.roster {
                     for account in &mut roster.accounts {
                         account
@@ -2523,7 +2546,12 @@ pub(super) fn serve_with_details(
     } else {
         None
     };
-    let prepared_until = prepared_reset(prepared_refusal.as_ref(), now);
+    // Credit was held back for a paused account with free quota, which can come
+    // back before any quota resets.
+    let prepared_until = prepared_reset(prepared_refusal.as_ref(), now)
+        .into_iter()
+        .chain(decision.explanation.free_again_at_ms)
+        .min();
     if let Some(pin) = affinity_row
         .as_ref()
         .filter(|_| params.bound_tier.is_some())
@@ -2659,7 +2687,7 @@ pub(super) fn serve_with_details(
             tx, ctx, params, principal, &hash, &decision, &state, &inputs,
         );
     }
-    let exclusions = || refusal_exclusions(&decision, &skipped_until, offered_roster, params);
+    let exclusions = || refusal_exclusions(&decision, &skipped_until, roster, params);
     let decision_id = params
         .budget
         .as_ref()

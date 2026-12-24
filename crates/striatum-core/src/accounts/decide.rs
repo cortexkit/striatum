@@ -87,6 +87,7 @@ pub fn decide_with_context(
         operator_override: None,
         requested_account: None,
         accounts: Vec::new(),
+        free_again_at_ms: None,
     };
     let views: Vec<_> = state
         .roster
@@ -249,7 +250,31 @@ impl<'a> Allocator<'a> {
             && usable
                 .iter()
                 .all(|view| self.free_exhausted(view) || self.held_by_reserve(view));
-        self.credit_mode = self.policy.paid_credits && (all_exhausted || all_held);
+        let credit_needed =
+            self.policy.paid_credits && !self.context.plans_only && (all_exhausted || all_held);
+        // An account that is only paused gives its free quota back by itself.
+        // Waiting for it costs nothing; credit would.
+        let paused: Vec<&AccountView> = self
+            .views
+            .iter()
+            .copied()
+            .filter(|view| self.free_after_a_pause(view))
+            .collect();
+        self.credit_mode = credit_needed && paused.is_empty();
+        // Credit could have served this request now, so tell its caller how
+        // long the wait for the free account is.
+        let credit_held_back = credit_needed
+            && usable.iter().any(|view| {
+                self.spendable_credit(&view.account_id)
+                    .is_some_and(|credit| all_exhausted || credit.prepaid)
+            });
+        if credit_held_back {
+            self.explanation.free_again_at_ms = paused
+                .iter()
+                .filter_map(|view| self.context.pauses.get(&view.account_id).copied())
+                .filter(|at| *at > self.now)
+                .min();
+        }
         self.reserve_credit_mode = self.credit_mode && !all_exhausted;
         // A fork follows its parent's exact account, including onto paid
         // credits: the same credit rule that admits the parent's own requests
@@ -698,11 +723,16 @@ impl<'a> Allocator<'a> {
 
     fn using_credits(&self, account: &str) -> bool {
         self.credit_mode
-            && self.context.credits.get(account).is_some_and(|credit| {
-                credit.spendable
-                    && (!self.reserve_credit_mode || credit.prepaid)
-                    && (0..15 * 60_000).contains(&(self.now - credit.observed_at_ms))
-            })
+            && self
+                .spendable_credit(account)
+                .is_some_and(|credit| !self.reserve_credit_mode || credit.prepaid)
+    }
+
+    /// The account's bought credit, when a recent reading says that it can pay.
+    fn spendable_credit(&self, account: &str) -> Option<&super::policy::CreditReading> {
+        self.context.credits.get(account).filter(|credit| {
+            credit.spendable && (0..15 * 60_000).contains(&(self.now - credit.observed_at_ms))
+        })
     }
 
     /// The account passes every hard filter, but its reading keeps it from
@@ -717,7 +747,53 @@ impl<'a> Allocator<'a> {
             return false;
         }
         let quota = self.evaluate_quota(view);
-        !quota.eligible() && !quota.only_below_soft_floor() && quota.last_resort.is_none()
+        !self.has_free_quota(&quota)
+    }
+
+    /// Only a pause that ends by itself keeps this account from serving on
+    /// free quota.
+    fn free_after_a_pause(&self, view: &AccountView) -> bool {
+        let only_paused = if self.context.route_fenced.contains(&view.account_id) {
+            self.hard_filters(view, None)
+                .reasons
+                .iter()
+                .all(|reason| matches!(reason, ExclusionReason::RouteFenced))
+        } else {
+            // It passed every filter before it lost its login to the pause.
+            self.context.pauses.contains_key(&view.account_id)
+        };
+        only_paused && self.has_free_quota(&self.evaluate_quota(view))
+    }
+
+    fn has_free_quota(&self, quota: &QuotaEval) -> bool {
+        quota.eligible() || quota.only_below_soft_floor() || quota.last_resort.is_some()
+    }
+
+    /// The provider would pay for this request from bought credit: the plan's
+    /// own limit is reached and there is credit to charge.
+    fn charges_credit(&self, account: &str) -> bool {
+        self.using_credits(account)
+            || (self.spendable_credit(account).is_some()
+                && self
+                    .view_for(account)
+                    .is_some_and(|view| self.free_exhausted(view)))
+    }
+
+    /// Another account can serve this conversation from its plan right now.
+    fn free_quota_elsewhere(&self, account: &str) -> bool {
+        self.views
+            .iter()
+            .copied()
+            .filter(|view| view.account_id != account && !self.using_credits(&view.account_id))
+            .map(|view| self.evaluate_cold(view))
+            .any(|eval| {
+                eval.eligible()
+                    || (eval.hard.reasons.is_empty()
+                        && eval
+                            .quota
+                            .as_ref()
+                            .is_some_and(QuotaEval::only_below_soft_floor))
+            })
     }
 
     /// Every hard filter passes except a confirmed block: the account would
@@ -1014,6 +1090,15 @@ impl<'a> Allocator<'a> {
                 retry_after_s,
                 basis: blocker.basis,
             });
+        }
+        // The prompt cache is worth a stay while the plan pays. On credit every
+        // step costs money, so the next run goes back to a plan that has room.
+        if existing_affinity
+            && self.charges_credit(&affinity.account_id)
+            && (self.context.plans_only
+                || (!self.context.mid_run && self.free_quota_elsewhere(&affinity.account_id)))
+        {
+            return Leave(InvalidationReason::FreeQuotaElsewhere);
         }
         // Existing authorized, non-fenced affinity continues under missing or
         // stale quota, with the degraded reason recorded.
@@ -1757,10 +1842,10 @@ impl<'a> Allocator<'a> {
             .credential_probe_notes
             .get(credential_id)
             .cloned();
-        let uses_paid_credits = self.using_credits(account_id);
+        let uses_paid_credits = self.charges_credit(account_id);
         let reason = if self.explanation.credential_fence_probe.is_some() {
             AdmitReason::CredentialFenceProbe
-        } else if uses_paid_credits {
+        } else if self.using_credits(account_id) {
             AdmitReason::PaidCredits
         } else {
             reason

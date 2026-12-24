@@ -123,6 +123,7 @@ enum Phase {
         standing: Option<Proposal>,
         paid_credits: Arc<AtomicBool>,
         run: Arc<Mutex<Option<ServedRun>>>,
+        plans_only: bool,
     },
     Commit {
         proposal: Proposal,
@@ -147,6 +148,8 @@ struct Proposal {
     /// Peak-hour schedules for the route, evaluated at the admission instant.
     time_windows: RouteTimeWindows,
     run: Option<ServedRun>,
+    /// A subscription pays this request from bought credit.
+    on_credit: bool,
 }
 
 /// The live run whose shared pin a renewal or reassignment asks about. The
@@ -246,6 +249,17 @@ impl Pass {
         if let Phase::Propose { paid_credits, .. } = &self.phase {
             paid_credits.store(uses_paid_credits, Ordering::Relaxed);
         }
+    }
+
+    /// The Spending Tracker refused to pay credit for this request.
+    pub(crate) fn plans_only(&self) -> bool {
+        matches!(
+            self.phase,
+            Phase::Propose {
+                plans_only: true,
+                ..
+            }
+        )
     }
 
     pub(crate) fn note_run(&self, served: Option<ServedRun>) {
@@ -375,6 +389,7 @@ impl Pass {
                     input_tokens,
                     time_windows,
                     run: run.lock().unwrap().clone(),
+                    on_credit: !metered,
                 });
                 Err(AdmissionError::Budget)
             }
@@ -491,6 +506,10 @@ impl Budget {
                 self.1.release(endpoint, &hold_id).await;
             }
         }
+        self.withdraw_cards(cards).await;
+    }
+
+    async fn withdraw_cards(&self, cards: HashMap<String, PendingCard>) {
         for (request_id, card) in cards {
             if self
                 .1
@@ -558,6 +577,7 @@ impl Budget {
                     .map(|prior| prior.proposal.clone()),
                 paid_credits: Arc::default(),
                 run: Arc::default(),
+                plans_only: false,
             },
         };
         let reply = allocate(pass);
@@ -709,6 +729,31 @@ impl Budget {
                     decision_id: proposal.decision_id,
                     phase: Phase::Hold(limit),
                 });
+            }
+            // A run in progress stays on an account that charges credit, for its
+            // prompt cache. Once paying is refused, a plan that can take over
+            // is better than a stop.
+            if proposal.on_credit {
+                let reply = allocate(Pass {
+                    decision_id: crate::account_selection::new_id("acd"),
+                    phase: Phase::Propose {
+                        output: Arc::default(),
+                        admission_body: Arc::new(OnceLock::new()),
+                        standing: None,
+                        paid_credits: Arc::default(),
+                        run: Arc::default(),
+                        plans_only: true,
+                    },
+                });
+                if !reply.is_error() {
+                    let cards = {
+                        let mut state = self.0.lock().unwrap();
+                        state.standing.remove(&original);
+                        state.pending_cards.remove(&original)
+                    };
+                    self.withdraw_cards(cards.unwrap_or_default()).await;
+                    return reply;
+                }
             }
             let answer = refusal(&limit);
             let mut state = self.0.lock().unwrap();
