@@ -1,5 +1,6 @@
 //! Startup and supervision of the long-lived tasks owned by a serving connection.
 
+use crate::clock_watch::ClockWatch;
 use std::{
     collections::HashMap,
     path::PathBuf,
@@ -174,12 +175,13 @@ pub(super) async fn start(
     // Restore quota identities, the full credential listing and catalog readiness
     // before requests run. Store reads belong on the blocking pool, not Tokio workers.
     let restore_store = Arc::clone(store);
-    let (mut restored, mut credentials) = crate::shutdown::spawn_blocking(move || {
+    let (mut restored, mut credentials, clock) = crate::shutdown::spawn_blocking(move || {
+        let clock = ClockWatch::start(restore_store.as_ref(), crate::now_ms() as i64);
         let state = account_quota::restore_account_state(restore_store.as_ref());
         let mut credentials = BrocaCredentials::default();
         account_quota::restore_credential_listing(restore_store.as_ref(), &mut credentials);
         credentials.restore_catalog_cursor(restore_store.as_ref())?;
-        Ok::<_, striatum_core::RouteStateStoreError>((state, credentials))
+        Ok::<_, striatum_core::RouteStateStoreError>((state, credentials, clock))
     })
     .await
     .map_err(|error| ModuleError::Message(format!("restore routing startup state: {error}")))?
@@ -211,7 +213,10 @@ pub(super) async fn start(
         "routing call counts",
         flush_call_counts_loop(Arc::clone(store), std::time::Duration::from_secs(30)),
     );
-    loops.spawn("history mover", history_mover_loop(Arc::clone(store)));
+    loops.spawn(
+        "history mover",
+        history_mover_loop(Arc::clone(store), clock.clone()),
+    );
     loops.spawn(
         "recorded request counts",
         routing_v1::keep_recorded_demands_warm(Arc::clone(store)),
@@ -222,6 +227,7 @@ pub(super) async fn start(
             Arc::clone(store),
             config.config_path.clone(),
             loops.retention_stop(),
+            clock,
         ),
     );
     // The quota event consumer starts from the restored per-account views.
@@ -427,7 +433,7 @@ async fn account_ticks_do_not_replay_each_missed_pass() {
     assert_eq!(after_catch_up.elapsed(), std::time::Duration::from_secs(5));
 }
 
-async fn history_mover_loop(store: SharedStore) {
+pub(super) async fn history_mover_loop(store: SharedStore, clock: ClockWatch) {
     let period = std::time::Duration::from_secs(5);
     let mut ticks = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
     ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -435,7 +441,11 @@ async fn history_mover_loop(store: SharedStore) {
     let failures = RepeatedFailures::default();
     loop {
         ticks.tick().await;
-        if backlog.observe(drain_history_tick(&store, crate::now_ms() as i64, &failures).await) {
+        // Moved rows leave the store, so this waits for a steady clock as well.
+        let Some(now) = clock.deletion_time() else {
+            continue;
+        };
+        if backlog.observe(drain_history_tick(&store, now, &failures).await) {
             tracing::warn!(
                 ticks = backlog.0,
                 "routing history has exceeded one mover batch on successive ticks"
