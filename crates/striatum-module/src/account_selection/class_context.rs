@@ -1083,8 +1083,9 @@ impl ClassContext {
                         rejections.push(reject("model", Some(row)));
                         continue;
                     }
+                    let on_credits = self.admitted_on_credits(row, fact, true);
                     if sticky_credential.is_some_and(|id| id != row.id)
-                        || !(keep_used_up || self.usable_candidate(row, fact, true))
+                        || !(keep_used_up || on_credits.is_some())
                     {
                         rejections.push(reject("account", Some(row)));
                         continue;
@@ -1105,23 +1106,32 @@ impl ClassContext {
                         continue;
                     }
                     if let Ok(charge) = self.tier_charge(fact, row, covered, tier) {
-                        candidates.push((row.id.clone(), charge.draw()));
+                        candidates.push((row.id.clone(), charge.draw(), on_credits));
                     } else {
                         rejections.push(reject("plan", Some(row)));
                     }
                 }
+            }
+            // Credits can state a lower multiple than included quota, but the
+            // two don't compare: credits are money, and quota that isn't used
+            // is lost. Credits come only when no account has quota left.
+            if candidates
+                .iter()
+                .any(|(_, _, credits)| *credits == Some(false))
+            {
+                candidates.retain(|(_, _, credits)| *credits == Some(false));
             }
             // Accounts on one route share its standard prices. Keep only the
             // least expensive eligible draw, so later allocation cannot silently
             // replace the account cost used to rank that route.
             let lowest = candidates
                 .iter()
-                .map(|(_, rate)| *rate)
+                .map(|(_, rate, _)| *rate)
                 .min_by(f64::total_cmp);
             let ids = candidates
                 .into_iter()
-                .filter(|(_, rate)| Some(*rate) == lowest)
-                .map(|(id, _)| id)
+                .filter(|(_, rate, _)| Some(*rate) == lowest)
+                .map(|(id, _, _)| id)
                 .collect();
             if let Some(rate) = lowest {
                 // Flex and Spot are estimated at Standard until the provider
@@ -2696,17 +2706,19 @@ impl ClassContext {
         row: &cortexkit_claustrum_client::ListedCredential,
         fact: &striatum_core::ModelFact,
     ) -> bool {
-        self.usable_candidate(row, fact, false)
+        self.admitted_on_credits(row, fact, false).is_some()
     }
 
-    fn usable_candidate(
+    /// Whether the allocator would admit this login for new work, looking at it
+    /// alone when `only` is set, and if so whether it would draw bought credits.
+    fn admitted_on_credits(
         &self,
         row: &cortexkit_claustrum_client::ListedCredential,
         fact: &striatum_core::ModelFact,
         only: bool,
-    ) -> bool {
+    ) -> Option<bool> {
         if !self.eligible(row, fact) {
-            return false;
+            return None;
         }
         let specs = &self.config.compiled_routing_policy().subscription;
         let key = format!("{}/{}", fact.provider_id, fact.model_id);
@@ -2736,24 +2748,31 @@ impl ClassContext {
                 .map(|other| self.view(other, fact))
                 .collect(),
         );
-        matches!(
-            striatum_core::accounts::decide_with_context(
-                &synthetic_request(&fact.provider_id, &fact.model_id, "class-preflight".into()),
-                &AllocatorState {
-                    roster: Some(roster),
-                    affinity: None,
-                    fences: self.probe_fences(&fact.provider_id,&fact.model_id,self.fences.get(&fact.provider_id).cloned().unwrap_or_default()),
-                    principal_exclusions: Vec::new(),
-                    admissions: Vec::new(),
-                    operator_override: None,
-                    policy: self.config.allocator_policy_ref(&fact.provider_id).clone(),
-                },
-                self.now_ms,
-                &self.allocation_context(&fact.provider_id, &fact.model_id),
-            )
-            .outcome,
-            Outcome::Admit(admission) if admission.account_id == self.account_id(row)
-        )
+        let fences = self
+            .fences
+            .get(&fact.provider_id)
+            .cloned()
+            .unwrap_or_default();
+        let decision = striatum_core::accounts::decide_with_context(
+            &synthetic_request(&fact.provider_id, &fact.model_id, "class-preflight".into()),
+            &AllocatorState {
+                roster: Some(roster),
+                affinity: None,
+                fences: self.probe_fences(&fact.provider_id, &fact.model_id, fences),
+                principal_exclusions: Vec::new(),
+                admissions: Vec::new(),
+                operator_override: None,
+                policy: self.config.allocator_policy_ref(&fact.provider_id).clone(),
+            },
+            self.now_ms,
+            &self.allocation_context(&fact.provider_id, &fact.model_id),
+        );
+        match decision.outcome {
+            Outcome::Admit(admission) if admission.account_id == self.account_id(row) => {
+                Some(admission.uses_paid_credits)
+            }
+            _ => None,
+        }
     }
 
     pub(super) fn roster(&self, accounts: Vec<AccountView>) -> Roster {
