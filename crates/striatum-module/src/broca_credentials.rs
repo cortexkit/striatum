@@ -835,15 +835,30 @@ impl CredentialData {
         pricing: &striatum_core::RoutePricing,
     ) {
         let key = format!("{}/{}", fact.provider_id, fact.model_id);
-        let catalog_key = striatum_core::score_alias::catalog_key(&self.priced_targets, &key);
-        let multiplier_configured = pricing.subscription_multiplier(&key).is_some();
+        let list_rates = pricing.subscription_multiplier(&key).is_some();
+        self.price_plane(fact, auth_method, list_rates);
+    }
+
+    /// Like [`Self::price_for_method`], but a plan without prices of its own
+    /// takes the list prices that the catalog states for its models.
+    pub(crate) fn list_price_for_method(&self, fact: &mut ModelFact, auth_method: &str) {
+        self.price_plane(fact, auth_method, true);
+        let key = self.catalog_route_key(fact);
+        if let (Some(plane), Some(catalog)) = (&mut fact.billing_plane, &self.catalog_snapshot) {
+            if plane.rates.is_empty() {
+                plane.rates = catalog.stated_rates(&key);
+            }
+        }
+    }
+
+    fn price_plane(&self, fact: &mut ModelFact, auth_method: &str, list_rates: bool) {
         fact.billing_plane = Some(self.billing_catalog.for_route(
-            &catalog_key,
+            &self.catalog_route_key(fact),
             &ServingMethod {
                 auth_method: Some(auth_method.into()),
                 reason: "selected account class".into(),
             },
-            multiplier_configured,
+            list_rates,
         ));
     }
 

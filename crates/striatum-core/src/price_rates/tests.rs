@@ -413,6 +413,18 @@ fn required_rates_and_measured_or_operator_subscription_value_are_mandatory() {
         resolve(&model, subscription(&operator), PriceRateRequest::default()).multiplier,
         Some(22.0)
     );
+    let or_list = |pricing| PriceBilling {
+        list_rates_for_unmeasured_plan: true,
+        ..subscription(pricing)
+    };
+    let listed = resolve(&model, or_list(&unmeasured), PriceRateRequest::default());
+    assert_eq!(
+        (listed.basis, listed.multiplier),
+        (PriceBasis::Metered, None)
+    );
+    let known = resolve(&model, or_list(&operator), PriceRateRequest::default());
+    assert_eq!(known.multiplier, Some(22.0), "a known value comes first");
+    assert_eq!(listed.input, known.input * 22.0);
     for missing in ["rate.input", "rate.output"] {
         let mut model = model.clone();
         model.provider_id = "antigravity".into();

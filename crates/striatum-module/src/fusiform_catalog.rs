@@ -583,6 +583,14 @@ impl CatalogSnapshot {
         self.model(model).and_then(|fact| fact.input_rate)
     }
 
+    /// The rates stated for a model, whichever login serves it.
+    pub(crate) fn stated_rates(&self, model: &str) -> BTreeMap<String, BillingRate> {
+        self.rates
+            .get(model)
+            .map(|rates| rates.rates.to_map())
+            .unwrap_or_default()
+    }
+
     pub(crate) fn model(&self, model: &str) -> Option<&FusiformFactUpdate> {
         #[cfg(test)]
         allocation_tests::MODEL_LOOKUP_PROBES.with(|count| count.set(count.get() + 1));
