@@ -33,6 +33,8 @@ pub(super) struct ConsumerHealth {
 struct SnapshotSchedule {
     attached: bool,
     next: Instant,
+    /// Full reads that failed in a row.
+    failures: u32,
 }
 
 impl SnapshotSchedule {
@@ -40,6 +42,7 @@ impl SnapshotSchedule {
         Self {
             attached: false,
             next: now,
+            failures: 0,
         }
     }
     fn set_attached(&mut self, attached: bool, now: Instant) {
@@ -71,13 +74,19 @@ impl SnapshotSchedule {
     }
     fn completed(&mut self, now: Instant, success: bool) {
         self.next = now
-            + if self.attached {
-                BACKSTOP_INTERVAL
-            } else if !success {
-                crate::QUOTA_RETRY_INTERVAL
-            } else {
-                FALLBACK_INTERVAL
+            + match (success, self.attached) {
+                (true, true) => BACKSTOP_INTERVAL,
+                (true, false) => FALLBACK_INTERVAL,
+                (false, false) => crate::QUOTA_RETRY_INTERVAL,
+                // Events replace single readings, not the full read that
+                // failed: accounts without an event would stay unread until
+                // the ten-minute backstop. The wait doubles up to the normal
+                // poll, because Usage Limits may not be installed at all.
+                (false, true) => crate::QUOTA_RETRY_INTERVAL
+                    .saturating_mul(1 << self.failures.min(5))
+                    .min(FALLBACK_INTERVAL),
             };
+        self.failures = if success { 0 } else { self.failures + 1 };
     }
 }
 
