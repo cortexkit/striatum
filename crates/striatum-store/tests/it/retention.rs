@@ -266,7 +266,7 @@ fn affinity_row(conversation: &str, pin: &AccountPinRow, expires_at: i64) -> Acc
 }
 
 #[test]
-fn fork_parent_retention_follows_affinity_deadline_and_grace_without_a_cycle() {
+fn an_old_fork_parent_goes_while_its_conversation_lives_on_without_a_cycle() {
     let rig = Rig::new("fork-parent-retention");
     let store = rig.open();
     let pin = pin_row("warm-parent", "warm-conversation", 1, "warm-decision");
@@ -281,42 +281,33 @@ fn fork_parent_retention_follows_affinity_deadline_and_grace_without_a_cycle() {
         })
         .unwrap();
     let cutoff = NOW - 30 * DAY;
-    assert!(store
-        .plan_account_admissions(cutoff, 256, NOW)
-        .unwrap()
-        .is_empty());
-    assert_eq!(store.prune_account_admissions(cutoff, 256, NOW).unwrap(), 0);
-    assert!(store
-        .account_read(|tx| tx.admission(PRINCIPAL, "parent"))
-        .unwrap()
-        .is_some());
-    let grace_end = NOW + DAY + 3_600_000;
     assert_eq!(
         store
-            .prune_account_admissions(cutoff, 256, grace_end)
-            .unwrap(),
-        0
-    );
-    assert_eq!(
-        store
-            .prune_account_admissions(cutoff, 256, grace_end + 1)
-            .unwrap(),
+            .plan_account_admissions(cutoff, 256, NOW)
+            .unwrap()
+            .len(),
         1
     );
+    assert_eq!(store.prune_account_admissions(cutoff, 256, NOW).unwrap(), 1);
     assert!(store
         .account_read(|tx| tx.admission(PRINCIPAL, "parent"))
         .unwrap()
         .is_none());
-    let batch = store
-        .prune_account_affinities(grace_end - 3_600_000 + 1, 256)
-        .unwrap();
+    // The conversation keeps its pin until its own deadline has passed.
+    let deadline = NOW + DAY;
+    assert_eq!(
+        store.prune_account_affinities(deadline - 1, 256).unwrap(),
+        AffinityRetentionBatch::default()
+    );
+    assert_eq!(rig.ids("account_pin", "pin_id"), ["warm-parent"]);
+    let batch = store.prune_account_affinities(deadline + 1, 256).unwrap();
     assert_eq!(batch.affinities, 1);
     assert_eq!(batch.pins, 1);
     assert!(rig.ids("account_pin", "pin_id").is_empty());
 }
 
 #[test]
-fn fork_parent_retention_writer_rechecks_a_refreshed_affinity() {
+fn admission_retention_writer_rechecks_a_row_observed_after_planning() {
     let rig = Rig::new("fork-parent-retention-recheck");
     let store = rig.open();
     let pin = pin_row("parent", "conversation", 1, "decision");
@@ -333,15 +324,8 @@ fn fork_parent_retention_writer_rechecks_a_refreshed_affinity() {
     assert_eq!(keys.len(), 1);
     store
         .account_transaction(|tx| {
-            tx.touch_affinity(
-                PRINCIPAL,
-                "conversation",
-                "anthropic",
-                ("parent", 1),
-                NOW,
-                NOW + 7 * DAY,
-                None,
-            )
+            let parent = tx.admission(PRINCIPAL, "parent")?.unwrap();
+            tx.observe_admission(&parent, NOW)
         })
         .unwrap();
     let deleted = store
@@ -367,7 +351,10 @@ fn fork_parent_retention_keeps_used_move_and_reservation_past_thirty_days() {
             tx.insert_pin(&pin)?;
             tx.insert_pin(&moved_pin)?;
             tx.put_affinity(&affinity_row("parent-conversation", &pin, NOW + DAY), None)?;
-            tx.insert_admission(&admission_row("parent", "parent-decision", &pin, old))?;
+            // The run itself ended a day ago, long after its login moved.
+            let mut parent = admission_row("parent", "parent-decision", &pin, old);
+            parent.finished_at = Some(NOW - DAY);
+            tx.insert_admission(&parent)?;
             tx.insert_admission(&moved)?;
             tx.record_admission_probe_scope(PRINCIPAL, "moved", 1, Some("moved-decision"))?;
             Ok(())
@@ -388,23 +375,26 @@ fn fork_parent_retention_keeps_used_move_and_reservation_past_thirty_days() {
         .unwrap();
     assert_eq!(current.account_id, "oauth:anthropic:alice");
     assert_eq!(current.credential_id, current.account_id);
-    let after_grace = NOW + DAY + 3_600_001;
+    // Once the parent is past the window and deleted, nothing keeps the
+    // admission its run moved to, and then nothing keeps the continuation.
+    let after_window = NOW + 30 * DAY;
+    let cutoff = after_window - 30 * DAY;
     assert_eq!(
         store
-            .prune_account_admissions(cutoff, 256, after_grace)
+            .prune_account_admissions(cutoff, 256, after_window)
             .unwrap(),
         1
     );
     assert_eq!(
         store
-            .prune_account_admissions(cutoff, 256, after_grace)
+            .prune_account_admissions(cutoff, 256, after_window)
             .unwrap(),
         1
     );
     assert_eq!(store.prune_account_continuations(cutoff, 256).unwrap(), 1);
     assert_eq!(
         store
-            .prune_account_affinities(after_grace - 3_600_000, 256)
+            .prune_account_affinities(after_window - HOUR, 256)
             .unwrap()
             .affinities,
         1

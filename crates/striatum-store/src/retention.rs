@@ -23,7 +23,9 @@
 //!   why they go in batches rather than inside a migration.
 //! - Every other account row is served history, kept for the configured
 //!   window after its last activity and then deleted leaf first: an
-//!   admission once every time it carries is past the window; an affinity row
+//!   admission once every time it carries is past the window, also while its
+//!   conversation is still in use, because some conversations never end and
+//!   would otherwise keep every admission they ever made; an affinity row
 //!   (with every pin generation of its conversation) once its idle expiry is
 //!   past the module's grace period, its lease has ended, and no remaining
 //!   admission or hold names one of those pins; a hold once it is past the
@@ -134,7 +136,7 @@ pub struct V1DecisionRetentionBatch {
 
 impl SqliteRouteStateStore {
     /// Plan history deletion on a pooled reader; the writer rechecks only
-    /// these row identities, including any affinity extended since planning.
+    /// these row identities, so a row a late report changed since stays.
     pub fn plan_account_admissions(
         &self,
         before: i64,
@@ -302,7 +304,8 @@ impl SqliteRouteStateStore {
     /// after its account's latest reading, so an admission this old charges
     /// nothing a fresh reading could still need. Its window must also be
     /// closed at `now_ms`, and its observations and moved-run reservations
-    /// must be old. Used-offer sources outlive the started rows they succeed
+    /// must be old. A conversation that is still in use doesn't keep its old
+    /// admissions. Used-offer sources outlive the started rows they succeed
     /// so deleting history cannot revive a departed account's count.
     #[cfg(any(test, feature = "test-support"))]
     pub fn prune_account_admissions(
@@ -879,10 +882,25 @@ fn admission_due_by_values(a: &str) -> String {
     )
 }
 
-// Pins are retained by admissions, so pin existence cannot protect an
-// admission without creating a retention cycle. The pin's conversation
-// deadline, including the one-hour near-boundary grace, keeps the parent
-// resolvable for forks that reuse its cached conversation.
+// An admission's age is judged by its own times, never by whether its
+// conversation is still in use: some conversations never end, and keeping
+// their admissions would keep every row they ever wrote, walked again by each
+// pass and read by each start.
+//
+// Two kinds of request look an admission up after its run is over, and its own
+// times cover both:
+// - A fork names its parent admission, which must stay resolvable for one hour
+//   after the parent's pin lapsed (`admission_valid_until` if it never
+//   started, otherwise `lease_valid_until`). Both have to be before the
+//   cutoff, which the settings keep at least seven days back.
+// - A new request asks what its conversation's current pin and newest
+//   admission say. Each use that extends the conversation's affinity, by
+//   seven days, also writes an admission whose lease ends after that use. So
+//   the affinity expires before its newest admission is past the window. An
+//   older admission on the same pin says only that the pin served once,
+//   longer ago than an idle affinity lasts.
+//
+// The clauses below protect rows that other stored rows still need.
 fn admission_candidates(keyed: bool) -> String {
     let due = admission_due_by_values("a");
     let reservation_due = admission_due_by_values("r");
@@ -894,11 +912,6 @@ fn admission_candidates(keyed: bool) -> String {
     };
     format!(
         "SELECT a.rowid FROM account_admission a {source} {due}
-        AND NOT EXISTS (SELECT 1 FROM account_pin p
-            JOIN account_affinity f ON f.principal=p.principal
-             AND f.conversation_hash=p.conversation_hash AND f.provider=p.provider
-            WHERE p.pin_id=a.pin_id
-              AND MAX(f.expires_at,COALESCE(f.lease_valid_until,0)) >= ?3 - 3600000)
         AND NOT EXISTS (SELECT 1 FROM account_continue used
             JOIN account_admission parent ON parent.principal=used.principal
              AND parent.admission_id=used.admission_id
@@ -950,14 +963,16 @@ fn normalize_plan_line(line: &str) -> String {
 }
 
 #[cfg(test)]
-mod fork_retention_tests {
+mod admission_plan_tests {
     use super::*;
 
+    /// A pass walks only the rows due by time, through the commit-time index,
+    /// and looks up by key whatever may still need each of them.
     #[test]
-    fn fork_parent_prune_plan_uses_keyed_pin_and_affinity_lookups() {
-        let scratch = cortexkit_test_support::ScratchDir::new("fork-prune-plan");
+    fn admission_prune_plan_ranges_over_due_rows_and_keys_their_protectors() {
+        let scratch = cortexkit_test_support::ScratchDir::new("admission-prune-plan");
         let store = SqliteRouteStateStore::open(&crate::dev_descriptor(
-            "fork-prune-plan",
+            "admission-prune-plan",
             scratch.path().join("state.db").to_string_lossy(),
         ))
         .unwrap();
@@ -988,33 +1003,35 @@ mod fork_retention_tests {
                             row.get::<_, String>(3)
                         })?
                         .collect::<rusqlite::Result<Vec<_>>>()?;
-                    assert!(
-                        plan.iter()
-                            .any(|line| line.starts_with("SEARCH p USING INDEX")
-                                && line.contains("pin_id=?")),
-                        "{plan:?}"
-                    );
-                    assert!(
-                        plan.iter()
-                            .any(|line| line.starts_with("SEARCH f USING INDEX")
-                                && line.contains(
-                                    "principal=? AND conversation_hash=? AND provider=?"
-                                )),
-                        "{plan:?}"
-                    );
-                    assert!(
-                        !plan
-                            .iter()
-                            .any(|line| line.starts_with("SCAN f") || line.starts_with("SCAN p")),
-                        "{plan:?}"
-                    );
-                    if keyed {
+                    let plan: Vec<_> = plan.iter().map(|line| normalize_plan_line(line)).collect();
+                    let source = if keyed {
+                        "SEARCH a USING INTEGER PRIMARY KEY"
+                    } else {
+                        "SEARCH a USING INDEX account_admission_by_committed (committed_at<?)"
+                    };
+                    for wanted in [
+                        source,
+                        "SEARCH parent USING INDEX sqlite_autoindex_account_admission_1 (principal=? AND admission_id=?)",
+                        "SEARCH r USING INDEX sqlite_autoindex_account_admission_1 (principal=? AND admission_id=?)",
+                    ] {
                         assert!(
-                            plan.iter()
-                                .any(|line| line.starts_with("SEARCH a USING INTEGER PRIMARY KEY")),
-                            "{plan:?}"
+                            plan.iter().any(|line| line.starts_with(wanted)),
+                            "missing {wanted}: {plan:?}"
                         );
                     }
+                    assert!(
+                        !plan.iter().any(|line| ["a", "parent", "r", "used"]
+                            .iter()
+                            .any(|alias| line.starts_with(&format!("SCAN {alias} "))
+                                || line == &format!("SCAN {alias}"))),
+                        "{plan:?}"
+                    );
+                    // Oldest first comes from the index, not from sorting
+                    // every due row before the limit applies.
+                    assert!(
+                        keyed || !plan.iter().any(|line| line.contains("TEMP B-TREE")),
+                        "{plan:?}"
+                    );
                 }
                 Ok(())
             })

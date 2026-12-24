@@ -744,3 +744,75 @@ async fn fork_of_all_bad_parents_have_identical_answer_bytes() {
         );
     }
 }
+
+/// Every granted admission stays usable as a fork's parent for an hour after
+/// its own pin lapses: its start deadline if it never started, otherwise its
+/// lease. The shortest history window an operator can set keeps that promise.
+#[tokio::test]
+async fn fork_parent_resolves_an_hour_past_its_pin_with_the_shortest_history_window() {
+    const HOUR: i64 = 60 * 60_000;
+    let _clock = crate::InjectedClock::set(NOW);
+    let (harness, _) = fixture();
+    let runner = harness.bind(reserved("class-runner"), None).await;
+    parent_with_id(&runner, "started-parent").await;
+    let mut body = fork_request("unstarted-parent", "unused");
+    body.as_object_mut().unwrap().remove("fork_of");
+    response(&runner.call("route.account_for", &body).await);
+
+    let row = |id: &str| {
+        harness
+            .store()
+            .account_transaction(|tx| tx.admission("reserved:class-runner", id))
+            .unwrap()
+            .unwrap()
+    };
+    let (started, unstarted) = (row("started-parent"), row("unstarted-parent"));
+    assert_eq!(
+        (started.state.as_str(), unstarted.state.as_str()),
+        ("started", "reserved")
+    );
+    let (windows, _) =
+        crate::retention::retention_windows_from_value(Some(&json!({"account_selection_days": 0})));
+    let resolves_after_pass = |id: &'static str, now: i64| {
+        let _clock = crate::InjectedClock::set(now as u64);
+        crate::retention::run_retention_pass(
+            harness.store(),
+            &windows,
+            now,
+            &crate::retention::PassBudget {
+                pause: std::time::Duration::ZERO,
+                ..Default::default()
+            },
+        );
+        crate::account_writer::execute(
+            harness.store(),
+            striatum_store::AccountCommandKind::Repair,
+            move |tx| {
+                Ok(tx
+                    .fork_parent("reserved:class-runner", id, "anthropic")?
+                    .is_some())
+            },
+        )
+        .unwrap()
+    };
+    assert!(resolves_after_pass(
+        "unstarted-parent",
+        unstarted.admission_valid_until + HOUR
+    ));
+    assert!(resolves_after_pass(
+        "started-parent",
+        started.lease_valid_until + HOUR
+    ));
+    // Both rows carry the same lease end, their last time. They stay for the
+    // whole window after it, and no longer, though the conversations'
+    // affinities are still within their grace hour.
+    assert_eq!(started.lease_valid_until, unstarted.lease_valid_until);
+    let window_end = started.lease_valid_until + windows.account_selection_days as i64 * 24 * HOUR;
+    for id in ["started-parent", "unstarted-parent"] {
+        assert!(resolves_after_pass(id, window_end), "{id}");
+    }
+    for id in ["started-parent", "unstarted-parent"] {
+        assert!(!resolves_after_pass(id, window_end + 1), "{id}");
+    }
+    crate::account_state::assert_published_equals_fresh_load(harness.store(), "parents gone");
+}
