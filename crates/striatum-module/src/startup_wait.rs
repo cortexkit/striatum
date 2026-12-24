@@ -9,6 +9,7 @@
 use std::{
     collections::VecDeque,
     future::Future,
+    path::PathBuf,
     pin::Pin,
     sync::{Arc, Mutex},
     time::Duration,
@@ -19,7 +20,7 @@ use tokio::{io::AsyncRead, sync::mpsc, time::Instant};
 
 use crate::{
     background::read_next_frame,
-    managed_settings::{is_settings_frame, Session, WAITING},
+    managed_settings::{is_settings_frame, problem, Problem, Session, RETRY_AFTER_S, WAITING},
     registration_session::ClaimSession,
     route_transport::{
         clear_route_epoch, handle_control_request_with_readiness, send_pong, send_route_error_body,
@@ -37,17 +38,25 @@ const STARTUP_HOLD_TIME: Duration = Duration::from_secs(3);
 const STARTUP_HOLD_LIMIT: usize = 256;
 
 /// What requests are waiting for, as health checks and refusals name it.
-#[derive(Clone, Copy)]
 enum WaitingFor {
     State,
-    Settings,
+    /// The first settings for this file.
+    Settings(PathBuf),
 }
 
 impl WaitingFor {
-    fn health_detail(self) -> &'static str {
+    fn settings_problem(&self) -> Option<Problem> {
         match self {
-            Self::State => "loading routing's saved state",
-            Self::Settings => WAITING,
+            Self::State => None,
+            Self::Settings(path) => problem(path),
+        }
+    }
+
+    fn health_detail(&self) -> String {
+        match (self, self.settings_problem()) {
+            (_, Some(problem)) => problem.while_starting(),
+            (Self::State, None) => "loading routing's saved state".into(),
+            (Self::Settings(_), None) => WAITING.into(),
         }
     }
 }
@@ -145,7 +154,7 @@ impl<'c, 'r, R: AsyncRead + Unpin + Send + 'r> StartupWait<'c, 'r, R> {
         &mut self,
         session: &mut Session,
     ) -> Result<bool, ModuleError> {
-        self.waiting_for = WaitingFor::Settings;
+        self.waiting_for = WaitingFor::Settings(session.path().to_owned());
         for frame in std::mem::take(&mut self.early_settings) {
             self.answer(frame, Some(session)).await?;
         }
@@ -188,7 +197,7 @@ impl<'c, 'r, R: AsyncRead + Unpin + Send + 'r> StartupWait<'c, 'r, R> {
                 () = wait_for_hold_deadline(deadline) => {
                     let (_, frame) =
                         self.held.pop_front().expect("only a held request has a deadline");
-                    refuse_unready_request(self.writer, frame, self.waiting_for).await?;
+                    refuse_unready_request(self.writer, frame, &self.waiting_for).await?;
                 }
                 output = &mut work => return Ok(Event::Done(output)),
                 (reader, frame) = &mut self.next => {
@@ -240,13 +249,14 @@ impl<'c, 'r, R: AsyncRead + Unpin + Send + 'r> StartupWait<'c, 'r, R> {
                     &self.credentials,
                     self.quota_cache,
                     Some(self.waiting_for.health_detail()),
+                    None,
                 )
                 .await?;
                 self.drop_unbound_requests();
             }
             FrameType::Request if self.epochs.get(&header.channel) == Some(&header.epoch) => {
                 if self.held.len() == STARTUP_HOLD_LIMIT {
-                    refuse_unready_request(self.writer, frame, self.waiting_for).await?;
+                    refuse_unready_request(self.writer, frame, &self.waiting_for).await?;
                 } else {
                     self.held
                         .push_back((Instant::now() + STARTUP_HOLD_TIME, frame));
@@ -274,22 +284,29 @@ async fn wait_for_hold_deadline(deadline: Option<Instant>) {
 async fn refuse_unready_request(
     writer: &mpsc::Sender<Frame>,
     frame: Frame,
-    waiting_for: WaitingFor,
+    waiting_for: &WaitingFor,
 ) -> Result<(), ModuleError> {
+    let problem = waiting_for.settings_problem();
     let request = crate::routing_v1::parse_route_body(&frame.body).unwrap_or(Value::Null);
     let body = if request["method"] == crate::account_selection::ACCOUNT_FOR_OP {
-        let (cause, message, reason) = match waiting_for {
-            WaitingFor::State => (
-                "state_not_loaded",
-                "Routing is loading its saved state; retry shortly.",
-                "routing just started and is still loading its saved state",
+        let (cause, message, reason) = match (waiting_for, &problem) {
+            (_, Some(problem)) => (
+                "settings_not_usable",
+                problem.refusal(),
+                problem.while_starting(),
             ),
-            WaitingFor::Settings => (
+            (WaitingFor::State, None) => (
+                "state_not_loaded",
+                "Routing is loading its saved state; retry shortly.".into(),
+                "routing just started and is still loading its saved state".into(),
+            ),
+            (WaitingFor::Settings(_), None) => (
                 "settings_not_loaded",
-                "Routing is awaiting its first settings view; retry shortly.",
-                "routing just started and hasn't received its settings yet",
+                "Routing is awaiting its first settings view; retry shortly.".into(),
+                "routing just started and hasn't received its settings yet".into(),
             ),
         };
+        let retry_after_s = problem.as_ref().map_or(1, |_| RETRY_AFTER_S);
         let params = &request["params"];
         let exclusions: Vec<_> = params["candidates"]["accounts"]
             .as_array()
@@ -305,11 +322,21 @@ async fn refuse_unready_request(
         let code = "account_selection_unavailable";
         ErrorBody {
             code: code.into(),
-            message: message.into(),
+            message,
             detail: Some(serde_json::json!({
-                "code": code, "retry_after_s": 1, "retry_after_ms": 1000,
+                "code": code, "retry_after_s": retry_after_s,
+                "retry_after_ms": retry_after_s * 1000,
                 "cause": cause, "decision_id": params["decision_id"],
                 "exclusions": exclusions
+            })),
+        }
+    } else if let Some(problem) = &problem {
+        ErrorBody {
+            code: "routing_not_ready".into(),
+            message: problem.refusal(),
+            detail: Some(serde_json::json!({
+                "retryable": true, "retry_after_ms": RETRY_AFTER_S * 1000,
+                "cause": "settings_not_usable"
             })),
         }
     } else {

@@ -339,6 +339,7 @@ pub(super) async fn health_report_for_with_credentials(
         &Arc::new(Mutex::new(CatalogReachHealth::new(600_000))),
         broca_credentials,
         &Arc::new(Mutex::new(cache)),
+        None,
     )
     .await
     .unwrap();

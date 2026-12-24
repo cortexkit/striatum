@@ -232,7 +232,12 @@ its first settings and starts its background loops. A request on a bound route i
 held for up to three seconds from its arrival across all of these steps, then
 refused with a retry time: `account_selection_unavailable` for
 `route.account_for`, `routing_not_ready` for the others. `detail.cause` says
-`state_not_loaded` while the saved state loads. A goodbye during the load ends
+`state_not_loaded` while the saved state loads. If routing can't use the settings
+it was given, or the service withholds them, the detail of `health.check` and these
+refusals say why, `detail.cause` is `settings_not_usable`, and the retry time is five
+seconds. Routing starts by itself once usable settings arrive. While it serves,
+`health.check` names rejected newer settings in the same way until settings apply,
+and the last good ones stay in use. A goodbye during the load ends
 the process without waiting for it. (`crates/striatum-module/src/startup_wait.rs`)
 After adoption, each extra daemon
 connection presents a fresh claim before sending route traffic. Raw quota and

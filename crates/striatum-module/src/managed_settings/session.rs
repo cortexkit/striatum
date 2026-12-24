@@ -15,7 +15,7 @@ use subc_client_rs::{ConsumerOptions, SubcConsumer};
 use tokio::sync::{mpsc, oneshot, Notify};
 use tokio::task::JoinHandle;
 
-use super::{projects::Projects, Settings};
+use super::{projects::Projects, set_problem, Problem, Settings};
 use crate::{control_flags, send, ErrorBody, Frame, FrameType, ModuleError};
 
 pub(crate) const WAITING: &str = "waiting for the daemon's settings view";
@@ -190,6 +190,11 @@ impl Session {
         false
     }
 
+    /// The settings file this session keeps up to date.
+    pub(crate) fn path(&self) -> &Path {
+        &self.wire.settings.path
+    }
+
     pub(crate) async fn ready(&mut self) -> Result<(), ModuleError> {
         (&mut self.ready).await.map_err(|_| {
             ModuleError::Message("managed settings task ended before routing was ready".into())
@@ -362,6 +367,14 @@ impl Driver {
             Ok(reply) => reply,
             Err(error) => {
                 log_error(CONFIG_GET_OP, &error);
+                if let ConfigError::Refused(refusal) = error {
+                    set_problem(
+                        &self.wire.settings.path,
+                        Some(Problem::Withheld {
+                            reason: refusal.message,
+                        }),
+                    );
+                }
                 return;
             }
         };
@@ -415,6 +428,24 @@ impl Driver {
     }
 
     async fn apply(&mut self, view: ConfigView, live_refresh: bool) -> Result<(), Vec<String>> {
+        let applied = self.try_apply(view, live_refresh).await;
+        let path = &self.wire.settings.path;
+        set_problem(
+            path,
+            applied
+                .as_ref()
+                .err()
+                .map(|reasons| Problem::rejected(path, reasons)),
+        );
+        if applied.is_ok() {
+            // Requests start here. The old problem is forgotten by now, so none
+            // of them can still be told about it.
+            self.finish_wait(Ok(()));
+        }
+        applied
+    }
+
+    async fn try_apply(&mut self, view: ConfigView, live_refresh: bool) -> Result<(), Vec<String>> {
         let settings = Arc::clone(&self.wire.settings);
         let view = Arc::new(view);
         let delivered = Arc::clone(&view);
@@ -433,7 +464,6 @@ impl Driver {
             self.wire.wake.changed();
         }
         self.has_view = true;
-        self.finish_wait(Ok(()));
         Ok(())
     }
 

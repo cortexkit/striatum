@@ -936,3 +936,140 @@ async fn deliver(rig: &mut Rig, generation: u64, attempt: u64, effective: Value)
         .await;
     rig.request("config.applied").await
 }
+
+/// Announce a change and answer the request for it with an unstamped view, as
+/// the service does for a file that nobody has to approve.
+async fn serve_user_file(rig: &mut Rig, effective: &Value) {
+    let hint = json!({"op":"config.changed", "generation":0, "fields":[]});
+    rig.send(FrameType::Push, 0, hint).await;
+    let get = rig.request("config.get").await;
+    let view = json!({"op":"config.get", "active":{
+        "generation":0, "effective":effective, "sources":{}, "layers":[], "status":"unstamped"
+    }, "pending":null});
+    rig.send(FrameType::Response, get.header.corr, view).await;
+}
+
+async fn wait_for_health(rig: &mut Rig, what: &str, wanted: impl Fn(&Value) -> bool) -> Value {
+    timeout(DEADLINE, async {
+        loop {
+            let health = health(&mut rig.peer, rig.ver).await;
+            if wanted(&health) {
+                return health;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("health never showed {what}"))
+}
+
+#[tokio::test]
+async fn settings_that_routing_cannot_use_are_named_everywhere_until_they_are_corrected() {
+    const REASON: &str = "overqualification.mode cost_scaled uses a fixed curve";
+    let detail = |health: &Value| health["detail"].as_str().unwrap_or("").to_owned();
+    // The settings schema allows both fields, so the service hands this out.
+    let bad = json!({"overqualification":{"mode":"cost_scaled","threshold":10}});
+    let good = json!({"retention":{"model_route_decisions_days":37}});
+    let mut rig = Rig::start(true, &bad.to_string()).await;
+    let declare = rig.declare().await;
+    rig.send(
+        FrameType::Response,
+        declare.header.corr,
+        vector!("config_declare_reply"),
+    )
+    .await;
+
+    // The service can also withhold the settings, and then its reason counts.
+    let get = rig.request("config.get").await;
+    rig.send(
+        FrameType::Error,
+        get.header.corr,
+        vector!("config_get_error_gated"),
+    )
+    .await;
+    let health = wait_for_health(&mut rig, "the service's reason", |health| {
+        detail(health).contains("No approved configuration is available")
+    })
+    .await;
+    assert!(
+        detail(&health).contains("waiting for the daemon's settings view"),
+        "{health}"
+    );
+
+    serve_user_file(&mut rig, &bad).await;
+    let health = wait_for_health(&mut rig, "the rejected setting", |health| {
+        detail(health).contains(REASON)
+    })
+    .await;
+    assert_eq!(health["status"], "degraded", "{health}");
+    assert_eq!(health["metrics"]["serving"], false, "{health}");
+    assert!(
+        !detail(&health).contains("waiting for the daemon's settings view"),
+        "{health}"
+    );
+    rig.bind().await;
+    let mut requests = 90..;
+    for (method, code) in [
+        ("route.explain", "routing_not_ready"),
+        ("route.settings_page", "routing_not_ready"),
+        ("route.account_for", "account_selection_unavailable"),
+    ] {
+        let corr = requests.next().unwrap();
+        rig.send_on(
+            FrameType::Request,
+            CHANNEL,
+            EPOCH,
+            corr,
+            json!({"method":method, "params":{}}),
+        )
+        .await;
+        let refused = rig.receive(DEADLINE, "no refusal").await;
+        assert_eq!(
+            (refused.header.ty, refused.header.corr),
+            (FrameType::Error, corr)
+        );
+        let refused = body(&refused);
+        assert_eq!(refused["code"], code, "{refused}");
+        assert_eq!(refused["detail"]["cause"], "settings_not_usable");
+        assert_eq!(refused["detail"]["retry_after_ms"], 5000);
+        let message = refused["message"].as_str().unwrap();
+        assert!(
+            message.contains(REASON) && message.contains("striatum.jsonc"),
+            "{message}"
+        );
+        assert!(
+            !message.contains("retry shortly") && !message.contains("second"),
+            "{message}"
+        );
+    }
+
+    serve_user_file(&mut rig, &good).await;
+    assert_serves_approved_view(&mut rig).await;
+    let settled = wait_for_health(&mut rig, "routing at work", |health| {
+        health["metrics"]["serving"] == true
+    })
+    .await;
+    assert!(!detail(&settled).contains("settings"), "{settled}");
+
+    // A bad edit while routing works: the last good settings stay in use.
+    serve_user_file(&mut rig, &bad).await;
+    let health = wait_for_health(&mut rig, "the rejected edit", |health| {
+        detail(health).contains(REASON)
+    })
+    .await;
+    assert_eq!(health["metrics"]["serving"], true, "{health}");
+    assert!(
+        detail(&health).contains("keeps the last good ones"),
+        "{health}"
+    );
+    assert_serves_approved_view(&mut rig).await;
+
+    // Taking the edit back delivers the settings that are already in use.
+    serve_user_file(&mut rig, &good).await;
+    let health = wait_for_health(&mut rig, "the end of the problem", |health| {
+        !detail(health).contains(REASON)
+    })
+    .await;
+    assert_eq!(detail(&health), detail(&settled));
+    rig.finish().await;
+}

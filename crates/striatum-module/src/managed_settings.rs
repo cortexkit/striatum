@@ -1,5 +1,6 @@
 //! Routing's settings hooks and the channel-0 session that drives them.
 
+mod problem;
 mod projects;
 mod session;
 #[cfg(test)]
@@ -7,6 +8,7 @@ mod session;
 pub(crate) mod test_daemon;
 #[cfg(test)]
 mod tests;
+pub(super) use problem::{problem, set_problem, Problem, RETRY_AFTER_S};
 pub(super) use projects::{cached_project_view, project_view, RequestViews};
 pub(super) use session::{is_settings_frame, Session, PROJECTS_CAPABILITY, WAITING};
 
