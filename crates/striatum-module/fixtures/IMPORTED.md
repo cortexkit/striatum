@@ -497,6 +497,18 @@ import (manifest SHA-256
 | --- | --- |
 | `thalamus-antigravity-surfaces-v2/routing-hello-runner.json` | `0a0d2575adbb71324ff56c3d0ef644477eb753ae1468799073d59fce241b85f0` |
 
+## Thalamus HELLO with equal harnesses
+
+`thalamus-routing-runner-serves-v3/all-harnesses.json` copies the shipping HELLO
+runner entry byte for byte, in which all four harnesses declare the same
+capabilities. Thalamus supplied it on 24 December 2026; its `SHA256SUMS` was
+verified before import (manifest SHA-256
+`7f1e369061dad01f827f725ac8886d6375dc00cd1204bd15418611a5b28ebae9`).
+
+| Imported path | SHA-256 |
+| --- | --- |
+| `thalamus-routing-runner-serves-v3/all-harnesses.json` | `01801d9f365a0ee029dfc0c69df00fadf7ed3debdfd3f9aa9be06231406adef3` |
+
 ## Thalamus Antigravity weekly pool walls
 
 `thalamus-antigravity-pool-walls-v1/` copies the two supplied Thalamus
