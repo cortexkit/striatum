@@ -207,3 +207,134 @@ async fn zero_weekly_reserve_does_not_admit_a_fully_used_window() {
     let runner = harness.bind(reserved(RUNNER), None).await;
     assert_account_refused(account_for(&runner, PROVIDER, "exhausted", None).await);
 }
+
+/// One sign-in with these uses, read at `NOW`. Its five-hour window resets a
+/// minute later and its weekly one after a day.
+fn publish_uses(harness: &Harness, five_hour: f64, weekly: f64, weekly_reset: u64) {
+    let entry = json!({
+        "provider":"test-source", "apiProvider":PROVIDER,
+        "account":"oauth-account", "source":"vault", "fetchedAt":rfc3339(NOW as i64),
+        "usage":{
+            "primary":{"usedPercent":five_hour, "windowMinutes":300,
+                "resetsAt":rfc3339((NOW + 60_000) as i64)},
+            "secondary":{"usedPercent":weekly, "windowMinutes":10080,
+                "resetsAt":rfc3339(weekly_reset as i64)}
+        }
+    });
+    harness.set_quota_cache_for_test(crate::QuotaCache {
+        windows: vec![serde_json::from_value(entry.clone()).unwrap()],
+        refreshed_at_ms: NOW,
+        available: true,
+        ..Default::default()
+    });
+    crate::account_quota::apply_provider_reply(
+        &mut crate::ACCOUNT_QUOTA.get().unwrap().lock().unwrap(),
+        "test-source",
+        &serde_json::to_vec(&json!({"result":[entry], "completeProviders":["test-source"]}))
+            .unwrap(),
+        NOW as i64,
+    )
+    .unwrap();
+}
+
+fn pools_built_at(at: u64) -> impl Drop {
+    let state = crate::ACCOUNT_QUOTA.get().unwrap().lock().unwrap().clone();
+    crate::subscription_economics::test_pools_with_recent_pace(
+        &state,
+        Default::default(),
+        at as i64,
+    )
+}
+
+async fn select_any(caller: &Route) -> (FrameType, Value) {
+    caller
+        .call(
+            "route.select",
+            &json!({"consumer":"mason", "requirements":{"iq":0}, "hold_wait_max_s":0}),
+        )
+        .await
+}
+
+const AFTER_RESET: u64 = NOW + 61_000;
+
+#[tokio::test]
+async fn the_only_sign_in_serves_right_after_its_window_resets() {
+    // The five-hour window resets a minute after the reading, or the weekly one.
+    for weekly_reset in [RESET, NOW + 60_000] {
+        for built_at in [NOW, NOW + 60_500] {
+            let clock = crate::InjectedClock::set(NOW);
+            let harness = weekly_quota_fixture(PROVIDER);
+            harness.edit_config(|config| config["providers"][PROVIDER]["pin_only"] = json!(false));
+            publish_uses(&harness, 10.0, 20.0, weekly_reset);
+            drop(clock);
+            let _clock = crate::InjectedClock::set(AFTER_RESET);
+            // The first pool still holds the window that ended a second ago.
+            let _pools = pools_built_at(built_at);
+            let caller = harness.bind(reserved(OWNER), None).await;
+            for reply in [select_any(&caller).await, select(&caller, PROVIDER).await] {
+                assert_eq!(
+                    reply.0,
+                    FrameType::Response,
+                    "{weekly_reset} {built_at}: {}",
+                    reply.1
+                );
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_kept_free_share_still_holds_after_the_five_hour_reset() {
+    let clock = crate::InjectedClock::set(NOW);
+    let harness = weekly_quota_fixture(PROVIDER);
+    harness.edit_config(|config| {
+        config["providers"][PROVIDER]["pin_only"] = json!(false);
+        config["providers"][PROVIDER]["keep_free_percent"] = json!(30);
+    });
+    publish_uses(&harness, 10.0, 80.0, RESET);
+    drop(clock);
+    let _clock = crate::InjectedClock::set(AFTER_RESET);
+    let _pools = pools_built_at(NOW);
+    let caller = harness.bind(reserved(OWNER), None).await;
+    let reply = select_any(&caller).await;
+    assert_eq!(reply.0, FrameType::Error, "{}", reply.1);
+    assert_eq!(
+        reply.1["detail"]["rejected"][0]["reason"], "subscription_reserve",
+        "{}",
+        reply.1
+    );
+}
+
+/// The caller was told to come back at the reset. The reading that shows the
+/// free window arrives a little later.
+#[tokio::test]
+async fn a_used_up_window_past_its_reset_names_when_to_look_again() {
+    let clock = crate::InjectedClock::set(NOW);
+    let harness = weekly_quota_fixture(PROVIDER);
+    harness.edit_config(|config| config["providers"][PROVIDER]["pin_only"] = json!(false));
+    publish_uses(&harness, 100.0, 20.0, RESET);
+    let caller = harness.bind(reserved(OWNER), None).await;
+    let runner = harness.bind(reserved(RUNNER), None).await;
+    for reply in [select_any(&caller).await, select(&caller, PROVIDER).await] {
+        assert_eq!(reply.1["detail"]["reset_at_ms"], NOW + 60_000, "{reply:?}");
+    }
+    drop(clock);
+    let _clock = crate::InjectedClock::set(AFTER_RESET);
+    for built_at in [NOW, NOW + 60_500] {
+        let _pools = pools_built_at(built_at);
+        for reply in [select_any(&caller).await, select(&caller, PROVIDER).await] {
+            assert_eq!(reply.0, FrameType::Error, "{reply:?}");
+            assert_eq!(
+                reply.1["detail"]["reset_at_ms"],
+                AFTER_RESET + 60_000,
+                "{built_at}: {reply:?}"
+            );
+        }
+    }
+    let refused = account_for(&runner, PROVIDER, "early", None).await;
+    assert_eq!(
+        refused.1["detail"]["reset_at_ms"],
+        AFTER_RESET + 60_000,
+        "{refused:?}"
+    );
+}

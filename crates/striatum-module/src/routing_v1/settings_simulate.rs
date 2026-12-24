@@ -279,8 +279,8 @@ pub(super) async fn simulate(
     Ok(reply)
 }
 
-/// Before the vault's first list of sign-ins, routing would answer that nothing
-/// can run the job.
+/// Before the vault's first list of sign-ins and the first answers of the
+/// runners, routing would answer that nothing can run the job.
 fn check_listing(deps: &Deps<'_>) -> Result<(), Refusal> {
     if deps
         .broca_credentials
@@ -289,7 +289,7 @@ fn check_listing(deps: &Deps<'_>) -> Result<(), Refusal> {
         .listing_version()
         .is_some()
     {
-        return Ok(());
+        return select::readiness::not_ready(deps).map_or(Ok(()), Err);
     }
     let mut refusal = provider_refusal(
         "routing_not_ready",

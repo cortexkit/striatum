@@ -13,6 +13,7 @@ use serde_json::{json, Value};
 #[cfg(test)]
 mod charge_basis_tests;
 pub(crate) mod multiplier;
+mod passed_reset;
 #[cfg(test)]
 mod plan_names_tests;
 #[cfg(test)]
@@ -1060,39 +1061,11 @@ fn overlay_pools_with_values(
     for (provider, pool) in pools.iter_mut() {
         pool.keep_free_percent = pricing.keep_free_percent(provider);
         let elapsed = (now - pool.now_ms).max(0) as f64 / 3_600_000.0;
-        for plan in &mut pool.plans {
+        for plan in 0..pool.plans.len() {
             if elapsed > 0.25 {
-                plan.accounts.clear();
+                pool.plans[plan].accounts.clear();
             } else {
-                for account in &mut plan.accounts {
-                    let age = |window: &mut QuotaConstraint| {
-                        // A durationless window has utilization pressure only.
-                        // Keep it until the next observation rather than inventing decay.
-                        if window.window_minutes == 0 {
-                            return false;
-                        }
-                        window.remaining_fraction -=
-                            (elapsed * 60.0) / window.window_minutes as f64;
-                        window.remaining_fraction <= f64::EPSILON
-                    };
-                    for window in &mut account.short_windows {
-                        // Crossing a reset does not replenish the last known usage.
-                        account.short_walled |= age(window);
-                    }
-                    for (_, scoped) in &mut account.scoped_windows {
-                        if scoped.as_mut().is_some_and(age) {
-                            *scoped = None;
-                        }
-                    }
-                    if account.hours_to_reset <= elapsed {
-                        account.short_walled = true;
-                    }
-                    if account.hours_to_reset > 0.0 {
-                        account.weekly_remaining_fraction *=
-                            (account.hours_to_reset - elapsed).max(0.0) / account.hours_to_reset;
-                        account.hours_to_reset = (account.hours_to_reset - elapsed).max(0.0);
-                    }
-                }
+                passed_reset::age_plan(pool, plan, elapsed, now);
             }
         }
         pool.now_ms = now;
@@ -2222,10 +2195,17 @@ mod tests {
             );
             if !scoped {
                 assert!(before.dollars() > 20.0 && later.dollars() < 20.0);
-                assert!(
-                    price(12).is_none(),
-                    "an old reading cannot replenish the window"
-                );
+                // The window's use after its reset isn't known. It counts
+                // neither as empty nor as full until a new reading, just like
+                // in a pool that is built after the reset.
+                let after = price(12).unwrap();
+                let rebuilt = build(&quota, &Value::Null, &Value::Null, NOW + 12 * 60_000).pools
+                    ["anthropic"]
+                    .price(1.0, None, 0.0, false)
+                    .unwrap();
+                assert_eq!(after.short_window_pressure, None);
+                assert_eq!(after.available_points, rebuilt.available_points);
+                assert!((after.dollars() - rebuilt.dollars()).abs() < 1e-9);
             }
         }
     }

@@ -55,3 +55,22 @@ pub(super) fn resolve(
     request.service_tier = Some(tier);
     Ok(Some(tier))
 }
+
+/// The catalog lists some models a second time, as the same model at a faster
+/// service level. [`resolve`] turns a pin on such an entry into the model and its
+/// level. This does so for a pin that is tried only after another one failed, and
+/// leaves the level out, because the first pin was admitted with the request's.
+pub(super) fn resolve_fallback(
+    request: &SelectRequest,
+    pin: &mut Option<String>,
+    facts: &[ModelFact],
+    catalog_targets: &BTreeMap<String, String>,
+) -> Result<(), Refusal> {
+    if pin.is_none() {
+        return Ok(());
+    }
+    let mut unpinned = request.clone();
+    unpinned.pin = None;
+    unpinned.service_tier = None;
+    resolve(&mut unpinned, pin, facts, catalog_targets).map(|_| ())
+}

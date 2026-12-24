@@ -103,11 +103,16 @@ pub(super) fn for_selection(
     let profile = lookup(&request.consumer, iq, std::slice::from_ref(&model))
         .profiles
         .remove(&striatum_core::fact_route_key(&model));
+    // A caller with a cap needs a price to keep it, and refuses to send without
+    // one. For a plan without a measured value or prices of its own, that is the
+    // price the catalog states, which the cap itself was checked with.
+    let capped = request.requirements.max_cost_usd.is_some();
     let mut metered = model.clone();
     let mut has_metered_plane = false;
     let mut billing = PriceBilling {
         priced_per_token_only: priced_per_token,
         subscription_pricing: selected.score.objective.subscription_pricing.as_ref(),
+        list_rates_for_unmeasured_plan: capped,
         ..Default::default()
     };
     if let Some(classes) = classes {
@@ -119,9 +124,15 @@ pub(super) fn for_selection(
             .first()
             .and_then(|row| row.auth_method.as_deref())
         {
-            classes
-                .credentials
-                .price_for_method(&mut model, method, config.pricing());
+            if capped && chosen.subscription {
+                classes
+                    .credentials
+                    .list_price_for_method(&mut model, method);
+            } else {
+                classes
+                    .credentials
+                    .price_for_method(&mut model, method, config.pricing());
+            }
         }
         let paid = classes.class(&model, true);
         billing.covering_metered = !paid.rows.is_empty();

@@ -1,6 +1,71 @@
 use super::*;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+/// One rate that can't be read leaves the page's other rates and the other
+/// logins' pages alone.
+#[tokio::test]
+async fn an_unreadable_rate_is_unknown_and_the_refresh_goes_on() {
+    let facts = [
+        crate::tests::fact("anthropic", "example"),
+        crate::tests::fact("openai", "example"),
+    ];
+    let credentials = Arc::new(Mutex::new(
+        crate::broca_credentials::BrocaCredentials::api_test_credentials(&facts),
+    ));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let stream = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
+    let (mut peer, _) = listener.accept().await.unwrap();
+    let peer_task = tokio::spawn(async move {
+        while let Some(frame) = read_frame(&mut peer).await.unwrap() {
+            if frame.header.ty == FrameType::Goodbye {
+                break;
+            }
+            let request: Value = serde_json::from_slice(&frame.body).unwrap();
+            let provider = request["arguments"]["provider_id"].as_str().unwrap();
+            let priced = json!({"state":"priced","currency":"USD","units":10,"exponent":0});
+            // The amount is missing from one rate of the first page.
+            let output = if provider == "anthropic" {
+                json!({"state":"priced","currency":"USD","exponent":0})
+            } else {
+                priced.clone()
+            };
+            let mut body = json!({
+                "plane":{"provider_id":provider,"auth_method":"apikey","kind":"metered"},
+                "models":{}
+            });
+            body["models"][format!("{provider}/example")] =
+                json!({"rate.input":priced, "rate.output":output});
+            let reply = Frame::build(
+                FrameType::Response, Flags::new(false, Priority::Interactive, false),
+                frame.header.channel, frame.header.epoch, frame.header.corr,
+                serde_json::to_vec(&body).unwrap(),
+            ).unwrap();
+            write_frame(&mut peer, &reply).await.unwrap();
+        }
+    });
+    let mut client = FusiformCatalogConsumer {
+        stream, credentials: Some(credentials.clone()), route_channel: 1, route_epoch: 1, next_corr: 1, background: false,
+    };
+    let mut snapshot = decode_catalog_get(&get_reply("catalog.get — one model, current")).unwrap();
+    Arc::make_mut(&mut snapshot).cursor.catalog_version = 41;
+    client.refresh_planes(Some(&snapshot)).await.unwrap();
+    drop(client);
+    peer_task.await.unwrap();
+    let credentials = credentials.lock().unwrap();
+    assert!(credentials.billing_catalog.is_loaded());
+    for (provider, output) in [("anthropic", None), ("openai", Some(10.0))] {
+        let plane = credentials.billing_catalog.for_route(
+            &format!("{provider}/example"),
+            &crate::broca_credentials::ServingMethod {
+                auth_method: Some("apikey".into()), reason: "test".into(),
+            },
+            false,
+        );
+        assert_eq!(plane.rate("rate.input"), Some(10.0), "{provider}");
+        assert_eq!(plane.rate("rate.output"), output, "{provider}");
+    }
+}
+
 #[tokio::test]
 async fn refused_plane_retries_at_unchanged_version_but_no_coverage_stays_cached() {
     let rig = Rig::new("plane-retry");

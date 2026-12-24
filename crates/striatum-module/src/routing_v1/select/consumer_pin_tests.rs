@@ -226,3 +226,60 @@ async fn canonical_athena_chair_pin_reaches_panel_and_picker_policy_view() {
     assert_eq!(pin.variant.as_deref(), Some("medium"));
     assert!(config.slot_pin("synthesizer").is_none());
 }
+
+/// A caller's own pin that can't be served and may fall back leaves the request
+/// as if it had none, and the settings pin decides such a request.
+#[tokio::test]
+async fn a_callers_failed_pin_falls_back_to_the_settings_pin() {
+    let (harness, route) = configured(CHAIR).await;
+    harness.edit_config(|config| {
+        config["models"][OPUS]
+            .as_object_mut()
+            .unwrap()
+            .remove("pin_only_for");
+    });
+    for pin_only in [false, true] {
+        harness.edit_config(|config| config["models"][OPUS]["pin_only"] = json!(pin_only));
+        for (pin, reason) in [
+            (json!({"pin":"anthropic/claude-gone-1"}), "unknown_model"),
+            (json!({"pin_slot":"unknown"}), "unknown_slot"),
+        ] {
+            let mut params = request(CHAIR);
+            params
+                .as_object_mut()
+                .unwrap()
+                .extend(pin.as_object().unwrap().clone());
+            params["pin_fallback"] = json!("route");
+            let answer = answered(&route, &params).await;
+            assert_eq!(
+                answer["route"],
+                json!({"provider":"anthropic","model":"claude-opus-5-5","variant":"medium"}),
+                "{pin_only}: {answer}"
+            );
+            assert_eq!(answer["pin_outcome"], "fell_back", "{answer}");
+            assert_eq!(answer["detail"]["pin_reason"], reason, "{answer}");
+            assert!(
+                answer["explanation"]
+                    .as_str()
+                    .unwrap()
+                    .contains("consumer's operator pin"),
+                "{answer}"
+            );
+        }
+    }
+    // A settings pin that can't be served refuses, as it does without a
+    // caller's pin. No other model takes its place.
+    harness.edit_config(|config| {
+        config["consumers"][CHAIR]["pin"]["model"] = json!("anthropic/claude-also-gone");
+    });
+    let mut params = request(CHAIR);
+    params["pin"] = json!("anthropic/claude-gone-1");
+    params["pin_fallback"] = json!("route");
+    let reply = route.call("route.select", &params).await;
+    assert_eq!(reply.0, FrameType::Error, "{reply:?}");
+    assert_eq!(reply.1["code"], "pin_unavailable", "{reply:?}");
+    assert_eq!(
+        reply.1["detail"]["pin"], "anthropic/claude-also-gone:medium",
+        "{reply:?}"
+    );
+}

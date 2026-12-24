@@ -9,17 +9,24 @@ use serde_json::{Number, Value};
 use super::wire;
 use crate::fusiform_catalog::{CatalogSnapshot, RateQuantityKind};
 
+/// How many results a search is compared with. A search request doesn't say how
+/// many it will ask for, and the searching module asks for this many by default.
+/// Comparing one result would make a price per result look eight times cheaper
+/// than it is against a price per request.
+const SEARCH_RESULTS: f64 = 8.0;
+
 pub(super) struct Estimate {
     pub cost: f64,
     pub price: Option<UnitPrice>,
     pub basis: &'static str,
     pub minimum: Option<f64>,
-    quantity_known: bool,
+    /// `cost` covers a whole job, not one unit of it.
+    is_job_cost: bool,
 }
 
 impl Estimate {
     pub fn detail(&self) -> Value {
-        if self.quantity_known {
+        if self.is_job_cost {
             serde_json::json!({"basis": self.basis, "estimated_task_usd": self.cost})
         } else {
             serde_json::json!({"basis": self.basis, "unit_rate": self.cost})
@@ -40,14 +47,13 @@ pub(super) fn estimate(
         let mut unit_rates = BTreeMap::new();
         let mut cost = 0.0;
         for (key, rate) in rates {
-            if !matches!(
-                key.as_str(),
-                "rate.request.per_request" | "rate.output.per_result"
-            ) {
-                return None;
-            }
+            let units = match key.as_str() {
+                "rate.request.per_request" => 1.0,
+                "rate.output.per_result" => SEARCH_RESULTS,
+                _ => return None,
+            };
             let amount = rate.unit_price?;
-            cost += amount;
+            cost += units * amount;
             unit_rates.insert(key.strip_prefix("rate.")?.to_owned(), amount);
         }
         if unit_rates.is_empty() || !cost.is_finite() {
@@ -58,7 +64,7 @@ pub(super) fn estimate(
             price: unit_price(unit_rates, None),
             basis: "metered",
             minimum: None,
-            quantity_known: false,
+            is_job_cost: true,
         });
     }
     if matches!(
@@ -80,7 +86,7 @@ pub(super) fn estimate(
                     None,
                 ),
                 basis: "metered",
-                quantity_known: false,
+                is_job_cost: false,
                 minimum: catalog
                     .media_rates(&route)?
                     .get("rate.input_audio.per_second")?
@@ -105,7 +111,7 @@ pub(super) fn estimate(
             cost,
             price,
             basis: "metered",
-            quantity_known: true,
+            is_job_cost: true,
             minimum: None,
         });
     }
@@ -163,7 +169,7 @@ pub(super) fn estimate(
         } else {
             "bytes_as_characters_ceiling"
         },
-        quantity_known: quantity.is_some(),
+        is_job_cost: quantity.is_some(),
         minimum: if quantity.is_none() {
             rates
                 .get("rate.input.per_character")

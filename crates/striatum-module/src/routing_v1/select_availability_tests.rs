@@ -141,28 +141,34 @@ async fn unknown_account_reset_keeps_each_pin_untimed() {
 #[tokio::test]
 async fn every_ladder_entry_fenced_reports_the_earliest_reset() {
     let _clock = crate::InjectedClock::set(NOW);
-    let (harness, route) = configured().await;
-    harness.edit_config(|config| {
-        config["consumers"][fixture::SUMMARY]["mode"] = json!("ladder");
-        config["consumers"][fixture::SUMMARY]["ladder"] =
-            json!([MODEL, "example-subscription/model-d"]);
-    });
-    fence(&harness, "model-c", RESET + 300_000);
-    fence(&harness, "model-d", RESET);
-    let reply = route
-        .call(
-            "route.select",
-            &json!({"consumer":fixture::SUMMARY,"requirements":{"iq":50},"hold_wait_max_s":0}),
-        )
-        .await;
-    assert_eq!(reply.0, FrameType::Error, "{reply:?}");
-    let refusal: Refusal = serde_json::from_value(reply.1).unwrap();
-    assert_eq!(refusal.code.as_str(), "no_route");
-    assert_eq!(
-        Value::Object(refusal.detail.clone()),
-        json!({"reason":"accounts_blocked","reset_at_ms":RESET})
-    );
-    assert_eq!(refusal.wait_until_ms(), Some(RESET));
+    // An entry can also name the effort its model runs at.
+    for effort in ["", ":high"] {
+        let (harness, route) = configured().await;
+        harness.edit_config(|config| {
+            config["consumers"][fixture::SUMMARY]["mode"] = json!("ladder");
+            config["consumers"][fixture::SUMMARY]["ladder"] = json!([
+                format!("{MODEL}{effort}"),
+                format!("example-subscription/model-d{effort}")
+            ]);
+        });
+        fence(&harness, "model-c", RESET + 300_000);
+        fence(&harness, "model-d", RESET);
+        let reply = route
+            .call(
+                "route.select",
+                &json!({"consumer":fixture::SUMMARY,"requirements":{"iq":50},"hold_wait_max_s":0}),
+            )
+            .await;
+        assert_eq!(reply.0, FrameType::Error, "{reply:?}");
+        let refusal: Refusal = serde_json::from_value(reply.1).unwrap();
+        assert_eq!(refusal.code.as_str(), "no_route");
+        assert_eq!(
+            Value::Object(refusal.detail.clone()),
+            json!({"reason":"accounts_blocked","reset_at_ms":RESET}),
+            "{effort}"
+        );
+        assert_eq!(refusal.wait_until_ms(), Some(RESET));
+    }
 }
 
 #[tokio::test]

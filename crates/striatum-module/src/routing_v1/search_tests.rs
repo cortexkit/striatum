@@ -140,6 +140,33 @@ async fn allowance_wins_only_after_the_quality_level_and_keeps_catalog_price() {
     assert_eq!(selected(&route, &params).await["engine"]["model"], "paid");
 }
 
+/// A search returns several results, and each is paid for.
+#[tokio::test]
+async fn a_price_per_result_is_compared_for_a_whole_search() {
+    let h = setup(400);
+    let route = h.bind(reserved("plexus"), None).await;
+    let mut params = request();
+    params["allowance_left"] = json!([]);
+    // One request costs ten thousandths of a dollar, one result this many.
+    for (per_result, cheaper) in [(1, "paid"), (2, "allowance"), (9, "allowance")] {
+        let mut catalog = catalog(400);
+        catalog["models"]["search-fixture/paid"]["rate.output.per_result"]["units"] =
+            json!(per_result);
+        install(&h, &catalog);
+        for iq in [json!({"iq":75}), json!({})] {
+            params["requirements"] = iq;
+            let answer = selected(&route, &params).await;
+            assert_eq!(answer["engine"]["model"], cheaper, "{per_result}: {answer}");
+            let rates = if cheaper == "paid" {
+                json!({"output.per_result":{"rate":0.001}})
+            } else {
+                json!({"request.per_request":{"rate":0.01}})
+            };
+            assert_eq!(answer["price"], json!({"basis":"metered","rates":rates}));
+        }
+    }
+}
+
 #[tokio::test]
 async fn unpriced_is_unknown_not_free_and_allowance_does_not_invent_a_quote() {
     let h = setup(400);

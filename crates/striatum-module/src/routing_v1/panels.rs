@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use striatum_core::{fact_route_key, fact_route_keys, make_capacity_key, panel as scoring};
 
+use super::select::readiness::{not_ready, not_ready_instead};
 use super::{operator_config, store_refusal, Caller, Deps};
 use crate::config_overrides::RouteCost;
 
@@ -75,7 +76,10 @@ pub(super) async fn select_panel(
             inputs: &inputs,
             profile_lookup: &super::select::live_profile_lookup,
         };
-        let evaluated = evaluate_panel(&request, policy, caller, deps, &dry).await?;
+        let evaluated = evaluate_panel(&request, policy, caller, deps, &dry)
+            .await
+            .map_err(|refusal| not_ready_instead(&refusal, deps).unwrap_or(refusal))?;
+        refuse_empty_before_ready(evaluated.seats.is_empty(), deps)?;
         let seats = evaluated
             .seats
             .into_iter()
@@ -93,7 +97,10 @@ pub(super) async fn select_panel(
         answer.shortfall = evaluated.shortfall;
         return serde_json::to_value(answer).map_err(store_refusal);
     }
-    let (_, seats, shortfall, _) = seat_panel(&request, policy, caller, deps, None).await?;
+    let (_, seats, shortfall, _) = seat_panel(&request, policy, caller, deps, None)
+        .await
+        .map_err(|refusal| not_ready_instead(&refusal, deps).unwrap_or(refusal))?;
+    refuse_empty_before_ready(seats.is_empty(), deps)?;
     // A live pass admits every seat through `route.select`, so each is `Live`.
     let seats = seats
         .into_iter()
@@ -127,6 +134,15 @@ pub(super) async fn select_panel(
         )
         .map_err(store_refusal)?;
     serde_json::to_value(state.answer).map_err(store_refusal)
+}
+
+/// A panel without seats says that no model can sit in it. That isn't known yet
+/// while routing misses the logins or the runners.
+fn refuse_empty_before_ready(empty: bool, deps: &Deps<'_>) -> Result<(), Refusal> {
+    if empty {
+        return not_ready(deps).map_or(Ok(()), Err);
+    }
+    Ok(())
 }
 
 fn answer_policy(request: &SelectPanelRequest, policy: scoring::ClassPanelPolicy) -> PanelPolicy {

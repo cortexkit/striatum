@@ -637,3 +637,52 @@ async fn the_page_tells_a_new_customer_what_selection_does() {
         }
     }
 }
+
+/// Broca sends a dollar cap with every one-shot call, and refuses to send
+/// without a price. No plan here has a measured value, so the price is the one
+/// that the catalog states for the model. The cap changes no pick, and never
+/// moves the call from the plan to a paid key.
+#[tokio::test]
+async fn a_dollar_cap_changes_no_pick_and_states_the_catalogs_price() {
+    let _clock = crate::InjectedClock::set(NOW);
+    let catalog = catalog();
+    for customer in &CUSTOMERS {
+        let harness = computer(customer);
+        let caller = harness.bind(reserved(RUNNER), None).await;
+        let mut request = json!({"consumer": "broca.complete", "runners": [RUNNER], "requirements":
+            {"iq": 60, "eq": 20, "max_output_tokens": 500, "input_tokens": 535}});
+        let (frame, free) = caller.call("route.select", &request).await;
+        request["requirements"]["max_cost_usd"] = json!(0.5);
+        let (capped_frame, capped) = caller.call("route.select", &request).await;
+        assert_eq!(frame, capped_frame, "{}: {capped}", customer.name);
+        if frame == FrameType::Error {
+            assert_eq!(refusal(&free), refusal(&capped), "{}", customer.name);
+            continue;
+        }
+        let picked = &capped["result"]["route"];
+        assert_eq!(&free["result"]["route"], picked, "{}", customer.name);
+        let model = format!(
+            "{}/{}",
+            picked["provider"].as_str().unwrap(),
+            picked["model"].as_str().unwrap()
+        );
+        let stated = |key: &str| {
+            let rate = &catalog["models"][&model][key];
+            if rate["state"] == "stated_zero" {
+                return 0.0;
+            }
+            rate["units"].as_f64().unwrap() / 10_f64.powi(rate["exponent"].as_i64().unwrap() as i32)
+        };
+        let price = &capped["result"]["price"];
+        assert_eq!(price["basis"], "metered", "{}: {capped}", customer.name);
+        assert!(price.get("multiplier").is_none(), "{price}");
+        for (role, key) in [("input", "rate.input"), ("output", "rate.output")] {
+            assert_eq!(
+                price["rates_per_mtok"][role].as_f64(),
+                Some(stated(key)),
+                "{}, {model}: {price}",
+                customer.name
+            );
+        }
+    }
+}

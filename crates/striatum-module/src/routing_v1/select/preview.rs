@@ -130,6 +130,7 @@ impl Prepared {
                             .routes
                             .earliest_recovery(recoveries, &selection.demand)
                             .unzip();
+                        selection.name_stored_route(&mut error, explicit_variant);
                     }
                 }
                 Err(error)

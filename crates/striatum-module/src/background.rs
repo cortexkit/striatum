@@ -172,6 +172,7 @@ pub(super) async fn start(
     .map_err(|error| ModuleError::Message(format!("restore routing startup state: {error}")))?
     .map_err(|error| ModuleError::Message(format!("restore Fusiform catalog cursor: {error}")))?;
     credentials.connection_file_path = Some(config.connection_file_path.clone());
+    credentials.awaiting_runners = true;
     let broca_credentials = Arc::new(Mutex::new(credentials));
     let account_state = Arc::new(Mutex::new(restored));
     // Old audit, usage and account-selection rows are deleted in small batches
