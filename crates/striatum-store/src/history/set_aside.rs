@@ -187,15 +187,18 @@ fn drop_older_copies(archive: &Path) {
     }
 }
 
-fn open_to_judge(archive: &Path) -> rusqlite::Result<Connection> {
-    let conn = if beside(archive, "-journal").exists() {
-        // The process died while SQLite was still creating the file. Opening
-        // it for writing lets SQLite undo the unfinished part.
-        Connection::open_with_flags(archive, OpenFlags::SQLITE_OPEN_READ_WRITE)?
-    } else if beside(archive, "-wal").exists() {
-        Connection::open_with_flags(archive, OpenFlags::SQLITE_OPEN_READ_ONLY)?
+/// Open the store's file or its archive without changing what it holds.
+pub(super) fn open_to_judge(file: &Path) -> rusqlite::Result<Connection> {
+    let conn = if beside(file, "-journal").exists() {
+        // The process died while SQLite was still creating the file, before it
+        // switched to a write-ahead log. Only a connection that may write lets
+        // SQLite undo the unfinished part, and refusing such a file would keep
+        // routing off for good.
+        Connection::open_with_flags(file, OpenFlags::SQLITE_OPEN_READ_WRITE)?
+    } else if beside(file, "-wal").exists() {
+        Connection::open_with_flags(file, OpenFlags::SQLITE_OPEN_READ_ONLY)?
     } else {
-        open_offline(archive)?
+        open_offline(file)?
     };
     conn.busy_timeout(cortexkit_store::SqliteOpenOptions::default().busy_timeout)?;
     // A file that is about to be set aside keeps the bytes it has.

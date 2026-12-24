@@ -107,6 +107,25 @@ impl Folder {
     }
 }
 
+/// Leave `file` as a process does that dies while SQLite is creating it.
+fn leave_unfinished_creation(file: &Path) {
+    // SQLite hasn't switched to a write-ahead log yet. A small cache makes it
+    // write pages, and so the journal, before the commit.
+    let source = file.with_file_name("unfinished");
+    let conn = Connection::open(&source).unwrap();
+    conn.execute_batch(
+        "PRAGMA cache_size=1; BEGIN IMMEDIATE;
+         CREATE TABLE cortexkit_owner (id INTEGER PRIMARY KEY, module_id TEXT);
+         WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<2000)
+         INSERT INTO cortexkit_owner SELECT i, printf('%.200c','x') FROM n;",
+    )
+    .unwrap();
+    for suffix in ["", "-journal"] {
+        let copied = std::fs::copy(beside(&source, suffix), beside(file, suffix)).unwrap();
+        assert!(copied > 0, "the unfinished file has nothing to undo");
+    }
+}
+
 fn readings(path: &Path) -> i64 {
     Connection::open(path)
         .unwrap()
@@ -275,23 +294,7 @@ fn a_start_continues_after_every_point_where_the_one_before_it_died() {
         }),
         ("while the new file was claimed", |folder| {
             moved(folder);
-            // SQLite hasn't switched to a write-ahead log yet. A small cache
-            // makes it write pages, and so the journal, before the commit.
-            let source = folder.dir.path().join("unfinished");
-            let conn = Connection::open(&source).unwrap();
-            conn.execute_batch(
-                "PRAGMA cache_size=1; BEGIN IMMEDIATE;
-                 CREATE TABLE cortexkit_owner (id INTEGER PRIMARY KEY, module_id TEXT);
-                 WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<2000)
-                 INSERT INTO cortexkit_owner SELECT i, printf('%.200c','x') FROM n;",
-            )
-            .unwrap();
-            for suffix in ["", "-journal"] {
-                let copied =
-                    std::fs::copy(beside(&source, suffix), beside(&folder.archive(), suffix))
-                        .unwrap();
-                assert!(copied > 0, "the unfinished file has nothing to undo");
-            }
+            leave_unfinished_creation(&folder.archive());
         }),
         ("before the new file was bound", |folder| {
             moved(folder);
@@ -334,6 +337,31 @@ fn a_start_continues_after_every_point_where_the_one_before_it_died() {
         assert_eq!(readings(&folder.archive()), 0, "{point}");
         folder.assert_works(point);
     }
+}
+
+#[test]
+fn a_store_whose_creation_was_cut_short_opens_at_the_next_start() {
+    use crate::doctor_probe::{probe_database, probe_pair, DatabaseKind, DatabaseProbe, PairProbe};
+
+    let folder = Folder {
+        dir: ScratchDir::new("first-start-cut-short"),
+    };
+    leave_unfinished_creation(&folder.state());
+    assert!(matches!(
+        probe_database(&folder.state(), DatabaseKind::State, true).unwrap(),
+        DatabaseProbe::Offline {
+            newer_version: None,
+            integrity_error: None
+        }
+    ));
+    assert!(matches!(
+        probe_pair(&folder.state()).unwrap(),
+        PairProbe::Fits
+    ));
+
+    drop(folder.open());
+    assert!(!beside(&folder.state(), "-journal").exists());
+    folder.assert_works("after a creation that was cut short");
 }
 
 #[test]

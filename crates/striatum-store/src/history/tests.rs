@@ -498,30 +498,6 @@ fn interrupted_first_open_reuses_archive_and_completes_same_layout() {
 }
 
 #[test]
-fn unsplit_hot_rollback_journal_is_refused_without_modification() {
-    let scratch = ScratchDir::new("split-hot-journal");
-    let path = scratch.path().join("store.db");
-    let descriptor = dev_descriptor("split-test", path.to_str().unwrap());
-    drop(SqliteRouteStateStore::open_at_version_for_test(&descriptor, 97).unwrap());
-    let sidecar = scratch.path().join("store.db-journal");
-    std::fs::write(&sidecar, b"planted rollback journal").unwrap();
-    let original = std::fs::read(&path).unwrap();
-    let error = SqliteRouteStateStore::open(&descriptor)
-        .err()
-        .expect("hot journal must prevent opening");
-    assert!(
-        error.to_string().contains("refusing rollback journal"),
-        "{error}"
-    );
-    assert_eq!(
-        std::fs::read(&sidecar).unwrap(),
-        b"planted rollback journal"
-    );
-    assert_eq!(std::fs::read(&path).unwrap(), original);
-    assert!(!scratch.path().join("history.db").exists());
-}
-
-#[test]
 fn history_only_prune_does_not_acquire_state_writer_and_history_checkpoint_backfills() {
     let scratch = ScratchDir::new("split-history-only-prune");
     let store = open(&scratch.path().join("store.db"));

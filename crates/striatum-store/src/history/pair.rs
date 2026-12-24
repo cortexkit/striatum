@@ -239,7 +239,7 @@ fn archive_has_no_rows(conn: &Connection) -> rusqlite::Result<bool> {
 }
 
 /// Look at the store's file before taking its lease, so a store this build
-/// can't open is refused without writing anything. The archive is judged later,
+/// can't open is refused without changing it. The archive is judged later,
 /// under the lease, because an unusable one is replaced.
 pub(crate) fn inspect_state(path: &str) -> RouteStateResult<Option<Binding>> {
     let state = Path::new(path);
@@ -247,27 +247,11 @@ pub(crate) fn inspect_state(path: &str) -> RouteStateResult<Option<Binding>> {
         return Ok(None);
     }
     let named = |error: rusqlite::Error| err(format!("{path}: {error}"));
-    let connection = open_before_write(state)?;
+    let connection = set_aside::open_to_judge(state).map_err(named)?;
     let recorded = version(&connection, ROUTE_STATE_NAMESPACE).map_err(named)?;
     let binding = state_binding(&connection, path, recorded)?;
     refuse_moved_rows(&connection)?;
     Ok(binding)
-}
-
-fn open_before_write(path: &Path) -> RouteStateResult<Connection> {
-    let rollback = set_aside::beside(path, "-journal");
-    if rollback.exists() {
-        return Err(err(format!(
-            "refusing rollback journal {}; recover the store before opening it",
-            rollback.display()
-        )));
-    }
-    if set_aside::beside(path, "-wal").exists() {
-        Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)
-    } else {
-        open_offline(path)
-    }
-    .map_err(|error| err(format!("{}: {error}", path.display())))
 }
 
 impl History {
