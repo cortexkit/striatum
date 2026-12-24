@@ -96,20 +96,23 @@ async fn open_peer(target: Value, settings: bool, should_send: bool) {
                 "role.describe"
             );
             respond(&mut stream, &request, json!({"result":{"capabilities":[]}})).await;
+            (listener, stream, None)
         } else {
             // A rejected open may close its route but must send no application
             // request, even before the catalog is read again on a fresh connection.
-            let next_connection = listener.accept();
-            tokio::pin!(next_connection);
             let mut stream_open = true;
-            let mut replacement = loop {
-                tokio::select! {
-                    next = &mut next_connection => break next.unwrap().0,
-                    frame = read_frame(&mut stream), if stream_open => {
-                        match frame.unwrap() {
-                            Some(frame) => assert_ne!(frame.header.ty, FrameType::Request,
-                                "mismatched target received application bytes"),
-                            None => stream_open = false,
+            let mut replacement = {
+                let next_connection = listener.accept();
+                tokio::pin!(next_connection);
+                loop {
+                    tokio::select! {
+                        next = &mut next_connection => break next.unwrap().0,
+                        frame = read_frame(&mut stream), if stream_open => {
+                            match frame.unwrap() {
+                                Some(frame) => assert_ne!(frame.header.ty, FrameType::Request,
+                                    "mismatched target received application bytes"),
+                                None => stream_open = false,
+                            }
                         }
                     }
                 }
@@ -139,6 +142,7 @@ async fn open_peer(target: Value, settings: bool, should_send: bool) {
                 "modules":[],"subc_ops":[]}),
             )
             .await;
+            (listener, stream, Some(replacement))
         }
     });
     harness.credentials().lock().unwrap().awaiting_runners = true;
@@ -149,6 +153,9 @@ async fn open_peer(target: Value, settings: bool, should_send: bool) {
         harness.quota_cache.clone(),
         Default::default(),
     ));
+    // The peer gives its sockets back, so they stay open until the end. Closing
+    // one right after an answer can lose that answer on Windows, and then no
+    // pass completes.
     let result = tokio::time::timeout(Duration::from_secs(5), &mut peer).await;
     // The pass that asked every runner ends the wait for the runners.
     let asked_all = tokio::time::timeout(Duration::from_secs(5), async {

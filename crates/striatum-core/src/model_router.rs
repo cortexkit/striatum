@@ -95,6 +95,10 @@ pub struct RouteRuntimeState {
     pub cooldown_until: Option<f64>,
     /// Confirmed quota exhaustion until this time (ms epoch).
     pub quota_exhausted_until: Option<f64>,
+    /// Every account is out of quota, and those that waiting won't bring back
+    /// still hold bought credit that the settings keep from this request. Then
+    /// `quota_exhausted_until` closes the route but isn't a time it recovers.
+    pub needs_purchased_credit: bool,
     /// Provider reset for this selection's consumer and serving identity. Unlike
     /// quota telemetry this cannot be bypassed by a speculative break-glass probe.
     pub provider_reset_until: Option<f64>,
@@ -855,6 +859,7 @@ impl RouteRuntimeState {
     pub fn clear_account_state(&mut self) {
         self.credential_refusal = None;
         self.quota_exhausted_until = None;
+        self.needs_purchased_credit = false;
         self.quota_pressure = None;
         self.quota_window_model = None;
         self.quota_abundance = None;
@@ -876,6 +881,9 @@ pub fn route_wall_until(
     let by_route = snapshot.by_route.get(route_key);
     let by_capacity = snapshot.by_capacity.get(capacity_key);
     let keyless = snapshot.keyless_mixed_routes.contains(route_key);
+    if !keyless && by_capacity.is_some_and(|capacity| capacity.needs_purchased_credit) {
+        return None;
+    }
     // Admission composes the hard walls of both scopes and reads the failure
     // backoff from the route when it has state (see `merged_runtime_state`).
     let backoff = match by_route {

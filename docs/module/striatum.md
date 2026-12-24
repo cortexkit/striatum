@@ -833,7 +833,13 @@ Divide the estimated cost of using this provider's subscription by this number, 
 
 ### `/purchased_credit_for`
 
-Tasks whose pinned runs may spend a provider's bought API credit, as a map from provider ID to a list of task (consumer) names, for example `{"deepseek": ["magic-context.dream.lab"]}`. Without it, routing never spends a balance you bought on a provider's API key: only granted balances and subscriptions count, so a key whose granted balance is used up is blocked even while bought credit remains. A listed task's request that names a model of that provider may then use the bought balance, as long as the provider reports a positive amount and hasn't closed it. Names match exactly; a task's dotted subgroups are not included. Requests that don't name the provider's model, and all other tasks, are unaffected. Quota limits, billing refusals from the provider, concurrency limits and your Spending Tracker limits still apply, and the run counts as pay-per-use spending. This setting only applies on this computer and is never shared with your other computers. Default: empty.
+Who may spend the API credit you bought at a provider, as a map from provider ID to a list of task (consumer) names, for example `{"deepseek": ["magic-context.dream.lab"]}`. Some API keys hold two balances, one the provider granted and one you bought. This setting says what happens once the granted one, or one that belongs to a subscription, is used up.
+
+- **No entry for the provider** (the default): the balance you bought is spent like any other pay-per-use money. Naming one of the provider's models is enough. Tasks pick the key by themselves only if you allowed that, and the Spending Tracker is asked before each run.
+- **An empty list**, `{"deepseek": []}`: no task spends it. A run that would need it is refused with the name of this setting.
+- **A list of tasks**: only these may spend it, and only when they name one of the provider's models. At your spending limit such a run is refused instead of asking you. All other tasks are refused as with an empty list.
+
+Names match exactly; a task's dotted subgroups are not included. Granted and subscription balances stay open to every task. If you marked the key as covered by a plan, its bought balance stays closed except for the tasks you list. A key whose balances are all empty is used up, whatever you set here. Quota limits, billing refusals from the provider and concurrency limits still apply. This setting only applies on this computer and is never shared with your other computers. Default: empty.
 
 ### `/quality_at_100`
 

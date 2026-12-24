@@ -2361,10 +2361,10 @@
     },
     "purchased_credit_for": {
       "default": {},
-      "description": "Tasks whose pinned runs may spend a provider's bought API credit, by provider ID.",
+      "description": "Who may spend the API credit you bought at a provider, by provider ID. Without an entry, it's used like any other pay-per-use key. A list names the only tasks that may spend it, on runs that name one of the provider's models. An empty list means no task.",
       "patternProperties": {
         "^[^/\\s]+$": {
-          "description": "Tasks whose pinned runs may spend this provider's bought API credit.",
+          "description": "The only tasks that may spend this provider's bought API credit, on runs that name its model. An empty list means no task.",
           "items": {
             "description": "One task name, matched exactly; its dotted subgroups are not included.",
             "type": "string",

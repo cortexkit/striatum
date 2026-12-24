@@ -804,9 +804,16 @@ fn empty_roster_refusal_scoped(
     });
     let size_class = striatum_core::accounts::input_size_class(tokens);
     let mut fenced_cause = false;
+    let mut withheld_credit = false;
     let mut row_resets: Vec<Option<i64>> = Vec::new();
     let mut windows = Vec::new();
     for row in &rows {
+        if classes.withheld_credit.contains(&row.id) {
+            withheld_credit = true;
+            exclusions.push(json!({"account_id":classes.account_id(row),
+                "credential_id":row.id, "reason":"bought_credit_withheld", "reset_at_ms":null}));
+            continue;
+        }
         if let Some(until) = classes.reserved_probe_retry_at(provider, model, row) {
             fenced_cause = true;
             row_resets.push(Some(until));
@@ -930,6 +937,14 @@ fn empty_roster_refusal_scoped(
         let earliest = row_resets.into_iter().flatten().min();
         let window = limit_window::earliest(windows.into_iter().filter(|(at, _)| *at == earliest));
         return exhausted(earliest, &exclusions, window);
+    }
+    if withheld_credit {
+        checking("bought_credit_withheld");
+        return untimed(
+            "account_pool_exhausted",
+            crate::routing_v1::withheld_credit_sentence(provider),
+            &exclusions,
+        );
     }
     checking("account_policy_filter");
     untimed(

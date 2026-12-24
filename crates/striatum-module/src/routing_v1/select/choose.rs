@@ -642,7 +642,31 @@ impl Selection<'_> {
                 self.refused_window(&no_route),
             ),
         };
+        let refusal = self.with_withheld_credit(refusal, &no_route);
         self.with_paid_choice(refusal)
+    }
+
+    /// Name the setting when it is what closes a route this request could use.
+    fn with_withheld_credit(&self, refusal: Refusal, no_route: &NoRouteError) -> Refusal {
+        if refusal.wait_until_ms().is_some() {
+            return refusal;
+        }
+        let provider = no_route
+            .rejected
+            .iter()
+            .filter(|row| row.reason == "quota_exhausted")
+            .find_map(|row| {
+                let fact = self
+                    .facts
+                    .iter()
+                    .find(|fact| fact_route_key(fact) == row.route_key)?;
+                purchased_credit::is_withheld(self.snapshot, &fact_route_keys(fact).capacity_key)
+                    .then_some(&fact.provider_id)
+            });
+        match provider {
+            Some(provider) => purchased_credit::name_setting(refusal, provider),
+            None => refusal,
+        }
     }
 
     fn refused_window(&self, no_route: &NoRouteError) -> Option<&'static str> {

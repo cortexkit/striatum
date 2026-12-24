@@ -23,6 +23,8 @@ pub(super) struct Attempt {
     pub key_plan_covered: HashSet<String>,
     /// The routes that cost nothing, see [`crate::plan_coverage::free_routes`].
     pub free_routes: HashSet<String>,
+    /// The caller's cap excluded every model that costs something.
+    pub paid_over_cap: bool,
 }
 
 /// Give back the account view that a live attempt took from its selection.
@@ -36,29 +38,34 @@ pub(super) fn take_classes(
 /// provider. The account allocator knows more: another sign-in without usable
 /// figures, or an API key that this request may pay with. While it has an
 /// account for the route, the readings only weigh in on the ranking.
-///
-/// Two walls stay. One is the wall that a report stored for the route itself.
-/// The other comes from readings of the very accounts that the allocator would
-/// use: it doesn't look at a key's prepaid balance, so an empty one shows only
-/// here.
 struct ReadingWalls<'a> {
     deps: &'a Deps<'a>,
     config: &'a crate::config_overrides::LiveConfig,
     now: f64,
+    purchased_credit: purchased_credit::Rule<'a>,
     reported: std::cell::OnceCell<Option<ModelRouteStateSnapshot>>,
     windows: std::cell::OnceCell<Vec<striatum_core::ProviderUsage>>,
 }
 
 impl ReadingWalls<'_> {
-    /// `subscription`: the allocator would use a plan's sign-in. It has judged
-    /// the readings of those itself.
-    fn open(
-        &self,
-        snapshot: &mut ModelRouteStateSnapshot,
-        fact: &ModelFact,
-        logins: &[(&str, &str)],
-        subscription: bool,
-    ) {
+    /// Whether anything closes the route, so that it's worth looking further.
+    fn stand(&self, snapshot: &ModelRouteStateSnapshot, fact: &ModelFact) -> bool {
+        let capacity = fact_route_keys(fact).capacity_key;
+        snapshot.by_capacity.get(&capacity).is_some_and(|state| {
+            state
+                .quota_exhausted_until
+                .is_some_and(|until| until > self.now)
+                || state
+                    .subscription_pool
+                    .as_ref()
+                    .is_some_and(|pool| !pool.available(0.0, true))
+        })
+    }
+
+    /// Take the readings' wall off a route that the allocator has an account
+    /// for. A wall that a report stored for the route itself stays.
+    /// `subscription`: that account is a plan's.
+    fn open(&self, snapshot: &mut ModelRouteStateSnapshot, fact: &ModelFact, subscription: bool) {
         let capacity = fact_route_keys(fact).capacity_key;
         let Some(state) = snapshot.by_capacity.get_mut(&capacity) else {
             return;
@@ -67,9 +74,9 @@ impl ReadingWalls<'_> {
             .quota_exhausted_until
             .is_some_and(|until| until > self.now)
             && !self.reported(&capacity)
-            && (subscription || !self.own_accounts_walled(fact, &capacity, logins))
         {
             state.quota_exhausted_until = None;
+            state.needs_purchased_credit = false;
         }
         if let Some(pool) = state.subscription_pool.as_mut().filter(|_| subscription) {
             // The owner's own sessions may use a share that is kept free, so
@@ -99,15 +106,10 @@ impl ReadingWalls<'_> {
             })
     }
 
-    /// Whether the route is still walled by the readings of `logins` alone,
-    /// each a credential and its account. A reading that names no login may be
-    /// about one of them.
-    fn own_accounts_walled(
-        &self,
-        fact: &ModelFact,
-        capacity: &str,
-        logins: &[(&str, &str)],
-    ) -> bool {
+    /// Whether the readings of `logins` alone, each a credential and its
+    /// account, close the route to this request. A reading that names no login
+    /// may be about one of them.
+    fn close(&self, fact: &ModelFact, logins: &[(&str, &str)]) -> bool {
         let windows = self.windows.get_or_init(|| {
             let cache = self.deps.quota_cache.lock();
             cache.map_or_else(|_| Vec::new(), |cache| cache.windows.clone())
@@ -132,9 +134,10 @@ impl ReadingWalls<'_> {
             &own,
             std::slice::from_ref(fact),
             self.config,
-            None,
+            |entry, capacity| self.purchased_credit.decide(entry, capacity),
         );
-        snapshot.by_capacity.get(capacity).is_some_and(|state| {
+        let capacity = fact_route_keys(fact).capacity_key;
+        snapshot.by_capacity.get(&capacity).is_some_and(|state| {
             state
                 .quota_exhausted_until
                 .is_some_and(|until| until > self.now)
@@ -381,8 +384,9 @@ pub(super) fn prepare(
                 || fact.supports_tool_use == Some(true)
         })
         .collect();
+    let mut paid_over_cap = false;
     if let Some(cap) = &requirements.max_cost_usd {
-        price_answer::apply_max_cost(
+        paid_over_cap = price_answer::apply_max_cost(
             &mut capable,
             deps.broca_credentials.lock().ok().as_deref(),
             cap.as_f64(),
@@ -515,22 +519,37 @@ pub(super) fn prepare(
             deps,
             config: live_config,
             now,
+            purchased_credit: purchased_credit::Rule {
+                config: operator_config,
+                credentials: deps.broca_credentials,
+                listed: inputs.purchased_credit_provider.as_deref(),
+                view: Default::default(),
+            },
             reported: Default::default(),
             windows: Default::default(),
         };
+        let used_up_keys = std::cell::OnceCell::new();
         for fact in &facts {
             if keyless_routes.contains(&fact_route_key(fact)) {
                 continue;
             }
             let admission = classes.admission(&fact.provider_id, &fact.model_id, priced_per_token);
-            if admission.is_ok() {
+            if admission.is_ok() && walls.stand(&snapshot, fact) {
                 let class = classes.class(fact, priced_per_token);
-                walls.open(
-                    &mut snapshot,
-                    fact,
-                    &classes.login_accounts(&class),
-                    class.subscription,
-                );
+                // The allocator doesn't know a key's balances, so one without
+                // money left must not open the route.
+                let opens = if class.subscription {
+                    classes.admits_beyond(
+                        fact,
+                        &class.rows,
+                        used_up_keys.get_or_init(|| classes.keys_with_used_up_balance()),
+                    )
+                } else {
+                    !walls.close(fact, &classes.login_accounts(&class))
+                };
+                if opens {
+                    walls.open(&mut snapshot, fact, class.subscription);
+                }
             }
             if let Err(block) = admission {
                 let key = fact_route_key(fact);
@@ -591,5 +610,6 @@ pub(super) fn prepare(
         account_blocks,
         subscription_keys: candidates.subscription_keys,
         key_plan_covered: candidates.key_plan_covered,
+        paid_over_cap,
     })
 }

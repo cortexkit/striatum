@@ -305,10 +305,10 @@ async fn a_kept_free_share_still_holds_after_the_five_hour_reset() {
     );
 }
 
-/// The caller was told to come back at the reset, and does. The reading that
-/// shows the free window arrives a little later, but nothing blocks the work.
+/// The caller was told to come back at the reset. It is served then, although
+/// the first reading after the reset arrives a little later.
 #[tokio::test]
-async fn a_used_up_window_serves_from_its_reset_on() {
+async fn a_used_up_window_serves_from_its_announced_reset_on() {
     let clock = crate::InjectedClock::set(NOW);
     let harness = weekly_quota_fixture(PROVIDER);
     harness.edit_config(|config| config["providers"][PROVIDER]["pin_only"] = json!(false));
