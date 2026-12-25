@@ -347,20 +347,21 @@ impl Transport {
         .await;
     }
 
-    pub(super) fn endpoint_for(&self, module: &str) -> Option<Endpoint> {
+    /// The Spending Tracker, unless `module` names another one.
+    pub(super) fn endpoint_for(&self, module: Option<&str>) -> Option<Endpoint> {
         self.0
             .lock()
             .unwrap()
             .endpoint()
             .ok()
-            .filter(|endpoint| endpoint.module() == module)
+            .filter(|endpoint| module.is_none_or(|module| endpoint.module() == module))
     }
 
     pub(super) async fn withdraw(&self, owner: &str, request_id: String) -> Option<WithdrawReply> {
         let request = WithdrawRequest::new(request_id);
         // Try once more after a transport failure; the owner's card expiry is the backstop.
         for _ in 0..2 {
-            let Some(endpoint) = self.endpoint_for(owner) else {
+            let Some(endpoint) = self.endpoint_for(Some(owner)) else {
                 continue;
             };
             match timeout(

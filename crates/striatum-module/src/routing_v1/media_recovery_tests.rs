@@ -420,3 +420,106 @@ async fn a_running_call_renews_while_its_only_key_is_paused() {
     assert_eq!(renewed["result"]["account"], call["result"]["account"]);
     assert_eq!(renewed["result"]["pin"]["generation"], pin["generation"]);
 }
+
+const MINUTE: u64 = 60_000;
+
+fn renewal(call: &Value, id: &str) -> Value {
+    let pin = &call["result"]["pin"];
+    json!({"caller":{"runner":"colliculus"}, "provider":"google", "model":MODEL,
+        "admission_id":id, "conversation_key":"call", "mode":"renew",
+        "expected_pin":{"id":pin["id"], "generation":pin["generation"]}, "hold_wait_max_s":0})
+}
+
+async fn assert_renewed(route: &Route, call: &Value, id: &str) {
+    let (frame, renewed) = route.call("route.account_for", &renewal(call, id)).await;
+    assert_eq!(frame, FrameType::Response, "{id}: {renewed}");
+    assert_eq!(renewed["result"]["account"], call["result"]["account"]);
+    assert_eq!(renewed["result"]["pin"]["id"], call["result"]["pin"]["id"]);
+    assert_eq!(
+        renewed["result"]["pin"]["generation"],
+        call["result"]["pin"]["generation"]
+    );
+}
+
+/// Voice and Media renews a call every minute and reports nothing in between.
+/// Its newer versions don't even report the start.
+#[tokio::test]
+async fn a_long_call_keeps_its_key_until_it_ends() {
+    for reports_start in [false, true] {
+        let _clock = crate::InjectedClock::set(BACKOFF_AT);
+        let harness = google();
+        let route = harness.bind(reserved("colliculus"), None).await;
+        let (frame, call) = admit(&route, "call", None).await;
+        assert_eq!(frame, FrameType::Response, "{call}");
+        if reports_start {
+            observe(&route, "call", "admission_started", BACKOFF_AT, json!({})).await;
+        }
+        for minute in 1..=40 {
+            let at = BACKOFF_AT + minute * MINUTE + 1_000;
+            let _clock = crate::InjectedClock::set(at);
+            if minute == 15 {
+                assert_eq!(admit(&route, "job", None).await.0, FrameType::Response);
+                backoff(&route, "job", at, at + HOUR).await;
+            }
+            assert_renewed(&route, &call, &format!("call/renew/{minute}")).await;
+        }
+        let row = admission_row(&harness, "call");
+        assert_eq!(row.started_at.is_some(), reports_start);
+
+        let end = BACKOFF_AT + 41 * MINUTE;
+        let _clock = crate::InjectedClock::set(end);
+        observe(&route, "call", "run_finished", end, json!({})).await;
+        assert_refused(
+            route
+                .call("route.account_for", &renewal(&call, "call/renew/41"))
+                .await,
+        );
+    }
+}
+
+/// A call without any sign of life for half an hour isn't known to run. It
+/// still goes on while nothing is wrong with its key.
+#[tokio::test]
+async fn a_silent_call_goes_on_only_with_a_key_that_new_work_could_use() {
+    for (reports_start, silence, paused, renewed) in [
+        (false, 30 * MINUTE - 1, true, true),
+        (false, 30 * MINUTE, true, false),
+        (false, 31 * MINUTE, false, true),
+        (true, 30 * MINUTE - 1, true, true),
+        (true, 30 * MINUTE, true, false),
+        (true, 3 * 60 * MINUTE, false, true),
+    ] {
+        let _clock = crate::InjectedClock::set(BACKOFF_AT);
+        let harness = google();
+        let route = harness.bind(reserved("colliculus"), None).await;
+        let (_, call) = admit(&route, "call", None).await;
+        if reports_start {
+            observe(&route, "call", "admission_started", BACKOFF_AT, json!({})).await;
+        }
+        assert_eq!(admit(&route, "job", None).await.0, FrameType::Response);
+        if paused {
+            backoff(&route, "job", BACKOFF_AT, BACKOFF_AT + HOUR).await;
+        }
+        let _clock = crate::InjectedClock::set(BACKOFF_AT + silence);
+        if renewed {
+            assert_renewed(&route, &call, "call/renew/1").await;
+            // The grant is a sign of life itself.
+            let _clock = crate::InjectedClock::set(BACKOFF_AT + silence + 1_000);
+            if !paused {
+                assert_eq!(
+                    admit(&route, "other-job", None).await.0,
+                    FrameType::Response
+                );
+                let at = BACKOFF_AT + silence + 1_000;
+                backoff(&route, "other-job", at, at + HOUR).await;
+            }
+            assert_renewed(&route, &call, "call/renew/2").await;
+        } else {
+            assert_refused(
+                route
+                    .call("route.account_for", &renewal(&call, "call/renew/1"))
+                    .await,
+            );
+        }
+    }
+}

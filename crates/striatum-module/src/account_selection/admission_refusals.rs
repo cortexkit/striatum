@@ -82,7 +82,7 @@ fn disjoint_candidates_refusal_scoped(
     class: striatum_core::accounts::AllowedAccountClass,
     in_scope: impl Fn(&str) -> bool,
 ) -> Option<OpReply> {
-    let candidates = params.candidates.as_ref()?;
+    let candidates = params.offered()?;
     if roster
         .roster
         .iter()
@@ -270,7 +270,8 @@ pub(super) fn prepare_service_tier(
             &registry,
             class == striatum_core::accounts::AllowedAccountClass::PricedPerTokenOnly,
             own_login,
-            false,
+            // A limit doesn't change the level of a run that goes on.
+            parsed.extends_running_work(),
         );
         let allowed =
             classes.service_tier_accounts(&normalize(&parsed.provider), &normalize(&parsed.model));
@@ -427,7 +428,7 @@ pub(super) fn route_fence_refusal(
     classes: Option<&ClassContext>,
 ) -> Option<OpReply> {
     let wanted = |account: &str| {
-        params.candidates.as_ref().is_none_or(|candidates| {
+        params.offered().is_none_or(|candidates| {
             candidates
                 .accounts
                 .iter()
@@ -440,7 +441,7 @@ pub(super) fn route_fence_refusal(
         .flat_map(|roster| &roster.accounts)
         .filter(|view| !fenced.contains_key(&view.account_id))
         .any(|view| {
-            params.candidates.as_ref().is_none_or(|candidates| {
+            params.offered().is_none_or(|candidates| {
                 candidates.accounts.iter().any(|candidate| {
                     candidate.account_id == view.account_id
                         && view
@@ -674,7 +675,7 @@ fn empty_roster_refusal_scoped(
     };
     let class_rows = route_class.map_or_else(Vec::new, |class| class.rows);
     let mut exclusions = Vec::new();
-    if let Some(candidates) = params.and_then(|params| params.candidates.as_ref()) {
+    if let Some(candidates) = params.and_then(AccountForParams::offered) {
         for candidate in &candidates.accounts {
             let row = classes
                 .credentials

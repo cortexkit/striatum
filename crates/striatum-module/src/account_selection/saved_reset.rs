@@ -584,6 +584,10 @@ pub(crate) fn wait_reply(retry_at_ms: i64, now_ms: i64) -> OpReply {
 
 /// The check for `route.account_for`, with the request as it was refused.
 pub(crate) fn after_refusal(mut params: AccountForParams, ctx: &Ctx<'_>) -> Next {
+    // A renewal starts nothing, so no saved reset is worth spending on it.
+    if params.mode == RequestMode::Renew {
+        return Next::Refuse;
+    }
     let Some(classes) = &ctx.classes else {
         return Next::Refuse;
     };

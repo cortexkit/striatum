@@ -1610,9 +1610,9 @@ pub(super) async fn account_observe(
         params,
         || account_observe_inner(params, caller, deps, &mut finished),
     );
-    if let (Ok(_), Some((key, unused))) = (&answer, finished) {
+    if let (Ok(_), Some((key, end))) = (&answer, finished) {
         if let Some(budget) = super::budget::Budget::for_connection(deps.broca_credentials) {
-            budget.end_run(key, unused).await;
+            budget.end_run(key, end).await;
         }
     }
     answer
@@ -1622,7 +1622,7 @@ fn account_observe_inner(
     params: &Value,
     caller: &Caller,
     deps: &Deps<'_>,
-    finished: &mut Option<(super::budget::Key, bool)>,
+    finished: &mut Option<(super::budget::Key, super::budget::End)>,
 ) -> Result<Value, Refusal> {
     let runner_authority = account_caller(caller, deps);
     if let Err(refusal) = &runner_authority {
@@ -1765,17 +1765,16 @@ fn account_observe_inner(
         &ctx,
     );
     match reply {
-        OpReply::Result(result) => {
-            if super::budget::finished_admission(&result) {
-                if let Some(id) = request.admission_id {
-                    let principal = if authority.session.is_some() {
-                        authority.recorded_principal()
-                    } else {
-                        admission_principal
-                    };
-                    let unused = super::budget::ended_unused(&result);
-                    *finished = Some(((principal, id), unused));
-                }
+        OpReply::Result(mut result) => {
+            if let (Some(end), Some(id)) =
+                (super::budget::End::take(&mut result), request.admission_id)
+            {
+                let principal = if authority.session.is_some() {
+                    authority.recorded_principal()
+                } else {
+                    admission_principal
+                };
+                *finished = Some(((principal, id), end));
             }
             observation_answer(&result)
         }
@@ -1798,16 +1797,14 @@ pub(crate) async fn cleanup_legacy_budget(
     let OpReply::Result(result) = reply else {
         return;
     };
-    let unused = super::budget::ended_unused(result);
-    // This form of the operation sends the allocator's answer as it is.
-    if let Some(observation) = result.get_mut("observation").and_then(Value::as_object_mut) {
-        observation.remove(super::budget::ENDED_UNUSED);
-    }
-    let Some(id) = params["admission_id"].as_str() else {
+    let (Some(end), Some(id)) = (
+        super::budget::End::take(result),
+        params["admission_id"].as_str(),
+    ) else {
         return;
     };
     let principal = match method {
-        ACCOUNT_OBSERVE_OP if super::budget::finished_admission(result) => caller.principal.clone(),
+        ACCOUNT_OBSERVE_OP => caller.principal.clone(),
         ACCOUNT_RELEASE_OP if caller.binding_is_current() => {
             // A paused admission may have no allocator row. The same verified
             // caller namespace still owns its in-memory spending request.
@@ -1826,7 +1823,7 @@ pub(crate) async fn cleanup_legacy_budget(
         _ => return,
     };
     if let Some(budget) = super::budget::Budget::for_connection(deps.broca_credentials) {
-        budget.end_run((principal, id.to_owned()), unused).await;
+        budget.end_run((principal, id.to_owned()), end).await;
     }
 }
 

@@ -67,7 +67,7 @@ pub const DISABLED_CODE: &str = "account_selection_disabled";
 /// A reservation that has not started within this long expires.
 const ADMISSION_VALID_MS: i64 = 60_000;
 /// How long a caller may dispatch on a pin without renewing it.
-const LEASE_MS: i64 = 2 * 60_000;
+pub(crate) const LEASE_MS: i64 = 2 * 60_000;
 /// Conversation affinity lasts this long idle.
 const AFFINITY_IDLE_MS: i64 = 7 * 24 * 60 * 60_000;
 /// Accepted use renews affinity at most this often.
@@ -452,6 +452,7 @@ pub(crate) use continuation::inject_continuation_preparation_failure;
 pub(crate) mod call_log;
 mod concurrency_gate;
 mod fork;
+mod renewal;
 
 pub fn now_ms() -> i64 {
     crate::now_ms() as i64

@@ -248,3 +248,110 @@ async fn bound_fast_follow_up_does_not_move_outside_the_allowance() {
     assert_eq!(wait.1["code"], "account_pool_exhausted");
     assert_eq!(wait.1["detail"]["reset_at_ms"], NOW + 60_000);
 }
+
+fn renewed(first: &Value, mut request: Value) -> Value {
+    request["conversation_key"] = json!("running");
+    request["mode"] = json!("renew");
+    request["expected_pin"] =
+        json!({"id":first["pin"]["id"], "generation":first["pin"]["generation"]});
+    request
+}
+
+/// Right after a start, "not read yet" is no reason to end a running call or to
+/// take its level away.
+#[tokio::test]
+async fn a_renewal_or_fork_waits_until_the_level_can_be_judged() {
+    let _clock = crate::InjectedClock::set(NOW);
+    for missing in ["plans", "catalog", "describe"] {
+        for bound in [true, false] {
+            let (harness, mut credentials) = setup(&["pro_200", "pro_200"], true, true);
+            let owner = harness.bind(reserved("tier-owner"), None).await;
+            let selected = owner.call("route.select", &select("fast")).await;
+            assert_eq!(selected.0, FrameType::Response, "{}", selected.1);
+            let ask = |id: &str| {
+                let mut request = account_request(id, (!bound).then_some("fast"));
+                if bound {
+                    request["decision_id"] = selected.1["result"]["decision_id"].clone();
+                }
+                request
+            };
+            let runner = harness.bind(reserved(RUNNER), None).await;
+            let first = runner.call("route.account_for", &ask("running")).await;
+            assert_eq!(first.0, FrameType::Response, "{}", first.1);
+            let first = &first.1["result"];
+            assert_eq!(first["service_tier_chosen"], "fast");
+
+            let renewal = renewed(first, ask("running/renew/1"));
+            let mut fork = ask("child");
+            fork["fork_of"] = json!({"admission_id":"running"});
+            let loaded = credentials.clone();
+            match missing {
+                "plans" => credentials.plan_prices = Value::Null,
+                "catalog" => credentials.billing_catalog = Default::default(),
+                _ => {
+                    credentials.runner_service_tiers.remove(RUNNER);
+                    credentials.runner_describe_observed.clear();
+                }
+            }
+            harness.set_credentials(credentials);
+            for request in [&renewal, &fork] {
+                let refused = runner.call("route.account_for", request).await;
+                let case = format!("{missing} bound={bound} {request}");
+                assert_eq!(refused.0, FrameType::Error, "{case}: {}", refused.1);
+                assert_eq!(
+                    refused.1["code"], "account_selection_unavailable",
+                    "{case}: {}",
+                    refused.1
+                );
+                assert_eq!(refused.1["detail"]["retry_after_s"], 3, "{case}");
+            }
+            harness.set_credentials(loaded);
+            for request in [&renewal, &fork] {
+                let granted = runner.call("route.account_for", request).await;
+                assert_eq!(granted.0, FrameType::Response, "{}", granted.1);
+                assert_eq!(granted.1["result"]["service_tier_chosen"], "fast");
+                assert_eq!(granted.1["result"]["account"], first["account"]);
+            }
+        }
+    }
+}
+
+/// The provider decides whether running work goes on past a limit. Its level
+/// is part of it: another one would rebuild the prompt cache.
+#[tokio::test]
+async fn a_renewal_keeps_its_level_past_a_limit() {
+    let _clock = crate::InjectedClock::set(NOW);
+    let (harness, _) = setup(&["pro_200", "pro_200"], true, true);
+    let runner = harness.bind(reserved(RUNNER), None).await;
+    let first = runner
+        .call(
+            "route.account_for",
+            &account_request("running", Some("fast")),
+        )
+        .await;
+    assert_eq!(first.0, FrameType::Response, "{}", first.1);
+    let first = &first.1["result"];
+    assert_eq!(first["service_tier_chosen"], "fast");
+    let reported = runner
+        .call(
+            "route.account_observe",
+            &json!({"admission_id":"running", "event_id":"limit",
+                "kind":"account_limit_exhausted", "limit_window":"five_hour",
+                "observed_at_ms":NOW, "resets_at_ms":NOW+3_600_000,
+                "resets_at_source":"header"}),
+        )
+        .await;
+    assert_eq!(reported.0, FrameType::Response, "{}", reported.1);
+    // Without a start report, a run stops counting as one in flight after a minute.
+    for at in [NOW, NOW + 61_000] {
+        let _clock = crate::InjectedClock::set(at);
+        let request = renewed(
+            first,
+            account_request(&format!("running/renew/{at}"), Some("fast")),
+        );
+        let granted = runner.call("route.account_for", &request).await;
+        assert_eq!(granted.0, FrameType::Response, "{}", granted.1);
+        assert_eq!(granted.1["result"]["account"], first["account"]);
+        assert_eq!(granted.1["result"]["service_tier_chosen"], "fast");
+    }
+}

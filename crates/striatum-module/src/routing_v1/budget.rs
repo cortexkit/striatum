@@ -13,6 +13,7 @@ use cortexkit_role_budget::{CardPolicy, Kind, SpendLimitReached, Verdict, Verdic
 use cortexkit_role_routing::account::BudgetHold;
 use cortexkit_role_routing::account_continue::ContinueHold;
 use cortexkit_role_routing::errors::{Refusal, RefusalCode};
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use striatum_core::ModelFact;
@@ -241,26 +242,43 @@ pub(crate) fn asks_before_answering(params: &Value) -> bool {
         .is_none_or(|mode| matches!(mode, "admit" | "renew" | "reassign"))
 }
 
-/// Marks the answer about an admission that ended without ever having started.
-/// Only the budget code reads it; no caller of routing gets to see it.
-pub(crate) const ENDED_UNUSED: &str = "ended_unused";
-
-/// Whether `result`, the store's answer to an observation or a release, ended
-/// an admission that no run ever used. A release only succeeds for one that
-/// never started.
-pub(crate) fn ended_unused(result: &Value) -> bool {
-    result["observation"][ENDED_UNUSED] == true || result["release"]["released"] == true
+/// What an observation or a release says about the spending of an admission that
+/// ends with it.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum End {
+    /// A run used it, and the run's runner looks after the hold.
+    Used,
+    /// No run ever used it. It carries the hold that its stored answer names,
+    /// for a routing that was started since and remembers none.
+    Unused(Option<BudgetHold>),
+    /// There is no such admission. Its request may still wait for a verdict.
+    Unknown,
 }
 
-pub(crate) fn finished_admission(result: &Value) -> bool {
-    let observation = &result["observation"];
-    observation["bound"] == true
-        && observation["duplicate"] == false
-        && observation["effects"].as_array().is_some_and(|effects| {
-            effects
-                .iter()
-                .any(|effect| effect["effect"] == "admission_finished")
-        })
+const END: &str = "spending_end";
+
+impl End {
+    /// The writer's answer is the only way out of its command. The mark is taken
+    /// off again before anybody else reads the answer.
+    pub(crate) fn mark(self, result: &mut Value) {
+        result[END] = json!(self);
+    }
+
+    pub(crate) fn take(result: &mut Value) -> Option<Self> {
+        let mark = result.as_object_mut()?.remove(END)?;
+        serde_json::from_value(mark).ok()
+    }
+}
+
+/// The hold that an admission's stored answer names.
+pub(crate) fn stored_hold(reply_json: &str) -> Option<BudgetHold> {
+    // Most answers name none, and parsing them all would cost more.
+    if !reply_json.contains("budget_hold") {
+        return None;
+    }
+    let mut reply: Value = serde_json::from_str(reply_json).ok()?;
+    serde_json::from_value(reply["budget_hold"].take()).ok()
 }
 
 impl Pass {
@@ -483,11 +501,13 @@ impl Budget {
             })
     }
 
-    /// `unused` says that the admission ended without ever having started. Then
-    /// no runner is left to release its hold, perhaps because the answer that
-    /// named the hold got lost, and an open hold counts as spent when it expires.
-    pub(crate) async fn end_run(&self, original: Key, unused: bool) {
-        // A cancellation can arrive before the verdict that opens the card.
+    /// No runner is left to release the hold of an admission that ended unused,
+    /// perhaps because the answer that named the hold got lost, and an open hold
+    /// counts as spent when it expires.
+    pub(crate) async fn end_run(&self, original: Key, end: End) {
+        // A cancellation can arrive before the verdict that opens the card or
+        // places the hold. An admission granted meanwhile is as unused as one
+        // that was there before.
         let flight = self.flight(&original);
         let _attempt = flight.lock().await;
         let (cards, hold) = {
@@ -509,23 +529,45 @@ impl Budget {
                 state.standing.remove(&admission);
                 cards.extend(state.pending_cards.remove(&admission).unwrap_or_default());
             }
-            let hold = if unused {
-                state.holds.remove(&original).and_then(|ended| {
-                    let hold_id = ended.hold.hold_id;
-                    // A renewal or reassignment may have been admitted on this
-                    // hold already, and its run can go on.
-                    let shared = state.holds.values().any(|run| run.hold.hold_id == hold_id);
-                    ended
-                        .placed_by
-                        .filter(|_| !shared)
-                        .map(|owner| (owner, hold_id))
-                })
+            let hold = if !matches!(end, End::Used) {
+                let ended = state.holds.remove(&original);
+                match (ended, end) {
+                    (Some(ended), _) => {
+                        let hold_id = ended.hold.hold_id;
+                        // A renewal or reassignment may have been admitted on
+                        // this hold already, and its run can go on. Then giving
+                        // the hold back becomes the task of that one's end.
+                        let heir = state
+                            .holds
+                            .values_mut()
+                            .find(|run| run.hold.hold_id == hold_id);
+                        match heir {
+                            Some(heir) => {
+                                heir.placed_by = heir.placed_by.take().or(ended.placed_by);
+                                None
+                            }
+                            None => ended.placed_by.map(|owner| (Some(owner), hold_id)),
+                        }
+                    }
+                    // Routing was restarted since the grant. The stored answer
+                    // doesn't say who placed the hold.
+                    (None, End::Unused(Some(hold)))
+                        if hold.expires_at_ms > crate::now_ms()
+                            && !state
+                                .holds
+                                .values()
+                                .any(|run| run.hold.hold_id == hold.hold_id) =>
+                    {
+                        Some((None, hold.hold_id))
+                    }
+                    _ => None,
+                }
             } else {
                 let hold = state.holds.get(&original).and_then(|run| {
                     cards
                         .values()
                         .find(|card| card.hold_id.as_ref() == Some(&run.hold.hold_id))
-                        .map(|card| (card.owner.clone(), run.hold.hold_id.clone()))
+                        .map(|card| (Some(card.owner.clone()), run.hold.hold_id.clone()))
                 });
                 if hold.is_some() {
                     state.holds.remove(&original);
@@ -535,7 +577,7 @@ impl Budget {
             (cards, hold)
         };
         if let Some((owner, hold_id)) = hold {
-            if let Some(endpoint) = self.1.endpoint_for(&owner) {
+            if let Some(endpoint) = self.1.endpoint_for(owner.as_deref()) {
                 self.1.release(endpoint, &hold_id).await;
             }
         }

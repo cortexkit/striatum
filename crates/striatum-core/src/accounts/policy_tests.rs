@@ -73,6 +73,37 @@ fn chosen(decision: Decision) -> String {
     }
 }
 
+/// Bought credit pays for running work whose plan is used up. A signed-out login
+/// of the same account that stands first in the list must not hide that, or the
+/// spending limit isn't asked.
+#[test]
+fn a_renewal_beside_a_signed_out_login_still_counts_as_paid() {
+    let mut state = state(&["a", "a", "b"]);
+    let logins = &mut state.roster.as_mut().unwrap().accounts;
+    logins[0].credentials[0].credential_id = "credential-old".into();
+    logins[0].credentials[0].needs_reauth = true;
+    state.affinity = Some(affinity());
+    state.fences = vec![fence("a", ResetTime::At(NOW + 3_600_000))];
+    let context = AllocationContext {
+        renewal: true,
+        credits: std::collections::BTreeMap::from([(
+            "a".into(),
+            CreditReading {
+                spendable: true,
+                observed_at_ms: NOW,
+                prepaid: true,
+            },
+        )]),
+        ..Default::default()
+    };
+    let decision = decide_with_context(&request(), &state, NOW, &context);
+    let Outcome::Admit(admission) = decision.outcome else {
+        panic!("{decision:?}");
+    };
+    assert_eq!(admission.credential_id, "credential-a");
+    assert!(admission.uses_paid_credits);
+}
+
 #[test]
 fn hold_controls_apply_in_order_to_any_blocking_window() {
     let mut state = state(&["a", "b"]);

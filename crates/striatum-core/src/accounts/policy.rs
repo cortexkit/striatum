@@ -55,6 +55,9 @@ pub struct AllocationContext {
     /// The request extends the lease of work that already runs on the
     /// conversation's pin. It stays on that login or is refused.
     pub renewal: bool,
+    /// The request extends a pin whose run is over. A new request's rules
+    /// decide, but only about the pin's own login.
+    pub renewal_without_run: bool,
     /// Account-wide route fences exclude cold placement without hiding vault identities.
     pub route_fenced: BTreeSet<String>,
     /// Accounts that are only paused, after a transient error or a route fence,

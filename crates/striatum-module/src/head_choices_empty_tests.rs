@@ -301,3 +301,41 @@ async fn serving_bytes_match_empty_picker_vectors() {
         );
     }
 }
+
+/// Another login would change nothing for a model that a chat can't use.
+#[tokio::test]
+async fn picker_gives_no_reason_when_a_working_login_serves_unusable_models() {
+    let _clock = InjectedClock::set(NOW);
+    let harness = picker();
+    for model in ["unscored", "deprecated", "no-tools"] {
+        publish(
+            &harness,
+            json!({FIRST:[{"provider":"openai","models":[model]}], SECOND:[]}),
+        );
+        for selected in [None, Some(FIRST)] {
+            check_empty(&query_harness(&harness, RUNNER, selected).await, None);
+        }
+        // Nothing on this list needs a login of that provider.
+        check_empty(
+            &query_harness(&harness, RUNNER, Some(SECOND)).await,
+            Some("no_login_fits"),
+        );
+    }
+    relist(&harness, "example-no-login", vec![]);
+    check_empty(
+        &query_harness(&harness, RUNNER, None).await,
+        Some("no_login_fits"),
+    );
+}
+
+#[tokio::test]
+async fn picker_gives_no_reason_when_the_vaults_list_is_too_old() {
+    let _clock = InjectedClock::set(NOW);
+    let harness = picker();
+    let _later = InjectedClock::set(NOW + 25 * 60 * MINUTE);
+    observe_catalog(&harness);
+    publish(&harness, json!({FIRST:first_model(), SECOND:[]}));
+    for selected in [None, Some(FIRST)] {
+        check_empty(&query_harness(&harness, RUNNER, selected).await, None);
+    }
+}

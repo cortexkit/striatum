@@ -318,6 +318,13 @@ pub(crate) fn choices_for_harness_with_effort_detail(
                 // A credential alone does not establish that the runner places a model.
                 if !choices(PickerMode::FindSettingsExclusion).is_empty() {
                     EmptyReason::SwitchedOff
+                } else if !credentials.listing_serves_selection(now_ms)
+                    || a_login_serves_a_listed_model(&facts, runner, credentials, config)
+                {
+                    // Either the vault's list is too old to judge its logins, or
+                    // a login works and the models are what a chat can't use.
+                    // Another login would change nothing.
+                    return Ok(reply);
                 } else {
                     EmptyReason::NoLoginFits
                 }
@@ -326,6 +333,30 @@ pub(crate) fn choices_for_harness_with_effort_detail(
         reply["empty"] = json!({"reason": reason});
     }
     Ok(reply)
+}
+
+/// Whether a login that works, or none at all, serves a model on the runner's
+/// list, whatever keeps that model out of a chat.
+fn a_login_serves_a_listed_model(
+    facts: &[ModelFact],
+    runner: &routing_v1::runners::EffectiveRunner,
+    credentials: &BrocaCredentials,
+    config: &config_overrides::LiveConfig,
+) -> bool {
+    let accounts = PickerAccounts {
+        credentials,
+        config,
+        providers: facts.iter().collect(),
+    };
+    facts.iter().any(|fact| {
+        let capacity = format!("{}/{}", fact.provider_id, fact.model_id);
+        runner.has_keyless_model(&capacity)
+            || (runner.reaches_picker_model(&capacity)
+                && accounts
+                    .reachable_credentials(runner, fact)
+                    .iter()
+                    .any(|row| row.condition.is_none()))
+    })
 }
 
 /// With no runner chosen in the settings UI, a model leaves chat only when

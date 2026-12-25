@@ -56,6 +56,11 @@ pub(super) fn prepare_and_admit(
     let (class, selection) = decision_class(&parsed, ctx)?;
     let priced = class == striatum_core::accounts::AllowedAccountClass::PricedPerTokenOnly;
     let bound = BoundTier::read(&parsed, ctx, &provider, selection.as_ref())?;
+    let tier = bound
+        .as_ref()
+        .map(|bound| bound.tier)
+        .or(parsed.service_tier);
+    refuse_unread_tier_inputs(&parsed, ctx, tier.as_ref().map(|tier| tier.as_str()))?;
     let model = normalize(&parsed.model);
     let mut unqualified = BTreeMap::new();
     // Keep unavailable credentials in this roster. The allocator must stay on
@@ -120,17 +125,12 @@ pub(super) fn prepare_and_admit(
     parsed.unqualified_logins = unqualified;
     // The request runs on this login or not at all, so the level is judged for
     // it only. Another one with room must not decide it.
-    let own_login = if parsed.service_tier.is_some() {
-        crate::account_state::published(ctx.store, ctx.now_ms)
-            .and_then(|state| match &parsed.fork_of {
-                Some(fork) => state.fork_login(ctx.store, principal, &fork.admission_id, &provider),
-                None => Ok(state.running_login(principal, &provider, |salt| {
-                    conversation_hash(salt, principal, &parsed.conversation_key)
-                })),
-            })
-            .map_err(store_error)?
-    } else {
-        None
+    let own_login = match (&parsed.fork_of, parsed.service_tier) {
+        (_, None) => None,
+        (Some(fork), Some(_)) => crate::account_state::published(ctx.store, ctx.now_ms)
+            .and_then(|state| state.fork_login(ctx.store, principal, &fork.admission_id, &provider))
+            .map_err(store_error)?,
+        (None, Some(_)) => parsed.renewed_run.own_login().map(str::to_owned),
     };
     parsed.service_tier_chosen = prepare_service_tier(
         &mut parsed,

@@ -508,6 +508,9 @@ pub(crate) struct AccountForParams {
     /// refused, never moved.
     #[serde(skip)]
     pub(super) unqualified_logins: BTreeMap<String, fork::Unqualified>,
+    /// For a renewal: whether the run that it extends still runs.
+    #[serde(skip)]
+    pub(super) renewed_run: renewal::RenewedRun,
     /// Routing generated `admission_id` itself (a continuation's reservation),
     /// so no earlier admission can hold it and the writer skips its keyed
     /// existence check.
@@ -584,7 +587,22 @@ impl AccountForParams {
     /// A fork runs on its parent's login and a renewal on the login its work
     /// already uses. Neither is placed anywhere else.
     pub(super) fn keeps_login(&self) -> bool {
-        self.fork_of.is_some() || self.mode == RequestMode::Renew
+        self.fork_of.is_some() || self.extends_running_work()
+    }
+
+    /// A renewal, unless its run is known to be over.
+    pub(super) fn extends_running_work(&self) -> bool {
+        self.mode == RequestMode::Renew
+            && !matches!(self.renewed_run, renewal::RenewedRun::Over { .. })
+    }
+
+    /// The accounts that this request can be placed on: the runner's list, or
+    /// the pin's own login alone for a renewal whose run is over.
+    pub(super) fn offered(&self) -> Option<&CandidatesParams> {
+        match &self.renewed_run {
+            renewal::RenewedRun::Over { own: Some(own) } => Some(own),
+            _ => self.candidates.as_ref(),
+        }
     }
 
     pub(crate) fn scope_fork_parent(&mut self, key: impl FnOnce(&str) -> String) {
@@ -615,6 +633,7 @@ impl AccountForParams {
             service_tier_chosen: None,
             bound_tier: None,
             unqualified_logins: BTreeMap::new(),
+            renewed_run: Default::default(),
             admission_id_generated: false,
             parent_conversation_key: serde_json::from_value(optional("parent_conversation_key"))
                 .map_err(|e| invalid(e.to_string()))?,
@@ -730,8 +749,13 @@ impl AccountForParams {
         self.affinity_model.as_deref().unwrap_or(&self.model)
     }
 
+    pub(super) fn pin_to_renew(&self) -> Option<(&str, u64)> {
+        let pin = self.expected_pin.as_ref()?;
+        (self.mode == RequestMode::Renew).then_some((pin.id.as_str(), pin.generation))
+    }
+
     pub(super) fn offers_pair(&self, account: &str, credential: &str) -> bool {
-        self.candidates.as_ref().is_none_or(|candidates| {
+        self.offered().is_none_or(|candidates| {
             candidates.accounts.iter().any(|candidate| {
                 candidate.account_id == account && candidate.credential_id == credential
             })
@@ -1081,6 +1105,39 @@ fn retired_model_refusal(provider: &str, model: &str) -> OpReply {
     )
 }
 
+/// A level other than Standard can't be judged before routing has read what the
+/// models, the plans and the runner offer. Taking "not read" for "not offered"
+/// would end work for good that only has to wait a moment after a start.
+pub(super) fn refuse_unread_tier_inputs(
+    parsed: &AccountForParams,
+    ctx: &Ctx<'_>,
+    tier: Option<&str>,
+) -> Result<(), OpReply> {
+    let unobserved = tier.filter(|tier| *tier != "standard").and_then(|_| {
+        ctx.classes.as_ref().and_then(|classes| {
+            crate::service_tiers::unobserved_account_input(&classes.credentials).or_else(|| {
+                crate::routing_v1::runners::tier_view_unknown(
+                    &classes.credentials,
+                    &parsed.caller.runner,
+                    ctx.now_ms,
+                )
+                .then_some("routing just started and hasn't read the runner's service tiers yet")
+            })
+        })
+    });
+    let Some(reason) = unobserved else {
+        return Ok(());
+    };
+    Err(because(
+        "service_tier_input_unobserved",
+        OpReply::typed(
+            "account_selection_unavailable",
+            "Routing has just started and hasn't yet loaded what it needs to judge this service tier. Retry in 3 seconds; a bound decision keeps its tier.",
+            service_tier_refusal_detail(parsed, reason, Some(3_000)),
+        ),
+    ))
+}
+
 /// Prepare the roster and run the admission command. `Err` is a refusal made
 /// before the writer, which the caller must check against a closed admission
 /// of the same id before answering.
@@ -1094,7 +1151,10 @@ pub(super) fn prepare_and_admit(
     limits: Option<&crate::routing_v1::resolved_limits::CallerBearingLimits>,
 ) -> Result<OpReply, OpReply> {
     let published = crate::account_state::published(ctx.store, ctx.now_ms).map_err(store_error)?;
-    if parsed.mode != RequestMode::Renew
+    if parsed.mode == RequestMode::Renew {
+        parsed.renewed_run = renewal::renewed_run(&parsed, principal, ctx, &provider, &published);
+    }
+    if !parsed.extends_running_work()
         && published
             .block_state()
             .is_some_and(|blocks| blocks.model_is_retired(&provider, &normalize(&parsed.model)))
@@ -1123,28 +1183,7 @@ pub(super) fn prepare_and_admit(
     let tier = bound_tier
         .as_deref()
         .or_else(|| parsed.service_tier.map(|tier| tier.as_str()));
-    let unobserved = tier.filter(|tier| *tier != "standard").and_then(|_| {
-        ctx.classes.as_ref().and_then(|classes| {
-            crate::service_tiers::unobserved_account_input(&classes.credentials).or_else(|| {
-                crate::routing_v1::runners::tier_view_unknown(
-                    &classes.credentials,
-                    &parsed.caller.runner,
-                    ctx.now_ms,
-                )
-                .then_some("routing just started and hasn't read the runner's service tiers yet")
-            })
-        })
-    });
-    if let Some(reason) = unobserved {
-        return Err(because(
-            "service_tier_input_unobserved",
-            OpReply::typed(
-                "account_selection_unavailable",
-                "Routing has just started and hasn't yet loaded what it needs to judge this service tier. Retry in 3 seconds; a bound decision keeps its tier.",
-                service_tier_refusal_detail(&parsed, reason, Some(3_000)),
-            ),
-        ));
-    }
+    refuse_unread_tier_inputs(&parsed, ctx, tier)?;
     let keep_route_fenced = parsed.fork_of.is_none();
     let (mut roster, mut route_fenced, class, selection, bound_tier) =
         match prepare_roster(&parsed, ctx, keep_route_fenced) {
@@ -1193,6 +1232,7 @@ pub(super) fn prepare_and_admit(
         let running = published.running_login(principal, &provider, |salt| {
             conversation_hash(salt, principal, &parsed.conversation_key)
         });
+        let own = parsed.renewed_run.own_login().map(str::to_owned);
         match prepare_service_tier(
             &mut parsed,
             ctx,
@@ -1201,7 +1241,12 @@ pub(super) fn prepare_and_admit(
             None,
             &mut route_fenced,
             false,
-            running.as_deref().map_or(OwnLogin::None, OwnLogin::Running),
+            match (&own, &running) {
+                // Another login with room must not decide the level of this one.
+                (Some(login), _) => OwnLogin::Only(login),
+                (None, Some(login)) => OwnLogin::Running(login),
+                (None, None) => OwnLogin::None,
+            },
         ) {
             Ok(tier) => tier,
             Err(reply) => return Err(reply),
@@ -1233,7 +1278,7 @@ pub(super) fn prepare_and_admit(
         && !roster.roster.as_ref().is_some_and(|roster| {
             roster.accounts.iter().any(|account| {
                 !route_fenced.contains_key(&account.account_id)
-                    && parsed.candidates.as_ref().is_none_or(|candidates| {
+                    && parsed.offered().is_none_or(|candidates| {
                         candidates.accounts.iter().any(|candidate| {
                             candidate.account_id == account.account_id
                                 && account.credentials.iter().any(|credential| {
@@ -1605,7 +1650,7 @@ pub(super) fn prepare_roster(
                 .unwrap_or_else(|| parsed.initial_input_bytes.div_ceil(4)),
         );
         let detail = classes.filter_login_conditions(&mut roster, |account, credential| {
-            parsed.candidates.as_ref().is_none_or(|candidates| {
+            parsed.offered().is_none_or(|candidates| {
                 candidates.accounts.iter().any(|candidate| {
                     candidate.account_id == account && candidate.credential_id == credential
                 })
@@ -1993,9 +2038,7 @@ pub(super) fn serve_with_details(
         details.replayed_move = replayed_move;
         return Ok(reply);
     }
-    if params.mode != RequestMode::Renew
-        && tx.model_is_retired(provider, &normalize(&params.model))?
-    {
+    if !params.extends_running_work() && tx.model_is_retired(provider, &normalize(&params.model))? {
         // A report may have committed between request preparation and this admit.
         return Ok(retired_model_refusal(provider, &params.model));
     }
@@ -2025,7 +2068,7 @@ pub(super) fn serve_with_details(
     let transient_pauses = ctx
         .classes
         .as_ref()
-        .filter(|_| !established && params.candidates.is_none() && !params.keeps_login())
+        .filter(|_| !established && params.offered().is_none() && !params.keeps_login())
         .map(|classes| classes.transient_pauses(roster, provider, &params.model))
         .unwrap_or_default();
     if let Some(expected) = &params.expected_pin {
@@ -2038,7 +2081,7 @@ pub(super) fn serve_with_details(
             return Ok(pin_conflict(affinity_row.as_ref(), expected));
         }
     }
-    let renewal = params.mode == RequestMode::Renew;
+    let renewal = params.extends_running_work();
     if let Some(refusal) = affinity_row
         .as_ref()
         .filter(|_| renewal)
@@ -2071,6 +2114,7 @@ pub(super) fn serve_with_details(
         });
     inputs.hold_ok = params.hold_ok;
     inputs.renewal = renewal;
+    inputs.renewal_without_run = matches!(params.renewed_run, renewal::RenewedRun::Over { .. });
     inputs.continuation_pin_view = continuation_pin_view;
     inputs.last_percent.clone_from(&params.opened.last_percent);
     inputs.at_limit.clone_from(&params.opened.at_limit);
@@ -2317,6 +2361,18 @@ pub(super) fn serve_with_details(
         operator_override: None,
         policy: policy.clone(),
     };
+    if let (true, Some(pin), Some(roster)) =
+        (inputs.renewal_without_run, &affinity_row, &mut state.roster)
+    {
+        // The answer names the pin's own login, never another one of its account.
+        for account in &mut roster.accounts {
+            if account.account_id == pin.account_id {
+                account
+                    .credentials
+                    .retain(|record| record.credential_id == pin.credential_id);
+            }
+        }
+    }
     let request = params.request(principal, affinity_row.is_none());
     let mut reserved_probe = false;
     let mut lost_probe_fences = BTreeMap::new();
@@ -2807,6 +2863,9 @@ pub(super) fn serve_with_details(
                 {
                     budget.note_run(
                         tx.live_run_on_pin(principal, &hash, provider, &pin.account_id)
+                            // A run that never reported its start isn't counted
+                            // as live for long, but it's still the renewed one.
+                            .or_else(|| params.renewed_run.running().map(str::to_owned))
                             .map(|key| crate::routing_v1::budget::ServedRun {
                                 admission_id: crate::routing_v1::accounts::sent_admission_id(
                                     principal, key,
