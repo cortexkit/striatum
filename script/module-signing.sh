@@ -20,6 +20,11 @@ identifier="ck-striatum"
 sign() {
   codesign -f -s - -o runtime --identifier "$identifier" "$1"
 }
+# macOS files permissions under the signature, so a program that the release
+# workflow signed with CortexKit's Developer ID keeps it.
+has_release_signature() {
+  codesign --verify --strict -R "=identifier \"$identifier\" and anchor apple generic and certificate leaf[subject.OU] = \"5R5846NBPW\" and certificate 1[field.1.2.840.113635.100.6.2.6]" "$1" 2>/dev/null
+}
 case "$operation" in
   sign) sign "$binary" ;;
   verify) exec python3 "$ROOT/script/verify-module-signing.py" "$binary" "$kind" ;;
@@ -48,12 +53,12 @@ case "$operation" in
     trap 'exit 1' INT TERM
     staged="$scratch/ckdev-${identifier#ck-}"
     cp "$binary" "$staged"
-    sign "$staged"
+    has_release_signature "$staged" || sign "$staged"
     if [ -e "$dest" ]; then cp -p "$dest" "$scratch/old"; existed=1; fi
     mv -f "$staged" "$dest"
     installed=1
-    # Re-sign at the final path and inspect that path, not the staging artifact.
-    sign "$dest"
+    # Inspect the final path, not the staging artifact, and re-sign there.
+    has_release_signature "$dest" || sign "$dest"
     python3 "$ROOT/script/verify-module-signing.py" "$dest" "$kind"
     accepted=1
     finished=1
