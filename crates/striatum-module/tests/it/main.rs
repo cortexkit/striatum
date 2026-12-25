@@ -14,3 +14,5 @@ mod routing_child_tests;
 mod routing_config_startup;
 mod slow_start_tests;
 mod store_template_tests;
+#[cfg(windows)]
+mod windows_program_info_tests;

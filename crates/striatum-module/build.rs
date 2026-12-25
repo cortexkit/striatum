@@ -1,6 +1,14 @@
+use cortexkit_windows_program_info::{embed, module_name, Program};
 use sha2::{Digest, Sha256};
 
 fn main() {
+    // Windows shows a person this name, for example in Task Manager and when its
+    // firewall asks, instead of the file's name.
+    embed(&Program {
+        file: "ck-striatum",
+        description: module_name("striatum"),
+        version: env!("CARGO_PKG_VERSION"),
+    });
     println!("cargo:rerun-if-env-changed=CK_BUILD_GIT_SHA");
     println!("cargo:rerun-if-env-changed=CK_BUILD_GIT_DIRTY");
     println!("cargo:rerun-if-changed=../../Cargo.lock");

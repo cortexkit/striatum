@@ -2,7 +2,6 @@
 
 mod problem;
 mod projects;
-mod repeated_key;
 mod session;
 #[cfg(test)]
 #[path = "managed_settings/test_daemon/tests.rs"]
@@ -45,18 +44,11 @@ pub(super) fn parse_layer_document(document: &str) -> Result<Value, String> {
 }
 
 /// Read a settings file by the rules of the CortexKit service, which refuses more
-/// than a plain JSON reader does. Its error names no place, so look for one.
+/// than a plain JSON reader does.
 fn parse_as_the_service(document: &str) -> Result<Value, String> {
+    // The plain reader's error says where the text stops being JSON.
     let value = parse_layer_document(document)?;
-    parse_layer(document.as_bytes()).map_err(|error| {
-        subc_jsonc::jsonc_to_json(document)
-            .ok()
-            .and_then(|json| repeated_key::find(&json))
-            .map_or_else(
-                || error.to_string(),
-                |path| format!("{path} stands twice; keep one of the two"),
-            )
-    })?;
+    parse_layer(document.as_bytes()).map_err(|error| error.to_string())?;
     Ok(value)
 }
 

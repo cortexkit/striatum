@@ -117,14 +117,14 @@ fn read<T>(
 
 /// Whether the database's write-ahead log would keep a read-only connection
 /// busy for about ten seconds, longer than a check may take, and then make it
-/// fail.
+/// fail. The shared check looks for a damaged header; this looks for a log that
+/// ends after its header, as a process leaves it that dies before it has written
+/// the first page.
 ///
-/// A normal open takes a log without a usable header, or with nothing after it,
-/// for an empty one. A read-only one does too, but because it may not write the
-/// shared memory, it then compares the salt in the log's header with the one it
-/// kept. It kept zeros, so it assumes that somebody has just changed the log, and
-/// starts over until it gives up. A header with a wrong checksum doesn't cause
-/// this, because SQLite keeps the salt of that one.
+/// A normal open takes such a log for an empty one. A read-only one does too, but
+/// because it may not write the shared memory, it then compares the salt in the
+/// log's header with the one it kept. It kept zeros, so it assumes that somebody
+/// has just changed the log, and starts over until it gives up.
 fn log_stalls_a_read_only_open(database: &Path) -> io::Result<bool> {
     const HEADER: usize = 32;
     let mut log = database.as_os_str().to_os_string();
@@ -135,17 +135,7 @@ fn log_stalls_a_read_only_open(database: &Path) -> io::Result<bool> {
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
         Err(error) => return Err(error),
     };
-    if start.len() < HEADER {
-        return Ok(false);
-    }
-    let number = |at: usize| u32::from_be_bytes([0, 1, 2, 3].map(|byte| start[at + byte]));
-    let page_size = number(8);
-    let taken_for_empty = start.len() == HEADER
-        || !matches!(number(0), 0x377f_0682 | 0x377f_0683)
-        || !page_size.is_power_of_two()
-        || !(512..=65536).contains(&page_size);
-    let salt = &start[16..24];
-    Ok(taken_for_empty && salt.iter().any(|&byte| byte != 0))
+    Ok(start.len() == HEADER && start[16..24].iter().any(|&byte| byte != 0))
 }
 
 /// Look at both files while neither is in use. An error names the file that

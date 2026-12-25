@@ -131,10 +131,8 @@ fn the_offline_check_names_a_key_that_stands_twice() {
             "/runners/1/module",
         ),
     ] {
-        assert_eq!(
-            check(document).unwrap_err(),
-            format!("{path} stands twice; keep one of the two")
-        );
+        let error = check(document).unwrap_err();
+        assert!(error.contains(path), "{path}: {error}");
     }
     // The same name in two different places is fine.
     check(r#"{"providers":{"google":{"pin_only":true},"openai":{"pin_only":true}}}"#).unwrap();
