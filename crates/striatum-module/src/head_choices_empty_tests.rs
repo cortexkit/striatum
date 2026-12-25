@@ -1,0 +1,303 @@
+use super::{fixture, ids, picker_params, query_harness, reserved};
+use crate::routing_clock::InjectedClock;
+use crate::routing_v1::runners::DescribeCache;
+use cortexkit_claustrum_client::{
+    ListedCredential, ListedCredentialCondition, ScopedCredentialListing,
+};
+use serde_json::{json, Value};
+use std::sync::Arc;
+use subc_protocol::FrameType;
+
+const RUNNER: &str = "example-picker";
+const FIRST: &str = "example-first";
+const SECOND: &str = "example-second";
+const ATTACH: &str = "example-attach";
+const NON_STARTING: &str = "example-attach-only";
+const NOW: u64 = 1_800_000_000_000;
+const MINUTE: u64 = 60_000;
+
+fn observe_catalog(harness: &super::Harness) {
+    let modules = json!([
+        {"module_id":RUNNER,"nonce_verified":true,"role_declarations":{"routing/v1":{"runner":{
+            "follows_account_choice":true, "harnesses":[FIRST, SECOND, ATTACH],
+            "harness_limits":{ATTACH:{"starts_sessions":false}}
+        }}}},
+        {"module_id":NON_STARTING,"nonce_verified":true,"role_declarations":{"routing/v1":{"runner":{
+            "follows_account_choice":true, "starts_sessions":false
+        }}}}
+    ]);
+    DescribeCache::default().catalog(
+        &modules,
+        &[],
+        &mut harness.credentials().lock().unwrap(),
+        crate::now_ms() as i64,
+    );
+}
+
+fn picker() -> Arc<super::Harness> {
+    let (harness, _) = fixture();
+    observe_catalog(&harness);
+    harness
+}
+
+fn publish(harness: &super::Harness, lists: Value) {
+    harness.publish_runner_serves(
+        RUNNER,
+        &json!({"generation":"example-list","harnesses":lists}),
+    );
+}
+
+fn first_model() -> Value {
+    json!([{"provider":"openai","models":["a-head"]}])
+}
+
+fn relist(harness: &super::Harness, view: &str, rows: Vec<ListedCredential>) {
+    assert!(harness.credentials().lock().unwrap().apply_listing(
+        &ScopedCredentialListing {
+            view: view.into(),
+            credentials: rows,
+            ..Default::default()
+        },
+        crate::now_ms(),
+    ));
+}
+
+fn check_empty(reply: &Value, reason: Option<&str>) {
+    assert_eq!(reply["models"], json!([]), "{reply}");
+    assert_eq!(
+        reply.get("empty").cloned(),
+        reason.map(|reason| json!({"reason":reason})),
+        "{reply}"
+    );
+}
+
+#[tokio::test]
+async fn picker_reports_list_pending_until_models_arrive() {
+    let _clock = InjectedClock::set(NOW);
+    let harness = picker();
+    for selected in [None, Some(FIRST)] {
+        check_empty(
+            &query_harness(&harness, RUNNER, selected).await,
+            Some("list_pending"),
+        );
+    }
+    publish(&harness, json!({FIRST:first_model()}));
+    for selected in [None, Some(FIRST)] {
+        let reply = query_harness(&harness, RUNNER, selected).await;
+        assert_eq!(ids(&reply), ["openai/a-head"]);
+        assert!(reply.get("empty").is_none(), "{reply}");
+    }
+    for runner in ["example-unknown", NON_STARTING] {
+        check_empty(&query_harness(&harness, runner, None).await, None);
+    }
+}
+
+#[tokio::test]
+async fn picker_reports_no_login_and_settings_exclusions_with_current_lists() {
+    let _clock = InjectedClock::set(NOW);
+    let harness = picker();
+    let logins = harness
+        .credentials()
+        .lock()
+        .unwrap()
+        .listed_credentials()
+        .to_vec();
+    publish(&harness, json!({FIRST:first_model(), SECOND:[]}));
+    relist(&harness, "example-no-login", vec![]);
+    for selected in [None, Some(FIRST)] {
+        check_empty(
+            &query_harness(&harness, RUNNER, selected).await,
+            Some("no_login_fits"),
+        );
+    }
+    let mut signed_out = logins
+        .iter()
+        .find(|row| row.id == "openai-account")
+        .unwrap()
+        .clone();
+    signed_out.condition = Some(ListedCredentialCondition {
+        reason: "needs_reauth".into(),
+        since_ms: NOW as _,
+    });
+    relist(&harness, "example-signed-out", vec![signed_out]);
+    check_empty(
+        &query_harness(&harness, RUNNER, Some(FIRST)).await,
+        Some("no_login_fits"),
+    );
+
+    relist(&harness, "example-restored", logins);
+    harness.edit_config(|config| config["providers"]["openai"]["not_for"] = json!(["head"]));
+    for selected in [None, Some(FIRST)] {
+        check_empty(
+            &query_harness(&harness, RUNNER, selected).await,
+            Some("switched_off"),
+        );
+    }
+    check_empty(
+        &query_harness(&harness, RUNNER, Some(SECOND)).await,
+        Some("no_login_fits"),
+    );
+}
+
+#[tokio::test]
+async fn picker_missing_window_expires_and_restarts_after_a_new_list() {
+    let _clock = InjectedClock::set(NOW);
+    let harness = picker();
+    for (elapsed, expected) in [
+        (3 * MINUTE - 1, Some("list_pending")),
+        (3 * MINUTE + 1, None),
+    ] {
+        let _clock = InjectedClock::set(NOW + elapsed);
+        observe_catalog(&harness);
+        for selected in [None, Some(FIRST)] {
+            check_empty(&query_harness(&harness, RUNNER, selected).await, expected);
+        }
+    }
+
+    let arrived = NOW + 4 * MINUTE;
+    let _clock = InjectedClock::set(arrived);
+    publish(&harness, json!({FIRST:first_model()}));
+    assert_eq!(
+        ids(&query_harness(&harness, RUNNER, Some(FIRST)).await),
+        ["openai/a-head"]
+    );
+    for (elapsed, expected) in [
+        (5 * MINUTE + 1, Some("list_pending")),
+        (8 * MINUTE + 1, None),
+    ] {
+        let _clock = InjectedClock::set(arrived + elapsed);
+        for selected in [None, Some(FIRST)] {
+            check_empty(&query_harness(&harness, RUNNER, selected).await, expected);
+        }
+    }
+}
+
+#[tokio::test]
+async fn picker_judges_current_lists_when_other_starting_harnesses_never_answer() {
+    let _clock = InjectedClock::set(NOW);
+    let harness = picker();
+    let logins = harness
+        .credentials()
+        .lock()
+        .unwrap()
+        .listed_credentials()
+        .to_vec();
+    harness.edit_config(|config| config["providers"]["openai"]["not_for"] = json!(["head"]));
+    publish(&harness, json!({FIRST:first_model()}));
+    check_empty(
+        &query_harness(&harness, RUNNER, None).await,
+        Some("list_pending"),
+    );
+    check_empty(
+        &query_harness(&harness, RUNNER, Some(FIRST)).await,
+        Some("switched_off"),
+    );
+
+    let _clock = InjectedClock::set(NOW + 60 * MINUTE);
+    relist(&harness, "example-renewed-logins", logins);
+    publish(&harness, json!({FIRST:first_model()}));
+    check_empty(
+        &query_harness(&harness, RUNNER, None).await,
+        Some("switched_off"),
+    );
+    check_empty(&query_harness(&harness, RUNNER, Some(SECOND)).await, None);
+
+    // Omitting FIRST from a later reply does not invalidate its retained list.
+    publish(&harness, json!({SECOND:[]}));
+    check_empty(
+        &query_harness(&harness, RUNNER, Some(FIRST)).await,
+        Some("switched_off"),
+    );
+}
+
+#[tokio::test]
+async fn picker_gateway_key_counts_only_on_the_harness_that_lists_it() {
+    use crate::routing_v1::gateway_tests::{fixture, RUNNER};
+
+    let harness = fixture();
+    let rows = harness
+        .credentials()
+        .lock()
+        .unwrap()
+        .listed_credentials()
+        .iter()
+        .filter(|row| row.auth_method.as_deref() == Some("gateway"))
+        .cloned()
+        .collect::<Vec<_>>();
+    assert_eq!(rows.len(), 1);
+    relist(&harness, "example-gateway-only", rows);
+    check_empty(
+        &query_harness(&harness, RUNNER, Some("direct-api")).await,
+        Some("no_login_fits"),
+    );
+    let reply = query_harness(&harness, RUNNER, Some("claude-code")).await;
+    assert_eq!(ids(&reply), ["anthropic-gw-acme/claude"]);
+    assert!(reply.get("empty").is_none(), "{reply}");
+}
+
+#[tokio::test]
+async fn serving_bytes_match_empty_picker_vectors() {
+    use sha2::{Digest, Sha256};
+    use std::{
+        fs,
+        path::{Path, PathBuf},
+    };
+
+    let _clock = InjectedClock::set(NOW);
+    let harness = picker();
+    let logins = harness
+        .credentials()
+        .lock()
+        .unwrap()
+        .listed_credentials()
+        .to_vec();
+    let route = harness.bind(reserved("occipital"), None).await;
+    let mut cases = serde_json::Map::new();
+    for (case, runner, reason) in [
+        ("list-pending", RUNNER, Some("list_pending")),
+        ("no-login-fits", RUNNER, Some("no_login_fits")),
+        ("switched-off", RUNNER, Some("switched_off")),
+        ("unknown-runner", "example-unknown", None),
+    ] {
+        match case {
+            "no-login-fits" => {
+                publish(&harness, json!({FIRST:first_model(), SECOND:[]}));
+                relist(&harness, "example-no-login", vec![]);
+            }
+            "switched-off" => {
+                relist(&harness, "example-restored", logins.clone());
+                harness.edit_config(|config| {
+                    config["providers"]["openai"]["not_for"] = json!(["head"])
+                });
+            }
+            _ => {}
+        }
+        let request = json!({"method":"route.head_choices","params":picker_params(runner, None)});
+        let (ty, reply) = route.call("route.head_choices", &request["params"]).await;
+        assert_eq!(ty, FrameType::Response, "{reply}");
+        check_empty(&reply["result"], reason);
+        cases.insert(case.into(), json!({"request":request,"reply":reply}));
+    }
+    let directory = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../test-vectors/route-head-choices-empty-v1");
+    let output = std::env::var_os("UPDATE_ROUTE_HEAD_CHOICES_EMPTY_VECTORS").map(|path| {
+        if path == "1" {
+            directory.clone()
+        } else {
+            PathBuf::from(path)
+        }
+    });
+    let bytes = serde_json::to_vec(&cases).unwrap();
+    let sums = format!("{:x}  empty.json\n", Sha256::digest(&bytes));
+    if let Some(output) = output {
+        fs::create_dir_all(&output).unwrap();
+        fs::write(output.join("empty.json"), bytes).unwrap();
+        fs::write(output.join("SHA256SUMS"), sums).unwrap();
+    } else {
+        assert_eq!(bytes, fs::read(directory.join("empty.json")).unwrap());
+        assert_eq!(
+            sums,
+            fs::read_to_string(directory.join("SHA256SUMS")).unwrap()
+        );
+    }
+}

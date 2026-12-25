@@ -152,6 +152,12 @@ impl DescribeCache {
                 || (!present.contains(module.as_str())
                     && policies.iter().any(|policy| policy.module == *module))
         });
+        credentials
+            .runner_list_absences
+            .retain(|module, _| policies.iter().any(|policy| policy.module == *module));
+        for policy in policies {
+            observe_lists(credentials, &policy.module, now);
+        }
         self.failed.retain(|module| {
             self.modules.contains(module)
                 || credentials.runner_describe_observed.contains_key(module)
@@ -217,6 +223,7 @@ impl DescribeCache {
             credentials.runner_serves.remove(module);
             true
         };
+        observe_lists(credentials, module, now);
         let tiers = super::service_tiers_from_describe(describe);
         if ((has("service_tier") || describe.get("service_tiers_by_provider").is_some())
             && tiers.is_none())
@@ -324,6 +331,19 @@ impl DescribeCache {
             .runner_describe_observed
             .retain(|module, _| fresh.contains(module));
     }
+}
+
+fn observe_lists(credentials: &mut BrocaCredentials, module: &str, now: i64) {
+    let credentials = &mut **credentials;
+    let declared = credentials
+        .runner_declarations
+        .get(module)
+        .and_then(|declaration| declaration.harnesses.as_deref());
+    credentials
+        .runner_list_absences
+        .entry(module.to_owned())
+        .or_default()
+        .observe(declared, credentials.runner_serves.get(module), now);
 }
 
 fn warn_invalid_capabilities_once(module: &str) {
