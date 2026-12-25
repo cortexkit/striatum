@@ -315,3 +315,43 @@ async fn a_renewal_or_fork_waits_until_the_level_can_be_judged() {
         }
     }
 }
+
+/// The provider decides whether running work goes on past a limit. Its level
+/// is part of it: another one would rebuild the prompt cache.
+#[tokio::test]
+async fn a_renewal_keeps_its_level_past_a_limit() {
+    let _clock = crate::InjectedClock::set(NOW);
+    let (harness, _) = setup(&["pro_200", "pro_200"], true, true);
+    let runner = harness.bind(reserved(RUNNER), None).await;
+    let first = runner
+        .call(
+            "route.account_for",
+            &account_request("running", Some("fast")),
+        )
+        .await;
+    assert_eq!(first.0, FrameType::Response, "{}", first.1);
+    let first = &first.1["result"];
+    assert_eq!(first["service_tier_chosen"], "fast");
+    let reported = runner
+        .call(
+            "route.account_observe",
+            &json!({"admission_id":"running", "event_id":"limit",
+                "kind":"account_limit_exhausted", "limit_window":"five_hour",
+                "observed_at_ms":NOW, "resets_at_ms":NOW+3_600_000,
+                "resets_at_source":"header"}),
+        )
+        .await;
+    assert_eq!(reported.0, FrameType::Response, "{}", reported.1);
+    // Without a start report, a run stops counting as one in flight after a minute.
+    for at in [NOW, NOW + 61_000] {
+        let _clock = crate::InjectedClock::set(at);
+        let request = renewed(
+            first,
+            account_request(&format!("running/renew/{at}"), Some("fast")),
+        );
+        let granted = runner.call("route.account_for", &request).await;
+        assert_eq!(granted.0, FrameType::Response, "{}", granted.1);
+        assert_eq!(granted.1["result"]["account"], first["account"]);
+        assert_eq!(granted.1["result"]["service_tier_chosen"], "fast");
+    }
+}

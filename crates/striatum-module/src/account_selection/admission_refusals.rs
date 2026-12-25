@@ -270,7 +270,8 @@ pub(super) fn prepare_service_tier(
             &registry,
             class == striatum_core::accounts::AllowedAccountClass::PricedPerTokenOnly,
             own_login,
-            false,
+            // A limit doesn't change the level of a run that goes on.
+            parsed.extends_running_work(),
         );
         let allowed =
             classes.service_tier_accounts(&normalize(&parsed.provider), &normalize(&parsed.model));
