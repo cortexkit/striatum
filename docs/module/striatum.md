@@ -940,9 +940,21 @@ Routing's program, `ck-striatum`, is in CortexKit's program folder rather than o
 
 ### Offline diagnostics
 
-`ck doctor` checks routing's settings file and whether `store.db` or `history.db` was upgraded by a newer routing build; `ck upgrade` installs the newest release in that case. Run `ck-striatum --check-config` to see why a settings file was rejected. `ck doctor --full` also checks both databases for damage; use Backup & Restore in the Alfonso Desktop app to recover a damaged `store.db`. A finding about `history.db` that says nothing has to be done is only for your information: routing replaces that file by itself.
+`ck doctor` checks routing's settings file and whether `store.db` or `history.db` was upgraded by a newer routing build; `ck upgrade` installs the newest release in that case. Run `ck-striatum --check-config` to see why a settings file was rejected. `ck doctor --full` also checks both databases for damage; [Put a backup back](#put-a-backup-back) says what to do about a damaged `store.db`. A finding about `history.db` that says nothing has to be done is only for your information: routing replaces that file by itself.
 
 The version and integrity checks, and the check that both files belong together, need routing stopped. If routing or another program has either database in use, `ck doctor` reports `store.in_use` and names the file it skipped. Files that a crashed routing left behind don't count as in use: the check reads them, including the newest changes in the write-ahead log. It reports `store.not_checked` if nobody seems to use a database but reading it isn't possible without changing a file, for example after an interrupted write, which routing undoes at its next start. The finding says why. Checks are read-only and offer no automatic fixes. Routing writes logs to stderr, which the CortexKit service captures in `run/logs/striatum.stderr.log`; `ck doctor` reads that file for routing's log lines.
+
+### Put a backup back
+
+Backup and Restore gives you `store.db` from a day you choose, but puts it into a folder of its own. To use it:
+
+1. In the Alfonso Desktop app, restore AI Model Routing's data into an empty folder.
+2. Run `ck module stop striatum`.
+3. In routing's data folder, move `store.db` to another place, and with it `store.db-wal`, `store.db-shm` and `store.db-journal` if they are there. They belong to the old database. Left behind, they can damage the restored one.
+4. Copy the restored `store.db` into the data folder.
+5. Run `ck module start striatum`.
+
+`history.db` can stay. If it doesn't match the restored `store.db`, routing starts an empty one by itself. What routing noted after the backup is gone: its decisions and usage records, which account serves each conversation, and which accounts and models are blocked for a while. The last two come back by themselves as requests run. Your settings aren't in these files and don't change.
 
 ### Live health
 
