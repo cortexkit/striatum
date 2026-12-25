@@ -3,6 +3,10 @@
 > [!WARNING]
 > **Alpha.** AI Model Routing is part of the CortexKit alpha, which is open to
 > everybody. It works, but expect rough edges and changes between versions.
+>
+> **Install:** it comes with CortexKit. On macOS and Linux:
+> `curl -fsSL https://cortexkit.io/install | bash`. On Windows, in PowerShell:
+> `irm https://cortexkit.io/install/win | iex`.
 
 Striatum is CortexKit's AI model routing module. For each model call, it chooses the
 provider/model route and the account that should serve it, using the model
