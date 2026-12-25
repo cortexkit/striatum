@@ -240,6 +240,11 @@ impl ClassContext {
         earliest(self.class(fact, priced).rows.into_iter().filter_map(|row| {
             if self.account_id(row) != account
                 || !params.is_none_or(|params| params.offers_pair(account, &row.id))
+                // This login waits longer than the account's first one.
+                || (params.is_none()
+                    && self
+                        .limited_until(provider, model, account, &row.id)
+                        .is_some_and(|own| own > until))
             {
                 return None;
             }

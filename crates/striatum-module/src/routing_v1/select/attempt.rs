@@ -576,7 +576,7 @@ pub(super) fn prepare(
                     .by_capacity
                     .entry(route.capacity_key)
                     .or_default();
-                if block.lifetime == striatum_core::blocks::LifetimeClass::Quota {
+                if block.out_of_quota() {
                     state.quota_exhausted_until = block.reset_at_ms.map(|reset| reset as f64);
                     state.quota_pressure = Some(1.0);
                 } else {

@@ -90,20 +90,23 @@ fn accounts(
         .iter()
         .map(|account| {
             let ready = account.condition.is_none() && usable.contains(&account.id);
-            let (config, now_ms) = (&shown.config, shown.known.classes.now_ms);
+            let classes = &shown.known.classes;
+            let unusable = || classes.unusable_reason(plan_id, &account.id);
+            let (config, now_ms) = (&shown.config, classes.now_ms);
             let usage = Usage::read(plan_id, &account.id, config, now_ms, deps, quota, ready);
             let state = if let Some(condition) = &account.condition {
                 condition.clone()
             } else if ready {
                 "ready".into()
-            } else if usage.limited || fenced(plan_id, &account.id, shown) {
+            } else if usage.limited
+                || fenced(plan_id, &account.id, shown)
+                || (unusable().is_none() && classes.limit_reported(plan_id, &account.id))
+            {
                 "out_of_quota".into()
             } else {
                 "unavailable".into()
             };
-            let reason = (state == "unavailable")
-                .then(|| shown.known.classes.unusable_reason(plan_id, &account.id))
-                .flatten();
+            let reason = (state == "unavailable").then(unusable).flatten();
             AccountRow {
                 account_id: account.id.clone(),
                 label: account.label.clone(),

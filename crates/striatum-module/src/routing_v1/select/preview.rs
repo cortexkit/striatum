@@ -1019,7 +1019,7 @@ impl<'a> Selection<'a> {
             });
         }
         if let Some(block) = self.account_blocks.get(&route.route_key) {
-            return if block.lifetime == striatum_core::blocks::LifetimeClass::Quota {
+            return if block.out_of_quota() {
                 Readiness::OutOfQuota {
                     until_ms: block.reset_at_ms.and_then(|at| u64::try_from(at).ok()),
                 }

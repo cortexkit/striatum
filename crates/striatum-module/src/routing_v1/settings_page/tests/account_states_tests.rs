@@ -148,3 +148,35 @@ async fn an_account_that_cannot_be_used_says_why() {
         );
     }
 }
+
+/// Its reading still shows room, but the provider refused its only model for a
+/// spending limit, so no job gets it until the next test.
+#[tokio::test]
+async fn an_account_behind_a_reported_limit_is_out_of_quota() {
+    let _clock = crate::InjectedClock::set(NOW);
+    let harness = computer();
+    harness
+        .store()
+        .record_billing_account_route_fence(&AccountRouteFence {
+            provider: PLAN.into(),
+            credential_id: format!("oauth:{PLAN}:open"),
+            model: MODEL.into(),
+            until_ms: NOW as i64 + 120_000,
+            decision_id: "example-decision".into(),
+            recorded_at: NOW as i64,
+        })
+        .unwrap();
+    hold(&harness);
+    let state = |shown: Value| {
+        let accounts = find(&shown["plans"], PLAN)["accounts"].clone();
+        let open = accounts
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["account_id"] == "example-open");
+        open.unwrap()["state"].clone()
+    };
+    assert_eq!(state(page(&harness).await), "out_of_quota");
+    let _due = crate::InjectedClock::set(NOW + 120_000);
+    assert_eq!(state(page(&harness).await), "ready");
+}
