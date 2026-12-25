@@ -110,3 +110,33 @@ async fn a_renewal_is_refused_when_its_login_is_gone() {
         assert_eq!(reply.1["code"], "auth_required", "{}", reply.1);
     }
 }
+
+/// The vault can hold two logins of one account, for example after somebody
+/// signed in again. Whatever became of the other one, the login in use counts.
+#[tokio::test]
+async fn a_renewal_keeps_its_login_beside_another_one_of_the_same_account() {
+    let _clock = crate::InjectedClock::set(NOW);
+    for other_state in ["needs_reauth", "active"] {
+        let (harness, mut credentials) = fixture();
+        let runner = harness.bind(reserved("class-runner"), None).await;
+        let running = parent(&runner).await;
+        let mut rows = credentials.listed_credentials().to_vec();
+        let mut other = rows.iter().find(|row| row.id == PARENT).unwrap().clone();
+        other.id = "oauth:anthropic:aaa".into();
+        other.state = other_state.into();
+        rows.insert(0, other);
+        credentials.apply_listing(
+            &ScopedCredentialListing {
+                view: "two-logins".into(),
+                credentials: rows,
+                ..Default::default()
+            },
+            NOW,
+        );
+        harness.set_credentials(credentials);
+        let reply = runner
+            .call("route.account_for", &renewal("parent/renew/1", &running))
+            .await;
+        assert_kept(&reply, &running);
+    }
+}

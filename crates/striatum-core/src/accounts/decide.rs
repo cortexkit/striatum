@@ -429,11 +429,13 @@ impl<'a> Allocator<'a> {
     /// work goes on is the provider's to say. An answer that names another
     /// account would count the work where it doesn't run.
     fn renew(mut self, affinity: &ConversationAffinity) -> Decision {
-        let record = self.view_for(&affinity.account_id).and_then(|view| {
-            view.credentials
-                .iter()
-                .find(|record| record.credential_id == affinity.credential_id)
-        });
+        // Several sign-ins of one account can stand in the list one by one.
+        let record = self
+            .views
+            .iter()
+            .filter(|view| view.account_id == affinity.account_id)
+            .flat_map(|view| &view.credentials)
+            .find(|record| record.credential_id == affinity.credential_id);
         let usable = self.state.roster.is_none() || record.is_some_and(|it| !it.needs_reauth);
         // `plans_only` asks for a plan after the renewal itself was refused for
         // its cost. A renewal has nowhere else to go.
@@ -816,8 +818,9 @@ impl<'a> Allocator<'a> {
         self.using_credits(account)
             || (self.spendable_credit(account).is_some()
                 && self
-                    .view_for(account)
-                    .is_some_and(|view| self.free_exhausted(view)))
+                    .views
+                    .iter()
+                    .any(|view| view.account_id == account && self.free_exhausted(view)))
     }
 
     /// Another account can serve this conversation from its plan right now.
