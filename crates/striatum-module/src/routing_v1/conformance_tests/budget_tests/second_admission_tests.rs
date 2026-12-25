@@ -5,16 +5,12 @@
 //! each test lists what routing must answer to every request and what it then
 //! asks the Spending Tracker. The key of a grant is compared with the recording.
 //!
-//! Two recorded replies differ from routing's:
-//! - `conflict` has the second question refused, because the runner's list of
-//!   keys has changed since the first. For requests that name their `caller`,
-//!   routing leaves that list out of the comparison, because it may change
-//!   between two attempts. It repeats the first grant.
-//! - `moved` has routing move the run from a plan's key to a paid one. Routing
-//!   never does: a run that started on a plan must not go on with money by itself.
-//!
-//! Beside each of the two, a changed copy of the requests reaches the situation
-//! that the recording is about.
+//! Two more tests play the same requests under other conditions, where routing
+//! must answer differently:
+//! - `conflict`, but the second question repeats the first one exactly. Routing
+//!   repeats the first grant.
+//! - `moved`, but a plan pays for the first key. Routing doesn't move the run: one
+//!   that started on a plan must not go on with money by itself.
 //!
 //! The clock stands at the recording's time, 1800000000000, so most times fit.
 //! [`play`] changes these members of the requests before it sends them:
@@ -35,7 +31,7 @@ const SECOND: &str = "example-run:00000000000000a1";
 const RECORDED_AT: u64 = 1_800_000_000_000;
 
 fn recording() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("fixtures/broca-second-admission-v1-pretag")
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("fixtures/broca-second-admission-v1-pretag-2")
 }
 
 /// The recorded requests and replies of one scenario, in order.
@@ -193,8 +189,8 @@ async fn play(
             Refused(code) => assert_eq!(reply["code"], *code, "{about}"),
             Moved => {
                 assert_eq!(result["kind"], "offer", "{about}");
-                let left = &params["exhausted"]["credential_id"];
-                assert_ne!(result["credential_id"], *left, "{about}");
+                let recorded = &exchange["reply"]["result"]["credential_id"];
+                assert_eq!(result["credential_id"], *recorded, "{about}");
             }
             Wait(code) => {
                 assert_eq!(result["kind"], "hold", "{about}");
@@ -265,30 +261,26 @@ async fn lost_answer(exchanges: Vec<Value>, second_ask: Answer) {
 }
 
 #[tokio::test]
-async fn a_run_that_lost_its_answer_gives_the_first_hold_back() {
-    lost_answer(exchanges("conflict"), Grant(Some("example-hold-1"))).await;
-}
-
-/// Without `caller`, a request counts as another one when its list of keys has
-/// changed. That form has no `terminal_reason`, either.
-#[tokio::test]
 async fn a_run_whose_second_question_conflicts_gives_the_first_hold_back() {
-    let mut exchanges = exchanges("conflict");
-    for exchange in &mut exchanges {
-        let params = exchange["request"]["params"].as_object_mut().unwrap();
-        params.remove("caller");
-        params.remove("terminal_reason");
-    }
-    lost_answer(exchanges, Refused("admission_conflict")).await;
+    lost_answer(exchanges("conflict"), Refused("admission_conflict")).await;
 }
 
-const PAID_KEY: &str = "apikey:example-paid";
-const PLAN_KEY: &str = "apikey:example-plan";
+/// The service tier is all that the recorded second question changes.
+#[tokio::test]
+async fn a_run_that_repeats_its_question_gets_the_first_grant_again() {
+    let mut exchanges = exchanges("conflict");
+    let second = exchanges[1]["request"]["params"].as_object_mut().unwrap();
+    assert_eq!(second.remove("service_tier"), Some(json!("standard")));
+    lost_answer(exchanges, Grant(Some("example-hold-1"))).await;
+}
+
+const FIRST_KEY: &str = "apikey:example-paid-a";
+const OTHER_KEY: &str = "apikey:example-paid-b";
 
 #[tokio::test]
 async fn a_run_on_a_plan_waits_for_it_and_never_asks_about_money() {
     let _clock = crate::InjectedClock::set(RECORDED_AT);
-    let (subject, runner) = computer("anthropic", &[PAID_KEY, PLAN_KEY], &[PLAN_KEY]).await;
+    let (subject, runner) = computer("anthropic", &[FIRST_KEY, OTHER_KEY], &[FIRST_KEY]).await;
     let owner = tracker(&subject, vec![]).await;
     let expected = [
         (Grant(None), NOTHING),
@@ -300,17 +292,17 @@ async fn a_run_on_a_plan_waits_for_it_and_never_asks_about_money() {
         (Noted, NOTHING),
         (Noted, NOTHING),
         (Noted, NOTHING),
+        (Noted, NOTHING),
     ];
     play(&runner, &owner, exchanges("moved"), &expected).await;
 }
 
-/// Both keys are paid by use here, and no limit applied when the run was
-/// admitted. So the move is the first time that money is held for the run.
-/// Between equal keys routing starts with the other one, so they trade names.
+/// No spending limit applies to the first key. So the move is the first time
+/// that money is held for the run.
 #[tokio::test]
 async fn a_move_places_its_first_hold_under_the_second_admission() {
     let _clock = crate::InjectedClock::set(RECORDED_AT);
-    let (subject, runner) = computer("anthropic", &[PAID_KEY, PLAN_KEY], &[]).await;
+    let (subject, runner) = computer("anthropic", &[FIRST_KEY, OTHER_KEY], &[]).await;
     let answers = vec![
         allows_without_hold(),
         allows_without_hold(),
@@ -327,19 +319,9 @@ async fn a_move_places_its_first_hold_under_the_second_admission() {
         (Noted, NOTHING),
         (Noted, NOTHING),
         (Noted, NOTHING),
+        (Noted, NOTHING),
     ];
-    let swapped = exchanges("moved")
-        .iter()
-        .map(|exchange| {
-            let text = exchange
-                .to_string()
-                .replace(PLAN_KEY, "swapped")
-                .replace(PAID_KEY, PLAN_KEY)
-                .replace("swapped", PAID_KEY);
-            serde_json::from_str(&text).unwrap()
-        })
-        .collect();
-    play(&runner, &owner, swapped, &expected).await;
+    play(&runner, &owner, exchanges("moved"), &expected).await;
     let calls = owner.calls.lock().unwrap();
     assert!(calls[2]["params"].get("hold_id").is_none(), "{calls:?}");
 }
