@@ -596,6 +596,45 @@ fn an_interrupted_write_is_reported_once_and_left_to_the_next_start() {
     );
 }
 
+/// The journal of a creation that was cut short, beside files that were put
+/// there later: a start doesn't undo anything in them.
+#[test]
+fn an_old_journal_beside_a_restored_database_is_told_from_an_interrupted_write() {
+    // Behind its first bytes, all zeros: the database had no pages before.
+    let mut journal = vec![0; 512];
+    journal[..8].copy_from_slice(&[0xd9, 0xd5, 0x05, 0xf9, 0x20, 0xa1, 0x63, 0xd7]);
+    for name in ["store", "history"] {
+        let homes = Homes::with_migrated_store();
+        let file = homes.database(format!("{name}.db"));
+        let side_file = homes.database(format!("{name}.db-journal"));
+        fs::write(&side_file, &journal).unwrap();
+        let before = fs::read(&file).unwrap();
+        for mode in [Mode::Quick, Mode::Full] {
+            let findings = homes.check(mode);
+            let id = format!("{name}.old_journal");
+            let finding = single(&findings, &id, Severity::Info);
+            assert_eq!(
+                finding.evidence(),
+                [Evidence::new("path", path_value(PathCategory::Data, &file)).unwrap()]
+            );
+            assert!(!finding.summary().contains("undone"));
+        }
+
+        // The start does what the finding promised.
+        drop(open_store(&homes).unwrap());
+        assert!(!side_file.exists());
+        assert_eq!(fs::read(&file).unwrap().len(), before.len());
+        assert!(homes.check(Mode::Full).is_empty());
+
+        // An empty file is a creation that is undone.
+        fs::write(&file, b"").unwrap();
+        fs::write(&side_file, &journal).unwrap();
+        let findings = homes.check(Mode::Quick);
+        let finding = single(&findings, "store.not_checked", Severity::Info);
+        assert!(finding.summary().contains("undone"));
+    }
+}
+
 fn damage_table_page(path: &Path, table: &str) {
     let conn = Connection::open(path).unwrap();
     let page_size: i64 = conn

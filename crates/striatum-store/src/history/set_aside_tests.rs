@@ -5,37 +5,42 @@ use striatum_core::RouteStateStore;
 const NOW: i64 = 1_800_000_000_000;
 const ACCOUNT: &str = "provider/account";
 
-struct Folder {
-    dir: ScratchDir,
+pub(in crate::history) struct Folder {
+    pub(in crate::history) dir: ScratchDir,
 }
 
 impl Folder {
-    /// A store whose archive holds one reading, at move generation 1.
-    fn used(name: &str) -> Self {
-        let folder = Self {
+    /// A folder without a store.
+    pub(in crate::history) fn new(name: &str) -> Self {
+        Self {
             dir: ScratchDir::new(name),
-        };
+        }
+    }
+
+    /// A store whose archive holds one reading, at move generation 1.
+    pub(in crate::history) fn used(name: &str) -> Self {
+        let folder = Self::new(name);
         folder.move_reading(&folder.open(), 3);
         folder
     }
 
-    fn state(&self) -> PathBuf {
+    pub(in crate::history) fn state(&self) -> PathBuf {
         self.dir.path().join("store.db")
     }
 
-    fn archive(&self) -> PathBuf {
+    pub(in crate::history) fn archive(&self) -> PathBuf {
         self.dir.path().join("history.db")
     }
 
-    fn descriptor(&self) -> StorageDescriptor {
+    pub(in crate::history) fn descriptor(&self) -> StorageDescriptor {
         dev_descriptor("set-aside-test", self.state().to_str().unwrap())
     }
 
-    fn open(&self) -> SqliteRouteStateStore {
+    pub(in crate::history) fn open(&self) -> SqliteRouteStateStore {
         SqliteRouteStateStore::open(&self.descriptor()).unwrap()
     }
 
-    fn refusal(&self) -> String {
+    pub(in crate::history) fn refusal(&self) -> String {
         SqliteRouteStateStore::open(&self.descriptor())
             .err()
             .expect("the store must be refused")
@@ -60,7 +65,7 @@ impl Folder {
     }
 
     /// Every file that belongs to a set-aside copy, by name.
-    fn copies(&self) -> Vec<String> {
+    pub(in crate::history) fn copies(&self) -> Vec<String> {
         let mut names: Vec<_> = std::fs::read_dir(self.dir.path())
             .unwrap()
             .map(|entry| entry.unwrap().file_name().into_string().unwrap())
@@ -70,7 +75,7 @@ impl Folder {
         names
     }
 
-    fn pair(&self) -> (Binding, Binding) {
+    pub(in crate::history) fn pair(&self) -> (Binding, Binding) {
         let read = |path: &Path, table: &str| {
             Connection::open(path)
                 .unwrap()
@@ -94,7 +99,7 @@ impl Folder {
 
     /// The store and its archive belong together, new history can be moved, and
     /// a restart finds nothing left to repair.
-    fn assert_works(&self, case: &str) {
+    pub(in crate::history) fn assert_works(&self, case: &str) {
         let store = self.open();
         self.move_reading(&store, 1);
         drop(store);
@@ -108,7 +113,7 @@ impl Folder {
 }
 
 /// Leave `file` as a process does that dies while SQLite is creating it.
-fn leave_unfinished_creation(file: &Path) {
+pub(in crate::history) fn leave_unfinished_creation(file: &Path) {
     // SQLite hasn't switched to a write-ahead log yet. A small cache makes it
     // write pages, and so the journal, before the commit.
     let source = file.with_file_name("unfinished");
@@ -126,7 +131,7 @@ fn leave_unfinished_creation(file: &Path) {
     }
 }
 
-fn readings(path: &Path) -> i64 {
+pub(in crate::history) fn readings(path: &Path) -> i64 {
     Connection::open(path)
         .unwrap()
         .query_row("SELECT count(*) FROM quota_reading_log", [], |row| {

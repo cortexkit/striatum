@@ -116,6 +116,12 @@ pub fn probe_pair(
     }
 }
 
+/// Whether the next start moves the journal beside this database aside instead of
+/// letting SQLite undo a write with it.
+pub fn has_stray_journal(database: &Path) -> bool {
+    history::stray_journal::is_beside(database).unwrap_or(false)
+}
+
 /// What routing left beside a history file it couldn't use.
 pub struct HistoryLeftovers {
     /// The history file that was set aside last.

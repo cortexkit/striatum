@@ -10,7 +10,9 @@ use cortexkit_doctor::store::{NotRead, Store, READ_PRAGMAS};
 use cortexkit_doctor::{
     Evidence, EvidenceValue, Finding, FindingId, Fix, Mode, PathCategory, Severity,
 };
-use striatum_store::{history_leftovers, probe_database, probe_pair, DatabaseKind, PairProbe};
+use striatum_store::{
+    has_stray_journal, history_leftovers, probe_database, probe_pair, DatabaseKind, PairProbe,
+};
 
 use crate::config_overrides::{load_offline_config, OfflineConfigError};
 use crate::DEFAULT_MODULE_ID;
@@ -136,12 +138,21 @@ fn not_read_findings(
 ) -> Result<(), CheckError> {
     let mut shared: Vec<(Finding, String, Vec<Evidence>)> = Vec::new();
     for (name, reason) in not_read {
+        let file = data.join(format!("{name}.db"));
+        // For the shared check, a journal always means that the last write is
+        // undone at the next start.
+        if matches!(reason, NotRead::InterruptedWrite) && has_stray_journal(&file) {
+            let described = described(name);
+            findings.push(finding(
+                &format!("{name}.old_journal"),
+                Severity::Info,
+                &format!("An old journal beside AI Model Routing's {described} isn't part of it, so the {described} wasn't checked. The next start moves the journal aside and keeps the {described}. Nothing has to be done."),
+                vec![path_evidence("path", PathCategory::Data, &file)?],
+            ));
+            continue;
+        }
         let told = reason.finding();
-        let path = path_evidence(
-            &format!("{name}_path"),
-            PathCategory::Data,
-            &data.join(format!("{name}.db")),
-        )?;
+        let path = path_evidence(&format!("{name}_path"), PathCategory::Data, &file)?;
         if let Some((.., paths)) = shared
             .iter_mut()
             .find(|(first, ..)| first.id() == told.id())

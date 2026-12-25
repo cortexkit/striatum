@@ -10,6 +10,7 @@ use std::time::Instant;
 pub(super) mod damage;
 pub(super) mod pair;
 pub(super) mod set_aside;
+pub(super) mod stray_journal;
 pub(super) use damage::Archive;
 pub(super) use pair::{migrate_split, refuse_moved_rows, state_binding, version};
 pub(super) use set_aside::open_paired;
