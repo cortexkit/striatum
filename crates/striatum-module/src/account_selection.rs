@@ -236,6 +236,7 @@ mod block_parity_tests;
 
 mod fact_index;
 pub(crate) use fact_index::{catalog_spelling, SpellingIndex};
+mod limit_blocks;
 mod probe_reservations;
 mod quota_route;
 pub(crate) mod recovery_view;

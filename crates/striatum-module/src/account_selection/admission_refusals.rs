@@ -843,11 +843,17 @@ fn empty_roster_refusal_scoped(
             fenced_cause = true;
             // A reset adds a check, never postpones the next quota recheck.
             // Independent non-quota origins still combine by their deadlines.
-            let row_reset = route_reset;
+            let mut row_reset = route_reset;
+            if params.is_none() {
+                // For the choice of a model, `fenced` has the first time of all
+                // logins of an account; this one may have to wait longer.
+                row_reset =
+                    row_reset.max(classes.limited_until(provider, model, &account, &row.id));
+            }
             row_resets.push(row_reset);
             windows.push((
                 row_reset,
-                route_reset
+                row_reset
                     .and_then(|at| classes.held_window(provider, model, &account, &row.id, at)),
             ));
             exclusions.push(json!({"account_id":account, "credential_id":row.id,

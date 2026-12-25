@@ -33,7 +33,7 @@ pub(super) fn quota_account_limit_refusal(
 }
 
 pub(super) fn account_block_pin_reason(block: &AccountBlock) -> PinUnavailableReason {
-    if block.lifetime == striatum_core::blocks::LifetimeClass::Quota {
+    if block.out_of_quota() {
         return PinUnavailableReason::QuotaExhausted;
     }
     // A known recovery time does not make a billing refusal quota-caused.

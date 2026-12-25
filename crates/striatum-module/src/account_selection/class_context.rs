@@ -102,10 +102,20 @@ pub(crate) struct AccountBlock {
     pub quota_reset_at_ms: Option<i64>,
     pub limit_window: Option<&'static str>,
     pub lifetime: striatum_core::blocks::LifetimeClass,
+    /// The provider named an account limit, but no reading shows it. The block
+    /// isn't quota, so its time is the next test and not a quota recheck.
+    pub account_limit: bool,
     pub credential_code: Option<String>,
 }
 
 impl AccountBlock {
+    /// Whether callers are told that the account's limit is used up, rather
+    /// than that a login is paused or refused.
+    pub(crate) fn out_of_quota(&self) -> bool {
+        self.lifetime == striatum_core::blocks::LifetimeClass::Quota
+            || (self.account_limit && self.credential_code.is_none())
+    }
+
     pub(crate) fn retry_at_ms(&self) -> Option<i64> {
         self.reset_at_ms
     }
@@ -244,6 +254,7 @@ type DueKey = (usize, String, String, i64, Option<String>, usize);
 
 #[derive(Default)]
 struct RecheckIndex {
+    limited: limit_blocks::LimitedModels,
     scopes: RecheckScopes,
     due: std::sync::Mutex<std::collections::HashMap<DueKey, bool>>,
 }
@@ -408,18 +419,18 @@ impl ClassContext {
             .chain(linked)
     }
 
-    pub(super) fn indexed_origins<'a>(
-        &'a self,
-        provider: &str,
-        account: &str,
-        credential: &str,
-        model: &str,
-    ) -> impl Iterator<Item = &'a striatum_store::FenceRecheck> {
-        let index = self.indexes.rechecks.get_or_init(|| {
+    /// The models that some login is closed for after a reported account limit.
+    pub(super) fn limited_models(&self) -> &limit_blocks::LimitedModels {
+        &self.recheck_index().limited
+    }
+
+    fn recheck_index(&self) -> &RecheckIndex {
+        self.indexes.rechecks.get_or_init(|| {
             #[cfg(test)]
             count_index_build(2);
             let mut index = RecheckIndex::default();
             for (i, origin) in self.rechecks.iter().enumerate() {
+                index.limited.note(origin);
                 let mapped = origin
                     .credential_id
                     .as_deref()
@@ -454,7 +465,17 @@ impl ClassContext {
                     .push(i);
             }
             index
-        });
+        })
+    }
+
+    pub(super) fn indexed_origins<'a>(
+        &'a self,
+        provider: &str,
+        account: &str,
+        credential: &str,
+        model: &str,
+    ) -> impl Iterator<Item = &'a striatum_store::FenceRecheck> {
+        let index = self.recheck_index();
         let mut positions = Vec::new();
         for p in std::iter::once("").chain((!provider.is_empty()).then_some(provider)) {
             let Some(accounts) = index.scopes.get(p) else {
@@ -576,8 +597,7 @@ impl ClassContext {
         block: &AccountBlock,
         priced: bool,
     ) -> bool {
-        (block.lifetime == striatum_core::blocks::LifetimeClass::NonQuota
-            && block.credential_code.is_none())
+        (!block.out_of_quota() && block.credential_code.is_none())
             || self.class(fact, priced).rows.into_iter().any(|row| {
                 self.probe_reserved_until(&fact.provider_id, &row.id)
                     .is_some()
@@ -2901,8 +2921,9 @@ impl ClassContext {
             .collect()
     }
 
-    /// The roster for one route and accounts temporarily excluded by its
-    /// applicable evidence, each with the next permitted recheck time.
+    /// The roster that the choice of a model sees for one route, and accounts
+    /// temporarily excluded by its applicable evidence, each with the next
+    /// permitted recheck time.
     pub(super) fn roster_and_fences_for(
         &self,
         provider: &str,
@@ -2910,9 +2931,10 @@ impl ClassContext {
         priced_per_token: bool,
     ) -> (RosterBuild, BTreeMap<String, i64>) {
         self.shared_roster(provider, model, priced_per_token, || {
-            let (mut roster, fenced) =
+            let (mut roster, mut fenced) =
                 self.build_route_roster(provider, model, priced_per_token, false);
             roster.skip_route_fenced(&fenced);
+            fenced.extend(self.skip_limited_logins(&mut roster, provider, model));
             (roster, fenced)
         })
     }
@@ -3036,8 +3058,14 @@ impl ClassContext {
 
     /// Accounts closed by a shared quota route fence or an account-wide backoff
     /// observation, each with its deadline. Credential-scoped route backoffs
-    /// reach admission so its atomic probe check can judge the exact credential.
-    fn route_fenced_accounts(&self, provider: &str, model: &str) -> BTreeMap<String, i64> {
+    /// reach admission so its atomic probe check can judge the exact credential;
+    /// the choice of a model leaves out some of them by itself (see
+    /// [`limit_blocks`]).
+    pub(super) fn route_fenced_accounts(
+        &self,
+        provider: &str,
+        model: &str,
+    ) -> BTreeMap<String, i64> {
         // A refusal probe must reach admission to claim its single-request
         // reservation. A quota route fence must not hide that same probe;
         // allocator quota blocks and observation backoffs still apply.
@@ -3360,6 +3388,12 @@ impl ClassContext {
         // The allocator has to know of a paused account that will serve again:
         // it waits for that account's free quota instead of paying credit.
         let (open, mut paused) = self.roster_and_fences_for(provider, model, priced);
+        if !paused.is_empty() {
+            // An account behind a reported limit isn't paused: another one goes
+            // on to its bought credit meanwhile, as it does in the admission.
+            let fenced = self.route_fenced_accounts(provider, model);
+            paused.retain(|account, _| fenced.contains_key(account));
+        }
         let fenced = !paused.is_empty();
         paused.extend(self.transient_pauses(&open, provider, model));
         if !paused.is_empty()
@@ -3369,7 +3403,9 @@ impl ClassContext {
                 .is_some_and(|roster| !roster.accounts.is_empty())
         {
             roster = if fenced {
-                self.build_route_roster(provider, model, priced, false).0
+                let mut all = self.build_route_roster(provider, model, priced, false).0;
+                self.skip_limited_logins(&mut all, provider, model);
+                all
             } else {
                 open
             };

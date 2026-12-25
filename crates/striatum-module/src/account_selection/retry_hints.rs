@@ -256,6 +256,7 @@ impl ClassContext {
             quota_reset_at_ms: None,
             limit_window: None,
             lifetime: fallback,
+            account_limit: false,
             credential_code: None,
         };
         let Some(fact) = self.fact_for(provider, model) else {
@@ -284,6 +285,7 @@ impl ClassContext {
                 }
                 non_quota = true;
                 block.lifetime = LifetimeClass::NonQuota;
+                block.account_limit |= limit_blocks::is_limit_block(origin);
                 if origin.kind == "credential" {
                     block.credential_code = self
                         .refusals

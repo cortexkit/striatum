@@ -2935,6 +2935,7 @@ impl<'a> Selection<'a> {
                         // Only the provider's quota reset can end the reserve hold.
                         reserve.reset_at_ms = reserve.quota_reset_at_ms;
                         reserve.lifetime = striatum_core::blocks::LifetimeClass::Quota;
+                        reserve.account_limit = false;
                         reserve.credential_code = None;
                         block = Some(reserve);
                     }
@@ -3393,6 +3394,7 @@ impl<'a> Selection<'a> {
                     .flatten()
             });
             let unknown = reason == PinUnavailableReason::NotAvailable;
+            let mut quota_time = true;
             if !self.keyless_routes.contains(&pin_key)
                 && ((unknown
                     && matches!(
@@ -3414,6 +3416,7 @@ impl<'a> Selection<'a> {
                 );
                 if let Some(block) = recovery {
                     reason = account_block_pin_reason(&block);
+                    quota_time = block.lifetime == striatum_core::blocks::LifetimeClass::Quota;
                     window = block.limit_window;
                     reset = block
                         .reset_at_ms
@@ -3422,7 +3425,7 @@ impl<'a> Selection<'a> {
                     reason = PinUnavailableReason::QuotaExhausted;
                 }
             }
-            if reason == PinUnavailableReason::QuotaExhausted {
+            if reason == PinUnavailableReason::QuotaExhausted && quota_time {
                 reset = super::quota_retry_hint(reset, self.now as u64);
             }
             if reason == PinUnavailableReason::QuotaExhausted
@@ -3692,10 +3695,19 @@ impl<'a> Selection<'a> {
                 .operator_config
                 .select_hold_threshold_s(&selected.model.provider_id)
                 .map_or(wait_limit, |threshold| wait_limit.min(threshold));
+            let hold = |until: i64, retry_after_s: u64| {
+                let mut refusal = Refusal::account_hold(until.max(0) as u64);
+                refusal
+                    .detail
+                    .insert("retry_after_s".into(), json!(retry_after_s));
+                refusal.detail.insert("reset_at_ms".into(), json!(until));
+                refusal
+            };
+            let (provider, model) = (&selected.model.provider_id, &selected.model.model_id);
             match classes
                 .probe(
-                    &selected.model.provider_id,
-                    &selected.model.model_id,
+                    provider,
+                    model,
                     self.priced_per_token,
                     true,
                     Some(wait_limit),
@@ -3704,17 +3716,20 @@ impl<'a> Selection<'a> {
                 .outcome
             {
                 striatum_core::accounts::Outcome::Admit(_) => return Ok(()),
-                striatum_core::accounts::Outcome::Hold(hold) => {
-                    let mut refusal = Refusal::account_hold(hold.reset_at_ms.max(0) as u64);
-                    refusal
-                        .detail
-                        .insert("retry_after_s".into(), json!(hold.retry_after_s));
-                    refusal
-                        .detail
-                        .insert("reset_at_ms".into(), json!(hold.reset_at_ms));
-                    return Err(refusal);
+                striatum_core::accounts::Outcome::Hold(held) => {
+                    return Err(hold(held.reset_at_ms, held.retry_after_s));
                 }
                 _ => {}
+            }
+            // The allocator never saw these logins, so it can't offer the wait.
+            if let Some((until, retry_after_s)) = classes.limit_hold(
+                provider,
+                model,
+                self.priced_per_token,
+                wait_limit,
+                self.conversation_key,
+            ) {
+                return Err(hold(until, retry_after_s));
             }
         }
         let ctx = account_selection::Ctx {
@@ -3837,7 +3852,7 @@ fn name_account_blocks(rows: &mut [RejectedRoute], recoveries: &HashMap<String, 
     for rejected in rows {
         if let Some(block) = recoveries.get(&rejected.route_key) {
             if block.reset_at_ms.is_some()
-                && block.lifetime == striatum_core::blocks::LifetimeClass::NonQuota
+                && !block.out_of_quota()
                 && matches!(
                     rejected.reason.as_str(),
                     "no_eligible_account"

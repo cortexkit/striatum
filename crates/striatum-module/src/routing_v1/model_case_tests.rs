@@ -16,6 +16,7 @@ use super::account_classes_tests::{account_fact, setup, NOW, OWNER, RUNNER};
 use super::conformance_tests::{reserved, Harness, Route};
 
 mod parity_tests;
+mod reported_limit_tests;
 
 const PROVIDER: &str = "synthetic";
 const MODEL: &str = "hf:zai-org/GLM-5.3";
@@ -327,10 +328,7 @@ async fn reports_about_a_model_with_capitals_block_that_model() {
             "{kind}"
         );
         assert_ne!(said[1].1, "yes", "{kind}: {said:?}");
-        // Only the admission waits for credit, for a model of any name.
-        if kind != "credit" {
-            assert_ne!(said[2].1, "itself", "{kind}: {said:?}");
-        }
+        assert_ne!(said[2].1, "itself", "{kind}: {said:?}");
         // A limit makes a named model wait at its admission, not here.
         if !matches!(kind, "credit" | "limit") {
             assert_ne!(said[0].1, "yes", "{kind}: {said:?}");

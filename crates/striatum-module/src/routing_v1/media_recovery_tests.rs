@@ -523,3 +523,20 @@ async fn a_silent_call_goes_on_only_with_a_key_that_new_work_could_use() {
         }
     }
 }
+
+/// A choice doesn't name an engine whose only key the admission would refuse.
+#[tokio::test]
+async fn an_engine_behind_a_spending_limit_is_chosen_again_when_its_test_is_due() {
+    let _clock = crate::InjectedClock::set(BACKOFF_AT);
+    let harness = google();
+    let route = harness.bind(reserved("colliculus"), None).await;
+    selected(&route, &request()).await;
+    assert_eq!(admit(&route, FIRST, None).await.0, FrameType::Response);
+    backoff(&route, FIRST, BACKOFF_AT, RETRY_AT).await;
+    let (frame, reply) = route.call("route.select", &request()).await;
+    assert_eq!(frame, FrameType::Error, "{reply}");
+    assert_eq!(reply["code"], "no_route", "{reply}");
+    let _due = crate::InjectedClock::set(PROBE_AT);
+    let decision = selected(&route, &request()).await["decision_id"].clone();
+    assert_probe(admit(&route, PROBE, Some(&decision)).await);
+}
