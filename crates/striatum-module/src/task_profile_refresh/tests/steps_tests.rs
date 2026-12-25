@@ -45,7 +45,7 @@ fn apply_catalog(
     models: serde_json::Value,
 ) {
     let snapshot = crate::fusiform_catalog::decode_catalog_get(
-        &serde_json::to_vec(&serde_json::json!({
+        serde_json::to_vec(&serde_json::json!({
             "catalog_version": version, "resolved_at_ms": version, "models": models,
         }))
         .unwrap(),
