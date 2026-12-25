@@ -164,6 +164,8 @@ pub(super) struct RequestIndexes {
     readings: std::sync::OnceLock<std::sync::Arc<ReadingIndex>>,
     rechecks: std::sync::OnceLock<RecheckIndex>,
     pub(super) facts: std::sync::OnceLock<std::sync::Arc<fact_index::FactIndex>>,
+    /// Built only for a request that names a model the catalog spells otherwise.
+    pub(super) spellings: std::sync::OnceLock<std::sync::Arc<fact_index::SpellingIndex>>,
     probe_holds: std::sync::Mutex<std::collections::HashMap<ProbeHoldKey, i64>>,
     /// The shared answers of contexts equal to this one. A clone looks them up
     /// again, because it can be changed.
@@ -209,6 +211,7 @@ impl RequestIndexes {
             blocks: self.blocks.clone(),
             readings: self.readings.clone(),
             facts: self.facts.clone(),
+            spellings: self.spellings.clone(),
             answers: self.answers.clone(),
             ..self.clone()
         }
@@ -943,6 +946,7 @@ impl ClassContext {
         facts.retain(|fact| fact.provider_id != provider || fact.model_id != model);
         facts.push(fact);
         self.indexes.facts.take();
+        self.indexes.spellings.take();
         self.media_route = true;
         Ok(())
     }

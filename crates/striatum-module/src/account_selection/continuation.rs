@@ -251,6 +251,7 @@ pub(crate) fn continue_account_with_call(
                 params.budget = budget.clone();
                 params.continuation_input = input.clone();
                 params.service_tier_chosen = params.service_tier;
+                params.use_catalog_spelling(ctx.classes.as_ref());
                 params
             })
         })
@@ -289,7 +290,7 @@ pub(crate) fn continue_account_with_call(
                     classes
                         .reserved_probe_accounts(
                             &normalize(&params.provider),
-                            &normalize(&params.model),
+                            &params.model,
                             &params,
                         )
                         .into_iter()
@@ -307,7 +308,7 @@ pub(crate) fn continue_account_with_call(
                 empty_roster_refusal(
                     classes,
                     &normalize(&params.provider),
-                    &normalize(&params.model),
+                    &params.model,
                     class == striatum_core::accounts::AllowedAccountClass::PricedPerTokenOnly,
                     &fenced,
                     ctx.now_ms,
@@ -450,8 +451,11 @@ pub(crate) fn continue_account_with_call(
                 return Ok(if input.is_some() { invalid_stored_state() } else { refuse("unknown_decision", "admission predates continuation support") });
             };
             if !original.is_object() || parsed.is_none() { return Ok(invalid_stored_state()); }
-            if normalize(original["provider"].as_str().unwrap_or("")) != admitted.provider
-                || normalize(original["model"].as_str().unwrap_or("")) != admitted.model {
+            let same_model = parsed.as_ref().is_some_and(|params| {
+                let spelled = |model| ctx.classes.as_ref().map_or(model, |classes| classes.catalog_spelling(&admitted.provider, model));
+                spelled(params.model.as_str()) == spelled(admitted.model.as_str())
+            });
+            if normalize(original["provider"].as_str().unwrap_or("")) != admitted.provider || !same_model {
                 return Ok(invalid_stored_state());
             }
             if previous.selection.is_none() && original["decision_id"].is_string() {

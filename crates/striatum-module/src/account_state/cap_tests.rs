@@ -106,7 +106,7 @@ fn cap_paid_admission_uses_stored_pool_provider_for_its_count() {
     assert_eq!(
         state
             .inflight
-            .count_for_model(&caps, "anthropic-platform", "a", " M1 ", T),
+            .count_for_model(&caps, "anthropic-platform", "a", "m1", T),
         2
     );
     assert_eq!(

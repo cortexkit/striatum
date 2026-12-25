@@ -153,6 +153,8 @@ mod limit_window_tests;
 #[cfg(test)]
 mod metered_tests;
 #[cfg(test)]
+mod model_case_tests;
+#[cfg(test)]
 mod named_only_tests;
 #[cfg(test)]
 mod order_tests;

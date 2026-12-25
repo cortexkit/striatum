@@ -341,6 +341,23 @@ pub fn select_seat_route_with_config(
     ))
 }
 
+/// The pin as the catalog spells it: exactly as given when a model has that
+/// key, otherwise the key of the only model that differs in case alone.
+fn catalog_spelling(pin: &str, facts: &[ModelFact]) -> String {
+    let pin = pin.trim();
+    let mut keys: Vec<String> = facts
+        .iter()
+        .map(|fact| crate::model_facts::make_capacity_key(&fact.provider_id, &fact.model_id))
+        .filter(|key| key.eq_ignore_ascii_case(pin))
+        .collect();
+    keys.sort_unstable();
+    keys.dedup();
+    match keys.as_slice() {
+        [only] => only.clone(),
+        _ => pin.to_string(),
+    }
+}
+
 fn select_pinned(
     pin: &str,
     input: &SeatRouteInput<'_>,
@@ -349,8 +366,11 @@ fn select_pinned(
     rejected: &[crate::model_router::RejectedRoute],
     _config: &RoutingConfig,
 ) -> Result<SeatRouteSelection, SeatRouteError> {
-    let pin_key = pin.trim().to_ascii_lowercase();
-    if pin_key.split('/').filter(|part| !part.is_empty()).count() != 2 {
+    let pin_key = catalog_spelling(pin, &input.facts);
+    if !pin_key
+        .split_once('/')
+        .is_some_and(|(provider, model)| !provider.is_empty() && !model.is_empty())
+    {
         return Err(SeatRouteError::ModelPinUnavailable {
             pin: pin.to_string(),
             detail: "a model pin must name one exact canonical provider/model".to_string(),

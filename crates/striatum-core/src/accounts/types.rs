@@ -239,7 +239,7 @@ pub struct CredentialRecord {
 pub enum ModelReach {
     /// No restriction is known.
     All,
-    /// Only these normalized model ids.
+    /// Only these model ids, in the catalog's spelling.
     Only(Vec<String>),
 }
 

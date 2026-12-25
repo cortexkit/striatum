@@ -27,6 +27,8 @@ use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 
+mod model_names_tests;
+
 /// Runner ids. Runners declare themselves; routing code never names one.
 const RUNNER_IDS: &[&str] = &["broca", "opencode", "pi"];
 
@@ -696,7 +698,17 @@ struct Finding {
 
 /// Every listed id named by a string literal in `files` (relative path and
 /// source), outside test code and the exempt functions.
-fn census(files: &[(String, String)], ids: &BTreeMap<String, BTreeSet<IdClass>>) -> Vec<Finding> {
+/// One scanned file as the program is built from it.
+struct Production<'a> {
+    path: &'a str,
+    source: &'a str,
+    lexed: Lexed,
+    /// The parts compiled only for tests.
+    test_only: Vec<(usize, usize)>,
+}
+
+/// The files of the program itself, without modules that only tests have.
+fn production(files: &[(String, String)]) -> Vec<Production<'_>> {
     let lexed = files
         .iter()
         .map(|(path, source)| (path, source, lex(source)))
@@ -718,13 +730,27 @@ fn census(files: &[(String, String)], ids: &BTreeMap<String, BTreeSet<IdClass>>)
         })
     };
 
+    lexed
+        .into_iter()
+        .filter(|(path, _, _)| !structure[path.as_str()].whole_file && !in_test_module(path))
+        .map(|(path, source, lexed)| Production {
+            path,
+            source,
+            lexed,
+            test_only: structure[path.as_str()].ranges.clone(),
+        })
+        .collect()
+}
+
+fn census(files: &[(String, String)], ids: &BTreeMap<String, BTreeSet<IdClass>>) -> Vec<Finding> {
     let mut findings = Vec::new();
-    for (path, source, lexed) in &lexed {
-        let excluded = &structure[path.as_str()];
-        if excluded.whole_file || in_test_module(path) {
-            continue;
-        }
-        let mut ranges = excluded.ranges.clone();
+    for file in production(files) {
+        let Production {
+            path,
+            source,
+            lexed,
+            test_only: mut ranges,
+        } = file;
         ranges.extend(exempt_ranges(path, &lexed.code));
         for literal in &lexed.literals {
             if ranges

@@ -191,11 +191,11 @@ impl ResolvedCaps {
 
     /// Presence is only a cheap prefilter. Admission still reads the account's
     /// effective cap, including its more-specific unlimited overrides.
-    pub(crate) fn model_can_cap(&self, provider: &str, normalized_model: &str) -> bool {
+    pub(crate) fn model_can_cap(&self, provider: &str, model: &str) -> bool {
         self.providers.get(provider).is_some_and(|caps| {
             caps.presence
                 .models
-                .get(normalized_model)
+                .get(model)
                 .copied()
                 .unwrap_or(caps.presence.default)
         })
@@ -232,14 +232,13 @@ impl ResolvedCaps {
     }
 
     pub(crate) fn cap(&self, provider: &str, account: &str, model: &str) -> EffectiveCap {
-        let model = crate::account_selection::normalize(model);
         let Some(provider) = self.providers.get(provider) else {
             return EffectiveCap::default();
         };
         let account = provider.accounts.get(account).unwrap_or(&provider.default);
         account
             .models
-            .get(&model)
+            .get(model)
             .copied()
             .unwrap_or(account.default)
     }
@@ -268,6 +267,9 @@ pub(crate) struct CapInputs {
     /// Settings name a split workspace by its vault id; each seat is its own
     /// account and takes that workspace's cap.
     seats: crate::seat_accounts::SeatAccounts,
+    /// The catalog's model names. A cap applies to the model it names even when
+    /// it's written with other capitals.
+    spellings: Arc<crate::account_selection::SpellingIndex>,
     warned: std::collections::BTreeSet<String>,
     selection_cache: Arc<SelectionCapCache>,
 }
@@ -318,6 +320,14 @@ impl CapInputs {
     pub(crate) fn publish_settings(&mut self, settings: &CapSettings) {
         if &self.settings != settings {
             self.settings = settings.clone();
+            self.rebuild();
+        }
+    }
+
+    pub(crate) fn publish_models(&mut self, facts: &[striatum_core::ModelFact]) {
+        let spellings = crate::account_selection::SpellingIndex::of(facts);
+        if *self.spellings != spellings {
+            self.spellings = spellings.into();
             self.rebuild();
         }
     }
@@ -388,7 +398,7 @@ impl CapInputs {
                     for (key, limit) in models {
                         if let Some(model) = model_for_provider(key, provider) {
                             out.models.insert(
-                                model.to_owned(),
+                                self.spellings.spelled(provider, model).to_owned(),
                                 EffectiveCap {
                                     limit: Some(*limit),
                                     scope: CapScope::AccountModel,
@@ -398,15 +408,23 @@ impl CapInputs {
                     }
                 }
             }
-            for (key, value) in &settings.models {
-                if let Some(model) = model_for_provider(key, provider) {
-                    out.models.insert(
-                        model.to_owned(),
-                        EffectiveCap {
-                            limit: value.limit.value(),
-                            scope: CapScope::AccountModel,
-                        },
-                    );
+            // An entry spelled like the catalog comes last, so that it wins
+            // over one for the same model with other capitals.
+            for exact in [false, true] {
+                for (key, value) in &settings.models {
+                    let Some(model) = model_for_provider(key, provider) else {
+                        continue;
+                    };
+                    let spelled = self.spellings.spelled(provider, model);
+                    if (spelled == model) == exact {
+                        out.models.insert(
+                            spelled.to_owned(),
+                            EffectiveCap {
+                                limit: value.limit.value(),
+                                scope: CapScope::AccountModel,
+                            },
+                        );
+                    }
                 }
             }
         }

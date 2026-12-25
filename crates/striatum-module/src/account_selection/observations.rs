@@ -1003,7 +1003,7 @@ fn refused_model_pool(
     now: EpochMs,
     policy: &AllocatorPolicy,
 ) -> Option<striatum_core::accounts::PoolKey> {
-    let capacity = format!("{}/{}", normalize(provider), normalize(model));
+    let capacity = format!("{}/{model}", normalize(provider));
     let pool = match reading
         .filter(|reading| striatum_core::accounts::pools::fresh_for_recovery(reading, now, policy))
     {
@@ -1030,11 +1030,10 @@ fn refused_model_pool(
             }
         }
         None => {
-            let model_id = normalize(model);
             let family = striatum_core::quota_extract::antigravity_pool_for_capacity(&capacity)?;
             if model_pools
                 .iter()
-                .any(|entry| model_id.starts_with(entry.model_prefix.as_str()))
+                .any(|entry| model.starts_with(entry.model_prefix.as_str()))
             {
                 return None;
             }
@@ -1078,8 +1077,7 @@ fn apply_confirmation(
             // duration separately. Keep both parts so another period of the
             // same pool cannot clear this block.
             if let ObservationKind::BrocaLimitExhausted { pool: Some(id), .. } = &observation.kind {
-                if striatum_core::quota_extract::requires_account_pool(&normalize(&admission.model))
-                {
+                if striatum_core::quota_extract::requires_account_pool(&admission.model) {
                     if let Some((name, minutes)) =
                         striatum_core::quota_extract::antigravity_pool_key_for_window(id)
                     {

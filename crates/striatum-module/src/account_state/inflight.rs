@@ -455,8 +455,7 @@ impl InflightLedger {
         model: &str,
         now: i64,
     ) -> usize {
-        let model = crate::account_selection::normalize(model);
-        let count = caps.cap_count(provider, account, &model);
+        let count = caps.cap_count(provider, account, model);
         self.count_for_scope(caps, provider, account, count, now)
     }
 
@@ -473,8 +472,7 @@ impl InflightLedger {
         if conversation.is_empty() {
             return false;
         }
-        let model = crate::account_selection::normalize(model);
-        let scope = caps.cap_count(provider, account, &model);
+        let scope = caps.cap_count(provider, account, model);
         self.accounts
             .get(&(provider.to_owned(), account.to_owned()))
             .is_some_and(|entries| {
@@ -514,8 +512,7 @@ impl InflightLedger {
         cap: u64,
         now: i64,
     ) -> Option<i64> {
-        let model = crate::account_selection::normalize(model);
-        let scope = caps.cap_count(provider, account, &model);
+        let scope = caps.cap_count(provider, account, model);
         let entries = self
             .accounts
             .get(&(provider.to_owned(), account.to_owned()))?;

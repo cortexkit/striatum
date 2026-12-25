@@ -215,7 +215,7 @@ fn cap_per_model_keys_share_settings_admission_identity_matching() {
         assert_eq!(
             input
                 .resolved
-                .cap("anthropic-platform", "a", " Model-A ")
+                .cap("anthropic-platform", "a", "model-a")
                 .limit,
             Some(2)
         );
@@ -224,6 +224,7 @@ fn cap_per_model_keys_share_settings_admission_identity_matching() {
             "anthropic-platform/model-a",
             "model-a[variant]",
             "model-a/pool",
+            " Model-A ",
         ] {
             assert_eq!(
                 input.resolved.cap("anthropic-platform", "a", model).limit,
@@ -232,6 +233,42 @@ fn cap_per_model_keys_share_settings_admission_identity_matching() {
         }
         assert_eq!(input.resolved.cap("anthropic", "a", "model-a").limit, None);
     }
+}
+
+/// A cap applies to the model it names, however the entry is spelled. The
+/// entry spelled like the catalog wins over another one for the same model,
+/// and where two models differ in case alone each has its own.
+#[test]
+fn cap_model_entries_are_brought_into_the_catalogs_spelling() {
+    let facts = |models: &[&str]| -> Vec<_> {
+        models
+            .iter()
+            .map(|model| crate::tests::fact("synthetic", model))
+            .collect()
+    };
+    let limit = |input: &CapInputs, model: &str| input.resolved.cap("synthetic", "a", model).limit;
+    let mut input = inputs(
+        "account",
+        json!({"models":{
+            "synthetic/hf:zai-org/glm-5.3":{"limit":1},
+            "synthetic/HF:zai-org/GLM-5.3":{"limit":2}
+        }}),
+    );
+    input.publish_models(&facts(&["other"]));
+    assert_eq!(limit(&input, "hf:zai-org/GLM-5.3"), None);
+
+    input.publish_models(&facts(&["hf:zai-org/GLM-5.3"]));
+    assert!(limit(&input, "hf:zai-org/GLM-5.3").is_some());
+    assert!(input
+        .resolved
+        .model_can_cap("synthetic", "hf:zai-org/GLM-5.3"));
+
+    input.publish_models(&facts(&["HF:zai-org/GLM-5.3"]));
+    assert_eq!(limit(&input, "HF:zai-org/GLM-5.3"), Some(2));
+
+    input.publish_models(&facts(&["hf:zai-org/glm-5.3", "HF:zai-org/GLM-5.3"]));
+    assert_eq!(limit(&input, "hf:zai-org/glm-5.3"), Some(1));
+    assert_eq!(limit(&input, "HF:zai-org/GLM-5.3"), Some(2));
 }
 
 #[test]
@@ -541,7 +578,7 @@ fn cap_settings_load_rejects_zero_and_model_scope() {
 }
 
 #[test]
-fn cap_paid_provider_keys_and_admission_normalization_are_exact() {
+fn cap_paid_provider_keys_and_model_names_are_exact() {
     let input = inputs(
         "account",
         json!({"models":{
@@ -549,13 +586,13 @@ fn cap_paid_provider_keys_and_admission_normalization_are_exact() {
         }}),
     );
     assert_eq!(
-        input.resolved.cap("anthropic-platform", "key", " M1 "),
+        input.resolved.cap("anthropic-platform", "key", "m1"),
         EffectiveCap {
             limit: Some(2),
             scope: CapScope::AccountModel
         }
     );
-    for model in ["m2", "anthropic/m1", "m1[variant]", "m1/pool"] {
+    for model in ["m2", "anthropic/m1", "m1[variant]", "m1/pool", " M1 ", "M1"] {
         assert_eq!(
             input.resolved.cap("anthropic-platform", "key", model),
             EffectiveCap::default()

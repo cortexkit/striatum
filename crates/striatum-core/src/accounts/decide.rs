@@ -32,7 +32,7 @@ fn previous_pin(affinity: &ConversationAffinity) -> PreviousPin {
     }
 }
 
-fn normalize(value: &str) -> String {
+fn normalize_provider(value: &str) -> String {
     value.trim().to_ascii_lowercase()
 }
 
@@ -48,9 +48,10 @@ pub fn decide_with_context(
     context: &AllocationContext,
 ) -> Decision {
     let policy = &state.policy;
-    let provider = normalize(&request.provider);
-    let model = normalize(&request.model);
-    let affinity_model = normalize(&request.affinity_model);
+    let provider = normalize_provider(&request.provider);
+    // Model names arrive in the catalog's spelling and are compared exactly.
+    let model = request.model.clone();
+    let affinity_model = request.affinity_model.clone();
     let family = policy.family_for_model(&model);
     let (request_bytes, request_bytes_estimated) = if request.initial_input_estimated {
         (policy.estimated_request_bytes.max(1), true)
@@ -993,7 +994,7 @@ impl<'a> Allocator<'a> {
         existing_affinity: bool,
     ) -> AffinityVerdict {
         use AffinityVerdict::Leave;
-        if normalize(&affinity.affinity_model) != self.affinity_model {
+        if affinity.affinity_model != self.affinity_model {
             return Leave(InvalidationReason::UserModelChange);
         }
         if existing_affinity && self.now >= affinity.expires_at_ms && !affinity.lease_active {
@@ -1403,7 +1404,7 @@ impl<'a> Allocator<'a> {
             Some(affinity)
                 if affinity.account_id == view.account_id
                     && affinity.credential_id == credential_id
-                    && normalize(&affinity.affinity_model) == self.affinity_model =>
+                    && affinity.affinity_model == self.affinity_model =>
             {
                 self.explanation.affinity = AffinityNote::Retained {
                     account_id: affinity.account_id.clone(),

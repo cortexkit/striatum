@@ -40,9 +40,11 @@ impl AccountLimits {
         consumer: Option<&str>,
     ) -> ResolvedLimits {
         let provider = normalize(provider);
-        let model = normalize(model);
+        let model = classes.map_or(model.trim(), |classes| {
+            classes.catalog_spelling(&provider, model)
+        });
         let (context, output) = classes.map_or((None, None), |classes| {
-            classes.catalog_limits_for_account(&provider, &model, method)
+            classes.catalog_limits_for_account(&provider, model, method)
         });
         // Account requests have no consumer field. Without a bound selection,
         // resolve only the rules that do not name a workload.
@@ -50,7 +52,7 @@ impl AccountLimits {
             .model_limits()
             .resolve(
                 &provider,
-                &model,
+                model,
                 context,
                 output,
                 consumer.unwrap_or_default(),
@@ -96,7 +98,7 @@ impl CallerBearingLimits {
         let selection = selection.filter(|selection| {
             self.runner.as_deref() == Some(selection.runner_module.as_str())
                 && super::accounts::same_name(provider, &selection.provider)
-                && super::accounts::same_name(model, &selection.model)
+                && model == selection.model
         });
         let mut limits = self.limits.clone();
         if let Some((path, project)) = self
