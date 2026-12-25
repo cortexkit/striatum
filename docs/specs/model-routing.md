@@ -380,8 +380,10 @@ admission, not a catalog alias or a runner:
 - `providers` keys are provider ids; `plans` keys are `provider/tier`;
   `models` keys are `provider/model`; `accounts` keys are `provider/account_id`.
   Account ids are vault account ids (or the allocator's credential account id
-  for an API key). Model ids are trimmed and lowercased as admissions store
-  them, with no variant or pool-prefix rewriting. A paid pool admission uses
+  for an API key). A model id is compared exactly as the catalog spells it, with
+  no variant or pool-prefix rewriting. An entry with other capitals applies to
+  the only model of the provider that differs in case alone, unless another
+  entry names that model exactly. A paid pool admission uses
   its pool provider, e.g. `anthropic-platform`, not `anthropic`.
 - Each value requires `limit`: a positive integer or `"none"` to lift a cap.
   Zero is rejected; use `exclude` rules for route exclusions instead.
