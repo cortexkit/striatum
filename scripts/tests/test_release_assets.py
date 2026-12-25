@@ -305,9 +305,11 @@ class ReleaseWorkflowTests(unittest.TestCase):
         publish = jobs["publish"]
         self.assertLess(publish.index("assets.py tested-run"), publish.index("actions/download-artifact@"))
         self.assertLess(publish.index("assets.py check-release"), publish.index("gh release create"))
-        last = re.split(r"^      - ", publish, flags=re.M)[-1]
-        self.assertIn("gh release create", last)
-        self.assertIn("        if: github.ref_type == 'tag' && github.event_name == 'push'\n", last)
+        # A rehearsal leaves before the one line that makes a release public.
+        self.assertEqual(workflow.count("--draft=false"), 1)
+        rehearsal_ends = publish.index("exit 0")
+        self.assertLess(publish.index("diff -r release-assets draft-assets"), rehearsal_ends)
+        self.assertLess(rehearsal_ends, publish.index("--draft=false"))
 
     def test_all_release_targets_generate_and_check_notices_before_upload(self):
         workflow = WORKFLOW.read_text(encoding="utf-8")

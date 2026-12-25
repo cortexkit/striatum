@@ -9,7 +9,7 @@ on:
   workflow_dispatch:
     inputs:
       rehearse_publishing:
-        description: Do what a tag does with the packages of an earlier run on this commit, but stop before publishing
+        description: Do what a tag does with the packages of an earlier run on this commit, up to a draft release, and delete that draft
         type: boolean
         default: false
 
@@ -416,24 +416,36 @@ jobs:
           changes: .cortexkit/release-notes/v${{ needs.verify.outputs.version }}.md
 
       - name: Upload to a draft, verify remote bytes, then publish
-        if: github.ref_type == 'tag' && github.event_name == 'push'
         shell: bash
+        env:
+          REHEARSAL: ${{ inputs.rehearse_publishing || false }}
         run: |
+          name="$GITHUB_REF_NAME"
+          flags=(--verify-tag)
+          if [[ "$REHEARSAL" == true ]]; then
+            # A draft makes no tag, and nobody outside the project sees it.
+            name="rehearsal-$GITHUB_RUN_ID"
+            flags=(--target "$RELEASE_REVISION")
+            trap 'gh release delete "$name" --yes' EXIT
           # A run that stopped halfway leaves its draft behind.
-          if draft=$(gh release view "$GITHUB_REF_NAME" --json isDraft --jq .isDraft 2>/dev/null); then
+          elif draft=$(gh release view "$name" --json isDraft --jq .isDraft 2>/dev/null); then
             if [[ "$draft" != true ]]; then
-              echo "::error::$GITHUB_REF_NAME is published already"
+              echo "::error::$name is published already"
               exit 1
             fi
-            gh release delete "$GITHUB_REF_NAME" --yes
+            gh release delete "$name" --yes
           fi
-          gh release create "$GITHUB_REF_NAME" release-assets/* --draft --verify-tag \
+          gh release create "$name" release-assets/* --draft "${flags[@]}" \
             --title "$(cat release-text/title.txt)" --notes-file release-text/text.md
-          gh release download "$GITHUB_REF_NAME" --pattern '*' --dir draft-assets
+          gh release download "$name" --pattern '*' --dir draft-assets
           diff -r release-assets draft-assets
-          tag_revision=$(gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_REF_NAME" --jq .sha)
+          if [[ "$REHEARSAL" == true ]]; then
+            echo "The rehearsal ends here; its draft is deleted." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          tag_revision=$(gh api "repos/$GITHUB_REPOSITORY/commits/$name" --jq .sha)
           if [[ "$tag_revision" != "$RELEASE_REVISION" ]]; then
-            echo "::error::tag $GITHUB_REF_NAME no longer refers to $RELEASE_REVISION; leaving the release as a draft"
+            echo "::error::tag $name no longer refers to $RELEASE_REVISION; leaving the release as a draft"
             exit 1
           fi
-          gh release edit "$GITHUB_REF_NAME" --draft=false --latest
+          gh release edit "$name" --draft=false --latest
