@@ -221,3 +221,31 @@ async fn an_unused_grant_without_a_hold_calls_nobody() {
         assert_eq!(calls.len(), asked, "{calls:?}");
     }
 }
+
+/// Without a start report a run counts as one in flight for a minute only. Its
+/// renewals still ask the run's own question, or each would place a hold.
+#[tokio::test]
+async fn renewals_of_a_run_without_a_start_report_share_one_hold() {
+    let (subject, runner) = setup(true, true).await;
+    let owner = Provider::register(
+        &subject.harness(),
+        running_owner(),
+        vec![Some(allow()), Some(allow()), Some(allow())],
+    )
+    .await;
+    let at = crate::now_ms();
+    let first = granted(&runner, &request("fixture-run")).await;
+    for (n, later) in [61_000, 20 * 60_000].into_iter().enumerate() {
+        let _clock = crate::InjectedClock::set(at + later);
+        let id = format!("fixture-run/renew/{n}");
+        let renewed = granted(&runner, &under_pin(&id, "renew", &first)).await;
+        assert_eq!(renewed["budget_hold"], first["budget_hold"]);
+    }
+    let calls = owner.calls.lock().unwrap();
+    assert_eq!(calls.len(), 3, "{calls:?}");
+    for call in calls.iter() {
+        assert_eq!(call["method"], "budget.verdict");
+        assert_eq!(call["params"]["request_id"], "fixture-run");
+        assert!(call["params"].get("hold_id").is_none(), "{call}");
+    }
+}

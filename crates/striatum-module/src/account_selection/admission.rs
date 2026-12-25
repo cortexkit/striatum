@@ -2863,6 +2863,9 @@ pub(super) fn serve_with_details(
                 {
                     budget.note_run(
                         tx.live_run_on_pin(principal, &hash, provider, &pin.account_id)
+                            // A run that never reported its start isn't counted
+                            // as live for long, but it's still the renewed one.
+                            .or_else(|| params.renewed_run.running().map(str::to_owned))
                             .map(|key| crate::routing_v1::budget::ServedRun {
                                 admission_id: crate::routing_v1::accounts::sent_admission_id(
                                     principal, key,
