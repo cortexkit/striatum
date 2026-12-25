@@ -1,5 +1,6 @@
 use super::*;
 use cortexkit_claustrum_client::ListedCredential;
+use cortexkit_role_routing::head_choices::EmptyReason;
 use striatum_store::PublishedEfforts;
 
 mod ladder;
@@ -32,14 +33,6 @@ enum Billing {
     Subscription,
     #[serde(rename = "per_token")]
     PayPerToken,
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "snake_case")]
-enum EmptyReason {
-    ListPending,
-    NoLoginFits,
-    SwitchedOff,
 }
 
 #[derive(Clone, Copy)]
