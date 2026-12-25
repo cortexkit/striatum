@@ -34,6 +34,20 @@ enum Billing {
     PayPerToken,
 }
 
+#[derive(Serialize)]
+#[serde(rename_all = "snake_case")]
+enum EmptyReason {
+    ListPending,
+    NoLoginFits,
+    SwitchedOff,
+}
+
+#[derive(Clone, Copy)]
+enum PickerMode {
+    List,
+    FindSettingsExclusion,
+}
+
 static OPERATOR_BINDS: OnceLock<Mutex<HashMap<u16, (u32, bool)>>> = OnceLock::new();
 
 fn operator_binds() -> &'static Mutex<HashMap<u16, (u32, bool)>> {
@@ -281,20 +295,44 @@ pub(crate) fn choices_for_harness_with_effort_detail(
         );
     };
     let reasoning = serving_catalog.reasoning.as_deref().ok_or_else(not_ready)?;
-    let models = picker_models(
-        &facts,
-        &aliases,
-        reasoning,
-        &efforts,
-        &registry,
-        runner,
-        credentials,
-        config,
-        module,
-        now_ms,
-        effort_detail,
-    );
-    Ok(json!({"catalog_version": catalog_version, "runner_module": module, "models": models}))
+    let choices = |mode| {
+        picker_models(
+            &facts,
+            &aliases,
+            reasoning,
+            &efforts,
+            &registry,
+            runner,
+            credentials,
+            config,
+            module,
+            now_ms,
+            effort_detail,
+            mode,
+        )
+    };
+    let models = choices(PickerMode::List);
+    let mut reply =
+        json!({"catalog_version": catalog_version, "runner_module": module, "models": models});
+    if models.is_empty() {
+        use routing_v1::runners::PickerLists;
+
+        let reason = match runner.picker_lists(credentials, harness, now_ms) {
+            PickerLists::Pending => EmptyReason::ListPending,
+            PickerLists::Unknown => return Ok(reply),
+            PickerLists::Ready => {
+                // Check the same picker with only the admission rules removed.
+                // A credential alone does not establish that the runner places a model.
+                if !choices(PickerMode::FindSettingsExclusion).is_empty() {
+                    EmptyReason::SwitchedOff
+                } else {
+                    EmptyReason::NoLoginFits
+                }
+            }
+        };
+        reply["empty"] = json!({"reason": reason});
+    }
+    Ok(reply)
 }
 
 /// With no runner chosen in the settings UI, a model leaves chat only when
@@ -344,6 +382,7 @@ pub(crate) fn page_models(
             &policy.module,
             now_ms,
             false,
+            PickerMode::List,
         ) {
             if let (Some(provider), Some(model)) =
                 (model["provider"].as_str(), model["model"].as_str())
@@ -358,7 +397,7 @@ pub(crate) fn page_models(
 #[allow(clippy::too_many_arguments)]
 fn picker_models(
     facts: &[ModelFact],
-    aliases: &std::collections::BTreeMap<String, String>,
+    aliases: &BTreeMap<String, String>,
     reasoning: &striatum_store::ReasoningCatalog,
     efforts: &routing_v1::effort_preview::Efforts,
     registry: &routing_v1::runners::Registry,
@@ -368,6 +407,7 @@ fn picker_models(
     module: &str,
     now_ms: u64,
     effort_detail: bool,
+    mode: PickerMode,
 ) -> Vec<serde_json::Value> {
     let accounts = PickerAccounts {
         credentials,
@@ -382,7 +422,7 @@ fn picker_models(
         .map(|fact| fact.provider_id.as_str())
         .collect();
     let mut models = Vec::new();
-    for ((provider, model), mut rows) in group_models(&facts) {
+    for ((provider, model), mut rows) in group_models(facts) {
         // Match pin resolution's preference for the unqualified fact row.
         rows.sort_by(|a, b| a.variant.cmp(&b.variant));
         let fact = rows[0];
@@ -436,10 +476,13 @@ fn picker_models(
         } else {
             config_overrides::RouteCost::PayPerUse
         };
-        let allowed = |variant: Option<&str>, pinned: bool| {
-            let route = striatum_core::make_route_key(provider, model, variant);
-            config.route_allowed_with_default("head", &route, pinned, cost)
-                && registry.runs(module, &route, &capacity)
+        let allowed = |variant: Option<&str>, pinned: bool| match mode {
+            PickerMode::List => {
+                let route = striatum_core::make_route_key(provider, model, variant);
+                config.route_allowed_with_default("head", &route, pinned, cost)
+                    && registry.runs(module, &route, &capacity)
+            }
+            PickerMode::FindSettingsExclusion => runner.reaches_picker_model(&capacity),
         };
         let published = variant_policy::published(reasoning, &aliases, provider, model);
         let mut variants = supported_variants(published, &rows);
@@ -504,6 +547,9 @@ fn picker_models(
             catalog_choice.append_to(&mut choice);
         }
         models.push(choice);
+        if matches!(mode, PickerMode::FindSettingsExclusion) {
+            break;
+        }
     }
     models
 }

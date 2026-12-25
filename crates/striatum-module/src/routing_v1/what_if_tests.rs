@@ -372,6 +372,11 @@ async fn what_if_head_choices_matches_installed_declaration_and_keeps_live_state
         json!([]),
         "{policy_preview}"
     );
+    assert_eq!(
+        policy_preview["head_choices"]["empty"],
+        json!({"reason":"switched_off"}),
+        "{policy_preview}"
+    );
 
     let shared = harness.credentials();
     // Install through the same verified catalog parser used by catalog refreshes.

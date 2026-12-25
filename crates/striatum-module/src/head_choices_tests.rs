@@ -8,6 +8,9 @@ use subc_protocol::FrameType;
 use super::conformance_tests::{publish_runner_serves, reserved, Harness, Route};
 use crate::{broca_credentials::BrocaCredentials, fusiform_catalog, tests::fact};
 
+#[path = "head_choices_empty_tests.rs"]
+mod empty_tests;
+
 const RUNNER: &str = "thalamus-harness";
 const LEGACY: &str = "legacy-runner";
 const NO_TIERS: &str = "no-tiers-runner";

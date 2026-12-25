@@ -155,10 +155,11 @@ The management response's `result` contains `consumer`, `results`, `anchor_versi
 when `panel` is supplied. When the consumer's own declaration carries a
 `title`, the result also has `title` beside `consumer`; it is left out for a
 consumer without its own title, including a dotted child of a titled parent
-and a name only settings list. Media previews (`kind`) do the same. The
-public picker shape is unchanged; in what-if,
+and a name only settings list. Media previews (`kind`) do the same. In what-if,
 each head model adds the diagnostic fields `effort_source`, `variant` and
-`grade` to that shape. Each `results` row contains:
+`grade` to the public picker shape. Like `route.head_choices`, the preview can
+explain an empty picker in `empty.reason`: `list_pending`, `no_login_fits` or
+`switched_off`. Each `results` row contains:
 
 ```json
 {

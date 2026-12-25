@@ -10,6 +10,40 @@ use serde_json::Value;
 
 use super::describe_cache::LAST_GOOD_MS;
 
+const PENDING_MS: i64 = 3 * 60_000;
+
+/// A list's first missing instant, or its expiry if it is still current.
+/// Repeated polls must not make a missing harness look like it is still starting.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct ListAbsences(BTreeMap<Option<String>, i64>);
+
+impl ListAbsences {
+    pub(super) fn observe(
+        &mut self,
+        declared: Option<&[String]>,
+        serves: Option<&RunnerServes>,
+        now: i64,
+    ) {
+        let absent_since = |harness: Option<String>| {
+            let since = serves
+                .and_then(|serves| serves.lists.get(&harness))
+                .map(|list| list.at_ms.saturating_add(LAST_GOOD_MS))
+                .unwrap_or_else(|| self.0.get(&harness).copied().unwrap_or(now).min(now));
+            (harness, since)
+        };
+        self.0 = match declared {
+            Some(names) => names.iter().cloned().map(Some).map(absent_since).collect(),
+            None => BTreeMap::from([absent_since(None)]),
+        };
+    }
+
+    pub(super) fn pending(&self, harness: &Option<String>, now: i64) -> bool {
+        self.0
+            .get(harness)
+            .is_some_and(|since| now.saturating_sub(*since) < PENDING_MS)
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub(crate) struct RunnerServes {
     last_answer: Option<Arc<Value>>,

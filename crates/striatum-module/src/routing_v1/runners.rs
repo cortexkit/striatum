@@ -35,8 +35,14 @@ pub(crate) use admission::{refresh_admission_tiers, tier_view_unknown, Admission
 use catalog_attestations::CatalogAttestations;
 pub(crate) use describe_cache::DescribeCache;
 pub(crate) use harness_facts::RunnerDeclaration;
-pub(crate) use serves_cache::RunnerServes;
 use serves_cache::{IndexedEntry, ListStatus};
+pub(crate) use serves_cache::{ListAbsences, RunnerServes};
+
+pub(crate) enum PickerLists {
+    Pending,
+    Ready,
+    Unknown,
+}
 
 #[derive(Debug, Clone, Serialize)]
 pub(crate) struct EffectiveRunner {
@@ -97,6 +103,41 @@ fn is_true(value: &bool) -> bool {
 }
 
 impl EffectiveRunner {
+    pub(crate) fn picker_lists(
+        &self,
+        credentials: &BrocaCredentials,
+        selected: Option<&str>,
+        now_ms: u64,
+    ) -> PickerLists {
+        let absences = credentials.runner_list_absences.get(&self.policy.module);
+        let mut current = false;
+        for (harness, status) in &self.serves_status {
+            let relevant = match selected {
+                Some(selected) => Some(selected) == harness.as_deref(),
+                None => self.wire_declaration.as_ref().is_none_or(|declaration| {
+                    offers_starting_harness(declaration, harness.as_deref())
+                }),
+            };
+            if !relevant {
+                continue;
+            }
+            if matches!(status, ListStatus::Ready) {
+                current = true;
+            } else if absences.is_some_and(|absences| absences.pending(harness, now_ms as i64)) {
+                return PickerLists::Pending;
+            }
+        }
+        if current {
+            PickerLists::Ready
+        } else {
+            PickerLists::Unknown
+        }
+    }
+
+    pub(crate) fn reaches_picker_model(&self, capacity: &str) -> bool {
+        self.reachable_models.contains(capacity)
+    }
+
     pub(super) fn wire_declaration(&self) -> Option<&RunnerDeclaration> {
         self.wire_declaration.as_ref()
     }
@@ -167,6 +208,13 @@ fn placement_routes(
         })
 }
 
+fn offers_starting_harness(declaration: &RunnerDeclaration, harness: Option<&str>) -> bool {
+    harness.is_none()
+        || !declaration
+            .limits_for_harness(harness)
+            .is_ok_and(|limits| limits.starts_sessions == Some(false))
+}
+
 /// Collect fresh lists for the selected harness, or for all starting harnesses
 /// when the caller has not selected one. Account admission without a decision
 /// also uses harnesses that attach to an existing session rather than starting one.
@@ -194,10 +242,7 @@ fn serving_entries<'a>(
             }
             if !include_non_starting
                 && selected.is_none()
-                && harness.is_some()
-                && declaration
-                    .limits_for_harness(harness)
-                    .is_ok_and(|limits| limits.starts_sessions == Some(false))
+                && !offers_starting_harness(declaration, harness)
             {
                 continue;
             }
