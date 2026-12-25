@@ -359,6 +359,23 @@ fn watch_update(item: cortexkit_bus_client::Result<BucketItem>) -> Result<Update
     }
 }
 
+/// How many checks in a row, a second apart, found the bus disconnected.
+///
+/// The bus drops a connection when its credential expires, every ten minutes, and
+/// the client is back within milliseconds. The watch goes on by itself after that,
+/// so only a connection that stays away ends the session.
+#[derive(Default)]
+struct Outage(u32);
+
+impl Outage {
+    const CHECKS: u32 = 5;
+
+    fn lasts(&mut self, connected: bool) -> bool {
+        self.0 = if connected { 0 } else { self.0 + 1 };
+        self.0 >= Self::CHECKS
+    }
+}
+
 async fn session(client: &BusClient) -> Result<(), String> {
     let mut changes = client.connection_changes();
     changes.borrow_and_update();
@@ -380,6 +397,7 @@ async fn session(client: &BusClient) -> Result<(), String> {
         runtime.multipliers.revisions = Some(changes.clone());
     }
     let mut health = tokio::time::interval(Duration::from_secs(1));
+    let mut outage = Outage::default();
     let mut batch = Vec::new();
     let mut deadline = None;
     loop {
@@ -393,7 +411,7 @@ async fn session(client: &BusClient) -> Result<(), String> {
                 return Ok(());
             }
             _ = health.tick() => {
-                if !connected() { return Err("bus disconnected".into()); }
+                if outage.lasts(connected()) { return Err("bus disconnected".into()); }
             }
             _ = async { tokio::time::sleep_until(deadline.unwrap()).await }, if deadline.is_some() => {
                 publish_batch(std::mem::take(&mut batch)).await;
@@ -440,6 +458,21 @@ mod tests {
             revision: 1,
             value: serde_json::to_vec(&value).unwrap().into(),
         }
+    }
+
+    #[test]
+    fn only_a_lasting_disconnect_ends_the_watch() {
+        let mut outage = Outage::default();
+        for _ in 0..3 {
+            for _ in 1..Outage::CHECKS {
+                assert!(!outage.lasts(false));
+            }
+            assert!(!outage.lasts(true));
+        }
+        for _ in 1..Outage::CHECKS {
+            assert!(!outage.lasts(false));
+        }
+        assert!(outage.lasts(false));
     }
 
     #[test]
