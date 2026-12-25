@@ -18,7 +18,7 @@ env:
   # The lowest version of the CortexKit service that this release works with. On
   # a new computer, older versions refuse every request that a phone or a paired
   # app sends to routing. ci.yml tests with the first commit of this version.
-  STRIATUM_REQUIRES_CORE: '0.25.36'
+  STRIATUM_REQUIRES_CORE: '0.25.37'
 
 jobs:
   verify:
