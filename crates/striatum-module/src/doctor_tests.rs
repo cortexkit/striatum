@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 use std::fs;
-use std::io::{Seek, SeekFrom, Write};
+use std::io::{BufRead, BufReader, Seek, SeekFrom, Write};
+use std::process::{Child, Stdio};
 
 use cortexkit_doctor::FixClass;
 use cortexkit_test_support::ScratchDir;
@@ -32,17 +33,45 @@ impl Homes {
 
     fn with_migrated_store() -> Self {
         let homes = Self::new();
-        let path = homes.database("store.db");
-        let descriptor = dev_descriptor(DEFAULT_MODULE_ID, path.to_str().unwrap());
-        drop(SqliteRouteStateStore::open(&descriptor).unwrap());
+        drop(open_store(&homes).unwrap());
         homes
+    }
+
+    /// The files of a process that was killed after `change` committed to them.
+    fn left_by_a_killed_process(change: impl FnOnce(&Self)) -> Self {
+        let running = Self::with_migrated_store();
+        let left = Self::new();
+        let store = open_store(&running).unwrap();
+        change(&running);
+        for name in ["store.db", "history.db"] {
+            for suffix in ["", "-wal", "-shm"] {
+                let name = format!("{name}{suffix}");
+                fs::copy(running.database(&name), left.database(&name)).unwrap();
+            }
+        }
+        // Windows refuses to read a lease file while its lease is held.
+        drop(store);
+        let leases = running.leases();
+        assert!(!leases.is_empty());
+        for lease in leases {
+            fs::copy(&lease, left.database(lease.file_name().unwrap())).unwrap();
+        }
+        left
+    }
+
+    fn leases(&self) -> Vec<PathBuf> {
+        fs::read_dir(self.database(""))
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| path.extension().is_some_and(|name| name == "lease"))
+            .collect()
     }
 
     fn settings(&self) -> PathBuf {
         self.config.join("cortexkit/striatum.jsonc")
     }
 
-    fn database(&self, name: &str) -> PathBuf {
+    fn database(&self, name: impl AsRef<Path>) -> PathBuf {
         self.data.join("cortexkit/striatum").join(name)
     }
 
@@ -64,21 +93,31 @@ impl Homes {
 }
 
 // Directory entries are recorded as well, so creation of even an empty file
-// or directory breaks the before-and-after comparison.
-fn snapshot(root: &Path) -> BTreeMap<PathBuf, Option<[u8; 32]>> {
-    fn walk(root: &Path, path: &Path, entries: &mut BTreeMap<PathBuf, Option<[u8; 32]>>) {
+// or directory breaks the before-and-after comparison. A file has its size and
+// a hash of its content.
+type Snapshot = BTreeMap<PathBuf, Option<(u64, Option<[u8; 32]>)>>;
+
+fn snapshot(root: &Path) -> Snapshot {
+    fn walk(root: &Path, path: &Path, entries: &mut Snapshot) {
         for entry in fs::read_dir(path).unwrap() {
             let entry = entry.unwrap();
             let path = entry.path();
             let kind = entry.file_type().unwrap();
-            let hash = if kind.is_dir() {
+            let state = if kind.is_dir() {
                 walk(root, &path, entries);
                 None
             } else {
                 assert!(kind.is_file(), "unexpected entry in fixture: {path:?}");
-                Some(Sha256::digest(fs::read(&path).unwrap()).into())
+                let hash = match fs::read(&path) {
+                    Ok(content) => Some(Sha256::digest(content).into()),
+                    // ERROR_LOCK_VIOLATION: Windows refuses to read what a
+                    // running process has locked, such as its lease file.
+                    Err(error) if cfg!(windows) && error.raw_os_error() == Some(33) => None,
+                    Err(error) => panic!("{}: {error}", path.display()),
+                };
+                Some((fs::metadata(&path).unwrap().len(), hash))
             };
-            entries.insert(path.strip_prefix(root).unwrap().to_path_buf(), hash);
+            entries.insert(path.strip_prefix(root).unwrap().to_path_buf(), state);
         }
     }
     let mut entries = BTreeMap::new();
@@ -181,47 +220,375 @@ fn reports_newer_schema_for_each_migration_namespace() {
     }
 }
 
+/// The path evidence of a finding about files that weren't read.
+fn unread(homes: &Homes, names: &[&str]) -> Vec<Evidence> {
+    names
+        .iter()
+        .map(|name| {
+            let path = homes.database(format!("{name}.db"));
+            Evidence::new(
+                format!("{name}_path"),
+                path_value(PathCategory::Data, &path),
+            )
+            .unwrap()
+        })
+        .collect()
+}
+
+/// What `sql` reads from the database file without its write-ahead log.
+fn without_log(database: &Path, sql: &str) -> i64 {
+    let scratch = ScratchDir::new("striatum-doctor-without-log");
+    let alone = scratch.join("alone.db");
+    fs::copy(database, &alone).unwrap();
+    Connection::open(&alone)
+        .unwrap()
+        .query_row(sql, [], |row| row.get(0))
+        .unwrap()
+}
+
 #[test]
-fn a_wal_defers_even_the_newer_schema_check() {
+fn a_newer_schema_only_in_the_log_of_a_killed_process_is_found() {
+    for (name, namespace) in [("store", "route_state"), ("history", "route_history")] {
+        let file = format!("{name}.db");
+        let mut supported = 0;
+        let homes = Homes::left_by_a_killed_process(|running| {
+            supported = simulate_future_migration(&running.database(&file), namespace);
+        });
+        assert_eq!(
+            without_log(
+                &homes.database(&file),
+                &format!("SELECT max(version) FROM cortexkit_schema_version WHERE namespace='{namespace}'"),
+            ),
+            i64::from(supported),
+            "the newer version must be in the log only"
+        );
+        for mode in [Mode::Quick, Mode::Full] {
+            let findings = homes.check(mode);
+            let id = format!("{name}.newer_than_build");
+            let finding = single(&findings, &id, Severity::Error);
+            assert_eq!(
+                finding.evidence()[1].value(),
+                &EvidenceValue::Count(u64::from(supported + 1))
+            );
+        }
+    }
+}
+
+#[test]
+fn a_pair_left_by_a_killed_process_is_judged_with_the_changes_in_both_logs() {
+    fn advance(homes: &Homes, file: &str, table: &str) {
+        let changed = Connection::open(homes.database(file))
+            .unwrap()
+            .execute(
+                &format!("UPDATE {table} SET move_generation=move_generation+1"),
+                [],
+            )
+            .unwrap();
+        assert_eq!(changed, 1);
+    }
+    let generation = |homes: &Homes, file: &str, table: &str| {
+        let sql = format!("SELECT move_generation FROM {table}");
+        without_log(&homes.database(file), &sql)
+    };
+
+    // Without the store's log, both files would seem to fit.
+    let homes = Homes::left_by_a_killed_process(|running| {
+        advance(running, "store.db", "history_layout");
+    });
+    assert_eq!(generation(&homes, "store.db", "history_layout"), 0);
+    for mode in [Mode::Quick, Mode::Full] {
+        let findings = homes.check(mode);
+        let finding = single(&findings, "history.unusable", Severity::Info);
+        assert_eq!(finding.evidence()[1], code_evidence("older_than_store"));
+    }
+
+    // Without the history file's log, it would seem older than the store.
+    let homes = Homes::left_by_a_killed_process(|running| {
+        advance(running, "store.db", "history_layout");
+        advance(running, "history.db", "history_binding");
+    });
+    assert_eq!(generation(&homes, "history.db", "history_binding"), 0);
+    for mode in [Mode::Quick, Mode::Full] {
+        let findings = homes.check(mode);
+        assert!(findings.is_empty(), "{findings:?}");
+    }
+}
+
+const HOLDER: &str = "STRIATUM_TEST_DOCTOR_HOLDER";
+const HELD_FILE: &str = "STRIATUM_TEST_DOCTOR_HELD_FILE";
+
+/// Not a test of its own: other tests start this binary again as the process
+/// that has a database open. It ends when it is killed or its stdin closes.
+#[test]
+fn hold_a_database_open() {
+    let Ok(holder) = std::env::var(HOLDER) else {
+        return;
+    };
+    let file = PathBuf::from(std::env::var_os(HELD_FILE).unwrap());
+    let wait = || {
+        println!("\nready");
+        std::io::stdout().flush().unwrap();
+        std::io::stdin().read_line(&mut String::new()).unwrap();
+    };
+    match holder.as_str() {
+        "routing" => {
+            let descriptor = dev_descriptor(DEFAULT_MODULE_ID, file.to_str().unwrap());
+            let _store = SqliteRouteStateStore::open(&descriptor).unwrap();
+            simulate_future_migration(&file, "route_state");
+            wait();
+        }
+        // A person with `sqlite3`, or a backup: takes no lease.
+        "sqlite" => {
+            let conn = Connection::open(&file).unwrap();
+            conn.query_row("SELECT count(*) FROM sqlite_schema", [], |_| Ok(()))
+                .unwrap();
+            wait();
+        }
+        _ => panic!("unknown holder {holder}"),
+    }
+}
+
+/// A process that has a database open. Dropping it kills only that process.
+struct Holder {
+    child: Child,
+    _home: ScratchDir,
+}
+
+impl Holder {
+    fn start(holder: &str, file: &Path) -> Self {
+        let home = ScratchDir::new("striatum-doctor-holder");
+        let program = crate::test_exe::current_test_exe().unwrap();
+        let mut command = cortexkit_test_support::fenced_command(&program, home.path());
+        #[cfg(windows)]
+        command
+            .env("TEMP", home.join("tmp"))
+            .env("TMP", home.join("tmp"));
+        let child = command
+            .args(["--exact", "doctor::tests::hold_a_database_open"])
+            .arg("--nocapture")
+            .env(HOLDER, holder)
+            .env(HELD_FILE, file)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut holder = Self { child, _home: home };
+        let ready = BufReader::new(holder.child.stdout.as_mut().unwrap())
+            .lines()
+            .any(|line| line.unwrap() == "ready");
+        assert!(ready, "the process ended before it had the database open");
+        holder
+    }
+}
+
+impl Drop for Holder {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+#[test]
+fn a_running_routing_has_both_databases_in_use_until_it_is_killed() {
     let homes = Homes::with_migrated_store();
-    let store = homes.database("store.db");
-    simulate_future_migration(&store, "route_state");
-    fs::write(homes.database("store.db-wal"), b"wal sidecar").unwrap();
+    let routing = Holder::start("routing", &homes.database("store.db"));
     for mode in [Mode::Quick, Mode::Full] {
         let findings = homes.check(mode);
         let finding = single(&findings, "store.in_use", Severity::Info);
-        assert_eq!(
-            finding.evidence(),
-            [Evidence::new("store_path", path_value(PathCategory::Data, &store)).unwrap(),]
+        assert_eq!(finding.evidence(), unread(&homes, &["store", "history"]));
+        assert!(
+            finding.summary().starts_with("AI Model Routing's store "),
+            "{}",
+            finding.summary()
+        );
+    }
+
+    drop(routing);
+    assert!(homes.database("store.db-wal").metadata().unwrap().len() > 0);
+    for mode in [Mode::Quick, Mode::Full] {
+        single(
+            &homes.check(mode),
+            "store.newer_than_build",
+            Severity::Error,
         );
     }
 }
 
 #[test]
-fn in_use_is_reported_once_including_history_only() {
+fn only_the_database_that_another_program_has_open_is_in_use() {
     let homes = Homes::with_migrated_store();
-    let store = Evidence::new(
-        "store_path",
-        path_value(PathCategory::Data, &homes.database("store.db")),
-    )
-    .unwrap();
-    let history = Evidence::new(
-        "history_path",
-        path_value(PathCategory::Data, &homes.database("history.db")),
-    )
-    .unwrap();
-    fs::write(homes.database("history.db-shm"), b"shm sidecar").unwrap();
+    simulate_future_migration(&homes.database("store.db"), "route_state");
+    let sqlite = Holder::start("sqlite", &homes.database("history.db"));
     let findings = homes.check(Mode::Full);
-    assert_eq!(
-        single(&findings, "store.in_use", Severity::Info).evidence(),
-        std::slice::from_ref(&history)
+    let [newer, in_use] = &findings[..] else {
+        panic!("expected two findings, got {findings:?}")
+    };
+    assert_eq!(newer.id().as_str(), "store.newer_than_build");
+    assert_eq!(in_use.id().as_str(), "store.in_use");
+    assert_eq!(in_use.evidence(), unread(&homes, &["history"]));
+    assert!(
+        in_use
+            .summary()
+            .starts_with("AI Model Routing's history file "),
+        "{}",
+        in_use.summary()
+    );
+    drop(sqlite);
+    single(
+        &homes.check(Mode::Full),
+        "store.newer_than_build",
+        Severity::Error,
+    );
+}
+
+/// Whoever wrote the log may keep the lease in a folder that routing doesn't
+/// know, and still run.
+#[test]
+fn a_log_without_any_lease_file_may_be_in_use() {
+    let homes = Homes::with_migrated_store();
+    simulate_future_migration(&homes.database("store.db"), "route_state");
+    for lease in homes.leases() {
+        fs::remove_file(lease).unwrap();
+    }
+    let mut unread_files = Vec::new();
+    for name in ["store", "history"] {
+        fs::write(homes.database(format!("{name}.db-wal")), b"a log").unwrap();
+        unread_files.push(name);
+        for mode in [Mode::Quick, Mode::Full] {
+            let findings = homes.check(mode);
+            let finding = single(&findings, "store.in_use", Severity::Info);
+            assert_eq!(finding.evidence(), unread(&homes, &unread_files));
+        }
+    }
+}
+
+/// SQLite would have to create the `-shm` file.
+#[test]
+fn a_log_that_only_a_write_makes_readable_is_not_checked() {
+    let homes = Homes::with_migrated_store();
+    fs::write(homes.database("history.db-wal"), b"a log").unwrap();
+    for mode in [Mode::Quick, Mode::Full] {
+        let findings = homes.check(mode);
+        let finding = single(&findings, "store.not_checked", Severity::Info);
+        assert_eq!(finding.evidence(), unread(&homes, &["history"]));
+    }
+}
+
+/// A start takes such a log for an empty one, but a read-only connection would
+/// retry for longer than a check may take, and fail.
+#[test]
+fn a_log_that_stalls_a_read_only_connection_is_not_checked() {
+    let killed = Homes::left_by_a_killed_process(|running| {
+        simulate_future_migration(&running.database("store.db"), "route_state");
+    });
+    let log = fs::read(killed.database("store.db-wal")).unwrap();
+    let mut wrong_page_size = log.clone();
+    wrong_page_size[8..12].copy_from_slice(&1000_u32.to_be_bytes());
+    for (case, log) in [
+        ("not a log", vec![0x5a; 8192]),
+        ("wrong page size", wrong_page_size),
+        ("only a header", log[..32].to_vec()),
+    ] {
+        for name in ["store", "history"] {
+            let homes = Homes::with_migrated_store();
+            fs::write(homes.database(format!("{name}.db-wal")), &log).unwrap();
+            fs::write(homes.database(format!("{name}.db-shm")), b"shared memory").unwrap();
+            for mode in [Mode::Quick, Mode::Full] {
+                let findings = homes.check(mode);
+                let finding = single(&findings, "store.not_checked", Severity::Info);
+                assert_eq!(finding.evidence(), unread(&homes, &[name]), "{case}");
+                assert!(
+                    !finding.summary().to_lowercase().contains("restore"),
+                    "{case}: {}",
+                    finding.summary()
+                );
+            }
+            assert!(open_store(&homes).is_ok(), "{case}: a start takes it");
+        }
+    }
+}
+
+/// As a start does, the check then judges the database without the log.
+#[test]
+fn a_database_beside_a_log_without_content_is_checked() {
+    let killed = Homes::left_by_a_killed_process(|running| {
+        simulate_future_migration(&running.database("store.db"), "route_state");
+    });
+    let mut wrong_checksum = fs::read(killed.database("store.db-wal")).unwrap();
+    wrong_checksum[24] ^= 0xff;
+    let homes = Homes::with_migrated_store();
+    let supported = simulate_future_migration(&homes.database("store.db"), "route_state");
+    for (case, log) in [
+        ("shared memory alone", Vec::new()),
+        ("shorter than a header", b"a log".to_vec()),
+        ("zeros", vec![0; 8192]),
+        ("wrong checksum", wrong_checksum),
+    ] {
+        fs::write(homes.database("store.db-wal"), log).unwrap();
+        fs::write(homes.database("store.db-shm"), b"shared memory").unwrap();
+        for mode in [Mode::Quick, Mode::Full] {
+            let findings = homes.check(mode);
+            let finding = single(&findings, "store.newer_than_build", Severity::Error);
+            assert_eq!(
+                finding.evidence()[1].value(),
+                &EvidenceValue::Count(u64::from(supported + 1)),
+                "{case}"
+            );
+        }
+    }
+
+    // The newer version that is only in the log doesn't count here either.
+    let mut log = fs::read(killed.database("store.db-wal")).unwrap();
+    log[24] ^= 0xff;
+    fs::write(killed.database("store.db-wal"), log).unwrap();
+    assert!(killed.check(Mode::Full).is_empty());
+}
+
+#[test]
+fn an_interrupted_write_is_reported_once_and_left_to_the_next_start() {
+    // The first bytes of every journal that SQLite may still have to undo.
+    const JOURNAL: [u8; 8] = [0xd9, 0xd5, 0x05, 0xf9, 0x20, 0xa1, 0x63, 0xd7];
+    let homes = Homes::with_migrated_store();
+    fs::write(homes.database("history.db-journal"), b"").unwrap();
+    assert!(homes.check(Mode::Full).is_empty(), "nothing was written");
+
+    fs::write(homes.database("history.db-journal"), JOURNAL).unwrap();
+    let findings = homes.check(Mode::Full);
+    let finding = single(&findings, "store.not_checked", Severity::Info);
+    assert_eq!(finding.evidence(), unread(&homes, &["history"]));
+    assert!(
+        finding
+            .summary()
+            .contains("AI Model Routing's history file")
+            && !finding.summary().contains("the store"),
+        "{}",
+        finding.summary()
     );
 
-    fs::write(homes.database("store.db-wal"), b"wal sidecar").unwrap();
+    fs::write(homes.database("store.db-journal"), JOURNAL).unwrap();
+    for mode in [Mode::Quick, Mode::Full] {
+        let findings = homes.check(mode);
+        let finding = single(&findings, "store.not_checked", Severity::Info);
+        assert_eq!(finding.evidence(), unread(&homes, &["store", "history"]));
+    }
+
+    // Two files that weren't read for reasons with different ids.
+    fs::remove_file(homes.database("store.db-journal")).unwrap();
+    fs::write(homes.database("store.db-wal"), b"a log").unwrap();
+    for lease in homes.leases() {
+        fs::remove_file(lease).unwrap();
+    }
     let findings = homes.check(Mode::Full);
+    let told: Vec<_> = findings
+        .iter()
+        .map(|finding| (finding.id().as_str(), finding.evidence().to_vec()))
+        .collect();
     assert_eq!(
-        single(&findings, "store.in_use", Severity::Info).evidence(),
-        [store, history]
+        told,
+        [
+            ("store.in_use", unread(&homes, &["store"])),
+            ("store.not_checked", unread(&homes, &["history"])),
+        ]
     );
 }
 
@@ -282,10 +649,9 @@ fn clean_and_missing_stores_have_no_findings() {
     }
 }
 
-fn open_store(homes: &Homes) -> Result<(), String> {
+fn open_store(homes: &Homes) -> Result<SqliteRouteStateStore, String> {
     let path = homes.database("store.db");
     SqliteRouteStateStore::open(&dev_descriptor(DEFAULT_MODULE_ID, path.to_str().unwrap()))
-        .map(drop)
         .map_err(|error| error.to_string())
 }
 
@@ -322,7 +688,7 @@ fn a_history_file_that_the_next_start_replaces_needs_no_action() {
         );
 
         // The start does what the finding promised.
-        open_store(&homes).unwrap();
+        drop(open_store(&homes).unwrap());
         let findings = homes.check(Mode::Full);
         if code == "missing" {
             assert!(findings.is_empty(), "{findings:?}");
@@ -361,8 +727,8 @@ fn a_history_file_that_a_start_cannot_judge_is_an_error() {
 #[test]
 fn a_mark_for_the_next_start_is_reported_while_routing_runs() {
     let homes = Homes::with_migrated_store();
+    let _routing = Holder::start("routing", &homes.database("store.db"));
     fs::write(homes.database("history.db.check-at-start"), b"").unwrap();
-    fs::write(homes.database("store.db-wal"), b"wal sidecar").unwrap();
     let ids: Vec<_> = homes
         .check(Mode::Quick)
         .iter()

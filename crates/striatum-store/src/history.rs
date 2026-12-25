@@ -11,7 +11,7 @@ pub(super) mod damage;
 pub(super) mod pair;
 pub(super) mod set_aside;
 pub(super) use damage::Archive;
-pub(super) use pair::{inspect_state, migrate_split, refuse_moved_rows, state_binding, version};
+pub(super) use pair::{migrate_split, refuse_moved_rows, state_binding, version};
 pub(super) use set_aside::open_paired;
 
 pub(super) const STATE_MIGRATION: Migration = Migration {
@@ -66,6 +66,11 @@ pub(super) fn path_for(state: &Path) -> PathBuf {
         name.push(".history.db");
         state.with_file_name(name)
     }
+}
+
+/// Look at the store's file before a start takes its lease.
+pub(super) fn inspect_state(path: &str) -> RouteStateResult<Option<pair::Binding>> {
+    pair::inspect_state(path, set_aside::open_to_judge)
 }
 
 fn has_split_layout(conn: &Connection) -> rusqlite::Result<bool> {
