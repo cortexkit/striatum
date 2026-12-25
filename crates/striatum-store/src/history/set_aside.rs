@@ -107,7 +107,7 @@ pub(super) fn mark_for_check(archive: &Path) -> io::Result<()> {
 
 /// Make the renames before this call survive a power loss before the ones after
 /// it. Windows has no way to flush a folder.
-fn flush_folder(archive: &Path) -> io::Result<()> {
+pub(super) fn flush_folder(archive: &Path) -> io::Result<()> {
     #[cfg(unix)]
     if let Some(folder) = archive.parent().filter(|dir| !dir.as_os_str().is_empty()) {
         std::fs::File::open(folder)?.sync_all()?;
@@ -192,7 +192,8 @@ fn drop_older_copies(archive: &Path) {
 pub(super) fn open_to_judge(file: &Path) -> rusqlite::Result<Connection> {
     let conn = if beside(file, "-journal").exists() {
         // The process died while SQLite was still creating the file, before it
-        // switched to a write-ahead log. Only a connection that may write lets
+        // switched to a write-ahead log. (A journal that doesn't belong to the
+        // file is out of the way by now, see `stray_journal`.) Only a connection that may write lets
         // SQLite undo the unfinished part, and refusing such a file would keep
         // routing off for good.
         Connection::open_with_flags(file, OpenFlags::SQLITE_OPEN_READ_WRITE)?
@@ -269,6 +270,8 @@ fn make_room(
     let named = |error: &dyn std::fmt::Display| err(format!("{}: {error}", archive.display()));
     let _lease = cortexkit_store::acquire_store_lease(descriptor).map_err(|error| named(&error))?;
     let interrupted = finish_interrupted(archive).map_err(|error| named(&error))?;
+    // The archive's lease is held already.
+    super::stray_journal::move_aside(archive, || Ok(()))?;
     let marked = check_is_due(archive);
     let found = look_at(
         archive,
@@ -352,4 +355,4 @@ pub(crate) fn open_paired(
 
 #[cfg(test)]
 #[path = "set_aside_tests.rs"]
-mod tests;
+pub(super) mod tests;

@@ -10,7 +10,10 @@ use cortexkit_doctor::store::{NotRead, Store, READ_PRAGMAS};
 use cortexkit_doctor::{
     Evidence, EvidenceValue, Finding, FindingId, Fix, Mode, PathCategory, Severity,
 };
-use striatum_store::{history_leftovers, probe_database, probe_pair, DatabaseKind, PairProbe};
+use striatum_store::{
+    has_stray_journal, history_leftovers, probe_database, probe_pair, store_is_refused,
+    DatabaseKind, PairProbe,
+};
 
 use crate::config_overrides::{load_offline_config, OfflineConfigError};
 use crate::DEFAULT_MODULE_ID;
@@ -81,6 +84,18 @@ fn check(data_home: &Path, config_home: &Path, mode: Mode) -> Result<Vec<Finding
             Err(reason) => not_read.push(reason),
         }
     }
+    // Without its history file, the store can still be judged alone. If routing
+    // can't start with it, that matters more than the file that wasn't read.
+    if let [("history", _)] = not_read[..] {
+        let store = data.join("store.db");
+        match read(data_home, &store, |uri| {
+            store_is_refused(&store, uri, READ_PRAGMAS)
+        })? {
+            Ok(true) => pair_findings(&mut findings, &data, PairProbe::StoreRefused)?,
+            Ok(false) => {}
+            Err(reason) => not_read.insert(0, ("store", reason)),
+        }
+    }
     not_read_findings(&mut findings, &data, &not_read)?;
     leftover_findings(&mut findings, &data)?;
     Ok(findings)
@@ -136,12 +151,21 @@ fn not_read_findings(
 ) -> Result<(), CheckError> {
     let mut shared: Vec<(Finding, String, Vec<Evidence>)> = Vec::new();
     for (name, reason) in not_read {
+        let file = data.join(format!("{name}.db"));
+        // For the shared check, a journal always means that the last write is
+        // undone at the next start.
+        if matches!(reason, NotRead::InterruptedWrite) && has_stray_journal(&file) {
+            let described = described(name);
+            findings.push(finding(
+                &format!("{name}.old_journal"),
+                Severity::Info,
+                &format!("An old journal beside AI Model Routing's {described} isn't part of it, so the {described} wasn't checked. The next start moves the journal aside and keeps the {described}. Nothing has to be done."),
+                vec![path_evidence("path", PathCategory::Data, &file)?],
+            ));
+            continue;
+        }
         let told = reason.finding();
-        let path = path_evidence(
-            &format!("{name}_path"),
-            PathCategory::Data,
-            &data.join(format!("{name}.db")),
-        )?;
+        let path = path_evidence(&format!("{name}_path"), PathCategory::Data, &file)?;
         if let Some((.., paths)) = shared
             .iter_mut()
             .find(|(first, ..)| first.id() == told.id())

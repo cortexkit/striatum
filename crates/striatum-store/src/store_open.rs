@@ -16,11 +16,14 @@ impl SqliteRouteStateStore {
         let split = migrations
             .iter()
             .any(|migration| migration.version == history::STATE_MIGRATION.version);
-        if split && !memory {
-            history::inspect_state(path)?;
-        }
         // SQLite's own messages don't say which of the two files they are about.
         let named = |error: &dyn std::fmt::Display| err(format!("{path}: {error}"));
+        if split && !memory {
+            history::stray_journal::move_aside(std::path::Path::new(path), || {
+                cortexkit_store::acquire_store_lease(descriptor).map_err(|error| named(&error))
+            })?;
+            history::inspect_state(path)?;
+        }
         let store = open_sqlite(descriptor).map_err(|error| named(&error))?;
         let recorded = store
             .with_conn(|conn| history::version(conn, ROUTE_STATE_NAMESPACE))

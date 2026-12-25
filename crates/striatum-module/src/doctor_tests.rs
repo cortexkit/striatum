@@ -596,6 +596,45 @@ fn an_interrupted_write_is_reported_once_and_left_to_the_next_start() {
     );
 }
 
+/// The journal of a creation that was cut short, beside files that were put
+/// there later: a start doesn't undo anything in them.
+#[test]
+fn an_old_journal_beside_a_restored_database_is_told_from_an_interrupted_write() {
+    // Behind its first bytes, all zeros: the database had no pages before.
+    let mut journal = vec![0; 512];
+    journal[..8].copy_from_slice(&[0xd9, 0xd5, 0x05, 0xf9, 0x20, 0xa1, 0x63, 0xd7]);
+    for name in ["store", "history"] {
+        let homes = Homes::with_migrated_store();
+        let file = homes.database(format!("{name}.db"));
+        let side_file = homes.database(format!("{name}.db-journal"));
+        fs::write(&side_file, &journal).unwrap();
+        let before = fs::read(&file).unwrap();
+        for mode in [Mode::Quick, Mode::Full] {
+            let findings = homes.check(mode);
+            let id = format!("{name}.old_journal");
+            let finding = single(&findings, &id, Severity::Info);
+            assert_eq!(
+                finding.evidence(),
+                [Evidence::new("path", path_value(PathCategory::Data, &file)).unwrap()]
+            );
+            assert!(!finding.summary().contains("undone"));
+        }
+
+        // The start does what the finding promised.
+        drop(open_store(&homes).unwrap());
+        assert!(!side_file.exists());
+        assert_eq!(fs::read(&file).unwrap().len(), before.len());
+        assert!(homes.check(Mode::Full).is_empty());
+
+        // An empty file is a creation that is undone.
+        fs::write(&file, b"").unwrap();
+        fs::write(&side_file, &journal).unwrap();
+        let findings = homes.check(Mode::Quick);
+        let finding = single(&findings, "store.not_checked", Severity::Info);
+        assert!(finding.summary().contains("undone"));
+    }
+}
+
 fn damage_table_page(path: &Path, table: &str) {
     let conn = Connection::open(path).unwrap();
     let page_size: i64 = conn
@@ -712,6 +751,49 @@ fn a_store_that_a_start_refuses_is_an_error() {
         .unwrap();
     single(&homes.check(Mode::Quick), "store.refused", Severity::Error);
     assert!(open_store(&homes).is_err());
+}
+
+#[test]
+fn a_store_that_a_start_refuses_is_an_error_although_the_history_file_was_not_read() {
+    fn ids(findings: &[Finding]) -> Vec<&str> {
+        findings
+            .iter()
+            .map(|finding| finding.id().as_str())
+            .collect()
+    }
+    let not_a_database = |homes: &Homes| {
+        fs::write(homes.database("store.db"), [0x5a; 8192]).unwrap();
+    };
+    let without_layout = |homes: &Homes| {
+        Connection::open(homes.database("store.db"))
+            .unwrap()
+            .execute_batch("DROP TABLE history_layout")
+            .unwrap();
+    };
+
+    let homes = Homes::with_migrated_store();
+    let sqlite = Holder::start("sqlite", &homes.database("history.db"));
+    without_layout(&homes);
+    for mode in [Mode::Quick, Mode::Full] {
+        let findings = homes.check(mode);
+        assert_eq!(ids(&findings), ["store.refused", "store.in_use"]);
+        assert_eq!(findings[0].severity(), Severity::Error);
+        assert_eq!(findings[1].evidence(), unread(&homes, &["history"]));
+    }
+    not_a_database(&homes);
+    let findings = homes.check(Mode::Quick);
+    assert_eq!(ids(&findings), ["store.refused", "store.in_use"]);
+    // The integrity check has reported the same file already.
+    let findings = homes.check(Mode::Full);
+    assert_eq!(ids(&findings), ["store.corrupt", "store.in_use"]);
+    drop(sqlite);
+
+    // The same if the history file can't be read for another reason.
+    let homes = Homes::with_migrated_store();
+    without_layout(&homes);
+    fs::write(homes.database("history.db-journal"), b"interrupted").unwrap();
+    let findings = homes.check(Mode::Quick);
+    assert_eq!(ids(&findings), ["store.refused", "store.not_checked"]);
 }
 
 #[test]
