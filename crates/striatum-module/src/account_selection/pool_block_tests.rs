@@ -254,7 +254,7 @@ fn old_last_good_contradicted_or_rolled_over_readings_do_not_bind() {
 }
 
 #[test]
-fn alias_membership_is_exact_and_request_case_normalizes_unambiguously() {
+fn alias_membership_is_exact_and_request_case_is_ignored_only_without_ambiguity() {
     let mut fixture = Fixture::new(7);
     fixture.listing.view = "with-distinct-api-alias".into();
     fixture.listing.credentials.push(ListedCredential {
@@ -283,8 +283,12 @@ fn alias_membership_is_exact_and_request_case_normalizes_unambiguously() {
     assert_eq!(blocked_until(&ctx, PROVIDER, "unknown"), None);
     let mut collision = fixture.fact.clone();
     collision.model_id = "Fixture-Chat".into();
-    std::sync::Arc::make_mut(&mut ctx.classes.as_mut().unwrap().facts).push(collision);
-    assert_eq!(blocked_until(&ctx, PROVIDER, MODEL), None);
+    let classes = ctx.classes.as_mut().unwrap();
+    std::sync::Arc::make_mut(&mut classes.facts).push(collision);
+    // A changed catalog comes with a context of its own.
+    ctx.classes = Some(classes.clone());
+    assert_eq!(blocked_until(&ctx, PROVIDER, MODEL), Some(RESET));
+    assert_eq!(blocked_until(&ctx, PROVIDER, "FIXTURE-CHAT"), None);
 }
 
 #[test]

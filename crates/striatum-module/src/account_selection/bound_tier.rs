@@ -47,11 +47,7 @@ impl BoundTier {
                     &classes.facts,
                     classes.now_ms.max(0) as u64,
                 );
-                let model = normalize(&params.model);
-                let fact = classes
-                    .facts
-                    .iter()
-                    .find(|fact| fact.provider_id == provider && fact.model_id == model);
+                let fact = classes.fact_for(provider, &params.model);
                 (classes, registry, fact)
             });
         // Old model decisions do not name a runner, so use the one serving the request.
@@ -206,7 +202,7 @@ pub(super) fn prepared_bound_refusal(
     empty_roster_refusal(
         classes?,
         provider,
-        &normalize(&params.model),
+        &params.model,
         priced,
         &bound.route_fenced,
         now,

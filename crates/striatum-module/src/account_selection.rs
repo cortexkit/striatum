@@ -235,6 +235,7 @@ impl CommandContext {
 mod block_parity_tests;
 
 mod fact_index;
+pub(crate) use fact_index::{catalog_spelling, SpellingIndex};
 mod probe_reservations;
 mod quota_route;
 pub(crate) mod recovery_view;
@@ -352,6 +353,8 @@ fn conversation_hash(salt: &str, principal: &str, conversation_key: &str) -> Str
     hex(&hasher.finalize())
 }
 
+/// The form in which provider ids and runner names are compared. Model names
+/// are compared exactly as the catalog spells them, never in this form.
 pub(crate) fn normalize(value: &str) -> String {
     value.trim().to_ascii_lowercase()
 }

@@ -861,6 +861,8 @@ fn unbound_route_is_keyless_with(
     };
     let aliases = credentials.catalog_targets(&facts);
     let catalog_provider = aliases.get(provider).map_or(provider, String::as_str);
+    let model = crate::account_selection::catalog_spelling(&facts, catalog_provider, model);
+    let model = model.as_str();
     if !facts
         .iter()
         .any(|fact| fact.provider_id == catalog_provider && fact.model_id == model)

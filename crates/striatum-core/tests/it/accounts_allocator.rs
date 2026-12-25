@@ -60,7 +60,7 @@ fn unsupported_provider_is_account_selection_unsupported() {
 }
 
 #[test]
-fn provider_and_models_are_normalized() {
+fn the_provider_is_normalized_and_the_model_is_kept_as_named() {
     let mut req = request();
     req.provider = " Anthropic ".into();
     req.model = "Claude-Opus-5-5".into();
@@ -72,7 +72,7 @@ fn provider_and_models_are_normalized() {
     );
     assert_eq!(admitted(&decision), "acct-a");
     assert_eq!(decision.explanation.family, ModelFamily::Opus);
-    assert_eq!(decision.explanation.model, "claude-opus-5-5");
+    assert_eq!(decision.explanation.model, "Claude-Opus-5-5");
 }
 
 #[test]

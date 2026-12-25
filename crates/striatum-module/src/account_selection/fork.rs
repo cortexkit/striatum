@@ -61,7 +61,7 @@ pub(super) fn prepare_and_admit(
         .map(|bound| bound.tier)
         .or(parsed.service_tier);
     refuse_unread_tier_inputs(&parsed, ctx, tier.as_ref().map(|tier| tier.as_str()))?;
-    let model = normalize(&parsed.model);
+    let model = parsed.model.as_str();
     let mut unqualified = BTreeMap::new();
     // Keep unavailable credentials in this roster. The allocator must stay on
     // the exact login, not silently choose a healthy sibling. Logins the
@@ -70,11 +70,7 @@ pub(super) fn prepare_and_admit(
     let mut roster = match &ctx.classes {
         Some(classes) => {
             let mut accounts = Vec::new();
-            if let Some(fact) = classes
-                .facts
-                .iter()
-                .find(|fact| fact.provider_id == provider && fact.model_id == model)
-            {
+            if let Some(fact) = classes.fact_for(&provider, model) {
                 for row in classes.credentials.listed_credentials() {
                     let mut view = classes.view(row, fact);
                     let unavailable = row.state != "active" || row.condition.is_some();
@@ -83,7 +79,7 @@ pub(super) fn prepare_and_admit(
                     // usable again; until then the allocator holds on it.
                     let why = if !unavailable && !classes.serves_decision_class(row, fact, priced) {
                         Some(Unqualified::Class)
-                    } else if !unavailable && !view.model_reach.reaches(&model) {
+                    } else if !unavailable && !view.model_reach.reaches(model) {
                         Some(Unqualified::ModelReach)
                     } else if bound.as_ref().is_some_and(|bound| !bound.supports(&row.id)) {
                         Some(Unqualified::Tier)
@@ -104,7 +100,7 @@ pub(super) fn prepare_and_admit(
             }
         }
         None => {
-            let mut roster = roster_for_model(ctx, &provider, Some(&model));
+            let mut roster = roster_for_model(ctx, &provider, Some(model));
             if let (Some(bound), Some(roster)) = (&bound, &mut roster.roster) {
                 for account in &mut roster.accounts {
                     account.credentials.retain(|credential| {

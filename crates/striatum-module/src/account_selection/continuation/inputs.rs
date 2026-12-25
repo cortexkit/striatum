@@ -68,12 +68,7 @@ impl Inputs {
     ) -> Self {
         let subscription = classes.and_then(|classes| {
             classes
-                .facts
-                .iter()
-                .find(|fact| {
-                    fact.provider_id == normalize(&params.provider)
-                        && fact.model_id == normalize(&params.model)
-                })
+                .fact_for(&normalize(&params.provider), &params.model)
                 .map(|fact| {
                     classes
                         .class(fact, class == AllowedAccountClass::PricedPerTokenOnly)
@@ -123,9 +118,10 @@ impl Inputs {
         if classes.method(credential) != self.auth_method {
             return false;
         }
-        let Some(fact) = classes.facts.iter().find(|fact| {
-            fact.provider_id == normalize(&self.provider) && fact.model_id == normalize(&self.model)
-        }) else {
+        // An admission made by an older version keeps the name its runner sent.
+        let provider = normalize(&self.provider);
+        let model = classes.catalog_spelling(&provider, &self.model);
+        let Some(fact) = classes.fact_for(&provider, model) else {
             return false;
         };
         let entry = classes.serving_index.fact(

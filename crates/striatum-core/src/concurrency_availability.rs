@@ -18,9 +18,8 @@ pub struct ConcurrencyAvailability {
 impl ConcurrencyAvailability {
     pub fn accounts(&self, route: &str) -> Option<&Vec<AccountConcurrency>> {
         self.full_routes.get(route).or_else(|| {
-            let mut parts = route.split('/');
-            let capacity = format!("{}/{}", parts.next()?, parts.next()?);
-            self.full_routes.get(&capacity)
+            // A variant follows the last slash. The model's own id may hold others.
+            self.full_routes.get(route.rsplit_once('/')?.0)
         })
     }
 
@@ -59,5 +58,32 @@ impl ConcurrencyAvailability {
             adequate_blockers: Default::default(),
             quality_scale: None,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_variant_of_a_model_with_slashes_in_its_id_shares_its_capacity() {
+        let full = AccountConcurrency {
+            account_id: "account".into(),
+            count: 1,
+            cap: 1,
+            reset_at_ms: 1,
+        };
+        let availability = ConcurrencyAvailability {
+            full_routes: [("synthetic/hf:zai-org/GLM-5.3".to_owned(), vec![full])].into(),
+        };
+        for route in [
+            "synthetic/hf:zai-org/GLM-5.3",
+            "synthetic/hf:zai-org/GLM-5.3/high",
+        ] {
+            assert!(availability.accounts(route).is_some(), "{route}");
+        }
+        assert!(availability
+            .accounts("synthetic/hf:zai-org/GLM-5")
+            .is_none());
     }
 }

@@ -57,8 +57,8 @@ pub(crate) fn capture_with_snapshot(
         if !caps.provider_can_cap(provider) || !consider(fact) {
             continue;
         }
-        let model = crate::account_selection::normalize(&fact.model_id);
-        if !caps.model_can_cap(provider, &model) {
+        let model = fact.model_id.as_str();
+        if !caps.model_can_cap(provider, model) {
             continue;
         }
         let capacity = striatum_core::model_facts::make_capacity_key(provider, &fact.model_id);
@@ -73,7 +73,7 @@ pub(crate) fn capture_with_snapshot(
             }
             continue;
         }
-        let accounts = classes.select_eligible_accounts(provider, &model, priced);
+        let accounts = classes.select_eligible_accounts(provider, model, priced);
         if accounts.is_empty() {
             continue;
         }
@@ -87,18 +87,18 @@ pub(crate) fn capture_with_snapshot(
         };
         let mut full = Vec::new();
         for account in &accounts {
-            let Some(cap) = caps.cap(provider, account, &model).limit else {
+            let Some(cap) = caps.cap(provider, account, model).limit else {
                 break;
             };
             let count = state
                 .inflight
-                .count_for_model(&caps, provider, account, &model, now);
+                .count_for_model(&caps, provider, account, model, now);
             if (count as u64) < cap {
                 break;
             }
             let reset = state
                 .inflight
-                .next_free_at(&caps, provider, account, &model, cap, now)
+                .next_free_at(&caps, provider, account, model, cap, now)
                 .unwrap_or(now.saturating_add(30_000))
                 .min(now.saturating_add(30_000));
             full.push(AccountConcurrency {

@@ -20,9 +20,11 @@ pub(crate) fn observe(
     }
     let principal = principal.to_owned();
     // The serving parser already required the report's route and code.
+    let provider = request.provider.unwrap();
+    let model = admitted_spelling(store, credentials, &provider, &request.model.unwrap());
     let report = ModelRetirement {
-        provider: request.provider.unwrap(),
-        model: request.model.unwrap(),
+        provider,
+        model,
         observed_at_ms: request
             .observed_at_ms
             .map_or(now, |at| at.min(i64::MAX as u64) as i64),
@@ -72,6 +74,28 @@ pub(crate) fn observe(
         };
         Ok(answer(&receipt.observation_id, false, bound, effects))
     }).unwrap_or_else(store_error)
+}
+
+/// The catalog's spelling of the reported model. The admission was made under
+/// it, whatever spelling the runner uses in its requests and reports.
+fn admitted_spelling(
+    store: &SqliteRouteStateStore,
+    credentials: &crate::SharedBrocaCredentials,
+    provider: &str,
+    model: &str,
+) -> String {
+    // Without a catalog the report still stands under the name it carries.
+    let facts = store
+        .get_facts_with_generation()
+        .map(|catalog| catalog.facts)
+        .unwrap_or_default();
+    // A provider without catalog rows of its own is served by another's models.
+    let targets = credentials
+        .lock()
+        .map(|credentials| credentials.catalog_targets(&facts))
+        .unwrap_or_default();
+    let catalog_provider = targets.get(provider).map_or(provider, String::as_str);
+    catalog_spelling(&facts, catalog_provider, model)
 }
 
 fn answer(id: &str, duplicate: bool, bound: bool, effects: Value) -> OpReply {

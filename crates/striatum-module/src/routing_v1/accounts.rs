@@ -288,6 +288,9 @@ pub(super) fn admission_runner(caller: &Caller, deps: &Deps<'_>) -> Option<Strin
         .map(|authority| authority.module.to_owned())
 }
 
+/// Whether two names can stand for the same provider or model. For a model this
+/// is only a first check: two models of a provider can differ in case alone,
+/// and only the catalog tells them apart.
 pub(super) fn same_name(left: &str, right: &str) -> bool {
     left.trim().eq_ignore_ascii_case(right.trim())
 }
@@ -644,6 +647,7 @@ fn account_for_inner(
         let mut hold_wait_max_s = hold_wait_max_s;
         let mut bound_tier = None;
         let mut consumer = None;
+        let mut bound_model = None;
         let mut engine_decision = false;
         let mut model_pinned = false;
         if let Some(decision_id) = &request.decision_id {
@@ -666,6 +670,7 @@ fn account_for_inner(
                 return Err(because("unknown_decision", Refusal::unknown_decision()));
             };
             consumer = Some(decision.consumer);
+            bound_model = Some(decision.model);
             bound_tier = deps
                 .store
                 .decision_service_tier(decision_id)
@@ -762,6 +767,13 @@ fn account_for_inner(
         let mut ctx = account_ctx(deps, flags, &policy)
             .map_err(|refusal| account_unavailable(refusal.message))?;
         withhold_credit(&mut ctx, deps, consumer.as_deref());
+        if let (Some(bound), Some(classes)) = (&bound_model, &ctx.classes) {
+            let provider = account_selection::normalize(&request.provider);
+            if classes.are_distinct_models(&provider, bound, &request.model) {
+                checking("decision_binding");
+                return Err(because("unknown_decision", Refusal::unknown_decision()));
+            }
+        }
         if engine_decision || media_caller {
             let credentials = deps.broca_credentials.lock().map_err(store_unavailable)?;
             if !credentials.media_listing_ready(now_ms()) {

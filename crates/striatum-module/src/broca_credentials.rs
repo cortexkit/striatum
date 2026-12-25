@@ -1457,6 +1457,7 @@ impl CredentialData {
         self.priced_targets = self.catalog_targets(facts);
         let mut facts = facts.to_vec();
         striatum_core::score_alias::append_alias_rows(&mut facts, &self.priced_targets);
+        self.concurrency_caps.publish_models(&facts);
         let mut catalog: AuthCatalog = facts.iter().collect();
         catalog.providers = self.catalog_providers.providers.clone();
         self.catalog_providers = catalog;

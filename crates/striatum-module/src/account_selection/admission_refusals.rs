@@ -103,8 +103,7 @@ fn disjoint_candidates_refusal_scoped(
         .facts
         .iter()
         .filter(|fact| {
-            fact.provider_id == normalize(&params.provider)
-                && fact.model_id == normalize(&params.model)
+            fact.provider_id == normalize(&params.provider) && fact.model_id == params.model
         })
         .flat_map(|fact| {
             classes.eligible_rows(
@@ -247,8 +246,7 @@ pub(super) fn prepare_service_tier(
             .facts
             .iter()
             .filter(|fact| {
-                fact.provider_id == normalize(&parsed.provider)
-                    && fact.model_id == normalize(&parsed.model)
+                fact.provider_id == normalize(&parsed.provider) && fact.model_id == parsed.model
             })
             .cloned()
             .collect();
@@ -273,8 +271,7 @@ pub(super) fn prepare_service_tier(
             // A limit doesn't change the level of a run that goes on.
             parsed.extends_running_work(),
         );
-        let allowed =
-            classes.service_tier_accounts(&normalize(&parsed.provider), &normalize(&parsed.model));
+        let allowed = classes.service_tier_accounts(&normalize(&parsed.provider), &parsed.model);
         let eligible = |account: &AccountView, credential: &CredentialRecord| {
             !route_fenced.contains_key(&account.account_id)
                 && allowed.contains(&credential.credential_id)
@@ -330,10 +327,10 @@ fn prepare_exact_service_tier(
         )));
     };
     let provider = normalize(&params.provider);
-    let model = normalize(&params.model);
+    let model = params.model.as_str();
     let priced = class == striatum_core::accounts::AllowedAccountClass::PricedPerTokenOnly;
     let supported = classes
-        .fact_for(&provider, &model)
+        .fact_for(&provider, model)
         .map_or_else(BTreeSet::new, |fact| {
             classes.accounts_supporting_tier(fact, tier.as_str(), &params.caller.runner, priced)
         });
@@ -398,7 +395,7 @@ fn prepare_exact_service_tier(
     if let Some(reply) = empty_roster_refusal_scoped(
         classes,
         &provider,
-        &model,
+        model,
         priced,
         fenced,
         ctx.now_ms,

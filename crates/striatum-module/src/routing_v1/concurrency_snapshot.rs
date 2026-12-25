@@ -78,7 +78,7 @@ impl Snapshot {
                 facts
                     .iter()
                     .filter(|fact| fact.provider_id == *provider)
-                    .map(|fact| crate::account_selection::normalize(&fact.model_id)),
+                    .map(|fact| fact.model_id.clone()),
             );
         }
         Ok(Self {

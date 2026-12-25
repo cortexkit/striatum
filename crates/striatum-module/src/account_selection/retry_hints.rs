@@ -124,9 +124,9 @@ impl ClassContext {
         let Some(until) = detail["reset_at_ms"].as_i64() else {
             return reply;
         };
-        let model = normalize(&params.model);
+        let model = params.model.as_str();
         let Some(check_at) = self
-            .in_flight_test_check_at(provider, &model, priced, policy, Some(params))
+            .in_flight_test_check_at(provider, model, priced, policy, Some(params))
             .filter(|check| *check <= until)
         else {
             return reply;

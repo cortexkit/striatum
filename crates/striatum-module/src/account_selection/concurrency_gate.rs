@@ -460,11 +460,10 @@ fn cap_count(
     account: &str,
     model: &str,
 ) -> CapCount {
-    let model = normalize(model);
     CapCount {
         provider: provider.to_owned(),
         account: account.to_owned(),
-        model: match caps.cap_count(provider, account, &model) {
+        model: match caps.cap_count(provider, account, model) {
             InflightScope::Account => None,
             InflightScope::AccountModel(model) => Some(model.to_owned()),
         },

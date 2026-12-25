@@ -201,8 +201,7 @@ pub(super) fn next(
     asker: &Asker<'_>,
     usable: impl Fn(&ListedCredential) -> bool,
 ) -> Next {
-    let (provider, model) = (normalize(&params.provider), normalize(&params.model));
-    let Some(fact) = classes.fact_for(&provider, &model) else {
+    let Some(fact) = classes.fact_for(&normalize(&params.provider), &params.model) else {
         return Next::Refuse;
     };
     let size = striatum_core::accounts::input_size_class(
@@ -591,6 +590,7 @@ pub(crate) fn after_refusal(mut params: AccountForParams, ctx: &Ctx<'_>) -> Next
     let Some(classes) = &ctx.classes else {
         return Next::Refuse;
     };
+    params.use_catalog_spelling(Some(classes));
     let Ok((_, _, class, _, bound_tier)) = prepare_roster(&params, ctx, true) else {
         return Next::Refuse;
     };

@@ -251,6 +251,45 @@ fn adequate_pin_wins_over_recommendations_and_cheaper_routes() {
     assert_eq!(selection.grand_family_id.as_deref(), Some("claude"));
 }
 
+/// A model id may hold capitals, colons and slashes. The pin names it exactly,
+/// or with other capitals when only one model can be meant.
+#[test]
+fn a_pin_names_a_model_by_the_catalogs_spelling() {
+    let id = "hf:zai-org/GLM-5.3";
+    let facts = || {
+        vec![
+            fact("cheap", "adequate", Some("gpt"), 50.0, 1.0),
+            fact("synthetic", id, Some("claude"), 50.0, 20.0),
+        ]
+    };
+    for pin in [
+        "synthetic/hf:zai-org/GLM-5.3",
+        " synthetic/hf:zai-org/glm-5.3 ",
+    ] {
+        let selection = select_seat_route(InputBuilder::new(facts()).pin(pin).build())
+            .unwrap_or_else(|error| panic!("{pin}: {error}"));
+        assert_eq!(selection.model.model_id, id);
+        assert!(selection.pinned);
+    }
+    let twins = || {
+        let mut facts = facts();
+        facts.push(fact("synthetic", "hf:zai-org/glm-5.3", None, 50.0, 1.0));
+        facts
+    };
+    for twin in [id, "hf:zai-org/glm-5.3"] {
+        let pin = format!("synthetic/{twin}");
+        let selection = select_seat_route(InputBuilder::new(twins()).pin(&pin).build()).unwrap();
+        assert_eq!(selection.model.model_id, twin);
+    }
+    let error = select_seat_route(
+        InputBuilder::new(twins())
+            .pin("synthetic/HF:zai-org/GLM-5.3")
+            .build(),
+    )
+    .expect_err("the pin is spelled like neither twin");
+    assert_eq!(error.code(), "model_pin_unavailable");
+}
+
 #[test]
 fn unavailable_pin_fails_with_no_selection() {
     // Pin names a model absent from the catalog entirely.

@@ -1876,10 +1876,11 @@ fn collapse_siblings(
 }
 
 fn sibling_variant(route_key: &str) -> SeatedSiblingVariant {
+    // The key may end in a variant, and a model's own id may hold slashes.
     if route_key
         .split('/')
-        .nth(1)
-        .is_some_and(|model_id| model_id.ends_with("-pro"))
+        .skip(1)
+        .any(|part| part.ends_with("-pro"))
     {
         SeatedSiblingVariant::Pro
     } else {

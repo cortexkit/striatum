@@ -41,7 +41,12 @@ use super::*;
 /// Thus production has no whole-request fingerprints to migrate. This relies on
 /// serving never having been enabled, not on the 60 s reservation start window:
 /// expired admission rows remain stored and would still use their old hash.
+///
+/// Model names are hashed in small letters although they are compared exactly
+/// everywhere else: stored fingerprints were made that way, and a repeated
+/// request must still match its own.
 pub(super) fn fingerprint(params: &AccountForParams) -> String {
+    let hashed_name = |name: &str| name.trim().to_ascii_lowercase();
     #[derive(Serialize)]
     struct AdmissionIdentity<'a> {
         #[serde(skip_serializing_if = "Option::is_none")]
@@ -69,8 +74,8 @@ pub(super) fn fingerprint(params: &AccountForParams) -> String {
     let identity = AdmissionIdentity {
         fork_of: params.fork_of.as_ref(),
         provider: normalize(&params.provider),
-        model: normalize(&params.model),
-        affinity_model: normalize(params.affinity_model()),
+        model: hashed_name(&params.model),
+        affinity_model: hashed_name(params.affinity_model()),
         conversation_key: &params.conversation_key,
         caller: params.caller_kind(),
         mode: params.mode,
@@ -119,7 +124,7 @@ pub(super) fn request_pool(named: Option<&str>, provider: &str, model: &str) -> 
         striatum_core::quota_extract::antigravity_pool_for_capacity(&format!(
             "{}/{}",
             normalize(provider),
-            normalize(model)
+            model
         ))
         .map(str::to_string)
     })
@@ -749,6 +754,19 @@ impl AccountForParams {
         self.affinity_model.as_deref().unwrap_or(&self.model)
     }
 
+    /// Bring the model names into the catalog's spelling, which every stored
+    /// row and every published block uses. All lookups after it are exact.
+    pub(super) fn use_catalog_spelling(&mut self, classes: Option<&ClassContext>) {
+        let provider = normalize(&self.provider);
+        for name in std::iter::once(&mut self.model).chain(&mut self.affinity_model) {
+            *name = classes
+                .map_or(name.trim(), |classes| {
+                    classes.catalog_spelling(&provider, name)
+                })
+                .to_owned();
+        }
+    }
+
     pub(super) fn pin_to_renew(&self) -> Option<(&str, u64)> {
         let pin = self.expected_pin.as_ref()?;
         (self.mode == RequestMode::Renew).then_some((pin.id.as_str(), pin.generation))
@@ -785,7 +803,7 @@ impl AccountForParams {
             caller: self.caller_kind(),
             // A model other than the affinity model was reached through
             // internal safety recovery, which is not direct work.
-            via_safety_recovery: normalize(&self.model) != normalize(self.affinity_model()),
+            via_safety_recovery: self.model != self.affinity_model(),
             initial_input_bytes: self.initial_input_bytes,
             initial_input_estimated: self.initial_input_estimated,
             candidates: self.candidates.as_ref().map(|candidates| RunnerCandidates {
@@ -949,6 +967,7 @@ pub(crate) fn account_for_parsed(
     }
     let ctx = &ctx;
     let request_fingerprint = fingerprint(&parsed);
+    parsed.use_catalog_spelling(ctx.classes.as_ref());
     // A caller can retry with the old spelling after its credential has
     // refreshed. Keep its original fingerprint for exact replays.
     if let (Some(classes), Some(candidates)) = (&ctx.classes, &mut parsed.candidates) {
@@ -1157,7 +1176,7 @@ pub(super) fn prepare_and_admit(
     if !parsed.extends_running_work()
         && published
             .block_state()
-            .is_some_and(|blocks| blocks.model_is_retired(&provider, &normalize(&parsed.model)))
+            .is_some_and(|blocks| blocks.model_is_retired(&provider, &parsed.model))
     {
         return Err(retired_model_refusal(&provider, &parsed.model));
     }
@@ -1290,11 +1309,11 @@ pub(super) fn prepare_and_admit(
         })
     {
         if let Some(classes) = ctx.classes.as_ref() {
-            let model = normalize(&parsed.model);
+            let model = parsed.model.as_str();
             if finish
                 .as_ref()
                 .is_some_and(|record| record.first_catalog_pending)
-                && classes.fact_for(&provider, &model).is_none()
+                && classes.fact_for(&provider, model).is_none()
             {
                 let reason = "routing hasn't loaded its first model catalog yet";
                 return Err(because(
@@ -1309,7 +1328,7 @@ pub(super) fn prepare_and_admit(
             if let Some(reply) = empty_roster_refusal(
                 classes,
                 &provider,
-                &model,
+                model,
                 class == striatum_core::accounts::AllowedAccountClass::PricedPerTokenOnly,
                 &route_fenced,
                 ctx.now_ms,
@@ -1328,7 +1347,7 @@ pub(super) fn prepare_and_admit(
                 // No eligible set is available to prove a stable disagreement.
                 // Keep temporary exclusions on the existing retry path.
                 let accounts: BTreeSet<_> = classes.facts.iter()
-                    .filter(|fact| fact.provider_id == provider && fact.model_id == normalize(&parsed.model))
+                    .filter(|fact| fact.provider_id == provider && fact.model_id == parsed.model)
                     .flat_map(|fact| classes.class(fact, class == striatum_core::accounts::AllowedAccountClass::PricedPerTokenOnly).rows)
                     .map(|row| classes.account_id(row).to_owned()).collect();
                 return Err(because("candidates_filter", OpReply::typed(
@@ -1452,7 +1471,7 @@ pub(super) fn budget_checked(
     };
     let route = std::cell::LazyCell::new(|| {
         let classes = ctx.classes.as_ref()?;
-        let fact = classes.fact_for(&normalize(&params.provider), &normalize(&params.model))?;
+        let fact = classes.fact_for(&normalize(&params.provider), &params.model)?;
         Some((classes, fact))
     });
     let fact = || {
@@ -1618,13 +1637,13 @@ pub(super) fn prepare_roster(
         Some(classes) => {
             let (roster, fenced) = classes.roster_before_login_conditions(
                 &provider,
-                &normalize(&parsed.model),
+                &parsed.model,
                 class == striatum_core::accounts::AllowedAccountClass::PricedPerTokenOnly,
             );
             route_fenced = fenced;
             roster
         }
-        None => roster_for_model(ctx, &provider, Some(&normalize(&parsed.model))),
+        None => roster_for_model(ctx, &provider, Some(&parsed.model)),
     };
     if !keep_route_fenced {
         roster.skip_route_fenced(&route_fenced);
@@ -1644,7 +1663,7 @@ pub(super) fn prepare_roster(
         classes.restrict_size(
             &mut roster,
             &provider,
-            &normalize(&parsed.model),
+            &parsed.model,
             parsed
                 .request_input_tokens
                 .unwrap_or_else(|| parsed.initial_input_bytes.div_ceil(4)),
@@ -2038,7 +2057,7 @@ pub(super) fn serve_with_details(
         details.replayed_move = replayed_move;
         return Ok(reply);
     }
-    if !params.extends_running_work() && tx.model_is_retired(provider, &normalize(&params.model))? {
+    if !params.extends_running_work() && tx.model_is_retired(provider, &params.model)? {
         // A report may have committed between request preparation and this admit.
         return Ok(retired_model_refusal(provider, &params.model));
     }
@@ -2679,8 +2698,7 @@ pub(super) fn serve_with_details(
     // its probe reserved is a lost race as well.
     if !params.keeps_login() && !matches!(decision.outcome, Outcome::Admit(_)) {
         if let Some(classes) = &ctx.classes {
-            for (account, until) in
-                classes.reserved_probe_accounts(provider, &normalize(&params.model), params)
+            for (account, until) in classes.reserved_probe_accounts(provider, &params.model, params)
             {
                 lost_probe_fences.entry(account).or_insert(until);
             }
@@ -2731,7 +2749,7 @@ pub(super) fn serve_with_details(
             if let Some(reply) = empty_roster_refusal(
                 classes,
                 provider,
-                &normalize(&params.model),
+                &params.model,
                 roster.context["priced_per_token"]
                     .as_bool()
                     .unwrap_or(false),
@@ -3207,7 +3225,7 @@ fn commit_admission(
                 conversation_hash: hash.to_string(),
                 provider: provider.to_string(),
                 pin_generation: *pin_generation,
-                affinity_model: normalize(params.affinity_model()),
+                affinity_model: params.affinity_model().to_owned(),
                 account_id: admission.account_id.clone(),
                 credential_id: admission.credential_id.clone(),
                 pin_mode: pin_mode.to_string(),
@@ -3228,7 +3246,7 @@ fn commit_admission(
                     principal: principal.to_string(),
                     conversation_hash: hash.to_string(),
                     provider: provider.to_string(),
-                    affinity_model: normalize(params.affinity_model()),
+                    affinity_model: params.affinity_model().to_owned(),
                     pin_id: pin_id.clone(),
                     pin_generation: *pin_generation,
                     account_id: admission.account_id.clone(),
@@ -3304,7 +3322,7 @@ fn commit_admission(
         tx.bind_model_account(
             model_decision,
             provider,
-            &normalize(&params.model),
+            &params.model,
             &admission.account_id,
             &admission.credential_id,
         )?;
@@ -3317,7 +3335,7 @@ fn commit_admission(
         decision_id: decision_id.to_string(),
         conversation_hash: hash.to_string(),
         provider: provider.to_string(),
-        model: normalize(&params.model),
+        model: params.model.clone(),
         account_id: admission.account_id.clone(),
         credential_id: admission.credential_id.clone(),
         pin_id,

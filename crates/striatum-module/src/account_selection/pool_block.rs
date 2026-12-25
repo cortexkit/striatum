@@ -14,20 +14,13 @@ pub(crate) fn blocked_until(ctx: &Ctx<'_>, provider: &str, model: &str) -> Optio
     let classes = ctx.classes.as_ref()?;
     let now = ctx.now_ms.max(classes.now_ms);
     let provider = normalize(provider);
-    let model = normalize(model);
-    let (provider, model) = (provider.as_str(), model.as_str());
-    let mut facts = Vec::new();
-    for fact in classes.facts.iter() {
-        if fact.provider_id.trim().eq_ignore_ascii_case(provider)
-            && fact.model_id.trim().eq_ignore_ascii_case(model)
-        {
-            // A normalized request must not conflate distinct catalog IDs.
-            if fact.provider_id != provider || fact.model_id != model {
-                return None;
-            }
-            facts.push(fact);
-        }
-    }
+    let provider = provider.as_str();
+    let model = classes.catalog_spelling(provider, model);
+    let facts: Vec<_> = classes
+        .facts
+        .iter()
+        .filter(|fact| fact.provider_id == provider && fact.model_id == model)
+        .collect();
     if facts.is_empty()
         || classes.media_route
         || classes.quota_without_source().is_some()
