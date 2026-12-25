@@ -31,7 +31,7 @@ const SECOND: &str = "example-run:00000000000000a1";
 const RECORDED_AT: u64 = 1_800_000_000_000;
 
 fn recording() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("fixtures/broca-second-admission-v1-pretag-2")
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("fixtures/broca-second-admission-v1")
 }
 
 /// The recorded requests and replies of one scenario, in order.

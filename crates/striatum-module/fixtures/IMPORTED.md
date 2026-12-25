@@ -988,21 +988,21 @@ and ids are invented. Every copy matched the set's own `SHA256SUMS`.
 
 ## Model Runner: a run that is admitted twice
 
-`broca-second-admission-v1-pretag-2/` is a copy, byte for byte, of the sample set that
-Model Runner's owner handed over on 25 December 2026, before its release was tagged.
+`broca-second-admission-v1/` is a copy, byte for byte, of the sample set that
+Model Runner's owner tagged on 25 December 2026 under the same name.
 Model Runner's real executor sent the requests; the replies come from stand-ins, and all
 names, keys and ids are invented. Every copy matched the set's own `SHA256SUMS`.
 
 | Imported path | SHA-256 |
 | --- | --- |
-| `broca-second-admission-v1-pretag-2/README.md` | `b2e38a194c2c229d871b895436f3da4a0bd42461146f827b275755be498a096e` |
-| `broca-second-admission-v1-pretag-2/SHA256SUMS` | `70db0dedbc2766fb632ab01e4d54f13258bbe28283d561eed9292d480ce75395` |
-| `broca-second-admission-v1-pretag-2/asked-again.routing.jsonl` | `4ba000f24da02efc31546a6046adc9bceee0ea6d11f2a09063edb42f27b56e8b` |
-| `broca-second-admission-v1-pretag-2/asked-again.spending.jsonl` | `2665c643a51d5e24f3136e11c25cd7847cfb23384d488502fb3358284bd2396d` |
-| `broca-second-admission-v1-pretag-2/asked-again.usage.jsonl` | `11d5bacad7b0165203fe5a4045846cead82959e71e507c8ee2ebf59f82181236` |
-| `broca-second-admission-v1-pretag-2/conflict.routing.jsonl` | `e3433ce0336608273ad43dc47c5eaa91cc5590142a54e1c892e1a47b1c780320` |
-| `broca-second-admission-v1-pretag-2/conflict.spending.jsonl` | `4f97c7e75f168761b7f30c76dafa6ccb5e67242c2a2ebb71b6e77860bf6bfed3` |
-| `broca-second-admission-v1-pretag-2/conflict.usage.jsonl` | `26f9a11b706aa4838ace7e270b58477eea2c710b0d288556a8bdd0683c8fb8c1` |
-| `broca-second-admission-v1-pretag-2/moved.routing.jsonl` | `fe57d163e66b5cb16709e7764dfdd9a7d8e7383c1f96b4cc6482d17445ccf858` |
-| `broca-second-admission-v1-pretag-2/moved.spending.jsonl` | `1fa235ff722603421061c8677b43be85a85a6e4caf6d16fbc1dd6c6f2973e5b1` |
-| `broca-second-admission-v1-pretag-2/moved.usage.jsonl` | `f6130146362ee4d233b9b9ec728e6eaa595049e777cf3aed5baf6ff94d788b08` |
+| `broca-second-admission-v1/README.md` | `b2e38a194c2c229d871b895436f3da4a0bd42461146f827b275755be498a096e` |
+| `broca-second-admission-v1/SHA256SUMS` | `70db0dedbc2766fb632ab01e4d54f13258bbe28283d561eed9292d480ce75395` |
+| `broca-second-admission-v1/asked-again.routing.jsonl` | `4ba000f24da02efc31546a6046adc9bceee0ea6d11f2a09063edb42f27b56e8b` |
+| `broca-second-admission-v1/asked-again.spending.jsonl` | `2665c643a51d5e24f3136e11c25cd7847cfb23384d488502fb3358284bd2396d` |
+| `broca-second-admission-v1/asked-again.usage.jsonl` | `11d5bacad7b0165203fe5a4045846cead82959e71e507c8ee2ebf59f82181236` |
+| `broca-second-admission-v1/conflict.routing.jsonl` | `e3433ce0336608273ad43dc47c5eaa91cc5590142a54e1c892e1a47b1c780320` |
+| `broca-second-admission-v1/conflict.spending.jsonl` | `4f97c7e75f168761b7f30c76dafa6ccb5e67242c2a2ebb71b6e77860bf6bfed3` |
+| `broca-second-admission-v1/conflict.usage.jsonl` | `26f9a11b706aa4838ace7e270b58477eea2c710b0d288556a8bdd0683c8fb8c1` |
+| `broca-second-admission-v1/moved.routing.jsonl` | `fe57d163e66b5cb16709e7764dfdd9a7d8e7383c1f96b4cc6482d17445ccf858` |
+| `broca-second-admission-v1/moved.spending.jsonl` | `1fa235ff722603421061c8677b43be85a85a6e4caf6d16fbc1dd6c6f2973e5b1` |
+| `broca-second-admission-v1/moved.usage.jsonl` | `f6130146362ee4d233b9b9ec728e6eaa595049e777cf3aed5baf6ff94d788b08` |
