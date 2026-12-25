@@ -1,11 +1,17 @@
 name: Release
 
+# A version is built once. A run started by hand on its commit makes the final
+# packages and publishes nothing: people install and test those files. Pushing
+# the tag `vX.Y.Z` on the same commit builds nothing and publishes exactly them.
 on:
   push:
     tags: ['v[0-9]*']
-  # A manual run rehearses the same build, signing and verification without
-  # writing to GitHub Releases, even when the core floor is not set yet.
   workflow_dispatch:
+    inputs:
+      rehearse_publishing:
+        description: Do what a tag does with the packages of an earlier run on this commit, but stop before publishing
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -54,8 +60,8 @@ jobs:
           fi
           printf 'revision=%s\nversion=%s\n' "$revision" "$version" >> "$GITHUB_OUTPUT"
 
-      - name: Require a core floor and green push CI for a publishable tag
-        if: github.event_name == 'push'
+      - name: Require a core floor and green push CI before publishing
+        if: github.event_name == 'push' || inputs.rehearse_publishing
         shell: bash
         env:
           REVISION: ${{ steps.source.outputs.revision }}
@@ -84,6 +90,7 @@ jobs:
 
   build:
     name: Build ${{ matrix.target }}
+    if: github.event_name == 'workflow_dispatch' && !inputs.rehearse_publishing
     needs: verify
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 45
@@ -337,12 +344,8 @@ jobs:
         env:
           RELEASE_REVISION: ${{ needs.verify.outputs.revision }}
         run: |
-          flags=()
-          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
-            flags+=(--dry-run)
-          fi
           python3 scripts/release/assets.py assemble built-assets release-assets "$RELEASE_REVISION" \
-            --page docs/module/striatum.md "${flags[@]}"
+            --page docs/module/striatum.md
 
       - name: Write the release's title and text
         uses: cortexkit/commons/.github/actions/release-text@fb38d47a94ec9b57926f247efc2aab981f929244
@@ -367,31 +370,63 @@ jobs:
           if-no-files-found: error
 
   publish:
-    name: Verify uploaded draft and publish release
-    if: github.event_name == 'push' && github.ref_type == 'tag'
-    needs: [verify, assemble, start-on-macos-15]
+    name: Publish the tested packages
+    if: github.ref_type == 'tag' && github.event_name == 'push' || inputs.rehearse_publishing
+    needs: verify
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
+      actions: read
       contents: write
+    env:
+      RELEASE_REVISION: ${{ needs.verify.outputs.revision }}
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
     steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          ref: ${{ needs.verify.outputs.revision }}
+          persist-credentials: false
+
+      - name: Find the run whose packages were tested
+        id: tested
+        run: |
+          run=$(python3 scripts/release/assets.py tested-run "$RELEASE_REVISION")
+          echo "run=$run" >> "$GITHUB_OUTPUT"
+          echo "The packages are those of run $run." >> "$GITHUB_STEP_SUMMARY"
+
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: release-assets
           path: release-assets
+          run-id: ${{ steps.tested.outputs.run }}
+          github-token: ${{ github.token }}
 
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+      - name: Check the packages against this commit
+        run: python3 scripts/release/assets.py check-release release-assets "$RELEASE_REVISION" --page docs/module/striatum.md
+
+      - name: Write the release's title and text
+        uses: cortexkit/commons/.github/actions/release-text@fb38d47a94ec9b57926f247efc2aab981f929244
         with:
-          name: release-text
-          path: release-text
+          module-id: striatum
+          version: ${{ needs.verify.outputs.version }}
+          page: docs/module/striatum.md
+          manifest: release-assets/release-manifest.json
+          first-version: 0.1.0
+          changes: .cortexkit/release-notes/v${{ needs.verify.outputs.version }}.md
 
       - name: Upload to a draft, verify remote bytes, then publish
+        if: github.ref_type == 'tag' && github.event_name == 'push'
         shell: bash
-        env:
-          RELEASE_REVISION: ${{ needs.verify.outputs.revision }}
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
         run: |
+          # A run that stopped halfway leaves its draft behind.
+          if draft=$(gh release view "$GITHUB_REF_NAME" --json isDraft --jq .isDraft 2>/dev/null); then
+            if [[ "$draft" != true ]]; then
+              echo "::error::$GITHUB_REF_NAME is published already"
+              exit 1
+            fi
+            gh release delete "$GITHUB_REF_NAME" --yes
+          fi
           gh release create "$GITHUB_REF_NAME" release-assets/* --draft --verify-tag \
             --title "$(cat release-text/title.txt)" --notes-file release-text/text.md
           gh release download "$GITHUB_REF_NAME" --pattern '*' --dir draft-assets

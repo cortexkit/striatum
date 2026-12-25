@@ -1,5 +1,8 @@
 """Exercise release packaging, Linux glibc checks and notice workflow wiring."""
 
+import argparse
+from contextlib import redirect_stdout
+import io
 import json
 import os
 from pathlib import Path
@@ -8,6 +11,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 from zipfile import ZipFile, ZipInfo
 
 
@@ -219,12 +223,92 @@ class ReleaseManifestTests(unittest.TestCase):
             "stores": newest,
         })
 
+    def check_release(self):
+        return subprocess.run(
+            [sys.executable, ASSETS, "check-release", self.output, REVISION, "--page", self.root / "page.md"],
+            capture_output=True, text=True, timeout=30, env=dict(os.environ, STRIATUM_REQUIRES_CORE="0.25.19"),
+        )
+
+    def test_a_tag_publishes_only_the_assembled_files_unchanged(self):
+        self.invoke("assemble", self.built, self.output, REVISION, "--page", self.root / "page.md")
+        whole = self.check_release()
+        self.assertEqual(whole.returncode, 0, whole.stderr)
+        self.assertIn("  release-manifest.json\n", whole.stdout)
+
+        page = self.output / "module-striatum.md"
+        manifest = self.output / "release-manifest.json"
+        archive = self.output / "ck-striatum-linux-x64.zip"
+        for path, content, reason in (
+            (page, b"# Another page\n", "differs from"),
+            (manifest, manifest.read_bytes().replace(b"0.25.19", b"0.25.18"), "isn't the manifest"),
+            (archive, archive.read_bytes() + b"x", "checksum does not match the ZIP"),
+            (self.output / "extra.txt", b"extra", "unexpected"),
+        ):
+            with self.subTest(path=path.name):
+                before = path.read_bytes() if path.exists() else None
+                path.write_bytes(content)
+                refused = self.check_release()
+                self.assertNotEqual(refused.returncode, 0)
+                self.assertIn(reason, refused.stderr)
+                if before is None:
+                    path.unlink()
+                else:
+                    path.write_bytes(before)
+        self.assertEqual(self.check_release().returncode, 0)
+
     def test_refuses_a_checkout_without_migrations(self):
         with self.assertRaisesRegex(ValueError, "no migration names the schema of store.db"):
             assets.store_formats(self.root)
 
 
+class TestedRunTests(unittest.TestCase):
+    """A tag takes the packages of the one run that people tested."""
+
+    def find(self, *runs):
+        """`runs` holds (id, commit, event, conclusion, workflow file)."""
+        answers = {
+            "repos/o/r/actions/artifacts?name=release-assets&per_page=100": {
+                "artifacts": [{"expired": False, "workflow_run": {"id": run[0], "head_sha": run[1]}} for run in runs]
+            },
+        }
+        for run_id, _, event, conclusion, path in runs:
+            answers[f"repos/o/r/actions/runs/{run_id}"] = {"event": event, "conclusion": conclusion, "path": path}
+        printed = io.StringIO()
+        with mock.patch.dict(os.environ, GITHUB_REPOSITORY="o/r"), \
+                mock.patch.object(assets, "github", answers.__getitem__), redirect_stdout(printed):
+            assets.tested_run(argparse.Namespace(revision=REVISION))
+        return printed.getvalue().strip()
+
+    def test_takes_the_green_hand_started_run_of_this_commit(self):
+        ours = ".github/workflows/release.yml"
+        self.assertEqual("7", self.find(
+            (4, "f" * 40, "workflow_dispatch", "success", ours),
+            (5, REVISION, "workflow_dispatch", "failure", ours),
+            (6, REVISION, "push", "success", ".github/workflows/ci.yml"),
+            (7, REVISION, "workflow_dispatch", "success", ours),
+        ))
+
+    def test_refuses_when_no_run_or_more_than_one_made_packages(self):
+        ours = ".github/workflows/release.yml"
+        with self.assertRaisesRegex(ValueError, "no finished run made packages"):
+            self.find((4, "f" * 40, "workflow_dispatch", "success", ours))
+        with self.assertRaisesRegex(ValueError, r"runs \[7, 8\] all made packages"):
+            self.find((8, REVISION, "workflow_dispatch", "success", ours), (7, REVISION, "workflow_dispatch", "success", ours))
+
+
 class ReleaseWorkflowTests(unittest.TestCase):
+    def test_a_tag_builds_nothing_and_publishes_only_checked_files(self):
+        workflow = WORKFLOW.read_text(encoding="utf-8")
+        jobs = dict(re.findall(r"^  ([a-z0-9-]+):\n((?: {4,}[^\n]*\n|\n)+)", workflow.split("\njobs:\n", 1)[1], re.M))
+        self.assertIn("    if: github.event_name == 'workflow_dispatch' && !inputs.rehearse_publishing\n", jobs["build"])
+        self.assertEqual([name for name, job in jobs.items() if "contents: write" in job], ["publish"])
+        publish = jobs["publish"]
+        self.assertLess(publish.index("assets.py tested-run"), publish.index("actions/download-artifact@"))
+        self.assertLess(publish.index("assets.py check-release"), publish.index("gh release create"))
+        last = re.split(r"^      - ", publish, flags=re.M)[-1]
+        self.assertIn("gh release create", last)
+        self.assertIn("        if: github.ref_type == 'tag' && github.event_name == 'push'\n", last)
+
     def test_all_release_targets_generate_and_check_notices_before_upload(self):
         workflow = WORKFLOW.read_text(encoding="utf-8")
         build_job = re.search(r"^  build:\n((?: +[^\n]*\n|\n)+)", workflow, re.M)
