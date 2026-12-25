@@ -66,7 +66,7 @@ jobs:
       # A fixed commit also keeps another repository's work from failing this run.
       - name: Run routing under the real service
         env:
-          SUBCONSCIOUS_REF: 53e8ba1af42cde1f4c75f456e6f74f2972a7fb7a
+          SUBCONSCIOUS_REF: 8b59be09e2be42b68c2ca647dc3681c071903d05
         run: bash scripts/real-programs-test.sh 'test(/^real_daemon_e2e::/)'
 
   windows-test:
