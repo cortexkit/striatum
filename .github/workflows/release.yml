@@ -73,7 +73,7 @@ jobs:
             # Skipped jobs can leave the workflow green without running the
             # tests on every platform.
             green=$(gh run view "$run" --repo "$GITHUB_REPOSITORY" --json status,conclusion,jobs \
-              --jq '[select(.status == "completed" and .conclusion == "success") | .jobs[] | select(.conclusion == "success") | .name] | sort == ["Test (linux-arm64)", "Test (linux-x64)", "Test (macOS)", "Test (windows-arm64, part 1 of 2)", "Test (windows-arm64, part 2 of 2)", "Test (windows-x64, part 1 of 2)", "Test (windows-x64, part 2 of 2)", "Test (with the CortexKit service)"]')
+              --jq '[select(.status == "completed" and .conclusion == "success") | .jobs[] | select(.conclusion == "success") | .name] | sort == ["Test (linux-arm64)", "Test (linux-x64)", "Test (macOS 15)", "Test (macOS)", "Test (windows-arm64, part 1 of 2)", "Test (windows-arm64, part 2 of 2)", "Test (windows-x64, part 1 of 2)", "Test (windows-x64, part 2 of 2)", "Test (with the CortexKit service)"]')
             if [[ "$green" == true ]]; then
               echo "Verified push CI run $run for $REVISION"
               exit 0
