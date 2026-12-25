@@ -76,8 +76,8 @@ mod catalog_efforts;
 mod doctor_probe;
 mod storage_fault;
 pub use doctor_probe::{
-    has_stray_journal, history_leftovers, probe_database, probe_pair, DatabaseKind, DatabaseProbe,
-    PairProbe,
+    has_stray_journal, history_leftovers, probe_database, probe_pair, store_is_refused,
+    DatabaseKind, DatabaseProbe, PairProbe,
 };
 pub use storage_fault::StorageFault;
 mod engine_measurements;

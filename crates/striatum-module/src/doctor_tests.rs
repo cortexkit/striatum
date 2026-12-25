@@ -754,6 +754,49 @@ fn a_store_that_a_start_refuses_is_an_error() {
 }
 
 #[test]
+fn a_store_that_a_start_refuses_is_an_error_although_the_history_file_was_not_read() {
+    fn ids(findings: &[Finding]) -> Vec<&str> {
+        findings
+            .iter()
+            .map(|finding| finding.id().as_str())
+            .collect()
+    }
+    let not_a_database = |homes: &Homes| {
+        fs::write(homes.database("store.db"), [0x5a; 8192]).unwrap();
+    };
+    let without_layout = |homes: &Homes| {
+        Connection::open(homes.database("store.db"))
+            .unwrap()
+            .execute_batch("DROP TABLE history_layout")
+            .unwrap();
+    };
+
+    let homes = Homes::with_migrated_store();
+    let sqlite = Holder::start("sqlite", &homes.database("history.db"));
+    without_layout(&homes);
+    for mode in [Mode::Quick, Mode::Full] {
+        let findings = homes.check(mode);
+        assert_eq!(ids(&findings), ["store.refused", "store.in_use"]);
+        assert_eq!(findings[0].severity(), Severity::Error);
+        assert_eq!(findings[1].evidence(), unread(&homes, &["history"]));
+    }
+    not_a_database(&homes);
+    let findings = homes.check(Mode::Quick);
+    assert_eq!(ids(&findings), ["store.refused", "store.in_use"]);
+    // The integrity check has reported the same file already.
+    let findings = homes.check(Mode::Full);
+    assert_eq!(ids(&findings), ["store.corrupt", "store.in_use"]);
+    drop(sqlite);
+
+    // The same if the history file can't be read for another reason.
+    let homes = Homes::with_migrated_store();
+    without_layout(&homes);
+    fs::write(homes.database("history.db-journal"), b"interrupted").unwrap();
+    let findings = homes.check(Mode::Quick);
+    assert_eq!(ids(&findings), ["store.refused", "store.not_checked"]);
+}
+
+#[test]
 fn a_history_file_that_a_start_cannot_judge_is_an_error() {
     let homes = Homes::with_migrated_store();
     let lost = homes.scratch.join("not mounted");

@@ -84,6 +84,32 @@ pub enum PairProbe {
     HistoryRefused,
 }
 
+/// Open the store's file and judge it the way a start does. An error means that
+/// routing can't start with it.
+fn inspect_store(
+    state: &Path,
+    uri: Option<&str>,
+    pragmas: &str,
+) -> striatum_core::RouteStateResult<Option<history::pair::Binding>> {
+    history::pair::inspect_state(&state.to_string_lossy(), |file| {
+        open_found(file, uri, pragmas)
+    })
+}
+
+fn open_found(file: &Path, uri: Option<&str>, pragmas: &str) -> rusqlite::Result<Connection> {
+    match uri {
+        Some(uri) => open_read_only(uri, pragmas),
+        // The file appeared after the caller looked for it.
+        None => Err(rusqlite::Error::InvalidPath(file.into())),
+    }
+}
+
+/// Whether the next start refuses the store whatever its history file is like.
+/// `state` is the store's path, and `uri` is `None` if it doesn't exist.
+pub fn store_is_refused(state: &Path, uri: Option<&str>, pragmas: &str) -> bool {
+    inspect_store(state, uri, pragmas).is_err()
+}
+
 /// Look at both files the way a start does. `state` is the store's path, and
 /// each URI is `None` if its file doesn't exist.
 pub fn probe_pair(
@@ -93,19 +119,14 @@ pub fn probe_pair(
     pragmas: &str,
 ) -> PairProbe {
     use history::pair::Found;
-    let open = |file: &Path, uri: Option<&str>| match uri {
-        Some(uri) => open_read_only(uri, pragmas),
-        // The file appeared after the caller looked for it.
-        None => Err(rusqlite::Error::InvalidPath(file.into())),
-    };
-    let path = state.to_string_lossy();
-    let Ok(binding) = history::pair::inspect_state(&path, |file| open(file, state_uri)) else {
+    let Ok(binding) = inspect_store(state, state_uri, pragmas) else {
         return PairProbe::StoreRefused;
     };
+    let path = state.to_string_lossy();
     let archive = history::path_for(state);
     let owner = history::History::descriptor(&path, false, "").0.module_id;
     match history::set_aside::look_at(&archive, &owner, binding.as_ref(), false, |file| {
-        open(file, history_uri)
+        open_found(file, history_uri, pragmas)
     }) {
         Ok(Found::Unusable(history::pair::Problem::Missing)) if binding.is_none() => {
             PairProbe::Fits

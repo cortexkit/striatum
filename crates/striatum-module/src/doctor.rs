@@ -11,7 +11,8 @@ use cortexkit_doctor::{
     Evidence, EvidenceValue, Finding, FindingId, Fix, Mode, PathCategory, Severity,
 };
 use striatum_store::{
-    has_stray_journal, history_leftovers, probe_database, probe_pair, DatabaseKind, PairProbe,
+    has_stray_journal, history_leftovers, probe_database, probe_pair, store_is_refused,
+    DatabaseKind, PairProbe,
 };
 
 use crate::config_overrides::{load_offline_config, OfflineConfigError};
@@ -81,6 +82,18 @@ fn check(data_home: &Path, config_home: &Path, mode: Mode) -> Result<Vec<Finding
         match read_pair(data_home, &data)? {
             Ok(pair) => pair_findings(&mut findings, &data, pair)?,
             Err(reason) => not_read.push(reason),
+        }
+    }
+    // Without its history file, the store can still be judged alone. If routing
+    // can't start with it, that matters more than the file that wasn't read.
+    if let [("history", _)] = not_read[..] {
+        let store = data.join("store.db");
+        match read(data_home, &store, |uri| {
+            store_is_refused(&store, uri, READ_PRAGMAS)
+        })? {
+            Ok(true) => pair_findings(&mut findings, &data, PairProbe::StoreRefused)?,
+            Ok(false) => {}
+            Err(reason) => not_read.insert(0, ("store", reason)),
         }
     }
     not_read_findings(&mut findings, &data, &not_read)?;
