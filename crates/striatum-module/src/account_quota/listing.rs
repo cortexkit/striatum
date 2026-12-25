@@ -60,6 +60,7 @@ fn encode_row(
         plan_tier_observed_at_ms,
         plan_tier_since_ms,
         token_ends_at_ms,
+        signed_in_at_ms,
         id,
         categories,
         credential_type,
@@ -121,6 +122,7 @@ fn encode_row(
         ),
         ("plan_tier_since_ms", plan_tier_since_ms.map(|at| json!(at))),
         ("token_ends_at_ms", token_ends_at_ms.map(|at| json!(at))),
+        ("signed_in_at_ms", signed_in_at_ms.map(|at| json!(at))),
         ("github_app", github_app.as_ref().map(github_app_json)),
     ] {
         if let Some(known) = known {
@@ -182,7 +184,7 @@ pub(super) fn persisted_view(row: striatum_store::PersistedVaultRoster) -> Optio
 /// The set of row fields a saved listing holds. Raise it whenever
 /// [`encode_row`] saves another one, or listings saved before would keep
 /// passing for complete.
-const LISTING_FORMAT: u64 = 2;
+const LISTING_FORMAT: u64 = 3;
 
 /// What versions before [`LISTING_FORMAT`] look for instead of it.
 const OLDER_MARKS: [&str; 3] = [
@@ -332,6 +334,7 @@ mod tests {
             "plan_tier_observed_at_ms": 1_800_000_000_000_i64,
             "plan_tier_since_ms": 1_800_000_000_001_i64,
             "token_ends_at_ms": 1_800_000_000_002_i64,
+            "signed_in_at_ms": 1_800_000_000_003_i64,
             "charge_basis": "subscription_included", "charge_basis_source": "override",
             "condition": {"reason": "needs_reauth", "since_ms": 1_800_000_000_003_i64},
             "incarnation": "00000000000000000000000000000001",
@@ -374,7 +377,7 @@ mod tests {
             .collect();
         assert_eq!(
             (LISTING_FORMAT, fields.len()),
-            (2, 30),
+            (3, 31),
             "raise LISTING_FORMAT together with the saved fields: {fields:?}"
         );
     }
