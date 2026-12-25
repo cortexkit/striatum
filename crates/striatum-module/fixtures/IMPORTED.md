@@ -985,3 +985,24 @@ and ids are invented. Every copy matched the set's own `SHA256SUMS`.
 | `astrocyte-replaced-limit-v1/kv-put.json` | `57129454fe4acc90a7542c186fc64303def52e8a2488f294c4ec55150e12fabd` |
 | `astrocyte-replaced-limit-v1/report-after.json` | `ef44c776d5e93832c309a3443813f6283ec641f679f63f217aed0b9bd701a876` |
 | `astrocyte-replaced-limit-v1/report-before.json` | `94273b02c7ea94a43ffb3c4de87eb230ece0ea82bdda95a06b41172f4d1e9d7f` |
+
+## Model Runner: a run that is admitted twice
+
+`broca-second-admission-v1-pretag/` is a copy, byte for byte, of the sample set that
+Model Runner's owner handed over on 25 December 2026, before its release was tagged.
+Model Runner's real executor sent the requests; the replies come from stand-ins, and all
+names, keys and ids are invented. Every copy matched the set's own `SHA256SUMS`.
+
+| Imported path | SHA-256 |
+| --- | --- |
+| `broca-second-admission-v1-pretag/README.md` | `2833911445b9755be3b213dda882e9b496df9d2bda271e2319185ac6e11cb2c4` |
+| `broca-second-admission-v1-pretag/SHA256SUMS` | `1326a7d7139560d82ca4778d44156a2abc9ae37c7f99a1e84019794a27f97aae` |
+| `broca-second-admission-v1-pretag/asked-again.routing.jsonl` | `4ba000f24da02efc31546a6046adc9bceee0ea6d11f2a09063edb42f27b56e8b` |
+| `broca-second-admission-v1-pretag/asked-again.spending.jsonl` | `2665c643a51d5e24f3136e11c25cd7847cfb23384d488502fb3358284bd2396d` |
+| `broca-second-admission-v1-pretag/asked-again.usage.jsonl` | `11d5bacad7b0165203fe5a4045846cead82959e71e507c8ee2ebf59f82181236` |
+| `broca-second-admission-v1-pretag/conflict.routing.jsonl` | `cf09f4b373904776997df5acbef96f156878ea26c9edc1daaf7ca34b782191c1` |
+| `broca-second-admission-v1-pretag/conflict.spending.jsonl` | `4f97c7e75f168761b7f30c76dafa6ccb5e67242c2a2ebb71b6e77860bf6bfed3` |
+| `broca-second-admission-v1-pretag/conflict.usage.jsonl` | `7b1b592acca16b8bc408a9d70002b1da0b1e1ab8fae0e2f1e5078fe72ce3d769` |
+| `broca-second-admission-v1-pretag/moved.routing.jsonl` | `ad8b2e4b736f90c705c33271507b0b4b89c820019be3f1a225ac3877a71846d7` |
+| `broca-second-admission-v1-pretag/moved.spending.jsonl` | `c1723a119bea081ab3537eaa1aad1d6b431d951c27972278c43ce0ad4f9ebd11` |
+| `broca-second-admission-v1-pretag/moved.usage.jsonl` | `072487ab29ec3bb187d3834c26e43e52360f5085320b4d80534c7000134c4b90` |

@@ -152,7 +152,7 @@ impl Handler {
                     .map_err(|refusal| refusal.code.as_str().to_owned())
             } else {
                 let bytes = serde_json::to_vec(&request).map_err(crate::ModuleError::Json)?;
-                let reply = crate::select::answer_legacy_account(
+                let mut reply = crate::select::answer_legacy_account(
                     &fact.op,
                     &bytes,
                     &fact.params,
@@ -170,7 +170,7 @@ impl Handler {
                     &fact.params,
                     &caller,
                     &deps,
-                    &reply,
+                    &mut reply,
                 )
                 .await;
                 match reply {

@@ -1610,9 +1610,9 @@ pub(super) async fn account_observe(
         params,
         || account_observe_inner(params, caller, deps, &mut finished),
     );
-    if let (Ok(_), Some(key)) = (&answer, finished) {
+    if let (Ok(_), Some((key, unused))) = (&answer, finished) {
         if let Some(budget) = super::budget::Budget::for_connection(deps.broca_credentials) {
-            budget.end_run(key).await;
+            budget.end_run(key, unused).await;
         }
     }
     answer
@@ -1622,7 +1622,7 @@ fn account_observe_inner(
     params: &Value,
     caller: &Caller,
     deps: &Deps<'_>,
-    finished: &mut Option<super::budget::Key>,
+    finished: &mut Option<(super::budget::Key, bool)>,
 ) -> Result<Value, Refusal> {
     let runner_authority = account_caller(caller, deps);
     if let Err(refusal) = &runner_authority {
@@ -1773,7 +1773,8 @@ fn account_observe_inner(
                     } else {
                         admission_principal
                     };
-                    *finished = Some((principal, id));
+                    let unused = super::budget::ended_unused(&result);
+                    *finished = Some(((principal, id), unused));
                 }
             }
             observation_answer(&result)
@@ -1791,10 +1792,18 @@ pub(crate) async fn cleanup_legacy_budget(
     params: &Value,
     caller: &Caller,
     deps: &Deps<'_>,
-    reply: &OpReply,
+    reply: &mut OpReply,
 ) {
     use account_selection::{ACCOUNT_OBSERVE_OP, ACCOUNT_RELEASE_OP};
-    let (OpReply::Result(result), Some(id)) = (reply, params["admission_id"].as_str()) else {
+    let OpReply::Result(result) = reply else {
+        return;
+    };
+    let unused = super::budget::ended_unused(result);
+    // This form of the operation sends the allocator's answer as it is.
+    if let Some(observation) = result.get_mut("observation").and_then(Value::as_object_mut) {
+        observation.remove(super::budget::ENDED_UNUSED);
+    }
+    let Some(id) = params["admission_id"].as_str() else {
         return;
     };
     let principal = match method {
@@ -1817,7 +1826,7 @@ pub(crate) async fn cleanup_legacy_budget(
         _ => return,
     };
     if let Some(budget) = super::budget::Budget::for_connection(deps.broca_credentials) {
-        budget.end_run((principal, id.to_owned())).await;
+        budget.end_run((principal, id.to_owned()), unused).await;
     }
 }
 
