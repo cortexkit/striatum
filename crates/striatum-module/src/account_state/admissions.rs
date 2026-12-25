@@ -2071,31 +2071,33 @@ impl AdmissionState {
     /// Of the probe-authorization `owners`, the admissions whose probe
     /// `EXPIRED_ADMISSION_PROBES` releases: an admission owner that names an
     /// unstarted `reserved` or `expired` admission past its deadline. Closed
-    /// admissions never qualify, so the open rows answer it exactly.
-    pub(crate) fn expired_probe_admissions(
+    /// admissions never qualify, so the open rows answer it exactly. Sorted by
+    /// owner, each owner once.
+    ///
+    /// Every request asks this several times, and nearly always none has
+    /// expired. So an owner is copied, and compared with its canonical
+    /// spelling, only when its admission has.
+    pub(crate) fn expired_probe_admissions<'a>(
         &self,
-        owners: Vec<String>,
+        owners: impl Iterator<Item = &'a str>,
         now: i64,
     ) -> Vec<(String, String, String)> {
-        owners
-            .into_iter()
+        let mut expired: Vec<_> = owners
+            .filter(|owner| owner.starts_with("[\"account_admission\","))
             .filter_map(|owner| {
-                let parts: Vec<String> = serde_json::from_str(&owner).ok()?;
-                let [kind, principal, admission_id] = parts.as_slice() else {
-                    return None;
-                };
-                if kind != "account_admission"
-                    || owner != serde_json::json!([kind, principal, admission_id]).to_string()
-                {
-                    return None;
-                }
-                let open = self.open_admission(principal, admission_id)?;
+                let (kind, principal, admission_id): (String, String, String) =
+                    serde_json::from_str(owner).ok()?;
+                let open = self.open_admission(&principal, &admission_id)?;
                 let expired = matches!(open.row.state.as_str(), "reserved" | "expired")
                     && open.row.started_at.is_none()
-                    && open.row.admission_valid_until <= now;
-                expired.then(|| (principal.clone(), admission_id.clone(), owner.clone()))
+                    && open.row.admission_valid_until <= now
+                    && owner == serde_json::json!([kind, principal, admission_id]).to_string();
+                expired.then(|| (principal, admission_id, owner.to_owned()))
             })
-            .collect()
+            .collect();
+        expired.sort_unstable_by(|left, right| left.2.cmp(&right.2));
+        expired.dedup();
+        expired
     }
 }
 

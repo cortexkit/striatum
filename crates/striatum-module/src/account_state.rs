@@ -95,12 +95,7 @@ impl AccountState {
     /// `AdmissionState::release_expired_continuations`). A reader sees an
     /// expired item released without sending a command.
     pub(crate) fn as_of(self: Arc<Self>, now: i64) -> Arc<Self> {
-        let owners = if self.blocks.enabled() {
-            self.blocks.authorization_owners()
-        } else {
-            Vec::new()
-        };
-        let probes = self.admissions.expired_probe_admissions(owners, now);
+        let probes = self.expired_probe_admissions(now);
         if probes.is_empty() && !self.admissions.has_expired_offers(now) {
             return self;
         }
@@ -119,6 +114,14 @@ impl AccountState {
         state.inflight.apply(&state.admissions, now);
         state.admissions.pending.clear();
         Arc::new(state)
+    }
+
+    fn expired_probe_admissions(&self, now: i64) -> Vec<(String, String, String)> {
+        if !self.blocks.enabled() {
+            return Vec::new();
+        }
+        let owners = self.blocks.authorizations().map(|row| row.owner.as_str());
+        self.admissions.expired_probe_admissions(owners, now)
     }
 
     #[cfg(test)]
@@ -1654,7 +1657,8 @@ impl AccountCommand<'_> {
             self.sql.release_expired_admission_probes(now)?;
             return Ok(());
         };
-        let expired = state.expired_probe_admissions(self.probe_authorization_owners()?, now);
+        let owners = self.probe_authorization_owners()?;
+        let expired = state.expired_probe_admissions(owners.iter().map(String::as_str), now);
         let chosen: Vec<(String, String)> = expired
             .iter()
             .map(|(principal, admission, _)| (principal.clone(), admission.clone()))
@@ -1696,15 +1700,7 @@ impl AccountCommand<'_> {
         let Some(state) = self.state.as_deref() else {
             return Ok(());
         };
-        let owners = if state.blocks.enabled() {
-            state.blocks.authorization_owners()
-        } else {
-            Vec::new()
-        };
-        let probes = !state
-            .admissions
-            .expired_probe_admissions(owners, now)
-            .is_empty();
+        let probes = !state.expired_probe_admissions(now).is_empty();
         let offers = state.admissions.has_expired_offers(now);
         let retire_rate_limits = state.blocks.has_expired_rate_limit(now);
         if probes {

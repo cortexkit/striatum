@@ -1589,6 +1589,57 @@ fn a_probe_release_leaves_a_started_admission_and_its_authorization_alone() {
     assert_eq!((authorizations, state.as_str()), (1, "started"));
 }
 
+/// An owner has one probe authorization per origin, so it can come up several
+/// times. Its probe is released once.
+#[test]
+fn only_the_owners_of_expired_unstarted_admissions_release_their_probes() {
+    let (_scratch, store) = fixture("expired-probe-owners");
+    let owner = install(&store);
+    for (id, lasts) in [
+        ("b", 10_000),
+        ("a", 10_000),
+        ("used", 10_000),
+        ("later", 60_000),
+    ] {
+        let mut admitted = admission("p", id, &format!("pin-{id}"), 1, 1_000, lasts);
+        admitted.hash = format!("conversation-{id}");
+        run(&store, move |tx| admit(tx, &admitted, true).map(|_| ())).unwrap();
+    }
+    run(&store, |tx| {
+        tx.mark_admission_started("p", "used", Some("run"), 2_000, false)
+            .map(|_| ())
+    })
+    .unwrap();
+    let named = |kind: &str, id: &str| serde_json::json!([kind, "p", id]).to_string();
+    let owners = [
+        named("account_admission", "b"),
+        "[\"account_admission\", \"p\", \"a\"]".to_owned(),
+        "dec_one".to_owned(),
+        named("account_admission", "a"),
+        named("account_admission", "used"),
+        named("account_admission", "later"),
+        named("account_admission", "unknown"),
+        named("something_else", "a"),
+        named("account_admission", "b"),
+    ];
+    let expired = |now| -> Vec<String> {
+        published(&owner)
+            .expired_probe_admissions(owners.iter().map(String::as_str), now)
+            .into_iter()
+            .map(|(principal, admission, owner)| {
+                assert_eq!(
+                    (principal.as_str(), &owner),
+                    ("p", &named("account_admission", &admission))
+                );
+                admission
+            })
+            .collect()
+    };
+    assert_eq!(expired(10_999), Vec::<String>::new());
+    assert_eq!(expired(11_000), ["a", "b"]);
+    assert_eq!(expired(61_000), ["a", "b", "later"]);
+}
+
 /// The load reads the narrow columns of all admissions from an index, in commit
 /// order. Before that index existed it read the table, in rowid order. Both
 /// must build the same state, over admissions in every state, charged and not,
