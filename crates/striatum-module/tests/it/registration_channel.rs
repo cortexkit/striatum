@@ -39,6 +39,7 @@ const KEY: [u8; 32] = [7; 32];
 const DAEMON: [u8; 16] = [0; 16];
 const DAEMON_VERSION: &str = "0.50.17";
 const NONCE: &str = "legacy-test-nonce";
+const LAUNCH_NONCE_ENV: &str = "SUBC_LAUNCH_NONCE";
 // A hang detector for a spawned `ck-striatum`, not a speed bound.
 const DEADLINE: Duration = Duration::from_secs(60);
 
@@ -82,17 +83,23 @@ impl Rig {
             .current_dir(root)
             .arg("--subc")
             .arg(root.join("connection.json"))
-            .env("SUBC_LAUNCH_NONCE", NONCE)
+            .env(LAUNCH_NONCE_ENV, NONCE)
             .env(DAEMON_PID_ENV, std::process::id().to_string());
         command
     }
 
-    #[cfg(unix)]
     async fn launch(&self) -> (RoutingChild, impl Stream) {
+        self.launch_with_channel(self.command()).await
+    }
+
+    #[cfg(unix)]
+    async fn launch_with_channel(
+        &self,
+        mut command: std::process::Command,
+    ) -> (RoutingChild, impl Stream) {
         let (peer, inherited, descriptor) = registration_socketpair().unwrap();
         let mut slots = ChildDescriptorSlots::default();
         slots.channel(inherited).unwrap();
-        let mut command = self.command();
         command.env(HANDOFF_ENV, descriptor);
         slots.install(&mut command);
         peer.set_nonblocking(true).unwrap();
@@ -103,9 +110,11 @@ impl Rig {
     }
 
     #[cfg(windows)]
-    async fn launch(&self) -> (RoutingChild, impl Stream) {
+    async fn launch_with_channel(
+        &self,
+        mut command: std::process::Command,
+    ) -> (RoutingChild, impl Stream) {
         let pipe = RegistrationPipe::new().unwrap();
-        let mut command = self.command();
         command.env(HANDOFF_ENV, pipe.name());
         let child = spawn(command);
         let pid = child.id().unwrap();
@@ -228,21 +237,29 @@ async fn hello_uses_named_pipe_without_launch_nonce_or_tcp_dial() {
     assert_hello_uses_private_channel().await;
 }
 
+/// Some versions of the service also set a launch nonce for a module that gets a
+/// channel, and others don't. Routing must register through the channel either way.
 async fn assert_hello_uses_private_channel() {
-    let rig = Rig::with_store().await;
-    let (child, mut socket) = rig.launch().await;
-    let hello = timeout(DEADLINE, async {
-        tokio::select! {
-            _ = rig.tcp.accept() => panic!("module dialed the connection-file endpoint for registration"),
-            hello = async { auth(&mut socket).await; recv(&mut socket).await } => hello,
+    for nonce_is_set in [true, false] {
+        let rig = Rig::with_store().await;
+        let mut command = rig.command();
+        if !nonce_is_set {
+            command.env_remove(LAUNCH_NONCE_ENV);
         }
-    }).await.unwrap_or_else(|_| panic!("routing did not send private HELLO\n{}", child.stderr()));
-    assert_eq!(hello.header.ty, FrameType::Hello);
-    let body = serde_json::from_slice::<Value>(&hello.body).unwrap();
-    assert_eq!(body["manifest"]["module_id"], "striatum");
-    assert!(body.get("launch_nonce").is_none());
-    rig.ack(&mut socket, &hello).await;
-    stop(child, &mut socket, hello.header.ver).await;
+        let (child, mut socket) = rig.launch_with_channel(command).await;
+        let hello = timeout(DEADLINE, async {
+            tokio::select! {
+                _ = rig.tcp.accept() => panic!("module dialed the connection-file endpoint for registration"),
+                hello = async { auth(&mut socket).await; recv(&mut socket).await } => hello,
+            }
+        }).await.unwrap_or_else(|_| panic!("routing did not send private HELLO (nonce set: {nonce_is_set})\n{}", child.stderr()));
+        assert_eq!(hello.header.ty, FrameType::Hello);
+        let body = serde_json::from_slice::<Value>(&hello.body).unwrap();
+        assert_eq!(body["manifest"]["module_id"], "striatum");
+        assert!(body.get("launch_nonce").is_none());
+        rig.ack(&mut socket, &hello).await;
+        stop(child, &mut socket, hello.header.ver).await;
+    }
 }
 
 #[tokio::test]
