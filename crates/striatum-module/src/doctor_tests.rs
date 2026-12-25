@@ -465,8 +465,10 @@ fn a_log_without_any_lease_file_may_be_in_use() {
 /// SQLite would have to create the `-shm` file.
 #[test]
 fn a_log_that_only_a_write_makes_readable_is_not_checked() {
-    let homes = Homes::with_migrated_store();
-    fs::write(homes.database("history.db-wal"), b"a log").unwrap();
+    let homes = Homes::left_by_a_killed_process(|running| {
+        simulate_future_migration(&running.database("history.db"), "route_history");
+    });
+    fs::remove_file(homes.database("history.db-shm")).unwrap();
     for mode in [Mode::Quick, Mode::Full] {
         let findings = homes.check(mode);
         let finding = single(&findings, "store.not_checked", Severity::Info);
@@ -487,7 +489,6 @@ fn a_log_that_stalls_a_read_only_connection_is_not_checked() {
     for (case, log) in [
         ("not a log", vec![0x5a; 8192]),
         ("wrong page size", wrong_page_size),
-        ("only a header", log[..32].to_vec()),
     ] {
         for name in ["store", "history"] {
             let homes = Homes::with_migrated_store();
@@ -514,13 +515,16 @@ fn a_database_beside_a_log_without_content_is_checked() {
     let killed = Homes::left_by_a_killed_process(|running| {
         simulate_future_migration(&running.database("store.db"), "route_state");
     });
-    let mut wrong_checksum = fs::read(killed.database("store.db-wal")).unwrap();
+    let log = fs::read(killed.database("store.db-wal")).unwrap();
+    let mut wrong_checksum = log.clone();
     wrong_checksum[24] ^= 0xff;
     let homes = Homes::with_migrated_store();
     let supported = simulate_future_migration(&homes.database("store.db"), "route_state");
     for (case, log) in [
         ("shared memory alone", Vec::new()),
         ("shorter than a header", b"a log".to_vec()),
+        // As a process leaves it that dies before it has written a page.
+        ("only a header", log[..32].to_vec()),
         ("zeros", vec![0; 8192]),
         ("wrong checksum", wrong_checksum),
     ] {

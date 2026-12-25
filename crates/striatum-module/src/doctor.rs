@@ -1,8 +1,7 @@
 //! Offline diagnostics confined to the runner's `XDG_DATA_HOME` and `XDG_CONFIG_HOME`.
 
 use std::ffi::OsStr;
-use std::fs::File;
-use std::io::{self, Read};
+use std::io;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
@@ -96,46 +95,18 @@ fn read<T>(
     probe: impl FnOnce(Option<&str>) -> T,
 ) -> Result<Result<T, NotRead>, CheckError> {
     let find = || regular_file_in(data_home, path).map_err(|_| CheckError);
-    if let Some(file) = find()? {
+    if find()?.is_some() {
         // The path as it is, not where a link leads: routing keeps its leases in
         // the folder of the link.
-        let read = Store::new(path).read(|uri| {
-            if log_stalls_a_read_only_open(&file)? {
-                return Err(NotRead::LogNeedsWrite);
-            }
-            Ok(probe(Some(uri)))
-        });
+        let read = Store::new(path).read(|uri| probe(Some(uri)));
         // Without a value, the file was removed just now.
-        return Ok(read.and_then(|value| value.unwrap_or(Err(NotRead::InUse))));
+        return Ok(read.and_then(|value| value.ok_or(NotRead::InUse)));
     }
     let value = probe(None);
     Ok(match find()? {
         Some(_) => Err(NotRead::InUse),
         None => Ok(value),
     })
-}
-
-/// Whether the database's write-ahead log would keep a read-only connection
-/// busy for about ten seconds, longer than a check may take, and then make it
-/// fail. The shared check looks for a damaged header; this looks for a log that
-/// ends after its header, as a process leaves it that dies before it has written
-/// the first page.
-///
-/// A normal open takes such a log for an empty one. A read-only one does too, but
-/// because it may not write the shared memory, it then compares the salt in the
-/// log's header with the one it kept. It kept zeros, so it assumes that somebody
-/// has just changed the log, and starts over until it gives up.
-fn log_stalls_a_read_only_open(database: &Path) -> io::Result<bool> {
-    const HEADER: usize = 32;
-    let mut log = database.as_os_str().to_os_string();
-    log.push("-wal");
-    let mut start = Vec::with_capacity(HEADER + 1);
-    match File::open(PathBuf::from(log)) {
-        Ok(log) => log.take(HEADER as u64 + 1).read_to_end(&mut start)?,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
-        Err(error) => return Err(error),
-    };
-    Ok(start.len() == HEADER && start[16..24].iter().any(|&byte| byte != 0))
 }
 
 /// Look at both files while neither is in use. An error names the file that
