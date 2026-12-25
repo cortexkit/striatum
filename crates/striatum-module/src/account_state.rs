@@ -670,6 +670,29 @@ impl AccountCommand<'_> {
         )
     }
 
+    /// Whether another open admission of the same conversation was granted on
+    /// this spending hold. Only asked when an admission with a hold ends unused,
+    /// because it looks through the open admissions.
+    pub(crate) fn another_admission_needs_hold(
+        &self,
+        ended: &AccountAdmissionRow,
+        hold_id: &str,
+    ) -> bool {
+        let Some(state) = self.state.as_deref() else {
+            return true;
+        };
+        let conversation =
+            conversation_hash::ConversationHash::from(ended.conversation_hash.as_str());
+        state.admissions.open.iter().any(|(_, open)| {
+            let row = &open.row;
+            row.conversation_hash == conversation
+                && row.principal.as_str() == ended.principal
+                && row.admission_id != ended.admission_id
+                && crate::routing_v1::budget::stored_hold(&row.reply_json)
+                    .is_some_and(|hold| hold.hold_id == hold_id)
+        })
+    }
+
     /// The ledger and the waiters of the working state, for the concurrency
     /// check. `None` when this view has no working state (a private copy
     /// built for a preview or a test), which keeps neither.

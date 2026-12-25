@@ -222,6 +222,177 @@ async fn an_unused_grant_without_a_hold_calls_nobody() {
     }
 }
 
+fn restart(subject: &KitSubject) {
+    let shared = subject.harness().credentials();
+    let credentials = shared.lock().unwrap();
+    credentials.spending_tracker.forget_holds_for_test();
+}
+
+/// The runner gives up while routing still waits for the verdict. Nobody ends
+/// the grant that comes afterwards again.
+#[tokio::test]
+async fn an_end_that_overtakes_the_grant_gives_its_hold_back() {
+    for (caller_bearing, release) in [(false, false), (true, false), (false, true)] {
+        let (subject, runner) = setup(true, true).await;
+        let (verdict, waiting) = tokio::sync::oneshot::channel();
+        let owner = Provider::script(
+            &subject.harness(),
+            running_owner(),
+            vec![Reply::Wait(waiting), Reply::Now(json!({"released":true}))],
+        )
+        .await;
+        let id = "fixture-overtaken";
+        let params = on(caller_bearing, request(id));
+        let end = async {
+            if release {
+                let (ty, answer) = runner
+                    .call("route.account_release", &json!({"admission_id":id}))
+                    .await;
+                assert_eq!(ty, FrameType::Response, "{answer}");
+                let members: Vec<_> = answer["result"].as_object().unwrap().keys().collect();
+                assert_eq!(members, ["release"]);
+            } else {
+                let answer = observe(&runner, caller_bearing, "run_finished", id, "end").await;
+                assert_eq!(answer["bound"], false);
+            }
+        };
+        let ((ty, answer), (), ()) =
+            tokio::join!(runner.call("route.account_for", &params), end, async {
+                owner.received.notified().await;
+                // Let the report reach the writer before the grant does.
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                verdict.send(allow()).unwrap();
+            });
+        assert_eq!(ty, FrameType::Response, "{answer}");
+        assert_eq!(answer["result"]["budget_hold"]["hold_id"], HOLD);
+        assert_eq!(
+            releases(&owner),
+            [released(HOLD)],
+            "caller={caller_bearing} release={release}"
+        );
+    }
+}
+
+/// Holds are remembered in memory only. The stored answer names them, too.
+#[tokio::test]
+async fn an_admission_that_ends_unstarted_after_a_restart_gives_its_hold_back() {
+    for release in [false, true] {
+        let (subject, runner) = setup(true, true).await;
+        let owner = Provider::register(
+            &subject.harness(),
+            running_owner(),
+            vec![Some(allow()), Some(json!({"released":true}))],
+        )
+        .await;
+        let id = "fixture-before-restart";
+        granted(&runner, &request(id)).await;
+        restart(&subject);
+        if release {
+            let params = json!({"admission_id":id});
+            let (ty, answer) = runner.call("route.account_release", &params).await;
+            assert_eq!(ty, FrameType::Response, "{answer}");
+        } else {
+            observe(&runner, false, "run_finished", id, "end").await;
+            observe(&runner, false, "run_finished", id, "end-again").await;
+        }
+        assert_eq!(releases(&owner), [released(HOLD)], "release={release}");
+    }
+}
+
+#[tokio::test]
+async fn a_restart_doesnt_release_a_hold_that_something_still_needs() {
+    // A renewal that is still open shares the hold.
+    let (subject, runner) = setup(true, true).await;
+    let owner = Provider::register(
+        &subject.harness(),
+        running_owner(),
+        vec![Some(allow()), Some(allow())],
+    )
+    .await;
+    let first = granted(&runner, &request("fixture-run")).await;
+    let renewed = granted(&runner, &under_pin("fixture-renewed", "renew", &first)).await;
+    assert_eq!(renewed["budget_hold"], first["budget_hold"]);
+    restart(&subject);
+    observe(&runner, false, "run_finished", "fixture-run", "end").await;
+    assert_eq!(releases(&owner), [] as [Value; 0]);
+
+    // A renewal ends, but the run that it was for goes on.
+    let (subject, runner) = setup(true, true).await;
+    let owner = Provider::register(
+        &subject.harness(),
+        running_owner(),
+        vec![Some(allow()), Some(allow())],
+    )
+    .await;
+    let first = started(&runner).await;
+    granted(&runner, &under_pin("fixture-renewed", "renew", &first)).await;
+    restart(&subject);
+    observe(&runner, false, "run_finished", "fixture-renewed", "end-1").await;
+    observe(&runner, false, "run_finished", "fixture-run", "end-2").await;
+    assert_eq!(releases(&owner), [] as [Value; 0]);
+}
+
+/// Whoever of two admissions that share a hold ends last gives it back.
+#[tokio::test]
+async fn the_last_unused_admission_on_a_shared_hold_gives_it_back() {
+    for order in [
+        ["fixture-run", "fixture-renewed"],
+        ["fixture-renewed", "fixture-run"],
+    ] {
+        let (subject, runner) = setup(true, true).await;
+        let owner = Provider::register(
+            &subject.harness(),
+            running_owner(),
+            vec![Some(allow()), Some(allow()), Some(json!({"released":true}))],
+        )
+        .await;
+        let first = granted(&runner, &request("fixture-run")).await;
+        granted(&runner, &under_pin("fixture-renewed", "renew", &first)).await;
+        observe(&runner, false, "run_finished", order[0], "end-1").await;
+        assert_eq!(releases(&owner), [] as [Value; 0], "{order:?}");
+        observe(&runner, false, "run_finished", order[1], "end-2").await;
+        assert_eq!(releases(&owner), [released(HOLD)], "{order:?}");
+    }
+}
+
+/// A run that moved to its renewed admission and started there needs the hold
+/// that the first admission placed.
+#[tokio::test]
+async fn a_run_on_a_renewed_admission_keeps_the_shared_hold() {
+    let (subject, runner) = setup(true, true).await;
+    let owner = Provider::register(
+        &subject.harness(),
+        running_owner(),
+        vec![Some(allow()), Some(allow())],
+    )
+    .await;
+    let first = granted(&runner, &request("fixture-run")).await;
+    granted(&runner, &under_pin("fixture-renewed", "renew", &first)).await;
+    observe(&runner, false, "run_finished", "fixture-run", "end-1").await;
+    observe(
+        &runner,
+        false,
+        "admission_started",
+        "fixture-renewed",
+        "start",
+    )
+    .await;
+    observe(&runner, false, "run_finished", "fixture-renewed", "end-2").await;
+    assert_eq!(releases(&owner), [] as [Value; 0]);
+}
+
+/// The start report can get lost. An attempt shows that the run was there.
+#[tokio::test]
+async fn an_attempt_without_a_start_report_leaves_the_hold_to_the_runner() {
+    let (subject, runner) = setup(true, true).await;
+    let owner = Provider::register(&subject.harness(), running_owner(), vec![Some(allow())]).await;
+    let id = "fixture-lost-start";
+    granted(&runner, &request(id)).await;
+    observe(&runner, false, "attempt", id, "attempt").await;
+    observe(&runner, false, "run_finished", id, "end").await;
+    assert_eq!(releases(&owner), [] as [Value; 0]);
+}
+
 /// Without a start report a run counts as one in flight for a minute only. Its
 /// renewals still ask the run's own question, or each would place a hold.
 #[tokio::test]

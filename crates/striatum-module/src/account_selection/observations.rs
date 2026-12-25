@@ -2,6 +2,7 @@
 //! These operations update an existing admission or its evidence rather than choose an account.
 
 use super::*;
+use crate::routing_v1::budget::End;
 
 pub(crate) mod model_retirement;
 
@@ -481,25 +482,46 @@ pub(super) fn record_observation(
             &mut effects,
         )?;
     }
-    // `admission` still shows the row as it was before this observation.
-    let ended_unused = admission
-        .as_ref()
-        .is_some_and(|row| row.started_at.is_none() && row.run_id.is_none())
-        && effects
-            .iter()
-            .any(|effect| effect["effect"] == "admission_finished");
+    let finished = effects
+        .iter()
+        .any(|effect| effect["effect"] == "admission_finished");
+    let end = match &admission {
+        // `row` is the admission as it was before this observation.
+        Some(row) => finished.then(|| {
+            // An attempt is work even when the start report got lost.
+            if row.started_at.is_none() && row.run_id.is_none() && row.last_observed_at.is_none() {
+                unused_end(tx, row)
+            } else {
+                End::Used
+            }
+        }),
+        None => (parsed.kind == "run_finished").then_some(End::Unknown),
+    };
     let effects_value = Value::Array(effects);
     tx.set_observation_effects(&observation_id, bound, &effects_value.to_string())?;
-    let mut observation = json!({
-        "id": observation_id,
-        "duplicate": false,
-        "bound": bound,
-        "effects": effects_value,
+    let mut result = json!({
+        "observation": {
+            "id": observation_id,
+            "duplicate": false,
+            "bound": bound,
+            "effects": effects_value,
+        }
     });
-    if ended_unused {
-        observation[crate::routing_v1::budget::ENDED_UNUSED] = json!(true);
+    if let Some(end) = end {
+        end.mark(&mut result);
     }
-    Ok(OpReply::Result(json!({ "observation": observation })))
+    Ok(OpReply::Result(result))
+}
+
+/// The end of an admission that no run used, with the hold that it placed unless
+/// something else still needs that one.
+fn unused_end(tx: &crate::account_state::AccountCommand<'_>, row: &AccountAdmissionRow) -> End {
+    // A renewal or reassignment can name the hold of the run that it was for,
+    // and only that run's own admission is known to have placed it.
+    let placed = (row.request_mode == "admit")
+        .then(|| crate::routing_v1::budget::stored_hold(&row.reply_json))
+        .flatten();
+    End::Unused(placed.filter(|hold| !tx.another_admission_needs_hold(row, &hold.hold_id)))
 }
 
 fn apply_credential_refused(
@@ -1314,14 +1336,16 @@ pub(super) fn release(params: &Value, principal: &str, ctx: &Ctx<'_>) -> OpReply
             // Only this principal's own admission can be released; any other
             // id changes nothing.
             let Some(row) = tx.admission(&principal, &parsed.admission_id)? else {
-                return Ok(OpReply::Result(json!({
+                let mut result = json!({
                     "release": {
                         "admission_id": parsed.admission_id,
                         "state": null,
                         "released": false,
                         "lease_ended": false,
                     }
-                })));
+                });
+                End::Unknown.mark(&mut result);
+                return Ok(OpReply::Result(result));
             };
             let released = tx.mark_admission_released(&principal, &row.admission_id, now)?;
             // Release ends the conversation's lease; it never erases affinity
@@ -1336,14 +1360,22 @@ pub(super) fn release(params: &Value, principal: &str, ctx: &Ctx<'_>) -> OpReply
             let state = tx
                 .admission(&principal, &row.admission_id)?
                 .map_or(row.state.clone(), |current| current.state);
-            Ok(OpReply::Result(json!({
+            let mut result = json!({
                 "release": {
                     "admission_id": row.admission_id,
                     "state": state,
                     "released": released,
                     "lease_ended": lease_ended,
                 }
-            })))
+            });
+            // A release only succeeds for an admission that never started.
+            let end = if released && row.last_observed_at.is_none() {
+                unused_end(tx, &row)
+            } else {
+                End::Used
+            };
+            end.mark(&mut result);
+            Ok(OpReply::Result(result))
         },
     )
     .unwrap_or_else(store_error)
