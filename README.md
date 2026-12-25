@@ -1,9 +1,8 @@
 # Striatum (AI Model Routing)
 
 > [!WARNING]
-> **Alpha.** Striatum is in early development and is not yet released for general use.
-> Breaking changes will happen between versions, including changes to its settings,
-> stored data and interfaces. Pin an exact version if you depend on it.
+> **Alpha.** AI Model Routing is part of the CortexKit alpha, which is open to
+> everybody. It works, but expect rough edges and changes between versions.
 
 Striatum is CortexKit's AI model routing module. For each model call, it chooses the
 provider/model route and the account that should serve it, using the model
