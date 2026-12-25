@@ -1,17 +1,31 @@
 //! Background-only task aggregation and atomic publication for store-free selects.
+//!
+//! The closed tasks of the profile window stay in memory, so an hourly pass reads
+//! only what changed and a new model list needs no task read at all. A full read
+//! every 24 hours corrects what the hourly passes can't see.
+
+mod samples;
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock, RwLock};
 use std::time::Duration;
 
+use sha2::{Digest, Sha256};
+use striatum_core::model_facts::BasketDimension;
 use striatum_core::model_router::RouteTaskProfiles;
 use striatum_core::task_profile::{
-    iq_bucket, ClosedTask, TaskProfile, TaskProfileIndex, TokenVector, IQ_BUCKET_WIDTH,
-    PROFILE_REFRESH_MS,
+    iq_bucket, ClosedTask, TaskProfile, TaskProfileIndex, IQ_BUCKET_WIDTH, PROFILE_REFRESH_MS,
+    PROFILE_WINDOW_MS,
 };
 use striatum_core::{make_route_key, ModelFact, RouteStateStore};
-use striatum_store::{ClosedTaskUsage, PublishedEfforts, ReasoningCatalog, SqliteRouteStateStore};
+#[cfg(test)]
+use striatum_store::ClosedTaskUsage;
+use striatum_store::{
+    ProviderTokenReporting, PublishedEfforts, ReasoningCatalog, SqliteRouteStateStore,
+};
+
+use samples::{ModelKey, Samples};
 
 #[derive(Default)]
 pub(crate) struct ProfileSnapshot {
@@ -155,61 +169,18 @@ impl ProfileSnapshot {
     }
 }
 
-pub(crate) fn build_snapshot(rows: &[ClosedTaskUsage], facts: &[ModelFact]) -> ProfileSnapshot {
-    let tasks = closed_tasks(rows, facts);
+fn build_profiles(samples: &Samples, facts: &[ModelFact]) -> ProfileSnapshot {
+    let tasks = samples.closed_tasks(facts);
     let index = TaskProfileIndex::new(&tasks);
     build_cells(&tasks, facts, |fact, workload, bucket| {
         index.compute_profile(fact, workload, bucket)
     })
 }
 
-fn closed_tasks<'a>(rows: &'a [ClosedTaskUsage], facts: &'a [ModelFact]) -> Vec<ClosedTask<'a>> {
-    let by_model: HashMap<_, _> = facts
-        .iter()
-        .map(|fact| {
-            (
-                (
-                    fact.provider_id.as_str(),
-                    fact.model_id.as_str(),
-                    fact.variant.as_deref(),
-                ),
-                fact,
-            )
-        })
-        .collect();
-    rows.iter()
-        .filter_map(|row| {
-            if row.multi_model || row.multi_provider {
-                return None;
-            }
-            let bucket = u8::try_from(row.iq_bucket?).ok()?;
-            if bucket > 100 / IQ_BUCKET_WIDTH {
-                return None;
-            }
-            let model = by_model.get(&(
-                row.provider_id.as_deref()?,
-                row.selected_model_id.as_deref()?,
-                row.selected_variant.as_deref(),
-            ))?;
-            Some(ClosedTask {
-                workload: &row.workload,
-                model,
-                iq_bucket: bucket,
-                // Unreported dimensions contribute no tokens. Reporting presence is
-                // preserved separately so pricing can name provider omissions.
-                tokens: TokenVector {
-                    fresh_input: row.totals.fresh_input.unwrap_or(0.0),
-                    cached_read: row.totals.cached_read.unwrap_or(0.0),
-                    cache_write: row.totals.cache_write.unwrap_or(0.0),
-                    output_excluding_reasoning: row
-                        .totals
-                        .output_excluding_reasoning
-                        .unwrap_or(0.0),
-                    reasoning: row.totals.reasoning.unwrap_or(0.0),
-                },
-            })
-        })
-        .collect()
+/// The profiles of tasks that a test read itself.
+#[cfg(test)]
+pub(crate) fn build_snapshot(rows: &[ClosedTaskUsage], facts: &[ModelFact]) -> ProfileSnapshot {
+    build_profiles(&Samples::new(rows.to_vec()), facts)
 }
 
 fn build_cells(
@@ -246,7 +217,7 @@ fn build_cells(
 
 fn expand_variants(
     facts: &mut Vec<ModelFact>,
-    rows: &[ClosedTaskUsage],
+    observed: &[ModelKey],
     catalog: &ReasoningCatalog,
     aliases: &std::collections::BTreeMap<String, String>,
 ) {
@@ -267,15 +238,9 @@ fn expand_variants(
             fact.variant.clone(),
         ));
     }
-    let mut variants: Vec<_> = rows
+    let mut variants: Vec<_> = observed
         .iter()
-        .filter_map(|row| {
-            Some((
-                row.provider_id.clone()?,
-                row.selected_model_id.clone()?,
-                row.selected_variant.clone(),
-            ))
-        })
+        .map(|key| (key.provider.clone(), key.model.clone(), key.variant.clone()))
         .collect();
     for ((provider, model), _) in &templates {
         if let Some(PublishedEfforts::Published(efforts)) =
@@ -300,43 +265,232 @@ fn expand_variants(
     }
 }
 
+/// Everything that decides which facts profiles are built with, apart from the
+/// tasks.
+struct ModelInputs {
+    facts: Vec<ModelFact>,
+    settings: Arc<crate::config_overrides::LiveConfig>,
+    aliases: std::collections::BTreeMap<String, String>,
+    efforts: ReasoningCatalog,
+}
+
+impl ModelInputs {
+    fn read(
+        store: &SqliteRouteStateStore,
+        path: &Path,
+        credentials: Option<&crate::SharedBrocaCredentials>,
+    ) -> Result<Self, String> {
+        let mut facts = store.get_facts().map_err(|error| error.to_string())?;
+        let settings = crate::config_overrides::live_config(path);
+        settings.apply(&mut facts);
+        let aliases = credentials
+            .and_then(|credentials| credentials.lock().ok())
+            .map(|credentials| credentials.catalog_targets(&facts))
+            .unwrap_or_default();
+        striatum_core::score_alias::append_alias_rows(&mut facts, &aliases);
+        Ok(Self {
+            facts,
+            settings,
+            aliases,
+            efforts: store
+                .reasoning_catalog()
+                .map_err(|error| error.to_string())?,
+        })
+    }
+
+    /// One row for each model and effort that can have a profile.
+    fn facts_for(self, samples: &Samples) -> Vec<ModelFact> {
+        let mut facts = self.facts;
+        expand_variants(&mut facts, &samples.models(), &self.efforts, &self.aliases);
+        self.settings.apply(&mut facts);
+        facts
+    }
+}
+
+/// A digest of all that profiles take from `facts`: which models and efforts
+/// there are, their families and their rates. A new model list often changes
+/// only other things, such as scores.
+fn profile_inputs_digest(facts: &[ModelFact]) -> [u8; 32] {
+    let mut facts: Vec<_> = facts.iter().collect();
+    // Efforts without a stored row are added in no fixed order.
+    facts.sort_by_key(|fact| (&fact.provider_id, &fact.model_id, &fact.variant));
+    let mut hash = Sha256::new();
+    for fact in facts {
+        for text in [
+            Some(fact.provider_id.as_str()),
+            Some(fact.model_id.as_str()),
+            fact.variant.as_deref(),
+            fact.grand_family_id(),
+        ] {
+            hash.update([u8::from(text.is_some())]);
+            let text = text.unwrap_or_default();
+            hash.update((text.len() as u64).to_le_bytes());
+            hash.update(text);
+        }
+        for dimension in BasketDimension::ALL {
+            let rate = fact.basket_rate(dimension);
+            hash.update([u8::from(rate.is_some())]);
+            hash.update(rate.unwrap_or_default().to_bits().to_le_bytes());
+        }
+    }
+    hash.finalize().into()
+}
+
+/// What stays in memory between two passes.
+#[derive(Clone)]
+struct Kept {
+    samples: Samples,
+    /// Whether each provider seen in the window reported cache writes.
+    reports_cache_write: HashMap<String, bool>,
+    /// The time up to which usage is known, and that of the last full read.
+    read_at_ms: i64,
+    read_fully_at_ms: i64,
+    /// [`profile_inputs_digest`] of the facts in the published profiles.
+    built_with: [u8; 32],
+}
+
+fn note_reporting(known: &mut HashMap<String, bool>, rows: Vec<ProviderTokenReporting>) {
+    for row in rows {
+        *known.entry(row.provider_id).or_default() |= row.reports_cache_write;
+    }
+}
+
+/// How old the last full read may get. An hourly pass that starts slightly early
+/// must not put the full read off by another hour.
+const FULL_READ_AFTER_MS: i64 = 24 * 60 * 60 * 1_000 - PROFILE_REFRESH_MS / 2;
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Pass {
+    /// Read every closed task of the window.
+    Full,
+    /// Read what changed since the last pass.
+    Changes,
+    /// Read only the model facts.
+    Models,
+}
+
+impl Pass {
+    /// The hourly pass that is due at `now`.
+    fn hourly(kept: Option<&Kept>, now: i64) -> Self {
+        match kept {
+            // After the clock was set back, the times of the last pass say
+            // nothing about what is new.
+            Some(kept)
+                if now >= kept.read_at_ms && now - kept.read_fully_at_ms < FULL_READ_AFTER_MS =>
+            {
+                Self::Changes
+            }
+            _ => Self::Full,
+        }
+    }
+
+    /// Names the pass in the log of slow jobs.
+    fn job(self) -> &'static str {
+        match self {
+            Self::Full => "task_profile_refresh",
+            Self::Changes => "task_profile_hourly",
+            Self::Models => "task_profile_rebuild",
+        }
+    }
+
+    /// Bring `kept` up to `now` and return its profiles, or nothing when a new
+    /// model list changes none of them. `kept` changes only after every read
+    /// succeeded, so a failed pass leaves its times and the next one covers them.
+    fn run(
+        self,
+        kept: &mut Option<Kept>,
+        store: &SqliteRouteStateStore,
+        path: &Path,
+        now: i64,
+        credentials: Option<&crate::SharedBrocaCredentials>,
+    ) -> Result<Option<ProfileSnapshot>, String> {
+        let failed = |error: striatum_core::RouteStateStoreError| error.to_string();
+        let models = || ModelInputs::read(store, path, credentials);
+        let (kept, facts) = match (self, kept) {
+            (Self::Changes, Some(kept)) => {
+                let changes = store
+                    .task_usage_changes(kept.read_at_ms, now)
+                    .map_err(failed)?;
+                let models = models()?;
+                kept.samples.update(
+                    changes.closed,
+                    &changes.open,
+                    now.saturating_sub(PROFILE_WINDOW_MS),
+                );
+                note_reporting(&mut kept.reports_cache_write, changes.reporting);
+                kept.read_at_ms = now;
+                let facts = models.facts_for(&kept.samples);
+                kept.built_with = profile_inputs_digest(&facts);
+                (kept, facts)
+            }
+            (Self::Models, Some(kept)) => {
+                let facts = models()?.facts_for(&kept.samples);
+                let digest = profile_inputs_digest(&facts);
+                if digest == kept.built_with {
+                    return Ok(None);
+                }
+                kept.built_with = digest;
+                (kept, facts)
+            }
+            (_, kept) => {
+                let samples = Samples::new(store.closed_task_usage(now).map_err(failed)?);
+                let facts = models()?.facts_for(&samples);
+                let mut reports_cache_write = HashMap::new();
+                note_reporting(
+                    &mut reports_cache_write,
+                    store.provider_token_reporting(now).map_err(failed)?,
+                );
+                let kept = kept.insert(Kept {
+                    samples,
+                    reports_cache_write,
+                    read_at_ms: now,
+                    read_fully_at_ms: now,
+                    built_with: profile_inputs_digest(&facts),
+                });
+                (kept, facts)
+            }
+        };
+        let mut snapshot = build_profiles(&kept.samples, &facts);
+        snapshot.providers_without_cache_write_reports = kept
+            .reports_cache_write
+            .iter()
+            .filter(|(_, reports)| !**reports)
+            .map(|(provider, _)| provider.clone())
+            .collect();
+        Ok(Some(snapshot))
+    }
+}
+
+/// Run one pass and publish its profiles. Returns whether there were new ones.
+fn run_pass(
+    pass: Pass,
+    cache: &ProfileCache,
+    kept: &mut Option<Kept>,
+    store: &SqliteRouteStateStore,
+    path: &Path,
+    now: i64,
+    credentials: Option<&crate::SharedBrocaCredentials>,
+) -> Result<bool, String> {
+    let next = pass.run(kept, store, path, now, credentials)?;
+    let changed = next.is_some();
+    if let Some(next) = next {
+        cache.publish(next);
+    }
+    Ok(changed)
+}
+
+#[cfg(test)]
 fn refresh(
     store: &SqliteRouteStateStore,
     path: &Path,
     now: i64,
     credentials: Option<&crate::SharedBrocaCredentials>,
 ) -> Result<ProfileSnapshot, String> {
-    let rows = store
-        .closed_task_usage(now)
-        .map_err(|error| error.to_string())?;
-    let mut facts = store.get_facts().map_err(|error| error.to_string())?;
-    let live = crate::config_overrides::live_config(path);
-    live.apply(&mut facts);
-    let aliases = credentials
-        .and_then(|credentials| credentials.lock().ok())
-        .map(|credentials| credentials.catalog_targets(&facts))
-        .unwrap_or_default();
-    striatum_core::score_alias::append_alias_rows(&mut facts, &aliases);
-    expand_variants(
-        &mut facts,
-        &rows,
-        &store
-            .reasoning_catalog()
-            .map_err(|error| error.to_string())?,
-        &aliases,
-    );
-    live.apply(&mut facts);
-    let mut snapshot = build_snapshot(&rows, &facts);
-    snapshot.providers_without_cache_write_reports = store
-        .provider_token_reporting(now)
-        .map_err(|error| error.to_string())?
-        .into_iter()
-        .filter(|provider| !provider.reports_cache_write)
-        .map(|provider| provider.provider_id)
-        .collect();
-    Ok(snapshot)
+    let snapshot = Pass::Full.run(&mut None, store, path, now, credentials)?;
+    Ok(snapshot.expect("a full read always builds profiles"))
 }
 
+#[cfg(test)]
 fn refresh_cache(
     cache: &ProfileCache,
     store: &SqliteRouteStateStore,
@@ -344,9 +498,45 @@ fn refresh_cache(
     now: i64,
     credentials: Option<&crate::SharedBrocaCredentials>,
 ) -> Result<(), String> {
-    let next = refresh(store, path, now, credentials)?;
-    cache.publish(next);
-    Ok(())
+    run_pass(Pass::Full, cache, &mut None, store, path, now, credentials).map(|_| ())
+}
+
+/// How often the loop looks for a new model list. All changes between two looks
+/// share one rebuild.
+const MODEL_CHECK: Duration = Duration::from_secs(5);
+
+/// Tells apart the model lists, logins and settings that profiles were built
+/// with, from values that their owners replace anyway when they change.
+struct AppliedModels {
+    /// Replaced each time a model list has been written to the store.
+    catalog: Arc<crate::fusiform_catalog::ImportCoverage>,
+    /// Logins decide which providers borrow another provider's models.
+    logins: Option<String>,
+    settings: crate::config_overrides::SnapshotKey,
+}
+
+impl AppliedModels {
+    fn read(path: &Path, credentials: &crate::SharedBrocaCredentials) -> Self {
+        let settings = crate::config_overrides::live_config(path).snapshot_key();
+        let credentials = credentials
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Self {
+            catalog: Arc::clone(&credentials.catalog_import_coverage),
+            logins: credentials
+                .listing_version()
+                .map(|(view, _)| view.to_owned()),
+            settings,
+        }
+    }
+}
+
+impl PartialEq for AppliedModels {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.catalog, &other.catalog)
+            && self.logins == other.logins
+            && self.settings == other.settings
+    }
 }
 
 /// How long the first refresh lets the first model list go ahead. Without Model
@@ -376,32 +566,71 @@ pub(crate) async fn refresh_loop(
     credentials: crate::SharedBrocaCredentials,
 ) {
     wait_for_first_catalog(&credentials).await;
-    let mut interval = tokio::time::interval(Duration::from_millis(PROFILE_REFRESH_MS as u64));
-    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let every = |period| {
+        let mut interval = tokio::time::interval(period);
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        interval
+    };
+    let mut hourly = every(Duration::from_millis(PROFILE_REFRESH_MS as u64));
+    let mut model_checks = every(MODEL_CHECK);
+    let mut kept: Option<Kept> = None;
+    let mut applied = AppliedModels::read(&path, &credentials);
     loop {
-        interval.tick().await;
+        let is_hourly = tokio::select! {
+            biased;
+            _ = hourly.tick() => true,
+            _ = model_checks.tick() => false,
+        };
+        // Look before the pass reads the facts: a list applied meanwhile then
+        // still differs at the next look.
+        let current = AppliedModels::read(&path, &credentials);
+        let now = crate::now_ms() as i64;
+        let pass = if is_hourly {
+            Pass::hourly(kept.as_ref(), now)
+        } else if kept.is_some() && current != applied {
+            Pass::Models
+        } else {
+            continue;
+        };
+        // The job takes the samples along. If it panics they are gone, and the
+        // next hourly pass reads everything.
+        let mut held = kept.take();
         let store = Arc::clone(&store);
         let path = path.clone();
         let credentials = Arc::clone(&credentials);
         // SQLite reads and statistics never occupy the async request workers.
         let next = striatum_store::job_timing::run(
-            "task_profile_refresh",
+            pass.job(),
             crate::stage_timing::spawn_heavy_job(move || {
-                refresh_cache(
+                let published = run_pass(
+                    pass,
                     cache,
+                    &mut held,
                     &store,
                     &path,
-                    crate::now_ms() as i64,
+                    now,
                     Some(&credentials),
-                )
+                );
+                (held, published)
             }),
         )
         .await;
         match next {
-            Ok(Ok(())) => crate::memory_trim::schedule(),
-            Ok(Err(error)) => crate::warn_operator(format!(
-                "[striatum] task profile refresh failed; keeping last snapshot: {error}"
-            )),
+            Ok((held, published)) => {
+                kept = held;
+                // A failed hourly pass never saw this list. One more look at the
+                // facts alone follows, and then the next hourly pass.
+                if published.is_ok() || pass == Pass::Models {
+                    applied = current;
+                }
+                match published {
+                    Ok(true) => crate::memory_trim::schedule(),
+                    Ok(false) => {}
+                    Err(error) => crate::warn_operator(format!(
+                        "[striatum] task profile refresh failed; keeping last snapshot: {error}"
+                    )),
+                }
+            }
             Err(error) => crate::warn_operator(format!(
                 "[striatum] task profile refresh worker failed; keeping last snapshot: {error}"
             )),
@@ -412,7 +641,7 @@ pub(crate) async fn refresh_loop(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use striatum_core::task_profile::{ProfileLevel, PROFILE_WINDOW_MS, TASK_CLOSE_MS};
+    use striatum_core::task_profile::{ProfileLevel, TokenVector, TASK_CLOSE_MS};
     use striatum_core::{DecisionInput, FactSource, UsageObservation};
 
     const NOW: i64 = 100 * 24 * 60 * 60 * 1_000;
@@ -616,6 +845,60 @@ mod tests {
         live_sized_profile_refresh(true);
     }
 
+    /// The tasks that profiles count, taken from the rows without the kept
+    /// samples between them.
+    fn closed_tasks<'a>(
+        rows: &'a [ClosedTaskUsage],
+        facts: &'a [ModelFact],
+    ) -> Vec<ClosedTask<'a>> {
+        let by_model: HashMap<_, _> = facts
+            .iter()
+            .map(|fact| {
+                (
+                    (
+                        fact.provider_id.as_str(),
+                        fact.model_id.as_str(),
+                        fact.variant.as_deref(),
+                    ),
+                    fact,
+                )
+            })
+            .collect();
+        rows.iter()
+            .filter_map(|row| {
+                if row.multi_model || row.multi_provider {
+                    return None;
+                }
+                let bucket = u8::try_from(row.iq_bucket?).ok()?;
+                if bucket > 100 / IQ_BUCKET_WIDTH {
+                    return None;
+                }
+                let model = by_model.get(&(
+                    row.provider_id.as_deref()?,
+                    row.selected_model_id.as_deref()?,
+                    row.selected_variant.as_deref(),
+                ))?;
+                Some(ClosedTask {
+                    workload: &row.workload,
+                    model,
+                    iq_bucket: bucket,
+                    // Unreported dimensions contribute no tokens. Reporting presence is
+                    // preserved separately so pricing can name provider omissions.
+                    tokens: TokenVector {
+                        fresh_input: row.totals.fresh_input.unwrap_or(0.0),
+                        cached_read: row.totals.cached_read.unwrap_or(0.0),
+                        cache_write: row.totals.cache_write.unwrap_or(0.0),
+                        output_excluding_reasoning: row
+                            .totals
+                            .output_excluding_reasoning
+                            .unwrap_or(0.0),
+                        reasoning: row.totals.reasoning.unwrap_or(0.0),
+                    },
+                })
+            })
+            .collect()
+    }
+
     fn live_sized_profile_refresh(heap: bool) {
         use crate::routing_v1::request_cpu_bench::{cpu_us, representative_fixture, FixtureCounts};
         let fixture = representative_fixture(FixtureCounts {
@@ -727,6 +1010,7 @@ mod tests {
         let refreshed = refresh(&rig.store, &rig.config, NOW, None).unwrap();
         let refresh_cpu = cpu_us() - before;
         assert_eq!(refreshed.cells, reference.cells);
+        steps_tests::measure_passes(&rig);
         eprintln!("profile aggregation: before_cpu_us={old_cpu} after_cpu_us={new_cpu}; optimized_end_to_end_refresh_cpu_us={refresh_cpu}");
         assert!(
             new_cpu < 500_000,
@@ -1047,4 +1331,6 @@ mod tests {
             Some(123.0)
         );
     }
+
+    mod steps_tests;
 }

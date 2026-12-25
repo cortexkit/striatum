@@ -47,11 +47,29 @@ pub struct ProviderTokenReporting {
     pub reports_cache_write: bool,
 }
 
+/// What an hourly profile update needs to catch up from one read to a later one.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TaskUsageChanges {
+    /// Tasks that closed in between, each with the totals of its whole history.
+    pub closed: Vec<ClosedTaskUsage>,
+    /// Workload and task reference of every task used in the last 24 hours. One
+    /// that had closed before is open again.
+    pub open: Vec<(String, String)>,
+    /// Providers with usage recorded in between.
+    pub reporting: Vec<ProviderTokenReporting>,
+}
+
 const PROVIDER_TOKEN_REPORTING_SQL: &str = "
 SELECT provider_id, MAX(cache_write_tokens IS NOT NULL)
 FROM model_route_usage INDEXED BY model_route_usage_observed_idx
 WHERE observed_at > ?1 AND observed_at <= ?2
 GROUP BY provider_id";
+
+// No upper bound: usage dated in the future keeps a task open too.
+const OPEN_TASKS_SQL: &str = "
+SELECT DISTINCT task_workload, task_id
+FROM model_route_usage INDEXED BY model_route_usage_observed_idx
+WHERE observed_at > ?1 AND task_id IS NOT NULL AND task_workload IS NOT NULL";
 
 // Find candidate tasks through the time index before reading their full history.
 // Windowing the sums themselves would lose old executions of recent tasks; the
@@ -131,15 +149,7 @@ impl SqliteRouteStateStore {
         now_ms: i64,
     ) -> RouteStateResult<Vec<ProviderTokenReporting>> {
         self.with_profile_usage_read(|c: &Connection| {
-            let mut stmt = c.prepare(PROVIDER_TOKEN_REPORTING_SQL)?;
-            let rows =
-                stmt.query_map(params![now_ms.saturating_sub(30 * DAY_MS), now_ms], |row| {
-                    Ok(ProviderTokenReporting {
-                        provider_id: row.get(0)?,
-                        reports_cache_write: row.get(1)?,
-                    })
-                })?;
-            rows.collect()
+            read_provider_reporting(c, now_ms.saturating_sub(30 * DAY_MS), now_ms)
         })
     }
 
@@ -149,45 +159,95 @@ impl SqliteRouteStateStore {
     /// Later usage reopens it; later decisions can change its multi-model marker.
     /// This potentially large read belongs in the background refresh, not boot.
     pub fn closed_task_usage(&self, now_ms: i64) -> RouteStateResult<Vec<ClosedTaskUsage>> {
-        let mut rows = self.with_profile_usage_read(|c: &Connection| {
-            let mut stmt = c.prepare(CLOSED_TASK_USAGE_SQL)?;
-            let rows = stmt.query_map(
-                params![
-                    now_ms.saturating_sub(30 * DAY_MS),
-                    now_ms.saturating_sub(DAY_MS)
-                ],
-                |row| {
-                    Ok(ClosedTaskUsage {
-                        workload: row.get(0)?,
-                        task_ref: row.get(1)?,
-                        provider_id: row.get(12)?,
-                        selected_model_id: row.get(2)?,
-                        selected_variant: row.get(3)?,
-                        iq_bucket: serde_json::from_str::<serde_json::Value>(
-                            &row.get::<_, String>(4)?,
-                        )
-                        .ok()
-                        .and_then(|value| value.get("iq").and_then(|iq| iq.as_f64()))
-                        .map(|iq| (iq / 10.0).floor() as i64),
-                        multi_model: row.get(5)?,
-                        multi_provider: row.get(13)?,
-                        totals: TaskTokenTotals {
-                            fresh_input: row.get(6)?,
-                            cached_read: row.get(7)?,
-                            cache_write: row.get(8)?,
-                            output_excluding_reasoning: row.get(9)?,
-                            reasoning: row.get(10)?,
-                        },
-                        closed_at_ms: row.get(11)?,
-                    })
-                },
-            )?;
-            rows.collect::<rusqlite::Result<Vec<_>>>()
-        })?;
-        // Sort the decoded samples so SQLite need not sort their requirements JSON.
-        rows.sort_unstable_by(|a, b| (&a.workload, &a.task_ref).cmp(&(&b.workload, &b.task_ref)));
-        Ok(rows)
+        self.with_profile_usage_read(|c: &Connection| {
+            read_closed_tasks(
+                c,
+                now_ms.saturating_sub(30 * DAY_MS),
+                now_ms.saturating_sub(DAY_MS),
+            )
+        })
     }
+
+    /// Read only what changed since `previous_ms`, the time of the last read, in
+    /// one view of the store. The work depends on the usage since then and in the
+    /// last 24 hours, not on the tasks that had closed before.
+    ///
+    /// This can't see a change that leaves no new usage in those times: usage
+    /// delivered late with an old time, a later decision for a closed task, or
+    /// deleted rows. Only [`Self::closed_task_usage`] finds those.
+    pub fn task_usage_changes(
+        &self,
+        previous_ms: i64,
+        now_ms: i64,
+    ) -> RouteStateResult<TaskUsageChanges> {
+        let window_start = now_ms.saturating_sub(30 * DAY_MS);
+        let open_after = now_ms.saturating_sub(DAY_MS);
+        self.with_profile_usage_read(|c: &Connection| {
+            let mut open = c.prepare(OPEN_TASKS_SQL)?;
+            let open = open.query_map([open_after], |row| Ok((row.get(0)?, row.get(1)?)))?;
+            Ok(TaskUsageChanges {
+                closed: read_closed_tasks(
+                    c,
+                    previous_ms.saturating_sub(DAY_MS).max(window_start),
+                    open_after,
+                )?,
+                open: open.collect::<rusqlite::Result<_>>()?,
+                reporting: read_provider_reporting(c, previous_ms.max(window_start), now_ms)?,
+            })
+        })
+    }
+}
+
+/// Reporting presence in the usage rows of `(after, until]`.
+fn read_provider_reporting(
+    c: &Connection,
+    after: i64,
+    until: i64,
+) -> rusqlite::Result<Vec<ProviderTokenReporting>> {
+    let mut stmt = c.prepare(PROVIDER_TOKEN_REPORTING_SQL)?;
+    let rows = stmt.query_map(params![after, until], |row| {
+        Ok(ProviderTokenReporting {
+            provider_id: row.get(0)?,
+            reports_cache_write: row.get(1)?,
+        })
+    })?;
+    rows.collect()
+}
+
+/// The tasks whose last usage is in `(after, until]`, by workload and reference.
+fn read_closed_tasks(
+    c: &Connection,
+    after: i64,
+    until: i64,
+) -> rusqlite::Result<Vec<ClosedTaskUsage>> {
+    let mut stmt = c.prepare(CLOSED_TASK_USAGE_SQL)?;
+    let rows = stmt.query_map(params![after, until], |row| {
+        Ok(ClosedTaskUsage {
+            workload: row.get(0)?,
+            task_ref: row.get(1)?,
+            provider_id: row.get(12)?,
+            selected_model_id: row.get(2)?,
+            selected_variant: row.get(3)?,
+            iq_bucket: serde_json::from_str::<serde_json::Value>(&row.get::<_, String>(4)?)
+                .ok()
+                .and_then(|value| value.get("iq").and_then(|iq| iq.as_f64()))
+                .map(|iq| (iq / 10.0).floor() as i64),
+            multi_model: row.get(5)?,
+            multi_provider: row.get(13)?,
+            totals: TaskTokenTotals {
+                fresh_input: row.get(6)?,
+                cached_read: row.get(7)?,
+                cache_write: row.get(8)?,
+                output_excluding_reasoning: row.get(9)?,
+                reasoning: row.get(10)?,
+            },
+            closed_at_ms: row.get(11)?,
+        })
+    })?;
+    let mut rows = rows.collect::<rusqlite::Result<Vec<_>>>()?;
+    // Sort the decoded samples so SQLite need not sort their requirements JSON.
+    rows.sort_unstable_by(|a, b| (&a.workload, &a.task_ref).cmp(&(&b.workload, &b.task_ref)));
+    Ok(rows)
 }
 
 #[cfg(test)]
@@ -435,6 +495,133 @@ mod tests {
         assert!(
             after <= before + 1000,
             "expired tasks increased VM steps from {before} to {after}"
+        );
+    }
+
+    #[test]
+    fn changed_task_work_does_not_grow_with_tasks_that_closed_earlier_in_the_window() {
+        let store = store("bounded-changes-query");
+        let previous = NOW - DAY_MS / 24;
+        for (id, at) in [("closed", previous - DAY_MS + 1), ("open", NOW - 1)] {
+            decision(
+                &store,
+                id,
+                Some(id),
+                "mason",
+                ("sol", None),
+                75.0,
+                NOW - 3 * DAY_MS,
+            );
+            usage(&store, id, id, at);
+        }
+        let changes = || store.task_usage_changes(previous, NOW).unwrap();
+        let steps = || {
+            store
+                .store
+                .with_conn(|connection| {
+                    let mut total = 0;
+                    for (sql, bounds) in [
+                        (CLOSED_TASK_USAGE_SQL, vec![previous - DAY_MS, NOW - DAY_MS]),
+                        (OPEN_TASKS_SQL, vec![NOW - DAY_MS]),
+                        (PROVIDER_TOKEN_REPORTING_SQL, vec![previous, NOW]),
+                    ] {
+                        let mut statement = connection.prepare(sql)?;
+                        let mut rows = statement.query(rusqlite::params_from_iter(bounds))?;
+                        let mut count = 0;
+                        while rows.next()?.is_some() {
+                            count += 1;
+                        }
+                        drop(rows);
+                        assert_eq!(count, 1, "{sql}");
+                        total += statement.get_status(rusqlite::StatementStatus::VmStep);
+                    }
+                    Ok(total)
+                })
+                .unwrap()
+        };
+        let (read, before) = (changes(), steps());
+        store
+            .store
+            .with_conn(|connection| {
+                connection.execute(
+                    "WITH RECURSIVE n(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM n WHERE x<20000)
+                     INSERT INTO model_route_decisions
+                       (id, task_id, consumer, target_agent, selected_model_id, requirements_json,
+                        score_json, rejected_json, anchor_version, created_at)
+                     SELECT 'earlier-'||x, 'earlier-'||x, 'mason', 'mason', 'sol', '{\"iq\":75.0}',
+                            '{}', '[]', 1, ?1 FROM n",
+                    params![NOW - 11 * DAY_MS],
+                )?;
+                connection.execute(
+                    "INSERT INTO model_route_usage
+                       (id, task_id, task_workload, route_key, capacity_key, provider_id, observed_at)
+                     SELECT id, task_id, 'mason', 'provider/model', 'provider/model', 'provider', ?1
+                     FROM model_route_decisions WHERE id LIKE 'earlier-%'",
+                    params![NOW - 10 * DAY_MS],
+                )
+            })
+            .unwrap();
+        assert_eq!(store.closed_task_usage(NOW).unwrap().len(), 20_001);
+        assert_eq!(changes(), read);
+        let after = steps();
+        assert!(
+            after <= before + 1000,
+            "tasks that closed earlier increased VM steps from {before} to {after}"
+        );
+    }
+
+    #[test]
+    fn changes_hold_the_tasks_that_closed_or_were_used_between_two_reads() {
+        let store = store("changes-boundaries");
+        let previous = NOW - DAY_MS / 24;
+        for (id, at) in [
+            ("known", previous - DAY_MS),
+            ("first", previous - DAY_MS + 1),
+            ("last", NOW - DAY_MS),
+            ("open", NOW - DAY_MS + 1),
+            ("future", NOW + 1),
+        ] {
+            decision(
+                &store,
+                id,
+                Some(id),
+                "mason",
+                ("sol", None),
+                50.0,
+                NOW - 3 * DAY_MS,
+            );
+            usage(&store, id, id, at);
+        }
+        let mut silent = observation("silent", previous + 1);
+        silent.provider_id = "silent".into();
+        silent.cache_write_tokens = None;
+        store.record_usage_delivery(&silent).unwrap();
+        let mut changes = store.task_usage_changes(previous, NOW).unwrap();
+        let refs = |tasks: &[ClosedTaskUsage]| -> Vec<String> {
+            tasks.iter().map(|task| task.task_ref.clone()).collect()
+        };
+        assert_eq!(refs(&changes.closed), ["first", "last"]);
+        changes.open.sort();
+        assert_eq!(
+            changes.open,
+            [
+                ("mason".into(), "future".into()),
+                ("mason".into(), "open".into())
+            ]
+        );
+        assert_eq!(
+            changes.reporting,
+            [ProviderTokenReporting {
+                provider_id: "silent".into(),
+                reports_cache_write: false,
+            }]
+        );
+        // A gap longer than the window reads no further back than a full read.
+        let changes = store.task_usage_changes(NOW - 90 * DAY_MS, NOW).unwrap();
+        assert_eq!(changes.closed, store.closed_task_usage(NOW).unwrap());
+        assert_eq!(
+            changes.reporting,
+            store.provider_token_reporting(NOW).unwrap()
         );
     }
 
