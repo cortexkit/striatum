@@ -17,7 +17,7 @@
 //! that the recording is about.
 //!
 //! The clock stands at the recording's time, 1800000000000, so most times fit.
-//! The player changes these members of the requests:
+//! [`play`] changes these members of the requests before it sends them:
 //! - `resets_at_ms`, also inside `exhausted`, is an hour later. The recorder
 //!   writes every time as the same number, and a limit that has reset by now
 //!   would keep nobody from the key.

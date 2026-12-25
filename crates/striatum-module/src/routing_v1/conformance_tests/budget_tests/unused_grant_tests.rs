@@ -6,7 +6,7 @@ use super::*;
 
 const LATER_HOLD: &str = "fixture-later-hold";
 
-/// `caller` selects the older form of the operations.
+/// Requests that name their `caller` go to another handler than those without it.
 fn on(caller_bearing: bool, mut params: Value) -> Value {
     if caller_bearing {
         params["caller"] = json!({"runner":fixture::RUNNER_ONE});
