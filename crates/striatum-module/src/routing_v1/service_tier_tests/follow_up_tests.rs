@@ -248,3 +248,70 @@ async fn bound_fast_follow_up_does_not_move_outside_the_allowance() {
     assert_eq!(wait.1["code"], "account_pool_exhausted");
     assert_eq!(wait.1["detail"]["reset_at_ms"], NOW + 60_000);
 }
+
+fn renewed(first: &Value, mut request: Value) -> Value {
+    request["conversation_key"] = json!("running");
+    request["mode"] = json!("renew");
+    request["expected_pin"] =
+        json!({"id":first["pin"]["id"], "generation":first["pin"]["generation"]});
+    request
+}
+
+/// Right after a start, "not read yet" is no reason to end a running call or to
+/// take its level away.
+#[tokio::test]
+async fn a_renewal_or_fork_waits_until_the_level_can_be_judged() {
+    let _clock = crate::InjectedClock::set(NOW);
+    for missing in ["plans", "catalog", "describe"] {
+        for bound in [true, false] {
+            let (harness, mut credentials) = setup(&["pro_200", "pro_200"], true, true);
+            let owner = harness.bind(reserved("tier-owner"), None).await;
+            let selected = owner.call("route.select", &select("fast")).await;
+            assert_eq!(selected.0, FrameType::Response, "{}", selected.1);
+            let ask = |id: &str| {
+                let mut request = account_request(id, (!bound).then_some("fast"));
+                if bound {
+                    request["decision_id"] = selected.1["result"]["decision_id"].clone();
+                }
+                request
+            };
+            let runner = harness.bind(reserved(RUNNER), None).await;
+            let first = runner.call("route.account_for", &ask("running")).await;
+            assert_eq!(first.0, FrameType::Response, "{}", first.1);
+            let first = &first.1["result"];
+            assert_eq!(first["service_tier_chosen"], "fast");
+
+            let renewal = renewed(first, ask("running/renew/1"));
+            let mut fork = ask("child");
+            fork["fork_of"] = json!({"admission_id":"running"});
+            let loaded = credentials.clone();
+            match missing {
+                "plans" => credentials.plan_prices = Value::Null,
+                "catalog" => credentials.billing_catalog = Default::default(),
+                _ => {
+                    credentials.runner_service_tiers.remove(RUNNER);
+                    credentials.runner_describe_observed.clear();
+                }
+            }
+            harness.set_credentials(credentials);
+            for request in [&renewal, &fork] {
+                let refused = runner.call("route.account_for", request).await;
+                let case = format!("{missing} bound={bound} {request}");
+                assert_eq!(refused.0, FrameType::Error, "{case}: {}", refused.1);
+                assert_eq!(
+                    refused.1["code"], "account_selection_unavailable",
+                    "{case}: {}",
+                    refused.1
+                );
+                assert_eq!(refused.1["detail"]["retry_after_s"], 3, "{case}");
+            }
+            harness.set_credentials(loaded);
+            for request in [&renewal, &fork] {
+                let granted = runner.call("route.account_for", request).await;
+                assert_eq!(granted.0, FrameType::Response, "{}", granted.1);
+                assert_eq!(granted.1["result"]["service_tier_chosen"], "fast");
+                assert_eq!(granted.1["result"]["account"], first["account"]);
+            }
+        }
+    }
+}

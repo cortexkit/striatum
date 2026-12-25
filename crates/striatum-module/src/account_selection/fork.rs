@@ -56,6 +56,11 @@ pub(super) fn prepare_and_admit(
     let (class, selection) = decision_class(&parsed, ctx)?;
     let priced = class == striatum_core::accounts::AllowedAccountClass::PricedPerTokenOnly;
     let bound = BoundTier::read(&parsed, ctx, &provider, selection.as_ref())?;
+    let tier = bound
+        .as_ref()
+        .map(|bound| bound.tier)
+        .or(parsed.service_tier);
+    refuse_unread_tier_inputs(&parsed, ctx, tier.as_ref().map(|tier| tier.as_str()))?;
     let model = normalize(&parsed.model);
     let mut unqualified = BTreeMap::new();
     // Keep unavailable credentials in this roster. The allocator must stay on

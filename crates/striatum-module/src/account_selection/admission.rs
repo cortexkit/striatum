@@ -1081,6 +1081,39 @@ fn retired_model_refusal(provider: &str, model: &str) -> OpReply {
     )
 }
 
+/// A level other than Standard can't be judged before routing has read what the
+/// models, the plans and the runner offer. Taking "not read" for "not offered"
+/// would end work for good that only has to wait a moment after a start.
+pub(super) fn refuse_unread_tier_inputs(
+    parsed: &AccountForParams,
+    ctx: &Ctx<'_>,
+    tier: Option<&str>,
+) -> Result<(), OpReply> {
+    let unobserved = tier.filter(|tier| *tier != "standard").and_then(|_| {
+        ctx.classes.as_ref().and_then(|classes| {
+            crate::service_tiers::unobserved_account_input(&classes.credentials).or_else(|| {
+                crate::routing_v1::runners::tier_view_unknown(
+                    &classes.credentials,
+                    &parsed.caller.runner,
+                    ctx.now_ms,
+                )
+                .then_some("routing just started and hasn't read the runner's service tiers yet")
+            })
+        })
+    });
+    let Some(reason) = unobserved else {
+        return Ok(());
+    };
+    Err(because(
+        "service_tier_input_unobserved",
+        OpReply::typed(
+            "account_selection_unavailable",
+            "Routing has just started and hasn't yet loaded what it needs to judge this service tier. Retry in 3 seconds; a bound decision keeps its tier.",
+            service_tier_refusal_detail(parsed, reason, Some(3_000)),
+        ),
+    ))
+}
+
 /// Prepare the roster and run the admission command. `Err` is a refusal made
 /// before the writer, which the caller must check against a closed admission
 /// of the same id before answering.
@@ -1123,28 +1156,7 @@ pub(super) fn prepare_and_admit(
     let tier = bound_tier
         .as_deref()
         .or_else(|| parsed.service_tier.map(|tier| tier.as_str()));
-    let unobserved = tier.filter(|tier| *tier != "standard").and_then(|_| {
-        ctx.classes.as_ref().and_then(|classes| {
-            crate::service_tiers::unobserved_account_input(&classes.credentials).or_else(|| {
-                crate::routing_v1::runners::tier_view_unknown(
-                    &classes.credentials,
-                    &parsed.caller.runner,
-                    ctx.now_ms,
-                )
-                .then_some("routing just started and hasn't read the runner's service tiers yet")
-            })
-        })
-    });
-    if let Some(reason) = unobserved {
-        return Err(because(
-            "service_tier_input_unobserved",
-            OpReply::typed(
-                "account_selection_unavailable",
-                "Routing has just started and hasn't yet loaded what it needs to judge this service tier. Retry in 3 seconds; a bound decision keeps its tier.",
-                service_tier_refusal_detail(&parsed, reason, Some(3_000)),
-            ),
-        ));
-    }
+    refuse_unread_tier_inputs(&parsed, ctx, tier)?;
     let keep_route_fenced = parsed.fork_of.is_none();
     let (mut roster, mut route_fenced, class, selection, bound_tier) =
         match prepare_roster(&parsed, ctx, keep_route_fenced) {
