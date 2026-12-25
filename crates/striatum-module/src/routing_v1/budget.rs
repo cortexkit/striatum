@@ -99,6 +99,10 @@ struct PendingCard {
 struct RunHold {
     hold: BudgetHold,
     paid_moves: u64,
+    /// The module that placed the hold under this admission's own id. `None`
+    /// for a hold that this admission shares with the run it belongs to: its
+    /// end must not release money that the run still needs.
+    placed_by: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -235,6 +239,17 @@ pub(crate) fn asks_before_answering(params: &Value) -> bool {
     params["mode"]
         .as_str()
         .is_none_or(|mode| matches!(mode, "admit" | "renew" | "reassign"))
+}
+
+/// Marks the answer about an admission that ended without ever having started.
+/// Only the budget code reads it; no caller of routing gets to see it.
+pub(crate) const ENDED_UNUSED: &str = "ended_unused";
+
+/// Whether `result`, the store's answer to an observation or a release, ended
+/// an admission that no run ever used. A release only succeeds for one that
+/// never started.
+pub(crate) fn ended_unused(result: &Value) -> bool {
+    result["observation"][ENDED_UNUSED] == true || result["release"]["released"] == true
 }
 
 pub(crate) fn finished_admission(result: &Value) -> bool {
@@ -468,7 +483,10 @@ impl Budget {
             })
     }
 
-    pub(crate) async fn end_run(&self, original: Key) {
+    /// `unused` says that the admission ended without ever having started. Then
+    /// no runner is left to release its hold, perhaps because the answer that
+    /// named the hold got lost, and an open hold counts as spent when it expires.
+    pub(crate) async fn end_run(&self, original: Key, unused: bool) {
         // A cancellation can arrive before the verdict that opens the card.
         let flight = self.flight(&original);
         let _attempt = flight.lock().await;
@@ -491,18 +509,29 @@ impl Budget {
                 state.standing.remove(&admission);
                 cards.extend(state.pending_cards.remove(&admission).unwrap_or_default());
             }
-            if cards.is_empty() {
-                return;
-            }
-            let hold = state.holds.get(&original).and_then(|run| {
-                cards
-                    .values()
-                    .find(|card| card.hold_id.as_ref() == Some(&run.hold.hold_id))
-                    .map(|card| (card.owner.clone(), run.hold.hold_id.clone()))
-            });
-            if hold.is_some() {
-                state.holds.remove(&original);
-            }
+            let hold = if unused {
+                state.holds.remove(&original).and_then(|ended| {
+                    let hold_id = ended.hold.hold_id;
+                    // A renewal or reassignment may have been admitted on this
+                    // hold already, and its run can go on.
+                    let shared = state.holds.values().any(|run| run.hold.hold_id == hold_id);
+                    ended
+                        .placed_by
+                        .filter(|_| !shared)
+                        .map(|owner| (owner, hold_id))
+                })
+            } else {
+                let hold = state.holds.get(&original).and_then(|run| {
+                    cards
+                        .values()
+                        .find(|card| card.hold_id.as_ref() == Some(&run.hold.hold_id))
+                        .map(|card| (card.owner.clone(), run.hold.hold_id.clone()))
+                });
+                if hold.is_some() {
+                    state.holds.remove(&original);
+                }
+                hold
+            };
             (cards, hold)
         };
         if let Some((owner, hold_id)) = hold {
@@ -792,6 +821,9 @@ impl Budget {
             }) => Some(BudgetHold::new(id, expires)),
             _ => None,
         };
+        let owner = endpoint
+            .as_ref()
+            .map(|endpoint| endpoint.module().to_owned());
         let changed = Arc::new(Mutex::new(None));
         let answer = allocate(Pass {
             decision_id: proposal.decision_id.clone(),
@@ -822,17 +854,33 @@ impl Budget {
             state.standing.remove(&original);
         }
         if let Some(hold) = hold {
-            let paid_moves = existing_hold
-                .filter(|_| continuation)
-                .map_or(u64::from(continuation), |run| {
-                    run.paid_moves.saturating_add(1)
-                });
+            // A question that names no hold gets the one under its request id.
+            // An extension leaves the hold with the admission that placed it.
+            let placed_by = |admission: &Key, kept: Option<&RunHold>| {
+                if request.hold_id.is_none() {
+                    owner.clone().filter(|_| request.request_id == admission.1)
+                } else {
+                    kept.filter(|kept| kept.hold.hold_id == hold.hold_id)
+                        .and_then(|kept| kept.placed_by.clone())
+                }
+            };
             if let Some(run) = run_key {
-                let paid_moves = run_hold.map_or(0, |run| run.paid_moves);
-                let hold = hold.clone();
-                state.holds.insert(run, RunHold { hold, paid_moves });
+                let kept = RunHold {
+                    hold: hold.clone(),
+                    paid_moves: run_hold.as_ref().map_or(0, |run| run.paid_moves),
+                    placed_by: placed_by(&run, run_hold.as_ref()),
+                };
+                state.holds.insert(run, kept);
             }
-            state.holds.insert(original, RunHold { hold, paid_moves });
+            let previous = existing_hold.filter(|_| continuation);
+            let kept = RunHold {
+                paid_moves: previous.as_ref().map_or(u64::from(continuation), |run| {
+                    run.paid_moves.saturating_add(1)
+                }),
+                placed_by: placed_by(&original, previous.as_ref()),
+                hold: hold.clone(),
+            };
+            state.holds.insert(original, kept);
         } else if continuation {
             if let Some(run) = state.holds.get_mut(&original) {
                 run.paid_moves = run.paid_moves.saturating_add(1);

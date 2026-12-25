@@ -180,18 +180,34 @@ async fn run_finish_releases_its_hold_before_withdrawing_a_continuation_card() {
 }
 
 #[tokio::test]
-async fn run_release_does_not_call_the_owner_when_only_a_hold_exists() {
+async fn releasing_an_unused_grant_gives_its_hold_back_once() {
     let (subject, runner) = setup(true, true).await;
-    let owner = Provider::register(&subject.harness(), running_owner(), vec![Some(allow())]).await;
+    let owner = Provider::register(
+        &subject.harness(),
+        running_owner(),
+        vec![Some(allow()), Some(json!({"released":true}))],
+    )
+    .await;
     let id = "fixture-no-pending-card";
     assert_eq!(
         runner.call("route.account_for", &request(id)).await.0,
         FrameType::Response
     );
+    let (_, answer) = runner
+        .call("route.account_release", &json!({"admission_id":id}))
+        .await;
+    assert_eq!(
+        answer["result"],
+        json!({"release":{"admission_id":id,"state":"released","released":true,"lease_ended":true}})
+    );
     cancel(&runner, id).await;
     let calls = owner.calls.lock().unwrap();
-    assert_eq!(calls.len(), 1, "{calls:?}");
+    assert_eq!(calls.len(), 2, "{calls:?}");
     assert_eq!(calls[0]["method"], "budget.verdict");
+    assert_eq!(
+        calls[1],
+        json!({"method":"budget.release","params":{"hold_id":HOLD}})
+    );
 }
 
 #[tokio::test]

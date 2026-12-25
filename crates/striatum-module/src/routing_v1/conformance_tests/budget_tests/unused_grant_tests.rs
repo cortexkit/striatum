@@ -1,0 +1,223 @@
+//! A grant that no run ever used gives its spending hold back. Only routing may
+//! know that hold: the answer that named it can get lost on its way to the runner.
+
+use super::account_change_tests::{started, under_pin};
+use super::*;
+
+const LATER_HOLD: &str = "fixture-later-hold";
+
+/// `caller` selects the older form of the operations.
+fn on(caller_bearing: bool, mut params: Value) -> Value {
+    if caller_bearing {
+        params["caller"] = json!({"runner":fixture::RUNNER_ONE});
+    }
+    params
+}
+
+async fn granted(runner: &Route, params: &Value) -> Value {
+    let (ty, answer) = runner.call("route.account_for", params).await;
+    assert_eq!(ty, FrameType::Response, "{answer}");
+    answer["result"].clone()
+}
+
+async fn observe(runner: &Route, caller_bearing: bool, kind: &str, id: &str, event: &str) -> Value {
+    let mut params = json!({"kind":kind,"event_id":event,"admission_id":id});
+    if kind == "admission_started" {
+        params["run_id"] = json!(id);
+    }
+    let params = on(caller_bearing, params);
+    let (ty, answer) = runner.call("route.account_observe", &params).await;
+    assert_eq!(ty, FrameType::Response, "{answer}");
+    answer["result"]["observation"].clone()
+}
+
+fn released(hold: &str) -> Value {
+    json!({"method":"budget.release","params":{"hold_id":hold}})
+}
+
+fn releases(owner: &Provider) -> Vec<Value> {
+    let calls = owner.calls.lock().unwrap();
+    calls
+        .iter()
+        .filter(|call| call["method"] == "budget.release")
+        .cloned()
+        .collect()
+}
+
+#[tokio::test]
+async fn an_admission_that_ends_unstarted_gives_its_hold_back_once() {
+    for caller_bearing in [false, true] {
+        let (subject, runner) = setup(true, true).await;
+        let owner = Provider::register(
+            &subject.harness(),
+            running_owner(),
+            vec![Some(allow()), Some(json!({"released":true}))],
+        )
+        .await;
+        let id = "fixture-lost-answer";
+        granted(&runner, &on(caller_bearing, request(id))).await;
+        let first = observe(&runner, caller_bearing, "run_finished", id, "end").await;
+        observe(&runner, caller_bearing, "run_finished", id, "end").await;
+        observe(&runner, caller_bearing, "run_finished", id, "end-again").await;
+
+        let calls = owner.calls.lock().unwrap();
+        assert_eq!(calls.len(), 2, "caller={caller_bearing}: {calls:?}");
+        assert_eq!(calls[1], released(HOLD));
+        // What the runner reads is the same as without the hold's return.
+        let members: Vec<_> = first.as_object().unwrap().keys().cloned().collect();
+        assert_eq!(members, ["bound", "duplicate", "effects", "id"], "{first}");
+        let effects = [
+            json!({"effect":"admission_finished"}),
+            json!({"effect":"lease_ended","lease_ended":true}),
+        ];
+        let expected = if caller_bearing {
+            json!(effects)
+        } else {
+            json!(effects.map(|effect| effect.to_string()))
+        };
+        assert_eq!(first["effects"], expected);
+    }
+}
+
+#[tokio::test]
+async fn the_hold_of_a_started_run_is_left_to_its_runner() {
+    for caller_bearing in [false, true] {
+        let (subject, runner) = setup(true, true).await;
+        let owner =
+            Provider::register(&subject.harness(), running_owner(), vec![Some(allow())]).await;
+        let id = "fixture-started";
+        granted(&runner, &on(caller_bearing, request(id))).await;
+        observe(&runner, caller_bearing, "admission_started", id, "start").await;
+        // Releasing a started admission changes nothing, either.
+        let (ty, answer) = runner
+            .call("route.account_release", &json!({"admission_id":id}))
+            .await;
+        assert_eq!(ty, FrameType::Response, "{answer}");
+        assert_eq!(answer["result"]["release"]["released"], false);
+        observe(&runner, caller_bearing, "run_finished", id, "end").await;
+        let calls = owner.calls.lock().unwrap();
+        assert_eq!(calls.len(), 1, "caller={caller_bearing}: {calls:?}");
+    }
+}
+
+/// The runner's report must not wait for, or fail with, the Spending Tracker.
+#[tokio::test]
+async fn an_unanswered_release_is_not_repeated_and_does_not_fail_the_report() {
+    let (subject, runner) = setup(true, true).await;
+    let owner = Provider::register(
+        &subject.harness(),
+        running_owner(),
+        vec![Some(allow()), None],
+    )
+    .await;
+    let id = "fixture-unanswered-release";
+    granted(&runner, &request(id)).await;
+    let answer = observe(&runner, false, "run_finished", id, "end").await;
+    assert_eq!(answer["bound"], true);
+    observe(&runner, false, "run_finished", id, "end").await;
+    assert_eq!(releases(&owner), [released(HOLD)]);
+}
+
+/// A renewal and a reassignment share the hold of the run that they are for.
+#[tokio::test]
+async fn an_unused_renewal_or_reassignment_leaves_the_runs_hold_open() {
+    let (subject, runner) = setup(true, false).await;
+    let owner = Provider::register(
+        &subject.harness(),
+        running_owner(),
+        vec![Some(allow()), Some(allow()), Some(allow())],
+    )
+    .await;
+    let first = started(&runner).await;
+    let renewed = granted(&runner, &under_pin("fixture-renewed", "renew", &first)).await;
+    assert_eq!(renewed["budget_hold"], first["budget_hold"]);
+    observe(&runner, false, "run_finished", "fixture-renewed", "end-1").await;
+    assert_eq!(owner.calls.lock().unwrap().len(), 2);
+
+    // The run's own key is refused, so its next question is about another one.
+    let refused = json!({"kind":"credential_refused","event_id":"key-refused",
+        "admission_id":"fixture-run","provider_code":"billing_exhausted",
+        "credential_id":first["account"]["credential_id"]});
+    let (ty, answer) = runner.call("route.account_observe", &refused).await;
+    assert_eq!(ty, FrameType::Response, "{answer}");
+    granted(&runner, &under_pin("fixture-moved", "reassign", &first)).await;
+    observe(&runner, false, "run_finished", "fixture-moved", "end-2").await;
+    let calls = owner.calls.lock().unwrap();
+    assert_eq!(calls.len(), 3, "{calls:?}");
+    assert_eq!(calls[2]["params"]["request_id"], "fixture-moved");
+    assert_eq!(calls[2]["params"]["hold_id"], HOLD);
+}
+
+/// A run can move to a renewed admission before it starts. The first admission
+/// placed the hold, but the renewed one needs it.
+#[tokio::test]
+async fn a_hold_that_a_renewed_admission_shares_outlives_the_first_one() {
+    let (subject, runner) = setup(true, true).await;
+    let owner = Provider::register(
+        &subject.harness(),
+        running_owner(),
+        vec![Some(allow()), Some(allow())],
+    )
+    .await;
+    let first = granted(&runner, &request("fixture-run")).await;
+    let renewed = granted(&runner, &under_pin("fixture-renewed", "renew", &first)).await;
+    assert_eq!(renewed["budget_hold"], first["budget_hold"]);
+    observe(&runner, false, "run_finished", "fixture-run", "end").await;
+    let calls = owner.calls.lock().unwrap();
+    assert_eq!(calls.len(), 2, "{calls:?}");
+}
+
+/// The report about the first admission can overtake or follow the question
+/// for the second one, and both are about the same conversation.
+#[tokio::test]
+async fn a_late_end_of_the_first_admission_releases_only_its_own_hold() {
+    for caller_bearing in [false, true] {
+        let (subject, runner) = setup(true, true).await;
+        let later = json!({"decision":"allow","hold_id":LATER_HOLD,"hold_expires_at_ms":EXPIRES});
+        let owner = Provider::register(
+            &subject.harness(),
+            running_owner(),
+            vec![Some(allow()), Some(later), Some(json!({"released":true}))],
+        )
+        .await;
+        let again = "fixture-run:00000000000000a1";
+        granted(&runner, &on(caller_bearing, request("fixture-run"))).await;
+        let mut second = on(caller_bearing, request(again));
+        second["conversation_key"] = json!("fixture-run");
+        let second = granted(&runner, &second).await;
+        assert_eq!(second["budget_hold"]["hold_id"], LATER_HOLD);
+        observe(
+            &runner,
+            caller_bearing,
+            "run_finished",
+            "fixture-run",
+            "end-1",
+        )
+        .await;
+        assert_eq!(releases(&owner), [released(HOLD)]);
+        observe(&runner, caller_bearing, "admission_started", again, "start").await;
+        observe(&runner, caller_bearing, "run_finished", again, "end-2").await;
+        assert_eq!(owner.calls.lock().unwrap().len(), 3);
+    }
+}
+
+#[tokio::test]
+async fn an_unused_grant_without_a_hold_calls_nobody() {
+    for paid in [true, false] {
+        let (subject, runner) = setup(paid, true).await;
+        let answers = paid.then(|| Some(json!({"decision":"allow"})));
+        let asked = usize::from(paid);
+        let owner = Provider::register(
+            &subject.harness(),
+            running_owner(),
+            answers.into_iter().collect(),
+        )
+        .await;
+        let id = "fixture-no-hold";
+        let grant = granted(&runner, &request(id)).await;
+        assert!(grant.get("budget_hold").is_none(), "{grant}");
+        observe(&runner, false, "run_finished", id, "end").await;
+        let calls = owner.calls.lock().unwrap();
+        assert_eq!(calls.len(), asked, "{calls:?}");
+    }
+}

@@ -15,10 +15,12 @@ mod owner_reply_fixtures_tests;
 mod prepaid_key_tests;
 mod pricing_tests;
 mod purchased_credit_tests;
+mod second_admission_tests;
 mod service_level_tests;
 mod time_window_tests;
 mod transport_tests;
 mod unpriced_tests;
+mod unused_grant_tests;
 mod withdrawal_tests;
 
 const BUDGET_MODULE: &str = "fixture-spending-owner";

@@ -481,16 +481,25 @@ pub(super) fn record_observation(
             &mut effects,
         )?;
     }
+    // `admission` still shows the row as it was before this observation.
+    let ended_unused = admission
+        .as_ref()
+        .is_some_and(|row| row.started_at.is_none() && row.run_id.is_none())
+        && effects
+            .iter()
+            .any(|effect| effect["effect"] == "admission_finished");
     let effects_value = Value::Array(effects);
     tx.set_observation_effects(&observation_id, bound, &effects_value.to_string())?;
-    Ok(OpReply::Result(json!({
-        "observation": {
-            "id": observation_id,
-            "duplicate": false,
-            "bound": bound,
-            "effects": effects_value,
-        }
-    })))
+    let mut observation = json!({
+        "id": observation_id,
+        "duplicate": false,
+        "bound": bound,
+        "effects": effects_value,
+    });
+    if ended_unused {
+        observation[crate::routing_v1::budget::ENDED_UNUSED] = json!(true);
+    }
+    Ok(OpReply::Result(json!({ "observation": observation })))
 }
 
 fn apply_credential_refused(

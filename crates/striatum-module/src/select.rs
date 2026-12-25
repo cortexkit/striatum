@@ -701,7 +701,7 @@ pub(super) async fn handle_legacy_request(
                 _ => answer(None),
             }
         } else {
-            let reply = answer(None);
+            let mut reply = answer(None);
             let deps = routing_v1::Deps {
                 quota_cache,
                 store,
@@ -714,7 +714,7 @@ pub(super) async fn handle_legacy_request(
                 params,
                 caller,
                 &deps,
-                &reply,
+                &mut reply,
             )
             .await;
             reply
