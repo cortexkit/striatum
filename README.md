@@ -91,9 +91,14 @@ test suite. It does not require sibling checkouts or a running daemon. Use
 development; for example:
 
 ```sh
+. scripts/test-env.sh
 cargo nextest run --locked -p striatum-module --bin ck-striatum \
   -E 'test(/route_fence_pool_tests::/)'
 ```
+
+`scripts/test-env.sh` builds SQLite so that it doesn't wait for the disk after
+each commit, which makes the tests two to three times faster. The gate uses it,
+too.
 
 ### Optional sibling end-to-end tests
 

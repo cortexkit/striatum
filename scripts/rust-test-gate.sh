@@ -31,6 +31,8 @@ python3 scripts/write-transactions.py
 python3 -m unittest scripts/tests/test_release_assets.py
 python3 -m unittest scripts/tests/test_release_paths.py
 
+. scripts/test-env.sh
+
 # The tests build with test-support features, which hide code that only
 # compiles there. Check the shipped binary as it is built for deploy.
 cargo check --locked -p striatum-module --bin ck-striatum

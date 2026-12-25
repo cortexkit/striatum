@@ -107,9 +107,15 @@ jobs:
           catch { Write-Host "real-time scanning left on: $_" }
 
       - name: Check all workspace targets
-        run: cargo check --locked --workspace --all-targets
+        shell: bash
+        run: |
+          . scripts/test-env.sh
+          cargo check --locked --workspace --all-targets
 
       # The gate script's source checks are platform-neutral and already run on
       # Linux and macOS; Windows runs the same test suite natively.
       - name: Run the routing tests
-        run: cargo nextest run --locked --workspace --lib --bins --tests --no-fail-fast --partition count:${{ matrix.part }}/2
+        shell: bash
+        run: |
+          . scripts/test-env.sh
+          cargo nextest run --locked --workspace --lib --bins --tests --no-fail-fast --partition count:${{ matrix.part }}/2
