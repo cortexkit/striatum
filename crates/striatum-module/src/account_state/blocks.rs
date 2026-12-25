@@ -368,6 +368,22 @@ impl Published<'_> {
         state.running_login(principal, provider, *now_ms, hash)
     }
 
+    /// The pin that a renewal names, with its run if that still runs. `None`
+    /// when the conversation is on another pin, or in a preview's own copy.
+    pub(crate) fn run_on_pin(
+        &self,
+        principal: &str,
+        provider: &str,
+        pin: (&str, u64),
+        hash: impl FnOnce(&str) -> String,
+    ) -> Option<super::PinnedRun> {
+        let Self::State { state, now_ms } = self else {
+            return None;
+        };
+        let conversation = hash(state.selection_salt.as_deref()?);
+        state.run_on_pin(principal, provider, &conversation, pin, *now_ms)
+    }
+
     /// The login that a fork of this admission follows, before the writer reads
     /// it again and decides: see [`AccountCommand::fork_parent`]. A closed
     /// parent isn't in memory and takes the same keyed lookups as there.

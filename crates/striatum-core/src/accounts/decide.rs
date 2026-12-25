@@ -99,6 +99,7 @@ pub fn decide_with_context(
         .collect();
     if context.fork_parent.is_none()
         && !context.renewal
+        && !context.renewal_without_run
         && state.roster.is_some()
         && views.is_empty()
     {
@@ -296,6 +297,14 @@ impl<'a> Allocator<'a> {
         {
             return self.renew(affinity);
         }
+        if let Some(affinity) = self
+            .state
+            .affinity
+            .as_ref()
+            .filter(|_| self.context.renewal_without_run)
+        {
+            return self.renew_without_run(affinity);
+        }
         if let Some(override_) = &self.state.operator_override {
             return self.operator_override(override_);
         }
@@ -315,18 +324,7 @@ impl<'a> Allocator<'a> {
                     skipped_probe_account = Some(affinity.account_id.as_str());
                     reason
                 }
-                AffinityVerdict::Hold(hold) => {
-                    self.explanation.affinity = AffinityNote::Held {
-                        account_id: affinity.account_id.clone(),
-                    };
-                    if let Some(view) = self.view_for(&affinity.account_id) {
-                        self.explanation.accounts = vec![self.evaluate_cold(view).note];
-                    }
-                    return Decision {
-                        outcome: Outcome::Hold(hold),
-                        explanation: self.explanation,
-                    };
-                }
+                AffinityVerdict::Hold(hold) => return self.hold_affinity(affinity, hold),
                 AffinityVerdict::Leave(reason) => reason,
             };
             self.explanation.affinity = AffinityNote::Invalidated {
@@ -451,6 +449,68 @@ impl<'a> Allocator<'a> {
             },
         };
         refuse(self.explanation, RefusalCode::AccountReauthRequired, None)
+    }
+
+    /// Nothing runs on the pin any more, so a renewal gets no more than a new
+    /// request would: the same rules decide, about the pin's own login only.
+    fn renew_without_run(mut self, affinity: &ConversationAffinity) -> Decision {
+        // These strategies place every run anew and never look at the pin.
+        if !matches!(
+            self.policy.strategy,
+            AccountStrategy::Ordered | AccountStrategy::RoundRobin
+        ) {
+            match self.evaluate_affinity(affinity, true) {
+                AffinityVerdict::Retain { degraded } => {
+                    return self.sticky_hit(affinity, degraded);
+                }
+                AffinityVerdict::Hold(hold) => return self.hold_affinity(affinity, hold),
+                AffinityVerdict::Leave(reason) => {
+                    self.explanation.affinity = AffinityNote::Invalidated {
+                        account_id: affinity.account_id.clone(),
+                        reason,
+                    };
+                }
+            }
+        }
+        self.views.retain(|view| {
+            view.account_id == affinity.account_id
+                && view
+                    .credentials
+                    .iter()
+                    .any(|record| record.credential_id == affinity.credential_id)
+        });
+        let mut decision = self.cold(Some(previous_pin(affinity)), None);
+        if let Outcome::Admit(admission) = &mut decision.outcome {
+            if admission.credential_id != affinity.credential_id {
+                return refuse(
+                    decision.explanation,
+                    RefusalCode::AccountSelectionUnavailable,
+                    None,
+                );
+            }
+            admission.affinity = AffinityOutcome::Retained {
+                pin_id: affinity.pin_id.clone(),
+                pin_generation: affinity.pin_generation,
+            };
+            decision.explanation.affinity = AffinityNote::Retained {
+                account_id: affinity.account_id.clone(),
+                degraded: Vec::new(),
+            };
+        }
+        decision
+    }
+
+    fn hold_affinity(mut self, affinity: &ConversationAffinity, hold: Hold) -> Decision {
+        self.explanation.affinity = AffinityNote::Held {
+            account_id: affinity.account_id.clone(),
+        };
+        if let Some(view) = self.view_for(&affinity.account_id) {
+            self.explanation.accounts = vec![self.evaluate_cold(view).note];
+        }
+        Decision {
+            outcome: Outcome::Hold(hold),
+            explanation: self.explanation,
+        }
     }
 
     // ---- lookups -------------------------------------------------------

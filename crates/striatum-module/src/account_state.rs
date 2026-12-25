@@ -27,6 +27,14 @@ pub(crate) use blocks::{published, BlockReads, Published};
 pub(crate) use inflight::{InflightLedger, InflightScope};
 pub(crate) use waiters::{matched as matched_waiters, CapCount, Waiter, Waiters};
 
+/// A conversation's pin and what runs on it.
+pub(crate) struct PinnedRun {
+    pub(crate) account_id: String,
+    pub(crate) credential_id: String,
+    /// The key of the admission that the run was admitted with.
+    pub(crate) running: Option<String>,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct AccountState {
     pub(crate) generation: u64,
@@ -83,6 +91,58 @@ impl AccountState {
         self.inflight
             .live_run(provider, &pin.account_id, principal, conversation, now)?;
         Some(pin.credential_id.to_string())
+    }
+
+    /// The conversation's pin, if it's still `pin`, and the newest run admitted
+    /// on it unless that run is over: finished, released, or without a sign of
+    /// life for as long as a started run counts.
+    ///
+    /// Not every runner reports a start. So an admission past its deadline is
+    /// not over, and the grants of its renewals keep it alive.
+    fn run_on_pin(
+        &self,
+        principal: &str,
+        provider: &str,
+        conversation: &str,
+        pin: (&str, u64),
+        now: i64,
+    ) -> Option<PinnedRun> {
+        let current = self
+            .admissions
+            .affinity(principal, conversation, provider)
+            .filter(|current| (current.pin_id.as_str(), current.pin_generation) == pin)?;
+        // Every grant on the pin moves the end of its lease.
+        let granted = current
+            .lease_valid_until
+            .map(|until| until - crate::account_selection::LEASE_MS)
+            .unwrap_or_default()
+            .max(current.last_used_at);
+        let mut last_sign = granted;
+        let mut newest: Option<&admissions::OpenAdmission> = None;
+        for (_, open) in self.admissions.open.iter() {
+            let row = &open.row;
+            if row.pin_generation != pin.1
+                || row.pin_id != pin.0
+                || row.principal.as_str() != principal
+                || row.request_mode.as_str() == "renew"
+            {
+                continue;
+            }
+            last_sign = [Some(row.committed_at), row.started_at, row.last_observed_at]
+                .into_iter()
+                .flatten()
+                .fold(last_sign, i64::max);
+            if newest.is_none_or(|newest| newest.rowid < open.rowid) {
+                newest = Some(open);
+            }
+        }
+        Some(PinnedRun {
+            account_id: current.account_id.to_string(),
+            credential_id: current.credential_id.to_string(),
+            running: newest
+                .filter(|_| now < last_sign.saturating_add(inflight::STARTED_WINDOW_MS))
+                .map(|open| open.row.admission_id.clone()),
+        })
     }
 
     /// This state as the two expiry releases leave it at `now`: the probes of
