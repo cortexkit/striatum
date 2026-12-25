@@ -720,6 +720,11 @@ fn select_request(
         })
         .collect();
     if let Some(media) = media {
+        super::select::route_keys::refuse_variants("exclude", media.exclude.as_deref(), |key| {
+            candidates.iter().any(|candidate| {
+                format!("{}/{}", candidate.engine.provider, candidate.engine.model) == key
+            })
+        })?;
         let mut failed_fact = None;
         candidates.retain(|candidate| {
             if candidate.engine.kind != request.kind {

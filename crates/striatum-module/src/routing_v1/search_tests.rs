@@ -247,6 +247,10 @@ async fn search_policy_and_eligible_subset_are_hard_filters() {
     let mut params = request();
     params["exclude"] = json!(["search-fixture/allowance"]);
     assert_eq!(selected(&route, &params).await["engine"]["model"], "paid");
+    params["exclude"] = json!(["search-fixture/allowance:fast"]);
+    refused(&route, &params, "invalid_request", Some("exclude")).await;
+    params["exclude"] = json!(["search-fixture/unknown:fast"]);
+    selected(&route, &params).await;
     params["eligible_routes"] = json!([]);
     params["allowance_left"] = json!([]);
     refused(&route, &params, "no_route", None).await;

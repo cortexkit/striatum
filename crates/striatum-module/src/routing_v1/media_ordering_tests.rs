@@ -133,10 +133,18 @@ async fn media_ordering_request_pin_precedes_settings_and_keeps_hard_admission()
             }
             params["pin"] = json!("media-vendor/absent");
             unavailable(&route, &params, "media-vendor/absent", "not_available").await;
-            // The published parser owns malformed request pins. Settings variants
-            // are unavailable identities instead, since they never pass that parser.
+            // An engine has no variants, so this names another model.
             params["pin"] = json!("media-vendor/y-request:fast");
-            unavailable(&route, &params, "media-vendor/y-request:fast", "invalid").await;
+            unavailable(
+                &route,
+                &params,
+                "media-vendor/y-request:fast",
+                "not_available",
+            )
+            .await;
+            // The contract's parser refuses a pin that has no provider.
+            params["pin"] = json!("y-request");
+            unavailable(&route, &params, "y-request", "invalid").await;
             let mut video = engine("video", false);
             video["kind"] = json!("video");
             declare("video", &[video]);

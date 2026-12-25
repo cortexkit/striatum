@@ -378,17 +378,19 @@ async fn every_report_that_leaves_this_block_moves_the_choice() {
     }
 }
 
-mod panel {
+pub(super) mod panel {
     use cortexkit_role_routing_conformance::fixture;
 
     use super::super::super::conformance_tests::{install_catalog, install_panel_families};
     use super::*;
 
-    /// A panel seat and its preview take the next model.
-    #[tokio::test]
-    async fn a_seat_goes_to_the_next_model() {
-        let _clock = crate::InjectedClock::set(NOW);
-        let harness = Harness::new("reported-limit-panel");
+    /// A panel of two seats, and the routes of its three models, the best one
+    /// first.
+    pub(in super::super) fn of_two_seats(
+        name: &str,
+        ids: [&str; 3],
+    ) -> (std::sync::Arc<Harness>, Vec<String>) {
+        let harness = Harness::new(name);
         let mut catalog = fixture::catalog();
         let original = catalog
             .models
@@ -401,7 +403,7 @@ mod panel {
             .enumerate()
             .map(|(rank, family)| {
                 let mut model = original.clone();
-                model.model = format!("example/panel-{rank}");
+                model.model = ids[rank].into();
                 model.family = Some((*family).into());
                 model.iq = 90 - rank as u8;
                 model
@@ -422,6 +424,17 @@ mod panel {
             config["panels"]["audit"] = json!({"top_k":2, "by":"iq", "extra":0, "floor":0});
             config["consumers"][fixture::SUMMARY] = json!({"owner":"prefrontal"});
         });
+        (harness, routes)
+    }
+
+    /// A panel seat and its preview take the next model.
+    #[tokio::test]
+    async fn a_seat_goes_to_the_next_model() {
+        let _clock = crate::InjectedClock::set(NOW);
+        let (harness, routes) = of_two_seats(
+            "reported-limit-panel",
+            ["example/panel-0", "example/panel-1", "example/panel-2"],
+        );
         let owner = harness.bind(reserved("prefrontal"), None).await;
         let operator = harness.bind(json!({"kind":"direct"}), None).await;
         let runner = harness.bind(reserved(fixture::RUNNER_ONE), None).await;

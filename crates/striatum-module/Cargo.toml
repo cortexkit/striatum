@@ -59,6 +59,7 @@ dhat = "=0.3.3"
 cortexkit-bus-inmemory = { workspace = true }
 cortexkit-doctor-conformance = "=0.7.4"
 cortexkit-log-manifest = "=0.3.5"
+cortexkit-role-routing = { workspace = true, features = ["test-vectors"] }
 # Drives this module through every routing/v1 contract rule.
 cortexkit-role-routing-conformance = { workspace = true }
 striatum-store = { path = "../striatum-store", features = ["test-support"] }

@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use cortexkit_role_routing::{
     errors::Refusal,
     media_choices::{parse_media_choices_request, MediaBilling},
-    select::is_plain_route_key,
+    select::is_route_key,
 };
 use serde::Serialize;
 use serde_json::Value;
@@ -96,7 +96,7 @@ pub(super) fn list(params: &Value, caller: &Caller, deps: &Deps<'_>) -> Result<V
             continue;
         }
         let key = format!("{provider}/{model}");
-        if !is_plain_route_key(&key) || !config.media_route_allowed(&request.consumer, &key, true) {
+        if !is_route_key(&key) || !config.media_route_allowed(&request.consumer, &key, true) {
             continue;
         }
         let catalog_provider = joined.catalog_provider(provider);

@@ -12,7 +12,7 @@ pub(super) fn entry<'a>(
 ) -> Option<&'a EngineCandidate<EvalScore, FactNumber>> {
     // Engines have no variants or slots. Request pins are also checked by the
     // contract parser, but settings pins and ladder entries need the same shape.
-    if !cortexkit_role_routing::select::is_plain_route_key(entry) {
+    if !cortexkit_role_routing::select::is_route_key(entry) {
         return None;
     }
     candidates.iter().find(|candidate| {

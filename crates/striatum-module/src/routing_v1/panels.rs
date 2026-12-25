@@ -260,6 +260,8 @@ async fn seat_panel(
     dry: Option<&DryRun<'_>>,
 ) -> Result<SeatedPanel, Refusal> {
     let mut shared = panel_inputs(deps, dry)?;
+    shared.refuse_variants("exclude", request.exclude.as_deref())?;
+    shared.refuse_variants("available_routes", request.available_routes.as_deref())?;
     let seated = seat_panel_once(request, policy, caller, deps, dry, &shared).await?;
     let (_, seats, shortfall, diagnostics) = &seated;
     let rejected: Vec<PanelRejectedCandidate> = shortfall
@@ -779,6 +781,7 @@ async fn replace(
         .chain(request.exclude.clone().unwrap_or_default())
         .collect::<Vec<_>>();
     let mut shared = panel_inputs(deps, None)?;
+    shared.refuse_variants("exclude", request.exclude.as_deref())?;
     let answer = loop {
         let standing: Vec<_> = state
             .answer

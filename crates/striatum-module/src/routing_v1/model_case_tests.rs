@@ -17,6 +17,7 @@ use super::conformance_tests::{reserved, Harness, Route};
 
 mod parity_tests;
 mod reported_limit_tests;
+mod route_key_tests;
 
 const PROVIDER: &str = "synthetic";
 const MODEL: &str = "hf:zai-org/GLM-5.3";

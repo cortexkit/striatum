@@ -66,6 +66,7 @@ mod priced_routes;
 pub(crate) mod purchased_credit;
 pub(super) mod readiness;
 mod refusals;
+pub(super) mod route_keys;
 mod saved_reset;
 mod speed_twin_pin;
 mod tier_catalog;
@@ -1061,6 +1062,7 @@ fn admitted_demand(
     }
     let effective_params = consumers.with_defaults(&consumer, params, operator_config);
     let mut request = parse_admitted_request(&effective_params, caller, consumers, evaluation)?;
+    shared.refuse_listed_variants(&request)?;
     let workload = shared.efforts.workload(
         &consumer,
         operator_config,
