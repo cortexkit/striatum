@@ -18,7 +18,7 @@ env:
   # The lowest version of the CortexKit service that this release works with. On
   # a new computer, older versions refuse every request that a phone or a paired
   # app sends to routing. ci.yml tests with the first commit of this version.
-  STRIATUM_REQUIRES_CORE: '0.25.19'
+  STRIATUM_REQUIRES_CORE: '0.25.36'
 
 jobs:
   verify:
@@ -208,19 +208,49 @@ jobs:
           security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$password" "$keychain" >/dev/null
           rm -f "$CERTIFICATE_PATH"
 
-      - name: Sign, package and notarize the macOS archive
+      - name: Write the App Store Connect key
         if: runner.os == 'macOS'
         env:
           APP_STORE_CONNECT_API_KEY: ${{ secrets.APP_STORE_CONNECT_API_KEY }}
-          APP_STORE_CONNECT_API_KEY_ID: ${{ secrets.APP_STORE_CONNECT_API_KEY_ID }}
-          APP_STORE_CONNECT_API_ISSUER_ID: ${{ secrets.APP_STORE_CONNECT_API_ISSUER_ID }}
         run: |
           : "${APP_STORE_CONNECT_API_KEY:?missing App Store Connect API key}"
-          export APP_STORE_CONNECT_API_KEY_PATH="$RUNNER_TEMP/notary-key.p8"
           umask 077
-          printf '%s' "$APP_STORE_CONNECT_API_KEY" > "$APP_STORE_CONNECT_API_KEY_PATH"
-          unset APP_STORE_CONNECT_API_KEY
-          bash scripts/release/macos-sign-notarize.sh "$RELEASE_DIR" target/release-assets "$RELEASE_TARGET"
+          printf '%s' "$APP_STORE_CONNECT_API_KEY" > "$RUNNER_TEMP/notary-key.p8"
+
+      # macOS shows an app's name and reason in its permission windows, but only
+      # the file name of a plain program.
+      - name: Make, sign and notarize the macOS app
+        if: runner.os == 'macOS'
+        id: app
+        uses: cortexkit/commons/.github/actions/macos-module-app@43dd56f680310f2eef22b11b272d2497ef17caf0
+        with:
+          module-id: striatum
+          program: ${{ env.RELEASE_DIR }}/ck-striatum
+          version: ${{ env.RELEASE_VERSION }}
+          notices: ${{ env.RELEASE_DIR }}/THIRD-PARTY-NOTICES.md
+          output: target/macos-app
+          api-key-path: ${{ runner.temp }}/notary-key.p8
+          api-key-id: ${{ secrets.APP_STORE_CONNECT_API_KEY_ID }}
+          api-issuer-id: ${{ secrets.APP_STORE_CONNECT_API_ISSUER_ID }}
+
+      - name: Check the finished macOS app
+        if: runner.os == 'macOS'
+        uses: cortexkit/commons/.github/actions/macos-module-app@43dd56f680310f2eef22b11b272d2497ef17caf0
+        with:
+          mode: check
+          module-id: striatum
+          archive: ${{ steps.app.outputs.archive }}
+          version: ${{ env.RELEASE_VERSION }}
+          notices: ${{ env.RELEASE_DIR }}/THIRD-PARTY-NOTICES.md
+          team-id: 5R5846NBPW
+
+      - name: Put the macOS archive beside the others
+        if: runner.os == 'macOS'
+        env:
+          ARCHIVE: ${{ steps.app.outputs.archive }}
+        run: |
+          mkdir -p target/release-assets
+          mv "$ARCHIVE" target/release-assets/
 
       - name: Remove signing credentials
         if: always() && runner.os == 'macOS'
@@ -253,6 +283,38 @@ jobs:
           name: build-${{ matrix.target }}
           path: target/release-assets/
           if-no-files-found: error
+
+  # The build runs on a newer macOS than the oldest one that people may have.
+  start-on-macos-15:
+    name: Start the finished app on macOS 15
+    needs: [verify, build]
+    runs-on: macos-15
+    timeout-minutes: 15
+    env:
+      RELEASE_REVISION: ${{ needs.verify.outputs.revision }}
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: build-darwin-arm64
+          path: package
+      - name: Unpack it like a browser's download and start it
+        run: |
+          set -euxo pipefail
+          sw_vers
+          cd package
+          unzip -q ck-striatum-darwin-arm64.zip
+          app=$(echo *.app)
+          program="$app/Contents/MacOS/ck-striatum"
+          # With this mark macOS checks the app with Apple before its first start.
+          xattr -wr com.apple.quarantine "0081;$(printf %x "$(date +%s)");Safari;" "$app"
+          codesign --verify --strict --deep --verbose=2 "$app"
+          codesign --verify --check-notarization --test-requirement='=notarized' --verbose=2 "$app"
+          xcrun stapler validate "$app"
+          "$program" --version | grep -F "$RELEASE_REVISION"
+          "$program" --manifest | python3 -m json.tool > /dev/null
+          export XDG_DATA_HOME="$RUNNER_TEMP/data" XDG_CONFIG_HOME="$RUNNER_TEMP/config"
+          mkdir -p "$XDG_DATA_HOME" "$XDG_CONFIG_HOME"
+          "$program" doctor check --json | python3 -m json.tool
 
   assemble:
     name: Verify all assets and generate the release manifest
@@ -307,7 +369,7 @@ jobs:
   publish:
     name: Verify uploaded draft and publish release
     if: github.event_name == 'push' && github.ref_type == 'tag'
-    needs: [verify, assemble]
+    needs: [verify, assemble, start-on-macos-15]
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
