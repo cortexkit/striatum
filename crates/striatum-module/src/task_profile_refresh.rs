@@ -505,8 +505,9 @@ fn refresh_cache(
 /// share one rebuild.
 const MODEL_CHECK: Duration = Duration::from_secs(5);
 
-/// Tells apart the model lists, logins and settings that profiles were built
-/// with, from values that their owners replace anyway when they change.
+/// Which model list, logins and settings are in use. Two values differ when one
+/// of these was replaced in between, which is cheap to check and needs no read of
+/// the store. It doesn't say whether the change matters to profiles.
 struct AppliedModels {
     /// Replaced each time a model list has been written to the store.
     catalog: Arc<crate::fusiform_catalog::ImportCoverage>,
