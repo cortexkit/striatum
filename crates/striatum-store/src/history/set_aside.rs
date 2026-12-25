@@ -192,10 +192,10 @@ fn drop_older_copies(archive: &Path) {
 pub(super) fn open_to_judge(file: &Path) -> rusqlite::Result<Connection> {
     let conn = if beside(file, "-journal").exists() {
         // The process died while SQLite was still creating the file, before it
-        // switched to a write-ahead log. (A journal that doesn't belong to the
-        // file is out of the way by now, see `stray_journal`.) Only a connection that may write lets
+        // switched to a write-ahead log. Only a connection that may write lets
         // SQLite undo the unfinished part, and refusing such a file would keep
-        // routing off for good.
+        // routing off for good. `stray_journal` has already moved away a journal
+        // that doesn't belong to the file.
         Connection::open_with_flags(file, OpenFlags::SQLITE_OPEN_READ_WRITE)?
     } else if beside(file, "-wal").exists() {
         Connection::open_with_flags(file, OpenFlags::SQLITE_OPEN_READ_ONLY)?
