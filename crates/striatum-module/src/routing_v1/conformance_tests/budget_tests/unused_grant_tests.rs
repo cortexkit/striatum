@@ -100,7 +100,8 @@ async fn the_hold_of_a_started_run_is_left_to_its_runner() {
     }
 }
 
-/// The runner's report must not wait for, or fail with, the Spending Tracker.
+/// The runner's report waits for the Spending Tracker at most 300 ms, and doesn't
+/// fail with it.
 #[tokio::test]
 async fn an_unanswered_release_is_not_repeated_and_does_not_fail_the_report() {
     let (subject, runner) = setup(true, true).await;
