@@ -1046,10 +1046,8 @@ fn classifier_cache_expires_and_loses_nonce_verified_discovery() {
 #[test]
 fn selection_requests_and_refusals_match_published_routing_vectors() {
     use cortexkit_role_routing::select::parse_select_request;
-    let vectors: Value = serde_json::from_slice(include_bytes!(
-        "../../tests/fixtures/routing-select-vectors.json"
-    ))
-    .unwrap();
+    let vectors: Value =
+        serde_json::from_str(cortexkit_role_routing::vectors::ROUTE_SELECT_JSON).unwrap();
     for vector in vectors["requests"].as_array().unwrap() {
         assert!(parse_select_request(&vector["params"]).is_ok(), "{vector}");
     }
