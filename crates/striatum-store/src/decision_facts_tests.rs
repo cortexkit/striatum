@@ -2,6 +2,7 @@ use serde_json::json;
 use striatum_core::DecisionInput;
 
 use super::*;
+use crate::SelectionWrite;
 
 struct Rig {
     _scratch: cortexkit_test_support::ScratchDir,
@@ -80,6 +81,35 @@ fn ledger_input(id: &str) -> DecisionInput {
     }
 }
 
+impl Rig {
+    fn select(&self, id: &str, facts: &DecisionFacts) -> RouteStateResult<()> {
+        self.store.v1_record_selection(&SelectionWrite {
+            ledger: &DecisionInput {
+                model_chosen_by: Some(facts.chosen_by),
+                ..ledger_input(id)
+            },
+            selected_harness: Some("runner-one"),
+            provider_identity: None,
+            binding: &V1Decision {
+                affinity: Some("affinity-one".into()),
+                ..binding(id)
+            },
+            facts,
+            answer_json: "{}",
+        })
+    }
+
+    fn rows(&self, table: &str) -> i64 {
+        self.store
+            .with_writer_for_test(|conn| {
+                conn.query_row(&format!("SELECT count(*) FROM {table}"), [], |row| {
+                    row.get(0)
+                })
+            })
+            .unwrap()
+    }
+}
+
 #[test]
 fn a_binding_keeps_its_facts_without_a_ledger_row() {
     let rig = rig("decision-facts-kept");
@@ -100,13 +130,15 @@ fn a_binding_keeps_its_facts_without_a_ledger_row() {
             },
         ),
     ] {
-        rig.store
-            .v1_record_selection(&binding(id), &facts, "{}")
-            .unwrap();
+        rig.select(id, &facts).unwrap();
+        rig.store.forget_ledger_row_for_test(id).unwrap();
         assert_eq!(
             rig.store.bound_decision(id).unwrap(),
             Some(BoundDecision {
-                binding: binding(id),
+                binding: V1Decision {
+                    affinity: Some("affinity-one".into()),
+                    ..binding(id)
+                },
                 facts,
             })
         );
@@ -114,14 +146,67 @@ fn a_binding_keeps_its_facts_without_a_ledger_row() {
     assert_eq!(rig.store.bound_decision("no-such-decision").unwrap(), None);
 }
 
+/// A selection is one command. If one of its rows can't be written, none is.
+#[test]
+fn a_selection_leaves_all_of_its_rows_or_none() {
+    let rig = rig("decision-facts-one-write");
+    let tables = [
+        "model_route_decisions",
+        "routing_v1_decision",
+        "routing_v1_affinity",
+    ];
+    for table in tables {
+        let trigger = format!(
+            "CREATE TRIGGER fail_insert BEFORE INSERT ON {table}
+             BEGIN SELECT RAISE(ABORT, 'insert failed'); END;"
+        );
+        rig.store
+            .with_writer_for_test(|conn| conn.execute_batch(&trigger))
+            .unwrap();
+        let error = rig.select("selected", &facts()).unwrap_err();
+        assert!(error.0.contains("insert failed"), "{error}");
+        for table in tables {
+            assert_eq!(rig.rows(table), 0, "{table}");
+        }
+        rig.store
+            .with_writer_for_test(|conn| conn.execute_batch("DROP TRIGGER fail_insert"))
+            .unwrap();
+    }
+    rig.select("selected", &facts()).unwrap();
+    for table in tables {
+        assert_eq!(rig.rows(table), 1, "{table}");
+    }
+    let row = rig.store.get_decision_by_id("selected").unwrap().unwrap();
+    assert_eq!(row.task_id.as_deref(), Some("task-one"));
+    assert_eq!(row.selected_harness.as_deref(), Some("runner-one"));
+    // Diagnostics and a version before this one read the level in the ledger.
+    let level: (String, String, String) = rig
+        .store
+        .with_writer_for_test(|conn| {
+            conn.query_row(
+                "SELECT model_chosen_by, service_tier_chosen, service_tier_accounts_json
+                 FROM model_route_decisions",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+        })
+        .unwrap();
+    assert_eq!(
+        level,
+        (
+            "request".into(),
+            "fast".into(),
+            r#"["oauth:example:first","oauth:example:second"]"#.into()
+        )
+    );
+}
+
 /// A version after this one may keep more facts. This one has to go on reading
 /// the rows it knows after a way back.
 #[test]
 fn facts_with_members_of_a_later_version_are_still_read() {
     let rig = rig("decision-facts-later-members");
-    rig.store
-        .v1_record_selection(&binding("newer"), &facts(), "{}")
-        .unwrap();
+    rig.select("newer", &facts()).unwrap();
     rig.store
         .with_writer_for_test(|conn| {
             conn.execute(
@@ -216,7 +301,14 @@ fn migration_113_keeps_older_bindings_and_can_be_taken_back() {
         binding("before")
     );
     store
-        .v1_record_selection(&binding("after"), &facts(), "{}")
+        .v1_record_selection(&SelectionWrite {
+            ledger: &ledger_input("after"),
+            selected_harness: None,
+            provider_identity: None,
+            binding: &binding("after"),
+            facts: &facts(),
+            answer_json: "{}",
+        })
         .unwrap();
     drop(store);
     for ((table, old), added) in tables

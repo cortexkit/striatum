@@ -7,8 +7,10 @@
 //! act on is kept with the binding, see `decision_facts.rs`.
 
 use rusqlite::{params, Connection, OptionalExtension, Row};
-use striatum_core::{accounts::AllowedAccountClass, RouteStateResult};
+use striatum_core::route_state_store::ProviderOutcome;
+use striatum_core::{accounts::AllowedAccountClass, DecisionInput, RouteStateResult};
 
+use super::decision_ledger::LedgerRow;
 use super::{err, DecisionFacts, SqliteRouteStateStore};
 
 /// A failure report ends the affinity that still names its decision. The
@@ -76,6 +78,31 @@ pub(super) fn binding_from_row(row: &Row<'_>) -> rusqlite::Result<V1Decision> {
             },
         )?,
     })
+}
+
+/// Everything that one successful selection leaves behind. It's written in one
+/// command, so that no crash and no failed insert leaves a decision in the job
+/// counts that nobody can use.
+pub struct SelectionWrite<'a> {
+    /// The ledger row, except for what `facts` says as well.
+    pub ledger: &'a DecisionInput,
+    pub selected_harness: Option<&'a str>,
+    /// The login that serves the decision, when it is known already.
+    pub provider_identity: Option<&'a ProviderOutcome>,
+    pub binding: &'a V1Decision,
+    pub facts: &'a DecisionFacts,
+    /// The answer as sent.
+    pub answer_json: &'a str,
+}
+
+/// A [`SelectionWrite`] in the form of its rows. Parsing and compressing are
+/// done, so the command that writes it only runs inserts.
+pub struct PreparedSelection {
+    ledger: LedgerRow,
+    catalog_fingerprint: String,
+    binding: V1Decision,
+    facts_json: String,
+    answer_json: String,
 }
 
 /// The first body recorded under an idempotency key, and the answer it got.
@@ -169,18 +196,29 @@ impl SqliteRouteStateStore {
         })
     }
 
-    /// Persist a selection's binding with its facts and the answer as sent.
-    pub fn v1_record_selection(
-        &self,
-        decision: &V1Decision,
-        facts: &DecisionFacts,
-        answer_json: &str,
-    ) -> RouteStateResult<()> {
-        let decision = decision.to_owned();
-        let facts_json = serde_json::to_string(facts).map_err(err)?;
-        let answer_json = answer_json.to_owned();
+    /// Write a selection: its ledger row with the marks of ungraded models, its
+    /// binding with the facts and the answer, and its affinity.
+    pub fn v1_record_selection(&self, selection: &SelectionWrite<'_>) -> RouteStateResult<()> {
+        let facts = selection.facts;
+        let prepared = PreparedSelection {
+            ledger: LedgerRow::prepare(
+                selection.ledger,
+                selection.selected_harness,
+                None,
+                facts.task.as_ref().map(|task| task.task_id.as_str()),
+                facts.service_tier.as_ref(),
+                selection.provider_identity,
+            )?,
+            // Computed here because a value computed inside a command isn't
+            // kept: every selection after a catalog change would hash the
+            // whole catalog again, on the writer.
+            catalog_fingerprint: self.catalog_fingerprint()?,
+            binding: selection.binding.clone(),
+            facts_json: serde_json::to_string(facts).map_err(err)?,
+            answer_json: selection.answer_json.to_owned(),
+        };
         self.account_command(crate::AccountCommandKind::Selection, move |tx| {
-            tx.v1_record_selection(&decision, &facts_json, &answer_json)
+            tx.v1_record_selection(&prepared)
         })
     }
 
@@ -738,16 +776,17 @@ impl crate::AccountTx<'_> {
         self.bind_selection(decision, None, None)
     }
 
-    pub fn v1_record_selection(
-        &self,
-        decision: &V1Decision,
-        facts_json: &str,
-        answer_json: &str,
-    ) -> RouteStateResult<()> {
+    pub fn v1_record_selection(&self, selection: &PreparedSelection) -> RouteStateResult<()> {
         #[cfg(any(test, feature = "test-support"))]
         let _writer_entry =
             crate::writer_entry_trace::enter("account_tx::routing_v1::v1_record_selection");
-        self.bind_selection(decision, Some(facts_json), Some(answer_json))
+        self.command_sql(|c| selection.ledger.insert(c, &selection.catalog_fingerprint))
+            .map_err(err)?;
+        self.bind_selection(
+            &selection.binding,
+            Some(&selection.facts_json),
+            Some(&selection.answer_json),
+        )
     }
 
     fn bind_selection(

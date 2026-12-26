@@ -128,7 +128,7 @@ use background::BackgroundLoops;
 use select::price_selection_inputs;
 use select::{
     decision_input_for, policy_sources_line, prepare_selection_inputs, provider_auth_types,
-    remember_provider_identity, DecisionProvenance, PreparedSelectionInputs, SelectParams,
+    serving_identity, DecisionProvenance, PreparedSelectionInputs, SelectParams,
     SelectionPolicySources,
 };
 #[cfg(test)]

@@ -962,39 +962,35 @@ pub(super) fn select_availability(
     }
 }
 
-pub(super) fn remember_provider_identity(
+/// The login that will serve a selected route, when only one can.
+pub(super) fn serving_identity(
     store: &SharedStore,
-    decision_id: &str,
     selected: &SelectedModelRoute,
     credentials: &SharedBrocaCredentials,
-) -> Result<(), ModuleError> {
+) -> Result<Option<striatum_core::route_state_store::ProviderOutcome>, ModuleError> {
     let facts = store
         .get_facts()
         .map_err(|e| ModuleError::Message(e.to_string()))?;
-    if let Some(fact) = facts.iter().find(|f| {
+    let Some(fact) = facts.iter().find(|f| {
         f.provider_id == selected.model.provider_id && f.model_id == selected.model.model_id
-    }) {
-        let identities = credentials
-            .lock()
-            .ok()
-            .map(|c| c.serving_identities(fact))
-            .unwrap_or_default();
-        if let [(credential, account)] = identities.as_slice() {
-            store
-                .set_decision_provider_identity(
-                    decision_id,
-                    &striatum_core::route_state_store::ProviderOutcome {
-                        account_ref: account.clone().unwrap_or_else(|| credential.clone()),
-                        credential_id: Some(credential.clone()),
-                        resets_at_ms: None,
-                        credential_refusal: None,
-                        ..Default::default()
-                    },
-                )
-                .map_err(|e| ModuleError::Message(e.to_string()))?;
-        }
-    }
-    Ok(())
+    }) else {
+        return Ok(None);
+    };
+    let identities = credentials
+        .lock()
+        .ok()
+        .map(|c| c.serving_identities(fact))
+        .unwrap_or_default();
+    let [(credential, account)] = identities.as_slice() else {
+        return Ok(None);
+    };
+    Ok(Some(striatum_core::route_state_store::ProviderOutcome {
+        account_ref: account.clone().unwrap_or_else(|| credential.clone()),
+        credential_id: Some(credential.clone()),
+        resets_at_ms: None,
+        credential_refusal: None,
+        ..Default::default()
+    }))
 }
 
 /// Build the decision audit row from a selection or the refusal that prevented one.

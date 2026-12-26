@@ -34,7 +34,9 @@ use striatum_core::provider_model_spec::ExclusionSpecs;
 use striatum_core::route_state_store::ChosenBy;
 use striatum_core::slot_saturation::{ConcurrencySlotState, ConcurrencySlots};
 use striatum_core::{fact_route_key, fact_route_keys, ModelFact, ModelRequirements, RoutingConfig};
-use striatum_store::{BoundServiceTier, DecisionFacts, DecisionKind, TaskAttribution, V1Decision};
+use striatum_store::{
+    BoundServiceTier, DecisionFacts, DecisionKind, SelectionWrite, TaskAttribution, V1Decision,
+};
 
 use super::effort_preview;
 use super::{now_ms, operator_config, provider_refusal, store_refusal, Caller, Deps};
@@ -2417,40 +2419,36 @@ async fn select_at_tier_attempt(
     }
     let value = serde_json::to_value(answer)
         .map_err(|error| provider_refusal("internal_error", error.to_string()))?;
-    deps.store
-        .record_decision_with_task_ref_and_identity(
-            &decision,
-            Some(&runner.module),
-            None,
-            request.task_ref.as_deref(),
-            probe_identity.as_ref(),
-        )
-        .map_err(store_refusal)?;
-    if let Some(bound) = &facts.service_tier {
-        deps.store
-            .record_service_tier(&binding.decision_id, &bound.tier, &bound.logins)
-            .map_err(store_refusal)?;
-    }
-    if registry
+    let known_identity = if registry
         .get(runner)
         .is_some_and(|runner| runner.follows_account_choice)
     {
         // The decision stands without the serving identity: an outcome for
         // it is then recorded as for a route with several credentials.
-        if let Err(error) = crate::remember_provider_identity(
-            deps.store,
-            &binding.decision_id,
-            &selected,
-            deps.broca_credentials,
-        ) {
-            crate::warn_operator(format!(
-                "[striatum] WARN: v1 decision {} for {} has no remembered serving identity: {error}",
-                binding.decision_id, selected.route_key
-            ));
-        }
-    }
-    crate::account_writer::v1_record_selection(deps.store, &binding, &facts, &value.to_string())
-        .map_err(store_refusal)?;
+        crate::serving_identity(deps.store, &selected, deps.broca_credentials).unwrap_or_else(
+            |error| {
+                crate::warn_operator(format!(
+                    "[striatum] WARN: v1 decision {} for {} has no remembered serving identity: {error}",
+                    binding.decision_id, selected.route_key
+                ));
+                None
+            },
+        )
+    } else {
+        None
+    };
+    crate::account_writer::v1_record_selection(
+        deps.store,
+        &SelectionWrite {
+            ledger: &decision,
+            selected_harness: Some(&runner.module),
+            provider_identity: known_identity.as_ref().or(probe_identity.as_ref()),
+            binding: &binding,
+            facts: &facts,
+            answer_json: &value.to_string(),
+        },
+    )
+    .map_err(store_refusal)?;
     Ok(SelectionAttempt::Selected(value))
 }
 

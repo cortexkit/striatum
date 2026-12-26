@@ -13,7 +13,7 @@ use striatum_core::{
     route_state_store::{ChosenBy, DecisionInput},
 };
 use striatum_store::{
-    DecisionFacts, DecisionKind, EngineEvaluation, EngineSpeedSample, V1Decision,
+    DecisionFacts, DecisionKind, EngineEvaluation, EngineSpeedSample, SelectionWrite, V1Decision,
 };
 
 use super::{store_refusal, Caller, Deps};
@@ -938,7 +938,9 @@ fn select_request(
     } else {
         ChosenBy::Routing
     };
+    let id = striatum_store::new_decision_id();
     let decision = DecisionInput {
+        decision_id: Some(id.clone()),
         decision_kind: "engine".into(),
         consumer: Some(request.consumer.clone()),
         target_agent: request.consumer.clone(),
@@ -959,10 +961,6 @@ fn select_request(
         model_chosen_by: Some(chosen_by),
         ..Default::default()
     };
-    let id = deps
-        .store
-        .record_decision_with_task_ref(&decision, winner.selected.module.as_deref(), None, None)
-        .map_err(store_refusal)?;
     let answer = SelectEngineAnswer::new(&id, now + wire::DECISION_TTL_MS, winner.selected.clone());
     let value = if let Some(request) = media {
         let mut answer = SelectMediaAnswer::new(&id, answer.expires_at_ms, winner.selected.clone());
@@ -981,32 +979,37 @@ fn select_request(
     .map_err(store_refusal)?;
     crate::account_writer::v1_record_selection(
         deps.store,
-        &V1Decision {
-            decision_id: id,
-            principal: caller.principal.clone(),
-            consumer: request.consumer,
-            allowed_account_class: decision.allowed_account_class,
-            project_id: decision.project_id,
-            provider: winner.engine.provider.clone(),
-            model: winner.engine.model.clone(),
-            variant: None,
-            runner_module: winner.selected.module.clone().unwrap_or_default(),
-            affinity: None,
-            created_at_ms: now as i64,
-            expires_at_ms: answer.expires_at_ms as i64,
-        },
-        &DecisionFacts {
-            kind: DecisionKind::Engine {
-                work: params["kind"].as_str().map(str::to_owned),
+        &SelectionWrite {
+            ledger: &decision,
+            selected_harness: winner.selected.module.as_deref(),
+            provider_identity: None,
+            binding: &V1Decision {
+                decision_id: id,
+                principal: caller.principal.clone(),
+                consumer: request.consumer,
+                allowed_account_class: decision.allowed_account_class,
+                project_id: decision.project_id.clone(),
+                provider: winner.engine.provider.clone(),
+                model: winner.engine.model.clone(),
+                variant: None,
+                runner_module: winner.selected.module.clone().unwrap_or_default(),
+                affinity: None,
+                created_at_ms: now as i64,
+                expires_at_ms: answer.expires_at_ms as i64,
             },
-            chosen_by,
-            service_tier: None,
-            login_not_required: false,
-            hold_wait_max_s: None,
-            estimated_task_usd: None,
-            task: None,
+            facts: &DecisionFacts {
+                kind: DecisionKind::Engine {
+                    work: params["kind"].as_str().map(str::to_owned),
+                },
+                chosen_by,
+                service_tier: None,
+                login_not_required: false,
+                hold_wait_max_s: None,
+                estimated_task_usd: None,
+                task: None,
+            },
+            answer_json: &value.to_string(),
         },
-        &value.to_string(),
     )
     .map_err(store_refusal)?;
     Ok(value)
