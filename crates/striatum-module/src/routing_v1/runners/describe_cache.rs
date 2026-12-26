@@ -49,6 +49,8 @@ impl DescribeCache {
         if let Some(supply) = &mut self.supply {
             supply.expire(now);
         }
+        // A runner that is gone from the catalog has no list to wait for.
+        credentials.list_reads.send_replace(());
         let previous = std::mem::replace(
             &mut credentials.runner_declarations,
             super::declarations_from_catalog(modules),
@@ -176,7 +178,9 @@ impl DescribeCache {
         // A late describe can refresh tiers, but cannot revive an already
         // expired routing declaration without a new trusted catalog row.
         self.expire(credentials, now);
+        credentials.list_reads.send_replace(());
         let Some(describe) = describe else {
+            note_failed_read(credentials, module);
             self.missed(module, "describe", credentials, now);
             self.expire(credentials, now);
             return false;
@@ -189,6 +193,7 @@ impl DescribeCache {
         else {
             // A malformed answer cannot renew any observation. Keep the last
             // good lists only until their original deadlines.
+            note_failed_read(credentials, module);
             self.failed.insert(module.to_owned());
             warn_invalid_capabilities_once(module);
             return false;
@@ -223,6 +228,9 @@ impl DescribeCache {
             credentials.runner_serves.remove(module);
             true
         };
+        if !accepts_serves {
+            note_failed_read(credentials, module);
+        }
         observe_lists(credentials, module, now);
         let tiers = super::service_tiers_from_describe(describe);
         if ((has("service_tier") || describe.get("service_tiers_by_provider").is_some())
@@ -274,7 +282,9 @@ impl DescribeCache {
         if let Some(supply) = &mut self.supply {
             supply.expire(now);
         }
+        credentials.list_reads.send_replace(());
         for module in self.modules.clone() {
+            note_failed_read(credentials, &module);
             self.missed(&module, "catalog", credentials, now);
         }
         self.expire(credentials, now);
@@ -330,6 +340,12 @@ impl DescribeCache {
         credentials
             .runner_describe_observed
             .retain(|module, _| fresh.contains(module));
+    }
+}
+
+fn note_failed_read(credentials: &mut BrocaCredentials, module: &str) {
+    if let Some(serves) = credentials.runner_serves.get_mut(module) {
+        serves.note_failed_read();
     }
 }
 
@@ -475,6 +491,51 @@ mod tests {
             assert_eq!(lists.lists(at + LAST_GOOD_MS).count(), 0);
             assert_eq!(credentials.runner_describe_observed[module], 0);
         }
+    }
+
+    #[test]
+    fn a_list_lapses_only_when_it_ran_out_without_a_failed_read() {
+        let module = "runner-a";
+        let ran_out = LAST_GOOD_MS as u64;
+        let serves = json!({"generation":"ready",
+            "harnesses":{module:[{"provider":"example","models":"all"}]}});
+        let good = json!({"capabilities":["serves"],"serves":serves});
+        let read = |credentials: &mut BrocaCredentials, cache: &mut DescribeCache| {
+            assert!(cache.reply(module, Some(&good), credentials, 0));
+            assert!(!credentials.runner_list_lapsed(ran_out - 1));
+            assert!(credentials.runner_list_lapsed(ran_out));
+        };
+        let (mut cache, mut credentials, policies, _) = setup();
+        cache.catalog(&declared_modules(), &policies, &mut credentials, 0);
+        read(&mut credentials, &mut cache);
+        for failed in [
+            None,
+            Some(json!({"capabilities":"serves","serves":serves})),
+            Some(json!({"capabilities":["serves"],"serves":false})),
+            Some(json!({"capabilities":["serves"]})),
+        ] {
+            assert!(!cache.reply(module, failed.as_ref(), &mut credentials, 1));
+            assert!(!credentials.runner_list_lapsed(ran_out), "{failed:?}");
+            read(&mut credentials, &mut cache);
+        }
+        cache.missed_all(&mut credentials, 1);
+        assert!(!credentials.runner_list_lapsed(ran_out));
+        read(&mut credentials, &mut cache);
+
+        // The tiers are unusable, but the list of the same answer is good.
+        let tiers = json!({"capabilities":["serves","service_tier"],
+            "service_tiers":false,"serves":serves});
+        assert!(!cache.reply(module, Some(&tiers), &mut credentials, 0));
+        assert!(credentials.runner_list_lapsed(ran_out));
+        // The runner was asked, and hasn't read this list again yet.
+        let unread = json!({"capabilities":["serves"],
+            "serves":{"generation":"unread","harnesses":{}}});
+        assert!(cache.reply(module, Some(&unread), &mut credentials, 1));
+        assert!(!credentials.runner_list_lapsed(ran_out));
+        read(&mut credentials, &mut cache);
+        // Nobody can ask a runner that is gone.
+        cache.catalog(&json!([]), &policies, &mut credentials, 1);
+        assert!(!credentials.runner_list_lapsed(ran_out));
     }
 
     #[test]
