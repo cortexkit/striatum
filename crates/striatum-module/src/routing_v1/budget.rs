@@ -217,6 +217,8 @@ enum Phase {
         extension_check: Option<ExtensionCheck>,
         /// The run that the pin serves now, to compare with the proposal's.
         run: Arc<Mutex<Option<ServedRun>>>,
+        /// Whether the work would draw on credit now, to compare as well.
+        paid_credits: Arc<AtomicBool>,
         changed: Arc<Mutex<Option<Refusal>>>,
     },
     /// What a continuation answers without offering a login.
@@ -243,6 +245,8 @@ struct Proposal {
     /// A subscription pays this request from bought credit.
     on_credit: bool,
     uses_paid_credits: bool,
+    /// The answer says that the work is paid on top of a plan.
+    paid_extra: bool,
     credit_step: Option<estimate::CreditStep>,
 }
 
@@ -259,7 +263,6 @@ pub(crate) struct PriceInputs<'a> {
 struct ExtensionCheck {
     now: u64,
     nanos: Option<u64>,
-    paid_credits: Arc<AtomicBool>,
 }
 
 #[derive(Clone, Debug)]
@@ -285,7 +288,9 @@ pub(crate) struct ServedRun {
     pub(crate) admission_id: String,
     /// What that admission is stored under.
     pub(crate) key: String,
-    /// The run stays on the sign-in that it was admitted on.
+    /// The run stays on the sign-in that it was admitted on, and nothing is
+    /// charged there that wasn't before. A run whose plan starts to charge extra
+    /// needs an answer of its own about that, as one that moves to another key.
     pub(crate) stays: bool,
 }
 
@@ -303,8 +308,9 @@ pub(crate) struct Question<'a> {
     pub(crate) original: Key,
     /// The id of this move of the run, for [`Surface::Continuation`].
     pub(crate) selection: Option<&'a str>,
-    /// Only a reassignment or continuation can move a running job to another key.
-    pub(crate) reassign: bool,
+    /// The request names the pin of earlier work, which may still run. Such work
+    /// can move to another key, or start to cost money on the one it has.
+    pub(crate) under_pin: bool,
     pub(crate) caller: &'a Caller,
     /// Sent on a new verdict request as is. `Some(CardPolicy::Never)` asks the
     /// Spending Tracker to refuse at the limit instead of opening an approval
@@ -394,13 +400,15 @@ impl Proposal {
         request.credential_id = Some(self.credential_id.clone());
         request.agent_id = agent_id.map(str::to_owned);
         request.project_id = project_id.map(str::to_owned);
-        Ok(
-            transport::as_sent(&request, nanos.is_none() && !named_minimum)
+        // The contract's terms don't say what pays, so an equal amount alone
+        // would let an approval cover a charge that nobody was asked about.
+        let newly_paid = self.paid_extra && !card.proposal.paid_extra;
+        Ok(!newly_paid
+            && transport::as_sent(&request, nanos.is_none() && !named_minimum)
                 .strict_placement_is_covered_by(Some(&transport::as_sent(
                     &card.request,
                     card.unpriced,
-                ))),
-        )
+                ))))
     }
 }
 
@@ -424,6 +432,9 @@ impl Allowed {
         if self.proposal.run_id() != proposal.run_id() {
             return Some(run_moved());
         }
+        if self.proposal.paid_extra != proposal.paid_extra {
+            return Some(price_moved());
+        }
         let mut asked = self.asked.clone();
         asked.card = request.card;
         (asked != *request || self.asked_unpriced != unpriced).then(price_moved)
@@ -440,6 +451,18 @@ fn may_pay_by_use(method: Option<&str>) -> bool {
     method.is_none_or(|method| {
         method == "unknown" || striatum_core::billing::is_api_metered_auth_method(method)
     })
+}
+
+/// Whether work on a login of this kind is paid by a plan, as far as routing
+/// knows. A login of unknown kind can be a key, so no paid extra is claimed for it.
+fn is_plan_login(method: &str) -> bool {
+    !method.is_empty() && !may_pay_by_use(Some(method))
+}
+
+/// Whether work that draws credit is paid on top of a plan. A key's bought API
+/// balance is its ordinary way to pay, not an extra.
+pub(crate) fn is_paid_extra(uses_paid_credits: bool, method: &str) -> bool {
+    uses_paid_credits && is_plan_login(method)
 }
 
 fn refusal(detail: &SpendLimitReached) -> Refusal {
@@ -617,6 +640,25 @@ pub(crate) fn stored_hold(reply_json: &str) -> Option<BudgetHold> {
 /// placed the hold itself. The answers on the wire don't carry it.
 pub(crate) const PLACED_HOLD: &str = "budget_hold_placed";
 
+/// `true` in the stored and the sent answer of a choice that is paid on top of a
+/// plan, and absent otherwise.
+pub(crate) const PAID_CREDITS: &str = "paid_credits";
+
+/// Whether the Spending Tracker was asked about a run's paid extra, by the stored
+/// answer of the run's current choice. `own` is the answer that the run was
+/// admitted with: a renewal repeats that very question. A later choice asked
+/// under the same run only if it names the hold it got. Without one the tracker
+/// may have been silent, and the hold under the run's id says nothing about the
+/// extra.
+pub(crate) fn covers_paid_extra(reply_json: &str, own: bool) -> bool {
+    // Hardly any answer has the mark, and parsing them all would cost more.
+    if !reply_json.contains(PAID_CREDITS) {
+        return false;
+    }
+    serde_json::from_str::<Value>(reply_json)
+        .is_ok_and(|reply| reply[PAID_CREDITS] == true && (own || hold_in(reply).is_some()))
+}
+
 /// The hold that an admission placed itself, from its stored answer. `None` for
 /// a renewal or reassignment that shares the hold of its run: its end must not
 /// release money that the run may still need.
@@ -653,15 +695,11 @@ fn hold_in(mut reply: Value) -> Option<BudgetHold> {
 
 impl Pass {
     pub(crate) fn note_paid_credits(&self, uses_paid_credits: bool) {
-        let paid_credits = match &self.phase {
-            Phase::Propose { paid_credits, .. } => paid_credits,
-            Phase::Commit {
-                extension_check: Some(check),
-                ..
-            } => &check.paid_credits,
-            _ => return,
-        };
-        paid_credits.store(uses_paid_credits, Ordering::Relaxed);
+        if let Phase::Propose { paid_credits, .. } | Phase::Commit { paid_credits, .. } =
+            &self.phase
+        {
+            paid_credits.store(uses_paid_credits, Ordering::Relaxed);
+        }
     }
 
     /// The Spending Tracker refused to pay credit for this request.
@@ -889,6 +927,7 @@ impl Pass {
                         .and_then(|probe| probe.found.lock().unwrap().take()),
                     on_credit: !metered,
                     uses_paid_credits,
+                    paid_extra: is_paid_extra(uses_paid_credits, method.unwrap_or_default()),
                     credit_step: credit_at_ms.map(|at_ms| estimate::CreditStep {
                         at_ms,
                         rates: credit_rates,
@@ -899,11 +938,13 @@ impl Pass {
             Phase::Commit {
                 proposal,
                 run,
+                paid_credits,
                 changed,
                 extension_check,
                 ..
             } => {
                 let live = run.lock().unwrap().clone();
+                let uses_paid_credits = paid_credits.load(Ordering::Relaxed);
                 let old_tier = proposal.chosen_tier.as_deref();
                 let tier_changed = if extension_check.is_some() {
                     normalized_tier(chosen_tier) != normalized_tier(old_tier)
@@ -921,8 +962,13 @@ impl Pass {
                     // The hold is the run's. Once it has ended, somebody else
                     // gives that hold back, and this work would spend without one.
                     Some(run_moved())
+                } else if is_paid_extra(uses_paid_credits, method.unwrap_or_default())
+                    != proposal.paid_extra
+                {
+                    // The plan reached its limit, or was reset, while the
+                    // question was out. The answer is about the other case.
+                    Some(price_moved())
                 } else if let Some(check) = extension_check {
-                    let uses_paid_credits = check.paid_credits.load(Ordering::Relaxed);
                     if uses_paid_credits != proposal.uses_paid_credits
                         || !pays_for_use(uses_paid_credits)
                     {
@@ -1320,7 +1366,7 @@ impl Budget {
             surface,
             original,
             selection,
-            reassign,
+            under_pin,
             caller,
             card,
             settings,
@@ -1385,7 +1431,7 @@ impl Budget {
                     .and_then(|prior| prior.proposal.credit_step)
                     .map_or(now, |step| step.at_ms),
                 run: Arc::default(),
-                inheritance: (continuation || reassign && strict_card.is_none()).then(|| {
+                inheritance: (continuation || under_pin && strict_card.is_none()).then(|| {
                     InheritanceProbe {
                         original: original.clone(),
                         state: self.0.clone(),
@@ -1421,6 +1467,8 @@ impl Budget {
                 proposal.credential_id = prior.credential_id;
                 proposal.account_id = prior.account_id;
                 proposal.chosen_tier = prior.chosen_tier;
+                proposal.uses_paid_credits = prior.uses_paid_credits;
+                proposal.paid_extra = prior.paid_extra;
             }
         }
         let run_key = proposal
@@ -1518,7 +1566,7 @@ impl Budget {
             Some(prior) => prior.recovery,
             None => moving.is_some() && extended.is_none() && allowed.is_none(),
         };
-        // A renewal on the login of its run only gets the run's hold back. It
+        // A renewal that changes nothing only gets the run's hold back. It
         // names the price of the current step, not the terms of the first
         // question, so comparing them would stop a healthy run.
         let renews = moving.is_none() && proposal.run.is_some();
@@ -2125,9 +2173,9 @@ impl Budget {
                 extension_check: extension_replay.map(|prior| ExtensionCheck {
                     now,
                     nanos: prior.estimate.nanos,
-                    paid_credits: Arc::default(),
                 }),
                 run: live_run.clone(),
+                paid_credits: Arc::default(),
                 changed: changed.clone(),
             },
         });
@@ -2136,9 +2184,12 @@ impl Budget {
             let live = live_run.lock().unwrap().take();
             let run_changed = changed.is_some()
                 && live.map(|run| run.admission_id) != run_key.map(|(_, run)| run);
-            if run_changed || (moving.is_some() && changed.is_some()) {
-                // A card for the other run's question, or for another login,
-                // answers no later one.
+            let price_changed = changed
+                .as_ref()
+                .is_some_and(|changed: &Refusal| changed.message == price_moved().message);
+            if run_changed || price_changed || (moving.is_some() && changed.is_some()) {
+                // A card for the other run's question, for another login or for
+                // another price answers no later one.
                 let mut state = self.0.lock().unwrap();
                 if continuation {
                     state.continuation_pending.remove(&original);

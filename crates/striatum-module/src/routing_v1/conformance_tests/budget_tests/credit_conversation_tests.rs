@@ -4,6 +4,8 @@
 
 use super::*;
 
+mod paid_extra_tests;
+
 const CREDIT_ACCOUNT: &str = "account-1";
 const FREE_ACCOUNT: &str = "account-2";
 
@@ -18,6 +20,11 @@ fn readings(other: f64) {
 
 /// The same from an earlier time, or marked as a value from before a failure.
 fn readings_from(other: f64, age_ms: i64, stale: bool) {
+    readings_of(100.0, other, age_ms, stale);
+}
+
+/// The first account has credit and has used `first` of its plan.
+fn readings_of(first: f64, other: f64, age_ms: i64, stale: bool) {
     let now = crate::account_selection::now_ms();
     let stamp = |ms: i64| crate::account_selection::rfc3339(now + ms);
     let reading = |account: &str, used: f64| {
@@ -30,7 +37,7 @@ fn readings_from(other: f64, age_ms: i64, stale: bool) {
         }
         reading
     };
-    let mut paid = reading(CREDIT_ACCOUNT, 100.0);
+    let mut paid = reading(CREDIT_ACCOUNT, first);
     paid["spend"] = json!([{"id":"credits","spendable":true,
         "remaining":{"minor":5_000,"exponent":2,"unit":"USD"}}]);
     let mut rows = vec![paid, reading(FREE_ACCOUNT, other)];

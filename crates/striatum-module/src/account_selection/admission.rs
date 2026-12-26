@@ -2950,6 +2950,9 @@ pub(super) fn serve_with_details(
                         }
                         _ => None,
                     };
+                    let same_login = pin.credential_id == admission.credential_id
+                        && pin.account_id == admission.account_id;
+                    let paid_extra = is_paid_extra(admission, ctx);
                     let served = asked.or_else(|| {
                         tx.live_run_on_pin(principal, &hash, provider, &pin.account_id)
                             // A run that never reported its start isn't counted
@@ -2960,15 +2963,12 @@ pub(super) fn serve_with_details(
                                     principal,
                                     key.clone(),
                                 ),
+                                stays: same_login
+                                    && (!paid_extra || tx.was_asked_about_paid_extra(pin, &key)),
                                 key,
-                                stays: pin.credential_id == admission.credential_id
-                                    && pin.account_id == admission.account_id,
                             })
                     });
-                    if let Some(run) = served
-                        .as_ref()
-                        .filter(|run| !run.stays && params.mode == RequestMode::Reassign)
-                    {
+                    if let Some(run) = served.as_ref().filter(|run| !run.stays) {
                         budget.note_inherited_hold(
                             tx,
                             principal,
@@ -3265,6 +3265,15 @@ fn pin_conflict(current: Option<&AccountAffinityRow>, expected: &PinRef) -> OpRe
     )
 }
 
+/// Whether the plan of the admitted login charges extra for this work.
+fn is_paid_extra(admission: &striatum_core::accounts::Admission, ctx: &CommandContext) -> bool {
+    let method = ctx
+        .classes
+        .as_ref()
+        .map_or("oauth", |classes| classes.method(&admission.credential_id));
+    crate::routing_v1::budget::is_paid_extra(admission.uses_paid_credits, method)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn commit_admission(
     tx: &mut crate::account_state::AccountCommand<'_>,
@@ -3415,6 +3424,11 @@ fn commit_admission(
         let method = reply["account"]["method"].as_str().unwrap_or("oauth");
         reply["limits"] =
             json!(limits.resolve(ctx.classes.as_ref(), provider, &params.model, method));
+    }
+    // Kept with this choice, so that every repeat of the request, and every
+    // replay after a move, says what was known when the choice was made.
+    if is_paid_extra(admission, ctx) {
+        reply[crate::routing_v1::budget::PAID_CREDITS] = json!(true);
     }
     if let Some(hold) = params.budget.as_ref().and_then(|pass| pass.hold()) {
         reply["budget_hold"] = json!(hold);

@@ -1887,6 +1887,35 @@ impl AdmissionState {
             .map(String::as_str)
     }
 
+    /// The choice that `run` goes on with while its conversation is on `pin`, and
+    /// whether that is the one it was admitted with. A renewal or reassignment on
+    /// this pin replaces it, unless its time ran out unused, and so does the last
+    /// offer that the run used.
+    pub(crate) fn current_choice(
+        &self,
+        pin: &AccountAffinityRow,
+        run: &str,
+        now: i64,
+    ) -> Option<(&compact_rows::Admission, bool)> {
+        let open = |id: &str| Some(&self.open_admission(&pin.principal, id)?.row);
+        let renewed = self
+            .latest
+            .get(&conversation_of(pin))
+            .filter(|latest| {
+                latest.pin_id == pin.pin_id && latest.pin_generation == pin.pin_generation
+            })
+            .and_then(|latest| open(&latest.admission_id))
+            .filter(|row| {
+                matches!(row.request_mode.as_str(), "renew" | "reassign")
+                    && (row.state == "started"
+                        || row.state == "reserved" && row.admission_valid_until > now)
+            });
+        renewed
+            .or_else(|| open(&self.latest_used_reservation(&pin.principal, run)?))
+            .map(|row| (row, row.admission_id == run))
+            .or_else(|| Some((open(run)?, true)))
+    }
+
     pub(crate) fn open_admission(
         &self,
         principal: &str,

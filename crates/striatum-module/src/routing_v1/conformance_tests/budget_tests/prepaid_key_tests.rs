@@ -299,6 +299,29 @@ async fn a_plans_key_never_spends_bought_credit_unasked() {
     assert!(owner.calls.lock().unwrap().is_empty());
 }
 
+/// The balance is how a key pays, not an extra on top of a plan. So its answer
+/// has no such mark, also where a plan pays for the key's other work.
+#[tokio::test]
+async fn a_keys_bought_credit_is_not_marked_as_an_extra() {
+    let _clock = crate::InjectedClock::set(NOW);
+    for customer in [&METERED_KEY, &PLAN_KEY] {
+        let harness = computer(
+            customer,
+            Value::Null,
+            json!([pool("granted", 0), pool("purchased", 1_300)]),
+        );
+        let owner = Provider::register(&harness, running_owner(), vec![Some(allow())]).await;
+        let (ty, admitted) = admit(&harness, "prepaid-unmarked", None).await;
+        assert_eq!(ty, FrameType::Response, "{admitted}");
+        assert_eq!(admitted["result"]["budget_hold"]["hold_id"], HOLD);
+        assert!(
+            admitted["result"].get("paid_credits").is_none(),
+            "{admitted}"
+        );
+        assert_eq!(owner.calls.lock().unwrap().len(), 1);
+    }
+}
+
 /// A plan's window beside a bought balance pays first, but only while it has
 /// room. Without a look at that, the bought balance pays unasked.
 #[tokio::test]

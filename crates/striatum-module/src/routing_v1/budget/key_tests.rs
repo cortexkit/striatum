@@ -1,5 +1,8 @@
 use super::moves::{extension_id, Move};
-use super::{AdmissionError, Estimate, ExtensionCheck, Pass, Phase, PriceInputs};
+use super::{
+    estimate, AdmissionError, Estimate, ExtensionCheck, Pass, Phase, PriceInputs, Proposal,
+    Standing,
+};
 use cortexkit_role_budget::{Kind, VerdictRequest};
 use serde_json::json;
 use std::sync::Arc;
@@ -196,9 +199,9 @@ fn a_paid_extra_price_recheck_uses_the_proposals_call_time() {
             extension_check: Some(ExtensionCheck {
                 now: 100,
                 nanos: estimate.nanos,
-                paid_credits: Arc::default(),
             }),
             run: Arc::default(),
+            paid_credits: Arc::default(),
             changed: Arc::default(),
         },
     };
@@ -258,6 +261,7 @@ fn a_changed_chosen_tier_cannot_commit_the_original_verdict() {
             },
             extension_check: None,
             run: Arc::default(),
+            paid_credits: Arc::default(),
             changed: Arc::default(),
         },
     };
@@ -275,6 +279,116 @@ fn a_changed_chosen_tier_cannot_commit_the_original_verdict() {
     result["service_tier_chosen"] = json!("ultrafast");
     assert!(matches!(check(&result), Err(AdmissionError::Budget)));
     assert!(commit.rolled_back());
+}
+
+fn paid_by(method: &str) -> serde_json::Value {
+    json!({
+        "account":{"account_id":"fixture-account","credential_id":"fixture-credential","method":method},
+        "reason":{"decision_id":"fixture-decision"}
+    })
+}
+
+fn check_unpriced(pass: &Pass, method: &str) -> Result<(), AdmissionError> {
+    let prices = |_| PriceInputs {
+        input_tokens: 42,
+        ..Default::default()
+    };
+    pass.check(
+        &paid_by(method),
+        "same-input",
+        None,
+        None,
+        |_| false,
+        prices,
+    )
+}
+
+/// What is asked about work that draws credit on a login of this kind.
+fn credit_proposal(method: &str) -> Proposal {
+    let output = Arc::default();
+    let propose = Pass {
+        decision_id: "fixture-decision".into(),
+        phase: Phase::Propose {
+            output: Arc::clone(&output),
+            admission_body: Arc::default(),
+            standing: None,
+            paid_credits: Arc::default(),
+            credit_at_ms: 0,
+            run: Arc::default(),
+            inheritance: None,
+            plans_only: false,
+            probe: false,
+            needs_live_terms: false,
+        },
+    };
+    propose.note_paid_credits(true);
+    let asks = check_unpriced(&propose, method);
+    assert!(matches!(asks, Err(AdmissionError::Budget)));
+    let proposal = output.lock().unwrap().take();
+    proposal.unwrap()
+}
+
+const UNPRICED: Estimate = Estimate {
+    rule: "fixture",
+    nanos: None,
+};
+
+/// A login whose kind was unknown can turn out to be a plan's that charges
+/// extra. The Spending Tracker allowed the first case only, also when it placed
+/// no hold.
+#[test]
+fn an_answer_doesnt_cover_a_plans_extra_that_nobody_asked_about() {
+    for (asked, now, admits) in [
+        ("unknown", "unknown", true),
+        ("unknown", "oauth", false),
+        ("oauth", "oauth", true),
+        ("oauth", "unknown", false),
+        ("apikey", "apikey", true),
+    ] {
+        let commit = Pass {
+            decision_id: "fixture-decision".into(),
+            phase: Phase::Commit {
+                proposal: credit_proposal(asked),
+                hold: None,
+                places_hold: false,
+                estimate: UNPRICED,
+                extension_check: None,
+                run: Arc::default(),
+                paid_credits: Arc::default(),
+                changed: Arc::default(),
+            },
+        };
+        commit.note_paid_credits(true);
+        let admitted = check_unpriced(&commit, now).is_ok();
+        assert_eq!(admitted, admits, "{asked} to {now}");
+        assert_eq!(commit.rolled_back(), !admits, "{asked} to {now}");
+    }
+}
+
+/// The same for an open card. The questions are alike in everything that the
+/// contract compares.
+#[test]
+fn an_open_card_doesnt_cover_a_plans_extra_that_it_didnt_name() {
+    for (asked, now, covered) in [
+        ("unknown", "unknown", true),
+        ("unknown", "oauth", false),
+        ("oauth", "oauth", true),
+    ] {
+        let mut request = VerdictRequest::new("run", Kind::Model, estimate::UNPRICED_MINIMUM_NANOS)
+            .with_strict_placement();
+        request.credential_id = Some("fixture-credential".into());
+        let card = Standing {
+            proposal: credit_proposal(asked),
+            request,
+            owner: "fixture-owner".into(),
+            unpriced: true,
+            estimate: UNPRICED,
+            recovery: false,
+        };
+        let live = credit_proposal(now);
+        let answer = live.is_covered_by(&card, None, None, 0);
+        assert_eq!(answer, Ok(covered), "{asked} to {now}");
+    }
 }
 
 #[test]

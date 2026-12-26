@@ -708,6 +708,17 @@ impl AccountCommand<'_> {
         )
     }
 
+    /// Whether `run`, which is live on `pin`, already goes on with a paid extra
+    /// that the Spending Tracker was asked about. Without a state nobody knows,
+    /// and then the extra counts as a new charge.
+    pub(crate) fn was_asked_about_paid_extra(&self, pin: &AccountAffinityRow, run: &str) -> bool {
+        self.admission_state()
+            .and_then(|state| state.current_choice(pin, run, self.now_ms))
+            .is_some_and(|(choice, own)| {
+                crate::routing_v1::budget::covers_paid_extra(&choice.reply_json, own)
+            })
+    }
+
     /// Whether another open admission of the same conversation was granted on
     /// this spending hold. Only asked when an admission with a hold ends unused,
     /// because it looks through the open admissions.

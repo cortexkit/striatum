@@ -460,7 +460,7 @@ async fn account_for_under(
                         surface,
                         original,
                         selection: selection_id,
-                        reassign: params["mode"] == "reassign",
+                        under_pin: matches!(params["mode"].as_str(), Some("renew" | "reassign")),
                         caller,
                         card: requested_card(params)
                             .or_else(|| purchased_credit_card(deps, selection)),
@@ -1433,6 +1433,9 @@ fn account_for_answer(
     if let Some(hold) = result.get("budget_hold") {
         answer = answer
             .with_budget_hold(serde_json::from_value(hold.clone()).map_err(internal_unavailable)?);
+    }
+    if result[super::budget::PAID_CREDITS] == true {
+        answer = answer.with_paid_credits();
     }
     if let Some(limits) = limits {
         answer = answer.with_limits(limits);
