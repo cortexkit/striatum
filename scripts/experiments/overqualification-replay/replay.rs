@@ -296,8 +296,11 @@ fn main() {
         if std::env::var_os("OVERQ_TODAY_FENCE").is_none() {
             operator.extend(strs(&d["listed_operator_excluded"]));
         }
-        let mut caller = strs(&d["walls"]);
-        caller.extend(strs(&d["caller_excluded"]));
+        // The recorded walls and caller exclusions are route keys, which can name
+        // one variant. A request's own list takes only whole models, so they join
+        // the fence.
+        operator.extend(strs(&d["walls"]));
+        operator.extend(strs(&d["caller_excluded"]));
 
         // Runtime: recorded pressure per capacity, abundance from the nearest
         // recorded winner of the same provider window.
@@ -342,7 +345,7 @@ fn main() {
                 available_models: available.clone(),
                 facts: facts.clone(),
                 runtime_snapshot: Some(snap),
-                exclude_route_keys: caller.clone(),
+                exclude_route_keys: Vec::new(),
                 operator_exclude_keys: operator.clone(),
                 required_capabilities: None,
                 is_subscription_route: Some(Box::new(move |r: &ModelRoute| {
@@ -379,7 +382,7 @@ fn main() {
             Some(&snapshot),
             ExclusionPolicy {
                 operator: &operator,
-                caller: &caller,
+                caller: &[],
             },
             None,
             &available,

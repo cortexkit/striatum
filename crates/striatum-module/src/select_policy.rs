@@ -4,7 +4,7 @@ use serde::Deserialize;
 use std::collections::HashMap;
 use striatum_core::model_facts::ModelRequirements;
 use striatum_core::model_router::{SelectModelRouteInput, SelectedModelRoute};
-use striatum_core::RoutingConfig;
+use striatum_core::{RequestEntry, RoutingConfig};
 
 use striatum_core::model_facts::{fact_route_key, fact_route_keys, ModelFact};
 
@@ -17,7 +17,7 @@ pub(crate) struct SelectionPass<'a> {
     pub requirements: ModelRequirements,
     pub required_capabilities: Option<striatum_core::model_router::RequiredCapabilities>,
     pub facts: &'a [ModelFact],
-    pub exclude: &'a [String],
+    pub exclude: &'a [RequestEntry],
     pub operator_exclude: &'a [String],
     pub subscription_keys: &'a std::collections::HashSet<String>,
     /// Routes an API key serves whose vault cost setting makes it plan-covered.

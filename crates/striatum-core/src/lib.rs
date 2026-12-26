@@ -89,8 +89,8 @@ pub use panel::{
     SelectedPanel, SiblingCollapse,
 };
 pub use provider_model_spec::{
-    filter_excluded_keys, filter_excluded_keys_with_policy, parse_spec, parse_spec_list,
-    resolve_spec, ExclusionPolicy, ExclusionSource, ExclusionSpecs, ParsedSpec,
+    filter_excluded_keys, parse_spec, parse_spec_list, resolve_spec, ExclusionPolicy,
+    ExclusionSource, ExclusionSpecs, ParsedSpec, RequestEntry,
 };
 pub use quota::{
     merge_quota_overlay, merge_quota_overlay_with, ProviderUsage, DEFAULT_HARD_BLOCK_THRESHOLD,

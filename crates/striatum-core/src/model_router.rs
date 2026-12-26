@@ -24,7 +24,7 @@ use crate::model_facts::{
     ModelFact, ModelMetric, ModelRequirements, ModelRoute, ScoreProvenance,
     CLASSIFIER_SERVING_KINDS, CLASS_VECTOR_SAMPLE_FLOOR,
 };
-use crate::provider_model_spec::{ExclusionPolicy, ExclusionSource, ExclusionSpecs};
+use crate::provider_model_spec::{ExclusionPolicy, ExclusionSource, ExclusionSpecs, RequestEntry};
 use crate::route_scoring::{score_adequacy, AdequacyScore, MetricFit};
 use crate::routing_config::{
     demand_bar, demand_for_score, QualityScale, QualityScaleRecord, RoutingConfig,
@@ -186,7 +186,7 @@ pub struct SelectModelRouteInput<'a> {
     pub facts: Vec<ModelFact>,
     pub runtime_snapshot: Option<ModelRouteStateSnapshot>,
     /// Per-attempt exclusions supplied by the caller (a route that just failed).
-    pub exclude_route_keys: Vec<String>,
+    pub exclude_route_keys: Vec<RequestEntry>,
     /// The operator's standing exclude list, applied as the baseline under the
     /// caller's. Union only: see [`ExclusionPolicy`]. Automatic selection passes
     /// the operator's list here; a selection that names its model passes none.
@@ -1166,7 +1166,7 @@ pub(crate) fn admit_without_demand(
         // Exclusion is checked BEFORE availability so an operator-fenced route
         // reports the fence as its reason. The fence also filters the caller's
         // available-model set upstream, and "not_available" there would hide why.
-        if let Some(source) = exclusion_specs.source_for(&route.route_key) {
+        if let Some(source) = exclusion_specs.source_for(&route.route_key, &route.capacity_key) {
             rejected.push(RejectedRoute {
                 route_key: route.route_key,
                 reason: match source {
@@ -4318,7 +4318,7 @@ mod abundance_tests {
     #[derive(Default)]
     struct SelectOptions<'a> {
         requirements: Option<ModelRequirements>,
-        exclude_route_keys: Vec<String>,
+        exclude_route_keys: Vec<RequestEntry>,
         is_subscription_route: Option<Box<dyn Fn(&ModelRoute) -> bool + 'a>>,
         prefer_prompt_cache: bool,
         providers_without_prompt_cache: HashSet<String>,

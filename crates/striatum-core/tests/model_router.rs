@@ -304,13 +304,13 @@ fn provider_wide_exclusion_spec_rejects_every_model_on_the_provider() {
         req(20.0, 0.0),
         Extra::default(),
     );
-    in1.exclude_route_keys = vec!["kimi-for-coding".to_string()];
+    in1.exclude_route_keys = vec!["kimi-for-coding".into()];
     let r = select_model_route(in1).expect("cheap route survives");
     assert_eq!(r.model.model_id, "deepseek-v4-flash");
 
     // Negation re-admits a specific model: spec-list semantics end to end.
     let mut in2 = input(vec![quota, cheap], req(20.0, 0.0), Extra::default());
-    in2.exclude_route_keys = vec![
+    in2.operator_exclude_keys = vec![
         "kimi-for-coding".to_string(),
         "ollama-cloud".to_string(),
         "-kimi-for-coding/k3".to_string(),
@@ -2320,7 +2320,7 @@ fn all_routes_inadequate_reset_is_scoped_to_the_requests_own_rejections() {
             ..Extra::default()
         },
     );
-    request.exclude_route_keys = vec!["q/outsider".to_string()];
+    request.exclude_route_keys = vec!["q/outsider".into()];
     let err = select_model_route_with_config(request, &DEFAULT_ROUTING_CONFIG).unwrap_err();
     assert_eq!(err.reason, RouteFailureReason::AllRoutesInadequate);
     assert_eq!(

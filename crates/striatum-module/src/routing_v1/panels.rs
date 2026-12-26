@@ -1233,8 +1233,6 @@ async fn candidates(
             })
             .map(|f| fact_route_key(f)),
     );
-    let mut exclude = request.exclude.clone().unwrap_or_default();
-    exclude.extend_from_slice(extra_exclude);
     let available: Vec<_> = facts.iter().map(|f| fact_route_key(f)).collect();
     let resolved = striatum_core::launch_policy::resolve_compiled_routing_policy(
         available.iter().cloned(),
@@ -1380,7 +1378,13 @@ async fn candidates(
             roster: Vec::new(),
             facts,
             runtime_snapshot: Some(snapshot),
-            exclude_route_keys: exclude,
+            exclude_route_keys: request
+                .exclude
+                .iter()
+                .flatten()
+                .chain(extra_exclude)
+                .map(|entry| entry.as_str().into())
+                .collect(),
             operator_exclude_keys: operator_exclude,
             required_capabilities: None,
             available_models: available.into_iter().collect(),

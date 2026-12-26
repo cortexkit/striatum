@@ -61,6 +61,6 @@ pub(crate) fn operator_exclusions(
     facts
         .iter()
         .map(|fact| fact_route_key(fact))
-        .filter(|key| specs.excludes(key))
+        .filter(|key| specs.operator_excludes(key))
         .collect()
 }
