@@ -186,6 +186,34 @@ pub(super) async fn report_run_repeat_returns_first_answer_and_usage_but_new_run
 }
 
 #[tokio::test]
+async fn report_usage_survives_without_the_selection_ledger() {
+    let (harness, route) = configured().await;
+    let id = decision(&route, "missing-ledger").await;
+    let conn = rusqlite::Connection::open(harness.store_path()).unwrap();
+    assert_eq!(
+        conn.execute("DELETE FROM model_route_decisions WHERE id=?1", [&id])
+            .unwrap(),
+        1
+    );
+
+    let first = json!({"decision_id":id,"outcome":"completed","usage":{"run_id":"first","output_tokens":20}});
+    let second = json!({"decision_id":id,"outcome":"completed","usage":{"run_id":"second","output_tokens":30}});
+    let answer = result(route.call("route.report", &first).await);
+    result(route.call("route.report", &second).await);
+    assert_eq!(result(route.call("route.report", &first).await), answer);
+
+    let totals: (i64, i64, i64, i64) = conn
+        .query_row(
+            "SELECT count(*), coalesce(sum(output_tokens), 0), count(task_id), count(task_workload)
+             FROM model_route_usage WHERE substr(id,1,length(?1))=?1",
+            [format!("routing-v1-report:{id}:run:")],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .unwrap();
+    assert_eq!(totals, (2, 50, 0, 0));
+}
+
+#[tokio::test]
 async fn outcome_only_idempotency_is_separate_from_run_usage_in_both_orders() {
     for usage_first in [false, true] {
         let (_harness, route) = configured().await;

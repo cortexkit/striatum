@@ -917,13 +917,17 @@ fn insert_usage(
          duration_ms,observed_at,reasoning_tokens,cached_read_tokens,cache_write_tokens,workload_class,account_key,task_workload)
          SELECT ?1,task_id,?2,?3,?4,?5,?6,NULL,?7,?8,?9,?10,?11,?12,
            CASE WHEN task_id IS NOT NULL THEN COALESCE(consumer,selected_workload,target_agent) END
-         FROM model_route_decisions WHERE id=?13 ON CONFLICT(id) DO NOTHING",
+         FROM (SELECT 1) LEFT JOIN model_route_decisions AS decision ON decision.id=?13
+         WHERE true ON CONFLICT(id) DO NOTHING",
         params![obs.id, obs.route_key, obs.capacity_key, obs.provider_id,
             obs.input_tokens.and_then(stored_token_count), stored_output_tokens(obs.output_tokens),
             floored_i64(obs.observed_at), obs.reasoning_tokens.and_then(stored_token_count),
             obs.cached_read_tokens.and_then(stored_token_count), obs.cache_write_tokens.and_then(stored_token_count),
             stored_workload_class(obs.workload_class.as_deref()), obs.account_key, decision_id],
     )?;
+    if inserted == 0 {
+        return Ok(None);
+    }
     let price_status = if usage.tier_served.is_some() && usage.cost.is_none() {
         Some("served_unpriced")
     } else if usage.tier_served.is_some() {
@@ -944,7 +948,7 @@ fn insert_usage(
             usage.cost
         ],
     )?;
-    Ok((inserted == 1 && profile.iter().all(Option::is_some))
+    Ok(profile.iter().all(Option::is_some)
         .then(|| class.map(str::to_owned))
         .flatten())
 }
