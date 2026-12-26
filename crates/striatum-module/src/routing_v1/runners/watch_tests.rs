@@ -761,6 +761,22 @@ async fn a_new_login_makes_the_runners_new_models_known_within_seconds() {
     assert_eq!(rig.state.lists.load(Ordering::SeqCst), passes);
 }
 
+/// The loop's timers stand still while the computer sleeps, and the wall clock runs
+/// on. The next timer would come after minutes, so only the selection can cause this
+/// read.
+#[tokio::test]
+async fn the_first_selection_after_a_sleep_has_the_runners_lists_read() {
+    let rig = Rig::with_supply("watch-slept", Default::default(), Some(runner_describe())).await;
+    rig.ready().await;
+    let before = rig.select().await;
+    assert_eq!(before.0, FrameType::Response, "{}", before.1);
+    let describes = rig.state.describes.load(Ordering::SeqCst);
+    let _awake = crate::InjectedClock::set(crate::now_ms() + 6 * 60_000);
+    let after = rig.select().await;
+    assert_eq!(after.0, FrameType::Response, "{}", after.1);
+    assert_eq!(rig.state.describes.load(Ordering::SeqCst), describes + 1);
+}
+
 #[tokio::test(start_paused = true)]
 async fn questions_about_new_logins_end_after_half_a_minute() {
     use super::{DescribeRetry, RetryCause};

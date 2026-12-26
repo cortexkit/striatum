@@ -161,6 +161,13 @@ async fn picker_missing_window_expires_and_restarts_after_a_new_list() {
         ids(&query_harness(&harness, RUNNER, Some(FIRST)).await),
         ["openai/a-head"]
     );
+    // The list runs out because the runner stopped answering.
+    DescribeCache::default().reply(
+        RUNNER,
+        None,
+        &mut harness.credentials().lock().unwrap(),
+        (arrived + MINUTE) as i64,
+    );
     for (elapsed, expected) in [
         (5 * MINUTE + 1, Some("list_pending")),
         (8 * MINUTE + 1, None),
@@ -170,6 +177,28 @@ async fn picker_missing_window_expires_and_restarts_after_a_new_list() {
             check_empty(&query_harness(&harness, RUNNER, selected).await, expected);
         }
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn picker_has_a_list_read_that_ran_out_while_the_computer_slept() {
+    let _clock = InjectedClock::set(NOW);
+    let harness = picker();
+    publish(&harness, json!({FIRST:first_model()}));
+    let _awake = InjectedClock::set(NOW + 60 * MINUTE);
+    let wake = harness
+        .credentials()
+        .lock()
+        .unwrap()
+        .runner_catalog_wake
+        .clone();
+    let (reply, ()) = tokio::join!(query_harness(&harness, RUNNER, Some(FIRST)), async {
+        // Tokio's paused clock runs on only once the picker has its answer.
+        let minute = std::time::Duration::from_secs(60);
+        if tokio::time::timeout(minute, wake.notified()).await.is_ok() {
+            publish(&harness, json!({FIRST:first_model()}));
+        }
+    });
+    assert_eq!(ids(&reply), ["openai/a-head"]);
 }
 
 #[tokio::test]
