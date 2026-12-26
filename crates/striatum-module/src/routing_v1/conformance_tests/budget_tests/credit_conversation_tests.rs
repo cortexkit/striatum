@@ -4,6 +4,7 @@
 
 use super::*;
 
+mod paid_extra_samples_tests;
 mod paid_extra_tests;
 
 const CREDIT_ACCOUNT: &str = "account-1";

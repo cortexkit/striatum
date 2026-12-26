@@ -226,7 +226,7 @@ pub(super) async fn bind_sample_reader(
     harness.bind_frame(bind, channel, 1).await
 }
 
-struct ClearProfileSnapshot;
+pub(super) struct ClearProfileSnapshot;
 
 impl Drop for ClearProfileSnapshot {
     fn drop(&mut self) {
@@ -234,7 +234,7 @@ impl Drop for ClearProfileSnapshot {
     }
 }
 
-fn install_deterministic_clocks() -> (
+pub(super) fn install_deterministic_clocks() -> (
     crate::InjectedClock,
     striatum_store::replay::Guard,
     ClearProfileSnapshot,
