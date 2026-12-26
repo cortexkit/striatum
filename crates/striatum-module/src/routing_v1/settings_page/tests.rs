@@ -19,6 +19,7 @@ const PAID: &str = "example-provider";
 const PLAN: &str = "example-subscription";
 
 mod account_states_tests;
+mod blocking_threads_tests;
 mod decision_task_tests;
 mod draft_effects_tests;
 mod live_page_tests;
