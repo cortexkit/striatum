@@ -929,7 +929,7 @@ async fn pinned_paid_pool_decision_requires_the_selected_provider_not_the_runner
         selected.1
     );
     assert_eq!(
-        selected.1["result"]["runner"]["model"]["provider"], "anthropic",
+        selected.1["result"]["runner"]["model"], selected.1["result"]["route"],
         "{}",
         selected.1
     );

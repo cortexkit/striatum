@@ -513,8 +513,7 @@ fn assert_pool_answer(reply: &(FrameType, Value), request: &Value) {
     assert_eq!(answered_route(reply), format!("{POOL}/{POOL_MODEL_SHORT}"));
     let answer: SelectAnswer = serde_json::from_value(reply.1["result"].clone()).unwrap();
     check_answer(&parse_select_request(request).unwrap(), &answer).unwrap();
-    assert_eq!(answer.runner.model.provider, POOL_VENDOR);
-    assert_eq!(answer.runner.model.model, POOL_MODEL_SHORT);
+    assert_eq!(answer.runner.model, answer.route);
     assert_eq!(
         reply.1["result"]["runner"]["auth"],
         json!({
@@ -591,7 +590,7 @@ async fn key_pool_public_cases_keep_route_auth_pin_and_admission_contracts() {
         assert_eq!(answered_route(&selected), pool_route, "{name}");
         let answer: SelectAnswer = serde_json::from_value(selected.1["result"].clone()).unwrap();
         check_answer(&parse_select_request(&request).unwrap(), &answer).unwrap();
-        assert_eq!(answer.runner.model.provider, POOL_VENDOR);
+        assert_eq!(answer.runner.model, answer.route);
         assert_eq!(answer.runner.model.model, POOL_MODEL_SHORT);
         let runner_owned = methods.is_some_and(|methods| methods.contains(&"apikey"));
         let credential = if fenced {
@@ -670,7 +669,7 @@ async fn key_pool_public_cases_keep_route_auth_pin_and_admission_contracts() {
             let answer: SelectAnswer =
                 serde_json::from_value(selected.1["result"].clone()).unwrap();
             check_answer(&parse_select_request(&request).unwrap(), &answer).unwrap();
-            assert_eq!(answer.runner.model.provider, POOL_VENDOR);
+            assert_eq!(answer.runner.model, answer.route);
             assert_eq!(answer.runner.model.model, "model");
             if provider == POOL {
                 assert_eq!(
@@ -1055,11 +1054,11 @@ async fn a_routed_apikey_runner_admits_renews_and_releases_the_pool_credential()
     );
     let answer: SelectAnswer = serde_json::from_value(selected.1["result"].clone()).unwrap();
     check_answer(&parse_select_request(&request).unwrap(), &answer).unwrap();
-    assert_eq!(answer.runner.model.provider, POOL_VENDOR);
+    assert_eq!(answer.runner.model, answer.route);
     assert_eq!(selected.1["result"]["runner"]["auth"], json!({"pool":POOL}));
 
-    // Under §§5.2 and 9.1, account_for names the decision's routing route;
-    // runner.model names only the vendor send and never owns its accounts.
+    // Under §§5.2 and 9.1, account_for names the decision's route. The vendor
+    // whose models the pool borrows owns none of its accounts.
     let mut admit = json!({
         "mode":"admit", "provider":answer.route.provider, "model":answer.route.model,
         "pool":answer.runner.auth.as_ref().unwrap().pool,
