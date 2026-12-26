@@ -56,6 +56,7 @@ pub(crate) struct RunnerServes {
 struct List {
     at_ms: i64,
     entries: Arc<[IndexedEntry]>,
+    absent_reason: Option<String>,
     in_last_answer: bool,
 }
 
@@ -188,6 +189,7 @@ impl RunnerServes {
             for list in self.lists.values_mut() {
                 list.in_last_answer = false;
             }
+            let mut absent = serves.absent.unwrap_or_default();
             let lists = serves
                 .harnesses
                 .into_iter()
@@ -195,11 +197,15 @@ impl RunnerServes {
                 .map(|(name, entries)| (Some(name), entries))
                 .chain(serves.entries.map(|entries| (None, entries)));
             for (harness, entries) in lists {
+                // Absence shares the list's deadline. A new complete list
+                // replaces the reason; an omitted list renews neither.
+                let absent_reason = harness.as_deref().and_then(|name| absent.remove(name));
                 self.lists.insert(
                     harness,
                     List {
                         at_ms: now,
                         entries: entries.into_iter().map(IndexedEntry::from).collect(),
+                        absent_reason,
                         in_last_answer: true,
                     },
                 );
@@ -254,6 +260,13 @@ impl RunnerServes {
             Some(_) => ListStatus::Expired,
             None => ListStatus::Missing,
         }
+    }
+
+    pub(super) fn absent_reason(&self, harness: &str, now: i64) -> Option<&str> {
+        self.lists
+            .iter()
+            .find(|(name, list)| name.as_deref() == Some(harness) && fresh(list, now))
+            .and_then(|(_, list)| list.absent_reason.as_deref())
     }
 
     pub(super) fn includes(

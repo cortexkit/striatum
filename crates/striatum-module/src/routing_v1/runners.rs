@@ -3,6 +3,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
+use cortexkit_role_llm_runner::serves::absent_reasons;
+use cortexkit_role_routing::head_choices::EmptyReason;
 use serde::Serialize;
 use striatum_core::RouteStateStore;
 use striatum_core::{make_route_key, provider_model_spec::CompiledSpecs, ModelFact};
@@ -40,6 +42,9 @@ pub(crate) use serves_cache::{ListAbsences, RunnerServes};
 
 pub(crate) enum PickerLists {
     Pending,
+    /// Every relevant program is explicitly absent. An unknown runner reason
+    /// still rules out diagnosing a login or settings problem.
+    ProgramAbsent(Option<EmptyReason>),
     /// At least one harness has a current list. `any_entry` says whether one of
     /// those lists names a provider at all.
     Ready {
@@ -116,6 +121,8 @@ impl EffectiveRunner {
         let absences = credentials.runner_list_absences.get(&self.policy.module);
         let serves = credentials.runner_serves.get(&self.policy.module);
         let (mut current, mut any_entry) = (false, false);
+        let mut all_absent = true;
+        let (mut not_installed, mut unknown_reason) = (false, false);
         for (harness, status) in &self.serves_status {
             let relevant = match selected {
                 Some(selected) => Some(selected) == harness.as_deref(),
@@ -129,14 +136,31 @@ impl EffectiveRunner {
             if matches!(status, ListStatus::Ready) {
                 current = true;
                 any_entry |= serves.is_some_and(|serves| serves.lists_any(harness.as_deref()));
+                let reason = harness.as_deref().and_then(|name| {
+                    serves.and_then(|serves| serves.absent_reason(name, now_ms as i64))
+                });
+                match reason {
+                    Some(absent_reasons::NOT_INSTALLED) => not_installed = true,
+                    Some(absent_reasons::SWITCHED_OFF) => {}
+                    Some(_) => unknown_reason = true,
+                    None => all_absent = false,
+                }
             } else if absences.is_some_and(|absences| absences.pending(harness, now_ms as i64)) {
                 return PickerLists::Pending;
+            } else {
+                all_absent = false;
             }
         }
-        if current {
-            PickerLists::Ready { any_entry }
-        } else {
+        if !current {
             PickerLists::Unknown
+        } else if all_absent {
+            PickerLists::ProgramAbsent((!unknown_reason).then_some(if not_installed {
+                EmptyReason::ProgramNotInstalled
+            } else {
+                EmptyReason::ProgramSwitchedOff
+            }))
+        } else {
+            PickerLists::Ready { any_entry }
         }
     }
 

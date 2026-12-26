@@ -265,7 +265,8 @@ pub(crate) fn choices_with_preview(
 
         let reason = match runner.picker_lists(credentials, harness, now_ms) {
             PickerLists::Pending => EmptyReason::ListPending,
-            PickerLists::Unknown => return Ok(reply),
+            PickerLists::ProgramAbsent(Some(reason)) => reason,
+            PickerLists::ProgramAbsent(None) | PickerLists::Unknown => return Ok(reply),
             PickerLists::Ready { any_entry } => {
                 // Check the same picker with only the admission rules removed.
                 // A credential alone does not establish that the runner places a model.
@@ -277,16 +278,16 @@ pub(crate) fn choices_with_preview(
                 {
                     // Either the vault's list is too old to judge its logins, or
                     // a login works and the models are what a chat can't use.
-                    // Another login would change nothing. An empty list beside a
-                    // working login can mean that the program isn't installed or
-                    // is switched off; the runner doesn't say which.
+                    // A bare empty list doesn't show that a program is absent.
                     return Ok(reply);
                 } else {
                     // Routing can't see whether a fitting login is among the keys
                     // that it may not list.
                     let withheld = credentials.withheld_chat_groups();
                     if !withheld.is_empty() {
-                        reply["empty"] = json!({"reason": "keys_withheld", "categories": withheld});
+                        reply["empty"] = json!({
+                            "reason": EmptyReason::KeysWithheld, "categories": withheld
+                        });
                         return Ok(reply);
                     }
                     EmptyReason::NoLoginFits
@@ -305,8 +306,8 @@ pub(crate) fn follow_empty_answer(reply: &serde_json::Value, credentials: &Crede
     let shown = reply["models"]
         .as_array()
         .is_none_or(|models| !models.is_empty());
-    // A list that is still missing is asked for already, and one that the settings
-    // leave empty stays empty.
+    // A list that is still missing is asked for already, and one that routing
+    // settings leave empty stays empty. An absent program may have come back.
     let settled = matches!(
         reply["empty"]["reason"].as_str(),
         Some("list_pending" | "switched_off")

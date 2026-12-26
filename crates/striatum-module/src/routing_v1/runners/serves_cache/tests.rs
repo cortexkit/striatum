@@ -56,6 +56,57 @@ fn a_provider_id_may_start_with_a_digit() {
 }
 
 #[test]
+fn runner_program_absence_keeps_its_own_list_deadline_after_omission() {
+    let names = ["alpha".into(), "beta".into()];
+    let mut serves = super::RunnerServes::default();
+    let all = json!({
+        "generation":"all",
+        "harnesses":{"alpha":[],"beta":[]},
+        "absent":{"alpha":"not_installed","beta":"switched_off"}
+    });
+    let partial = json!({
+        "generation":"partial",
+        "harnesses":{"beta":[]},
+        "absent":{"beta":"switched_off"}
+    });
+    serves.apply(&all, Some(&names), 0).unwrap();
+    for now in [1, LAST_GOOD_MS - 1] {
+        serves.apply(&partial, Some(&names), now).unwrap();
+        assert_eq!(serves.absent_reason("alpha", now), Some("not_installed"));
+    }
+    assert_eq!(serves.absent_reason("alpha", LAST_GOOD_MS), None);
+    assert_eq!(
+        serves.absent_reason("beta", LAST_GOOD_MS),
+        Some("switched_off")
+    );
+}
+
+#[test]
+fn runner_program_absence_beside_models_refuses_the_whole_answer() {
+    let names = ["alpha".into(), "beta".into()];
+    let mut serves = super::RunnerServes::default();
+    let good = json!({
+        "generation":"good",
+        "harnesses":{"alpha":[],"beta":[{"provider":"example","models":["model-a"]}]},
+        "absent":{"alpha":"not_installed"}
+    });
+    serves.apply(&good, Some(&names), 0).unwrap();
+    let mismatch = json!({
+        "generation":"invalid",
+        "harnesses":{"alpha":[{"provider":"example","models":["model-b"]}],"beta":[]},
+        "absent":{"alpha":"switched_off","beta":"switched_off"}
+    });
+    let error = serves.apply(&mismatch, Some(&names), 1).unwrap_err();
+    assert_eq!(error.code, "serves_invalid_absent");
+    assert_eq!(error.field, "serves.absent.alpha");
+    assert_eq!(serves.absent_reason("alpha", 1), Some("not_installed"));
+    assert_eq!(serves.absent_reason("beta", 1), None);
+    assert!(serves.includes(Some("beta"), "example", "model-a", 1));
+    assert_eq!(serves.absent_reason("alpha", LAST_GOOD_MS), None);
+    assert!(!serves.includes(Some("beta"), "example", "model-a", LAST_GOOD_MS));
+}
+
+#[test]
 fn imported_agent_runner_hello_and_describe_use_the_real_readers() {
     let one = include_bytes!(
         "../../../../fixtures/thalamus-routing-runner-serves-v1/opencode2-only.json"
