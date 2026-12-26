@@ -998,7 +998,7 @@ pub(crate) const DISPLAY_NAME: &str = "AI Model Routing";
 /// apps only. Model selection and the dictation and voice engine choice remain
 /// phone-only.
 /// Connected Devices owns this entry's shape; the daemon only checks its size.
-fn phone_declarations() -> subc_protocol::provider_declarations::ProviderDeclarations {
+fn phone_declaration() -> serde_json::Map<String, serde_json::Value> {
     // The title and description are what the person reads on the page that
     // switches off what a paired device may do.
     let operations = [
@@ -1026,7 +1026,28 @@ fn phone_declarations() -> subc_protocol::provider_declarations::ProviderDeclara
     let mut entry = serde_json::Map::new();
     entry.insert("version".to_owned(), json!(1));
     entry.insert("phone_operations".to_owned(), json!(operations));
-    std::collections::BTreeMap::from([("callosum".to_owned(), entry)])
+    entry
+}
+
+/// What the vault lets routing do on every computer: list the keys and logins
+/// that a model, a voice or an image can run on, never read one. Setup grants the
+/// same, but a person who removes such a grant leaves every chat without a model,
+/// and nothing would bring it back.
+fn vault_declaration() -> serde_json::Map<String, serde_json::Value> {
+    let grants =
+        broca_credentials::KEY_GROUPS.map(|group| json!({"category": group, "operation": "list"}));
+    let mut entry = serde_json::Map::new();
+    entry.insert("v".to_owned(), json!(1));
+    entry.insert("grants".to_owned(), json!(grants));
+    entry
+}
+
+/// Each entry is meant for the module that it names, which owns its shape.
+fn provider_declarations() -> subc_protocol::provider_declarations::ProviderDeclarations {
+    std::collections::BTreeMap::from([
+        ("callosum".to_owned(), phone_declaration()),
+        ("claustrum".to_owned(), vault_declaration()),
+    ])
 }
 
 /// The module's capability manifest: a ManagementSurface exposing routing operations.
@@ -1053,7 +1074,7 @@ pub(crate) fn manifest(module_id: &str) -> ModuleManifest {
         // below and offers a phone only what the daemon's configuration gate
         // approved, which is nothing on an install the gate hasn't stamped.
         .hosts_third_party_code(false)
-        .provider_declarations(Some(phone_declarations()))
+        .provider_declarations(Some(provider_declarations()))
         .provenance(declared_provenance())
         .bindings(Some(Bindings {
             storage: StorageBinding {

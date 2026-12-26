@@ -357,6 +357,9 @@ const MODEL_KEYS: &str = "llm-provider";
 pub(crate) const GATEWAY_KEYS: &str = "llm-gateway";
 pub(crate) const MEDIA_KEYS: &str = "media-provider";
 
+/// The groups of keys that routing lists, by the vault's name for them.
+pub(crate) const KEY_GROUPS: [&str; 3] = [MODEL_KEYS, GATEWAY_KEYS, MEDIA_KEYS];
+
 /// Whether the vault lets routing list the keys of a group.
 fn may_list(listing: &ScopedCredentialListing, group: &str) -> bool {
     listing.grant_tuples.iter().any(|grant| {
@@ -367,7 +370,7 @@ fn may_list(listing: &ScopedCredentialListing, group: &str) -> bool {
 /// The permissions that setup gives routing, as the vault's list names them.
 #[cfg(test)]
 pub(crate) fn every_permission() -> Vec<cortexkit_claustrum_client::ListedGrant> {
-    [MODEL_KEYS, GATEWAY_KEYS, MEDIA_KEYS]
+    KEY_GROUPS
         .into_iter()
         .map(|group| cortexkit_claustrum_client::ListedGrant {
             selector_kind: "category".into(),
@@ -1280,7 +1283,7 @@ impl CredentialData {
         self.withheld_groups.clear();
         if self.permissions_named && listing.undecodable_grants.is_empty() {
             self.withheld_groups.extend(
-                [MODEL_KEYS, GATEWAY_KEYS, MEDIA_KEYS]
+                KEY_GROUPS
                     .into_iter()
                     .filter(|group| !may_list(listing, group)),
             );

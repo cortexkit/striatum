@@ -352,6 +352,20 @@ fn manifest_publishes_the_display_name_and_project_name() {
     assert_eq!(printed["manifest"]["module_name"], "Striatum");
 }
 
+/// The vault skips an entry that it can't read, without telling anybody.
+#[test]
+fn manifest_declares_to_the_vault_what_setup_grants() {
+    let manifest = serde_json::to_value(manifest(DEFAULT_MODULE_ID)).unwrap();
+    assert_eq!(
+        manifest["provider_declarations"]["claustrum"],
+        serde_json::json!({"v": 1, "grants": [
+            {"category": "llm-provider", "operation": "list"},
+            {"category": "llm-gateway", "operation": "list"},
+            {"category": "media-provider", "operation": "list"},
+        ]})
+    );
+}
+
 #[test]
 fn manifest_declares_the_phone_operations_connected_devices_supplied() {
     // Connected Devices' file for routing: these declarations replace hand
@@ -396,7 +410,10 @@ fn manifest_declares_the_phone_operations_connected_devices_supplied() {
             );
         }
     }
-    assert_eq!(permissions, supplied["provider_declarations"]);
+    assert_eq!(
+        permissions["callosum"],
+        supplied["provider_declarations"]["callosum"]
+    );
     assert_eq!(
         manifest["hosts_third_party_code"],
         supplied["hosts_third_party_code"]
