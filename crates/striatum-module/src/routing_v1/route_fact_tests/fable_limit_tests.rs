@@ -434,3 +434,106 @@ async fn a_spent_fable_week_doesnt_hold_back_the_recheck_of_opus() {
     let _due = crate::InjectedClock::set((AT + 16 * 60_000) as u64);
     assert!(admitted_on_a(&runner, "recheck", OPUS).await);
 }
+
+/// Whether a refusal is written as a quota block asks the same windows as its
+/// end does. Otherwise a refusal that Opus' own windows contradict would be
+/// held as a spent quota until Fable's week ends.
+#[tokio::test]
+async fn only_the_windows_of_the_refused_model_contradict_its_refusal() {
+    let _clock = crate::InjectedClock::set(AT as u64);
+    let (harness, _runner) = setup().await;
+    let contradicted = |model: &str| {
+        let quota = crate::ACCOUNT_QUOTA.get().unwrap().lock().unwrap().clone();
+        let accounts = harness
+            .credentials()
+            .lock()
+            .unwrap()
+            .quota_account_ids(&quota);
+        let config = harness.operator_config();
+        crate::credential_fences::quota_refusal_contradicted(
+            &quota,
+            &accounts,
+            A_CREDENTIAL,
+            ("anthropic", model),
+            AT + 1,
+            &config.allocator_policy("anthropic"),
+            config.quota_model_pools_ref(),
+        )
+    };
+    publish_windows(AT, 10.0, 100.0, 45.0, false);
+    assert!(contradicted(OPUS));
+    assert!(!contradicted(FABLE));
+    publish_windows(AT + 1, 100.0, 45.0, 45.0, false);
+    assert!(!contradicted(OPUS));
+    assert!(!contradicted(FABLE));
+}
+
+/// A block of one size of request names a model, too.
+#[tokio::test]
+async fn a_spent_fable_week_doesnt_keep_a_size_of_opus_blocked() {
+    const TOKENS: u64 = 169_000;
+    let _clock = crate::InjectedClock::set(AT as u64);
+    let (harness, runner) = setup().await;
+    publish_windows(AT, 100.0, 100.0, 45.0, false);
+    for model in [OPUS, FABLE] {
+        harness
+            .store()
+            .record_account_size_refusal(&striatum_store::AccountSizeRefusal {
+                provider: "anthropic".into(),
+                credential_id: A_CREDENTIAL.into(),
+                model: model.into(),
+                size_class: striatum_core::accounts::input_size_class(TOKENS),
+                expires_at: AT + 5 * 3_600_000,
+                observed_at: AT + 1,
+            })
+            .unwrap();
+    }
+    let later = AT + 60_000;
+    let _later = crate::InjectedClock::set(later as u64);
+    publish_windows(later, 3.0, 100.0, 45.0, false);
+    let body = json!({"provider":"anthropic", "model":OPUS, "conversation_key":"large",
+        "admission_id":"large", "hold_wait_max_s":0, "initial_input_bytes":TOKENS * 4,
+        "candidates":{"view_digest":"a-only", "accounts":[
+            {"account_id":A, "credential_id":A_CREDENTIAL}]}});
+    let admitted = result(runner.call("route.account_for", &body).await);
+    assert_eq!(admitted["account"]["account_id"], A);
+    let standing = harness.store().account_size_refusals(later).unwrap();
+    assert_eq!(standing.len(), 1);
+    assert_eq!(standing[0].model, FABLE);
+}
+
+/// A person who asks for a new try means the whole login. If a limit is real,
+/// the next refusal writes its block again.
+#[tokio::test]
+async fn a_persons_clear_of_a_login_ends_the_limits_of_its_account() {
+    let _clock = crate::InjectedClock::set(AT as u64);
+    let (harness, runner) = opus_blocked_beside_spent_fable("clear-login", true).await;
+    assert!(!header_fences(&harness).is_empty());
+    let person = harness.bind(json!({"kind":"direct"}), None).await;
+    let cleared = result(
+        person
+            .call(
+                "route.clear_credential_fences",
+                &json!({"credentialId":A_CREDENTIAL}),
+            )
+            .await,
+    );
+    assert_eq!(cleared["listed"], true, "{cleared}");
+    assert_eq!(cleared["lifted"], json!([]), "{cleared}");
+    let blocks = cleared["cleared"].as_array().unwrap();
+    assert!(
+        blocks.iter().any(|block| block["kind"] == "account"
+            && block["model"].is_null()
+            && block["reason"] == "The account's usage limit was reached."),
+        "{cleared}"
+    );
+    assert!(
+        blocks
+            .iter()
+            .any(|block| block["kind"] == "account_route" && block["model"] == OPUS),
+        "{cleared}"
+    );
+    assert!(header_fences(&harness).is_empty());
+    let _soon = crate::InjectedClock::set((AT + 1_000) as u64);
+    assert!(admitted_on_a(&runner, "new-try", OPUS).await);
+}

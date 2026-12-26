@@ -3,6 +3,7 @@
 
 use super::*;
 use crate::storage_answers::StoreFailure;
+use striatum_core::blocks::QuotaWindows;
 
 mod bought_credit;
 mod credit_expiry;
@@ -792,11 +793,13 @@ impl ClassContext {
             })
             .max_by_key(|refusal| refusal.observed_at_ms);
         if let Some(refusal) = refusal {
-            return Some(if refusal.code == "billing_exhausted" {
-                UnusableReason::NoCredit
-            } else {
-                UnusableReason::Refused
-            });
+            return Some(
+                if crate::credential_fences::is_billing_code(&refusal.code) {
+                    UnusableReason::NoCredit
+                } else {
+                    UnusableReason::Refused
+                },
+            );
         }
         self.transient_route_fences
             .iter()
@@ -1427,12 +1430,14 @@ impl ClassContext {
             let recovered =
                 crate::credential_fences::credential_account_id(&account_ids, &fact.credential_id)
                     .is_some_and(|account| {
-                        crate::credential_fences::fresh_headroom_after_for_account(
+                        block_recovery::model_has_room(
                             &quota,
                             &account,
+                            (&fact.provider, &fact.model),
                             fact.observed_at,
                             now_ms,
                             &config.allocator_policy(&fact.provider),
+                            config.quota_model_pools_ref(),
                         )
                     });
             if recovered {
@@ -2464,13 +2469,13 @@ impl ClassContext {
         origin: &striatum_store::FenceRecheck,
         account: &str,
     ) -> bool {
-        // A quota route fence on a pooled reading is held back only by its
-        // own pools: a spent pool the model never draws on must not stop its
-        // recheck.
+        // A model's quota block on a pooled reading is held back only by the
+        // model's own pools: a spent pool that it never draws on must not stop
+        // its recheck.
         if let Some(model) = origin
             .model
             .as_deref()
-            .filter(|_| origin.kind == "account_route")
+            .filter(|_| origin.quota_windows() == QuotaWindows::Model)
         {
             let usage = crate::credential_fences::latest_reading_for_account(&self.quota, account)
                 .and_then(|reading| reading_usage(&reading.entry));
@@ -2493,13 +2498,14 @@ impl ClassContext {
                 i64::MIN,
                 self.now_ms,
                 &policy,
-            ) && crate::credential_fences::fresh_headroom_after_for_model(
+            ) && block_recovery::model_has_room(
                 &self.quota,
                 account,
-                model,
+                (&origin.provider, model),
                 i64::MIN,
                 self.now_ms,
                 &policy,
+                self.config.quota_model_pools_ref(),
             ) {
                 return false;
             }
@@ -2624,14 +2630,27 @@ impl ClassContext {
                     block_cleared(fence, reading.as_ref(), self.now_ms, &policy).is_some()
                 });
         }
+        // Refused logins and a login's blocked models are cleared in the store
+        // by a reading, which looks at every report of the login.
         matches!(origin.kind.as_str(), "provider" | "route" | "size")
-            && crate::credential_fences::fresh_headroom_after_for_account(
-                &self.quota,
-                account,
-                origin.evidence_at,
-                self.now_ms,
-                &policy,
-            )
+            && match (origin.quota_windows(), origin.model.as_deref()) {
+                (QuotaWindows::Model, Some(model)) => block_recovery::model_has_room(
+                    &self.quota,
+                    account,
+                    (&origin.provider, model),
+                    origin.evidence_at,
+                    self.now_ms,
+                    &policy,
+                    self.config.quota_model_pools_ref(),
+                ),
+                _ => crate::credential_fences::fresh_headroom_after_for_account(
+                    &self.quota,
+                    account,
+                    origin.evidence_at,
+                    self.now_ms,
+                    &policy,
+                ),
+            }
     }
 
     fn probe_fences(&self, provider: &str, model: &str, fences: Vec<Fence>) -> Vec<Fence> {

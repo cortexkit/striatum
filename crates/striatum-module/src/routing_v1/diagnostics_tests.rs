@@ -60,10 +60,108 @@ async fn diagnostics_findings_v1_vectors_match_serving_replies() {
             NOW as i64 - 10 * 60_000,
         )
         .unwrap();
-    let (ty, reply) = head.call(OP, &json!({})).await;
+    let (ty, mut reply) = head.call(OP, &json!({})).await;
     assert_eq!(ty, FrameType::Response, "{reply}");
     assert_eq!(reply["result"]["findings"].as_array().unwrap().len(), 1);
-    assert_vector("reply-routing-findings.json", &reply);
+    // Agent Coordination publishes this sample, and other modules pin its
+    // bytes, so routing can't change it alone. Its hint still names the
+    // operation that a person can't call. The hint is text for a reader and no
+    // part of the contract, so it's compared apart, with what routing says now.
+    let mut published: Value = serde_json::from_slice(include_bytes!(
+        "../../fixtures/contracts/diagnostics-findings-v1/reply-routing-findings.json"
+    ))
+    .unwrap();
+    published["result"]["findings"][0]["hint"].take();
+    assert_eq!(
+        reply["result"]["findings"][0]["hint"].take(),
+        "Top up the credential's paid balance. To have routing try the login again at once, run \
+         `ck striatum fences clear apikey:inception:test-credential`. Non-quota refusals permit \
+         one probe after at most 1h; quota holds recheck every 15m without a fresh reading."
+    );
+    assert_eq!(reply, published);
+}
+
+/// A model can be blocked on every login while no other list of the report
+/// names anything.
+#[tokio::test]
+async fn a_model_blocked_on_a_login_is_listed_until_the_login_is_cleared() {
+    let _clock = crate::InjectedClock::set(NOW);
+    let harness = Harness::new("diagnostics-login-blocks");
+    hosts(&[("prefrontal", true)]);
+    let now = NOW as i64;
+    let block = |model: &str, until_ms: i64| striatum_store::AccountRouteFence {
+        provider: "example-provider".into(),
+        credential_id: "oauth:example".into(),
+        model: model.into(),
+        until_ms,
+        decision_id: String::new(),
+        recorded_at: now - 60_000,
+    };
+    let later = now + 30 * 60_000;
+    let store = harness.store();
+    store
+        .record_account_route_fence(&block("limited", later))
+        .unwrap();
+    store
+        .record_billing_account_route_fence(&block("spent", later))
+        .unwrap();
+    store
+        .record_transient_account_route_fence(&block("failing", later))
+        .unwrap();
+    store
+        .record_transient_account_route_fence(&block("back-again", now - 1))
+        .unwrap();
+
+    let head = scoped(&harness, "bridge-relay", head_scope("prefrontal")).await;
+    let (ty, reply) = head.call(OP, &json!({})).await;
+    assert_eq!(ty, FrameType::Response, "{reply}");
+    let findings = reply["result"]["findings"].as_array().unwrap();
+    let listed: Vec<_> = findings
+        .iter()
+        .map(|finding| {
+            assert_eq!(finding["check"], "route_blocks", "{finding}");
+            assert_eq!(finding["first_seen_ms"], now - 60_000, "{finding}");
+            assert!(
+                finding["hint"]
+                    .as_str()
+                    .unwrap()
+                    .contains("`ck striatum fences clear oauth:example`"),
+                "{finding}"
+            );
+            (
+                finding["key"].as_str().unwrap(),
+                finding["samples"][0]["next_test_at_ms"].as_i64().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        listed,
+        [
+            (
+                "login_block:example-provider/oauth:example/failing/transient_route",
+                later
+            ),
+            (
+                "login_block:example-provider/oauth:example/limited/account_route",
+                now + 14 * 60_000
+            ),
+            (
+                "login_block:example-provider/oauth:example/spent/non_quota_route",
+                later
+            ),
+        ]
+    );
+
+    let person = harness.bind(json!({"kind": "direct"}), None).await;
+    let (ty, cleared) = person
+        .call(
+            "route.clear_credential_fences",
+            &json!({"credentialId": "oauth:example"}),
+        )
+        .await;
+    assert_eq!(ty, FrameType::Response, "{cleared}");
+    let (_, reply) = head.call(OP, &json!({})).await;
+    assert_eq!(reply["result"]["findings"], json!([]));
 }
 
 fn hosts(entries: &[(&str, bool)]) {

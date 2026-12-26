@@ -4,7 +4,7 @@
 use crate::storage_fault::carried;
 use crate::{err, AccountTx, SqliteRouteStateStore};
 use rusqlite::{params, Connection, OptionalExtension};
-use striatum_core::blocks::{Block, Cause, LifetimeClass, Origin, Scope};
+use striatum_core::blocks::{Block, Cause, Kind, LifetimeClass, Origin, QuotaWindows, Scope};
 use striatum_core::RouteStateResult;
 
 #[cfg(any(test, feature = "test-support"))]
@@ -78,6 +78,11 @@ impl FenceRecheck {
         }
     }
 
+    /// The quota windows whose readings end this block or hold back its test.
+    pub fn quota_windows(&self) -> QuotaWindows {
+        Kind::parse(&self.kind).map_or(QuotaWindows::Account, |kind| kind.meaning().windows)
+    }
+
     pub fn quota_group_due<'a>(
         origins: impl IntoIterator<Item = &'a Self>,
         now: i64,
@@ -138,7 +143,19 @@ impl FenceRecheck {
     pub(crate) fn keeps_billing_claim_time(&self) -> bool {
         !self.quota
             && (self.kind == "pool_billing"
-                || self.credential_refusal_code() == Some("billing_exhausted"))
+                || self
+                    .credential_refusal_code()
+                    .is_some_and(striatum_core::blocks::is_billing_code))
+    }
+
+    /// The provider's code for an API key that its key pool leaves out.
+    pub fn refused_key_code(&self) -> Option<String> {
+        if self.kind != "pool_billing" {
+            return None;
+        }
+        type Evidence = (serde_json::Value, Option<String>, serde_json::Value);
+        let (_, code, _) = serde_json::from_str::<Evidence>(&self.evidence).ok()?;
+        code
     }
 
     pub fn credential_refusal_code(&self) -> Option<&str> {
@@ -164,7 +181,8 @@ impl FenceRecheck {
 // Reopening the timed slot must not let the same Console reading grant another
 // probe. Keep the claim timestamp for billing walls even on an unused admission.
 const LAST_CLAIM_ON_RELEASE: &str = "CASE WHEN quota=0 AND
-    (kind='pool_billing' OR (kind='credential' AND code='billing_exhausted')) THEN last_claimed_at END";
+    (kind='pool_billing' OR (kind='credential'
+        AND code IN ('billing_exhausted','insufficient_quota','credit_insufficient'))) THEN last_claimed_at END";
 
 pub(crate) fn enabled(conn: &Connection) -> rusqlite::Result<bool> {
     conn.prepare_cached(
@@ -2255,6 +2273,15 @@ impl AccountTx<'_> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn every_code_of_an_empty_balance_keeps_its_claim_time() {
+        for code in striatum_core::blocks::BILLING_CODES {
+            assert!(
+                super::LAST_CLAIM_ON_RELEASE.contains(&format!("'{code}'")),
+                "{code}"
+            );
+        }
+    }
 
     /// Tick and every selection preview run this lookup. The authorization
     /// table holds a handful of rows while account_admission keeps months of

@@ -88,11 +88,8 @@ fn owner_rebinds_and_credential_updates_seek_held_partial_indexes() {
                 keyed_plan(conn, &sql, "block_held_owner");
             }
             for sql in [
-                keyed_updates::clear_credential_sql(),
                 keyed_updates::clear_matching_credential_sql(),
                 keyed_updates::adopt_credential_fingerprint_sql(),
-                keyed_updates::clear_credential_routes_sql(),
-                keyed_updates::drop_credential_route_clocks_sql(),
             ] {
                 keyed_plan(conn, &sql, "block_held_credential");
             }

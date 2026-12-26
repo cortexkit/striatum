@@ -67,7 +67,7 @@ impl World {
             )
         });
         self.adapter("credential/lift all providers", |store| {
-            writer::clear_credential_entitlement_fences_for_credential(store, &credential)
+            writer::clear_blocks_for_login(store, &credential, &[], now)
         });
         self.adapter("credential/reinsert for counted clear", |store| {
             writer::record_credential_entitlement_fence(store, &refusal, None, now)

@@ -17,8 +17,8 @@
 //! [`FENCE_PROBE_RECHECK_MS`] admits a single probe request on that credential:
 //! an atomic claim advances a separate retry clock so no second probe follows within the
 //! interval, a successful outcome ends the fence, and a billing or entitlement
-//! failure renews it for another interval. An operator lifts every fence on a
-//! named credential at once, for use right after topping it up.
+//! failure renews it for another interval. A person clears every block on a
+//! named login at once, for use right after topping it up.
 //!
 //! Billing refusals consistent with a subscription's quota become quota holds:
 //! fresh newer headroom lifts them, and without a fresh reading they permit one
@@ -33,6 +33,7 @@
 use std::collections::BTreeMap;
 use std::collections::HashSet;
 
+pub(crate) use striatum_core::blocks::is_billing_code;
 use striatum_core::route_state_store::{CredentialEntitlementFence, CredentialRefusal};
 use striatum_core::{
     RouteStateResult, REASON_CREDENTIAL_BILLING_EXHAUSTED, REASON_CREDENTIAL_UNENTITLED,
@@ -246,16 +247,28 @@ fn headroom_after(
 /// A typed quota refusal contradicted by current headroom is not a measured
 /// quota wall. Keep it as a non-quota refusal until a request proves recovery;
 /// otherwise every telemetry refresh would immediately reopen a billing wall.
+///
+/// Only the windows that the refused model draws on can contradict it: `route`
+/// is its provider and id.
 pub(crate) fn quota_refusal_contradicted(
     quota: &crate::account_quota::AccountQuotaState,
-    credentials: &crate::broca_credentials::BrocaCredentials,
+    accounts: &crate::broca_credentials::CredentialAccounts,
     credential: &str,
+    route: (&str, &str),
     now: i64,
     policy: &striatum_core::accounts::AllocatorPolicy,
+    model_pools: &[striatum_core::quota_extract::ModelPool],
 ) -> bool {
-    let accounts = credentials.quota_account_ids(quota);
-    credential_account_id(&accounts, credential).is_some_and(|account| {
-        fresh_headroom_after_for_account(quota, &account, i64::MIN, now, policy)
+    credential_account_id(accounts, credential).is_some_and(|account| {
+        crate::account_selection::block_recovery::model_has_room(
+            quota,
+            &account,
+            route,
+            i64::MIN,
+            now,
+            policy,
+            model_pools,
+        )
     })
 }
 
@@ -413,19 +426,6 @@ pub(crate) fn quota_hold_prefix(fence: &CredentialEntitlementFence) -> String {
         "credential-quota:{}:",
         serde_json::json!([fence.provider_id, fence.credential_id])
     )
-}
-
-pub(crate) fn clear_quota_holds(
-    store: &SqliteRouteStateStore,
-    fence: &CredentialEntitlementFence,
-    reason: &str,
-) -> RouteStateResult<()> {
-    let fence = fence.clone();
-    let reason = reason.to_owned();
-    let now = crate::account_selection::now_ms();
-    crate::account_writer::repair(store, move |tx| {
-        clear_quota_holds_in(tx, &fence, &reason, now)
-    })
 }
 
 fn clear_quota_holds_in(
@@ -798,31 +798,44 @@ pub(crate) fn probe_note(provider_id: &str, credential_id: &str) -> String {
     )
 }
 
-/// End every fence naming `credential_id`, as an operator does right after
-/// topping it up. Returns the entitlement fences that were lifted, ordered by provider.
+/// What a person's clear of a login ended.
+pub(crate) struct ClearedLogin {
+    pub blocks: Vec<striatum_store::ClearedBlock>,
+    /// Whether the vault lists the login. `None` before its first listing.
+    pub listed: Option<bool>,
+}
+
+/// End every block on a login, as a person does right after topping it up. A
+/// limit that is real comes back with the next refusal.
 pub(crate) fn lift_for_operator(
     store: &SqliteRouteStateStore,
+    credentials: &SharedBrocaCredentials,
+    quota: &crate::account_quota::AccountQuotaState,
     credential_id: &str,
-) -> RouteStateResult<Vec<CredentialEntitlementFence>> {
-    let route_fences =
-        crate::account_writer::clear_all_account_route_fences_for_credential(store, credential_id)?;
-    if route_fences > 0 {
-        eprintln!(
-            "[striatum] account route fences lifted credential={credential_id} count={route_fences}: operator lift after top-up"
-        );
-    }
-    let lifted = crate::account_writer::clear_credential_entitlement_fences_for_credential(
+) -> RouteStateResult<ClearedLogin> {
+    let (listed, accounts) = credentials.lock().map_or((None, Vec::new()), |guard| {
+        let listed = match guard.refusal_fingerprint(credential_id) {
+            ListingLookup::Listed(_) => Some(true),
+            ListingLookup::Absent => Some(false),
+            ListingLookup::Unknown => None,
+        };
+        (listed, guard.login_accounts(credential_id, quota))
+    });
+    let blocks = crate::account_writer::clear_blocks_for_login(
         store,
         credential_id,
+        &accounts,
+        crate::account_selection::now_ms(),
     )?;
-    for fence in &lifted {
-        clear_quota_holds(store, fence, "operator_lift")?;
+    for block in &blocks {
         eprintln!(
-            "[striatum] credential entitlement fence lifted provider={} credential={}: operator lift after top-up",
-            fence.provider_id, fence.credential_id
+            "[striatum] block cleared by a person credential={credential_id} kind={} provider={} model={}",
+            block.kind.name(),
+            block.provider,
+            block.model.as_deref().unwrap_or("-"),
         );
     }
-    Ok(lifted)
+    Ok(ClearedLogin { blocks, listed })
 }
 
 /// The fenced credentials that make `provider_id`'s route unselectable: every
@@ -913,16 +926,6 @@ pub(crate) fn rejection_reason(
     } else {
         REASON_CREDENTIAL_UNENTITLED
     }
-}
-
-/// Broca's provider codes for a credential out of paid balance: `billing_exhausted`,
-/// `insufficient_quota` from older Broca releases, and `credit_insufficient` (a
-/// balance too small for the request, OpenRouter's 402).
-pub(crate) fn is_billing_code(code: &str) -> bool {
-    matches!(
-        code,
-        "billing_exhausted" | "insufficient_quota" | "credit_insufficient"
-    )
 }
 
 #[cfg(test)]

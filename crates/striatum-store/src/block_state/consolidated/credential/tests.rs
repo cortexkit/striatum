@@ -96,9 +96,78 @@ fn credential_writers_preserve_priority_fingerprint_claim_and_class_after_reload
     assert_eq!(rig.published(), rig.fresh());
     let removed = rig
         .store
-        .clear_credential_entitlement_fences_for_credential("credential")
+        .clear_blocks_for_login("credential", &[], now)
         .unwrap();
-    assert_eq!(removed, vec![fence]);
+    assert_eq!(
+        removed,
+        vec![crate::ClearedBlock {
+            kind: striatum_core::blocks::Kind::Credential,
+            provider: fence.provider_id,
+            model: None,
+            code: Some(fence.code),
+        }]
+    );
     assert!(rig.published().entitlement_fences().is_empty());
     assert_eq!(rig.published(), rig.fresh());
+}
+
+/// A login's API key can be out of balance, its account at a limit, and one
+/// model or one size of request refused. A person who asks for a new try
+/// doesn't know which of them it is.
+#[test]
+fn a_persons_clear_of_a_login_ends_every_block_that_concerns_it() {
+    let scratch = cortexkit_test_support::ScratchDir::new("clear-login");
+    let now = crate::now_ms();
+    let store =
+        crate::legacy_fixture_inputs::migrated_parity_store(&scratch.path().join("state.db"), now);
+    let accounts = [("cpu-provider-0".to_owned(), "account-0".to_owned())];
+    let standing = || {
+        store
+            .with_reader_for_test(|conn| {
+                conn.prepare(&format!(
+                    "SELECT DISTINCT kind FROM block WHERE {} ORDER BY kind",
+                    block_storage::HELD_SQL
+                ))?
+                .query_map([], |row| row.get::<_, String>(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()
+            })
+            .unwrap()
+    };
+    assert_eq!(standing().len(), striatum_core::blocks::SOURCE_KINDS.len());
+    let other = [("cpu-provider-1".to_owned(), "account-0".to_owned())];
+    assert!(store
+        .clear_blocks_for_login("oauth:cpu-1", &other, now)
+        .unwrap()
+        .is_empty());
+    assert_eq!(standing().len(), striatum_core::blocks::SOURCE_KINDS.len());
+
+    let cleared = store
+        .clear_blocks_for_login("oauth:cpu-0", &accounts, now)
+        .unwrap();
+    assert_eq!(
+        cleared
+            .iter()
+            .map(|block| block.kind.name())
+            .collect::<Vec<_>>(),
+        [
+            "account",
+            "account",
+            "account_route",
+            "credential",
+            "non_quota_route",
+            "non_quota_size",
+            "observation",
+            "pool_billing",
+            "pool_rate",
+            "size",
+            "transient_route",
+        ]
+    );
+    // What is left doesn't concern the login: a provider's or a model's own
+    // refusals, and one job that couldn't use the login.
+    assert_eq!(standing(), ["failure", "principal", "provider", "route"]);
+    assert!(store
+        .clear_blocks_for_login("oauth:cpu-0", &accounts, now)
+        .unwrap()
+        .is_empty());
 }

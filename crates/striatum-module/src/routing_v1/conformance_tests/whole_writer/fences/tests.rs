@@ -78,8 +78,8 @@ impl World {
         self.command("fence/clear route before reading", move |tx| {
             tx.clear_account_route_fences_before(&p, &c, now + 1)
         });
-        self.adapter("fence/clear credential routes", |store| {
-            writer::clear_all_account_route_fences_for_credential(store, &credential)
+        self.adapter("fence/clear login", |store| {
+            writer::clear_blocks_for_login(store, &credential, &[], now)
         });
         let mut recovered = route.clone();
         recovered.recorded_at = now + 2;

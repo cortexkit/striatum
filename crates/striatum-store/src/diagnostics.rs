@@ -8,6 +8,7 @@
 //! rejection payloads is never copied out of the store.
 
 use rusqlite::{params, Connection};
+use striatum_core::blocks::Kind;
 use striatum_core::{RouteStateResult, RouteWallClass};
 
 use super::{err, SqliteRouteStateStore};
@@ -81,6 +82,19 @@ pub struct DiagnosticKeyWall {
     pub cooldown_until: Option<i64>,
     pub cooldown_reason: Option<String>,
     pub updated_at: i64,
+}
+
+/// One model that is blocked on one login, while other logins may serve it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiagnosticLoginBlock {
+    pub kind: Kind,
+    pub provider: String,
+    pub credential_id: String,
+    pub model: String,
+    /// When the provider first refused the model on this login.
+    pub since: i64,
+    /// When one request may test the login again.
+    pub next_test_at: i64,
 }
 
 /// The compact fields of one single-route decision.
@@ -252,6 +266,36 @@ impl SqliteRouteStateStore {
                         cooldown_until: row.get(4)?,
                         cooldown_reason: row.get(5)?,
                         updated_at: row.get(6)?,
+                    })
+                })?;
+                rows.collect::<rusqlite::Result<Vec<_>>>()
+            })
+            .map_err(err)
+    }
+
+    /// Every model that is blocked on one login, oldest first. A pause whose
+    /// time has passed blocks nothing. A quota block stands longer, because a
+    /// reading that shows no room holds back its test.
+    pub fn diagnostic_login_blocks(
+        &self,
+        now_ms: i64,
+    ) -> RouteStateResult<Vec<DiagnosticLoginBlock>> {
+        self.store
+            .with_read(|c: &Connection| {
+                let mut statement = c.prepare(&login_blocks_sql())?;
+                let rows = statement.query_map(params![now_ms], |row| {
+                    let kind: String = row.get(0)?;
+                    Ok(DiagnosticLoginBlock {
+                        kind: Kind::parse(&kind).ok_or_else(|| {
+                            rusqlite::Error::InvalidParameterName(format!(
+                                "unknown block kind {kind}"
+                            ))
+                        })?,
+                        provider: row.get(1)?,
+                        credential_id: row.get(2)?,
+                        model: row.get(3)?,
+                        since: row.get(4)?,
+                        next_test_at: row.get(5)?,
                     })
                 })?;
                 rows.collect::<rusqlite::Result<Vec<_>>>()
@@ -668,6 +712,14 @@ pub(crate) fn account_blocks_sql() -> String {
         ORDER BY created_at,json_extract(origin_key,'$[0]')",crate::block_storage::HELD_SQL)
 }
 
+/// The next test comes at the earlier of its own time and the limit's reset.
+fn login_blocks_sql() -> String {
+    format!("SELECT kind,provider,credential_id,model,recorded_at,MIN(next_recheck_at,COALESCE(reset_check_at,next_recheck_at))
+        FROM block INDEXED BY block_held_identity WHERE {} AND kind IN ({}) AND is_origin=1 AND source_present=1 AND cleared_at IS NULL
+        AND (quota=1 OR next_recheck_at>?1)
+        ORDER BY recorded_at,kind,origin_key",crate::block_storage::HELD_SQL,crate::block_storage::keyed_updates::login_model_kinds())
+}
+
 #[cfg(test)]
 #[test]
 fn diagnostic_reads_do_not_acquire_the_state_writer() {
@@ -682,6 +734,7 @@ fn diagnostic_reads_do_not_acquire_the_state_writer() {
     store.diagnostic_account_holds(0).unwrap();
     store.diagnostic_account_blocks().unwrap();
     store.diagnostic_key_walls(0).unwrap();
+    store.diagnostic_login_blocks(0).unwrap();
     store.diagnostic_decisions(0, i64::MAX, 100).unwrap();
     assert_eq!(store.writer_acquisition_count_for_test(), acquisitions);
 }

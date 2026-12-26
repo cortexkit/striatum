@@ -47,6 +47,12 @@ pub(super) fn account_block_pin_reason(block: &AccountBlock) -> PinUnavailableRe
     }
 }
 
+/// The reason that a request naming the blocked model is told.
+#[cfg(test)]
+pub(in crate::routing_v1) fn blocked_pin_reason_for_test(block: &AccountBlock) -> String {
+    account_block_pin_reason(block).as_str().to_owned()
+}
+
 pub(super) fn pool_select_refusal(
     refusal: key_pool::PoolRefusal,
     pin: Option<&str>,

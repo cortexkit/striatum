@@ -656,7 +656,7 @@ pub(super) async fn handle_legacy_request(
         return handle_clear_cooldown(frame, writer, store).await;
     }
     if envelope.method == ROUTE_CLEAR_CREDENTIAL_FENCES_OP {
-        return handle_clear_credential_fences(frame, writer, store).await;
+        return handle_clear_credential_fences(frame, writer, store, broca_credentials).await;
     }
     if envelope.method == ROUTE_EXPLAIN_OP {
         return handle_route_explain(frame, writer, store, deps.settings.path()).await;

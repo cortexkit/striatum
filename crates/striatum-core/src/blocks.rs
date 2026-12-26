@@ -1,22 +1,223 @@
 //! Pure block decisions. Source identity is deliberately independent of scope
 //! and cause: two origins with the same scope can have different retry clocks.
 
-pub const SOURCE_KINDS: [&str; 14] = [
-    "account",
-    "credential",
-    "account_route",
-    "non_quota_route",
-    "transient_route",
-    "pool_billing",
-    "pool_rate",
-    "provider",
-    "route",
-    "failure",
-    "size",
-    "non_quota_size",
-    "principal",
-    "observation",
+/// The kinds with the names under which they are stored. One list gives the
+/// type and both constants, so that none of them can miss a kind.
+macro_rules! kinds {
+    ($count:literal: $($kind:ident = $name:literal,)*) => {
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        pub enum Kind {
+            $($kind,)*
+        }
+
+        impl Kind {
+            pub const ALL: [Self; $count] = [$(Self::$kind,)*];
+
+            pub const fn name(self) -> &'static str {
+                match self {
+                    $(Self::$kind => $name,)*
+                }
+            }
+        }
+
+        pub const SOURCE_KINDS: [&str; $count] = [$($name,)*];
+    };
+}
+
+kinds! { 14:
+    Account = "account",
+    Credential = "credential",
+    AccountRoute = "account_route",
+    NonQuotaRoute = "non_quota_route",
+    TransientRoute = "transient_route",
+    PoolBilling = "pool_billing",
+    PoolRate = "pool_rate",
+    Provider = "provider",
+    Route = "route",
+    Failure = "failure",
+    Size = "size",
+    NonQuotaSize = "non_quota_size",
+    Principal = "principal",
+    Observation = "observation",
+}
+
+/// The quota windows whose readings end a quota block, or hold back its test.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum QuotaWindows {
+    /// None: the block ends by its time, by a test request or by hand.
+    None,
+    /// The windows that the block itself names, or all if it names none.
+    Named,
+    /// Those that the block's model draws on.
+    Model,
+    /// All windows of the account.
+    Account,
+}
+
+/// Where the health report lists a standing block.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HealthList {
+    /// The refused logins.
+    Logins,
+    /// The models that are blocked on every login.
+    Models,
+    /// The spent quota pools of an account.
+    Pools,
+    /// The API keys that a key pool leaves out.
+    Keys,
+    /// The models that are blocked on one login.
+    LoginModels,
+    /// Not listed: it concerns one job, one size of request or a short wait.
+    None,
+}
+
+/// What a block of one kind means, in one place for everything that has to
+/// treat the kinds differently.
+#[derive(Clone, Copy, Debug)]
+pub struct Meaning {
+    pub cause: Cause,
+    pub windows: QuotaWindows,
+    /// Whether a person's clear of a login ends the block. A block of a whole
+    /// model or provider isn't about the login, and one job's own exclusion
+    /// ends with that job.
+    pub cleared_with_login: bool,
+    pub health: HealthList,
+    /// The reason as a sentence for a person.
+    pub reason: &'static str,
+}
+
+impl Kind {
+    pub fn parse(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|kind| kind.name() == name)
+    }
+
+    pub const fn meaning(self) -> Meaning {
+        match self {
+            Self::Account => Meaning {
+                cause: Cause::AccountLimit,
+                windows: QuotaWindows::Named,
+                cleared_with_login: true,
+                health: HealthList::Pools,
+                reason: "The account's usage limit was reached.",
+            },
+            Self::Credential => Meaning {
+                cause: Cause::CredentialRefusal,
+                windows: QuotaWindows::Account,
+                cleared_with_login: true,
+                health: HealthList::Logins,
+                reason: "The provider refused this login.",
+            },
+            Self::AccountRoute => Meaning {
+                cause: Cause::AccountLimit,
+                windows: QuotaWindows::Model,
+                cleared_with_login: true,
+                health: HealthList::LoginModels,
+                reason: "The account's usage limit for this model was reached.",
+            },
+            Self::NonQuotaRoute => Meaning {
+                cause: Cause::RouteRefusal,
+                windows: QuotaWindows::None,
+                cleared_with_login: true,
+                health: HealthList::LoginModels,
+                reason: "The provider named a spending or usage limit for this model that no quota reading shows.",
+            },
+            Self::TransientRoute => Meaning {
+                cause: Cause::Transient,
+                windows: QuotaWindows::None,
+                cleared_with_login: true,
+                health: HealthList::LoginModels,
+                reason: "Requests for this model failed on this login, so it's paused for a while.",
+            },
+            Self::PoolBilling => Meaning {
+                cause: Cause::Billing,
+                windows: QuotaWindows::None,
+                cleared_with_login: true,
+                health: HealthList::Keys,
+                reason: "The provider refused this API key, for example because its balance is empty.",
+            },
+            Self::PoolRate => Meaning {
+                cause: Cause::RateLimit,
+                windows: QuotaWindows::None,
+                cleared_with_login: true,
+                health: HealthList::Keys,
+                reason: "The provider's rate limit for this API key was reached.",
+            },
+            Self::Provider => Meaning {
+                cause: Cause::ProviderWall,
+                windows: QuotaWindows::Account,
+                cleared_with_login: false,
+                health: HealthList::Models,
+                reason: "The provider refused requests for all of its models.",
+            },
+            Self::Route => Meaning {
+                cause: Cause::RouteWall,
+                windows: QuotaWindows::Model,
+                cleared_with_login: false,
+                health: HealthList::Models,
+                reason: "The provider refused requests for this model.",
+            },
+            Self::Failure => Meaning {
+                cause: Cause::Failure,
+                windows: QuotaWindows::None,
+                cleared_with_login: false,
+                health: HealthList::Models,
+                reason: "This model failed several times in a row.",
+            },
+            Self::Size => Meaning {
+                cause: Cause::SizeRefusal,
+                windows: QuotaWindows::Model,
+                cleared_with_login: true,
+                health: HealthList::None,
+                reason: "The account's remaining quota was too small for a request of this size.",
+            },
+            Self::NonQuotaSize => Meaning {
+                cause: Cause::SizeRefusal,
+                windows: QuotaWindows::None,
+                cleared_with_login: true,
+                health: HealthList::None,
+                reason: "The provider refused a request of this size, although quota readings show room.",
+            },
+            Self::Principal => Meaning {
+                cause: Cause::PrincipalExclusion,
+                windows: QuotaWindows::None,
+                cleared_with_login: false,
+                health: HealthList::None,
+                reason: "The runner of one job couldn't use this login.",
+            },
+            Self::Observation => Meaning {
+                cause: Cause::Transient,
+                windows: QuotaWindows::None,
+                cleared_with_login: true,
+                health: HealthList::None,
+                reason: "The provider asked this account to wait.",
+            },
+        }
+    }
+}
+
+/// A list of kinds for an SQL `IN (...)`: those whose meaning passes `chosen`.
+pub fn sql_kinds(chosen: impl Fn(Meaning) -> bool) -> String {
+    Kind::ALL
+        .into_iter()
+        .filter(|kind| chosen(kind.meaning()))
+        .map(|kind| format!("'{}'", kind.name()))
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+/// The provider codes for a login without paid balance: `billing_exhausted`,
+/// `insufficient_quota` from older Model Runner releases, and
+/// `credit_insufficient` for a balance too small for the request (OpenRouter's
+/// 402).
+pub const BILLING_CODES: [&str; 3] = [
+    "billing_exhausted",
+    "insufficient_quota",
+    "credit_insufficient",
 ];
+
+pub fn is_billing_code(code: &str) -> bool {
+    BILLING_CODES.contains(&code)
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum LifetimeClass {
@@ -51,20 +252,7 @@ pub enum Cause {
 
 impl Cause {
     pub fn for_kind(kind: &str) -> Option<Self> {
-        Some(match kind {
-            "account" | "account_route" => Self::AccountLimit,
-            "credential" => Self::CredentialRefusal,
-            "non_quota_route" => Self::RouteRefusal,
-            "transient_route" | "observation" => Self::Transient,
-            "pool_billing" => Self::Billing,
-            "pool_rate" => Self::RateLimit,
-            "provider" => Self::ProviderWall,
-            "route" => Self::RouteWall,
-            "failure" => Self::Failure,
-            "size" | "non_quota_size" => Self::SizeRefusal,
-            "principal" => Self::PrincipalExclusion,
-            _ => return None,
-        })
+        Kind::parse(kind).map(|kind| kind.meaning().cause)
     }
 }
 
@@ -216,4 +404,26 @@ pub fn due(
     recovered
         || ((recheck_at <= now || owned)
             && (lifetime == LifetimeClass::NonQuota || !binding_reading()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_kind_is_found_by_the_name_it_is_stored_under() {
+        for (kind, name) in Kind::ALL.into_iter().zip(SOURCE_KINDS) {
+            assert_eq!(kind.name(), name);
+            assert_eq!(Kind::parse(name), Some(kind));
+        }
+        assert_eq!(Kind::parse("later_kind"), None);
+    }
+
+    #[test]
+    fn sql_lists_the_chosen_kinds() {
+        assert_eq!(
+            sql_kinds(|meaning| meaning.health == HealthList::LoginModels),
+            "'account_route','non_quota_route','transient_route'"
+        );
+    }
 }

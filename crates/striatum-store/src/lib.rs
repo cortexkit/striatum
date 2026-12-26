@@ -134,7 +134,7 @@ pub mod replay;
 
 pub use diagnostics::{
     DiagnosticAccountBlock, DiagnosticAccountHold, DiagnosticDecision, DiagnosticKeyWall,
-    DiagnosticRouteWall,
+    DiagnosticLoginBlock, DiagnosticRouteWall,
 };
 pub use engine_measurements::{EngineEvaluation, EngineSpeedSample, ENGINE_SPEED_SAMPLE_LIMIT};
 pub use key_pool::{
@@ -187,7 +187,7 @@ pub use decision_ledger::{
 };
 #[cfg(any(test, feature = "test-support"))]
 pub use decision_ledger::{DecisionListFilter, DecisionListRow};
-pub use route_state::ClearedRouteCooldowns;
+pub use route_state::{ClearedBlock, ClearedRouteCooldowns};
 pub use routing_checkpoints::{
     PersistedAccountReading, PersistedProviderCompleteness, PersistedQuotaSnapshot,
     PersistedVaultRoster,

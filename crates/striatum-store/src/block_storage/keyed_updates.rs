@@ -18,38 +18,32 @@ pub(crate) fn bind_claim_owner_sql() -> String {
 
 pub(crate) fn operator_account_routes_sql() -> String {
     format!("UPDATE block INDEXED BY block_held_provider SET source_present=0,cleared_at=?3,cleared_by='removed',claim_owner=NULL
-        WHERE {} AND kind IN ('account_route','non_quota_route','transient_route') AND source_present=1 AND provider=?1 AND model=?2",super::HELD_SQL)
+        WHERE {} AND kind IN ({}) AND source_present=1 AND provider=?1 AND model=?2",super::HELD_SQL,login_model_kinds())
+}
+
+/// The kinds that block one model on one login.
+pub(crate) fn login_model_kinds() -> String {
+    striatum_core::blocks::sql_kinds(|meaning| {
+        meaning.health == striatum_core::blocks::HealthList::LoginModels
+    })
+}
+
+/// The refused logins of a provider that a clear of one of its models lifts, so
+/// that the model gets a new try: those refused without a reason, and those
+/// without paid balance. A refusal held by the account's quota ends with it.
+pub(crate) fn operator_refused_logins_sql() -> String {
+    let codes = striatum_core::blocks::BILLING_CODES
+        .map(|code| format!("'{code}'"))
+        .join(",");
+    format!(
+        "UPDATE block SET source_present=0,cleared_at=?2,cleared_by='removed',claim_owner=NULL
+        WHERE kind='credential' AND is_origin=1 AND source_present=1 AND provider=?1
+        AND (code='credential_refused' OR (quota=0 AND code IN ({codes})))"
+    )
 }
 
 // Use `block_held_credential` here and in the other credential updates below
 // so SQLite seeks by `credential_id` instead of scanning every row of a `kind`.
-pub(crate) fn clear_credential_sql() -> String {
-    format!(
-        "UPDATE block INDEXED BY block_held_credential SET source_present=0,cleared_at=?2,cleared_by='removed',claim_owner=NULL
-        WHERE {} AND kind='credential' AND is_origin=1 AND source_present=1 AND credential_id=?1",
-        super::HELD_SQL
-    )
-}
-
-pub(crate) fn clear_credential_for_id(
-    tx: &crate::AccountTx<'_>,
-    conn: &rusqlite::Connection,
-    credential: &str,
-) -> rusqlite::Result<Vec<striatum_core::route_state_store::CredentialEntitlementFence>> {
-    let lifted = tx
-        .current_blocks()
-        .map_err(crate::storage_fault::carried)?
-        .entitlement_fences()
-        .into_iter()
-        .filter(|row| row.credential_id == credential)
-        .collect();
-    conn.execute(
-        &clear_credential_sql(),
-        rusqlite::params![credential, crate::now_ms()],
-    )?;
-    Ok(lifted)
-}
-
 pub(crate) fn clear_matching_credential_sql() -> String {
     format!("UPDATE block INDEXED BY block_held_credential SET source_present=0,cleared_at=?3,cleared_by='removed',claim_owner=NULL
         WHERE {} AND kind='credential' AND is_origin=1 AND source_present=1 AND credential_id=?1 AND listing_fingerprint IS ?2",super::HELD_SQL)
@@ -58,16 +52,6 @@ pub(crate) fn clear_matching_credential_sql() -> String {
 pub(crate) fn adopt_credential_fingerprint_sql() -> String {
     format!("UPDATE block INDEXED BY block_held_credential SET listing_fingerprint=?2
         WHERE {} AND kind='credential' AND is_origin=1 AND source_present=1 AND credential_id=?1 AND listing_fingerprint IS NULL",super::HELD_SQL)
-}
-
-pub(crate) fn clear_credential_routes_sql() -> String {
-    format!("UPDATE block INDEXED BY block_held_credential SET source_present=0,cleared_at=COALESCE(cleared_at,?2),cleared_by='removed',claim_owner=NULL
-        WHERE {} AND credential_id=?1 AND source_present=1 AND kind IN ('account_route','non_quota_route','transient_route')",super::HELD_SQL)
-}
-
-pub(crate) fn drop_credential_route_clocks_sql() -> String {
-    format!("UPDATE block INDEXED BY block_held_credential SET managed=0,claim_owner=NULL,last_claimed_at=NULL,claim_generation=0
-        WHERE {} AND credential_id=?1 AND kind IN ('account_route','non_quota_route','transient_route')",super::HELD_SQL)
 }
 
 pub(crate) fn retired_block_prune_sql() -> String {

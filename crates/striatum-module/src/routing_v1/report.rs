@@ -313,16 +313,15 @@ fn prepare_account_facts(
         })
     };
     let quota_contradicted = |credential: &str| {
-        crate::credential_fences::credential_account_id(account_ids, credential).is_some_and(
-            |account| {
-                crate::credential_fences::fresh_headroom_after_for_account(
-                    quota,
-                    &account,
-                    i64::MIN,
-                    now,
-                    &super::operator_config(deps).allocator_policy(&decision.provider),
-                )
-            },
+        let config = super::operator_config(deps);
+        crate::credential_fences::quota_refusal_contradicted(
+            quota,
+            account_ids,
+            credential,
+            (&decision.provider, &decision.model),
+            now,
+            &config.allocator_policy(&decision.provider),
+            config.quota_model_pools_ref(),
         )
     };
     let code = params

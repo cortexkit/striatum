@@ -502,6 +502,42 @@ pub(super) fn route_exhausted_reset(
         .max()
 }
 
+/// Whether a fresh reading taken after `after` shows room for one model, given
+/// as its provider and id: in every pool that the model draws on, or, on an
+/// account without pools, in every window but those of another model family.
+///
+/// This one rule says whether a refusal of the model is taken for a spent
+/// quota, when the block that it wrote ends, and whether the reading holds back
+/// the block's test. With different rules a block could be written by one and
+/// never be ended by the other.
+pub(crate) fn model_has_room(
+    quota: &AccountQuotaState,
+    account: &str,
+    (provider, model): (&str, &str),
+    after: i64,
+    now_ms: i64,
+    policy: &AllocatorPolicy,
+    model_pools: &[striatum_core::quota_extract::ModelPool],
+) -> bool {
+    let usage = crate::credential_fences::latest_reading_for_account(quota, account)
+        .and_then(|reading| reading_usage(&reading.entry));
+    if !route_is_pooled(usage.as_ref(), provider, model) {
+        return crate::credential_fences::fresh_headroom_after_for_model(
+            quota, account, model, after, now_ms, policy,
+        );
+    }
+    crate::credential_fences::fresh_route_windows(
+        quota,
+        account,
+        &format!("{provider}/{model}"),
+        model_pools,
+        now_ms,
+    )
+    .is_some_and(|(fetched, windows)| {
+        fetched > after && !windows.is_empty() && windows.iter().all(pool_window_open)
+    })
+}
+
 /// What a newer reading proves about one quota route fence.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum RouteRecovery {
@@ -530,6 +566,17 @@ fn route_fence_recovery(
     now_ms: i64,
 ) -> RouteRecovery {
     let policy = config.allocator_policy(&fence.provider);
+    let has_room = || {
+        model_has_room(
+            quota,
+            account,
+            (&fence.provider, &fence.model),
+            newest_report,
+            now_ms,
+            &policy,
+            config.quota_model_pools_ref(),
+        )
+    };
     if route_is_pooled(
         reading_usage(&latest.entry).as_ref(),
         &fence.provider,
@@ -541,17 +588,7 @@ fn route_fence_recovery(
         // reading names no pool for the model nothing clears by reading: the
         // 15-minute recheck decides. Standing account blocks keep their own
         // rules and still restrict admission on their own.
-        let recovered = crate::credential_fences::fresh_route_windows(
-            quota,
-            account,
-            &format!("{}/{}", fence.provider, fence.model),
-            config.quota_model_pools_ref(),
-            now_ms,
-        )
-        .is_some_and(|(fetched, windows)| {
-            fetched > newest_report && !windows.is_empty() && windows.iter().all(pool_window_open)
-        });
-        return if recovered {
+        return if has_room() {
             RouteRecovery::Route
         } else {
             RouteRecovery::Unproven
@@ -595,14 +632,7 @@ fn route_fence_recovery(
         })
         .peekable();
     let recovered = if own_blocks.peek().is_none() {
-        crate::credential_fences::fresh_headroom_after_for_model(
-            quota,
-            account,
-            &fence.model,
-            newest_report,
-            now_ms,
-            &policy,
-        )
+        has_room()
     } else {
         own_blocks.all(ended)
     };
