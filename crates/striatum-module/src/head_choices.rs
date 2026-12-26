@@ -199,7 +199,7 @@ pub(crate) fn choices_for_harness_with_effort_detail(
     let (catalog_version, _) = snapshot.provider_index();
     let catalog_version = catalog_version.to_string();
     let serving_catalog = store.get_selection_catalog().map_err(store_error)?;
-    let efforts = routing_v1::effort_preview::Efforts {
+    let efforts = routing_v1::efforts::Efforts {
         models: serving_catalog.efforts.clone(),
         ..Default::default()
     };
@@ -313,7 +313,7 @@ pub(crate) fn page_models(
     let Some(reasoning) = serving_catalog.reasoning.as_deref() else {
         return Default::default();
     };
-    let efforts = routing_v1::effort_preview::Efforts {
+    let efforts = routing_v1::efforts::Efforts {
         models: serving_catalog.efforts.clone(),
         ..Default::default()
     };
@@ -366,7 +366,7 @@ fn picker_models(
     facts: &[ModelFact],
     aliases: &BTreeMap<String, String>,
     reasoning: &striatum_store::ReasoningCatalog,
-    efforts: &routing_v1::effort_preview::Efforts,
+    efforts: &routing_v1::efforts::Efforts,
     registry: &routing_v1::runners::Registry,
     runner: &routing_v1::runners::EffectiveRunner,
     credentials: &BrocaCredentials,

@@ -18,7 +18,7 @@ fn package_message_lists_closest_fits_first_and_omits_below_floor_routes() {
         row
     })
     .collect();
-    let mut input = n_pick_input(facts, spec(2, 0.0, PanelDiversity::Family));
+    let mut input = panel_input(facts);
     input.package_tokens = Some(500_000);
     let panel = select_panel_with_policy(
         input,
@@ -65,10 +65,9 @@ fn incident_facts() -> Vec<ModelFact> {
     .collect()
 }
 
-fn select_spec(facts: Vec<ModelFact>, tokens: usize) -> striatum_core::SelectedPanel {
-    let mut panel_spec = spec(4, 80.0, PanelDiversity::Family);
-    panel_spec.class = PanelClass::Spec;
-    let mut input = n_pick_input(facts, panel_spec);
+fn select_spec(facts: Vec<ModelFact>, tokens: usize) -> SelectedPanel {
+    let mut input = panel_input(facts);
+    input.panel_spec.class = PanelClass::Spec;
     input.package_tokens = Some(tokens);
     select_panel(input).unwrap()
 }

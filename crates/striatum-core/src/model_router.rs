@@ -3387,7 +3387,7 @@ fn fmt_num(n: f64) -> String {
 #[cfg(test)]
 mod task_profile_pricing_tests {
     use super::*;
-    use crate::task_profile::{compute_profile, ClosedTask, ProfileLevel};
+    use crate::task_profile::{ClosedTask, ProfileLevel, TaskProfileIndex};
 
     fn model(provider: &str, id: &str) -> ModelFact {
         serde_json::from_value(serde_json::json!({
@@ -3483,7 +3483,11 @@ mod task_profile_pricing_tests {
             .collect();
         let resolved = facts
             .iter()
-            .map(|fact| compute_profile(&tasks, fact, "mason", 7).unwrap())
+            .map(|fact| {
+                TaskProfileIndex::new(&tasks)
+                    .compute_profile(fact, "mason", 7)
+                    .unwrap()
+            })
             .collect();
         let profiles = profiles(&facts, resolved);
         let priced = price_selection_shortlist_with_profiles(
@@ -3784,7 +3788,9 @@ mod task_profile_pricing_tests {
                 },
             })
             .collect();
-        assert!(compute_profile(&tasks, &facts[0], "mason", 7).is_none());
+        assert!(TaskProfileIndex::new(&tasks)
+            .compute_profile(&facts[0], "mason", 7)
+            .is_none());
         let selected = select(input(facts, false), &RouteTaskProfiles::new());
         let pricing = selected.score.objective.task_pricing.unwrap();
         assert!(pricing.profile.is_none());
@@ -3918,7 +3924,6 @@ mod abundance_tests {
         is_subscription_route: Option<Box<dyn Fn(&ModelRoute) -> bool + 'a>>,
         prefer_prompt_cache: bool,
         providers_without_prompt_cache: HashSet<String>,
-        slots: Option<ConcurrencySlots>,
     }
 
     fn select_with(
@@ -3972,7 +3977,7 @@ mod abundance_tests {
                 providers_without_cache_write_reports: HashSet::new(),
             },
             &crate::routing_config::ROUTING_CONFIG_WITHOUT_OVERQUALIFICATION,
-            options.slots.as_ref(),
+            None,
             &[],
             &HashMap::new(),
         )
@@ -3984,55 +3989,6 @@ mod abundance_tests {
         states: &[(&str, Option<f64>, Option<&str>)],
     ) -> SelectedModelRoute {
         select_with(facts, states, SelectOptions::default())
-    }
-
-    #[test]
-    fn yielded_capacity_preference_preserves_quality_exclusions_and_saturation() {
-        let facts = vec![
-            fact_with_cost_and_elo("cheap", "model", 50.0, Some(1.0), 1_800.0),
-            fact_with_cost_and_elo("preferred", "model", 50.0, Some(2.0), 1_800.0),
-            fact_with_cost_and_elo("inadequate", "model", 50.0, Some(0.0), 200.0),
-        ];
-        let choose = |preference: Option<&str>, full: bool, exclude: bool| {
-            select_with(
-                facts.clone(),
-                &[],
-                SelectOptions {
-                    requirements: Some(ModelRequirements { iq: 90.0, eq: 20.0 }),
-                    exclude_route_keys: if exclude {
-                        vec!["preferred/model".into()]
-                    } else {
-                        vec![]
-                    },
-                    slots: Some(
-                        ConcurrencySlots::new(if full {
-                            vec![crate::slot_saturation::ConcurrencySlotState {
-                                key: "preferred/model".into(),
-                                running: 1,
-                                limit: 1,
-                                queued: 1,
-                            }]
-                        } else {
-                            vec![]
-                        })
-                        .with_preferred_capacity(preference.map(str::to_string)),
-                    ),
-                    ..Default::default()
-                },
-            )
-            .capacity_key
-        };
-        assert_eq!(choose(None, false, false), "cheap/model");
-        assert_eq!(
-            choose(Some("preferred/model"), false, false),
-            "preferred/model"
-        );
-        assert_eq!(
-            choose(Some("inadequate/model"), false, false),
-            "cheap/model"
-        );
-        assert_eq!(choose(Some("preferred/model"), false, true), "cheap/model");
-        assert_eq!(choose(Some("preferred/model"), true, false), "cheap/model");
     }
 
     #[test]

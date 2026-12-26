@@ -12,7 +12,7 @@ use crate::config_overrides::LiveConfig;
 use crate::fusiform_catalog::efforts::{rank, WORKLOADS};
 
 #[cfg(test)]
-#[path = "effort_preview_tests.rs"]
+#[path = "efforts_tests.rs"]
 mod tests;
 
 #[cfg(test)]

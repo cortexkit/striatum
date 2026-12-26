@@ -7,7 +7,7 @@ use striatum_core::{
         evaluate_model_route_with_profiles, price_selection_shortlist, NoRouteError,
         RouteEvaluation, RouteTaskProfiles,
     },
-    RoutingConfig, SelectedModelRoute, SelectedPanel,
+    SelectedModelRoute,
 };
 
 const STRONGEST: f64 = 2_300.0;
@@ -228,7 +228,7 @@ fn a_refusal_judges_blocked_routes_on_the_fixed_scale_and_records_it() {
 fn a_panel_class_floor_uses_the_fixed_scale() {
     let panel = |quality| -> SelectedPanel {
         select_panel_with_policy(
-            n_pick_input(facts(), spec(3, 0.0, PanelDiversity::Family)),
+            panel_input(facts()),
             &config(quality),
             &ClassPanelPolicy {
                 top_k: 3,

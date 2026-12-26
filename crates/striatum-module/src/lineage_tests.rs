@@ -22,11 +22,11 @@ fn lineage_catalog(rig: &Rig) -> Vec<striatum_core::ModelFact> {
 #[test]
 fn catalog_lineage_drives_panel_diversity_and_pricing_fallback() {
     use striatum_core::task_profile::{
-        compute_profile, ClosedTask, ProfileLevel, TokenVector, MIN_TASKS,
+        ClosedTask, ProfileLevel, TaskProfileIndex, TokenVector, MIN_TASKS,
     };
     use striatum_core::{
-        select_panel_with_policy, AvailabilitySubstrate, ClassPanelPolicy, PanelClass,
-        PanelDiversity, PanelOrder, PanelSelection, PanelSpec, SelectPanelInput,
+        select_panel_with_availability, AvailabilitySubstrate, ClassPanelPolicy, PanelClass,
+        PanelOrder, PanelSelectionContext, PanelSpec, SelectPanelInput,
     };
     let rig = Rig::new("lineage-consumers");
     let facts = lineage_catalog(&rig);
@@ -34,10 +34,8 @@ fn catalog_lineage_drives_panel_diversity_and_pricing_fallback() {
     assert_eq!(row("verbatim").grand_family_id(), Some(" QWEN "));
     assert_eq!(row("unknown-a").grand_family_id(), Some("other"));
     assert_eq!(row("unknown-b").grand_family_id(), Some("other"));
-    let selected = select_panel_with_policy(
+    let selected = select_panel_with_availability(
         SelectPanelInput {
-            selection: PanelSelection::NPick,
-            roster: vec![],
             available_models: facts
                 .iter()
                 .map(|fact| format!("{}/{}", fact.provider_id, fact.model_id))
@@ -45,9 +43,6 @@ fn catalog_lineage_drives_panel_diversity_and_pricing_fallback() {
             availability_substrate: AvailabilitySubstrate::Host,
             availability_label: "fixture".into(),
             panel_spec: PanelSpec {
-                size: 6,
-                iq_floor: 0.0,
-                diversity: PanelDiversity::Family,
                 class: PanelClass::Audit,
                 temperature_spread: None,
             },
@@ -67,6 +62,8 @@ fn catalog_lineage_drives_panel_diversity_and_pricing_fallback() {
             extra_by: None,
             floor: Some(0),
         },
+        &PanelSelectionContext::default(),
+        &Default::default(),
     )
     .unwrap();
     let families: BTreeSet<_> = selected
@@ -97,7 +94,10 @@ fn catalog_lineage_drives_panel_diversity_and_pricing_fallback() {
             },
         }))
         .collect();
-    let profile = compute_profile(&tasks, row("claude-impostor-a"), "mason", 7).unwrap();
+    let index = TaskProfileIndex::new(&tasks);
+    let profile = index
+        .compute_profile(row("claude-impostor-a"), "mason", 7)
+        .unwrap();
     assert_eq!(profile.level, ProfileLevel::SameFamily);
     assert_eq!(profile.tokens.output_excluding_reasoning, 123.0);
 
@@ -113,13 +113,15 @@ fn catalog_lineage_drives_panel_diversity_and_pricing_fallback() {
         })
         .collect();
     assert_eq!(
-        compute_profile(&unknown_tasks, row("unknown-b"), "mason", 7)
+        TaskProfileIndex::new(&unknown_tasks)
+            .compute_profile(row("unknown-b"), "mason", 7)
             .unwrap()
             .level,
         ProfileLevel::SameFamily
     );
     assert_eq!(
-        compute_profile(&tasks, row("verbatim"), "mason", 7)
+        index
+            .compute_profile(row("verbatim"), "mason", 7)
             .unwrap()
             .level,
         ProfileLevel::FleetBucket

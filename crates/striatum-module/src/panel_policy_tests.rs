@@ -31,12 +31,8 @@ mod class_panel_policy {
             let request = &input["request"];
             let facts: Vec<routing::ModelFact> =
                 serde_json::from_value(input["facts"].clone()).unwrap();
-            // Match the original core test adapter, which called the scorer
-            // directly: class policy replaces the size and floor placeholders.
-            let mut spec = request["panelSpec"].clone();
-            spec["size"] = json!(1);
-            spec["iqFloor"] = json!(0.0);
-            let panel_spec: routing::PanelSpec = serde_json::from_value(spec).unwrap();
+            let panel_spec: routing::PanelSpec =
+                serde_json::from_value(request["panelSpec"].clone()).unwrap();
             let recorded = &input["policy"];
             let policy = if recorded.is_null() {
                 routing::ClassPanelPolicy::default_for_class(panel_spec.class)
@@ -75,12 +71,10 @@ mod class_panel_policy {
                 },
                 canonical_ids: Default::default(),
             };
-            let panel = routing::panel::select_panel_with_policy_context(
+            let panel = routing::select_panel_with_availability(
                 routing::SelectPanelInput {
                     package_tokens: serde_json::from_value(request["packageTokens"].clone()).unwrap(),
                     panel_spec,
-                    selection: serde_json::from_value(json!("n_pick")).unwrap(),
-                    roster: Vec::new(),
                     available_models: facts
                         .iter()
                         .map(|fact| format!("{}/{}", fact.provider_id, fact.model_id))
@@ -102,6 +96,7 @@ mod class_panel_policy {
                 &routing::DEFAULT_ROUTING_CONFIG,
                 &policy,
                 &context,
+                &Default::default(),
             );
             match panel {
                 Ok(panel) => {

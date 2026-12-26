@@ -753,3 +753,59 @@ mod pricing_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod grand_family_tests {
+    use super::*;
+
+    #[test]
+    fn grand_family_vocabulary_accepts_only_closed_wire_ids() {
+        for id in [
+            "claude", "gpt", "gemini", "grok", "qwen", "kimi", "glm", "deepseek", "minimax",
+            "mistral", "llama", "other",
+        ] {
+            assert!(is_valid_grand_family_id(id), "{id} should be canonical");
+        }
+        for id in ["", "GPT", "openai-gpt", "anthropic", "xai-grok", "a/b"] {
+            assert!(!is_valid_grand_family_id(id), "{id} should be rejected");
+        }
+    }
+
+    /// The names contradict the families on purpose: nothing may read a family
+    /// from a name.
+    #[test]
+    fn a_grand_family_is_data_and_never_inferred_from_a_name() {
+        let family = |model: &str, family: Option<&str>| {
+            let fact = ModelFact {
+                model_id: model.into(),
+                family: family.map(str::to_owned),
+                ..crate::model_facts_seed::model_facts_seed()[0].clone()
+            };
+            fact.grand_family_id().map(str::to_owned)
+        };
+        assert_eq!(family("gpt-9", None).as_deref(), Some("other"));
+        assert_eq!(
+            family("gpt-clone", Some("deepseek")).as_deref(),
+            Some("deepseek")
+        );
+        // A family that the catalog states is never silently changed or dropped.
+        assert_eq!(
+            family("m1", Some("Not Canonical")).as_deref(),
+            Some("Not Canonical")
+        );
+    }
+
+    #[test]
+    fn seed_family_vocabulary_is_canonical() {
+        for fact in crate::model_facts_seed::model_facts_seed() {
+            if let Some(family) = &fact.family {
+                assert!(
+                    is_valid_grand_family_id(family),
+                    "seed family `{family}` for {}/{} is not canonical",
+                    fact.provider_id,
+                    fact.model_id
+                );
+            }
+        }
+    }
+}

@@ -22,10 +22,11 @@ use striatum_core::model_router::{
 };
 use striatum_core::task_profile::{ProfileLevel, TaskProfile, TokenVector};
 use striatum_core::{
-    select_panel, AvailabilitySubstrate, ExclusionPolicy, ModelMetric, OverqualificationConfig,
-    PanelCauseReason, PanelClass, PanelDiversity, PanelRosterEntry, PanelSelection,
-    PanelShortfallCode, PanelSpec, RoutingConfig, SelectPanelInput, ADEQUACY_FLOOR,
-    DEFAULT_OVERQUALIFICATION, DEFAULT_ROUTING_CONFIG, MIN_BEST_EFFORT_ADEQUACY,
+    select_panel_with_availability, AvailabilitySubstrate, ClassPanelPolicy, ExclusionPolicy,
+    ModelMetric, OverqualificationConfig, PanelCauseReason, PanelClass, PanelOrder,
+    PanelSelectionContext, PanelShortfallCode, PanelSpec, RoutingConfig, SelectPanelInput,
+    SelectedPanel, ADEQUACY_FLOOR, DEFAULT_OVERQUALIFICATION, DEFAULT_ROUTING_CONFIG,
+    MIN_BEST_EFFORT_ADEQUACY,
 };
 
 /// Selection with the over-qualification term switched off, for tests of
@@ -3220,28 +3221,17 @@ fn all_reserved_subscription_scenario() -> SelectModelRouteInput<'static> {
     input
 }
 
-fn subscription_panel_input(
+/// The two best models of the scenario.
+fn subscription_panel(
     input: SelectModelRouteInput<'static>,
-    selection: PanelSelection,
-    iq_floor: f64,
-) -> SelectPanelInput<'static> {
-    SelectPanelInput {
+    floor: Option<u8>,
+    package_tokens: Option<usize>,
+) -> SelectedPanel {
+    let input = SelectPanelInput {
         panel_spec: PanelSpec {
-            size: input.facts.len(),
-            iq_floor,
-            diversity: PanelDiversity::Family,
             class: PanelClass::Audit,
             temperature_spread: None,
         },
-        roster: input
-            .facts
-            .iter()
-            .map(|fact| PanelRosterEntry {
-                model: make_capacity_key(&fact.provider_id, &fact.model_id),
-                prompt_params: serde_json::Map::new(),
-            })
-            .collect(),
-        selection,
         facts: input.facts,
         runtime_snapshot: input.runtime_snapshot,
         available_models: input.available_models,
@@ -3251,84 +3241,56 @@ fn subscription_panel_input(
         operator_exclude_keys: input.operator_exclude_keys,
         required_capabilities: input.required_capabilities,
         is_subscription_route: input.is_subscription_route,
-        package_tokens: None,
-    }
+        package_tokens,
+    };
+    select_panel_with_availability(
+        input,
+        &DEFAULT_ROUTING_CONFIG,
+        &ClassPanelPolicy {
+            top_k: 2,
+            by: PanelOrder::Iq,
+            extra: 0,
+            extra_by: None,
+            floor,
+        },
+        &PanelSelectionContext::default(),
+        &HashMap::new(),
+    )
+    .unwrap()
 }
 
 #[test]
-fn all_reserved_pinned_roster_preserves_each_reserve_cause() {
-    let partial = select_panel(subscription_panel_input(
-        subscription_scenario(&[81.0], 20.0, "mason"),
-        PanelSelection::Roster,
-        0.0,
-    ))
-    .unwrap();
+fn all_reserved_panel_reports_each_reserve_before_iq_package_and_diversity() {
+    let partial = subscription_panel(subscription_scenario(&[81.0], 20.0, "mason"), None, None);
     assert_eq!(partial.members.len(), 1);
     let partial_cause = &partial.shortfall.unwrap().causes[0];
 
-    for iq_floor in [0.0, 100.0] {
-        let panel = select_panel(subscription_panel_input(
-            all_reserved_subscription_scenario(),
-            PanelSelection::Roster,
-            iq_floor,
-        ))
-        .expect("a reserved roster returns a decision instead of panicking");
-        assert!(panel.members.is_empty());
-        assert!(panel.runner_up.is_empty());
-        let shortfall = panel.shortfall.expect("every requested seat is reserved");
-        assert_eq!(shortfall.code, PanelShortfallCode::SizeReduced);
-        assert_eq!(
-            shortfall.detail,
-            "only 0 of 2 requested panel slots can be served"
-        );
-        assert_eq!(shortfall.causes.len(), 2);
-        assert_eq!(&shortfall.causes[0], partial_cause);
-        for (cause, model) in shortfall
-            .causes
-            .iter()
-            .zip(["anthropic/claude-opus", "openai/gpt-6.1-sol"])
-        {
-            assert_eq!(cause.model, model);
-            assert_eq!(cause.reason, PanelCauseReason::QuotaExhausted);
-            assert_eq!(
-                cause.detail.as_deref(),
-                Some("no live account has weekly quota above its keep-free margin")
-            );
-        }
-    }
-}
-
-#[test]
-fn all_reserved_automatic_panel_reports_quota_before_iq_package_and_diversity() {
-    for iq_floor in [0.0, 100.0] {
+    for floor in [None, Some(80)] {
         for package_tokens in [None, Some(usize::MAX)] {
-            let mut input = subscription_panel_input(
-                all_reserved_subscription_scenario(),
-                PanelSelection::NPick,
-                iq_floor,
-            );
-            input.package_tokens = package_tokens;
-            let panel = striatum_core::select_panel_with_policy(
-                input,
-                &striatum_core::DEFAULT_ROUTING_CONFIG,
-                &striatum_core::ClassPanelPolicy {
-                    top_k: 2,
-                    by: striatum_core::PanelOrder::Iq,
-                    extra: 0,
-                    extra_by: None,
-                    floor: Some(80),
-                },
-            )
-            .unwrap();
+            let panel =
+                subscription_panel(all_reserved_subscription_scenario(), floor, package_tokens);
             assert!(panel.members.is_empty());
-            let shortfall = panel.shortfall.unwrap();
+            assert!(panel.runner_up.is_empty());
+            let shortfall = panel.shortfall.expect("every requested seat is reserved");
             assert_eq!(shortfall.code, PanelShortfallCode::SizeReduced);
+            assert_eq!(
+                shortfall.detail,
+                "only 0 of 2 requested panel slots can be served"
+            );
             assert_eq!(shortfall.causes.len(), 2);
-            assert!(shortfall.causes.iter().all(|cause| {
-                cause.reason == PanelCauseReason::QuotaExhausted
-                    && cause.detail.as_deref()
-                        == Some("no live account has weekly quota above its keep-free margin")
-            }));
+            assert_eq!(&shortfall.causes[0], partial_cause);
+            for (cause, model) in shortfall
+                .causes
+                .iter()
+                .zip(["anthropic/claude-opus", "openai/gpt-6.1-sol"])
+            {
+                assert_eq!(cause.model, model);
+                assert_eq!(cause.reason, PanelCauseReason::QuotaExhausted);
+                assert_eq!(
+                    cause.detail.as_deref(),
+                    Some("no live account has weekly quota above its keep-free margin")
+                );
+            }
         }
     }
 }

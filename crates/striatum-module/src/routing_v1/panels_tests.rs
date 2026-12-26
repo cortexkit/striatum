@@ -724,10 +724,10 @@ async fn panel_athena_and_spec_match_frozen_seats_variants_and_budgets() {
             .as_ref()
             .and_then(|d| d.variant.as_deref());
         if let Some(variant) = policy.or(default) {
-            super::effort_preview::seed_for_test(
+            super::efforts::seed_for_test(
                 h.store_path(),
                 &route,
-                super::effort_preview::test_graded(variant, &[variant]),
+                super::efforts::test_graded(variant, &[variant]),
             );
         }
     }

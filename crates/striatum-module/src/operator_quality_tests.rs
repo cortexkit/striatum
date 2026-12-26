@@ -62,7 +62,7 @@ fn decommissioned_later_poll_without_flag_or_with_false_restores_routing() {
 }
 
 #[test]
-fn decommissioned_core_panel_gate_counts_withdrawals_before_scoring_and_rosters() {
+fn decommissioned_core_panel_gate_counts_withdrawals_before_scoring() {
     use striatum_core::panel::*;
     let rig = Rig::new("decommissioned-panel-funnel");
     let store = rig.store();
@@ -72,28 +72,23 @@ fn decommissioned_core_panel_gate_counts_withdrawals_before_scoring_and_rosters(
         store.upsert_fact(&fact,FactSource::Override).unwrap();
     }
     decommissioned_poll(&store,Some(true));
-    for selection in [PanelSelection::NPick,PanelSelection::Roster] {
-        let facts:Vec<_> = store.get_facts().unwrap().into_iter().filter(|f|["vendor","reseller"].contains(&f.provider_id.as_str())).collect();
-        let automatic = selection==PanelSelection::NPick;
-        let panel = select_panel_with_policy(SelectPanelInput {
-            package_tokens:None,
-            panel_spec:PanelSpec {class:PanelClass::Audit,size:3,iq_floor:0.0,diversity:PanelDiversity::Family,temperature_spread:None},
-            selection, roster:if automatic {Vec::new()} else {vec![PanelRosterEntry {model:"vendor/retired".into(),prompt_params:Default::default()}]},
-            available_models:facts.iter().map(|f|format!("{}/{}",f.provider_id,f.model_id)).collect(),
-            facts,runtime_snapshot:None,exclude_route_keys:Vec::new(),operator_exclude_keys:Vec::new(),
-            required_capabilities:None,availability_substrate:AvailabilitySubstrate::Broca,
-            availability_label:"test".into(),is_subscription_route:None,
-        }, &striatum_core::RoutingConfig::default(), &ClassPanelPolicy {top_k:3,by:PanelOrder::Iq,extra:0,extra_by:None,floor:None}).unwrap();
-        assert_eq!(panel.members.len(),usize::from(automatic));
-        assert!(panel.members.iter().all(|m|!m.route_key.contains("retired")));
-        assert!(panel.candidates.iter().all(|c|!c.model.contains("retired")));
-        assert!(panel.rejected_causes.iter().any(|c|c.model=="vendor/retired" && serde_json::to_value(c.reason).unwrap()=="decommissioned"));
-        assert!(!serde_json::to_string(&panel.shortfall).unwrap().contains("retired"));
-        if automatic {
-            let funnel=panel.policy.unwrap().funnel.unwrap();
-            assert_eq!((funnel.catalog,funnel.scored),(3,1));
-        }
-    }
+    let facts:Vec<_> = store.get_facts().unwrap().into_iter().filter(|f|["vendor","reseller"].contains(&f.provider_id.as_str())).collect();
+    let panel = select_panel_with_availability(SelectPanelInput {
+        package_tokens:None,
+        panel_spec:PanelSpec {class:PanelClass::Audit,temperature_spread:None},
+        available_models:facts.iter().map(|f|format!("{}/{}",f.provider_id,f.model_id)).collect(),
+        facts,runtime_snapshot:None,exclude_route_keys:Vec::new(),operator_exclude_keys:Vec::new(),
+        required_capabilities:None,availability_substrate:AvailabilitySubstrate::Broca,
+        availability_label:"test".into(),is_subscription_route:None,
+    }, &striatum_core::RoutingConfig::default(), &ClassPanelPolicy {top_k:3,by:PanelOrder::Iq,extra:0,extra_by:None,floor:None},
+        &PanelSelectionContext::default(), &Default::default()).unwrap();
+    assert_eq!(panel.members.len(),1);
+    assert!(panel.members.iter().all(|m|!m.route_key.contains("retired")));
+    assert!(panel.candidates.iter().all(|c|!c.model.contains("retired")));
+    assert!(panel.rejected_causes.iter().any(|c|c.model=="vendor/retired" && serde_json::to_value(c.reason).unwrap()=="decommissioned"));
+    assert!(!serde_json::to_string(&panel.shortfall).unwrap().contains("retired"));
+    let funnel=&panel.policy.funnel;
+    assert_eq!((funnel.catalog,funnel.scored),(3,1));
 }
 
 fn quality_fact(provider: &str, model: &str) -> ModelFact {

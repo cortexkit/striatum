@@ -184,10 +184,10 @@ async fn graded_variants_match_exactly_even_with_explicit_sibling_rows() {
             facts.push(low);
         }
         harness.install_facts(&facts);
-        crate::routing_v1::effort_preview::seed_for_test(
+        crate::routing_v1::efforts::seed_for_test(
             harness.store_path(),
             B,
-            crate::routing_v1::effort_preview::test_graded("high", &["low", "high"]),
+            crate::routing_v1::efforts::test_graded("high", &["low", "high"]),
         );
         let unavailable = vec![route_ref(B), route_ref(&format!("{B}:low"))];
         if catalog_variant {
@@ -225,10 +225,10 @@ async fn graded_variants_match_exactly_even_with_explicit_sibling_rows() {
 #[tokio::test]
 async fn catalog_effort_is_resolved_before_eligibility_not_changed_to_fit_it() {
     let (harness, route) = configured().await;
-    crate::routing_v1::effort_preview::seed_for_test(
+    crate::routing_v1::efforts::seed_for_test(
         harness.store_path(),
         B,
-        crate::routing_v1::effort_preview::test_graded("high", &["low", "high"]),
+        crate::routing_v1::efforts::test_graded("high", &["low", "high"]),
     );
     assert_eq!(
         answer(&route, json!({})).await["route"],

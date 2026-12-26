@@ -338,10 +338,6 @@ impl SubscriptionPlan {
         let weekly = plan_pressure(time, points / capacity.max(100.0));
         (PlanPressure::new(weekly, self.short_pressure()), banked)
     }
-
-    pub fn has_free_headroom(&self, keep_free: f64, head: bool) -> bool {
-        self.budget(keep_free, head).0.is_some_and(|p| p > 0.0)
-    }
 }
 
 impl SubscriptionPool {

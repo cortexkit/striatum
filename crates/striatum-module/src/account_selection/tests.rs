@@ -1025,14 +1025,12 @@ fn account_exhaustion_fences_only_its_account_and_opus_seats_with_a_93_percent_s
     striatum_core::merge_quota_overlay(&mut snapshot, &windows, &facts, &shipped_model_pools());
     assert_eq!(snapshot.by_capacity[route].quota_exhausted_until, None);
     let seat = |snapshot| {
-        striatum_core::select_panel(striatum_core::SelectPanelInput {
+        let input = striatum_core::SelectPanelInput {
             package_tokens: None,
-            panel_spec: serde_json::from_value(
-                json!({"size":1,"iqFloor":90,"class":"SPEC","diversity":"none"}),
-            )
-            .unwrap(),
-            selection: striatum_core::PanelSelection::Roster,
-            roster: serde_json::from_value(json!([{"model":route}])).unwrap(),
+            panel_spec: striatum_core::PanelSpec {
+                class: striatum_core::PanelClass::Spec,
+                temperature_spread: None,
+            },
             facts: facts.clone(),
             runtime_snapshot: Some(snapshot),
             exclude_route_keys: vec![],
@@ -1045,7 +1043,14 @@ fn account_exhaustion_fences_only_its_account_and_opus_seats_with_a_93_percent_s
             )
             .to_string(),
             is_subscription_route: None,
-        })
+        };
+        striatum_core::select_panel_with_availability(
+            input,
+            &striatum_core::DEFAULT_ROUTING_CONFIG,
+            &striatum_core::ClassPanelPolicy::default_for_class(striatum_core::PanelClass::Spec),
+            &Default::default(),
+            &Default::default(),
+        )
         .unwrap()
     };
     assert_eq!(seat(snapshot.clone()).members[0].route_key, route);

@@ -39,7 +39,7 @@ use striatum_store::{
     BoundServiceTier, DecisionFacts, DecisionKind, SelectionWrite, TaskAttribution, V1Decision,
 };
 
-use super::effort_preview;
+use super::efforts;
 use super::{now_ms, operator_config, provider_refusal, store_refusal, Caller, Deps};
 use crate::config_overrides::RouteCost;
 use crate::config_policy::RunnerPolicy;
@@ -295,7 +295,7 @@ pub(super) struct Evaluation<'a> {
     pub iq: f64,
     pub eq: Option<f64>,
     pub evidence: std::sync::Mutex<super::what_if::SweepEvidence>,
-    pub effort_diagnostics: std::sync::Mutex<effort_preview::Diagnostics>,
+    pub effort_diagnostics: std::sync::Mutex<efforts::Diagnostics>,
     /// Answer these demands instead of the single `iq` and `eq`.
     pub task: Option<&'a preview::TaskQuery<'a>>,
 }
@@ -744,7 +744,7 @@ pub(super) struct RequestInputs {
     pub(super) project_views: crate::managed_settings::RequestViews,
     pub(super) catalog_snapshot: std::sync::Arc<striatum_store::CatalogFactsSnapshot>,
     fusiform_catalog: Option<std::sync::Arc<crate::fusiform_catalog::CatalogSnapshot>>,
-    pub(super) efforts: effort_preview::Efforts,
+    pub(super) efforts: efforts::Efforts,
     facts: Vec<ModelFact>,
     pub(super) catalog_targets: std::collections::BTreeMap<String, String>,
     policy_memo: std::sync::Arc<config_overrides::SelectionPolicyMemo>,
@@ -806,7 +806,7 @@ impl RequestInputs {
             live_config,
             operator_config,
             project_views: Default::default(),
-            efforts: effort_preview::Efforts {
+            efforts: efforts::Efforts {
                 models: catalog_snapshot.efforts.clone(),
                 ..Default::default()
             },
@@ -979,7 +979,7 @@ struct SelectionInputs {
     fallback_pin: Option<String>,
     project_pin: Option<String>,
     twin_pin_tier: Option<cortexkit_role_routing::service_tier::ServiceTier>,
-    workload: Option<effort_preview::Workload>,
+    workload: Option<efforts::Workload>,
     consumer_pinned: bool,
     now: f64,
     facts: std::sync::Arc<Vec<ModelFact>>,
@@ -1034,7 +1034,7 @@ fn parse_admitted_request(
 
 struct AdmittedDemand {
     request: SelectRequest,
-    workload: Option<effort_preview::Workload>,
+    workload: Option<efforts::Workload>,
     ladder: Option<Vec<String>>,
     placement: Option<cortexkit_role_routing::placement::Placement>,
 }
@@ -1843,7 +1843,7 @@ async fn select_at_tier_attempt(
     )
     .map_err(store_refusal)?;
     let use_concurrency = std::cell::Cell::new(!concurrency.full_routes.is_empty());
-    let live_effort_diagnostics = std::sync::Mutex::new(effort_preview::Diagnostics::default());
+    let live_effort_diagnostics = std::sync::Mutex::new(efforts::Diagnostics::default());
     let project_pin = inputs.project_pin.as_deref();
     let previous = match &request.affinity {
         Some(key) => deps
@@ -2518,9 +2518,9 @@ struct Selection<'a> {
     private_accounts: Option<std::sync::Arc<crate::account_state::AccountState>>,
     /// Scoring shared by the demands of a task query.
     preview: Option<&'a preview::Prepared>,
-    efforts: &'a effort_preview::Efforts,
-    workload: Option<effort_preview::Workload>,
-    effort_diagnostics: &'a std::sync::Mutex<effort_preview::Diagnostics>,
+    efforts: &'a efforts::Efforts,
+    workload: Option<efforts::Workload>,
+    effort_diagnostics: &'a std::sync::Mutex<efforts::Diagnostics>,
     /// Whether the demand being decided found no model until the catalog's own
     /// workload marks were lifted. See [`Selection::decide`].
     marks_lifted: std::cell::Cell<bool>,
@@ -3208,7 +3208,7 @@ impl<'a> Selection<'a> {
         selected: &SelectedModelRoute,
         basis: Basis,
         explicit_variant: Option<&str>,
-    ) -> (effort_preview::Choice, &'a ModelFact) {
+    ) -> (efforts::Choice, &'a ModelFact) {
         let fact = self
             .facts
             .iter()
@@ -3253,7 +3253,7 @@ impl<'a> Selection<'a> {
         fact: &ModelFact,
         pinned: bool,
         explicit: Option<&str>,
-    ) -> Result<effort_preview::Choice, effort_preview::Rejection> {
+    ) -> Result<efforts::Choice, efforts::Rejection> {
         self.efforts.resolve_lifting(
             fact,
             self.sources.catalog_targets,

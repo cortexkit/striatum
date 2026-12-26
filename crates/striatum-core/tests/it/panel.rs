@@ -1,14 +1,14 @@
 use std::collections::{HashMap, HashSet};
 
-use serde_json::{json, Map};
+use serde_json::json;
 use striatum_core::{
-    demand_bar, make_capacity_key, make_route_key, model_facts_seed, select_model_route,
-    select_panel, select_panel_with_policy, AvailabilitySubstrate, ClassPanelPolicy, Confidence,
+    demand_bar, make_route_key, model_facts_seed, select_model_route,
+    select_panel_with_availability, AvailabilitySubstrate, ClassPanelPolicy, Confidence,
     InvalidPanelRequest, ModelFact, ModelPromptDefaults, ModelRequirements,
-    ModelRouteStateSnapshot, ModelScores, PanelCauseReason, PanelClass, PanelDiversity,
-    PanelExtraOrder, PanelOrder, PanelRosterEntry, PanelSelection, PanelShortfallCode, PanelSpec,
-    RequiredCapabilities, RouteRuntimeState, ScoreProvenance, SelectModelRouteInput,
-    SelectPanelInput, DEFAULT_DEMAND_EXPONENT, DEFAULT_ROUTING_CONFIG,
+    ModelRouteStateSnapshot, ModelScores, PanelCauseReason, PanelClass, PanelExtraOrder,
+    PanelOrder, PanelSelectionContext, PanelShortfallCode, PanelSpec, RequiredCapabilities,
+    RouteRuntimeState, RoutingConfig, ScoreProvenance, SelectModelRouteInput, SelectPanelInput,
+    SelectedPanel, DEFAULT_DEMAND_EXPONENT, DEFAULT_ROUTING_CONFIG,
 };
 
 mod named_only;
@@ -58,16 +58,6 @@ fn fact(model: &str, elo: f64, family: Option<&str>) -> ModelFact {
     }
 }
 
-fn roster(facts: &[ModelFact]) -> Vec<PanelRosterEntry> {
-    facts
-        .iter()
-        .map(|fact| PanelRosterEntry {
-            model: make_capacity_key(&fact.provider_id, &fact.model_id),
-            prompt_params: Map::new(),
-        })
-        .collect()
-}
-
 fn availability(facts: &[ModelFact]) -> HashSet<String> {
     facts
         .iter()
@@ -75,25 +65,16 @@ fn availability(facts: &[ModelFact]) -> HashSet<String> {
         .collect()
 }
 
-fn spec(size: usize, iq_floor: f64, diversity: PanelDiversity) -> PanelSpec {
-    PanelSpec {
-        size,
-        iq_floor,
-        diversity,
-        class: PanelClass::Audit,
-        temperature_spread: None,
-    }
-}
-
-fn panel_input(facts: Vec<ModelFact>, panel_spec: PanelSpec) -> SelectPanelInput<'static> {
+fn panel_input(facts: Vec<ModelFact>) -> SelectPanelInput<'static> {
     SelectPanelInput {
         package_tokens: None,
-        selection: PanelSelection::Roster,
-        roster: roster(&facts),
         available_models: availability(&facts),
         availability_substrate: AvailabilitySubstrate::Host,
         availability_label: "host".to_string(),
-        panel_spec,
+        panel_spec: PanelSpec {
+            class: PanelClass::Audit,
+            temperature_spread: None,
+        },
         facts,
         runtime_snapshot: None,
         exclude_route_keys: Vec::new(),
@@ -103,21 +84,34 @@ fn panel_input(facts: Vec<ModelFact>, panel_spec: PanelSpec) -> SelectPanelInput
     }
 }
 
-fn n_pick_input(facts: Vec<ModelFact>, panel_spec: PanelSpec) -> SelectPanelInput<'static> {
-    SelectPanelInput {
-        package_tokens: None,
-        selection: PanelSelection::NPick,
-        roster: Vec::new(),
-        available_models: availability(&facts),
-        availability_substrate: AvailabilitySubstrate::Host,
-        availability_label: "host".to_string(),
-        panel_spec,
-        facts,
-        runtime_snapshot: None,
-        exclude_route_keys: Vec::new(),
-        operator_exclude_keys: Vec::new(),
-        required_capabilities: None,
-        is_subscription_route: None,
+/// Under the built-in policy of the input's class.
+fn select_panel(input: SelectPanelInput<'_>) -> Result<SelectedPanel, InvalidPanelRequest> {
+    let policy = ClassPanelPolicy::default_for_class(input.panel_spec.class);
+    select_panel_with_policy(input, &DEFAULT_ROUTING_CONFIG, &policy)
+}
+
+fn select_panel_with_policy(
+    input: SelectPanelInput<'_>,
+    config: &RoutingConfig,
+    policy: &ClassPanelPolicy,
+) -> Result<SelectedPanel, InvalidPanelRequest> {
+    select_panel_with_availability(
+        input,
+        config,
+        policy,
+        &PanelSelectionContext::default(),
+        &HashMap::new(),
+    )
+}
+
+/// The best `top_k` families, without a floor or an extra seat.
+fn best(top_k: usize) -> ClassPanelPolicy {
+    ClassPanelPolicy {
+        top_k,
+        by: PanelOrder::Iq,
+        extra: 0,
+        extra_by: None,
+        floor: None,
     }
 }
 
@@ -139,79 +133,16 @@ fn package_facts() -> Vec<ModelFact> {
 }
 
 #[test]
-fn oversized_roster_pin_is_replaced_using_automatic_lineage_rules() {
+fn package_refusal_names_binding_seat_limits_and_fitting_width() {
     let facts = package_facts();
-    let mut input = panel_input(facts.clone(), spec(2, 80.0, PanelDiversity::Family));
-    input.roster = roster(&facts[..2]);
-    input.package_tokens = Some(227_000);
-    let panel = select_panel(input).unwrap();
-    assert!(panel.shortfall.is_none());
-    assert_eq!(
-        panel
-            .members
-            .iter()
-            .map(|member| member.route_key.as_str())
-            .collect::<Vec<_>>(),
-        ["p/replacement", "p/kept"]
-    );
-    assert_eq!(panel.members[0].context_window, Some(1_000_000));
-    let policy = panel.policy.as_ref().unwrap();
-    assert_eq!(policy.replacements.len(), 1);
-    assert_eq!(policy.replacements[0].replaced_route_key, "p/small");
-    assert_eq!(
-        policy.replacements[0].replacement_route_key,
-        "p/replacement"
-    );
-    assert_eq!(
-        policy.replacements[0].reason,
-        "package 227000 tokens exceeds p/small ceiling 210000 tokens"
-    );
-}
-
-#[test]
-fn roster_package_refusal_names_binding_seat_limits_and_zero_fitting_width() {
-    let facts = package_facts();
-    let mut input = panel_input(facts.clone(), spec(2, 80.0, PanelDiversity::Family));
-    input.roster = roster(&facts[..2]);
-    input.package_tokens = Some(500_000);
-    let panel = select_panel(input).unwrap();
-    let refusal = panel.shortfall.unwrap();
-    assert_eq!(refusal.code, PanelShortfallCode::PackageUnmeetable);
-    assert_eq!(refusal.detail, "The evidence package is 500,000 tokens; none of the 2 panel seats can read that much. p/kept can read up to 460,000 tokens. p/small can read up to 210,000 tokens. A seat gives evidence half of its context window after reserving room for its answer and prompt; the other half is kept for the panel's discussion. Narrow the evidence (line ranges or fewer includes) or set a smaller roster in the project's athena.members setting. Nothing was sent to a model and no evidence was cut.");
-    assert!(panel.members.is_empty());
-    for (model, detail) in [
-        (
-            "p/small",
-            "package 500000 tokens exceeds p/small ceiling 210000 tokens",
-        ),
-        (
-            "p/kept",
-            "package 500000 tokens exceeds p/kept ceiling 460000 tokens",
-        ),
-    ] {
-        assert!(refusal.causes.iter().any(|cause| {
-            cause.model == model
-                && cause.reason == PanelCauseReason::PackageExceedsCeiling
-                && cause
-                    .detail
-                    .as_deref()
-                    .is_some_and(|value| value.starts_with(detail))
-        }));
-    }
-}
-
-#[test]
-fn automatic_package_refusal_names_binding_seat_limits_and_fitting_width() {
-    let facts = package_facts();
-    let mut panel_spec = spec(4, 80.0, PanelDiversity::Family);
-    panel_spec.class = PanelClass::Spec;
-    let mut input = n_pick_input(facts, panel_spec);
+    let mut input = panel_input(facts);
+    input.panel_spec.class = PanelClass::Spec;
     input.package_tokens = Some(227_000);
     let panel = select_panel(input).unwrap();
     assert_eq!(panel.members.len(), 2);
     let refusal = panel.shortfall.unwrap();
     assert_eq!(refusal.code, PanelShortfallCode::PackageUnmeetable);
-    assert_eq!(refusal.detail, "The evidence package is 227,000 tokens; only 2 of the 4 panel seats can read that much. p/small can read up to 210,000 tokens. A seat gives evidence half of its context window after reserving room for its answer and prompt; the other half is kept for the panel's discussion. Narrow the evidence (line ranges or fewer includes) or set a smaller roster in the project's athena.members setting. Nothing was sent to a model and no evidence was cut.");
+    assert_eq!(refusal.detail, "The evidence package is 227,000 tokens; only 2 of the 4 panel seats can read that much. p/small can read up to 210,000 tokens. A seat gives evidence half of its context window after reserving room for its answer and prompt; the other half is kept for the panel's discussion. Narrow the evidence (line ranges or fewer includes) or lower the number of models for this kind of panel in the AI Model Routing settings. Nothing was sent to a model and no evidence was cut.");
 }
 
 #[test]
@@ -225,74 +156,21 @@ fn package_refusal_bounds_the_rejected_seat_listing_in_selection_order() {
             )
         })
         .collect();
-    let mut input = panel_input(facts, spec(6, 80.0, PanelDiversity::Family));
+    let mut input = panel_input(facts);
     input.package_tokens = Some(1_234_567);
-    let panel = select_panel(input).unwrap();
+    let panel = select_panel_with_policy(input, &DEFAULT_ROUTING_CONFIG, &best(6)).unwrap();
     let refusal = panel.shortfall.unwrap();
     assert_eq!(refusal.code, PanelShortfallCode::PackageUnmeetable);
-    assert_eq!(refusal.detail, "The evidence package is 1,234,567 tokens; none of the 6 panel seats can read that much. p/small-1 can read up to 26,000 tokens. p/small-2 can read up to 26,000 tokens. p/small-3 can read up to 26,000 tokens. p/small-4 can read up to 26,000 tokens. 2 more seats are too small. A seat gives evidence half of its context window after reserving room for its answer and prompt; the other half is kept for the panel's discussion. Narrow the evidence (line ranges or fewer includes) or set a smaller roster in the project's athena.members setting. Nothing was sent to a model and no evidence was cut.");
+    assert_eq!(refusal.detail, "The evidence package is 1,234,567 tokens; none of the 6 panel seats can read that much. p/small-1 can read up to 26,000 tokens. p/small-2 can read up to 26,000 tokens. p/small-3 can read up to 26,000 tokens. p/small-4 can read up to 26,000 tokens. 2 more seats are too small. A seat gives evidence half of its context window after reserving room for its answer and prompt; the other half is kept for the panel's discussion. Narrow the evidence (line ranges or fewer includes) or lower the number of models for this kind of panel in the AI Model Routing settings. Nothing was sent to a model and no evidence was cut.");
 }
 
 #[test]
-fn package_substitution_obeys_exclusion_quota_and_iq_admission() {
-    for blocker in ["caller", "operator", "quota", "iq"] {
-        let mut facts = package_facts();
-        if blocker == "iq" {
-            facts[3].scores.elo = 100.0;
-        }
-        let mut input = panel_input(facts.clone(), spec(2, 80.0, PanelDiversity::Family));
-        input.roster = roster(&facts[..2]);
-        input.package_tokens = Some(227_000);
-        match blocker {
-            "caller" => input.exclude_route_keys = vec!["p/replacement".into()],
-            "operator" => input.operator_exclude_keys = vec!["p/replacement".into()],
-            "quota" => {
-                input.runtime_snapshot = Some(ModelRouteStateSnapshot {
-                    now: 1.0,
-                    by_route: HashMap::from([(
-                        "p/replacement".into(),
-                        RouteRuntimeState {
-                            quota_exhausted_until: Some(20.0),
-                            ..Default::default()
-                        },
-                    )]),
-                    ..Default::default()
-                })
-            }
-            _ => {}
-        }
-        assert_eq!(
-            select_panel_with_policy(
-                input,
-                &DEFAULT_ROUTING_CONFIG,
-                &ClassPanelPolicy {
-                    top_k: 2,
-                    by: PanelOrder::Eq,
-                    extra: 0,
-                    extra_by: None,
-                    floor: Some(80),
-                }
-            )
-            .unwrap()
-            .shortfall
-            .unwrap()
-            .code,
-            PanelShortfallCode::PackageUnmeetable,
-            "{blocker}"
-        );
-    }
-}
-
-#[test]
-fn a_fitting_package_preserves_pins_and_automatic_runner_ups_fit() {
-    let facts = package_facts();
-    let mut input = panel_input(facts.clone(), spec(2, 80.0, PanelDiversity::Family));
-    input.roster = roster(&facts[..2]);
-    input.package_tokens = Some(210_000);
-    assert_eq!(select_panel(input).unwrap().members[0].route_key, "p/small");
-    let mut automatic = n_pick_input(facts, spec(1, 80.0, PanelDiversity::Family));
-    automatic.package_tokens = Some(227_000);
-    let panel = select_panel(automatic).unwrap();
+fn seats_and_runner_ups_fit_the_package() {
+    let mut input = panel_input(package_facts());
+    input.package_tokens = Some(227_000);
+    let panel = select_panel(input).unwrap();
+    assert!(!panel.members.is_empty());
+    assert!(!panel.runner_up.is_empty());
     assert!(panel
         .members
         .iter()
@@ -304,13 +182,13 @@ fn a_fitting_package_preserves_pins_and_automatic_runner_ups_fit() {
 }
 
 #[test]
-fn operator_exclusion_fences_automatic_seats_and_names_its_own_cause() {
+fn operator_exclusion_fences_seats_and_names_its_own_cause() {
     let facts = vec![
         fact("fenced", 1_800.0, Some("a")),
         fact("kept", 1_700.0, Some("b")),
         fact("rerouted", 1_650.0, Some("c")),
     ];
-    let mut input = n_pick_input(facts, spec(3, 0.0, PanelDiversity::None));
+    let mut input = panel_input(facts);
     input.operator_exclude_keys = vec!["p/fenced".into()];
     // The caller's own exclusion of a DIFFERENT route must stay distinguishable
     // from the operator's: one is fixed by editing a config, the other by asking
@@ -353,7 +231,7 @@ fn iq_floor_uses_the_request_elo_frontier() {
         fact("just-below", target - 0.01, Some("b")),
     ];
     let selected = select_panel_with_policy(
-        n_pick_input(facts, spec(3, 70.0, PanelDiversity::None)),
+        panel_input(facts),
         &DEFAULT_ROUTING_CONFIG,
         &ClassPanelPolicy {
             top_k: 3,
@@ -376,13 +254,10 @@ fn iq_floor_uses_the_request_elo_frontier() {
     );
 
     let selected = select_panel_with_policy(
-        n_pick_input(
-            vec![
-                fact("frontier", top, Some("a")),
-                fact("too-low", top - 0.1, Some("b")),
-            ],
-            spec(2, 100.0, PanelDiversity::None),
-        ),
+        panel_input(vec![
+            fact("frontier", top, Some("a")),
+            fact("too-low", top - 0.1, Some("b")),
+        ]),
         &DEFAULT_ROUTING_CONFIG,
         &ClassPanelPolicy {
             top_k: 2,
@@ -396,12 +271,16 @@ fn iq_floor_uses_the_request_elo_frontier() {
     assert_eq!(selected.members.len(), 1);
     assert_eq!(selected.members[0].route_key, "p/frontier");
 
-    let no_floor = select_panel(panel_input(
-        vec![fact("low-elo", 15.0, Some("a"))],
-        spec(1, 0.0, PanelDiversity::None),
-    ))
+    let no_floor = select_panel_with_policy(
+        panel_input(vec![
+            fact("frontier", top, Some("a")),
+            fact("low-elo", 15.0, Some("b")),
+        ]),
+        &DEFAULT_ROUTING_CONFIG,
+        &best(2),
+    )
     .unwrap();
-    assert_eq!(no_floor.members[0].route_key, "p/low-elo");
+    assert_eq!(no_floor.members[1].route_key, "p/low-elo");
     assert!(no_floor.shortfall.is_none());
 }
 
@@ -462,86 +341,29 @@ fn admission_is_shared_not_reimplemented() {
     assert_eq!(singular_rejections["p/quota"], "quota_exhausted");
     assert_eq!(singular_rejections["p/incapable"], "missing_vision");
 
-    let mut panel_roster = roster(&facts);
-    panel_roster.push(PanelRosterEntry {
-        model: "p/missing".into(),
-        prompt_params: Map::new(),
-    });
-    let panel = select_panel(SelectPanelInput {
-        package_tokens: None,
-        selection: PanelSelection::Roster,
-        panel_spec: spec(5, 0.0, PanelDiversity::None),
-        roster: panel_roster,
-        facts,
-        runtime_snapshot: Some(snapshot),
-        exclude_route_keys: vec!["p/excluded".into()],
-        // Provider-wide operator fence: if the standing policy leaked into a pinned
-        // roster it would empty this panel outright, not merely drop one seat.
-        operator_exclude_keys: vec!["p".into()],
-        required_capabilities: capabilities,
-        available_models: available,
-        availability_substrate: AvailabilitySubstrate::Host,
-        availability_label: "host".to_string(),
-        is_subscription_route: None,
-    })
-    .unwrap();
+    let mut input = panel_input(facts);
+    input.available_models = available;
+    input.runtime_snapshot = Some(snapshot.clone());
+    input.exclude_route_keys = vec!["p/excluded".into()];
+    input.required_capabilities = capabilities;
+    let panel = select_panel(input).unwrap();
+    assert_eq!(panel.members.len(), 1);
+    assert_eq!(panel.members[0].route_key, "p/winner");
     let causes = &panel.shortfall.unwrap().causes;
-    // Roster pins BYPASS the exclusion list by design (pins are the deliberate
-    // way to seat reserve-listed models), so `p/excluded` must NOT appear as a
-    // cause; the other admission gates still apply to pins.
     for (model, reason) in [
+        ("p/excluded", PanelCauseReason::Excluded),
         ("p/unavailable", PanelCauseReason::Unavailable),
         ("p/quota", PanelCauseReason::QuotaExhausted),
         ("p/incapable", PanelCauseReason::Capability),
-        ("p/missing", PanelCauseReason::MissingFact),
     ] {
         assert!(causes
             .iter()
             .any(|cause| cause.model == model && cause.reason == reason));
     }
-    assert!(
-        !causes.iter().any(|cause| matches!(
-            cause.reason,
-            PanelCauseReason::Excluded | PanelCauseReason::ExcludedByOperator
-        )),
-        "roster pins must bypass both the caller and operator exclusion lists"
-    );
-    assert!(
-        panel.members.iter().any(|m| m.route_key == "p/excluded"),
-        "the excluded-but-pinned model must be seated"
-    );
-    assert!(
-        panel.members.iter().any(|m| m.route_key == "p/winner"),
-        "an operator-excluded provider stays seatable through a deliberate pin"
-    );
 
-    let exhausted = vec![fact("only", 60.0, Some("a"))];
-    let panel = select_panel(SelectPanelInput {
-        package_tokens: None,
-        selection: PanelSelection::Roster,
-        panel_spec: spec(1, 0.0, PanelDiversity::None),
-        roster: roster(&exhausted),
-        available_models: availability(&exhausted),
-        facts: exhausted,
-        runtime_snapshot: Some(ModelRouteStateSnapshot {
-            now: 10.0,
-            by_route: HashMap::from([(
-                "p/only".into(),
-                RouteRuntimeState {
-                    quota_exhausted_until: Some(20.0),
-                    ..Default::default()
-                },
-            )]),
-            ..Default::default()
-        }),
-        exclude_route_keys: Vec::new(),
-        operator_exclude_keys: Vec::new(),
-        required_capabilities: None,
-        availability_substrate: AvailabilitySubstrate::Host,
-        availability_label: "host".to_string(),
-        is_subscription_route: None,
-    })
-    .unwrap();
+    let mut input = panel_input(vec![fact("quota", 60.0, Some("a"))]);
+    input.runtime_snapshot = Some(snapshot);
+    let panel = select_panel(input).unwrap();
     assert!(
         panel.members.is_empty(),
         "panel selection must not break glass"
@@ -557,19 +379,19 @@ fn an_availability_rejection_names_the_substrate_whose_list_was_consulted() {
     // availability rejection verbatim.
     let detail_for = |substrate: AvailabilitySubstrate, label: &str| {
         let facts = vec![fact("absent", 1_700.0, Some("a"))];
-        let mut input = panel_input(facts, spec(1, 0.0, PanelDiversity::None));
+        let mut input = panel_input(facts);
         input.available_models = HashSet::new();
         input.availability_substrate = substrate;
         input.availability_label = label.to_string();
         let causes = select_panel(input)
             .unwrap()
             .shortfall
-            .expect("an unavailable pin leaves the panel short")
+            .expect("an unavailable model leaves the panel short")
             .causes;
         let cause = causes
             .into_iter()
             .find(|cause| cause.model == "p/absent")
-            .expect("the unavailable pin is reported");
+            .expect("the unavailable model is reported");
         assert_eq!(cause.reason, PanelCauseReason::Unavailable);
         cause.detail
     };
@@ -591,13 +413,13 @@ fn an_availability_rejection_names_the_substrate_whose_list_was_consulted() {
     );
 }
 
-/// A pinned seat whose send failed on quota in one round is asked about again
-/// in the next with the wall recorded on its route. It must read as a quota
+/// A seat whose send failed on quota in one round is asked about again in the
+/// next with the wall recorded on its route. It must read as a quota
 /// wall carrying the reset it is waiting for, on either substrate's list: a
 /// seat reported `unavailable` sends the reader looking for a missing provider
 /// when the fix is waiting for the window to reset.
 #[test]
-fn a_pinned_seat_walled_by_quota_reads_as_quota_with_its_reset() {
+fn a_seat_walled_by_quota_reads_as_quota_with_its_reset() {
     for substrate in [
         AvailabilitySubstrate::Host,
         AvailabilitySubstrate::BrocaServedCatalog,
@@ -606,7 +428,7 @@ fn a_pinned_seat_walled_by_quota_reads_as_quota_with_its_reset() {
             [(Some(61_000.0), None), (None, Some(61_000.0))]
         {
             let walled = vec![fact("walled", 1_700.0, Some("a"))];
-            let mut input = panel_input(walled, spec(1, 0.0, PanelDiversity::None));
+            let mut input = panel_input(walled);
             input.availability_substrate = substrate;
             input.runtime_snapshot = Some(ModelRouteStateSnapshot {
                 now: 1_000.0,
@@ -629,14 +451,14 @@ fn a_pinned_seat_walled_by_quota_reads_as_quota_with_its_reset() {
                 ..Default::default()
             });
             let panel = select_panel(input).unwrap();
-            assert!(panel.members.is_empty(), "a walled pin does not sit");
+            assert!(panel.members.is_empty(), "a walled model does not sit");
             let cause = panel
                 .shortfall
-                .expect("the walled pin leaves the panel short")
+                .expect("the walled model leaves the panel short")
                 .causes
                 .into_iter()
                 .find(|cause| cause.model == "p/walled")
-                .expect("the walled pin is reported");
+                .expect("the walled model is reported");
             assert_eq!(
                 cause.reason,
                 PanelCauseReason::QuotaExhausted,
@@ -666,13 +488,10 @@ fn reserved_headroom_panel_cause_publishes_structured_reset_without_prose_timest
         scoped_windows: Vec::new(),
         prepaid_credits: false,
     };
-    let mut input = panel_input(
-        vec![
-            fact("sub", 1_700.0, Some("a")),
-            fact("plain", 1_700.0, Some("b")),
-        ],
-        spec(2, 0.0, PanelDiversity::None),
-    );
+    let mut input = panel_input(vec![
+        fact("sub", 1_700.0, Some("a")),
+        fact("plain", 1_700.0, Some("b")),
+    ]);
     input.is_subscription_route = Some(Box::new(|route| route.model_id == "sub"));
     input.runtime_snapshot = Some(ModelRouteStateSnapshot {
         now: 1791682778812.0,
@@ -725,11 +544,7 @@ fn family_diversity_groups_absent_lineage_with_other() {
         fact("also-unlabeled", 57.0, None),
         fact("explicit-other", 56.0, Some("other")),
     ];
-    let family = select_panel(n_pick_input(
-        facts.clone(),
-        spec(3, 0.0, PanelDiversity::Family),
-    ))
-    .unwrap();
+    let family = select_panel(panel_input(facts)).unwrap();
     assert_eq!(family.members.len(), 2);
     assert_eq!(family.members[1].route_key, "p/unlabeled");
     assert_eq!(family.members[1].family.as_deref(), Some("other"));
@@ -743,10 +558,6 @@ fn family_diversity_groups_absent_lineage_with_other() {
         .causes
         .iter()
         .any(|cause| cause.reason == PanelCauseReason::FamilyUnlabeled));
-    let roster = select_panel(panel_input(facts, spec(5, 0.0, PanelDiversity::None))).unwrap();
-    assert!(roster.members.iter().any(
-        |member| member.route_key == "p/unlabeled" && member.family.as_deref() == Some("other")
-    ));
 }
 
 #[test]
@@ -758,10 +569,11 @@ fn seated_members_and_runner_ups_keep_fact_output_caps() {
     uncapped.max_output_tokens = None;
     uncapped.context_window = None;
 
-    let panel = select_panel(panel_input(
-        vec![capped, uncapped],
-        spec(1, 0.0, PanelDiversity::None),
-    ))
+    let panel = select_panel_with_policy(
+        panel_input(vec![capped, uncapped]),
+        &DEFAULT_ROUTING_CONFIG,
+        &best(1),
+    )
     .unwrap();
 
     assert_eq!(panel.members[0].max_output_tokens, Some(8_000));
@@ -770,7 +582,7 @@ fn seated_members_and_runner_ups_keep_fact_output_caps() {
     assert_eq!(serialized["members"][0]["maxOutputTokens"], json!(8_000));
     assert!(serialized["runnerUp"][0].get("maxOutputTokens").is_none());
     // The context window rides with the seat so the consult can size its
-    // package from the seated roster without a second catalog lookup.
+    // package from the seated models without a second catalog lookup.
     assert_eq!(panel.members[0].context_window, Some(500_000));
     assert_eq!(serialized["members"][0]["contextWindow"], json!(500_000));
     assert!(serialized["runnerUp"][0].get("contextWindow").is_none());
@@ -785,11 +597,10 @@ fn ordering_temperature_and_promotion() {
     let mut slow_sub = fact("slow-sub", 60.0, Some("c"));
     slow_sub.scores.speed = 60.0;
     let facts = vec![slow_sub, high, fast_sub];
-    let mut panel_spec = spec(2, 0.0, PanelDiversity::Family);
-    panel_spec.temperature_spread = Some(vec![0.2]);
-    let mut input = panel_input(facts, panel_spec);
+    let mut input = panel_input(facts);
+    input.panel_spec.temperature_spread = Some(vec![0.2]);
     input.is_subscription_route = Some(Box::new(|route| route.model_id.ends_with("sub")));
-    let panel = select_panel(input).unwrap();
+    let panel = select_panel_with_policy(input, &DEFAULT_ROUTING_CONFIG, &best(2)).unwrap();
     assert_eq!(panel.members[0].route_key, "p/high", "iq orders first");
     assert_eq!(panel.members[1].route_key, "p/fast-sub");
     assert_eq!(panel.members[0].temperature, Some(0.2));
@@ -821,42 +632,27 @@ fn ordering_temperature_and_promotion() {
         "the promoted spare inherits the failed slot temperature"
     );
 
-    let facts = vec![fact("one", 60.0, Some("a"))];
-    let mut panel_spec = spec(1, 0.0, PanelDiversity::None);
-    panel_spec.temperature_spread = Some(vec![0.1, 0.9]);
-    let panel = select_panel(panel_input(facts, panel_spec)).unwrap();
+    let mut input = panel_input(vec![fact("one", 60.0, Some("a"))]);
+    input.panel_spec.temperature_spread = Some(vec![0.1, 0.9]);
+    let panel = select_panel_with_policy(input, &DEFAULT_ROUTING_CONFIG, &best(1)).unwrap();
     assert_eq!(panel.members[0].temperature, Some(0.1));
 }
 
 #[test]
 fn shortfall_precedence_and_empty_success() {
-    let unavailable = fact("unavailable", 60.0, Some("a"));
-    let zero_admission = select_panel(SelectPanelInput {
-        package_tokens: None,
-        selection: PanelSelection::Roster,
-        panel_spec: spec(1, 100.0, PanelDiversity::Family),
-        roster: roster(std::slice::from_ref(&unavailable)),
-        facts: vec![unavailable],
-        available_models: HashSet::new(),
-        availability_substrate: AvailabilitySubstrate::Host,
-        availability_label: "host".to_string(),
-        runtime_snapshot: None,
-        exclude_route_keys: Vec::new(),
-        operator_exclude_keys: Vec::new(),
-        required_capabilities: None,
-        is_subscription_route: None,
-    })
-    .unwrap();
+    let mut input = panel_input(vec![fact("unavailable", 60.0, Some("a"))]);
+    input.available_models = HashSet::new();
+    let zero_admission = select_panel(input).unwrap();
     assert_eq!(
         zero_admission.shortfall.unwrap().code,
         PanelShortfallCode::SizeReduced,
         "zero admission outranks iq and diversity"
     );
 
-    let mut below_input = n_pick_input(
-        vec![fact("top", 100.0, Some("top")), fact("below", 40.0, None)],
-        spec(2, 100.0, PanelDiversity::Family),
-    );
+    let mut below_input = panel_input(vec![
+        fact("top", 100.0, Some("top")),
+        fact("below", 40.0, None),
+    ]);
     below_input.runtime_snapshot = Some(ModelRouteStateSnapshot {
         now: 1_000.0,
         by_route: HashMap::from([(
@@ -874,54 +670,29 @@ fn shortfall_precedence_and_empty_success() {
         PanelShortfallCode::IqFloorUnmeetable,
         "the below-floor IQ top seat is refused; lowering the floor adds a family"
     );
-    let diversity = select_panel(n_pick_input(
-        vec![fact("one", 60.0, Some("a"))],
-        spec(2, 0.0, PanelDiversity::Family),
-    ))
-    .unwrap();
+    let diversity = select_panel(panel_input(vec![fact("one", 60.0, Some("a"))])).unwrap();
     assert_eq!(
         diversity.shortfall.unwrap().code,
         PanelShortfallCode::DiversityUnmeetable
     );
-    // The same one-family single fact through a pinned ROSTER is not a diversity
-    // shortfall: the caller pinned one model and gets one seat (size_reduced).
-    let roster_single = select_panel(panel_input(
-        vec![fact("one", 60.0, Some("a"))],
-        spec(2, 0.0, PanelDiversity::Family),
-    ))
-    .unwrap();
-    assert_eq!(
-        roster_single.shortfall.unwrap().code,
-        PanelShortfallCode::SizeReduced
-    );
-    let size = select_panel(panel_input(
-        vec![fact("one", 60.0, Some("a"))],
-        spec(2, 0.0, PanelDiversity::None),
-    ))
-    .unwrap();
-    assert_eq!(
-        size.shortfall.unwrap().code,
-        PanelShortfallCode::SizeReduced
-    );
 
-    for invalid in [
-        spec(0, 0.0, PanelDiversity::None),
-        spec(9, 0.0, PanelDiversity::None),
-        spec(1, 101.0, PanelDiversity::None),
-    ] {
+    for (top_k, extra, floor) in [(0, 0, None), (8, 1, None), (1, 0, Some(101))] {
+        let policy = ClassPanelPolicy {
+            extra,
+            extra_by: Some(PanelExtraOrder::Iq),
+            floor,
+            ..best(top_k)
+        };
         assert!(matches!(
-            select_panel(panel_input(Vec::new(), invalid)),
+            select_panel_with_policy(panel_input(Vec::new()), &DEFAULT_ROUTING_CONFIG, &policy),
             Err(InvalidPanelRequest(_))
         ));
     }
-    let mut invalid_temperature = spec(1, 0.0, PanelDiversity::None);
-    invalid_temperature.temperature_spread = Some(vec![2.1]);
-    assert!(select_panel(panel_input(Vec::new(), invalid_temperature)).is_err());
+    let mut invalid_temperature = panel_input(Vec::new());
+    invalid_temperature.panel_spec.temperature_spread = Some(vec![2.1]);
+    assert!(select_panel(invalid_temperature).is_err());
 
-    let serialized = serde_json::to_value(
-        select_panel(panel_input(Vec::new(), spec(1, 0.0, PanelDiversity::None))).unwrap(),
-    )
-    .unwrap();
+    let serialized = serde_json::to_value(select_panel(panel_input(Vec::new())).unwrap()).unwrap();
     assert_eq!(serialized["members"], json!([]));
     assert!(!serialized["shortfall"]["causes"]
         .as_array()
@@ -940,14 +711,11 @@ fn policy_eq_reuses_elo_floor_and_fact_prompt_defaults() {
         reasoning_effort: None,
     });
     let selected = select_panel_with_policy(
-        n_pick_input(
-            vec![
-                fact("frontier", top, Some("frontier")),
-                at_boundary,
-                fact("below", target - 0.01, Some("b")),
-            ],
-            spec(3, 70.0, PanelDiversity::None),
-        ),
+        panel_input(vec![
+            fact("frontier", top, Some("frontier")),
+            at_boundary,
+            fact("below", target - 0.01, Some("b")),
+        ]),
         &DEFAULT_ROUTING_CONFIG,
         &ClassPanelPolicy {
             top_k: 3,
@@ -978,14 +746,14 @@ fn routes_with_the_same_capacity_key_collapse_without_static_metadata() {
     let base = fact("shared", 60.0, Some("family"));
     let mut variant = base.clone();
     variant.variant = Some("high".into());
-    let mut panel_spec = spec(2, 0.0, PanelDiversity::None);
-    panel_spec.class = PanelClass::Diagnose;
+    let mut input = panel_input(vec![variant, base]);
+    input.panel_spec.class = PanelClass::Diagnose;
 
-    let selected = select_panel(n_pick_input(vec![variant, base], panel_spec)).unwrap();
+    let selected = select_panel(input).unwrap();
 
     assert_eq!(selected.members.len(), 1);
     assert_eq!(selected.members[0].route_key, "p/shared");
-    assert_eq!(selected.policy.unwrap().sibling_collapses.len(), 1);
+    assert_eq!(selected.policy.sibling_collapses.len(), 1);
 }
 
 #[test]
@@ -996,105 +764,12 @@ fn curated_seed_contains_no_fast_model_ids() {
 }
 
 #[test]
-fn n_pick_needs_no_package_size_inputs() {
-    // The package no longer steers seating: the consult sizes its package from
-    // the seated roster instead, so an n_pick request carries no estimate.
+fn a_panel_needs_no_package_size() {
+    // A caller may size its package from the seated models instead of naming a
+    // size beforehand.
     let facts = vec![fact("one", 60.0, Some("a"))];
-    let selected = select_panel(n_pick_input(facts, spec(1, 0.0, PanelDiversity::None))).unwrap();
+    let selected = select_panel(panel_input(facts)).unwrap();
     assert_eq!(selected.members.len(), 1);
-    let serialized = serde_json::to_value(selected.policy.unwrap()).unwrap();
+    let serialized = serde_json::to_value(selected.policy).unwrap();
     assert!(serialized.get("proDowngradedForSize").is_none());
-}
-
-#[test]
-fn n_pick_applies_shared_availability_exclusion_and_capability_admission() {
-    let excluded = fact("excluded", 60.0, Some("a"));
-    let unavailable = fact("unavailable", 60.0, Some("b"));
-    let mut incapable = fact("incapable", 60.0, Some("c"));
-    incapable.supports_vision = Some(false);
-    let winner = fact("winner", 60.0, Some("d"));
-    let facts = vec![excluded, unavailable, incapable, winner];
-    let mut panel_spec = spec(4, 0.0, PanelDiversity::None);
-    panel_spec.class = PanelClass::Diagnose;
-    let mut input = n_pick_input(facts, panel_spec);
-    input.exclude_route_keys = vec!["p/excluded".into()];
-    input.available_models.remove("p/unavailable");
-    input.required_capabilities = Some(RequiredCapabilities {
-        vision: Some(true),
-        min_context: None,
-    });
-
-    let selected = select_panel(input).unwrap();
-    assert_eq!(selected.members[0].route_key, "p/winner");
-    let causes = selected.shortfall.unwrap().causes;
-    for (model, reason) in [
-        ("p/excluded", PanelCauseReason::Excluded),
-        ("p/unavailable", PanelCauseReason::Unavailable),
-        ("p/incapable", PanelCauseReason::Capability),
-    ] {
-        assert!(causes
-            .iter()
-            .any(|cause| cause.model == model && cause.reason == reason));
-    }
-}
-
-#[test]
-fn roster_mode_is_never_inferred_from_roster_contents() {
-    let facts = vec![fact("available", 60.0, Some("a"))];
-    let mut input = panel_input(facts, spec(1, 0.0, PanelDiversity::None));
-    input.roster.clear();
-    let selected = select_panel(input).unwrap();
-
-    assert!(selected.members.is_empty());
-    assert!(selected.policy.is_none());
-    assert_eq!(
-        selected.shortfall.unwrap().code,
-        PanelShortfallCode::SizeReduced
-    );
-}
-
-#[test]
-fn roster_mode_seats_pins_below_the_iq_floor() {
-    // The floor governs n_pick admission only. A pinned roster is the operator's
-    // statement of who sits: the live incident (2026-08-06, MC audit consult
-    // ct_...3ab81b4661a0) had a pinned 4-seat audit silently halved to sol+opus
-    // because the floor bar (85 -> ~55.05) sat above kimi/qwen's 55.0 facts.
-    let facts = vec![
-        fact("strong-a", 75.0, Some("fam-a")),
-        fact("strong-b", 74.0, Some("fam-b")),
-        fact("pinned-low-c", 40.0, Some("fam-c")),
-        fact("pinned-low-d", 39.0, Some("fam-d")),
-    ];
-    let output = select_panel(panel_input(facts, spec(4, 99.0, PanelDiversity::Family))).unwrap();
-    assert_eq!(
-        output.members.len(),
-        4,
-        "a pinned roster seats every pin regardless of the iq floor: {:?}",
-        output.shortfall
-    );
-    assert!(
-        output.shortfall.is_none(),
-        "full seating means no shortfall record (a floor-rejection would surface here)"
-    );
-}
-
-#[test]
-fn roster_mode_seats_same_family_pins_without_diversity_ejection() {
-    let facts = vec![
-        fact("gpt-a", 60.0, Some("openai-gpt")),
-        fact("claude-x", 60.0, Some("anthropic")),
-        fact("claude-y", 60.0, Some("anthropic")),
-        fact("grok-z", 60.0, Some("xai-grok")),
-    ];
-    let output = select_panel(panel_input(facts, spec(4, 70.0, PanelDiversity::Family))).unwrap();
-    assert_eq!(
-        output.members.len(),
-        4,
-        "an explicit 4-model roster seats all 4 pins even with two anthropic-family members: {:?}",
-        output.shortfall
-    );
-    assert!(
-        output.shortfall.is_none(),
-        "no diversity shortfall for pins"
-    );
 }
