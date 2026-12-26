@@ -392,6 +392,7 @@ pub(super) async fn handle_control_request_with_readiness(
             route_channel,
             epoch,
             principal,
+            consumer_capabilities,
             scope,
             identity,
             ..
@@ -427,17 +428,19 @@ pub(super) async fn handle_control_request_with_readiness(
             )
             .map_err(|e| ModuleError::Message(e.to_string()))?;
             send(writer, response).await?;
-            routes.bind(
-                route_channel,
-                BoundRoute::new(
-                    epoch,
-                    principal.as_ref(),
-                    own,
-                    operator_app,
-                    scope.as_ref(),
-                    &identity.harness,
-                ),
+            let mut bound = BoundRoute::new(
+                epoch,
+                principal.as_ref(),
+                own,
+                operator_app,
+                scope.as_ref(),
+                &identity.harness,
             );
+            // A runner can roll back while its old catalog entry is still visible.
+            // Only the program that opened this channel knows what it can read.
+            bound.account_final_on_resume = consumer_capabilities
+                .is_some_and(|caps| caps.iter().any(|cap| cap == "account-final-on-resume/v1"));
+            routes.bind(route_channel, bound);
             Ok(())
         }
         ModuleControlRequest::HealthCheck {} => {

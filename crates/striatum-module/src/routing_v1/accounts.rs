@@ -143,11 +143,11 @@ fn scoped_admission_key(reference: &str, id: &str) -> String {
     serde_json::to_string(&(reference, id)).unwrap()
 }
 
-/// The admission id a caller sent, from the key it is stored under. For a
-/// session that key is the pair of [`scoped_admission_key`], because two
-/// sessions may send the same id.
+/// A `session-owner:` principal uses a key that pairs the session reference
+/// with the public admission id. For other principals the key is already the
+/// public id, even if it happens to look like a pair.
 pub(crate) fn sent_admission_id(principal: &str, key: String) -> String {
-    if principal.starts_with("session:") {
+    if principal.starts_with("session-owner:") {
         if let Ok((_, id)) = serde_json::from_str::<(String, String)>(&key) {
             return id;
         }
@@ -459,6 +459,7 @@ async fn account_for_under(
                     Question {
                         surface,
                         original,
+                        selection: selection_id,
                         caller,
                         card: requested_card(params)
                             .or_else(|| purchased_credit_card(deps, selection)),

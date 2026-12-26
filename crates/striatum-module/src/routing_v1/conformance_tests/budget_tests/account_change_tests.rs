@@ -29,7 +29,7 @@ async fn observed(runner: &Route, observation: Value) {
     assert_eq!(ty, FrameType::Response, "{answer}");
 }
 
-async fn key_refused(runner: &Route, admitted: &Value) {
+pub(super) async fn key_refused(runner: &Route, admitted: &Value) {
     observed(
         runner,
         json!({"kind":"credential_refused","event_id":"key-refused",
@@ -37,6 +37,12 @@ async fn key_refused(runner: &Route, admitted: &Value) {
             "credential_id":admitted["account"]["credential_id"]}),
     )
     .await;
+}
+
+/// The id under which `fixture-moved` extends the hold of `fixture-run`.
+pub(super) fn reassignment_extension(ask: &Value) -> String {
+    let credential = ask["credential_id"].as_str().unwrap();
+    super::paid_move_tests::extension_id("fixture-run", "reassignment", "fixture-moved", credential)
 }
 
 fn refuse() -> Value {
@@ -102,7 +108,8 @@ async fn reassigning_extends_the_hold_of_the_run_it_moves() {
     assert_eq!(moved["result"]["budget_hold"], first["budget_hold"]);
     let calls = owner.calls.lock().unwrap();
     assert_eq!(calls.len(), 2, "{calls:?}");
-    assert_eq!(calls[1]["params"]["request_id"], "fixture-moved");
+    let ask = &calls[1]["params"];
+    assert_eq!(ask["request_id"], reassignment_extension(ask));
     assert_eq!(calls[1]["params"]["hold_id"], HOLD);
 }
 
@@ -149,14 +156,14 @@ async fn renewing_repeats_the_question_of_the_run_it_renews() {
 }
 
 /// The hold's id lives in memory only. After a restart the run's own id gets
-/// it back; the reassignment's id would place a second one.
+/// it back; another id would place a second one.
 #[tokio::test]
 async fn reassigning_after_a_restart_asks_under_the_runs_own_id() {
     let (subject, runner) = setup(true, false).await;
     let owner = Provider::register(
         &subject.harness(),
-        running_owner(),
-        vec![Some(allow()), Some(allow())],
+        searching_owner(),
+        vec![Some(allow()), Some(allow()), Some(allow())],
     )
     .await;
     let first = started(&runner).await;
@@ -174,19 +181,20 @@ async fn reassigning_after_a_restart_asks_under_the_runs_own_id() {
         .await;
     assert_eq!(ty, FrameType::Response, "{moved}");
     let calls = owner.calls.lock().unwrap();
-    assert_eq!(calls.len(), 2, "{calls:?}");
+    assert_eq!(calls.len(), 3, "{calls:?}");
     assert_eq!(calls[1]["params"]["request_id"], "fixture-run");
     assert!(calls[1]["params"].get("hold_id").is_none(), "{calls:?}");
+    assert_eq!(calls[2]["params"]["hold_id"], HOLD);
 }
 
-/// The tracker may still have the hold after routing has lost its id. The
-/// original request id finds the hold, but the new sign-in's limit still applies.
+/// The tracker may still have the hold after routing has lost its id. A limit
+/// that refuses even the search for that hold refuses the move as well.
 #[tokio::test]
 async fn a_move_after_restart_respects_the_new_keys_limit_without_releasing_the_runs_hold() {
     let (subject, runner) = setup(true, false).await;
     let owner = Provider::register(
         &subject.harness(),
-        running_owner(),
+        searching_owner(),
         vec![Some(allow()), Some(refuse())],
     )
     .await;
@@ -211,9 +219,10 @@ async fn a_move_after_restart_respects_the_new_keys_limit_without_releasing_the_
     let retry = &calls[1]["params"];
     assert_eq!(retry["request_id"], "fixture-run");
     assert!(retry.get("hold_id").is_none());
-    assert!(retry["est_cost_nanos"].as_u64().unwrap() > 0);
-    assert!(retry["credential_id"].is_string());
-    assert_ne!(retry["credential_id"], first["account"]["credential_id"]);
+    // The search names no key, so its refusal is about all of them.
+    // `paid_move_tests` has the refusal of the new key alone.
+    assert_eq!(retry["est_cost_nanos"], 0);
+    assert!(retry.get("credential_id").is_none());
 }
 
 /// A card for a move nobody waits for any more must not stay open once the
@@ -252,7 +261,8 @@ async fn the_end_of_a_run_withdraws_the_card_of_its_reassignment() {
     assert_eq!(calls.len(), 4, "{calls:?}");
     assert_eq!(
         calls[3],
-        json!({"method":"budget.withdraw","params":{"request_id":"fixture-moved"}})
+        json!({"method":"budget.withdraw","params":{
+            "request_id":reassignment_extension(&calls[1]["params"])}})
     );
 }
 
