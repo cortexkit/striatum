@@ -285,6 +285,14 @@ fn paid_keys_schema() -> BTreeMap<String, Value> {
     BTreeMap::from([("/properties/paid_keys".into(), entry.clone())])
 }
 
+/// The same with the description that set 1.2 was published with.
+fn paid_keys_schema_of_set_two() -> BTreeMap<String, Value> {
+    let mut schema = paid_keys_schema();
+    let entry = schema.get_mut("/properties/paid_keys").unwrap();
+    entry["description"] = json!("Whether routing uses a pay-per-use key by itself only when no plan can do the job (`after_plans`), or whenever it is cheaper (`by_price`).");
+    schema
+}
+
 #[tokio::test]
 async fn settings_page_frames_match_the_desktop_samples() {
     let _clock = crate::InjectedClock::set(NOW);
@@ -544,7 +552,7 @@ async fn settings_page_frames_match_the_desktop_samples() {
     record_set(
         "route-settings-page-v1.2",
         [
-            ("config-schema.json", paid_keys_schema()),
+            ("config-schema.json", paid_keys_schema_of_set_two()),
             ("page.json", built_in_samples().await),
             ("simulate.json", used_up_week_samples().await),
         ],
@@ -561,7 +569,14 @@ async fn settings_page_frames_match_the_desktop_samples() {
     // classification uses a paid model that nobody has allowed.
     let [(page, mut pages), simulations] = classification_samples().await;
     pages.extend(unread_plan_samples().await);
-    record_set("route-settings-page-v1.6", [(page, pages), simulations]);
+    record_set(
+        "route-settings-page-v1.6",
+        [
+            ("config-schema.json", paid_keys_schema()),
+            (page, pages),
+            simulations,
+        ],
+    );
 }
 
 fn record_set<const N: usize>(set: &str, files: [(&str, BTreeMap<String, Value>); N]) {

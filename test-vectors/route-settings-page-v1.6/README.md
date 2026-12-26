@@ -43,8 +43,13 @@ single plan or model. Each entry has `target` (`{"plan": id}` or `{"model": id}`
 and `value`. A model is listed only when it differs from its plan. Without
 exceptions the member is missing.
 
+`paid_keys` in `config-schema.json` has a longer description than in set 1.2:
+with `after_plans`, a plan that pauses for a moment is waited for, and a plan's
+larger model comes before a pay-per-use key. Values and members are the same.
+
 | File | Case | Scenario |
 | --- | --- | --- |
+| `config-schema.json` | `/properties/paid_keys` | The setting with its new description. |
 | `page.json` | `classification-jobs` | `broca.classifier.mail` has jobs of three difficulties, and each goes to another model. `broca.classifier` has none. `reach` stays null in the cells of both tasks. |
 | `simulate.json` | `classification-job` | A job of middle difficulty. `reach` comes from the models' grades for decisions, and EQ never matters. |
 | `simulate.json` | `classification-without-one-plan` | An easy job when the plan of the cheapest model has no quota left. |
