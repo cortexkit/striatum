@@ -1913,7 +1913,12 @@ pub(crate) async fn cleanup_legacy_budget(
         _ => return,
     };
     if let Some(budget) = super::budget::Budget::for_connection(deps.broca_credentials) {
-        budget.end_run((principal, id.to_owned()), end).await;
+        let took_back = budget.end_run((principal, id.to_owned()), end).await;
+        // A run that waits for a spending answer has no admission, so the writer
+        // found nothing to release. Its card counts all the same.
+        if took_back && method == ACCOUNT_RELEASE_OP {
+            result["release"]["released"] = json!(true);
+        }
     }
 }
 

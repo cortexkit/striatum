@@ -690,7 +690,9 @@ impl Budget {
     /// No runner is left to release the hold of an admission that ended unused,
     /// perhaps because the answer that named the hold got lost, and an open hold
     /// counts as spent when it expires.
-    pub(crate) async fn end_run(&self, original: Key, end: End) {
+    ///
+    /// Whether anything was withdrawn or given back.
+    pub(crate) async fn end_run(&self, original: Key, end: End) -> bool {
         // A cancellation can arrive before the verdict that opens the card or
         // places the hold. An admission granted meanwhile is as unused as one
         // that was there before.
@@ -765,15 +767,19 @@ impl Budget {
             };
             (cards, hold)
         };
+        let gives_back = hold.is_some();
         if let Some((owner, hold_id)) = hold {
             if let Some(endpoint) = self.1.endpoint_for(owner.as_deref()) {
                 self.1.release(endpoint, &hold_id).await;
             }
         }
-        self.withdraw_cards(cards).await;
+        self.withdraw_cards(cards).await || gives_back
     }
 
-    async fn withdraw_cards(&self, cards: HashMap<String, PendingCard>) {
+    /// Whether the Spending Tracker took any of the cards back. One that was
+    /// answered already stays as it is.
+    async fn withdraw_cards(&self, cards: HashMap<String, PendingCard>) -> bool {
+        let mut any = false;
         for (request_id, card) in cards {
             if self
                 .1
@@ -781,12 +787,14 @@ impl Budget {
                 .await
                 .is_some_and(|reply| reply.withdrawn)
             {
+                any = true;
                 crate::info_operator(format!(
                     "[striatum] INFO: withdrew spending card {:?} for request {request_id:?}",
                     card.card_id
                 ));
             }
         }
+        any
     }
 
     /// Forget the question of `original` and withdraw its cards.

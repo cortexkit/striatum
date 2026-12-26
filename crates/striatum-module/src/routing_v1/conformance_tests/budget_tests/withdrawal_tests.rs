@@ -24,11 +24,18 @@ fn pending() -> Value {
     json!({"decision":"pending","limit":limit(),"card_id":"fixture-card"})
 }
 
-async fn cancel(runner: &Route, id: &str) {
+/// Whether the release took anything back.
+async fn cancel(runner: &Route, id: &str) -> bool {
     let (ty, response) = runner
         .call("route.account_release", &json!({"admission_id":id}))
         .await;
     assert_eq!(ty, FrameType::Response, "{response}");
+    let release = &response["result"]["release"];
+    assert_eq!(release["admission_id"], id, "{response}");
+    if release["state"].is_null() {
+        assert_eq!(release["lease_ended"], false, "{response}");
+    }
+    release["released"].as_bool().unwrap()
 }
 
 #[tokio::test]
@@ -53,10 +60,11 @@ async fn cancelled_run_withdraws_its_pending_card_once() {
             .push(json!({"module":"other-runner"}));
     });
     let other = subject.harness().bind(reserved("other-runner"), None).await;
-    cancel(&other, id).await;
+    assert!(!cancel(&other, id).await);
     assert_eq!(owner.calls.lock().unwrap().len(), 1);
-    cancel(&runner, id).await;
-    cancel(&runner, id).await;
+    // There is no admission, but the card is gone. The second one finds nothing.
+    assert!(cancel(&runner, id).await);
+    assert!(!cancel(&runner, id).await);
 
     let calls = owner.calls.lock().unwrap();
     assert_eq!(
@@ -100,8 +108,8 @@ async fn withdrawal_false_is_final_for_all_published_replies() {
             runner.call("route.account_for", &request(id)).await.0,
             FrameType::Error
         );
-        cancel(&runner, id).await;
-        cancel(&runner, id).await;
+        assert!(!cancel(&runner, id).await);
+        assert!(!cancel(&runner, id).await);
     }
     let calls = owner.calls.lock().unwrap();
     assert_eq!(calls.len(), ids.len() * 2, "{calls:?}");
