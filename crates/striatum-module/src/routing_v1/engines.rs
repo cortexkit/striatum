@@ -81,6 +81,9 @@ pub(super) const MEDIA_KINDS: &[&str] = &[
     "video",
 ];
 
+/// Why the preview leaves out an engine when the request has a word list.
+const WITHOUT_WORDS: &str = "takes no word list";
+
 fn caller_local_cost() -> Option<FactNumber> {
     Some(FactNumber(0.0))
 }
@@ -231,7 +234,7 @@ fn select_request(
     params: &Value,
     caller: &Caller,
     deps: &Deps<'_>,
-    request: wire::SelectEngineRequest,
+    mut request: wire::SelectEngineRequest,
     media: Option<&SelectMediaRequest>,
     search: Option<&SelectSearchRequest>,
     mut evaluation: Option<&mut MediaEvaluation>,
@@ -514,6 +517,10 @@ fn select_request(
             // dollar price: no module account is charged for the offer.
             if candidate.selected.caller_local {
                 caller_local_cost()
+            } else if candidate.engine.local {
+                // Nobody is billed, but a slow engine must not win by being
+                // free. The module's own list says whether it comes first.
+                None
             } else {
                 media_prices
                     .entry(format!(
@@ -724,12 +731,31 @@ fn select_request(
             )
         })
         .collect();
+    let words = media.is_some() && request.requirements.bias == Some(true);
     if let Some(media) = media {
         super::select::route_keys::refuse_variants("exclude", media.exclude.as_deref(), |key| {
             candidates.iter().any(|candidate| {
                 format!("{}/{}", candidate.engine.provider, candidate.engine.model) == key
             })
         })?;
+        if words {
+            // The shared matching refuses every engine without a word list. One on
+            // this computer can still take the job in some cases (`ranking::rank`),
+            // so only the others leave here.
+            request.requirements.bias = None;
+            candidates.retain(|candidate| {
+                let stays = candidate.engine.kind != request.kind
+                    || candidate.engine.local
+                    || candidate.engine.bias_limit.is_some();
+                if !stays && evaluation.is_some() {
+                    excluded.insert(
+                        format!("{}/{}", candidate.engine.provider, candidate.engine.model),
+                        WITHOUT_WORDS.to_owned(),
+                    );
+                }
+                stays
+            });
+        }
         let mut failed_fact = None;
         candidates.retain(|candidate| {
             if candidate.engine.kind != request.kind {
@@ -860,6 +886,13 @@ fn select_request(
             &top_routes,
             &minimums,
             policy,
+            &ranking::Wishes {
+                preferred: joined
+                    .by_kind
+                    .get(request.kind.as_str())
+                    .map_or(&[], |kind| kind.preferred.as_slice()),
+                words,
+            },
         );
         if let Some(view) = evaluation.as_mut() {
             for candidate in &candidates {
@@ -885,6 +918,12 @@ fn select_request(
                     candidate.engine.provider, candidate.engine.model
                 ));
             }
+            for candidate in &ranked.without_words {
+                excluded.insert(
+                    format!("{}/{}", candidate.engine.provider, candidate.engine.model),
+                    WITHOUT_WORDS.to_owned(),
+                );
+            }
             view.evidence["bar"] = ranked
                 .bar
                 .map_or_else(|| json!({}), |grade| json!({"grade":grade}));
@@ -908,12 +947,26 @@ fn select_request(
             ordering::entry(&request, &candidates, &declared_routes, pin).ok_or_else(|| {
                 Refusal::pin_unavailable(pin, PinUnavailableReason::NotAvailable, None)
             })?
+        } else if let Some(first) = ranked.first.filter(|_| !policy.operator_ladder()) {
+            first
         } else if policy.mode == Some(crate::config_policy::ConsumerMode::Ladder) {
             policy
                 .ladder
                 .iter()
                 .flatten()
-                .find_map(|entry| ordering::entry(&request, &candidates, &declared_routes, entry))
+                .find_map(|entry| {
+                    // Only the person's own order may name an engine that can't take
+                    // the request's words while another one can.
+                    ordering::entry(&request, &candidates, &declared_routes, entry).filter(
+                        |engine| {
+                            policy.operator_ladder()
+                                || !ranked
+                                    .without_words
+                                    .iter()
+                                    .any(|other| std::ptr::eq(*other, *engine))
+                        },
+                    )
+                })
                 .ok_or_else(|| Refusal::no_route(NoRouteReason::NoAvailableModel, None))?
         } else {
             ranked.pick(policy)?
