@@ -76,9 +76,13 @@ impl Rig {
     }
 
     fn command(&self) -> std::process::Command {
-        let root = self.scratch.path();
         let binary = stage_test_binary(Path::new(env!("CARGO_BIN_EXE_ck-striatum")));
-        let mut command = fenced_command(&binary, root);
+        self.command_for(&binary)
+    }
+
+    fn command_for(&self, binary: &Path) -> std::process::Command {
+        let root = self.scratch.path();
+        let mut command = fenced_command(binary, root);
         command
             .current_dir(root)
             .arg("--subc")
@@ -229,6 +233,38 @@ async fn stop(mut child: RoutingChild, peer: &mut (impl AsyncWrite + Unpin), ver
 #[tokio::test]
 async fn hello_uses_socketpair_without_launch_nonce_or_tcp_dial() {
     assert_hello_uses_private_channel().await;
+}
+
+/// A launch through /proc/self/fd/N gives the process a numeric name. Use
+/// a numeric symlink to exercise the same Linux behavior without passing an
+/// extra file descriptor through the registration channel.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn linux_process_name_is_restored_before_hello() {
+    use std::os::unix::process::CommandExt;
+
+    let rig = Rig::with_store().await;
+    let binary = stage_test_binary(Path::new(env!("CARGO_BIN_EXE_ck-striatum")));
+    let link = rig.scratch.path().join("385");
+    std::os::unix::fs::symlink(binary.canonicalize().unwrap(), &link).unwrap();
+    let mut command = rig.command_for(&link);
+    // The service preserves the installed path as argv[0] even when it
+    // starts the executable through a numeric file descriptor.
+    command.arg0("/example/bin/ck-striatum");
+    command.env(subc_protocol::SUBC_MODULE_ID_ENV, "striatum");
+    let (child, mut socket) = rig.launch_with_channel(command).await;
+    let hello = timeout(DEADLINE, async {
+        auth(&mut socket).await;
+        recv(&mut socket).await
+    })
+    .await
+    .unwrap();
+    assert_eq!(hello.header.ty, FrameType::Hello);
+    let pid = child.id().unwrap();
+    let name = std::fs::read_to_string(format!("/proc/{pid}/comm")).unwrap();
+    rig.ack(&mut socket, &hello).await;
+    stop(child, &mut socket, hello.header.ver).await;
+    assert_eq!(name.trim_end(), "ck-striatum");
 }
 
 #[cfg(windows)]
