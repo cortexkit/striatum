@@ -16,7 +16,12 @@ pub(super) async fn bound(harness: &Arc<Harness>, claim: &str, scoped: bool) -> 
     bound_as(harness, "prefrontal", claim, scoped).await
 }
 
-async fn bound_as(harness: &Arc<Harness>, module: &str, claim: &str, scoped: bool) -> Route {
+pub(super) async fn bound_as(
+    harness: &Arc<Harness>,
+    module: &str,
+    claim: &str,
+    scoped: bool,
+) -> Route {
     let channel = harness.reserve_channel();
     let mut bind = json!({
         "op":"route.bind", "route_channel":channel, "epoch":1,

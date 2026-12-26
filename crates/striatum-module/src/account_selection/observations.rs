@@ -1327,15 +1327,17 @@ fn merge_limit_evidence(
 // route.account_release
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, Deserialize)]
-struct ReleaseParams {
-    pub(super) admission_id: String,
-}
-
 pub(super) fn release(params: &Value, principal: &str, ctx: &Ctx<'_>) -> OpReply {
-    let parsed: ReleaseParams = match serde_json::from_value(params.clone()) {
+    use cortexkit_role_routing::account_release::parse_account_release_request;
+    let parsed = match parse_account_release_request(params) {
         Ok(parsed) => parsed,
-        Err(error) => return invalid(format!("invalid route.account_release params: {error}")),
+        Err(error) => {
+            return OpReply::typed(
+                error.code.as_str(),
+                error.message,
+                Value::Object(error.detail),
+            )
+        }
     };
     let now = ctx.now_ms;
     let principal = principal.to_owned();

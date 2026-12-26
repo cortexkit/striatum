@@ -872,6 +872,13 @@ impl AccountForParams {
 }
 
 pub(super) fn parse_account_for(params: &Value) -> Result<AccountForParams, OpReply> {
+    if !params["card"].is_null() && crate::routing_v1::accounts::requested_card(params).is_none() {
+        return Err(OpReply::typed(
+            "invalid_request",
+            "card must be never",
+            json!({"field":"card"}),
+        ));
+    }
     let mut parsed: AccountForParams = serde_json::from_value(params.clone())
         .map_err(|error| invalid(format!("invalid route.account_for params: {error}")))?;
     if parsed.model_decision_id.is_none() {

@@ -5,7 +5,9 @@ use super::{quota_retry_hint, Caller, Deps};
 use crate::account_selection::{ClassContext, Ctx, Sweep};
 use crate::storage_answers::StoreFailure;
 use cortexkit_role_routing::errors::{Refusal, RefusalCode};
-use cortexkit_role_routing::pool_block::{parse_pool_block_request, PoolBlockAnswer};
+use cortexkit_role_routing::pool_block::{
+    parse_pool_block_request, PoolBlockAnswer, PoolBlockReset,
+};
 use serde_json::{value::RawValue, Value};
 use std::num::NonZeroU64;
 
@@ -98,16 +100,20 @@ pub(super) fn read(body: &[u8], caller: &Caller, deps: &Deps<'_>) -> Result<Valu
         .and_then(|ms| quota_retry_hint(Some(ms), now))
         .filter(|ms| *ms > now)
         .and_then(|ms| NonZeroU64::new((ms - now).div_ceil(1000)));
-    let answer = match retry {
-        Some(seconds) => PoolBlockAnswer::blocked(Some(seconds)),
-        None => PoolBlockAnswer::no_proof(),
-    };
-    let mut result = serde_json::to_value(answer).map_err(unavailable)?;
     // Agent Coordination's strict reader rejects any extra member. Only a
     // runner needs the provider's time for the message shown to the person.
-    if let (Reader::Runner, Some(_), Some(block)) = (reader, retry, proof) {
-        result["resets_at_ms"] = block.resets_at.into();
-        result["limit_window"] = serde_json::to_value(block.window).map_err(unavailable)?;
-    }
-    Ok(result)
+    let answer = match (reader, retry, proof) {
+        (Reader::Runner, Some(_), Some(block)) => {
+            let window = serde_json::to_value(block.window).map_err(unavailable)?;
+            match (window.as_str(), u64::try_from(block.resets_at)) {
+                (Some(name), Ok(at)) if at > now => {
+                    PoolBlockAnswer::blocked_until(PoolBlockReset::new(name, at), retry)
+                }
+                _ => PoolBlockAnswer::blocked(retry),
+            }
+        }
+        (_, Some(_), _) => PoolBlockAnswer::blocked(retry),
+        _ => PoolBlockAnswer::no_proof(),
+    };
+    serde_json::to_value(answer).map_err(unavailable)
 }

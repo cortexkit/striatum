@@ -760,7 +760,7 @@ async fn answer_account_request(
                     surface: Surface::CallerBearing,
                     original: (principal.to_owned(), (*id).to_owned()),
                     caller,
-                    card: None,
+                    card: routing_v1::accounts::requested_card(params),
                     settings: &settings,
                 };
                 budget

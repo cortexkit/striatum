@@ -1240,8 +1240,12 @@ fn install_catalog_with(
                 })
             })
             .collect();
-        credentials.runner_declarations =
-            super::runners::declarations_from_catalog(&json!(declarations));
+        super::runners::DescribeCache::default().catalog(
+            &json!(declarations),
+            &[],
+            &mut credentials,
+            crate::now_ms() as i64,
+        );
         credentials.runner_serves.clear();
         assert_eq!(credentials.runner_declarations.len(), catalog.runners.len());
         for runner in &catalog.runners {
@@ -2319,15 +2323,19 @@ impl RoutingSubject for KitSubject {
     }
 
     async fn route(&self, stamp: &RouteStamp) -> Result<KitRoute, String> {
-        // The kit names Agent Coordination directly. Its route stamp has no
-        // claim field, so supply the daemon's own-connection stamp at bind.
-        if stamp.principal == "reserved:prefrontal"
-            && stamp.scope.is_none()
+        // The kit identifies the caller but not who opened the connection.
+        // Mark these direct bindings as opened by the module itself, not
+        // by a helper or relay. The runner still needs catalog enrollment.
+        if matches!(
+            stamp.principal.as_str(),
+            "reserved:prefrontal" | fixture::RUNNER_ONE
+        ) && stamp.scope.is_none()
             && stamp.project_id.is_none()
         {
             let harness = self.harness();
             return Ok(KitRoute {
-                route: super::pool_block_tests::bound(&harness, "own", false).await,
+                route: super::pool_block_tests::bound_as(&harness, &stamp.principal, "own", false)
+                    .await,
                 profiles: harness.selection_profiles.clone(),
             });
         }
@@ -2584,6 +2592,14 @@ async fn routing_v1_conformance_kit_matches_served_checks() {
         "pool_block_empty_roster_no_proof",
         "pool_block_invalid_params_refused",
         "pool_block_unbound_callers_refused",
+        "pool_block_runner_no_proof",
+        "account_release_unknown",
+        "account_release_unstarted",
+        "account_release_started",
+        "account_release_twice",
+        "select_media_preferred_first",
+        "select_media_local_bias_last",
+        "head_choices_absent_program",
         "fork_of_parent_account",
         "fork_of_blocked_parent",
         "fork_of_unknown_retry",

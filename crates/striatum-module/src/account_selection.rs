@@ -54,7 +54,7 @@ pub const ACCOUNT_STATUS_OP: &str = "route.account_status";
 /// Report account-bound admission, dispatch and failure evidence.
 pub const ACCOUNT_OBSERVE_OP: &str = "route.account_observe";
 /// Release an admission that never started, or end a conversation's lease.
-pub const ACCOUNT_RELEASE_OP: &str = "route.account_release";
+pub const ACCOUNT_RELEASE_OP: &str = cortexkit_role_routing::ops::ROUTE_ACCOUNT_RELEASE;
 
 /// The refusal every account operation answers while serving is off. This
 /// code is intentionally preserved verbatim: it means the operator switched

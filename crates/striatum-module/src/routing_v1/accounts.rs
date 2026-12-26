@@ -61,6 +61,7 @@ fn internal_unavailable(error: impl std::fmt::Display) -> Refusal {
 }
 
 const FOR_MEMBERS: &[&str] = &[
+    "card",
     "fork_of",
     "provider",
     "model",
@@ -459,7 +460,8 @@ async fn account_for_under(
                         surface,
                         original,
                         caller,
-                        card: purchased_credit_card(deps, selection),
+                        card: requested_card(params)
+                            .or_else(|| purchased_credit_card(deps, selection)),
                         settings: &deps.settings,
                     },
                     reached,
@@ -507,6 +509,12 @@ fn withhold_credit(
         config.limits_purchased_credit(provider)
             && !consumer.is_some_and(|consumer| config.purchased_credit_for(provider, consumer))
     });
+}
+
+/// A short task has no waiting caller to use an approval. The plain request
+/// and the one with `params.caller` both validate `card` before asking.
+pub(crate) fn requested_card(params: &Value) -> Option<cortexkit_role_budget::CardPolicy> {
+    (params["card"] == "never").then_some(cortexkit_role_budget::CardPolicy::Never)
 }
 
 /// A run of a task that the operator listed in `purchased_credit_for` spends
