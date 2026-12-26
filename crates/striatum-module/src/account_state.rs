@@ -99,6 +99,13 @@ impl AccountState {
     ///
     /// Not every runner reports a start. So an admission past its deadline is
     /// not over, and the grants of its renewals keep it alive.
+    ///
+    /// A time further ahead than clocks may differ is from a clock that ran
+    /// ahead and was corrected since. It is no sign of life, as such a lease
+    /// takes no slot either (`InflightEntry::holds`); a grant or a report after
+    /// the correction is one. Once the clock gets to the old time hours later,
+    /// that time counts again, and a silent run is taken for a running one for
+    /// about half an hour. That is rare enough to live with.
     fn run_on_pin(
         &self,
         principal: &str,
@@ -114,10 +121,17 @@ impl AccountState {
         // Every grant on the pin moves the end of its lease.
         let granted = current
             .lease_valid_until
-            .map(|until| until - crate::account_selection::LEASE_MS)
-            .unwrap_or_default()
-            .max(current.last_used_at);
-        let mut last_sign = granted;
+            .map(|until| until - crate::account_selection::LEASE_MS);
+        let latest = now.saturating_add(striatum_store::CLOCK_SKEW_MS);
+        let newest_of = |times: &[Option<i64>]| {
+            times
+                .iter()
+                .flatten()
+                .copied()
+                .filter(|at| *at <= latest)
+                .max()
+        };
+        let mut last_sign = newest_of(&[granted, Some(current.last_used_at)]);
         let mut newest: Option<&admissions::OpenAdmission> = None;
         for (_, open) in self.admissions.open.iter() {
             let row = &open.row;
@@ -128,10 +142,11 @@ impl AccountState {
             {
                 continue;
             }
-            last_sign = [Some(row.committed_at), row.started_at, row.last_observed_at]
-                .into_iter()
-                .flatten()
-                .fold(last_sign, i64::max);
+            last_sign = last_sign.max(newest_of(&[
+                Some(row.committed_at),
+                row.started_at,
+                row.last_observed_at,
+            ]));
             if newest.is_none_or(|newest| newest.rowid < open.rowid) {
                 newest = Some(open);
             }
@@ -140,7 +155,9 @@ impl AccountState {
             account_id: current.account_id.to_string(),
             credential_id: current.credential_id.to_string(),
             running: newest
-                .filter(|_| now < last_sign.saturating_add(inflight::STARTED_WINDOW_MS))
+                .filter(|_| {
+                    last_sign.is_some_and(|at| now < at.saturating_add(inflight::STARTED_WINDOW_MS))
+                })
                 .map(|open| open.row.admission_id.clone()),
         })
     }
