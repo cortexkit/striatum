@@ -63,17 +63,15 @@ fn request(tokens: u64) -> Value {
         "package_tokens":tokens, "temperatures":[0.2,0.4,0.6], "estimate":true})
 }
 
-async fn logged_panel(estimate: bool, slow: bool) -> (Value, Vec<String>) {
+async fn slow_panel(estimate: bool) -> (Value, Vec<String>) {
     let _clock = crate::InjectedClock::set(NOW);
     let (harness, route) = configured().await;
     let mut params = request(60_000);
     params["estimate"] = json!(estimate);
     crate::stage_timing::LOG_LINES.with(|lines| *lines.borrow_mut() = Some(Vec::new()));
-    if slow {
-        crate::stage_timing::ACCOUNT_DELAY.with(|delay| {
-            delay.set(crate::stage_timing::SLOW_ACCOUNT_CALL + std::time::Duration::from_millis(50))
-        });
-    }
+    crate::stage_timing::ACCOUNT_DELAY.with(|delay| {
+        delay.set(crate::stage_timing::SLOW_ACCOUNT_CALL + std::time::Duration::from_millis(50))
+    });
     let (ty, reply) = harness
         .finish_dispatched(route.request_frame("route.select_panel", &params))
         .await;
@@ -139,24 +137,38 @@ fn assert_panel_log(reply: &Value, lines: &[String], estimate: bool) {
 
 #[tokio::test]
 async fn slow_panel_estimate_logs_once() {
-    let (reply, lines) = logged_panel(true, true).await;
+    let (reply, lines) = slow_panel(true).await;
     assert_eq!(reply["result"]["seats"].as_array().unwrap().len(), 2);
     assert_panel_log(&reply, &lines, true);
 }
 
 #[tokio::test]
 async fn slow_live_panel_logs_once() {
-    let (reply, lines) = logged_panel(false, true).await;
+    let (reply, lines) = slow_panel(false).await;
     assert_eq!(reply["result"]["seats"].as_array().unwrap().len(), 2);
     assert_panel_log(&reply, &lines, false);
 }
 
-#[tokio::test]
-async fn fast_panel_logs_nothing() {
-    let (reply, lines) = logged_panel(true, true).await;
-    assert_panel_log(&reply, &lines, true);
-    let (_, lines) = logged_panel(false, false).await;
-    assert!(lines.is_empty(), "{lines:?}");
+/// The duration is given here: a real call can take longer than the limit on a
+/// busy test server.
+#[test]
+fn a_panel_faster_than_the_limit_logs_nothing() {
+    use crate::stage_timing::{AccountCallTiming, LOG_LINES, SLOW_ACCOUNT_CALL};
+    use std::time::Duration;
+
+    let lines_after = |total: Duration| {
+        LOG_LINES.with(|lines| *lines.borrow_mut() = Some(Vec::new()));
+        AccountCallTiming::new().emit_panel(
+            total,
+            &request(60_000),
+            (Some(2), Some(3)),
+            Duration::ZERO,
+            Default::default(),
+        );
+        LOG_LINES.with(|lines| lines.borrow_mut().take().unwrap().len())
+    };
+    assert_eq!(lines_after(SLOW_ACCOUNT_CALL - Duration::from_millis(1)), 0);
+    assert_eq!(lines_after(SLOW_ACCOUNT_CALL), 1);
 }
 
 // Compare every table, including SQLite sequences: checking only decision rows

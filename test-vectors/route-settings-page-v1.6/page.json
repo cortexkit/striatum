@@ -1,4 +1,824 @@
 {
+  "classification-jobs": {
+    "reply": {
+      "result": {
+        "base": {
+          "digest": "sha256:1156d70baf179bb5eba4bbcdcddf10517cbb1ee7ef38c90e7f41d32357c63e63",
+          "generation": 30
+        },
+        "catalog": {
+          "id": "example-decision-catalog",
+          "state": "ready",
+          "version": "9"
+        },
+        "edits": [],
+        "models": [
+          {
+            "id": "example-chat/atlas",
+            "name": "Example Atlas",
+            "plan": "example-chat",
+            "scores": {
+              "eq": 1700.0,
+              "iq": 1600.0
+            },
+            "tasks": {
+              "broca.classifier": {
+                "fixed": "not_served",
+                "locked": null,
+                "reach": null,
+                "source": {
+                  "from": "plan",
+                  "id": "example-chat"
+                },
+                "state": "automatic"
+              },
+              "broca.classifier.mail": {
+                "fixed": "not_served",
+                "locked": null,
+                "reach": null,
+                "source": {
+                  "from": "plan",
+                  "id": "example-chat"
+                },
+                "state": "automatic"
+              },
+              "head": {
+                "fixed": null,
+                "locked": null,
+                "reach": null,
+                "source": {
+                  "from": "built_in"
+                },
+                "state": "named"
+              },
+              "prefrontal.mason": {
+                "fixed": null,
+                "locked": null,
+                "reach": {
+                  "eq": 100,
+                  "iq": 100
+                },
+                "source": {
+                  "from": "plan",
+                  "id": "example-chat"
+                },
+                "state": "automatic"
+              }
+            },
+            "variants": []
+          },
+          {
+            "id": "example-judge/careful",
+            "name": "Example careful",
+            "plan": "example-judge",
+            "scores": null,
+            "tasks": {
+              "broca.classifier": {
+                "fixed": null,
+                "locked": null,
+                "reach": null,
+                "source": {
+                  "from": "plan",
+                  "id": "example-judge"
+                },
+                "state": "automatic"
+              },
+              "broca.classifier.mail": {
+                "fixed": null,
+                "locked": null,
+                "reach": null,
+                "source": {
+                  "from": "plan",
+                  "id": "example-judge"
+                },
+                "state": "automatic"
+              },
+              "head": {
+                "fixed": "not_served",
+                "locked": null,
+                "reach": null,
+                "source": {
+                  "from": "built_in"
+                },
+                "state": "named"
+              },
+              "prefrontal.mason": {
+                "fixed": "not_served",
+                "locked": null,
+                "reach": null,
+                "source": {
+                  "from": "built_in"
+                },
+                "state": "named"
+              }
+            },
+            "variants": []
+          },
+          {
+            "id": "example-judge/quick",
+            "name": "Example quick",
+            "plan": "example-judge",
+            "scores": null,
+            "tasks": {
+              "broca.classifier": {
+                "fixed": null,
+                "locked": null,
+                "reach": null,
+                "source": {
+                  "from": "plan",
+                  "id": "example-judge"
+                },
+                "state": "automatic"
+              },
+              "broca.classifier.mail": {
+                "fixed": null,
+                "locked": null,
+                "reach": null,
+                "source": {
+                  "from": "plan",
+                  "id": "example-judge"
+                },
+                "state": "automatic"
+              },
+              "head": {
+                "fixed": "not_served",
+                "locked": null,
+                "reach": null,
+                "source": {
+                  "from": "built_in"
+                },
+                "state": "named"
+              },
+              "prefrontal.mason": {
+                "fixed": "not_served",
+                "locked": null,
+                "reach": null,
+                "source": {
+                  "from": "built_in"
+                },
+                "state": "named"
+              }
+            },
+            "variants": []
+          },
+          {
+            "id": "example-scales/steady",
+            "name": "Example steady",
+            "plan": "example-scales",
+            "scores": null,
+            "tasks": {
+              "broca.classifier": {
+                "fixed": null,
+                "locked": null,
+                "reach": null,
+                "source": {
+                  "from": "plan",
+                  "id": "example-scales"
+                },
+                "state": "automatic"
+              },
+              "broca.classifier.mail": {
+                "fixed": null,
+                "locked": null,
+                "reach": null,
+                "source": {
+                  "from": "plan",
+                  "id": "example-scales"
+                },
+                "state": "automatic"
+              },
+              "head": {
+                "fixed": "not_served",
+                "locked": null,
+                "reach": null,
+                "source": {
+                  "from": "built_in"
+                },
+                "state": "named"
+              },
+              "prefrontal.mason": {
+                "fixed": "not_served",
+                "locked": null,
+                "reach": null,
+                "source": {
+                  "from": "built_in"
+                },
+                "state": "named"
+              }
+            },
+            "variants": []
+          }
+        ],
+        "notices": [],
+        "paid_keys": {
+          "locked": null,
+          "options": [
+            "after_plans",
+            "by_price"
+          ],
+          "source": {
+            "from": "own"
+          },
+          "value": "by_price"
+        },
+        "plans": [
+          {
+            "account_order": {
+              "account_ids": [],
+              "locked": null,
+              "source": {
+                "from": "built_in"
+              }
+            },
+            "accounts": [
+              {
+                "account_id": "catalog-account-example-chat-apikey",
+                "label": null,
+                "resets_at_ms": null,
+                "state": "ready",
+                "used_percent": null,
+                "window": null
+              }
+            ],
+            "billing": "pay_per_token",
+            "id": "example-chat",
+            "keep_free_percent": {
+              "locked": null,
+              "max": 100.0,
+              "min": 0.0,
+              "source": {
+                "from": "built_in"
+              },
+              "value": 0.0
+            },
+            "paid_automatic": {
+              "locked": null,
+              "options": [
+                true,
+                false
+              ],
+              "source": {
+                "from": "own"
+              },
+              "value": true
+            },
+            "strategy": {
+              "locked": null,
+              "options": [
+                "sticky",
+                "hybrid",
+                "round_robin",
+                "ordered"
+              ],
+              "source": {
+                "from": "built_in"
+              },
+              "value": "sticky"
+            },
+            "tasks": {
+              "broca.classifier": {
+                "locked": null,
+                "source": {
+                  "from": "own"
+                },
+                "state": "automatic"
+              },
+              "broca.classifier.mail": {
+                "locked": null,
+                "source": {
+                  "from": "own"
+                },
+                "state": "automatic"
+              },
+              "head": {
+                "locked": null,
+                "source": {
+                  "from": "built_in"
+                },
+                "state": "named"
+              },
+              "prefrontal.mason": {
+                "locked": null,
+                "source": {
+                  "from": "own"
+                },
+                "state": "automatic"
+              }
+            }
+          },
+          {
+            "account_order": {
+              "account_ids": [],
+              "locked": null,
+              "source": {
+                "from": "built_in"
+              }
+            },
+            "accounts": [
+              {
+                "account_id": "catalog-account-example-judge-apikey",
+                "label": null,
+                "resets_at_ms": null,
+                "state": "unavailable",
+                "used_percent": null,
+                "window": null
+              }
+            ],
+            "billing": "pay_per_token",
+            "id": "example-judge",
+            "keep_free_percent": {
+              "locked": null,
+              "max": 100.0,
+              "min": 0.0,
+              "source": {
+                "from": "built_in"
+              },
+              "value": 0.0
+            },
+            "paid_automatic": {
+              "locked": null,
+              "options": [
+                true,
+                false
+              ],
+              "source": {
+                "from": "built_in"
+              },
+              "value": false
+            },
+            "strategy": {
+              "locked": null,
+              "options": [
+                "sticky",
+                "hybrid",
+                "round_robin",
+                "ordered"
+              ],
+              "source": {
+                "from": "built_in"
+              },
+              "value": "sticky"
+            },
+            "tasks": {
+              "broca.classifier": {
+                "locked": null,
+                "source": {
+                  "from": "own"
+                },
+                "state": "automatic"
+              },
+              "broca.classifier.mail": {
+                "locked": null,
+                "source": {
+                  "from": "task",
+                  "id": "broca.classifier"
+                },
+                "state": "automatic"
+              },
+              "head": {
+                "locked": null,
+                "source": {
+                  "from": "built_in"
+                },
+                "state": "named"
+              },
+              "prefrontal.mason": {
+                "locked": null,
+                "source": {
+                  "from": "built_in"
+                },
+                "state": "named"
+              }
+            }
+          },
+          {
+            "account_order": {
+              "account_ids": [],
+              "locked": null,
+              "source": {
+                "from": "built_in"
+              }
+            },
+            "accounts": [
+              {
+                "account_id": "catalog-account-example-scales-apikey",
+                "label": null,
+                "resets_at_ms": null,
+                "state": "unavailable",
+                "used_percent": null,
+                "window": null
+              }
+            ],
+            "billing": "pay_per_token",
+            "id": "example-scales",
+            "keep_free_percent": {
+              "locked": null,
+              "max": 100.0,
+              "min": 0.0,
+              "source": {
+                "from": "built_in"
+              },
+              "value": 0.0
+            },
+            "paid_automatic": {
+              "locked": null,
+              "options": [
+                true,
+                false
+              ],
+              "source": {
+                "from": "built_in"
+              },
+              "value": false
+            },
+            "strategy": {
+              "locked": null,
+              "options": [
+                "sticky",
+                "hybrid",
+                "round_robin",
+                "ordered"
+              ],
+              "source": {
+                "from": "built_in"
+              },
+              "value": "sticky"
+            },
+            "tasks": {
+              "broca.classifier": {
+                "locked": null,
+                "source": {
+                  "from": "own"
+                },
+                "state": "automatic"
+              },
+              "broca.classifier.mail": {
+                "locked": null,
+                "source": {
+                  "from": "task",
+                  "id": "broca.classifier"
+                },
+                "state": "automatic"
+              },
+              "head": {
+                "locked": null,
+                "source": {
+                  "from": "built_in"
+                },
+                "state": "named"
+              },
+              "prefrontal.mason": {
+                "locked": null,
+                "source": {
+                  "from": "built_in"
+                },
+                "state": "named"
+              }
+            }
+          }
+        ],
+        "quality_scale": {
+          "marks": [
+            {
+              "model": "example-chat/atlas",
+              "score": 1600.0
+            }
+          ],
+          "max": 1600.0,
+          "min": 1600.0,
+          "strongest_score": 1600.0,
+          "top_score": {
+            "locked": null,
+            "max": 1600.0,
+            "min": 1600.0,
+            "source": {
+              "from": "built_in"
+            },
+            "value": null
+          }
+        },
+        "quick_setup": {
+          "keep_free": {
+            "locked": null,
+            "max": 80,
+            "min": 0,
+            "value": null
+          },
+          "level": {
+            "options": [
+              {
+                "top_score": 1456,
+                "value": "save_quota"
+              },
+              {
+                "top_score": 1520,
+                "value": "balanced"
+              },
+              {
+                "top_score": 1600,
+                "value": "best"
+              }
+            ],
+            "value": "best"
+          },
+          "plans": []
+        },
+        "tasks": [
+          {
+            "below_bar": null,
+            "children": [],
+            "choice": {
+              "locked": "chosen_in_chat",
+              "options": [
+                "chat"
+              ],
+              "source": {
+                "from": "built_in"
+              },
+              "value": "chat"
+            },
+            "demand": null,
+            "description": "The conversations you have with Fonsos",
+            "id": "head",
+            "jobs": null,
+            "mix": null,
+            "module": "striatum",
+            "order": {
+              "entries": [],
+              "locked": "chosen_in_chat",
+              "source": {
+                "from": "built_in"
+              }
+            },
+            "panels": null,
+            "ranges": [],
+            "refused": null,
+            "speed": null,
+            "title": "Fonso chats",
+            "typical_eq": 0
+          },
+          {
+            "below_bar": {
+              "locked": null,
+              "options": [
+                "refuse",
+                "best_effort"
+              ],
+              "source": {
+                "from": "built_in"
+              },
+              "value": "best_effort"
+            },
+            "children": [
+              {
+                "below_bar": {
+                  "locked": null,
+                  "options": [
+                    "refuse",
+                    "best_effort"
+                  ],
+                  "source": {
+                    "from": "built_in"
+                  },
+                  "value": "best_effort"
+                },
+                "children": [],
+                "choice": {
+                  "locked": null,
+                  "options": [
+                    "automatic"
+                  ],
+                  "source": {
+                    "from": "built_in"
+                  },
+                  "value": "automatic"
+                },
+                "demand": [
+                  {
+                    "from_iq": 10,
+                    "jobs": 2,
+                    "model": "example-judge/quick",
+                    "to_iq": 14
+                  },
+                  {
+                    "from_iq": 55,
+                    "jobs": 1,
+                    "model": "example-scales/steady",
+                    "to_iq": 59
+                  },
+                  {
+                    "from_iq": 90,
+                    "jobs": 1,
+                    "model": "example-judge/careful",
+                    "to_iq": 94
+                  }
+                ],
+                "description": "Sorts incoming mail",
+                "id": "broca.classifier.mail",
+                "jobs": {
+                  "days": 14,
+                  "total": 4
+                },
+                "mix": [
+                  {
+                    "jobs": 2,
+                    "model": "example-judge/quick",
+                    "percent": 50.0
+                  },
+                  {
+                    "jobs": 1,
+                    "model": "example-judge/careful",
+                    "percent": 25.0
+                  },
+                  {
+                    "jobs": 1,
+                    "model": "example-scales/steady",
+                    "percent": 25.0
+                  }
+                ],
+                "module": "broca",
+                "order": {
+                  "entries": [],
+                  "locked": null,
+                  "source": {
+                    "from": "built_in"
+                  }
+                },
+                "panels": null,
+                "ranges": [
+                  {
+                    "from_iq": 0,
+                    "model": "example-judge/quick",
+                    "to_iq": 40
+                  },
+                  {
+                    "from_iq": 41,
+                    "model": "example-scales/steady",
+                    "to_iq": 70
+                  },
+                  {
+                    "from_iq": 71,
+                    "model": "example-judge/careful",
+                    "to_iq": 100
+                  }
+                ],
+                "refused": {
+                  "jobs": 0,
+                  "percent": 0.0
+                },
+                "speed": {
+                  "locked": null,
+                  "options": [
+                    "standard",
+                    "fast",
+                    "ultrafast"
+                  ],
+                  "source": {
+                    "from": "built_in"
+                  },
+                  "value": "standard"
+                },
+                "title": "Mail rules",
+                "typical_eq": 20
+              }
+            ],
+            "choice": {
+              "locked": null,
+              "options": [
+                "automatic"
+              ],
+              "source": {
+                "from": "built_in"
+              },
+              "value": "automatic"
+            },
+            "demand": [],
+            "description": "Answers questions about a set of items",
+            "id": "broca.classifier",
+            "jobs": {
+              "days": 14,
+              "total": 0
+            },
+            "mix": [],
+            "module": "broca",
+            "order": {
+              "entries": [],
+              "locked": null,
+              "source": {
+                "from": "built_in"
+              }
+            },
+            "panels": null,
+            "ranges": [
+              {
+                "from_iq": 0,
+                "model": "example-judge/quick",
+                "to_iq": 40
+              },
+              {
+                "from_iq": 41,
+                "model": "example-scales/steady",
+                "to_iq": 70
+              },
+              {
+                "from_iq": 71,
+                "model": "example-judge/careful",
+                "to_iq": 100
+              }
+            ],
+            "refused": {
+              "jobs": 0,
+              "percent": 0.0
+            },
+            "speed": {
+              "locked": null,
+              "options": [
+                "standard",
+                "fast",
+                "ultrafast"
+              ],
+              "source": {
+                "from": "built_in"
+              },
+              "value": "standard"
+            },
+            "title": "Classification",
+            "typical_eq": 0
+          },
+          {
+            "below_bar": {
+              "locked": null,
+              "options": [
+                "refuse",
+                "best_effort"
+              ],
+              "source": {
+                "from": "built_in"
+              },
+              "value": "refuse"
+            },
+            "children": [],
+            "choice": {
+              "locked": null,
+              "options": [
+                "automatic"
+              ],
+              "source": {
+                "from": "built_in"
+              },
+              "value": "automatic"
+            },
+            "demand": [],
+            "description": "Work handed off by a Fonso",
+            "id": "prefrontal.mason",
+            "jobs": {
+              "days": 14,
+              "total": 0
+            },
+            "mix": [],
+            "module": "prefrontal",
+            "order": {
+              "entries": [],
+              "locked": null,
+              "source": {
+                "from": "built_in"
+              }
+            },
+            "panels": null,
+            "ranges": [
+              {
+                "from_iq": 0,
+                "model": "example-chat/atlas",
+                "to_iq": 100
+              }
+            ],
+            "refused": {
+              "jobs": 0,
+              "percent": 0.0
+            },
+            "speed": {
+              "locked": null,
+              "options": [
+                "standard",
+                "fast",
+                "ultrafast"
+              ],
+              "source": {
+                "from": "built_in"
+              },
+              "value": "standard"
+            },
+            "title": "Delegated work",
+            "typical_eq": 20
+          }
+        ]
+      }
+    },
+    "request": {
+      "method": "route.settings_page",
+      "params": {}
+    }
+  },
   "keep-free-without-reading": {
     "reply": {
       "result": {
