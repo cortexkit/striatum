@@ -14,6 +14,33 @@ pub(crate) struct LifecycleProbe {
     pub reach_logins: Option<crate::SharedBrocaCredentials>,
     /// Whether that lock was free, each time.
     pub reach_lock_free: std::sync::Mutex<Vec<bool>>,
+    /// Requests, by correlation id, that stop at a point of their dispatch until
+    /// something is sent or the sender is dropped.
+    pub held_requests: std::sync::Mutex<Vec<(HeldAt, u64, std::sync::mpsc::Receiver<()>)>>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum HeldAt {
+    /// Before the body is read.
+    Unread,
+    /// The body was read and the request may start, but did nothing yet.
+    Read,
+}
+
+/// Block this thread while the test holds request `corr` at `at`.
+pub(crate) fn hold_request(at: HeldAt, corr: u64) {
+    lifecycle_probe(|probe| {
+        let held = {
+            let mut requests = probe.held_requests.lock().unwrap();
+            requests
+                .iter()
+                .position(|held| (held.0, held.1) == (at, corr))
+                .map(|index| requests.swap_remove(index).2)
+        };
+        if let Some(held) = held {
+            let _ = held.recv();
+        }
+    });
 }
 
 thread_local! {
