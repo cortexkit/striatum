@@ -268,6 +268,8 @@ pub(crate) struct Question<'a> {
     pub(crate) original: Key,
     /// The id of this move of the run, for [`Surface::Continuation`].
     pub(crate) selection: Option<&'a str>,
+    /// Only a reassignment or continuation can move a running job to another key.
+    pub(crate) reassign: bool,
     pub(crate) caller: &'a Caller,
     /// Sent on a new verdict request as is. `Some(CardPolicy::Never)` asks the
     /// Spending Tracker to refuse at the limit instead of opening an approval
@@ -1082,6 +1084,7 @@ impl Budget {
             surface,
             original,
             selection,
+            reassign,
             caller,
             card,
             settings,
@@ -1132,7 +1135,7 @@ impl Budget {
                     .map(|prior| prior.proposal.clone()),
                 paid_credits: Arc::default(),
                 run: Arc::default(),
-                inheritance: Some(InheritanceProbe {
+                inheritance: (continuation || reassign).then(|| InheritanceProbe {
                     original: original.clone(),
                     state: self.0.clone(),
                     found: Arc::default(),

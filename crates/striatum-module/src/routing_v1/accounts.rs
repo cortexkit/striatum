@@ -460,6 +460,7 @@ async fn account_for_under(
                         surface,
                         original,
                         selection: selection_id,
+                        reassign: params["mode"] == "reassign",
                         caller,
                         card: requested_card(params)
                             .or_else(|| purchased_credit_card(deps, selection)),
