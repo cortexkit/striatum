@@ -403,6 +403,11 @@ pub struct CredentialData {
     pub(crate) catalog_enrolled_runners:
         BTreeMap<String, crate::routing_v1::runners::enrollment::Identity>,
     pub(crate) runner_catalog_wake: Arc<tokio::sync::Notify>,
+    /// Wakes the reader of the vault's list.
+    pub(crate) vault_list_wake: Arc<tokio::sync::Notify>,
+    /// Tells the requests that wait for a lapsed list (see
+    /// `routing_v1::lapsed_lists`) that a list was read, or that reading failed.
+    pub(crate) list_reads: Arc<tokio::sync::watch::Sender<()>>,
     /// Wakes the reader of the runners' lists when the vault's list changed,
     /// because a runner serves only providers it has a login for.
     pub(crate) runner_logins_wake: Arc<tokio::sync::Notify>,
@@ -737,6 +742,24 @@ impl CredentialData {
         self.reached_at_ms.max(self.restored_at_ms)
     }
 
+    /// Whether the vault's list got too old for new work without a failed read.
+    /// Routing reads it far more often than it gets that old, so the computer
+    /// slept: the age counts on during sleep, and the timers of the reader don't.
+    pub(crate) fn vault_list_lapsed(&self, now_ms: u64) -> bool {
+        self.view.is_some() && self.last_error.is_none() && !self.listing_serves_selection(now_ms)
+    }
+
+    /// The same for the lists of what the running runners can run.
+    pub(crate) fn runner_list_lapsed(&self, now_ms: u64) -> bool {
+        self.runner_describe_connected.iter().any(|module| {
+            self.runner_declarations.contains_key(module)
+                && self
+                    .runner_serves
+                    .get(module)
+                    .is_some_and(|serves| serves.lapsed(now_ms as i64))
+        })
+    }
+
     /// What a choice needs and routing doesn't have, and how long to wait before
     /// asking again. Without it, "no model can do this" isn't known to be true.
     pub(crate) fn unread_for_selection(&self, now_ms: u64) -> Option<(&'static str, u64)> {
@@ -750,10 +773,20 @@ impl CredentialData {
                 "Routing just started and hasn't asked every runner yet what it can run. Ask again in a moment.",
                 1_000,
             ))
+        } else if self.vault_list_lapsed(now_ms) {
+            Some((
+                "The vault's list of logins got too old, probably because the computer slept, and routing is reading it again. Ask again in a moment.",
+                1_000,
+            ))
         } else if !self.listing_serves_selection(now_ms) {
             Some((
                 "The vault hasn't given routing its list of logins for more than a day, so routing starts no new work from the old one. Ask again once the vault answers.",
                 60_000,
+            ))
+        } else if self.runner_list_lapsed(now_ms) {
+            Some((
+                "The lists of what the runners can run got too old, probably because the computer slept, and routing is reading them again. Ask again in a moment.",
+                1_000,
             ))
         } else {
             None
@@ -1146,6 +1179,7 @@ impl CredentialData {
     pub fn apply_listing(&mut self, listing: &ScopedCredentialListing, at_ms: u64) -> bool {
         self.reached_at_ms = Some(at_ms);
         self.last_error = None;
+        self.list_reads.send_replace(());
         *self.listing_loaded.0.lock().unwrap() = true;
         self.listing_loaded.1.notify_all();
         if !self.gateway_grant_warned
@@ -1657,6 +1691,7 @@ impl CredentialData {
 
     pub fn note_failure(&mut self, error: impl ToString) {
         self.last_error = Some(error.to_string());
+        self.list_reads.send_replace(());
     }
 
     fn fallback_reason(&self, now_ms: u64) -> Option<String> {

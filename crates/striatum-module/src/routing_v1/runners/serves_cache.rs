@@ -48,6 +48,8 @@ impl ListAbsences {
 pub(crate) struct RunnerServes {
     last_answer: Option<Arc<Value>>,
     lists: BTreeMap<Option<String>, List>,
+    /// Whether the last question to the runner brought no usable lists.
+    read_failed: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -98,6 +100,21 @@ pub(super) enum ListStatus {
 impl RunnerServes {
     pub(crate) fn has_fresh_list(&self, now: i64) -> bool {
         self.lists(now).next().is_some()
+    }
+
+    /// Whether lists of the last answer ran out although asking the runner didn't
+    /// fail since. A list that the last answer left out isn't meant: the runner
+    /// was asked for it and hasn't read it yet.
+    pub(crate) fn lapsed(&self, now: i64) -> bool {
+        !self.read_failed
+            && self
+                .lists
+                .values()
+                .any(|list| list.in_last_answer && !fresh(list, now))
+    }
+
+    pub(super) fn note_failed_read(&mut self) {
+        self.read_failed = true;
     }
 
     pub(crate) fn adds_supply(&self, previous: Option<&Self>, now: i64) -> bool {
@@ -152,6 +169,7 @@ impl RunnerServes {
                     !fresh(list, now) && list.entries.iter().any(|entry| entry.keyless);
                 list.at_ms = now;
             }
+            self.read_failed = false;
             Ok(revived_keyless)
         } else {
             // Validate the entire answer before publishing any part of it.
@@ -187,6 +205,7 @@ impl RunnerServes {
                 );
             }
             self.last_answer = Some(Arc::new(raw.clone()));
+            self.read_failed = false;
             Ok(grew)
         }
     }

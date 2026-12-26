@@ -186,6 +186,11 @@ pub(super) async fn run<F, A>(
     let mut next_poll = Instant::now();
     let mut confirming_close = false;
     let mut source = None;
+    let wake = credentials
+        .lock()
+        .expect("credentials lock")
+        .vault_list_wake
+        .clone();
     loop {
         let interval = cadence(health.live);
         health.listing_poll_secs = interval.as_secs();
@@ -297,6 +302,12 @@ pub(super) async fn run<F, A>(
             }
             _ = tokio::time::sleep_until(next_poll), if reading.is_none() => {
                 inventory.pending = true;
+            }
+            _ = wake.notified() => {
+                // A read under way brings what the request waits for.
+                if reading.is_none() {
+                    inventory.pending = true;
+                }
             }
             _ = async { tokio::time::sleep_until(reconnect.unwrap()).await }, if reconnect.is_some() && opening.is_none() && stream.is_none() => {}
         }

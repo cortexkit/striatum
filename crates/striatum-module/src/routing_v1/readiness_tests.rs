@@ -134,6 +134,7 @@ async fn the_last_list_of_logins_serves_choices_for_a_day() {
         (3 * DAY, false),
     ] {
         credentials.apply_listing(&listing, NOW - age);
+        credentials.note_failure("vault unreachable");
         harness.set_credentials(credentials.clone());
         for pin in [false, true] {
             let reply = select(&caller, pin).await;
@@ -183,6 +184,7 @@ async fn a_restart_chooses_from_the_saved_list_however_old_its_last_change_is() 
 
     // The same list without a restart is too old for new work.
     credentials.apply_listing(&listing, NOW - 30 * DAY);
+    credentials.note_failure("vault unreachable");
     harness.set_credentials(credentials);
     assert_asks_again("old list", &select(&caller, true).await, MINUTE);
 }

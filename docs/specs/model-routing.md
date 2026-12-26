@@ -254,6 +254,16 @@ request or report with `routing_not_ready`, and account operations with
 `health.check` names the last failed write until a write succeeds.
 (`crates/striatum-module/src/storage_answers.rs`, `crates/striatum-store/src/storage_fault.rs`)
 
+While the computer sleeps, the lists of what the runners can run and the vault's list of
+logins grow old, and the timers that read them again stand still. A request that chooses
+from them then has them read at once and waits up to two seconds: `route.select`,
+`route.select_panel`, `route.head_choices`, `route.account_for` (except `mode: "renew"`)
+and the settings page with its preview. Requests that arrive together share one read. If
+the lists don't come in time, a choice that finds nothing is refused with
+`routing_not_ready` and `retry_after_ms: 1000`. A list that ran out because reading it
+failed is not waited for.
+(`crates/striatum-module/src/routing_v1/lapsed_lists.rs`)
+
 After adoption, each extra daemon
 connection presents a fresh claim before sending route traffic. Raw quota and
 catalog consumers mint before dialing; SDK consumers authenticate first, then

@@ -1137,6 +1137,11 @@ async fn unreachable_runner_lists_distinguish_pending_expired_and_unlisted() {
             harness.publish_runner_serves(MODULE, &serves);
         }
         let _at = crate::InjectedClock::set(at);
+        if case == "expired" {
+            // Without a failed read, a request would have the list read again.
+            let shared = harness.credentials();
+            cache.reply(MODULE, None, &mut shared.lock().unwrap(), at as i64);
+        }
         let (ty, reply) = route.call("route.select", &request).await;
         assert_eq!(ty, FrameType::Error, "{case}: {reply}");
         assert_eq!(

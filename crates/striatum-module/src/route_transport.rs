@@ -349,6 +349,13 @@ pub(super) async fn handle_frame(
                             .await
                             .map(|()| None);
                         }
+                        // Before anything reads the lists of the runners or the vault.
+                        routing_v1::lapsed_lists::read_again_for(
+                            op,
+                            &parsed["params"],
+                            &broca_credentials,
+                        )
+                        .await;
                         let decision = account_selection::RequestDecision::of_request(
                             op,
                             &parsed["params"],

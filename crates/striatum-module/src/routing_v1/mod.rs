@@ -47,6 +47,7 @@ pub(crate) mod describe;
 pub(crate) mod effort_preview;
 #[cfg(test)]
 mod ladder_choices_tests;
+pub(crate) mod lapsed_lists;
 mod pool_block;
 #[cfg(test)]
 mod pool_block_tests;
@@ -734,6 +735,8 @@ impl SettingsRequest {
             caller,
             deps,
         } = self;
+        // The page and the preview read the lists several times on their way.
+        lapsed_lists::read_again(&deps.broca_credentials).await;
         let answer = if operation == crate::ROUTE_SETTINGS_PAGE_OP {
             settings_page::serve(params, caller, deps).await
         } else {
