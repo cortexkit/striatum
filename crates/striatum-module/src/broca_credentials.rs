@@ -669,17 +669,26 @@ pub(crate) enum ListingLookup {
 }
 
 /// Entitlement metadata shared by all auth methods. Sign-in record versions
-/// are not entitlement evidence: refreshing a token bumps its version.
+/// are not entitlement evidence: refreshing a token bumps its version. The
+/// account is: somebody whose account is refused can sign in with another one
+/// under the same name.
 pub(crate) fn listing_fingerprint_of(row: &ListedCredential) -> String {
     let mut provider_ids = row.provider_ids.clone();
     provider_ids.sort();
     provider_ids.dedup();
-    format!(
+    let mut fingerprint = format!(
         "provider_ids={};plan_tier={};state={}",
         provider_ids.join(","),
         row.plan_tier.as_deref().unwrap_or(""),
         row.state
-    )
+    );
+    let key = matches!(row.auth_method.as_deref(), Some("apikey" | "gateway"));
+    for (name, id) in [("account", &row.account_id), ("person", &row.person_id)] {
+        if let Some(id) = id.as_ref().filter(|_| !key) {
+            fingerprint.push_str(&format!(";{name}={id}"));
+        }
+    }
+    fingerprint
 }
 
 /// The listing snapshot a billing or entitlement refusal is recorded against.

@@ -12,8 +12,8 @@
 //! Explicit pins require an eligible credential too.
 //!
 //! A fence ends three ways. A change to the credential's vault listing (provider
-//! ids, plan tier or state) ends it at once. For API keys only, replacing the
-//! vault record also ends the fence. A fence older than
+//! ids, plan tier or state) ends it at once. So does replacing an API key in the
+//! vault, or signing in with another account under the same name. A fence older than
 //! [`FENCE_PROBE_RECHECK_MS`] admits a single probe request on that credential:
 //! an atomic claim advances a separate retry clock so no second probe follows within the
 //! interval, a successful outcome ends the fence, and a billing or entitlement
@@ -537,13 +537,20 @@ pub(crate) fn record(
     Ok(())
 }
 
-/// A pre-upgrade fence can adopt the API-key record identity only if its
-/// original listing metadata has not changed. The fence and its clock stay put.
-pub(crate) fn is_legacy_api_key_fingerprint(recorded: &str, current: &str) -> bool {
-    recorded.starts_with("provider_ids=")
-        && current.starts_with('[')
-        && serde_json::from_str::<(String, u64, Option<String>)>(current)
-            .is_ok_and(|(listing, _, _)| listing == recorded)
+/// Whether `recorded` says the same as `current`, but was written before routing
+/// knew as much about the credential: an API key's vault record, or the account
+/// behind a sign-in. The fence and its clock stay, and take the newer form.
+pub(crate) fn is_earlier_fingerprint(recorded: &str, current: &str) -> bool {
+    if !recorded.starts_with("provider_ids=") {
+        return false;
+    }
+    if current.starts_with('[') {
+        return serde_json::from_str::<(String, u64, Option<String>)>(current)
+            .is_ok_and(|(listing, _, _)| listing == recorded);
+    }
+    current
+        .strip_prefix(recorded)
+        .is_some_and(|added| added.starts_with(';'))
 }
 
 /// The pooled billing walls whose API key's vault record no longer matches the
@@ -701,7 +708,7 @@ pub(crate) fn live_with_eligibility(
         }
         match (fence.listing_fingerprint.as_deref(), current.as_deref()) {
             (Some(recorded), Some(current)) if recorded == current => live.push(fence),
-            (Some(recorded), Some(current)) if is_legacy_api_key_fingerprint(recorded, current) => {
+            (Some(recorded), Some(current)) if is_earlier_fingerprint(recorded, current) => {
                 repairs.push(ListingRepair::Upgrade(fence.clone(), current.to_owned()));
                 fence.listing_fingerprint = Some(current.to_owned());
                 live.push(fence);
@@ -756,7 +763,7 @@ pub(crate) fn live_with_eligibility(
                                     .zip(listing.as_deref())
                                     .is_some_and(|(recorded, listed)| {
                                         recorded == listed
-                                            || is_legacy_api_key_fingerprint(recorded, listed)
+                                            || is_earlier_fingerprint(recorded, listed)
                                     })
                             }));
                             continue;

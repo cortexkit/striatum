@@ -276,8 +276,7 @@ impl Sweep {
             let keep = inactive
                 || match (&fence.listing_fingerprint, &current) {
                     (Some(old), Some(new)) => {
-                        old == new
-                            || crate::credential_fences::is_legacy_api_key_fingerprint(old, new)
+                        old == new || crate::credential_fences::is_earlier_fingerprint(old, new)
                     }
                     (None, Some(_)) => true,
                     _ => false,

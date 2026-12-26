@@ -290,6 +290,59 @@ async fn replaced_api_key_ends_legacy_entitlement_fence_only_after_first_sight()
     assert_eq!(result(admitted)["account"]["credential_id"], PLAIN_KEY);
 }
 
+/// Renewing a sign-in doesn't change the account that the provider refuses.
+/// Signing in with another account under the same name does.
+#[tokio::test]
+async fn another_account_under_the_same_name_ends_the_refusal() {
+    let _clock = crate::InjectedClock::set(1_800_000_000_000);
+    let harness = harness_with_routed_accounts(Some(&["apikey"]));
+    relist_key(&harness, PLAIN_KEY, "first-account", |row| {
+        row.credential_type = "oauth".into();
+        row.auth_method = Some("oauth".into());
+        row.account_id = Some("first-account".into());
+        row.record_version = 2;
+    });
+    let crate::broca_credentials::ListingLookup::Listed(listed) = harness
+        .credentials()
+        .lock()
+        .unwrap()
+        .refusal_fingerprint(PLAIN_KEY)
+    else {
+        panic!("the fixture must list the sign-in");
+    };
+    // An earlier version of routing didn't note the account.
+    let (earlier, _) = listed.split_once(";account=first-account").unwrap();
+    harness
+        .store()
+        .record_credential_entitlement_fence(
+            &CredentialRefusal {
+                provider_id: BORROWED.into(),
+                credential_id: PLAIN_KEY.into(),
+                code: "ENTITLEMENT_ERROR".into(),
+            },
+            Some(earlier),
+            crate::now_ms() as i64,
+        )
+        .unwrap();
+    let refused = || {
+        !crate::credential_fences::live_with_eligibility(
+            harness.store(),
+            &harness.credentials(),
+            true,
+        )
+        .unwrap()
+        .is_empty()
+    };
+    assert!(refused(), "a refusal noted by an earlier version");
+    relist_key(&harness, PLAIN_KEY, "renewed", |row| row.record_version = 3);
+    assert!(refused(), "a renewed sign-in");
+    relist_key(&harness, PLAIN_KEY, "second-account", |row| {
+        row.account_id = Some("second-account".into());
+        row.record_version = 4;
+    });
+    assert!(!refused(), "another account");
+}
+
 #[tokio::test]
 async fn replaced_api_key_ends_reported_pool_billing_wall_not_rate_limit() {
     let _clock = crate::InjectedClock::set(1_800_000_000_000);
