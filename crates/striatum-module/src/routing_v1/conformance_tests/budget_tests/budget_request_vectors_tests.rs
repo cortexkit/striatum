@@ -8,6 +8,7 @@
 //! not a re-encoded copy.
 
 use super::*;
+use cortexkit_role_budget::BUDGET_RUN_ESTIMATE_CAPABILITY;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
@@ -27,6 +28,7 @@ enum RawReply {
 struct RawOwner {
     requests: Arc<Mutex<Vec<Vec<u8>>>>,
     received: Arc<tokio::sync::Notify>,
+    consumer: Arc<SubcConsumer>,
     task: tokio::task::JoinHandle<()>,
 }
 
@@ -156,6 +158,7 @@ impl RawOwner {
         Self {
             requests,
             received,
+            consumer,
             task,
         }
     }
@@ -755,4 +758,180 @@ async fn decision_admission_wire_matches_vectors() {
         "route-spend-limit-v1.1",
         "UPDATE_ROUTE_SPEND_LIMIT_DECISION_VECTORS",
     );
+}
+
+const RUN_PRICE_NANOS: u64 = 3_000_000;
+const STEP_PRICE_NANOS: u64 = 195_072_000;
+
+fn run_estimate_owner() -> Value {
+    super::unpriced_tests::owner_with(&[BUDGET_RUN_ESTIMATE_CAPABILITY])
+}
+
+async fn linked_run_request(harness: &Arc<Harness>, id: &str) -> Value {
+    let consumer = harness.bind(reserved(fixture::CONSUMER), None).await;
+    let (frame, selected) = consumer
+        .call(
+            "route.select",
+            &json!({"consumer":fixture::SUMMARY,"pin":fixture::HOLD_FIRST,
+                "requirements":{"iq":50},"task_ref":id}),
+        )
+        .await;
+    assert_eq!(frame, FrameType::Response, "{selected}");
+    let mut answer = selected["result"].clone();
+    let selection_id = answer["decision_id"].as_str().unwrap();
+    let mut decision = harness.store().v1_decision(selection_id).unwrap().unwrap();
+    // Record a selection with a synthetic per-task quote and a stable id.
+    decision.decision_id = format!("priced-{id}");
+    answer["decision_id"] = json!(decision.decision_id);
+    answer["price"] = json!({"basis":"metered","estimated_task_usd":0.003});
+    harness
+        .store()
+        .v1_record_older_selection_for_test(&decision, Some(&answer.to_string()))
+        .unwrap();
+    let mut params = request(id);
+    params["decision_id"] = json!(decision.decision_id);
+    params
+}
+
+#[tokio::test]
+async fn whole_run_estimate_wire_matches_vector_and_pending_repeat() {
+    let _guards = install_deterministic_clocks();
+    let (subject, _) = setup(true, true).await;
+    let harness = subject.harness();
+    let runner = bind_sample_head(&harness).await;
+    let owner = RawOwner::register(
+        &harness,
+        run_estimate_owner(),
+        vec![Some(sample_pending(SAMPLE_CARD_PENDING)), Some(allow())],
+    )
+    .await;
+    let id = "sample-whole-run";
+    let params = linked_run_request(&harness, id).await;
+    let (frame, paused) = runner.call("route.account_for", &params).await;
+    assert_eq!(frame, FrameType::Error, "{paused}");
+    assert_eq!(paused["detail"]["card_id"], SAMPLE_CARD_PENDING);
+
+    let shared = harness.credentials();
+    shared
+        .lock()
+        .unwrap()
+        .spending_tracker
+        .replace_catalog(&running_owner(), &owner.consumer);
+    assert_eq!(
+        runner.call("route.account_for", &params).await,
+        (frame, paused)
+    );
+    assert_eq!(owner.requests.lock().unwrap().len(), 1);
+    shared
+        .lock()
+        .unwrap()
+        .spending_tracker
+        .replace_catalog(&run_estimate_owner(), &owner.consumer);
+
+    let (frame, admitted) = runner.call("route.account_for", &params).await;
+    assert_eq!(frame, FrameType::Response, "{admitted}");
+    assert_eq!(admitted["result"]["budget_hold"]["hold_id"], HOLD);
+
+    let requests = owner.requests.lock().unwrap();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[0], requests[1]);
+    let call: Value = serde_json::from_slice(&requests[0]).unwrap();
+    assert_eq!(call["method"], "budget.verdict");
+    let ask = &call["params"];
+    assert_stamped(ask, id);
+    assert_eq!(ask["est_cost_nanos"], RUN_PRICE_NANOS);
+    assert_eq!(ask["est_covers"], "run");
+    assert!(ask.get("hold_id").is_none());
+    verify(
+        BTreeMap::from([("whole-run.request.json".into(), requests[0].clone())]),
+        "route-budget-run-estimate-v1",
+        "UPDATE_ROUTE_BUDGET_RUN_ESTIMATE_VECTORS",
+    );
+}
+
+async fn start_linked_run(runner: &Route, id: &str) {
+    let (frame, started) = runner
+        .call(
+            "route.account_observe",
+            &json!({
+                "kind":"admission_started", "event_id":"started", "admission_id":id,"run_id":id,
+            }),
+        )
+        .await;
+    assert_eq!(frame, FrameType::Response, "{started}");
+    assert_eq!(started["result"]["observation"]["bound"], true);
+}
+
+#[tokio::test]
+async fn first_step_without_capability_stays_a_step_on_no_hold_renewal() {
+    let _guards = install_deterministic_clocks();
+    let (subject, runner) = setup(true, true).await;
+    let harness = subject.harness();
+    let owner = Provider::register(
+        &harness,
+        running_owner(),
+        vec![Some(json!({"decision":"allow"})), Some(allow())],
+    )
+    .await;
+    let id = "fixture-run";
+    let params = linked_run_request(&harness, id).await;
+    let (frame, admitted) = runner.call("route.account_for", &params).await;
+    assert_eq!(frame, FrameType::Response, "{admitted}");
+    assert!(admitted["result"].get("budget_hold").is_none());
+    start_linked_run(&runner, id).await;
+    harness
+        .credentials()
+        .lock()
+        .unwrap()
+        .spending_tracker
+        .replace_catalog(&run_estimate_owner(), &owner.consumer);
+    let mut renewed =
+        super::account_change_tests::under_pin("fixture-renew", "renew", &admitted["result"]);
+    renewed["decision_id"] = params["decision_id"].clone();
+    let (frame, answer) = runner.call("route.account_for", &renewed).await;
+    assert_eq!(frame, FrameType::Response, "{answer}");
+    let calls = owner.calls.lock().unwrap();
+    assert_eq!(calls.len(), 2, "{calls:?}");
+    for call in &*calls {
+        let ask = &call["params"];
+        assert_eq!(ask["request_id"], id);
+        assert_eq!(ask["est_cost_nanos"], STEP_PRICE_NANOS);
+        assert!(ask.get("est_covers").is_none(), "{ask}");
+    }
+}
+
+#[tokio::test]
+async fn timed_out_whole_run_ask_is_repeated_on_renewal() {
+    let _guards = install_deterministic_clocks();
+    let (subject, runner) = setup(true, true).await;
+    let harness = subject.harness();
+    let owner = Provider::script(
+        &harness,
+        run_estimate_owner(),
+        vec![Reply::Never, Reply::Now(allow())],
+    )
+    .await;
+    let id = "fixture-run";
+    let params = linked_run_request(&harness, id).await;
+    let ((frame, admitted), ()) = tokio::join!(
+        runner.call("route.account_for", &params),
+        owner.expire_verdict(),
+    );
+    assert_eq!(frame, FrameType::Response, "{admitted}");
+    assert!(admitted["result"].get("budget_hold").is_none());
+    start_linked_run(&runner, id).await;
+    let renewed =
+        super::account_change_tests::under_pin("fixture-renew", "renew", &admitted["result"]);
+    let (frame, answer) = runner.call("route.account_for", &renewed).await;
+    assert_eq!(frame, FrameType::Response, "{answer}");
+    assert_eq!(answer["result"]["budget_hold"]["hold_id"], HOLD);
+    let calls = owner.calls.lock().unwrap();
+    assert_eq!(calls.len(), 2, "{calls:?}");
+    for call in &*calls {
+        let ask = &call["params"];
+        assert_eq!(ask["request_id"], id);
+        assert_eq!(ask["est_cost_nanos"], RUN_PRICE_NANOS);
+        assert_eq!(ask["est_covers"], "run");
+        assert!(ask.get("hold_id").is_none(), "{ask}");
+    }
 }

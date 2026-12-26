@@ -9,6 +9,7 @@
 
 use super::*;
 use crate::fusiform_catalog::PlaneCatalog;
+use cortexkit_role_budget::BUDGET_RUN_ESTIMATE_CAPABILITY;
 use striatum_core::billing::{BillingPlane, BillingRate};
 
 const GOLDEN: &str =
@@ -86,7 +87,12 @@ async fn verdict_estimate(at_ms: u64, linked: bool) -> u64 {
             .with_test_catalog(&schedules_reply(&fact.provider_id));
         credentials.publish_billing_catalog(plane);
     }
-    let owner = Provider::register(&harness, running_owner(), vec![Some(allow())]).await;
+    let owner = Provider::register(
+        &harness,
+        super::unpriced_tests::owner_with(&[BUDGET_RUN_ESTIMATE_CAPABILITY]),
+        vec![Some(allow())],
+    )
+    .await;
     let mut params = request(&format!("time-window-{at_ms}-{linked}"));
     if linked {
         let caller = harness.bind(reserved(fixture::CONSUMER), None).await;
@@ -123,6 +129,10 @@ async fn verdict_estimate(at_ms: u64, linked: bool) -> u64 {
     let calls = owner.calls.lock().unwrap();
     assert_eq!(calls.len(), 1, "{calls:?}");
     assert_eq!(calls[0]["method"], "budget.verdict");
+    assert_eq!(
+        calls[0]["params"].get("est_covers"),
+        linked.then(|| json!("run")).as_ref()
+    );
     calls[0]["params"]["est_cost_nanos"].as_u64().unwrap()
 }
 

@@ -3,13 +3,17 @@
 mod estimate;
 #[cfg(test)]
 mod key_tests;
+mod pending_cards;
+mod placement_estimates;
 mod transport;
 
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
-use cortexkit_role_budget::{CardPolicy, Kind, SpendLimitReached, Verdict, VerdictRequest};
+use cortexkit_role_budget::{
+    CardPolicy, EstCovers, Kind, SpendLimitReached, Verdict, VerdictReply, VerdictRequest,
+};
 use cortexkit_role_routing::account::BudgetHold;
 use cortexkit_role_routing::account_continue::ContinueHold;
 use cortexkit_role_routing::errors::{Refusal, RefusalCode};
@@ -18,6 +22,8 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use striatum_core::ModelFact;
 
+use self::pending_cards::{PendingCard, PendingCards};
+use self::placement_estimates::{Placements, Reserve};
 use super::accounts::AdmissionError;
 use super::Caller;
 use crate::account_selection::OpReply;
@@ -85,10 +91,12 @@ struct State {
     /// repeated unchanged. A refusal without a card needs no entry: budget/v1
     /// checks a repeated question again, so a raised limit admits the same run.
     standing: HashMap<Key, Standing>,
+    standing_by_run: HashMap<Key, HashSet<Key>>,
     holds: HashMap<Key, RunHold>,
     continuation_pending: HashMap<Key, Standing>,
     refused: HashMap<Key, LastRefusal>,
-    pending_cards: HashMap<Key, HashMap<String, PendingCard>>,
+    pending_cards: PendingCards,
+    placements: Placements,
     unpriced: HashSet<(String, String)>,
 }
 
@@ -101,21 +109,13 @@ const MAX_REFUSED: usize = 4_096;
 #[derive(Debug)]
 struct LastRefusal {
     limit: SpendLimitReached,
+    request_id: String,
+    card_expires_at_ms: Option<u64>,
     /// The run that a renewal or reassignment asked for, as in [`PendingCard`].
     run: Option<Key>,
     asked_at_ms: u64,
     /// The log says once per run that this answer stood in for a missing one.
     logged: bool,
-}
-
-#[derive(Debug)]
-struct PendingCard {
-    card_id: String,
-    owner: String,
-    hold_id: Option<String>,
-    /// The run that a renewal or reassignment asked for. The card has no use
-    /// once that run ends, even if its own admission is never released.
-    run: Option<Key>,
 }
 
 #[derive(Clone, Debug)]
@@ -132,9 +132,40 @@ struct RunHold {
 struct Standing {
     proposal: Proposal,
     request: VerdictRequest,
+    owner: String,
     /// The question went out without the estimate that `request` holds.
     unpriced: bool,
     estimate: Estimate,
+}
+
+impl State {
+    fn remember_standing(&mut self, admission: Key, standing: Standing) {
+        self.forget_standing(&admission);
+        // A run can end after the card is past its withdrawal deadline. Keep
+        // its admissions indexed until their replay questions are retired.
+        if let Some(run) = standing.proposal.run_id() {
+            self.standing_by_run
+                .entry((admission.0.clone(), run.to_owned()))
+                .or_default()
+                .insert(admission.clone());
+        }
+        self.standing.insert(admission, standing);
+    }
+
+    fn forget_standing(&mut self, admission: &Key) {
+        let Some(standing) = self.standing.remove(admission) else {
+            return;
+        };
+        if let Some(run) = standing.proposal.run_id() {
+            let key = (admission.0.clone(), run.to_owned());
+            if let Some(admissions) = self.standing_by_run.get_mut(&key) {
+                admissions.remove(admission);
+                if admissions.is_empty() {
+                    self.standing_by_run.remove(&key);
+                }
+            }
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -700,25 +731,46 @@ impl Budget {
         let _attempt = flight.lock().await;
         let (cards, hold) = {
             let mut state = self.0.lock().unwrap();
-            state.standing.remove(&original);
+            // A pending extension identifies the owner of the run's hold even
+            // after its card is no longer useful for withdrawal.
+            let pending_extension = state
+                .holds
+                .get(&original)
+                .filter(|_| matches!(end, End::Used))
+                .and_then(|run| {
+                    state
+                        .continuation_pending
+                        .get(&original)
+                        .into_iter()
+                        .chain(state.standing.get(&original))
+                        .chain(
+                            state
+                                .standing_by_run
+                                .get(&original)
+                                .into_iter()
+                                .flatten()
+                                .filter_map(|admission| state.standing.get(admission)),
+                        )
+                        .find(|pending| pending.request.hold_id.as_ref() == Some(&run.hold.hold_id))
+                        .map(|pending| (Some(pending.owner.clone()), run.hold.hold_id.clone()))
+                });
+            state.forget_standing(&original);
+            if let Some(admissions) = state.standing_by_run.remove(&original) {
+                for admission in admissions {
+                    state.standing.remove(&admission);
+                }
+            }
             state.continuation_pending.remove(&original);
+            state.placements.forget(&original);
             state.refused.retain(|admission, refused| {
                 *admission != original && refused.run.as_ref() != Some(&original)
             });
-            let asked_for_run: Vec<_> = state
-                .pending_cards
-                .iter()
-                .filter(|(_, cards)| {
-                    cards
-                        .values()
-                        .any(|card| card.run.as_ref() == Some(&original))
-                })
-                .map(|(admission, _)| admission.clone())
-                .collect();
-            let mut cards = state.pending_cards.remove(&original).unwrap_or_default();
+            state.pending_cards.forget_expired(crate::now_ms());
+            let asked_for_run = state.pending_cards.admissions_asking_for(&original);
+            let mut cards = state.pending_cards.take(&original);
             for admission in asked_for_run {
-                state.standing.remove(&admission);
-                cards.extend(state.pending_cards.remove(&admission).unwrap_or_default());
+                state.forget_standing(&admission);
+                cards.extend(state.pending_cards.take(&admission));
             }
             let hold = if !matches!(end, End::Used) {
                 let ended = state.holds.remove(&original);
@@ -754,12 +806,16 @@ impl Budget {
                     _ => None,
                 }
             } else {
-                let hold = state.holds.get(&original).and_then(|run| {
-                    cards
-                        .values()
-                        .find(|card| card.hold_id.as_ref() == Some(&run.hold.hold_id))
-                        .map(|card| (Some(card.owner.clone()), run.hold.hold_id.clone()))
-                });
+                let hold = state
+                    .holds
+                    .get(&original)
+                    .and_then(|run| {
+                        cards
+                            .values()
+                            .find(|card| card.hold_id.as_ref() == Some(&run.hold.hold_id))
+                            .map(|card| (Some(card.owner.clone()), run.hold.hold_id.clone()))
+                    })
+                    .or(pending_extension);
                 if hold.is_some() {
                     state.holds.remove(&original);
                 }
@@ -783,7 +839,7 @@ impl Budget {
         for (request_id, card) in cards {
             if self
                 .1
-                .withdraw(&card.owner, request_id.clone())
+                .withdraw(&card.owner, request_id.clone(), card.expires_at_ms)
                 .await
                 .is_some_and(|reply| reply.withdrawn)
             {
@@ -801,19 +857,22 @@ impl Budget {
     async fn withdraw_question(&self, original: &Key) {
         let cards = {
             let mut state = self.0.lock().unwrap();
-            state.standing.remove(original);
+            state.forget_standing(original);
             if let Some(refused) = state.refused.get_mut(original) {
                 refused.limit.card_id = None;
             }
-            state.pending_cards.remove(original)
+            state.pending_cards.forget_expired(crate::now_ms());
+            state.pending_cards.take(original)
         };
-        self.withdraw_cards(cards.unwrap_or_default()).await;
+        self.withdraw_cards(cards).await;
     }
 
     fn remember_refusal(
         &self,
         original: &Key,
+        request_id: &str,
         limit: &SpendLimitReached,
+        card_expires_at_ms: Option<u64>,
         run: Option<Key>,
         now: u64,
     ) {
@@ -826,6 +885,8 @@ impl Budget {
             original.clone(),
             LastRefusal {
                 limit: limit.clone(),
+                request_id: request_id.to_owned(),
+                card_expires_at_ms,
                 run,
                 asked_at_ms: now,
                 logged,
@@ -853,7 +914,11 @@ impl Budget {
             let refused = state.refused.get_mut(original)?;
             refused.asked_at_ms = now;
             let first = !std::mem::replace(&mut refused.logged, true);
-            (refused.limit.clone(), first)
+            let mut limit = refused.limit.clone();
+            if refused.card_expires_at_ms.is_some_and(|at| at <= now) {
+                limit.card_id = None;
+            }
+            (limit, first)
         };
         if first {
             let answer = if limit.card_id.is_some() {
@@ -922,6 +987,7 @@ impl Budget {
         let now = crate::now_ms();
         let (previous, existing_hold) = {
             let mut state = self.0.lock().unwrap();
+            state.pending_cards.forget_expired(now);
             state.holds.retain(|_, run| run.hold.expires_at_ms > now);
             state
                 .refused
@@ -987,17 +1053,10 @@ impl Budget {
         let run_hold = run_key
             .as_ref()
             .and_then(|run| self.0.lock().unwrap().holds.get(run).cloned());
+        let endpoint = self.1.endpoint();
         let (request, mut unpriced, mut estimate) = if let Some(prior) = previous {
             (prior.request, prior.unpriced, prior.estimate)
         } else {
-            let estimate = match self.estimate(&proposal, now) {
-                Ok(estimate) => estimate,
-                Err(tier) => {
-                    let refusal = missing_quote(tier);
-                    self.release_unused(allowed).await;
-                    return Attempt::Answered(R::refused(refusal));
-                }
-            };
             // Budget matches priced spend to the original run id. Under
             // budget/v1's repeat rule, a no-hold allow is checked again, but
             // an allow that placed a hold (even if we timed out) replays it.
@@ -1027,8 +1086,59 @@ impl Budget {
                     "a spending admission id must be 1–128 printable ASCII bytes",
                 )));
             }
+            let hold_id = if continuation {
+                existing_hold.as_ref()
+            } else {
+                run_hold
+                    .as_ref()
+                    .filter(|_| proposal.run.as_ref().is_some_and(|run| !run.stays))
+            }
+            .map(|run| run.hold.hold_id.clone());
+            let known = if hold_id.is_none() {
+                let id = (original.0.clone(), request_id.clone());
+                self.0.lock().unwrap().placements.get(&id)
+            } else {
+                None
+            };
+            let whole_run = match (&allowed, known) {
+                (Some(allowed), _) => allowed.asked.est_covers.is_some(),
+                (None, Some(reserve)) => reserve.whole_run,
+                (None, None) => {
+                    !continuation
+                        && proposal.run.is_none()
+                        && hold_id.is_none()
+                        && endpoint
+                            .as_ref()
+                            .is_ok_and(|owner| owner.accepts_run_estimate())
+                }
+            };
+            // If settings changed after the owner placed a hold, price the new
+            // proposal to check that the hold still fits. Other repeats keep
+            // the amount we asked for.
+            let remembered = known
+                .filter(|_| allowed.is_none())
+                .and_then(|reserve| reserve.priced);
+            let estimate = remembered.or_else(|| {
+                whole_run
+                    .then(|| proposal.whole_run_estimate(now))
+                    .flatten()
+            });
+            let (estimate, whole_run) = match estimate {
+                Some(estimate) => (estimate, whole_run),
+                None => match self.step_estimate(&proposal, now) {
+                    Ok(estimate) => (estimate, false),
+                    Err(tier) => {
+                        let refusal = missing_quote(tier);
+                        self.release_unused(allowed).await;
+                        return Attempt::Answered(R::refused(refusal));
+                    }
+                },
+            };
             let nanos = estimate.nanos.unwrap_or(estimate::UNPRICED_MINIMUM_NANOS);
             let mut request = VerdictRequest::new(request_id, Kind::Model, nanos);
+            if whole_run {
+                request = request.with_est_covers(EstCovers::Run);
+            }
             request.decision_id = Some(
                 if surface == Surface::RoutingV1 {
                     proposal.select_id.as_ref().unwrap_or(&proposal.decision_id)
@@ -1045,20 +1155,13 @@ impl Budget {
                 .scope
                 .as_ref()
                 .and_then(|scope| scope.project_id.clone());
-            request.hold_id = if continuation {
-                existing_hold.as_ref()
-            } else {
-                run_hold
-                    .as_ref()
-                    .filter(|_| proposal.run.as_ref().is_some_and(|run| !run.stays))
-            }
-            .map(|run| run.hold.hold_id.clone());
+            request.hold_id = hold_id;
             request.card = card;
             (request, estimate.nanos.is_none(), estimate)
         };
 
         let asked_unpriced = unpriced;
-        let (endpoint, verdict) = match allowed {
+        let (endpoint, reply) = match allowed {
             Some(mut allowed) => {
                 let refusal = allowed.mismatch(&proposal, &request, unpriced);
                 if let Some(refusal) = refusal {
@@ -1074,9 +1177,25 @@ impl Budget {
                     hold_id: Some(allowed.hold.hold_id),
                     hold_expires_at_ms: Some(allowed.hold.expires_at_ms),
                 };
-                (Some(allowed.endpoint), Some(hold))
+                (Some(allowed.endpoint), Some(VerdictReply::new(hold)))
             }
-            None => self.1.verdict(&request, &mut unpriced).await,
+            None => {
+                if request.hold_id.is_none()
+                    && endpoint.as_ref().is_ok_and(|owner| {
+                        request.est_covers.is_none() || owner.accepts_run_estimate()
+                    })
+                {
+                    let id = (original.0.clone(), request.request_id.clone());
+                    self.0.lock().unwrap().placements.remember(
+                        id,
+                        Reserve {
+                            priced: estimate.nanos.map(|_| estimate),
+                            whole_run: request.est_covers.is_some(),
+                        },
+                    );
+                }
+                self.1.verdict(endpoint, &request, &mut unpriced).await
+            }
         };
         if estimate.nanos.is_none() && !unpriced {
             estimate = Estimate {
@@ -1084,6 +1203,9 @@ impl Budget {
                 nanos: Some(estimate::UNPRICED_MINIMUM_NANOS),
             };
         }
+        let (verdict, mut card_expires_at_ms) = reply.map_or((None, None), |reply| {
+            (Some(reply.verdict), reply.card_expires_at_ms)
+        });
         if let (Some(endpoint), Some(verdict)) = (&endpoint, &verdict) {
             let mut state = self.0.lock().unwrap();
             if matches!(verdict, Verdict::Allow { .. }) {
@@ -1091,27 +1213,32 @@ impl Budget {
             }
             match verdict {
                 Verdict::Pending { card_id, .. } | Verdict::Ask { card_id, .. } => {
-                    state
+                    let prior_expiry = state
                         .pending_cards
-                        .entry(original.clone())
-                        .or_default()
-                        .insert(
-                            request.request_id.clone(),
-                            PendingCard {
-                                card_id: card_id.clone(),
-                                owner: endpoint.module().to_owned(),
-                                hold_id: request.hold_id.clone(),
-                                run: run_key.clone(),
-                            },
-                        );
+                        .deadline(&original, &request.request_id, card_id)
+                        .or_else(|| {
+                            let refused = state.refused.get(&original)?;
+                            (refused.request_id == request.request_id
+                                && refused.limit.card_id.as_ref() == Some(card_id))
+                            .then_some(refused.card_expires_at_ms)
+                            .flatten()
+                        });
+                    card_expires_at_ms = prior_expiry.or(card_expires_at_ms);
+                    state.pending_cards.insert(
+                        original.clone(),
+                        request.request_id.clone(),
+                        PendingCard {
+                            card_id: card_id.clone(),
+                            owner: endpoint.module().to_owned(),
+                            hold_id: request.hold_id.clone(),
+                            run: run_key.clone(),
+                            expires_at_ms: card_expires_at_ms,
+                        },
+                    );
+                    state.pending_cards.forget_expired(crate::now_ms());
                 }
                 _ => {
-                    if let Some(cards) = state.pending_cards.get_mut(&original) {
-                        cards.remove(&request.request_id);
-                        if cards.is_empty() {
-                            state.pending_cards.remove(&original);
-                        }
-                    }
+                    state.pending_cards.remove(&original, &request.request_id);
                 }
             }
         }
@@ -1123,13 +1250,24 @@ impl Budget {
             _ => None,
         };
         let has_answer = answered.is_some() || matches!(verdict, Some(Verdict::Allow { .. }));
+        let pending_owner = endpoint
+            .as_ref()
+            .filter(|_| matches!(verdict, Some(Verdict::Pending { .. })))
+            .map(|endpoint| endpoint.module().to_owned());
         let limit = if let Some(limit) = answered {
-            self.remember_refusal(&original, &limit, run_key.clone(), now);
+            self.remember_refusal(
+                &original,
+                &request.request_id,
+                &limit,
+                card_expires_at_ms,
+                run_key.clone(),
+                now,
+            );
             Some(limit)
         } else if has_answer {
             None
         } else {
-            self.last_refusal(&original, now)
+            self.last_refusal(&original, crate::now_ms())
         };
         if !has_answer && limit.is_none() {
             // The period of a card's limit is over, so its question is a first
@@ -1138,23 +1276,24 @@ impl Budget {
             if continuation {
                 state.continuation_pending.remove(&original);
             } else {
-                state.standing.remove(&original);
+                state.forget_standing(&original);
             }
         }
         if let Some(limit) = limit {
             if continuation {
                 let mut state = self.0.lock().unwrap();
-                if limit.card_id.is_some() {
+                if let Some(owner) = pending_owner {
                     state.continuation_pending.insert(
                         original,
                         Standing {
                             proposal: proposal.clone(),
                             request,
+                            owner,
                             unpriced,
                             estimate,
                         },
                     );
-                } else {
+                } else if has_answer {
                     state.continuation_pending.remove(&original);
                 }
                 drop(state);
@@ -1198,18 +1337,19 @@ impl Budget {
             }
             let answer = refusal(&limit);
             let mut state = self.0.lock().unwrap();
-            if limit.card_id.is_some() {
-                state.standing.insert(
+            if let Some(owner) = pending_owner {
+                state.remember_standing(
                     original,
                     Standing {
                         proposal,
                         request,
+                        owner,
                         unpriced,
                         estimate,
                     },
                 );
-            } else {
-                state.standing.remove(&original);
+            } else if has_answer {
+                state.forget_standing(&original);
             }
             return Attempt::Answered(R::refused(answer));
         }
@@ -1274,7 +1414,7 @@ impl Budget {
                 && live.map(|run| run.admission_id) != run_key.map(|(_, run)| run);
             if run_changed {
                 // A card for the other run's question answers no later one.
-                self.0.lock().unwrap().standing.remove(&original);
+                self.0.lock().unwrap().forget_standing(&original);
             }
             if let (Some(endpoint), Some(hold)) = (endpoint, &hold) {
                 if releasable || (run_changed && self.left_behind(run_hold.as_ref(), hold)) {
@@ -1289,7 +1429,7 @@ impl Budget {
         if continuation {
             state.continuation_pending.remove(&original);
         } else {
-            state.standing.remove(&original);
+            state.forget_standing(&original);
         }
         if let Some(hold) = hold {
             // A question that names no hold gets the one under its request id.

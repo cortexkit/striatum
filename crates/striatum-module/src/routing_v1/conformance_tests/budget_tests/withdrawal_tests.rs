@@ -250,3 +250,194 @@ async fn unexpected_media_ask_is_still_fail_open_but_its_card_is_withdrawn() {
         json!({"method":"budget.withdraw","params":{"request_id":id}})
     );
 }
+
+const BEFORE_EXPIRY: u64 = 1_800_000_000_000;
+const CARD_DEADLINE: u64 = BEFORE_EXPIRY + 1_000;
+
+fn expiring_pending() -> Value {
+    let mut reply = pending();
+    reply["card_expires_at_ms"] = json!(CARD_DEADLINE);
+    reply
+}
+
+#[tokio::test]
+async fn withdrawal_forgets_only_cards_with_a_deadline_that_has_passed() {
+    for (reply, at, withdraw) in [
+        (expiring_pending(), CARD_DEADLINE - 1, true),
+        (expiring_pending(), CARD_DEADLINE, false),
+        (pending(), CARD_DEADLINE, true),
+    ] {
+        let _clock = crate::InjectedClock::set(BEFORE_EXPIRY);
+        let (subject, runner) = setup(true, true).await;
+        let owner = Provider::register(
+            &subject.harness(),
+            running_owner(),
+            vec![Some(reply), Some(json!({"withdrawn":true}))],
+        )
+        .await;
+        let id = "fixture-card-deadline";
+        let (frame, paused) = runner.call("route.account_for", &request(id)).await;
+        assert_eq!(frame, FrameType::Error, "{paused}");
+        assert_eq!(paused["detail"]["card_id"], "fixture-card");
+
+        let _later = crate::InjectedClock::set(at);
+        assert_eq!(cancel(&runner, id).await, withdraw, "at {at}");
+        let calls = owner.calls.lock().unwrap();
+        assert_eq!(calls.len(), 1 + usize::from(withdraw), "{calls:?}");
+        if withdraw {
+            assert_eq!(
+                calls[1],
+                json!({"method":"budget.withdraw","params":{"request_id":id}})
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn an_expired_card_keeps_the_refusal_and_rechecks_its_original_question() {
+    let _clock = crate::InjectedClock::set(BEFORE_EXPIRY);
+    let (subject, runner) = setup(true, true).await;
+    let harness = subject.harness();
+    let owner = Provider::register(
+        &harness,
+        running_owner(),
+        vec![Some(expiring_pending()), Some(allow())],
+    )
+    .await;
+    let id = "fixture-outage-after-deadline";
+    let params = request(id);
+    let (frame, paused) = runner.call("route.account_for", &params).await;
+    assert_eq!(frame, FrameType::Error, "{paused}");
+    assert_eq!(paused["detail"]["card_id"], "fixture-card");
+    let shared = harness.credentials();
+    shared
+        .lock()
+        .unwrap()
+        .spending_tracker
+        .replace_catalog(&json!([]), &owner.consumer);
+
+    let _later = crate::InjectedClock::set(CARD_DEADLINE);
+    let (frame, refused) = runner.call("route.account_for", &params).await;
+    assert_eq!(frame, FrameType::Error, "{refused}");
+    assert_eq!(refused["code"], "spend_limit_reached");
+    assert_eq!(refused["detail"], json!({"limit":limit()}));
+    no_admission(&subject, id);
+    assert_eq!(owner.calls.lock().unwrap().len(), 1);
+
+    // The owner may have seen an answer before the local deadline. Only its
+    // verdict for the unchanged question can admit the waiting run.
+    shared
+        .lock()
+        .unwrap()
+        .spending_tracker
+        .replace_catalog(&running_owner(), &owner.consumer);
+    let (frame, approved) = runner.call("route.account_for", &params).await;
+    assert_eq!(frame, FrameType::Response, "{approved}");
+    assert_eq!(approved["result"]["budget_hold"]["hold_id"], HOLD);
+    assert_eq!(
+        runner.call("route.account_for", &params).await,
+        (frame, approved)
+    );
+    let calls = owner.calls.lock().unwrap();
+    assert_eq!(calls.len(), 2);
+    assert_eq!(calls[0], calls[1]);
+}
+
+#[tokio::test]
+async fn an_absent_owner_does_not_clear_an_answered_refusal() {
+    let _clock = crate::InjectedClock::set(BEFORE_EXPIRY);
+    let (subject, runner) = setup(true, true).await;
+    let harness = subject.harness();
+    let owner = Provider::register(
+        &harness,
+        running_owner(),
+        vec![
+            Some(expiring_pending()),
+            Some(json!({"decision":"refuse", "limit":limit()})),
+        ],
+    )
+    .await;
+    let id = "fixture-outage-after-refusal";
+    let params = request(id);
+    let (frame, paused) = runner.call("route.account_for", &params).await;
+    assert_eq!(frame, FrameType::Error, "{paused}");
+    assert_eq!(paused["detail"]["card_id"], "fixture-card");
+    let (frame, refused) = runner.call("route.account_for", &params).await;
+    assert_eq!(frame, FrameType::Error, "{refused}");
+    assert_eq!(refused["detail"], json!({"limit":limit()}));
+
+    harness
+        .credentials()
+        .lock()
+        .unwrap()
+        .spending_tracker
+        .replace_catalog(&json!([]), &owner.consumer);
+    let _later = crate::InjectedClock::set(CARD_DEADLINE);
+    assert_eq!(
+        runner.call("route.account_for", &params).await,
+        (frame, refused)
+    );
+    no_admission(&subject, id);
+    assert_eq!(owner.calls.lock().unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn an_expired_continuation_card_does_not_forget_the_runs_hold() {
+    let _clock = crate::InjectedClock::set(BEFORE_EXPIRY);
+    let (subject, runner) = setup(true, false).await;
+    let owner = Provider::register(
+        &subject.harness(),
+        running_owner(),
+        vec![Some(allow()), Some(expiring_pending()), Some(allow())],
+    )
+    .await;
+    let (_, mut continuation) = start_continuation(&runner, "fixture-hold-after-card").await;
+    let (frame, paused) = runner.call("route.account_for", &continuation).await;
+    assert_eq!(frame, FrameType::Response, "{paused}");
+    assert_eq!(paused["result"]["detail"]["card_id"], "fixture-card");
+
+    let _later = crate::InjectedClock::set(CARD_DEADLINE);
+    continuation["selection_id"] = json!("fixture-later-move");
+    let (frame, approved) = runner.call("route.account_for", &continuation).await;
+    assert_eq!(frame, FrameType::Response, "{approved}");
+    assert_eq!(approved["result"]["kind"], "offer");
+    let calls = owner.calls.lock().unwrap();
+    assert_eq!(calls.len(), 3, "{calls:?}");
+    assert_eq!(calls[1]["params"]["hold_id"], HOLD);
+    assert_eq!(calls[2], calls[1]);
+}
+
+#[tokio::test]
+async fn run_finish_releases_its_hold_once_without_withdrawing_an_expired_card() {
+    let _clock = crate::InjectedClock::set(BEFORE_EXPIRY);
+    let (subject, runner) = setup(true, false).await;
+    let owner = Provider::register(
+        &subject.harness(),
+        running_owner(),
+        vec![
+            Some(allow()),
+            Some(expiring_pending()),
+            Some(json!({"released":true})),
+        ],
+    )
+    .await;
+    let id = "fixture-finishes-after-card-deadline";
+    let (_, continuation) = start_continuation(&runner, id).await;
+    let (frame, paused) = runner.call("route.account_for", &continuation).await;
+    assert_eq!(frame, FrameType::Response, "{paused}");
+    assert_eq!(paused["result"]["detail"]["card_id"], "fixture-card");
+
+    let _later = crate::InjectedClock::set(CARD_DEADLINE);
+    let finish =
+        json!({"kind":"run_finished","event_id":"fixture-finished","admission_id":id,"run_id":id});
+    let (frame, answer) = runner.call("route.account_observe", &finish).await;
+    assert_eq!(frame, FrameType::Response, "{answer}");
+    assert_eq!(answer["result"]["observation"]["bound"], true);
+    runner.call("route.account_observe", &finish).await;
+    let calls = owner.calls.lock().unwrap();
+    assert_eq!(calls.len(), 3, "{calls:?}");
+    assert_eq!(
+        calls[2],
+        json!({"method":"budget.release","params":{"hold_id":HOLD}})
+    );
+}
