@@ -664,12 +664,19 @@ fn select_panel_admitted(
             if is_subscription
                 && !crate::model_router::subscription_budget_available(&admitted.runtime, false)
             {
+                let unread = admitted
+                    .runtime
+                    .subscription_pool
+                    .as_ref()
+                    .is_some_and(|pool| pool.quota_is_unknown());
                 causes.push(PanelCause {
                     model: admitted.route.capacity_key.clone(),
                     reason: PanelCauseReason::QuotaExhausted,
-                    detail: Some(
-                        "no live account has weekly quota above its keep-free margin".into(),
-                    ),
+                    detail: Some(if unread {
+                        crate::subscription::QUOTA_UNKNOWN.into()
+                    } else {
+                        "no live account has weekly quota above its keep-free margin".into()
+                    }),
                     reset_at_ms: reserved_headroom_reset_at_ms(&admitted.runtime),
                 });
                 None

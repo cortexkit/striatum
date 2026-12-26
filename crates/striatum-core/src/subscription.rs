@@ -381,11 +381,17 @@ impl SubscriptionPool {
         });
         // Callers wait by the reason code, which stays the same. This member
         // and the rule tell a missing reading from quota that is used up.
-        if self.plans.iter().all(|plan| plan.accounts.is_empty()) {
+        if self.quota_is_unknown() {
             detail["quota"] = "unknown".into();
             detail["rule"] = QUOTA_UNKNOWN.into();
         }
         detail.to_string()
+    }
+
+    /// Whether no account has a usable reading, so that nobody can tell what
+    /// is left.
+    pub(crate) fn quota_is_unknown(&self) -> bool {
+        self.plans.iter().all(|plan| plan.accounts.is_empty())
     }
 
     pub fn available(&self, keep_free: f64, head: bool) -> bool {

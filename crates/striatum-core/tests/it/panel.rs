@@ -488,44 +488,55 @@ fn reserved_headroom_panel_cause_publishes_structured_reset_without_prose_timest
         scoped_windows: Vec::new(),
         prepaid_credits: false,
     };
-    let mut input = panel_input(vec![
-        fact("sub", 1_700.0, Some("a")),
-        fact("plain", 1_700.0, Some("b")),
-    ]);
-    input.is_subscription_route = Some(Box::new(|route| route.model_id == "sub"));
-    input.runtime_snapshot = Some(ModelRouteStateSnapshot {
-        now: 1791682778812.0,
-        by_capacity: HashMap::from([(
-            "p/sub".into(),
-            RouteRuntimeState {
-                subscription_pool: Some(std::sync::Arc::new(SubscriptionPool {
-                    keep_free_percent: 20.0,
-                    now_ms: 1791682778812,
-                    plans: vec![SubscriptionPlan {
-                        tier: None,
-                        plan: None,
-                        measured: None,
-                        fee_usd: 0.0,
-                        accounts: vec![account(2.0), account(1.0)],
-                    }],
+    let cause = |accounts| {
+        let mut input = panel_input(vec![
+            fact("sub", 1_700.0, Some("a")),
+            fact("plain", 1_700.0, Some("b")),
+        ]);
+        input.is_subscription_route = Some(Box::new(|route| route.model_id == "sub"));
+        input.runtime_snapshot = Some(ModelRouteStateSnapshot {
+            now: 1791682778812.0,
+            by_capacity: HashMap::from([(
+                "p/sub".into(),
+                RouteRuntimeState {
+                    subscription_pool: Some(std::sync::Arc::new(SubscriptionPool {
+                        keep_free_percent: 20.0,
+                        now_ms: 1791682778812,
+                        plans: vec![SubscriptionPlan {
+                            tier: None,
+                            plan: None,
+                            measured: None,
+                            fee_usd: 0.0,
+                            accounts,
+                        }],
+                        ..Default::default()
+                    })),
                     ..Default::default()
-                })),
-                ..Default::default()
-            },
-        )]),
-        ..Default::default()
-    });
-    let panel = select_panel(input).unwrap();
-    assert_eq!(panel.members.len(), 1);
-    assert_eq!(panel.members[0].route_key, "p/plain");
-    let cause = panel
-        .shortfall
-        .unwrap()
-        .causes
-        .into_iter()
-        .find(|cause| cause.model == "p/sub")
-        .unwrap();
-    assert_eq!(cause.reason, PanelCauseReason::QuotaExhausted);
+                },
+            )]),
+            ..Default::default()
+        });
+        let panel = select_panel(input).unwrap();
+        assert_eq!(panel.members.len(), 1);
+        assert_eq!(panel.members[0].route_key, "p/plain");
+        let cause = panel
+            .shortfall
+            .unwrap()
+            .causes
+            .into_iter()
+            .find(|cause| cause.model == "p/sub")
+            .unwrap();
+        assert_eq!(cause.reason, PanelCauseReason::QuotaExhausted);
+        cause
+    };
+    let unread = cause(vec![]);
+    assert_eq!(unread.reset_at_ms, None);
+    let detail = unread.detail.unwrap();
+    assert!(
+        detail.starts_with("Usage Limits has no quota reading for this plan"),
+        "{detail}"
+    );
+    let cause = cause(vec![account(2.0), account(1.0)]);
     assert_eq!(cause.reset_at_ms, Some(1791686378812));
     let wire = serde_json::to_value(cause).unwrap();
     assert_eq!(wire["reset_at_ms"], 1791686378812i64);
