@@ -80,9 +80,10 @@ pub(crate) struct Budget(Arc<Mutex<State>>, transport::Transport);
 #[derive(Debug, Default)]
 struct State {
     flights: HashMap<Key, Weak<Flight>>,
-    /// The questions with an open card. Only a card fixes the question:
-    /// budget/v1 checks a repeated refusal again, so a raised limit admits the
-    /// same run.
+    /// The questions about which the Spending Tracker asks the person right now,
+    /// with an approval card. The person answers exactly that question, so it is
+    /// repeated unchanged. A refusal without a card needs no entry: budget/v1
+    /// checks a repeated question again, so a raised limit admits the same run.
     standing: HashMap<Key, Standing>,
     holds: HashMap<Key, RunHold>,
     continuation_pending: HashMap<Key, Standing>,
