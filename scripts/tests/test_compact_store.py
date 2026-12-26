@@ -35,6 +35,8 @@ class CompactStoreTests(unittest.TestCase):
                 with closing(sqlite3.connect(root / "unfinished.db")) as db:
                     db.executescript("""
                         PRAGMA cache_size=1;
+                        -- Apple's SQLite holds back 20,000 pages whatever the cache size.
+                        PRAGMA cache_spill=1;
                         BEGIN IMMEDIATE;
                         CREATE TABLE first_write (value TEXT);
                         WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<2000)
