@@ -3,13 +3,13 @@
 //! preference per `(principal, consumer, affinity)`, and the first body and
 //! answer of every report and v1 admission, which make those ops idempotent.
 //!
-//! The decision itself is the row `route.select` writes into the decision
-//! ledger; this module only keeps what v1 adds to it.
+//! The ledger row `route.select` also writes is history. What later requests
+//! act on is kept with the binding, see `decision_facts.rs`.
 
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, Connection, OptionalExtension, Row};
 use striatum_core::{accounts::AllowedAccountClass, RouteStateResult};
 
-use super::{err, SqliteRouteStateStore};
+use super::{err, DecisionFacts, SqliteRouteStateStore};
 
 /// A failure report ends the affinity that still names its decision. The
 /// partial index `routing_v1_affinity_by_decision` finds those rows by key;
@@ -46,6 +46,36 @@ pub struct V1Decision {
     pub affinity: Option<String>,
     pub created_at_ms: i64,
     pub expires_at_ms: i64,
+}
+
+/// The columns [`binding_from_row`] reads, in its order.
+pub(super) const BINDING_COLUMNS: &str =
+    "decision_id, principal, consumer, project_id, provider, model, variant,
+     runner_module, affinity, created_at_ms, expires_at_ms, allowed_account_class";
+
+pub(super) fn binding_from_row(row: &Row<'_>) -> rusqlite::Result<V1Decision> {
+    Ok(V1Decision {
+        decision_id: row.get(0)?,
+        principal: row.get(1)?,
+        consumer: row.get(2)?,
+        project_id: row.get(3)?,
+        provider: row.get(4)?,
+        model: row.get(5)?,
+        variant: row.get(6)?,
+        runner_module: row.get(7)?,
+        affinity: row.get(8)?,
+        created_at_ms: row.get(9)?,
+        expires_at_ms: row.get(10)?,
+        allowed_account_class: AllowedAccountClass::parse(&row.get::<_, String>(11)?).map_err(
+            |error| {
+                rusqlite::Error::FromSqlConversionFailure(
+                    11,
+                    rusqlite::types::Type::Text,
+                    error.into(),
+                )
+            },
+        )?,
+    })
 }
 
 /// The first body recorded under an idempotency key, and the answer it got.
@@ -96,50 +126,6 @@ impl SqliteRouteStateStore {
             .map_err(err)
     }
 
-    pub fn record_service_tier(
-        &self,
-        decision_id: &str,
-        tier: &str,
-        accounts: &[String],
-    ) -> RouteStateResult<()> {
-        let accounts = serde_json::to_string(accounts).map_err(err)?;
-        self.store
-            .with_conn(|c: &Connection| {
-                c.execute(
-                    "UPDATE model_route_decisions SET service_tier_chosen=?2,
-                 service_tier_accounts_json=?3 WHERE id=?1",
-                    params![decision_id, tier, accounts],
-                )
-                .map(|_| ())
-            })
-            .map_err(err)
-    }
-
-    /// Read on a pooled reader like [`Self::v1_decision`].
-    pub fn decision_service_tier(
-        &self,
-        decision_id: &str,
-    ) -> RouteStateResult<Option<(String, Vec<String>)>> {
-        let row: Option<(String, String)> = self
-            .store
-            .with_read(|c: &Connection| {
-                c.query_row(
-                    "SELECT service_tier_chosen, service_tier_accounts_json
-                 FROM model_route_decisions WHERE id=?1 AND service_tier_chosen IS NOT NULL",
-                    params![decision_id],
-                    |row| Ok((row.get(0)?, row.get(1)?)),
-                )
-                .optional()
-            })
-            .map_err(err)?;
-        row.map(|(tier, accounts)| {
-            serde_json::from_str(&accounts)
-                .map(|accounts| (tier, accounts))
-                .map_err(err)
-        })
-        .transpose()
-    }
-
     pub fn record_usage_service_tier(
         &self,
         usage_id: &str,
@@ -183,17 +169,32 @@ impl SqliteRouteStateStore {
         })
     }
 
-    /// Persist the immutable selection answer with its decision binding.
-    /// Account allocations deliberately have no selection snapshot.
+    /// Persist a selection's binding with its facts and the answer as sent.
     pub fn v1_record_selection(
         &self,
         decision: &V1Decision,
-        selection_json: Option<&str>,
+        facts: &DecisionFacts,
+        answer_json: &str,
     ) -> RouteStateResult<()> {
         let decision = decision.to_owned();
-        let selection_json = selection_json.map(str::to_owned);
+        let facts_json = serde_json::to_string(facts).map_err(err)?;
+        let answer_json = answer_json.to_owned();
         self.account_command(crate::AccountCommandKind::Selection, move |tx| {
-            tx.v1_record_selection(&decision, selection_json.as_deref())
+            tx.v1_record_selection(&decision, &facts_json, &answer_json)
+        })
+    }
+
+    /// Bind a decision as a version did that kept no facts with a binding.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn v1_record_older_selection_for_test(
+        &self,
+        decision: &V1Decision,
+        answer_json: Option<&str>,
+    ) -> RouteStateResult<()> {
+        let decision = decision.to_owned();
+        let answer_json = answer_json.map(str::to_owned);
+        self.account_command(crate::AccountCommandKind::Selection, move |tx| {
+            tx.bind_selection(&decision, None, answer_json.as_deref())
         })
     }
 
@@ -272,28 +273,11 @@ impl SqliteRouteStateStore {
         self.store
             .with_read(|c: &Connection| {
                 c.query_row(
-                    "SELECT decision_id, principal, consumer, project_id, provider, model, variant,
-                            runner_module, affinity, created_at_ms, expires_at_ms, allowed_account_class
-                     FROM routing_v1_decision WHERE decision_id = ?1",
+                    &format!(
+                        "SELECT {BINDING_COLUMNS} FROM routing_v1_decision WHERE decision_id = ?1"
+                    ),
                     params![decision_id],
-                    |row| {
-                        Ok(V1Decision {
-                            decision_id: row.get(0)?,
-                            principal: row.get(1)?,
-                            consumer: row.get(2)?,
-                            project_id: row.get(3)?,
-                            provider: row.get(4)?,
-                            model: row.get(5)?,
-                            variant: row.get(6)?,
-                            runner_module: row.get(7)?,
-                            affinity: row.get(8)?,
-                            created_at_ms: row.get(9)?,
-                            expires_at_ms: row.get(10)?,
-                            allowed_account_class: AllowedAccountClass::parse(&row.get::<_, String>(11)?)
-                                .map_err(|error| rusqlite::Error::FromSqlConversionFailure(
-                                    11, rusqlite::types::Type::Text, error.into()))?,
-                        })
-                    },
+                    binding_from_row,
                 )
                 .optional()
             })
@@ -488,7 +472,7 @@ mod tests {
         }
     }
 
-    /// Account requests read their decision, its service tier and any earlier
+    /// Account requests read their decision with its facts and any earlier
     /// admission before queuing a writer command. Those reads must not wait
     /// for the writer connection, which the account writer holds for a whole
     /// batch (or a state reload).
@@ -516,11 +500,11 @@ mod tests {
         let reader = {
             let store = store.clone();
             std::thread::spawn(move || {
-                let decision = store.v1_decision("held").unwrap();
-                let tier = store.decision_service_tier("held").unwrap();
+                let decision = store.bound_decision("held").unwrap();
+                let ledger = store.unbound_decision("held").unwrap();
                 let admission = store.v1_admission("reserved:runner", "none").unwrap();
                 done_tx
-                    .send((decision.is_some(), tier.is_none(), admission.is_none()))
+                    .send((decision.is_some(), ledger.is_none(), admission.is_none()))
                     .unwrap();
             })
         };
@@ -622,7 +606,7 @@ mod tests {
         assert_eq!(upgraded.v1_selection_json("old").unwrap(), None);
         let snapshot = r#"{"context_window":100000,"max_output_tokens":20000,"runner":{"module":"runner","harness":"program","auth":{"credential_id":"public-key-id"}}}"#;
         upgraded
-            .v1_record_selection(&decision("new", Some("affinity")), Some(snapshot))
+            .v1_record_older_selection_for_test(&decision("new", Some("affinity")), Some(snapshot))
             .unwrap();
         upgraded
             .v1_record_decision(&decision("account-allocation", None))
@@ -751,17 +735,27 @@ impl crate::AccountTx<'_> {
         #[cfg(any(test, feature = "test-support"))]
         let _writer_entry =
             crate::writer_entry_trace::enter("account_tx::routing_v1::v1_record_decision");
-        self.v1_record_selection(decision, None)
+        self.bind_selection(decision, None, None)
     }
 
     pub fn v1_record_selection(
         &self,
         decision: &V1Decision,
-        selection_json: Option<&str>,
+        facts_json: &str,
+        answer_json: &str,
     ) -> RouteStateResult<()> {
         #[cfg(any(test, feature = "test-support"))]
         let _writer_entry =
             crate::writer_entry_trace::enter("account_tx::routing_v1::v1_record_selection");
+        self.bind_selection(decision, Some(facts_json), Some(answer_json))
+    }
+
+    fn bind_selection(
+        &self,
+        decision: &V1Decision,
+        facts_json: Option<&str>,
+        answer_json: Option<&str>,
+    ) -> RouteStateResult<()> {
         self.command_sql(|c: &Connection| {
                 let tx = c;
                 tx.execute(
@@ -784,9 +778,13 @@ impl crate::AccountTx<'_> {
                         decision.allowed_account_class.as_str(),
                     ],
                 )?;
-                if let Some(selection_json) = selection_json {
+                if let Some(answer_json) = answer_json {
                     tx.execute("UPDATE routing_v1_decision SET selection_json=?2 WHERE decision_id=?1",
-                        params![decision.decision_id, selection_json])?;
+                        params![decision.decision_id, answer_json])?;
+                }
+                if let Some(facts_json) = facts_json {
+                    tx.execute("UPDATE routing_v1_decision SET facts_json=?2 WHERE decision_id=?1",
+                        params![decision.decision_id, facts_json])?;
                 }
                 if let Some(affinity) = &decision.affinity {
                     tx.execute(

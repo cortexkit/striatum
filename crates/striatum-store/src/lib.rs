@@ -48,6 +48,10 @@ pub use decision_detail::{
     compact_quota_signal_json, compact_score_json, decision_id_hash, in_full_detail_sample,
     DetailStripBatch,
 };
+mod decision_facts;
+pub use decision_facts::{
+    BoundDecision, BoundServiceTier, DecisionFacts, DecisionKind, TaskAttribution, UnboundDecision,
+};
 mod report_delivery;
 #[cfg(test)]
 mod test_exe;
@@ -792,6 +796,10 @@ fn route_state_migrations() -> [Migration; 111] {
         Migration {
             version: 112,
             statements: include_str!("../migrations/112_decision_detail.sql"),
+        },
+        Migration {
+            version: 113,
+            statements: include_str!("../migrations/113_decision_facts.sql"),
         },
     ]
 }

@@ -352,12 +352,13 @@ pub(crate) fn pool_acquire_for_route(
 pub(crate) fn v1_record_selection(
     store: &SqliteRouteStateStore,
     decision: &V1Decision,
-    selection_json: Option<&str>,
+    facts: &DecisionFacts,
+    answer_json: &str,
 ) -> RouteStateResult<()> {
     #[cfg(test)]
     let _writer_entry =
         striatum_store::writer_entry_trace::enter("module_adapter::v1_record_selection");
-    store.v1_record_selection(decision, selection_json)
+    store.v1_record_selection(decision, facts, answer_json)
 }
 
 pub(crate) fn prune_account_admissions(

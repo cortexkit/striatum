@@ -4,8 +4,8 @@
 //! its quality inputs (about 190 KB of JSON on a live install), every
 //! capacity's quota pressure (about 20 KB) and the models the task's policy
 //! excluded (about 8 KB). Most readers of a decision need none of it, so the
-//! row itself is compact from the insert on, and the full values go into its
-//! last column, `detail_z`, which only `get_decision_with_detail` selects.
+//! row itself is compact from the insert on, and the full values go behind them
+//! into `detail_z`, which only `get_decision_with_detail` selects.
 //!
 //! `detail_z` is zlib over one JSON object with the members `score`, `quota`
 //! and `workload_exclusions`. Each is the full recorded value, and is present

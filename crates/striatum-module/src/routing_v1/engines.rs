@@ -8,8 +8,13 @@ use cortexkit_role_routing::{
     select_search::{self as search, SelectSearchRequest},
 };
 use serde_json::{json, Value};
-use striatum_core::{accounts::AllowedAccountClass, route_state_store::DecisionInput};
-use striatum_store::{EngineEvaluation, EngineSpeedSample, V1Decision};
+use striatum_core::{
+    accounts::AllowedAccountClass,
+    route_state_store::{ChosenBy, DecisionInput},
+};
+use striatum_store::{
+    DecisionFacts, DecisionKind, EngineEvaluation, EngineSpeedSample, V1Decision,
+};
 
 use super::{store_refusal, Caller, Deps};
 
@@ -939,6 +944,13 @@ fn select_request(
         score["objective"] = serde_json::json!({"taskPricing": pricing.detail()});
     }
     let scope = caller.scope.as_ref();
+    let chosen_by = if media.is_some_and(|media| media.pin.is_some()) {
+        ChosenBy::Request
+    } else if pin.is_some() {
+        ChosenBy::Settings
+    } else {
+        ChosenBy::Routing
+    };
     let decision = DecisionInput {
         decision_kind: "engine".into(),
         consumer: Some(request.consumer.clone()),
@@ -957,6 +969,7 @@ fn select_request(
         rejected_json: "[]".into(),
         allowed_account_class: AllowedAccountClass::PricedPerTokenOnly,
         quota_signal_json: Some(inputs.quota_signal_json.clone()),
+        model_chosen_by: Some(chosen_by),
         ..Default::default()
     };
     let id = deps
@@ -995,7 +1008,18 @@ fn select_request(
             created_at_ms: now as i64,
             expires_at_ms: answer.expires_at_ms as i64,
         },
-        Some(&value.to_string()),
+        &DecisionFacts {
+            kind: DecisionKind::Engine {
+                work: params["kind"].as_str().map(str::to_owned),
+            },
+            chosen_by,
+            service_tier: None,
+            login_not_required: false,
+            hold_wait_max_s: None,
+            estimated_task_usd: None,
+            task: None,
+        },
+        &value.to_string(),
     )
     .map_err(store_refusal)?;
     Ok(value)

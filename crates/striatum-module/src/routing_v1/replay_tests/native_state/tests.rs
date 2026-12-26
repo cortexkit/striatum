@@ -311,7 +311,18 @@ pub(super) fn snapshot(harness: &Harness) -> Value {
                     .quota_signal_json
                     .as_deref()
                     .map_or(Value::Null, recorded);
-                row.as_object_mut().unwrap().remove("detail_z").unwrap();
+                let row = row.as_object_mut().unwrap();
+                row.remove("detail_z").unwrap();
+                // The recordings predate this mark. The refusals and picks that
+                // write it have tests of their own.
+                row.remove("model_chosen_by").unwrap();
+            }
+        }
+        // The same for what later requests need, which older versions left in
+        // the ledger columns compared above.
+        if *name == "routing_v1_decision" {
+            for row in &mut rows {
+                row.as_object_mut().unwrap().remove("facts_json").unwrap();
             }
         }
         // Keep the old neutral catalogue-row omission exactly: non-neutral

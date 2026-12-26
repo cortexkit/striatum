@@ -106,12 +106,10 @@ async fn discounted_selection(harness: &Arc<Harness>) -> String {
     // The linked task price reflects the discount, not the pre-report reserve.
     answer["price"] = json!({"basis":"metered",
         "rates_per_mtok":{"input":2,"output":4},"estimated_task_usd":0.002});
-    crate::account_writer::v1_record_selection(
-        harness.store(),
-        &decision,
-        Some(&answer.to_string()),
-    )
-    .unwrap();
+    harness
+        .store()
+        .v1_record_older_selection_for_test(&decision, Some(&answer.to_string()))
+        .unwrap();
     decision.decision_id
 }
 

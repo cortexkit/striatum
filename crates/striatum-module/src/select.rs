@@ -1046,6 +1046,7 @@ pub(super) fn decision_input_for(
             ),
             quota_signal_json,
             policy_revision,
+            model_chosen_by: None,
             anchor_version,
         },
         None => {
@@ -1106,6 +1107,7 @@ pub(super) fn decision_input_for(
                 ),
                 quota_signal_json,
                 policy_revision,
+                model_chosen_by: None,
                 anchor_version,
             }
         }

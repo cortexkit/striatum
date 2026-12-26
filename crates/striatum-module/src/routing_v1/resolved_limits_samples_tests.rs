@@ -251,7 +251,10 @@ async fn caller_bearing_admission_omits_uncached_inherited_project_limits() {
     // are cached, as can happen after a router restarts.
     decision.decision_id = "selection-from-before-restart".into();
     decision.project_id = Some(PROJECT.into());
-    crate::account_writer::v1_record_selection(harness.store(), &decision, None).unwrap();
+    harness
+        .store()
+        .v1_record_older_selection_for_test(&decision, None)
+        .unwrap();
     let request = |id| {
         let mut params = account_request(id);
         params["caller"] = json!({"runner":RUNNER});
@@ -306,12 +309,10 @@ async fn budget_quote_uses_resolved_output_but_keeps_legacy_placeholder_refusal(
     legacy["decision_id"] = json!(decision.decision_id);
     legacy["max_output_tokens"] = legacy["context_window"].clone();
     legacy.as_object_mut().unwrap().remove("limits").unwrap();
-    crate::account_writer::v1_record_selection(
-        harness.store(),
-        &decision,
-        Some(&legacy.to_string()),
-    )
-    .unwrap();
+    harness
+        .store()
+        .v1_record_older_selection_for_test(&decision, Some(&legacy.to_string()))
+        .unwrap();
 
     let quote = call(
         &owner,

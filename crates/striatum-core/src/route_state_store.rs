@@ -301,6 +301,36 @@ pub struct CooldownState {
     pub quota_exhausted_until: Option<f64>,
 }
 
+/// Who named the model a decision selected.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ChosenBy {
+    /// Routing picked it among the models that could do the work.
+    Routing,
+    /// The request named it.
+    Request,
+    /// The settings named it, for the consumer or for the project.
+    Settings,
+    /// A panel's own policy named it for one of its seats.
+    Panel,
+}
+
+impl ChosenBy {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Routing => "routing",
+            Self::Request => "request",
+            Self::Settings => "settings",
+            Self::Panel => "panel",
+        }
+    }
+
+    /// Somebody named the model, so its caller has no other one to go to.
+    pub fn is_named(self) -> bool {
+        self != Self::Routing
+    }
+}
+
 /// What `record_decision` persists: the selection (or none) + its audit context.
 /// `score_json`/`rejected_json`/`explanation_json` are pre-serialized by the
 /// caller (the module serializes the scorer's `SelectedModelRoute`), keeping this
@@ -343,6 +373,9 @@ pub struct DecisionInput {
     pub quota_signal_json: Option<String>,
     /// Digest or named fallback revision of the selection configuration actually applied.
     pub policy_revision: Option<String>,
+    /// Who named the model. Absent where the caller doesn't know it; readers then
+    /// go by the explanation, as for rows from before the ledger kept this mark.
+    pub model_chosen_by: Option<ChosenBy>,
     /// The live catalog fingerprint is stamped by the durable store at write time.
     /// Callers do not supply it, so a decision cannot claim a stale fact generation.
     pub anchor_version: u32,
