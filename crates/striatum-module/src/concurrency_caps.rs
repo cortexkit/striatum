@@ -54,7 +54,7 @@ pub(crate) struct CapOverride {
     /// Maximum simultaneous requests, as a whole number of at least 1, or no limit.
     #[schemars(title = "Maximum simultaneous requests")]
     pub(crate) limit: CapLimit,
-    /// Count requests per account, or separately for each model on the account. Omit to inherit the less specific setting.
+    /// Count requests per account, or separately for each model on the account. Omit it to count as the Model Catalog says, or per account when it says nothing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(title = "How to group requests for the limit")]
     pub(crate) scope: Option<CapScope>,

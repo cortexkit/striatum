@@ -70,6 +70,16 @@ pub enum ResetTime {
 }
 
 impl ResetTime {
+    /// The reset as a reading states it.
+    pub fn stated(text: Option<&str>) -> Self {
+        match text {
+            None => Self::Missing,
+            Some(text) => {
+                crate::quota_extract::parse_rfc3339_ms(text).map_or(Self::Unparsable, Self::At)
+            }
+        }
+    }
+
     pub fn at_ms(self) -> Option<EpochMs> {
         match self {
             ResetTime::At(at) => Some(at),

@@ -3,7 +3,7 @@
 
 use crate::{
     account_quota::{
-        map_scoped_window, scope_family_for_model, AccountEntry, AccountQuotaState, AgeBand,
+        map_scoped_window, scope_family_for_model, AccountEntry, AccountQuotaState,
         SharedAccountQuota,
     },
     quota_consumer::{QuotaConsumer, QuotaConsumerError},
@@ -13,26 +13,31 @@ use serde_json::{json, Value};
 #[cfg(test)]
 mod charge_basis_tests;
 pub(crate) mod multiplier;
-mod passed_reset;
 #[cfg(test)]
 mod plan_names_tests;
 #[cfg(test)]
 mod pool_value_tests;
 mod pool_values;
 mod saved_resets;
-use pool_values::{CatalogPools, PlanPools, ProviderValues, ReportPlans, FRESH_QUOTA_MS};
+#[cfg(test)]
+mod window_reset_tests;
+use pool_values::{CatalogPools, PlanPools, ProviderValues, ReportPlans};
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
     path::Path,
     sync::{Arc, Mutex, OnceLock},
 };
 use striatum_core::{
+    accounts::{
+        quota_now::{reading_now, StatedWindow},
+        AllocatorPolicy, ResetTime,
+    },
     model_facts::{make_capacity_key, RoutePricing},
     model_router::ModelRouteStateSnapshot,
     quota_extract::parse_rfc3339_ms,
     subscription::{
-        free_before_reset::AccountWindows, MeasuredValue, PlanMeasurements, QuotaAccount,
-        QuotaConstraint, SubscriptionPlan, SubscriptionPool, DEFAULT_PLAN_FEE_USD,
+        free_before_reset::AccountWindows, AccountLimits, MeasuredValue, PlanMeasurements,
+        QuotaAccount, SubscriptionPlan, SubscriptionPool, DEFAULT_PLAN_FEE_USD,
     },
     ModelFact,
 };
@@ -60,6 +65,7 @@ struct PlanBuilder {
     plan: SubscriptionPlan,
     values: Option<PlanPools>,
     pace: Vec<AccountWindows>,
+    limits: Vec<AccountLimits>,
     joined_accounts: usize,
 }
 #[derive(Default)]
@@ -348,29 +354,18 @@ fn carries_prepaid_credits(reading: &Value) -> bool {
     })
 }
 
-fn account(
+/// The limits that a reading states for its account, whatever its age.
+/// `observe` gets the name of each one in the order it's kept, with its model
+/// group and whether it's the long limit.
+fn stated_limits(
     reading: &Value,
-    now: i64,
-    account_id: &str,
     mut observe: impl FnMut(&str, &Value, Option<&'static str>, bool),
-) -> Option<QuotaAccount> {
+) -> Option<AccountLimits> {
     let usage = reading.get("usage")?;
     let windows: Vec<_> = ["primary", "secondary", "tertiary"]
         .iter()
         .filter_map(|&k| usage.get(k).filter(|w| w.is_object()).map(|w| (k, w)))
         .collect();
-    // A past reset does not make last-good free. Even a short window with expired
-    // usage makes a stale account unknown until a new observation arrives.
-    let stale = reading.get("stale").is_some_and(|stale| !stale.is_null());
-    let expired = |window: &Value| {
-        window["resetsAt"]
-            .as_str()
-            .and_then(parse_rfc3339_ms)
-            .is_some_and(|reset| reset <= now)
-    };
-    if stale && windows.iter().any(|(_, window)| expired(window)) {
-        return None;
-    }
     let weekly = windows
         .iter()
         .find(|(_, w)| {
@@ -394,9 +389,6 @@ fn account(
             let key = crate::account_quota::recent_pace::scoped_key(extra["id"].as_str()?);
             Some((key, extra.get("window")?))
         });
-    if stale && monthly_total.as_ref().is_some_and(|(_, w)| expired(w)) {
-        return None;
-    }
     // The price follows the plan's long limit. That's the month for a plan
     // that has no weekly one.
     let (weekly_name, weekly) = match (weekly, &monthly_total) {
@@ -404,89 +396,63 @@ fn account(
         (None, Some((name, window))) => (name.as_str(), *window),
         (None, None) => return None,
     };
-    let used = |w: &Value| {
-        w.get("rawUsedPercent")
+    let minutes = |window: &Value| {
+        window["windowMinutes"]
+            .as_i64()
+            .and_then(|minutes| u32::try_from(minutes).ok())
+            .filter(|minutes| *minutes > 0)
+    };
+    let month_without_length =
+        |window: &Value| window["windowKind"] == "monthly" && window["windowMinutes"].is_null();
+    let stated = |window: &Value, window_minutes: u32| {
+        let used = window
+            .get("rawUsedPercent")
             .and_then(Value::as_f64)
-            .or_else(|| w["usedPercent"].as_f64())
-            .filter(|v| v.is_finite())
-            .map(|v| v.clamp(0.0, 100.0))
-    };
-    let remaining = |w: &Value| -> Option<(f64, f64)> {
-        let reset = parse_rfc3339_ms(w["resetsAt"].as_str()?)?;
-        if reset <= now {
-            return None;
-        }
-        let minutes = match w["windowMinutes"].as_i64() {
-            Some(minutes) => minutes,
-            None if w["windowKind"] == "monthly" => {
-                i64::from(striatum_core::accounts::MONTH_WINDOW_MINUTES)
-            }
-            None => return None,
-        };
-        let duration = minutes as f64 * 60_000.0;
-        if duration <= 0.0 {
-            return None;
-        }
-        Some((
-            ((reset - now) as f64 / duration).clamp(0.0, 1.0),
-            (reset - now) as f64 / 3_600_000.0,
-        ))
-    };
-    let (time, hours) = remaining(weekly)?;
-    observe(weekly_name, weekly, None, true);
-    let constraint = |window: &Value| {
-        let window_minutes = window["windowMinutes"].as_i64()?;
-        let (_, hours_to_reset) = remaining(window)?;
-        Some(QuotaConstraint {
+            .or_else(|| window["usedPercent"].as_f64())
+            .filter(|used| used.is_finite())?;
+        Some(StatedWindow {
+            used_percent: used.clamp(0.0, 100.0),
+            resets_at: ResetTime::stated(window["resetsAt"].as_str()),
             window_minutes,
-            remaining_points: 100.0 - used(window)?,
-            // The pricing calculation caps this ratio. Keep the full time so
-            // a reported reset beyond one nominal duration still ages correctly.
-            remaining_fraction: hours_to_reset * 60.0 / window_minutes as f64,
         })
     };
-    let short_windows: Vec<_> = windows
+    let weekly_minutes = if month_without_length(weekly) {
+        striatum_core::accounts::MONTH_WINDOW_MINUTES
+    } else {
+        minutes(weekly)?
+    };
+    let long_limit = stated(weekly, weekly_minutes)?;
+    observe(weekly_name, weekly, None, true);
+    let short = windows
         .iter()
         .copied()
         .chain(monthly_total.as_ref().map(|(name, w)| (name.as_str(), *w)))
         .filter(|(name, _)| *name != weekly_name)
         .filter_map(|(name, window)| {
-            let bound = if window["windowKind"] == "monthly" && window["windowMinutes"].is_null() {
-                if expired(window) {
-                    return None;
-                }
-                // Use headroom alone: a billing month has no fixed duration
-                // to discount pressure as the reset approaches.
-                QuotaConstraint {
-                    window_minutes: 0,
-                    remaining_points: 100.0 - used(window)?,
-                    remaining_fraction: 1.0,
-                }
+            // Use headroom alone for a billing month: it has no fixed duration
+            // to discount pressure as the reset approaches.
+            let length = if month_without_length(window) {
+                0
             } else {
-                constraint(window)?
+                minutes(window)?
             };
+            let limit = stated(window, length)?;
             observe(name, window, None, false);
-            Some(bound)
+            Some(limit)
         })
         .collect();
-    let short_walled = short_windows
-        .iter()
-        .any(|window| window.remaining_points <= 0.0);
-    let scoped_windows = usage["extraRateWindows"]
+    let scoped = usage["extraRateWindows"]
         .as_array()
         .into_iter()
         .flatten()
         .filter(|extra| !is_total(extra))
         .filter_map(|extra| {
             let window = extra.get("window")?;
-            let minutes = window["windowMinutes"].as_i64()?;
+            let length = minutes(window)?;
             let id = extra["id"].as_str();
-            let scope = map_scoped_window(reading["provider"].as_str()?, id, Some(minutes))?;
-            if stale && expired(window) {
-                // A stale reset is not fresh headroom, but only this model scope loses it.
-                return Some((scope.family, None));
-            }
-            let bound = constraint(window)?;
+            let scope =
+                map_scoped_window(reading["provider"].as_str()?, id, Some(i64::from(length)))?;
+            let limit = stated(window, length)?;
             if let Some(id) = id {
                 observe(
                     &crate::account_quota::recent_pace::scoped_key(id),
@@ -495,23 +461,45 @@ fn account(
                     false,
                 );
             }
-            Some((scope.family, Some(bound)))
+            Some((scope.family, limit))
         })
         .collect();
+    Some(AccountLimits {
+        observed_at_ms: reading["fetchedAt"].as_str().and_then(parse_rfc3339_ms),
+        last_good: !reading["stale"].is_null(),
+        weekly: long_limit,
+        short,
+        scoped,
+    })
+}
+
+/// Whether some account of `provider` has a reading, of any age, that states
+/// its long limit. The share kept free of a plan can be checked only then.
+pub(crate) fn quota_was_read(state: &AccountQuotaState, provider: &str) -> bool {
+    state.readings.readings.values().any(|reading| {
+        reading.routing_provider() == Some(provider)
+            && stated_limits(&reading.entry, |_, _, _, _| {}).is_some()
+    })
+}
+
+/// The account as the prices see it at `now`, or `None` when its limits don't
+/// say what is left.
+fn account(
+    reading: &Value,
+    limits: &AccountLimits,
+    account_id: &str,
+    now: i64,
+) -> Option<QuotaAccount> {
     let saved = saved_resets::decode(&reading["savedResets"], account_id);
-    Some(QuotaAccount {
-        weekly_used: used(weekly)?,
-        weekly_remaining_fraction: time,
-        hours_to_reset: hours,
-        short_walled,
-        short_windows,
-        scoped_windows,
+    let mut account = QuotaAccount {
         banked_resets: saved.count,
         banked_expires_at_ms: saved.soonest,
         banked_credit_expiries_ms: saved.credits,
         banked_kind_expiries_ms: saved.kinds,
         prepaid_credits: carries_prepaid_credits(reading),
-    })
+        ..Default::default()
+    };
+    limits.apply(&mut account, now).then_some(account)
 }
 
 #[cfg(test)]
@@ -538,6 +526,8 @@ fn build_accounts(
         ..Default::default()
     };
     let mut plans = BTreeMap::<(String, PlanGroup), PlanBuilder>::new();
+    // Every plan's readings age alike, so the built-in limits serve here.
+    let policy = AllocatorPolicy::default();
     for reading in state.readings.readings.values() {
         if reading.tombstoned_at_ms.is_some() {
             continue;
@@ -545,20 +535,10 @@ fn build_accounts(
         let Ok(entry) = serde_json::from_value::<AccountEntry>(reading.entry.clone()) else {
             continue;
         };
-        // Share accounts::eligibility::assess_reading's last-good age limit so
-        // the subscription budget does not drop capacity that account placement can use.
-        // Stale is usable below 30 minutes of producer age with unchanged windows.
-        let age = entry.age(now);
-        let fresh_age = entry
-            .stale
-            .is_none()
-            .then_some(age.age_ms)
-            .flatten()
-            .filter(|age| (0..=FRESH_QUOTA_MS).contains(age));
-        let usable_quota = !entry.has_error()
-            && entry.understood_stale()
-            && matches!(age.band, AgeBand::Full | AgeBand::Discounted)
-            && (entry.stale.is_some() || fresh_age.is_some());
+        // The account allocator judges a reading's age by the same function, so
+        // the budget doesn't drop capacity that a placement can use.
+        let origin = entry.origin();
+        let usable_quota = reading_now(Some(origin), now, &policy).is_known();
         let credential_identity = if entry.account.is_none() {
             let Some(identity) = entry
                 .credential_ref
@@ -638,22 +618,19 @@ fn build_accounts(
         let mut windows = AccountWindows::default();
         let account = usable_quota
             .then(|| {
-                account(
-                    &reading.entry,
-                    now,
-                    &reading.account_id,
-                    |name, raw, scope, weekly| {
-                        if let Some(sample) = state.recent_pace.reading(reading, name, raw) {
-                            if weekly {
-                                windows.weekly = Some(sample);
-                            } else if let Some(scope) = scope {
-                                windows.scoped.push((scope, sample));
-                            } else {
-                                windows.short.push(sample);
-                            }
+                let limits = stated_limits(&reading.entry, |name, raw, scope, weekly| {
+                    if let Some(sample) = state.recent_pace.reading(reading, name, raw) {
+                        if weekly {
+                            windows.weekly = Some(sample);
+                        } else if let Some(scope) = scope {
+                            windows.scoped.push((scope, sample));
+                        } else {
+                            windows.short.push(sample);
                         }
-                    },
-                )
+                    }
+                })?;
+                let account = account(&reading.entry, &limits, &reading.account_id, now)?;
+                Some((account, limits))
             })
             .flatten();
         if account.is_none() && quota_provider.is_none() {
@@ -675,6 +652,7 @@ fn build_accounts(
                 },
                 values,
                 pace: Vec::new(),
+                limits: Vec::new(),
                 joined_accounts: 0,
             }
         });
@@ -686,16 +664,17 @@ fn build_accounts(
         if build.plan.tier != tier {
             build.plan.tier = None;
         }
-        if usable_quota && quota_provider == Some(reading.provider.as_str()) {
-            if let (Some(values), Some(usage), Some(age)) =
-                (&mut build.values, &entry.usage, fresh_age)
+        if usable_quota && !origin.last_good && quota_provider == Some(reading.provider.as_str()) {
+            if let (Some(values), Some(usage), Some(observed_at_ms)) =
+                (&mut build.values, &entry.usage, origin.observed_at_ms)
             {
-                values.observe(usage, now - age);
+                values.observe(usage, observed_at_ms);
             }
         }
-        if let Some(account) = account {
+        if let Some((account, limits)) = account {
             build.plan.accounts.push(account);
             build.pace.push(windows);
+            build.limits.push(limits);
         }
     }
     for ((provider, _), build) in plans {
@@ -714,6 +693,7 @@ fn build_accounts(
                 .plans,
         )
         .push(build.pace);
+        Arc::make_mut(&mut pool.limits).push(build.limits);
     }
     out
 }
@@ -1059,17 +1039,10 @@ fn overlay_pools_with_values(
             pool.plans.push(fallback_plan());
         }
     }
+    let policy = AllocatorPolicy::default();
     for (provider, pool) in pools.iter_mut() {
         pool.keep_free_percent = pricing.keep_free_percent(provider);
-        let elapsed = (now - pool.now_ms).max(0) as f64 / 3_600_000.0;
-        for plan in 0..pool.plans.len() {
-            if elapsed > 0.25 {
-                pool.plans[plan].accounts.clear();
-            } else {
-                passed_reset::age_plan(pool, plan, elapsed, now);
-            }
-        }
-        pool.now_ms = now;
+        pool.bring_to(now, &policy);
     }
     let shared: HashMap<_, _> = pools
         .into_iter()
@@ -1093,7 +1066,7 @@ fn overlay_pools_with_values(
                 },
             );
             match values.get(&fact.provider_id) {
-                Some(values) => pool_values::project(pool, values, &fact.model_id, now),
+                Some(values) => pool_values::project(pool, values, &fact.model_id, now, &policy),
                 None => pool,
             }
         });
@@ -1141,11 +1114,12 @@ fn pool_for_scope(pool: &Arc<SubscriptionPool>, family: &'static str) -> Arc<Sub
 #[cfg(test)]
 mod tests {
     fn account(reading: &Value, now: i64) -> Option<QuotaAccount> {
+        let limits = stated_limits(reading, |_, _, _, _| {})?;
         super::account(
             reading,
-            now,
+            &limits,
             reading["account"].as_str().unwrap_or("test"),
-            |_, _, _, _| {},
+            now,
         )
     }
     #[cfg(feature = "heap-measure")]
@@ -2196,9 +2170,8 @@ mod tests {
             );
             if !scoped {
                 assert!(before.dollars() > 20.0 && later.dollars() < 20.0);
-                // The window's use after its reset isn't known. It counts
-                // neither as empty nor as full until a new reading, just like
-                // in a pool that is built after the reset.
+                // The window began anew at its reset, just like in a pool that
+                // is built after it.
                 let after = price(12).unwrap();
                 let rebuilt = build(&quota, &Value::Null, &Value::Null, NOW + 12 * 60_000).pools
                     ["anthropic"]
@@ -2404,10 +2377,9 @@ mod tests {
         );
         assert!(!half.short_walled);
         assert!(reading(75.0, &day(15), 100.0).unwrap().short_walled);
-        assert!(
-            reading(75.0, &day(-1), 20.0).is_none(),
-            "its reset has passed"
-        );
+        let renewed = reading(75.0, &day(-1), 20.0).unwrap();
+        assert_eq!(renewed.weekly_used, 0.0, "the month began anew");
+        assert_eq!(renewed.weekly_remaining_fraction, 1.0);
 
         // Beside a week, the month still closes the account.
         let mut quota = state(30.0, None);

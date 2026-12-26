@@ -86,8 +86,7 @@ pub(crate) enum Level {
 impl Level {
     const ALL: [Self; 3] = [Self::SaveQuota, Self::Balanced, Self::Best];
 
-    /// The score for difficulty 100. A share of the strongest model keeps its
-    /// meaning with other plans and later models; a fixed score wouldn't.
+    /// The score for difficulty 100, as a share of the strongest model now.
     fn top_score(self, strongest: f64) -> f64 {
         match self {
             Self::SaveQuota => (strongest * 91.0 / 100.0).round(),
@@ -259,10 +258,17 @@ impl View<'_> {
             .find(|level| level.top_score(strongest) == score)
     }
 
-    /// The reserve that all of `plans` have.
+    /// The reserve that all of `plans` have. A plan at 0 whose quota was never
+    /// read doesn't count beside others: the quick setup leaves it there.
     fn common_reserve(&self, plans: &BTreeSet<String>) -> Option<f64> {
-        let mut reserves = plans.iter().map(|plan| self.keep_free(plan).value);
-        let first = reserves.next()?;
+        let mut reserves = plans
+            .iter()
+            .map(|plan| (plan, self.keep_free(plan).value))
+            .filter(|(plan, reserve)| *reserve != 0.0 || !self.subjects.unread.contains(*plan))
+            .map(|(_, reserve)| reserve);
+        let Some(first) = reserves.next() else {
+            return (!plans.is_empty()).then_some(0.0);
+        };
         reserves.all(|reserve| reserve == first).then_some(first)
     }
 
@@ -441,11 +447,24 @@ impl Draft {
         if let Some(level) = &answers.level {
             let level: Level = known_value(level)?;
             let strongest = usable(strongest).ok_or(ChangeProblem::CannotApply)?;
-            if View::new(&draft, subjects).level(strongest) != Some(level) {
-                let scale = Change::QualityScale {
-                    top_score: Some(number(level.top_score(strongest))),
+            let has_level =
+                |draft: &Draft| View::new(draft, subjects).level(strongest) == Some(level);
+            if !has_level(&draft) {
+                let scale = |top_score| Change::QualityScale { top_score };
+                // Without a number the scale follows the strongest model, also
+                // one that arrives later. A number is needed for "best" only
+                // against a lower one set for all computers.
+                let followed = match level {
+                    Level::Best => Some(draft.change(subjects, &scale(None))?),
+                    Level::Balanced | Level::SaveQuota => None,
                 };
-                draft = draft.change(subjects, &scale)?;
+                draft = match followed.filter(has_level) {
+                    Some(followed) => followed,
+                    None => {
+                        let score = number(level.top_score(strongest));
+                        draft.change(subjects, &scale(Some(score)))?
+                    }
+                };
             }
         }
         if let Some(percent) = &answers.keep_free {
@@ -458,13 +477,23 @@ impl Draft {
             if !(0.0..=f64::from(MOST_KEPT_FREE)).contains(&wanted) {
                 return Err(ChangeProblem::UnknownValue.into());
             }
+            let mut kept_at_zero = BTreeSet::new();
             for plan in on {
+                let left_out = wanted > 0.0 && subjects.unread.contains(&plan);
                 let reserve = Change::KeepFree {
-                    plan,
-                    percent: percent.clone(),
+                    plan: plan.clone(),
+                    percent: if left_out {
+                        number(0.0)
+                    } else {
+                        percent.clone()
+                    },
                 };
                 draft = draft.change(subjects, &reserve)?;
+                if left_out {
+                    kept_at_zero.insert(plan);
+                }
             }
+            draft.kept_at_zero = kept_at_zero;
         }
         Ok(draft)
     }

@@ -52,6 +52,9 @@ pub(crate) struct Draft {
     pub(super) user: Value,
     pub(super) effective: Value,
     config: Arc<LiveConfig>,
+    /// The plans that this request's quick setup kept at 0 although a share was
+    /// asked for. No edit says so, so the draft has to.
+    pub(super) kept_at_zero: BTreeSet<String>,
 }
 
 impl Draft {
@@ -67,6 +70,7 @@ impl Draft {
             user: saved.user.clone(),
             effective: saved.effective.clone(),
             config: Arc::clone(&saved.config),
+            kept_at_zero: BTreeSet::new(),
         }
     }
 
@@ -136,6 +140,7 @@ impl Draft {
             user: edited,
             effective: compiled.effective,
             config: Arc::new(compiled.config),
+            kept_at_zero: BTreeSet::new(),
         })
     }
 
@@ -147,6 +152,12 @@ impl Draft {
     /// when nothing differs from the saved settings.
     pub(crate) fn edits(&self) -> &[Edit] {
         &self.edits
+    }
+
+    /// Whether there is anything to say about this draft: it differs from the
+    /// saved settings, or it left out something that was asked for.
+    pub(crate) fn has_changes(&self) -> bool {
+        !self.edits.is_empty() || !self.kept_at_zero.is_empty()
     }
 
     /// The settings as they would apply, for evaluation only.

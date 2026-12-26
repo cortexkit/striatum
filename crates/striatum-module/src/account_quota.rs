@@ -35,6 +35,7 @@ use cortexkit_claustrum_client::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use striatum_core::accounts::quota_now::ReadingOrigin;
 use striatum_core::quota::{RateWindow, StaleDisclosure, Usage, LAST_GOOD_MAX_AGE_MS};
 use striatum_core::quota_extract::parse_rfc3339_ms;
 use striatum_store::{
@@ -349,6 +350,20 @@ impl AccountEntry {
                 EXCLUDED_BAND_MS
             },
         )
+    }
+
+    /// What the judgement of this reading's age and failures goes by.
+    pub(super) fn origin(&self) -> ReadingOrigin<'_> {
+        ReadingOrigin {
+            observed_at_ms: self.fetched_at.as_deref().and_then(parse_rfc3339_ms),
+            // An error without a class is still a failed reading.
+            error_class: self
+                .error_class
+                .as_deref()
+                .or_else(|| self.error.as_ref().map(|_| "unclassified_error")),
+            last_good: self.stale.is_some(),
+            stale_class: self.stale.as_ref().and_then(|stale| stale.class.as_deref()),
+        }
     }
 
     pub(super) fn has_error(&self) -> bool {

@@ -356,3 +356,92 @@ fn below_bar_refusal_summarizes_unavailable_routes_without_adequate_blockers() {
         "{error}"
     );
 }
+
+/// A plan with a share kept free and no quota reading at all: the refusal names
+/// the missing reading, and the code that callers wait by stays the same.
+#[test]
+fn a_plan_nobody_can_read_is_refused_with_the_missing_reading() {
+    let refused = |others: Vec<ModelFact>, used: &[f64]| {
+        let mut facts = vec![current_route("claude-opus")];
+        facts[0].provider_id = "acme".into();
+        facts.extend(others);
+        let snapshot = ModelRouteStateSnapshot {
+            by_capacity: HashMap::from([
+                (
+                    make_capacity_key("acme", "claude-opus"),
+                    RouteRuntimeState {
+                        subscription_pool: Some(std::sync::Arc::new(
+                            striatum_core::subscription::SubscriptionPool {
+                                provider: "acme".into(),
+                                keep_free_percent: 20.0,
+                                plans: vec![subscription_plan("max_20x", 200.0, used)],
+                                ..Default::default()
+                            },
+                        )),
+                        ..Default::default()
+                    },
+                ),
+                (
+                    make_capacity_key("p", "paused"),
+                    RouteRuntimeState {
+                        cooldown_until: Some(5_000.0),
+                        ..Default::default()
+                    },
+                ),
+            ]),
+            ..Default::default()
+        };
+        let selection = input(
+            facts,
+            req(40.0, 0.0),
+            Extra {
+                runtime_snapshot: Some(snapshot),
+                is_subscription_route: Some(Box::new(|route| route.fact.provider_id == "acme")),
+                ..Default::default()
+            },
+        );
+        select_model_route_with_config(
+            selection,
+            &RoutingConfig {
+                allow_best_effort: false,
+                ..DEFAULT_ROUTING_CONFIG
+            },
+        )
+        .unwrap_err()
+    };
+    const SENTENCE: &str = "Usage Limits has no quota reading for this plan, so the share kept free for chats can't be checked. Set it to 0 for this plan, or check Usage Limits.";
+    let detail = |error: &striatum_core::model_router::NoRouteError| -> serde_json::Value {
+        let row = error
+            .rejected
+            .iter()
+            .find(|row| row.route_key == "acme/claude-opus")
+            .unwrap();
+        assert_eq!(row.reason, "subscription_reserve");
+        serde_json::from_str(row.detail.as_deref().unwrap()).unwrap()
+    };
+
+    let alone = refused(Vec::new(), &[]);
+    assert_eq!(alone.reason, RouteFailureReason::NoAvailableModel);
+    assert_eq!(detail(&alone)["quota"], "unknown");
+    assert_eq!(detail(&alone)["rule"], SENTENCE);
+    let message = alone.refusal_message();
+    assert!(
+        message.ends_with(&format!(" acme: {SENTENCE}")),
+        "{message}"
+    );
+
+    let paused = refused(vec![current_route("paused")], &[]);
+    assert_eq!(paused.reason, RouteFailureReason::QuotaOrCooldownExhausted);
+    let message = paused.refusal_message();
+    assert!(
+        message.contains("keep-free margin can't be checked: 1 (acme)")
+            && message.ends_with(&format!(" acme: {SENTENCE}"))
+            && !message.contains("below keep-free margin"),
+        "{message}"
+    );
+
+    // With a reading, the reason is the quota.
+    let used_up = refused(Vec::new(), &[95.0]);
+    assert_eq!(detail(&used_up).get("quota"), None);
+    assert!(!used_up.refusal_message().contains(SENTENCE));
+}

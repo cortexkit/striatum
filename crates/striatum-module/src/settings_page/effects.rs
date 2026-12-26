@@ -48,6 +48,11 @@ pub(crate) enum Warning {
     RuleSplit { target: Target, task: String },
     /// Models left this task's order because their plan was switched off.
     OrderChanged { task: String },
+    /// The quick setup asked for a share kept free, and this plan stays at 0.
+    KeepFreeLeftOut {
+        plan: String,
+        reason: KeepFreeProblem,
+    },
     UsesPaidKey {
         task: String,
         plan: String,
@@ -56,13 +61,29 @@ pub(crate) enum Warning {
     },
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum KeepFreeProblem {
+    /// Usage Limits never read this plan's quota.
+    NoQuotaReading,
+}
+
 impl Draft {
-    /// The effects of the whole draft, not of the last change.
+    /// The effects of the whole draft, not of the last change. Only the plans
+    /// that a quick setup left out are known just for the request that asked.
     pub(crate) fn changes(&self, subjects: &Subjects) -> Changes {
         let saved = Draft::unedited(&self.saved);
         let names = Names::known(subjects, &[&saved, self]);
         let mut warnings = orders(&saved, self, subjects, &names);
         warnings.extend(splits(&saved, self));
+        warnings.extend(
+            self.kept_at_zero
+                .iter()
+                .map(|plan| Warning::KeepFreeLeftOut {
+                    plan: plan.clone(),
+                    reason: KeepFreeProblem::NoQuotaReading,
+                }),
+        );
         Changes {
             rules: rules(&saved, self, subjects, &names),
             settings: settings(&saved, self, subjects, &names),

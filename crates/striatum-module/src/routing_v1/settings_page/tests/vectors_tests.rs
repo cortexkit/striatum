@@ -242,6 +242,28 @@ async fn classification_samples() -> [(&'static str, BTreeMap<String, Value>); 2
     [("page.json", pages), ("simulate.json", simulations)]
 }
 
+/// A computer whose only plan was never read by Usage Limits, when quick setup
+/// should keep a share of it free.
+async fn unread_plan_samples() -> BTreeMap<String, Value> {
+    let mut cases = BTreeMap::new();
+    let (harness, person, _) = computer(&[ONLY_PLAN], &[]).await;
+    crate::ACCOUNT_QUOTA.get().unwrap().lock().unwrap().readings = Default::default();
+    let path = harness.config_path_for_test();
+    let text = std::fs::read_to_string(&path).unwrap();
+    hold_sample(&path, 31, &text, None);
+    let page = super::call(&person, json!({})).await;
+    let asked = click(&page, json!({"kind": "quick_setup", "keep_free": 20}));
+    let name = "keep-free-without-reading";
+    let left_out = sample(&mut cases, name, &person, OP, asked, None).await;
+    assert_eq!(left_out["edits"], json!([]));
+    assert_eq!(
+        left_out["changes"]["warnings"],
+        json!([{"code": "keep_free_left_out", "plan": ONLY_PLAN.provider,
+            "reason": "no_quota_reading"}])
+    );
+    cases
+}
+
 /// What the settings schema says about `paid_keys`.
 fn paid_keys_schema() -> BTreeMap<String, Value> {
     let schema: Value =
@@ -523,6 +545,10 @@ async fn settings_page_frames_match_the_desktop_samples() {
         [("page.json", new_computer_samples().await)],
     );
     record_set("route-settings-page-v1.5", classification_samples().await);
+    record_set(
+        "route-settings-page-v1.6",
+        [("page.json", unread_plan_samples().await)],
+    );
 }
 
 fn record_set<const N: usize>(set: &str, files: [(&str, BTreeMap<String, Value>); N]) {

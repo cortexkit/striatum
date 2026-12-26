@@ -17,7 +17,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use super::eligibility::age_band;
+use super::quota_now::age_band;
 use super::types::{
     is_month_window, AllocatorPolicy, EpochMs, Fence, FenceScope, GeneralWindow, ModelFamily,
     QuotaReading, ScopedList, MONTH_WINDOW_MINUTES, PRODUCER_SCOPE_IDS,

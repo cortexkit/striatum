@@ -140,7 +140,7 @@ async fn page(mut params: Value, caller: Caller, deps: OwnedDeps) -> Result<Valu
     let jobs = work.capture.jobs.clone();
     let answers = tasks::evaluate(&work.shown, jobs.clone(), &caller, &work.deps).await?;
     let mut saved = None;
-    if work.before.is_none() && !work.draft.edits().is_empty() {
+    if work.before.is_none() && work.draft.has_changes() {
         let (kept, shown) = on_blocking_thread(move || {
             let shown = work.saved_shown()?;
             Ok((work, shown))
@@ -258,7 +258,7 @@ impl Work {
             }
             None => self.before.clone(),
         };
-        let changes = before.filter(|_| !draft.edits().is_empty()).map(|before| {
+        let changes = before.filter(|_| draft.has_changes()).map(|before| {
             comparison::Comparison::between(&before, &summary, draft.changes(&shown.known.subjects))
         });
         let notices = summary.notices.clone();

@@ -1,68 +1,16 @@
-//! Per-account quota checks for cold work: the age bands, the family scope
-//! check, the reserve and the weight (design steps 3-5 and "Insula input").
+//! Per-account quota checks for cold work: the family scope check, the reserve
+//! and the weight (design steps 3-5 and "Insula input").
 
 use super::decision::{
     AccountNote, AgeBand, ApplicableWindow, ExclusionReason, ScopedListState, WindowWeight,
 };
+use super::quota_now::{age_band, reading_now, reset_over, NextReset, StatedWindow};
 use super::types::{
-    AllocatorPolicy, CallerKind, EpochMs, ModelFamily, QuotaReading, ResetTime, ScopedList,
-    ScopedWindow,
+    AllocatorPolicy, CallerKind, EpochMs, ModelFamily, QuotaReading, ScopedList, ScopedWindow,
 };
-
-const MS_PER_HOUR: f64 = 3_600_000.0;
 
 /// The shortest weighting horizon: one minute.
 const MIN_HORIZON_HOURS: f64 = 1.0 / 60.0;
-
-/// The only `stale.class` value routing knows the meaning of (a preserved
-/// reading served through a 429, 5xx or network failure). Any other class is
-/// treated as unknown quota until routing's mapping covers it.
-const STALE_CLASS_UPSTREAM_FAILED: &str = "upstream_failed";
-
-/// The age band and factor for a reading observed at `observed_at_ms`, or the
-/// reason its timestamp is unusable. Age is measured on routing's clock at
-/// admission; a timestamp slightly ahead of the clock (within the allowed
-/// skew) counts as age 0.
-pub fn age_band(
-    observed_at_ms: Option<EpochMs>,
-    now: EpochMs,
-    policy: &AllocatorPolicy,
-) -> Result<(AgeBand, f64, i64), ExclusionReason> {
-    let Some(observed_at_ms) = observed_at_ms else {
-        return Err(ExclusionReason::TimestampMissing);
-    };
-    if observed_at_ms > now.saturating_add(policy.future_skew_ms) {
-        return Err(ExclusionReason::ClockInvalid { observed_at_ms });
-    }
-    let age = (now - observed_at_ms).max(0);
-    if age < policy.full_band_ms {
-        Ok((AgeBand::Full, 1.0, age))
-    } else if age < policy.excluded_band_ms {
-        let span = (policy.excluded_band_ms - policy.full_band_ms) as f64;
-        let into = (age - policy.full_band_ms) as f64;
-        let factor = 1.0 - (1.0 - policy.discounted_floor_factor) * (into / span);
-        Ok((AgeBand::Discounted, factor, age))
-    } else {
-        Ok((AgeBand::Excluded, 0.0, age))
-    }
-}
-
-/// A reading disclosed as last-good has its own age limit, measured from
-/// fetchedAt just like an ordinary reading.
-pub fn reading_age_band(
-    observed_at_ms: Option<EpochMs>,
-    last_good: bool,
-    now: EpochMs,
-    policy: &AllocatorPolicy,
-) -> Result<(AgeBand, f64, i64), ExclusionReason> {
-    if last_good {
-        let mut policy = policy.clone();
-        policy.excluded_band_ms = crate::quota::LAST_GOOD_MAX_AGE_MS;
-        age_band(observed_at_ms, now, &policy)
-    } else {
-        age_band(observed_at_ms, now, policy)
-    }
-}
 
 /// The scoped-window predicate for one requested model and account reading.
 #[derive(Debug, Clone, PartialEq)]
@@ -133,11 +81,6 @@ pub fn fable_freshly_exhausted(
     }
 }
 
-/// Whether the period that a window's usage was measured in has ended.
-pub(super) fn reset_over(resets_at: ResetTime, now: EpochMs) -> bool {
-    matches!(resets_at, ResetTime::At(reset) if reset <= now)
-}
-
 /// Whether an account that nobody can measure right now may still be tried,
 /// after every account with a usable reading. Usage Limits can fail to read an
 /// account that works; only an error about the sign-in itself needs a person.
@@ -154,20 +97,14 @@ fn says_nothing(reason: &ExclusionReason) -> bool {
 /// The least room, in percent, that a reading of any age leaves on the windows
 /// that count for `model`, or `None` when one of them is known to be closed.
 /// Usage only grows until a window resets, so a window without room stays
-/// closed until then, however old its reading is. Without a stated reset, that
-/// is one window length after the reading.
+/// closed until then, however old its reading is.
 fn room_left(
     reading: &QuotaReading,
     model: &str,
     now: EpochMs,
     policy: &AllocatorPolicy,
 ) -> Option<f64> {
-    let over = |resets_at, minutes: u32| match resets_at {
-        ResetTime::At(reset) => reset <= now,
-        ResetTime::Missing | ResetTime::Unparsable => reading
-            .observed_at_ms
-            .is_none_or(|at| at.saturating_add(i64::from(minutes) * 60_000) <= now),
-    };
+    let over = |window: StatedWindow| window.is_over(reading.observed_at_ms, now);
     let general = reading
         .required_windows()
         .into_iter()
@@ -176,7 +113,7 @@ fn room_left(
             (
                 window.used_percent,
                 reserve_for(id.into(), policy),
-                over(window.resets_at, window.window_minutes),
+                over(window.into()),
             )
         });
     let scoped = match &reading.scoped {
@@ -190,7 +127,7 @@ fn room_left(
             (
                 window.used_percent,
                 policy.reserve_scoped,
-                over(window.resets_at, window.window_minutes),
+                over(window.into()),
             )
         });
     general
@@ -201,40 +138,28 @@ fn room_left(
         })
 }
 
-/// `spendable / max(horizon_hours, 1/60)`. The horizon is the time until a
-/// future reset; with no future reset, it is the window's own length. A window
-/// whose reset has passed is empty again, though its reading is from before. The
-/// one-minute floor applies to both: a window that reports zero minutes would
-/// otherwise divide by zero, and an exhausted one (0 / 0 = NaN) would drop out
-/// of the minimum below instead of excluding the account.
+/// `spendable / max(horizon_hours, 1/60)`. The horizon is the time the window
+/// has left. The one-minute floor also covers a window that reports zero
+/// minutes: it would otherwise divide by zero, and an exhausted one
+/// (0 / 0 = NaN) would drop out of the minimum below instead of excluding the
+/// account.
 fn window_weight(
     window: ApplicableWindow,
-    used_percent: f64,
+    stated: StatedWindow,
     reserve: f64,
-    resets_at: ResetTime,
-    window_minutes: u32,
     now: EpochMs,
 ) -> WindowWeight {
-    let used_now = if reset_over(resets_at, now) {
-        0.0
-    } else {
-        used_percent
-    };
-    let spendable = (100.0 - used_now - reserve).max(0.0);
-    let (horizon_hours, reset_passed) = match resets_at {
-        ResetTime::At(at) if at > now => ((at - now) as f64 / MS_PER_HOUR, false),
-        ResetTime::At(_) => (f64::from(window_minutes) / 60.0, true),
-        ResetTime::Unparsable | ResetTime::Missing => (f64::from(window_minutes) / 60.0, false),
-    };
-    let horizon_hours = horizon_hours.max(MIN_HORIZON_HOURS);
+    let left = stated.now(now);
+    let spendable = (100.0 - left.used_percent - reserve).max(0.0);
+    let horizon_hours = left.hours_left().max(MIN_HORIZON_HOURS);
     WindowWeight {
         window,
-        used_percent,
+        used_percent: stated.used_percent,
         reserve,
         spendable,
         horizon_hours,
         weight: spendable / horizon_hours,
-        reset_passed,
+        reset_passed: left.reset == NextReset::Passed,
     }
 }
 
@@ -334,54 +259,19 @@ pub fn assess_reading(
     now: EpochMs,
     policy: &AllocatorPolicy,
 ) -> QuotaEval {
-    let mut eval = QuotaEval {
-        unknown: Vec::new(),
+    let judged = reading_now(reading.map(Into::into), now, policy);
+    QuotaEval {
+        unknown: judged.unknown,
         reserve: Vec::new(),
         soft_floor: false,
         last_resort: None,
         scoped_list: None,
-        age_band: None,
-        age_factor: None,
+        age_band: judged.age_band,
+        age_factor: judged.age_factor,
         window_weights: Vec::new(),
         weight: None,
-        observed_at_ms: None,
-    };
-    let Some(reading) = reading else {
-        eval.unknown.push(ExclusionReason::QuotaMissing);
-        return eval;
-    };
-    eval.observed_at_ms = reading.observed_at_ms;
-    if let Some(error_class) = &reading.error_class {
-        eval.unknown.push(ExclusionReason::EntryErrorClass {
-            error_class: error_class.clone(),
-        });
+        observed_at_ms: reading.and_then(|reading| reading.observed_at_ms),
     }
-    if let Some(class) = reading
-        .stale
-        .as_ref()
-        .and_then(|stale| stale.class.as_ref())
-    {
-        if class != STALE_CLASS_UPSTREAM_FAILED {
-            eval.unknown.push(ExclusionReason::StaleClassUnknown {
-                class: class.clone(),
-            });
-        }
-    }
-    // Both subscription budgeting and worker admission may use last-good for less than
-    // 30 minutes from fetchedAt, never from stale.since or local receipt time.
-    // Stale is a disclosure, not unknown quota; unrecognized classes still fail closed.
-    match reading_age_band(reading.observed_at_ms, reading.stale.is_some(), now, policy) {
-        Ok((band, factor, age_ms)) => {
-            eval.age_band = Some(band);
-            if band == AgeBand::Excluded {
-                eval.unknown.push(ExclusionReason::AgeExcluded { age_ms });
-            } else {
-                eval.age_factor = Some(factor);
-            }
-        }
-        Err(reason) => eval.unknown.push(reason),
-    }
-    eval
 }
 
 /// Steps 3-5 for one account's reading: quota-unknown checks, the family
@@ -479,14 +369,7 @@ pub fn evaluate_quota(
     for (window, quota) in windows {
         let w = quota.expect("checked above");
         let applicable = ApplicableWindow::from(window);
-        let weight = window_weight(
-            applicable,
-            w.used_percent,
-            reserve_for(applicable, policy),
-            w.resets_at,
-            w.window_minutes,
-            now,
-        );
+        let weight = window_weight(applicable, w.into(), reserve_for(applicable, policy), now);
         // The Broca floor was introduced as a wall (the prefrontal repository's
         // docs/designs/account-selection.md, "New-session rule" step 4): a
         // Broca run is frozen to its account and core ends it at the first
@@ -507,10 +390,8 @@ pub fn evaluate_quota(
     for window in &scope.weight_windows {
         weights.push(window_weight(
             ApplicableWindow::FamilyScope,
-            window.used_percent,
+            window.into(),
             policy.reserve_scoped,
-            window.resets_at,
-            window.window_minutes,
             now,
         ));
     }
