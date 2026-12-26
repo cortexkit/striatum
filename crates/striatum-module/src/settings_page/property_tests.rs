@@ -76,6 +76,7 @@ pub(super) fn world() -> Subjects {
             .iter()
             .map(|plan| (plan.to_string(), billing(plan)))
             .collect(),
+        unread: BTreeSet::new(),
     }
 }
 

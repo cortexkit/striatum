@@ -91,6 +91,10 @@ pub(crate) struct Subjects {
     pub models: BTreeMap<String, Billing>,
     /// Plans by provider id.
     pub plans: BTreeMap<String, Billing>,
+    /// The plans whose quota Usage Limits never read. While a share of such a
+    /// plan is kept free, it does no background work at all, because nobody can
+    /// tell whether that share is still there.
+    pub unread: BTreeSet<String>,
 }
 
 /// Why a list of edits can't be used as a draft.

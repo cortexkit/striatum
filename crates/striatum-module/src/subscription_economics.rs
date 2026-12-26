@@ -473,8 +473,8 @@ fn stated_limits(
     })
 }
 
-/// Whether the quota of an account of `provider` was ever read. The share kept
-/// free of a plan can be checked only then.
+/// Whether some account of `provider` has a reading, of any age, that states
+/// its long limit. The share kept free of a plan can be checked only then.
 pub(crate) fn quota_was_read(state: &AccountQuotaState, provider: &str) -> bool {
     state.readings.readings.values().any(|reading| {
         reading.routing_provider() == Some(provider)

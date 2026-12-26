@@ -1,7 +1,7 @@
 //! Fixture settings, and a stand-in for the daemon that applies a draft's
 //! edits on its own.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use serde_json::{json, Value};
@@ -93,6 +93,7 @@ pub(super) fn subjects() -> Subjects {
             ("acme".to_owned(), Billing::default()),
             ("tolled".to_owned(), paid()),
         ]),
+        unread: BTreeSet::new(),
     }
 }
 

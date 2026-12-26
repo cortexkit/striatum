@@ -469,7 +469,7 @@ fn a_plan_switched_on_loses_its_own_rules_and_keeps_those_of_its_models() {
 }
 
 #[test]
-fn a_level_is_written_as_a_number() {
+fn best_follows_the_strongest_model_and_the_other_levels_are_numbers() {
     let subjects = plans();
     let level = |draft: &Draft, level: &str| answer(draft, &subjects, json!({"level": level}));
     let saved = draft(FIXTURE);
@@ -482,11 +482,23 @@ fn a_level_is_written_as_a_number() {
         assert_eq!(scale, Some(f64::from(score)));
     }
     let own = draft(r#"{"quality_at_100": 2185}"#);
-    assert_eq!(
-        edits(&level(&own, "best")),
-        json!({"/quality_at_100": 2300})
-    );
+    let best = level(&own, "best");
+    assert_eq!(edits(&best), json!({"/quality_at_100": null}));
+    let with_a_stronger_model = |draft: &Draft| {
+        let answers = View::new(draft, &subjects).quick_setup(Some(STRONGEST + 200.0));
+        json!(answers.unwrap().level.value)
+    };
+    assert_eq!(with_a_stronger_model(&best), "best");
+    assert_eq!(with_a_stronger_model(&own), json!(null));
     assert_eq!(edits(&level(&own, "balanced")), json!({}));
+
+    // Without an own number, a lower one set for all computers would apply.
+    let fleet = json!({"quality_at_100": 2000});
+    let user = r#"{"quality_at_100": 2185}"#;
+    let own = Draft::unedited(&saved_layers(Some(user), Some(&fleet)));
+    let best = level(&own, "best");
+    assert_eq!(edits(&best), json!({"/quality_at_100": 2300}));
+    assert_eq!(current(&best, &subjects)["level"]["value"], "best");
     // The scale follows the strongest model already.
     assert_eq!(edits(&level(&saved, "best")), json!({}));
 
@@ -543,6 +555,52 @@ fn a_reserve_reaches_every_plan_that_is_on_after_the_change() {
             ChangeProblem::UnknownValue
         );
     }
+}
+
+/// With a share kept free, a plan that nobody can read does no background work.
+#[test]
+fn a_plan_whose_quota_was_never_read_keeps_nothing_free() {
+    let mut subjects = plans();
+    subjects.unread.insert("zeta".into());
+    let warning =
+        json!([{"code": "keep_free_left_out", "plan": "zeta", "reason": "no_quota_reading"}]);
+    let warnings = |draft: &Draft| json!(draft.changes(&subjects).warnings);
+    let answered =
+        |text: &str, percent: u8| answer(&draft(text), &subjects, json!({"keep_free": percent}));
+
+    let next = answered(FIXTURE, 20);
+    assert_eq!(
+        edits(&next),
+        json!({"/providers/acme/keep_free_percent": 20})
+    );
+    assert_eq!(warnings(&next), warning);
+    // The page shows the answer that the other plan has now, and giving it
+    // again changes nothing.
+    assert_eq!(current(&next, &subjects)["keep_free"]["value"], 20);
+    assert_eq!(
+        edits(&answer(&next, &subjects, json!({"keep_free": 20}))),
+        edits(&next)
+    );
+
+    // A share from before the plan was known to have no reading goes.
+    let kept = r#"{"providers": {"zeta": {"keep_free_percent": 30}}}"#;
+    let next = answered(kept, 20);
+    let config = delivered(Some(kept), None, next.edits());
+    let shares = ["acme", "zeta"].map(|plan| config.pricing().keep_free_percent(plan));
+    assert_eq!(shares, [20.0, 0.0]);
+    assert_eq!(warnings(&next), warning);
+
+    // Nothing is left out when nothing should be kept.
+    let next = answered(FIXTURE, 0);
+    assert_eq!(warnings(&next), json!([]));
+
+    // With no other plan on, nothing changes, and the warning still comes.
+    let alone = r#"{"providers": {"acme": {"pin_only": true}}}"#;
+    let next = answered(alone, 20);
+    assert_eq!(edits(&next), json!({}));
+    assert!(next.has_changes());
+    assert_eq!(warnings(&next), warning);
+    assert_eq!(current(&next, &subjects)["keep_free"]["value"], 0);
 }
 
 /// Rules on single models and reserves that differ, some saved and some from

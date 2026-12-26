@@ -278,6 +278,13 @@ impl Known {
                 .iter()
                 .map(|(id, model)| (id.clone(), model.billing()))
                 .collect(),
+            unread: plan_billing
+                .keys()
+                .filter(|provider| {
+                    !crate::subscription_economics::quota_was_read(&classes.quota, provider)
+                })
+                .cloned()
+                .collect(),
             plans: plan_billing
                 .into_iter()
                 .map(|(provider, (class, mut billing))| {

@@ -793,7 +793,7 @@ When a saved quota reset counts as an extra weekly window in the price of this p
 
 ### `/providers/keep_free_percent`
 
-Percentage of each account's weekly quota to keep free for the sessions you talk to directly, from 0 to 100. Background workers can't use that share; your own sessions can. Workers are also refused when an account's quota reading is missing and this is above 0. Default: `0`.
+Percentage of each account's weekly quota to keep free for the sessions you talk to directly, from 0 to 100. Background workers can't use that share; your own sessions can. Workers are also refused when no account of the plan has a quota reading and this is above 0, because nobody can tell then whether that share is left; the refusal says so. Default: `0`.
 
 ### `/providers/models`
 
