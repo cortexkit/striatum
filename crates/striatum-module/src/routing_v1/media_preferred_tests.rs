@@ -264,3 +264,86 @@ async fn of_two_modules_with_lists_the_smaller_name_comes_first() {
     })
     .await;
 }
+
+/// What an app gets for a voice message when Voice and Media lists a speech
+/// model on this computer first. The apps build their second try on these.
+#[tokio::test]
+async fn serving_bytes_match_preferred_engine_vectors() {
+    use super::samples::{Samples, NOW};
+    const QWEN: &str = "qwen3-asr-1.7b";
+    const VOICE: &str = "colliculus.voice_message";
+    let _clock = crate::InjectedClock::set(NOW as u64);
+    let _ids = striatum_store::replay::Inputs::new(NOW).install();
+    advertised_media(async {
+        let mut local = engine(QWEN, true);
+        local["provider"] = json!("local");
+        local["latency_class"] = json!("batch");
+        local["languages"] = json!(["de", "en", "tr"]);
+        local["max_duration_ms"] = json!(3_600_000);
+        local["bias_limit"] = json!({"unit":"phrases","max":30});
+        let mut online = engine("example-transcribe", false);
+        online["bias_limit"] = json!({"unit":"phrases","max":100});
+        let h = setup(vec![]);
+        let listed = json!([{"kind":"transcribe","provider":"local","model":QWEN}]);
+        let declare = |preferred: Value| {
+            consumers::replace_catalog(&json!([{
+                "module_id":"colliculus","nonce_verified":true,"role_declarations":{
+                    "media-provider/v1":{"engines":[local.clone(), online.clone()],
+                        "preferred":preferred},
+                    "routing/v1":{"consumers":[
+                        {"name":VOICE,"kind":"transcribe","selectors":["callosum"]}]}
+                }
+            }]));
+            assert_eq!(consumers::health()["issues"], json!([]));
+        };
+        declare(listed);
+        catalog(
+            &h,
+            &[("example-transcribe", "transcription", Some(90.0), Some(1))],
+        );
+        let phone = h.bind(reserved("callosum"), None).await;
+        let mut app = engine("phone-transcriber", true);
+        app["provider"] = json!("example-phone");
+        let first = json!({"consumer":VOICE,"kind":"transcribe","privacy":"remote_allowed",
+            "caller_local":[app],
+            "requirements":{"duration_ms":30000,"format":"audio/wav","bias":true}});
+        let mut again = first.clone();
+        again["exclude"] = json!([format!("local/{QWEN}")]);
+        let mut private = first.clone();
+        private["privacy"] = json!("local_only");
+        private.as_object_mut().unwrap().remove("caller_local");
+        let mut nothing = private.clone();
+        nothing["exclude"] = again["exclude"].clone();
+        let mut elsewhere = first.clone();
+        elsewhere.as_object_mut().unwrap().remove("caller_local");
+
+        let mut samples = Samples::default();
+        for (name, params, model) in [
+            ("on-this-computer-first", &first, Some(QWEN)),
+            ("again-without-it", &again, Some("example-transcribe")),
+            ("keep-on-my-devices", &private, Some(QWEN)),
+            ("keep-on-my-devices-nothing-left", &nothing, None),
+        ] {
+            let answer = samples.capture(name, &h, &phone, params, model).await;
+            if model == Some(QWEN) {
+                assert_eq!(
+                    answer["result"]["engine"],
+                    json!({"provider":"local","model":QWEN,"local":true,
+                        "caller_local":false,"module":"colliculus"})
+                );
+                assert!(answer["result"].get("price").is_none(), "{answer}");
+            }
+        }
+        declare(json!([]));
+        let name = "another-computer-that-prefers-online";
+        let answer = samples
+            .capture(name, &h, &phone, &elsewhere, Some("example-transcribe"))
+            .await;
+        assert_eq!(answer["result"]["engine"]["local"], false);
+        samples.verify_set(
+            "route-select-media-preferred-v1",
+            "UPDATE_PREFERRED_ENGINE_VECTORS",
+        );
+    })
+    .await;
+}

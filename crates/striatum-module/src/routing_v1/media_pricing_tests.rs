@@ -311,9 +311,10 @@ async fn media_cost_local_and_caller_offers_never_emit_catalog_price() {
             let answer = select(&route, &job("synthesize")).await;
             assert!(answer.get("price").is_none());
             assert_eq!(score(&h, &answer)["cost"], Value::Null);
+            // Nobody is billed for it, so a price in the catalog doesn't count.
             install(&h, &[("local", speech())]);
             let answer = select(&route, &job("synthesize")).await;
-            near(&score(&h, &answer)["cost"], 0.00032);
+            assert_eq!(score(&h, &answer)["cost"], Value::Null);
             assert!(answer.get("price").is_none());
             let mut params = job("synthesize");
             params["privacy"] = json!("local_only");
