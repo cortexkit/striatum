@@ -252,6 +252,38 @@ async fn long_context_service_level_hold_keeps_the_peak_multiplier() {
     assert_eq!(owner.calls.lock().unwrap().len(), 2);
 }
 
+/// Without a chosen level and without a linked task price, the hold still uses
+/// the prices of the request's own size, doubled in peak hours.
+#[tokio::test]
+async fn long_context_standard_hold_uses_the_step_of_the_request_size() {
+    let _clock = crate::InjectedClock::set(WEEKDAY_PEAK);
+    let mut served = rates("standard", 4, 8);
+    for (step, input, output) in [(1024, 16, 24), (2048, 32, 48)] {
+        served.insert(format!("rate.input.above_context.{step}"), price(input));
+        served.insert(format!("rate.output.above_context.{step}"), price(output));
+    }
+    for (tokens, nanos) in [
+        (1024, 9_216_000),
+        (1025, 35_872_000),
+        (2048, 68_608_000),
+        (2049, 137_280_000),
+    ] {
+        let (subject, runner) = tier_setup(served.clone(), Map::new(), true).await;
+        let owner =
+            Provider::register(&subject.harness(), running_owner(), vec![Some(allow())]).await;
+        let mut params = request(&format!("long-context-standard-{tokens}"));
+        params["request_input_tokens"] = json!(tokens);
+        let (frame, reply) = runner.call("route.account_for", &params).await;
+        assert_eq!(frame, FrameType::Response, "{reply}");
+        let calls = owner.calls.lock().unwrap();
+        assert_eq!(calls.len(), 1, "{calls:?}");
+        assert_eq!(
+            calls[0]["params"]["est_cost_nanos"], nanos,
+            "{tokens} input tokens"
+        );
+    }
+}
+
 /// The account's own prices quote only Fast input, while the ordinary catalog
 /// quotes both. The account isn't offered Fast, so the run is chosen and held at
 /// Standard, never at the ordinary catalog's Fast rates.

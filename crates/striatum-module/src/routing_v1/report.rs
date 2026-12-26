@@ -598,13 +598,16 @@ fn prepare_usage(
             covered,
             charge.draw(),
         );
-        crate::service_tiers::usage_cost(&fact, usage)
+        let cost = crate::service_tiers::usage_cost(&fact, usage)?;
+        let certain = crate::service_tiers::usage_cost_is_certain(&fact, usage);
+        Some((cost, certain))
     });
     Ok(Some(striatum_store::V1ReportUsage {
         observation,
         tier_applied: usage.service_tier_applied.clone(),
         tier_served: usage.service_tier_served.clone(),
-        cost,
+        cost: cost.map(|(cost, _)| cost),
+        cost_is_certain: cost.is_some_and(|(_, certain)| certain),
     }))
 }
 

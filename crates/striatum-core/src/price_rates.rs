@@ -3,7 +3,7 @@
 
 use std::collections::BTreeMap;
 
-use crate::{subscription::SubscriptionPricing, BillingPlane, ModelFact};
+use crate::{subscription::SubscriptionPricing, BasketDimension, BillingPlane, ModelFact};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PriceBasis {
@@ -172,8 +172,20 @@ fn known_value(pricing: &SubscriptionPricing) -> Option<f64> {
     (!assumed && value.is_finite() && value > 0.0).then_some(value)
 }
 
-fn plane_rate(plane: &BillingPlane, key: &str, tier: Option<&str>, input: f64) -> Option<f64> {
+/// The rate of one dimension, such as `rate.input`, for a request whose whole
+/// prompt has `input` tokens. Many models cost more above a prompt size, for the
+/// whole request and not only for the tokens above that size.
+pub fn plane_rate(plane: &BillingPlane, key: &str, tier: Option<&str>, input: f64) -> Option<f64> {
     plane.rate(plane_rate_key(plane, key, tier, input)?)
+}
+
+/// Whether the standard rates of a prompt with `input` tokens are other ones
+/// than those of a short prompt, in any dimension.
+pub fn has_long_prompt_rates(plane: &BillingPlane, input: f64) -> bool {
+    BasketDimension::ALL.into_iter().any(|dimension| {
+        let key = dimension.fact_key();
+        plane_rate_key(plane, key, None, input) != plane_rate_key(plane, key, None, 0.0)
+    })
 }
 
 fn plane_rate_key<'a>(

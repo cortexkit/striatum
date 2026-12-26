@@ -462,6 +462,55 @@ async fn media_preview_speech_job_cost_and_decommissioned_exclusions() {
     }).await;
 }
 
+/// A price per second ranks engines of a recording whose length nobody stated,
+/// but it isn't what transcribing that recording costs.
+#[tokio::test]
+async fn media_preview_ranks_by_unit_price_but_states_only_a_job_cost() {
+    super::super::super::describe::with_candidate_capabilities(
+        &["select_kind", "select_media"],
+        async {
+            let h = setup(vec![engine("a-dear", false), engine("z-cheap", false)]);
+            catalog(
+                &h,
+                &[
+                    ("a-dear", "transcription", None, Some(3)),
+                    ("z-cheap", "transcription", None, Some(2)),
+                ],
+            );
+            let op = operator(&h).await;
+            for (duration_ms, cheap, dear) in [
+                (None, Value::Null, Value::Null),
+                (Some(1_000), json!(2.0), json!(3.0)),
+                (Some(10_000), json!(20.0), json!(30.0)),
+            ] {
+                let mut params = request();
+                if let Some(duration_ms) = duration_ms {
+                    params["requirements"]["duration_ms"] = json!(duration_ms);
+                }
+                let row = preview(&op, &params).await["results"][0].clone();
+                assert_eq!(
+                    row["pick"],
+                    json!({"route":"media-vendor/z-cheap", "grade":null, "cost_usd":cheap}),
+                    "{duration_ms:?}"
+                );
+                for (route, cost) in [
+                    ("media-vendor/z-cheap", &cheap),
+                    ("media-vendor/a-dear", &dear),
+                ] {
+                    let entry = row["adequate"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .find(|entry| entry["route"] == route)
+                        .unwrap();
+                    assert_eq!(entry["cost_usd"], *cost, "{duration_ms:?}: {row}");
+                }
+            }
+        },
+    )
+    .await;
+}
+
 #[tokio::test]
 async fn media_preview_excluded_contains_only_removed_route_identities() {
     super::super::super::describe::with_candidate_capabilities(&["select_kind", "select_media"], async {

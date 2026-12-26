@@ -11,7 +11,7 @@ const KEY: &str = "apikey:openai";
 async fn absent_settings_selects_and_admits_pinned_openai_platform_key() {
     let harness = bench_fixture("pinned-platform-key");
     assert!(harness.store().get_facts().unwrap().is_empty());
-    publish_openai_plane(&harness);
+    publish_openai_plane(&harness, &catalog());
     load_catalog(&harness, &catalog());
 
     let bench = harness.bind(reserved("ck-bench"), None).await;
@@ -78,7 +78,7 @@ async fn absent_settings_selects_and_admits_pinned_openai_platform_key() {
 #[tokio::test]
 async fn a_dollar_cap_reads_the_price_of_a_borrowed_model() {
     let harness = bench_fixture("capped-platform-key");
-    publish_openai_plane(&harness);
+    publish_openai_plane(&harness, &catalog());
     load_catalog(&harness, &catalog());
     let bench = harness.bind(reserved("ck-bench"), None).await;
     let mut request = select_pin();
@@ -100,6 +100,45 @@ async fn a_dollar_cap_reads_the_price_of_a_borrowed_model() {
         reply["message"].as_str().unwrap().contains("max_cost_usd"),
         "{reply}"
     );
+}
+
+/// The price in the answer goes up with the prompt's size, and the cap is
+/// checked with that same price.
+#[tokio::test]
+async fn a_dollar_cap_reads_the_price_of_the_requests_own_size() {
+    let harness = bench_fixture("capped-long-prompt");
+    let mut stepped = catalog();
+    let model = &mut stepped["models"][format!("openai/{MODEL}")];
+    for (step, dollars) in [(1_000, 20), (2_000, 40)] {
+        model[format!("rate.input.above_context.{step}")] =
+            json!({"state":"priced","currency":"USD","units":dollars,"exponent":0});
+    }
+    publish_openai_plane(&harness, &stepped);
+    load_catalog(&harness, &stepped);
+    let bench = harness.bind(reserved("ck-bench"), None).await;
+    for (input_tokens, rate, fits, too_low) in [
+        (1_000, 5, 0.005, 0.004),
+        (1_001, 20, 0.0201, 0.02),
+        (2_000, 20, 0.0401, 0.039),
+        (2_001, 40, 0.0801, 0.08),
+    ] {
+        let mut request = select_pin();
+        request["requirements"]["input_tokens"] = json!(input_tokens);
+        request["requirements"]["max_cost_usd"] = json!(fits);
+        let (ty, reply) = bench.call("route.select", &request).await;
+        assert_eq!(ty, FrameType::Response, "{input_tokens}: {reply}");
+        assert_eq!(
+            reply["result"]["price"]["rates_per_mtok"]["input"], rate,
+            "{input_tokens}: {reply}"
+        );
+        request["requirements"]["max_cost_usd"] = json!(too_low);
+        let (ty, reply) = bench.call("route.select", &request).await;
+        assert_eq!(ty, FrameType::Error, "{input_tokens}: {reply}");
+        assert!(
+            reply["message"].as_str().unwrap().contains("max_cost_usd"),
+            "{input_tokens}: {reply}"
+        );
+    }
 }
 
 #[tokio::test]
@@ -231,9 +270,8 @@ fn load_catalog(harness: &Harness, catalog: &Value) {
     );
 }
 
-fn publish_openai_plane(harness: &Harness) {
+fn publish_openai_plane(harness: &Harness, catalog: &Value) {
     let model_key = format!("openai/{MODEL}");
-    let catalog = catalog();
     let plane = json!({
         "plane":{"provider_id":"openai", "auth_method":"apikey", "kind":"upstream"},
         "models":{(&model_key):catalog["models"][&model_key]},

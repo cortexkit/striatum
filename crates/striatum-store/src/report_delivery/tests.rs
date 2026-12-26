@@ -435,6 +435,7 @@ fn commit(
         tier_applied: None,
         tier_served: None,
         cost: None,
+        cost_is_certain: false,
     });
     let fence_id = format!("fence:{id}");
     store.v1_commit_report(

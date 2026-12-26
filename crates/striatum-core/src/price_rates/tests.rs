@@ -317,6 +317,39 @@ fn above_context_uses_positive_estimate_then_context_then_fresh_input_and_strict
 }
 
 #[test]
+fn long_prompt_rates_start_one_token_above_the_first_step_of_any_dimension() {
+    let mut model = model();
+    let plane = model.billing_plane.as_mut().unwrap();
+    assert!(!has_long_prompt_rates(plane, 1_000_000.0));
+    // The step of another service level says nothing about standard prices.
+    plane
+        .rates
+        .extend([priced("rate.input.above_context.100.mode.fast", 9.0)]);
+    assert!(!has_long_prompt_rates(plane, 1_000_000.0));
+    plane.rates.extend([
+        priced("rate.output.above_context.200000", 30.0),
+        priced("rate.input.above_context.400000", 7.5),
+    ]);
+    for (input, long, input_rate, output_rate) in [
+        (0.0, false, 2.5, 15.0),
+        (200_000.0, false, 2.5, 15.0),
+        (200_001.0, true, 2.5, 30.0),
+        (400_000.0, true, 2.5, 30.0),
+        (400_001.0, true, 7.5, 30.0),
+    ] {
+        assert_eq!(has_long_prompt_rates(plane, input), long, "{input}");
+        assert_eq!(
+            (
+                plane_rate(plane, "rate.input", None, input),
+                plane_rate(plane, "rate.output", None, input),
+            ),
+            (Some(input_rate), Some(output_rate)),
+            "{input}"
+        );
+    }
+}
+
+#[test]
 fn nonstandard_tier_requires_its_own_catalog_rates_including_thresholds_and_lifetimes() {
     let mut model = model();
     model.billing_plane.as_mut().unwrap().rates.extend([

@@ -3,7 +3,7 @@ use striatum_core::billing::BillingRate;
 use striatum_core::package_ceiling::{
     BROCA_UNKNOWN_OUTPUT_FALLBACK_TOKENS, PACKAGE_OUTPUT_RESERVE_TOKENS,
 };
-use striatum_core::price_rates::{resolve_price_rates, PriceBilling, PriceRateRequest};
+use striatum_core::price_rates::{plane_rate, resolve_price_rates, PriceBilling, PriceRateRequest};
 use striatum_core::ModelFact;
 
 use super::{Budget, Estimate, Proposal};
@@ -146,8 +146,9 @@ impl Budget {
             });
         }
         let plane = fact.and_then(|fact| fact.billing_plane.as_ref());
-        let input_rate = plane.and_then(|plane| plane.rate("rate.input"));
-        let output_rate = plane.and_then(|plane| plane.rate("rate.output"));
+        let rate = |key: &str| plane_rate(plane?, key, None, proposal.input_tokens as f64);
+        let input_rate = rate("rate.input");
+        let output_rate = rate("rate.output");
         let highest_rate = plane
             .into_iter()
             .flat_map(|plane| plane.rates.keys().filter_map(|key| plane.rate(key)))

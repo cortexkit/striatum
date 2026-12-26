@@ -889,7 +889,7 @@ fn select_request(
             view.evidence["adequate"] = json!(ranked
                 .adequate
                 .iter()
-                .map(|candidate| media_candidate(candidate, grades))
+                .map(|candidate| media_candidate(candidate, grades, &media_prices))
                 .collect::<Vec<_>>());
             view.evidence["excluded"] = json!(excluded
                 .into_iter()
@@ -923,7 +923,7 @@ fn select_request(
             .get(request.kind.as_str())
             .map(|kind| &kind.grades)
             .unwrap_or(&empty);
-        return Ok(media_candidate(winner, grades));
+        return Ok(media_candidate(winner, grades, &media_prices));
     }
     let pricing = (!winner.selected.caller_local)
         .then(|| {
@@ -1001,12 +1001,19 @@ fn select_request(
     Ok(value)
 }
 
+/// The candidate's own `cost` can be a price per unit, which is enough to rank
+/// it. `cost_usd` is stated only for a whole job.
 fn media_candidate(
     candidate: &EngineCandidate<EvalScore, FactNumber>,
     grades: &std::collections::BTreeMap<String, f64>,
+    prices: &std::collections::BTreeMap<String, Option<pricing::Estimate>>,
 ) -> Value {
     let route = format!("{}/{}", candidate.engine.provider, candidate.engine.model);
-    json!({"grade": grades.get(&route), "route":route, "cost_usd":candidate.cost.map(|cost| cost.0)})
+    let cost = prices
+        .get(&route)
+        .and_then(Option::as_ref)
+        .and_then(pricing::Estimate::job_cost);
+    json!({"grade": grades.get(&route), "route":route, "cost_usd":cost})
 }
 
 fn measurement_refusal(mut refusal: Refusal) -> Refusal {

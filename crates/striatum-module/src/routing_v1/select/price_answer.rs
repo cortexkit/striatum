@@ -42,8 +42,9 @@ pub(super) fn apply_max_cost(
     let mut all_paid_over_cap = true;
     let mut any_free = false;
     candidates.retain(|fact| {
-        let price = credentials
-            .and_then(|credentials| super::super::classifier::input_price(credentials, fact));
+        let price = credentials.and_then(|credentials| {
+            super::super::classifier::input_price_at(credentials, fact, input_tokens)
+        });
         let fits = price
             .zip(cap)
             .map(|(price, cap)| price * input_tokens as f64 / 1_000_000.0 <= cap);
