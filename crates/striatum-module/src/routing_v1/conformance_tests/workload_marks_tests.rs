@@ -176,6 +176,75 @@ async fn an_empty_panel_is_seated_without_the_marks() {
 }
 
 #[tokio::test]
+async fn an_empty_panel_keeps_the_marks_only_while_an_unmarked_model_pauses() {
+    let _clock = crate::InjectedClock::set(NOW);
+    let soon = Some((NOW + 60_000) as f64);
+    let wall = |class| RouteStateUpdate {
+        observed_at_ms: Some(NOW as i64),
+        unscoped_wall: true,
+        wall_class: Some(class),
+        provider_retry: true,
+        ..Default::default()
+    };
+    let rate_limited = RouteStateUpdate {
+        cooldown_until: soon,
+        ..wall(RouteWallClass::Transient)
+    };
+    let used_up = RouteStateUpdate {
+        quota_exhausted_until: soon,
+        ..wall(RouteWallClass::Quota)
+    };
+    for (name, lifted, update) in [
+        ("paused after a rate limit", false, rate_limited),
+        ("out of quota", true, used_up),
+    ] {
+        let harness = customer("ChatGPT sign-in", |catalog| {
+            for (key, row) in catalog["models"].as_object_mut().unwrap() {
+                row["workload.reason.excluded"] = json!(key != UNMARKED);
+            }
+        });
+        harness.edit_config(|config| {
+            config["panels"]["audit"] = json!({"top_k":1, "by":"iq", "extra":0, "floor":0});
+        });
+        let caller = harness.bind(reserved("prefrontal"), None).await;
+        let request = json!({"class": "audit", "consumer": "prefrontal.athena", "seed": "fixed"});
+        let seated = || async {
+            let (frame, reply) = caller.call("route.select_panel", &request).await;
+            assert_eq!(frame, FrameType::Response, "{name}: {reply}");
+            reply["result"].clone()
+        };
+        let model = |answer: &Value| {
+            let route = &answer["seats"][0]["answer"]["route"]["model"];
+            route.as_str().map(|model| format!("openai/{model}"))
+        };
+        let answer = seated().await;
+        assert_eq!(model(&answer).as_deref(), Some(UNMARKED), "{answer}");
+        harness
+            .store()
+            .update_route_state(UNMARKED, UNMARKED, &update)
+            .unwrap();
+        harness.store().reload_account_state_for_test().unwrap();
+        let answer = seated().await;
+        if lifted {
+            let model = model(&answer).expect("a marked model takes the seat");
+            assert_ne!(model, UNMARKED, "{name}: {answer}");
+        } else {
+            assert_eq!(model(&answer), None, "{name}: {answer}");
+            let causes = answer["shortfall"]["detail"]["causes"].as_array().unwrap();
+            // The answer calls a pause a used-up quota too, so it can't be what
+            // the panel decides by.
+            assert!(
+                causes.iter().any(|cause| {
+                    cause["model"].as_str().unwrap().starts_with(UNMARKED)
+                        && cause["reason"] == "quota_exhausted"
+                }),
+                "{name}: {answer}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
 async fn a_model_without_a_mark_that_is_full_is_waited_for() {
     const PLAN: &str = "kimi-code-plan-global";
     let _clock = crate::InjectedClock::set(NOW);

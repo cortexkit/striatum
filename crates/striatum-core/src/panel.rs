@@ -16,7 +16,7 @@ use crate::model_router::{
     REASON_EXCLUDED_BY_OPERATOR, REASON_NOT_AVAILABLE,
 };
 use crate::package_ceiling::seat_package_ceiling;
-use crate::provider_model_spec::ExclusionPolicy;
+use crate::provider_model_spec::{ExclusionPolicy, RequestEntry};
 use crate::routing_config::{
     demand_bar, QualityScaleRecord, RoutingConfig, DEFAULT_ROUTING_CONFIG,
 };
@@ -174,7 +174,7 @@ pub struct SelectPanelInput<'a> {
     pub roster: Vec<PanelRosterEntry>,
     pub facts: Vec<ModelFact>,
     pub runtime_snapshot: Option<ModelRouteStateSnapshot>,
-    pub exclude_route_keys: Vec<String>,
+    pub exclude_route_keys: Vec<RequestEntry>,
     /// The operator's standing exclude list. Applied to automatic (n_pick)
     /// admission only; an explicit roster is a pin and pins bypass exclusion.
     pub operator_exclude_keys: Vec<String>,

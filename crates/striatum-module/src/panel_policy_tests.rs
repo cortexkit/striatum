@@ -87,8 +87,12 @@ mod class_panel_policy {
                         .collect(),
                     facts,
                     runtime_snapshot: None,
-                    exclude_route_keys: serde_json::from_value(request["excludeRouteKeys"].clone())
-                        .unwrap(),
+                    exclude_route_keys: request["excludeRouteKeys"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .map(|key| key.as_str().unwrap().into())
+                        .collect(),
                     operator_exclude_keys: Vec::new(),
                     required_capabilities: None,
                     availability_substrate: routing::AvailabilitySubstrate::Broca,

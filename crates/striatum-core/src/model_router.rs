@@ -24,7 +24,7 @@ use crate::model_facts::{
     ModelFact, ModelMetric, ModelRequirements, ModelRoute, ScoreProvenance,
     CLASSIFIER_SERVING_KINDS, CLASS_VECTOR_SAMPLE_FLOOR,
 };
-use crate::provider_model_spec::{ExclusionPolicy, ExclusionSource, ExclusionSpecs};
+use crate::provider_model_spec::{ExclusionPolicy, ExclusionSource, ExclusionSpecs, RequestEntry};
 use crate::route_scoring::{score_adequacy, AdequacyScore, MetricFit};
 use crate::routing_config::{
     demand_bar, demand_for_score, QualityScale, QualityScaleRecord, RoutingConfig,
@@ -186,7 +186,7 @@ pub struct SelectModelRouteInput<'a> {
     pub facts: Vec<ModelFact>,
     pub runtime_snapshot: Option<ModelRouteStateSnapshot>,
     /// Per-attempt exclusions supplied by the caller (a route that just failed).
-    pub exclude_route_keys: Vec<String>,
+    pub exclude_route_keys: Vec<RequestEntry>,
     /// The operator's standing exclude list, applied as the baseline under the
     /// caller's. Union only: see [`ExclusionPolicy`]. Automatic selection passes
     /// the operator's list here; a selection that names its model passes none.
@@ -454,23 +454,29 @@ impl CandidateQualityScore {
     }
 }
 
+/// The scores of every route that isn't decommissioned, ordered by route key.
+/// `admitted` is a set because a broad selection looks up hundreds of routes
+/// among as many admitted ones.
 fn candidate_quality_scores(
     facts: &[ModelFact],
-    admitted: &[AdmittedRoute],
+    admitted: &HashSet<&str>,
 ) -> Vec<CandidateQualityScore> {
     let mut candidates = facts
         .iter()
         .filter(|fact| !fact.decommissioned)
         .map(|fact| {
-            let route_key = fact_route_key(fact);
-            CandidateQualityScore::from_fact(
-                fact,
-                admitted.iter().any(|a| a.route.route_key == route_key),
-            )
+            CandidateQualityScore::from_fact(fact, admitted.contains(fact_route_key(fact).as_str()))
         })
         .collect::<Vec<_>>();
     candidates.sort_by(|a, b| a.route_key.cmp(&b.route_key));
     candidates
+}
+
+fn admitted_keys(admitted: &[AdmittedRoute]) -> HashSet<&str> {
+    admitted
+        .iter()
+        .map(|entry| entry.route.route_key.as_str())
+        .collect()
 }
 
 #[derive(Debug, Clone, PartialEq, serde::Serialize)]
@@ -1160,7 +1166,7 @@ pub(crate) fn admit_without_demand(
         // Exclusion is checked BEFORE availability so an operator-fenced route
         // reports the fence as its reason. The fence also filters the caller's
         // available-model set upstream, and "not_available" there would hide why.
-        if let Some(source) = exclusion_specs.source_for(&route.route_key) {
+        if let Some(source) = exclusion_specs.source_for(&route.route_key, &route.capacity_key) {
             rejected.push(RejectedRoute {
                 route_key: route.route_key,
                 reason: match source {
@@ -2368,7 +2374,7 @@ fn admit_and_price_shortlist(
         || config.demand_exponent <= 0.0
     {
         return Err(NoRouteError {
-            candidates: candidate_quality_scores(&input.facts, &[]),
+            candidates: candidate_quality_scores(&input.facts, &HashSet::new()),
             reason: RouteFailureReason::InvalidRequirements,
             message: "model_requirements must be numbers in 0..100".to_string(),
             rejected: Vec::new(),
@@ -2387,7 +2393,7 @@ fn admit_and_price_shortlist(
         .unwrap_or(false);
     if capability_only && !has_required_cap {
         return Err(NoRouteError {
-            candidates: candidate_quality_scores(&input.facts, &[]),
+            candidates: candidate_quality_scores(&input.facts, &HashSet::new()),
             reason: RouteFailureReason::InvalidRequirements,
             message: "all-zero model_requirements require a required capability (e.g. vision)"
                 .to_string(),
@@ -2473,7 +2479,7 @@ fn admit_and_price_shortlist(
             allow_unscored_decisions,
         );
         return Err(NoRouteError {
-            candidates: candidate_quality_scores(&input.facts, &admissible),
+            candidates: candidate_quality_scores(&input.facts, &admitted_keys(&admissible)),
             reason: classify_empty_admission(&rejected),
             message: "no admissible model route for requirements".to_string(),
             adequate_blockers: adequate_blockers(
@@ -2569,7 +2575,7 @@ fn admit_and_price_shortlist(
             )
         };
         return Err(NoRouteError {
-            candidates: candidate_quality_scores(&input.facts, &admissible),
+            candidates: candidate_quality_scores(&input.facts, &admitted_keys(&admissible)),
             reason,
             message,
             adequate_blockers,
@@ -2986,7 +2992,8 @@ pub fn evaluate_model_route_with_concurrency(
                 .is_none()
         });
         if scored.is_empty() {
-            refusal.candidates = candidate_quality_scores(&input.facts, &admissible);
+            refusal.candidates =
+                candidate_quality_scores(&input.facts, &admitted_keys(&admissible));
             refusal.requirements = Some(input.requirements);
             refusal.quality_scale = quality_scale;
             rejected.extend(refusal.rejected);
@@ -3109,7 +3116,7 @@ pub fn evaluate_model_route_with_concurrency(
         route_key: winner_admissible.route.route_key.clone(),
         capacity_key: winner_admissible.route.capacity_key.clone(),
         score: SelectedRouteScore {
-            candidates: candidate_quality_scores(&input.facts, &admissible),
+            candidates: candidate_quality_scores(&input.facts, &admitted_keys(&admissible)),
             adequacy: winner_admissible.adequacy.adequacy,
             raw_adequacy: winner_admissible.adequacy.raw_adequacy,
             selection_cost: winner.objective.selection_cost,
@@ -4311,7 +4318,7 @@ mod abundance_tests {
     #[derive(Default)]
     struct SelectOptions<'a> {
         requirements: Option<ModelRequirements>,
-        exclude_route_keys: Vec<String>,
+        exclude_route_keys: Vec<RequestEntry>,
         is_subscription_route: Option<Box<dyn Fn(&ModelRoute) -> bool + 'a>>,
         prefer_prompt_cache: bool,
         providers_without_prompt_cache: HashSet<String>,

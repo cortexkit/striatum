@@ -48,6 +48,69 @@ async fn typed_panel_shortfall_retains_quota_and_backoff_reset_times() {
     }
 }
 
+/// A model that is excluded, out of quota or paused leaves its place to a spare
+/// one. Without a spare the panel is smaller and names it.
+#[tokio::test]
+async fn a_panel_without_one_of_its_models_takes_the_spare_or_names_the_model() {
+    for reason in ["excluded", "quota_exhausted", "backoff_active"] {
+        let (h, route, mut request) = configured().await;
+        let routes = request["available_routes"].as_array().unwrap().clone();
+        let missing = routes[0].as_str().unwrap();
+        let reset = crate::now_ms() + 600_000;
+        let update = |quota_exhausted_until| {
+            h.store()
+                .update_route_state(
+                    missing,
+                    missing,
+                    &striatum_core::RouteStateUpdate {
+                        quota_exhausted_until,
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+        };
+        match reason {
+            "excluded" => request["exclude"] = json!([missing]),
+            "quota_exhausted" => update(Some(reset as f64)),
+            _ => {
+                update(None);
+                crate::routing_v1::native_fixture_sources::failure_backoff(
+                    h.store(),
+                    missing,
+                    reset as f64,
+                    Some("three terminal errors"),
+                );
+            }
+        }
+        let models = |answer: &SelectPanelAnswer| -> BTreeSet<String> {
+            let seats = answer.seats.iter();
+            seats.map(|seat| seat.answer.route.route_key()).collect()
+        };
+        let keys = |routes: &[Value]| -> BTreeSet<String> {
+            let routes = routes.iter();
+            routes.map(|key| key.as_str().unwrap().into()).collect()
+        };
+
+        request["available_routes"] = json!(routes[..3]);
+        let whole = panel(&route, &request).await;
+        assert_eq!(models(&whole), keys(&routes[1..3]), "{reason}");
+        assert!(whole.shortfall.is_none(), "{reason}: {whole:?}");
+
+        request["available_routes"] = json!(routes[..2]);
+        let short = panel(&route, &request).await;
+        assert_eq!(models(&short), keys(&routes[1..2]), "{reason}");
+        let detail = short.shortfall.unwrap().typed_detail().unwrap().unwrap();
+        let cause = detail
+            .causes
+            .iter()
+            .find(|cause| cause.model == missing)
+            .unwrap();
+        assert_eq!(cause.reason, reason);
+        let timed = reason != "excluded";
+        assert_eq!(cause.reset_at_ms, timed.then_some(reset), "{reason}");
+    }
+}
+
 #[tokio::test]
 async fn panel_shortfall_detail_retains_package_exclusion_and_availability_evidence() {
     let (h, route, mut request) = configured().await;

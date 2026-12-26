@@ -205,12 +205,12 @@ fn the_consumer_list_agrees_with_the_route_rule_and_the_shared_list_stays_strict
             "e/other",
         ] {
             assert_eq!(
-                specs.excludes(route),
+                specs.operator_excludes(route),
                 !config.route_allowed(consumer, route, false),
                 "{consumer} {route}: {:?}",
                 policy.input.exclude
             );
-            lifted += usize::from(!specs.excludes(route));
+            lifted += usize::from(!specs.operator_excludes(route));
         }
         assert_eq!(
             policy.input.subscription,

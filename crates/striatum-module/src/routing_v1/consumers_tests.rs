@@ -1126,11 +1126,7 @@ async fn settings_ladder_preserves_each_explicit_variant_in_decisions_and_what_i
     let h = variant_ladder_harness("high", false);
     let route = h.bind(reserved("magic-context"), None).await;
     for index in 0..SETTINGS_LADDER.len() {
-        let excluded: Vec<_> = SETTINGS_LADDER[..index]
-            .iter()
-            .zip(&LADDER_VARIANTS[..index])
-            .map(|(key, variant)| format!("{key}/{variant}"))
-            .collect();
+        let excluded = &SETTINGS_LADDER[..index];
         let reply = route
             .call(
                 "route.select",

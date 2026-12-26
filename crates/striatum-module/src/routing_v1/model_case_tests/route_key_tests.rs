@@ -31,6 +31,49 @@ async fn a_model_with_a_colon_can_be_left_out_preferred_and_required() {
     }
 }
 
+/// Model ids can contain a slash, so the key of one model can be the beginning
+/// of another's. An entry names the one, never the other.
+#[tokio::test]
+async fn an_entry_never_reaches_the_models_below_it() {
+    const TEAM: &str = "team";
+    const BELOW: &str = "team/small";
+    let _clock = crate::InjectedClock::set(NOW);
+    let ask = |field: &str, models: &[&str]| {
+        let entries: Vec<_> = models.iter().map(|model| key(model)).collect();
+        json!({"consumer":"mason", "requirements":{"iq":30}, "detail":true, field:entries})
+    };
+
+    // Here `synthetic/team` is no model, so listing it changes nothing.
+    let without_team = world(&[BELOW, MODEL], &[PLAN]).await;
+    let excluding = ask("exclude", &[TEAM, MODEL]);
+    let answer = result(without_team.owner.call("route.select", &excluding).await);
+    assert_eq!(answer["route"]["model"], BELOW, "{answer}");
+    let preferring = ask("prefer", &[TEAM]);
+    let answer = result(without_team.owner.call("route.select", &preferring).await);
+    assert_eq!(
+        answer["detail"]["basis"], "the lowest-cost route that meets the requirements",
+        "{answer}"
+    );
+    let requiring = ask("available_routes", &[TEAM]);
+    let refusal = refused(without_team.owner.call("route.select", &requiring).await);
+    assert_eq!(refusal["code"], "no_route", "{refusal}");
+    drop(without_team);
+
+    let both = world(&[TEAM, BELOW, MODEL], &[PLAN]).await;
+    for (field, listed, chosen) in [
+        ("exclude", &[TEAM, MODEL][..], BELOW),
+        ("exclude", &[BELOW, MODEL][..], TEAM),
+        ("prefer", &[TEAM][..], TEAM),
+        ("prefer", &[BELOW][..], BELOW),
+        ("available_routes", &[TEAM][..], TEAM),
+        ("available_routes", &[BELOW][..], BELOW),
+    ] {
+        let ask = ask(field, listed);
+        let answer = result(both.owner.call("route.select", &ask).await);
+        assert_eq!(answer["route"]["model"], chosen, "{ask}: {answer}");
+    }
+}
+
 #[tokio::test]
 async fn a_list_refuses_a_variant_and_passes_over_an_unknown_model() {
     let _clock = crate::InjectedClock::set(NOW);
@@ -91,6 +134,32 @@ async fn a_panel_and_its_replacement_read_their_lists_alike() {
     assert_eq!(refusal["detail"]["field"], "exclude", "{refusal}");
     let answer = result(owner.call("route.select_panel", &replace(&routes[2])).await);
     assert_eq!(answer["cause"], "no_candidate", "{answer}");
+}
+
+#[tokio::test]
+async fn a_panel_and_its_replacement_keep_the_models_below_an_excluded_key() {
+    let _clock = crate::InjectedClock::set(NOW);
+    let ids = ["hub/panel-0", "hub/panel-1", "hub/panel-2"];
+    let (harness, routes) = panel::of_two_seats("panel-nested-keys", ids);
+    let owner = harness.bind(reserved("prefrontal"), None).await;
+    let unknown = routes[0].strip_suffix("/panel-0").unwrap();
+    let ask = json!({"class":"audit", "consumer":fixture::SUMMARY, "seed":"fixed",
+        "exclude":[unknown]});
+    let seated = result(owner.call("route.select_panel", &ask).await);
+    let seats = seated["seats"].as_array().unwrap();
+    let models: Vec<_> = seats
+        .iter()
+        .map(|seat| &seat["answer"]["route"]["model"])
+        .collect();
+    assert_eq!(models, ids[..2], "{seated}");
+
+    let replace = json!({"replace":{"panel_id":seated["panel_id"], "slot":0},
+        "exclude":[unknown]});
+    let answer = result(owner.call("route.select_panel", &replace).await);
+    assert_eq!(
+        answer["seat"]["answer"]["route"]["model"], ids[2],
+        "{answer}"
+    );
 }
 
 #[test]

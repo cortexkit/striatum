@@ -28,7 +28,7 @@ use crate::model_router::{
     admit_routes, compute_objective, normalized_metered_cost, AdmittedRoute, CostBasis,
     ModelRouteStateSnapshot, ObjectiveBreakdown, RequiredCapabilities, SelectedModel,
 };
-use crate::provider_model_spec::ExclusionPolicy;
+use crate::provider_model_spec::{ExclusionPolicy, RequestEntry};
 use crate::routing_config::{RoutingConfig, ADEQUACY_FLOOR, DEFAULT_ROUTING_CONFIG};
 
 /// Ordered persona model recommendations, already normalized to the canonical
@@ -94,7 +94,7 @@ pub struct SeatRouteInput<'a> {
     pub incumbent_families: BTreeSet<String>,
     pub facts: Vec<ModelFact>,
     pub runtime_snapshot: Option<ModelRouteStateSnapshot>,
-    pub exclude_route_keys: Vec<String>,
+    pub exclude_route_keys: Vec<RequestEntry>,
     pub required_capabilities: Option<RequiredCapabilities>,
     /// Set of available routeKeys AND/OR capacityKeys the caller is logged into.
     pub available_models: HashSet<String>,

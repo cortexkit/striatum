@@ -1,6 +1,7 @@
 //! Provider/model spec matcher for the routing config lists (exclude,
 //! subscription). Ported VERBATIM from the TS
 //! `provider-model-spec.ts` so config resolution matches the plugin exactly.
+//! What a single request names is a [`RequestEntry`], which has rules of its own.
 //!
 //! Grammar: a list of entries, each one of:
 //!   provider              e.g. "anthropic"            (provider-level)
@@ -274,14 +275,39 @@ mod compiled_tests {
     }
 }
 
+/// One entry of a list in a request: a whole model, `provider/model`, with all
+/// its variants, or a provider by its bare id.
+///
+/// It isn't a spec of the settings, where `provider/team` also covers
+/// `provider/team/small`. A caller lists models it knows from the catalog, and
+/// model ids can contain a slash, so there `team` and `team/small` are two
+/// models and an entry that the catalog doesn't know covers nothing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RequestEntry(String);
+
+impl From<&str> for RequestEntry {
+    fn from(entry: &str) -> Self {
+        Self(entry.to_owned())
+    }
+}
+
+impl RequestEntry {
+    /// Whether this entry names the model, or its provider.
+    pub fn covers(&self, provider_id: &str, model_id: &str) -> bool {
+        match self.0.split_once('/') {
+            Some(named) => named == (provider_id, model_id),
+            None => self.0 == provider_id,
+        }
+    }
+}
+
 /// The two exclusion lists a selection applies, deliberately kept apart.
 ///
 /// `operator` is the standing fence the machine's owner wrote in the user-global
 /// config; `caller` is what a single call adds on top (the route that just failed,
 /// a consult's per-attempt exclusions). They are resolved SEPARATELY and the
-/// results OR-ed. Concatenating them into one list would let a caller negation
-/// ("-anthropic") cancel an operator entry, because within one list the last
-/// matching entry wins: a caller must only ever be able to ADD an exclusion.
+/// results OR-ed: a caller must only ever be able to ADD an exclusion. They also
+/// differ in what an entry covers, see [`RequestEntry`].
 ///
 /// The operator fence keeps a route out of AUTOMATIC choice only. A selection
 /// that names its model (a work run's `model=`, a synthesizer or planner pin)
@@ -290,7 +316,7 @@ mod compiled_tests {
 #[derive(Debug, Clone, Copy, Default)]
 pub struct ExclusionPolicy<'a> {
     pub operator: &'a [String],
-    pub caller: &'a [String],
+    pub caller: &'a [RequestEntry],
 }
 
 impl<'a> ExclusionPolicy<'a> {
@@ -298,7 +324,7 @@ impl<'a> ExclusionPolicy<'a> {
     /// paths that already meet the fence another way (they run against an
     /// available-model set the fence has filtered) and by pinned selections,
     /// which bypass exclusion by design.
-    pub fn caller_only(caller: &'a [String]) -> Self {
+    pub fn caller_only(caller: &'a [RequestEntry]) -> Self {
         Self {
             operator: &[],
             caller,
@@ -328,7 +354,9 @@ pub enum ExclusionSource {
 pub struct ExclusionSpecs {
     operator: CompiledSpecs,
     operator_group: CompiledSpecs,
-    caller: CompiledSpecs,
+    /// Model keys and bare provider ids. Only a model key contains a slash, so
+    /// one set can hold both.
+    caller: std::collections::HashSet<Box<str>>,
 }
 
 impl ExclusionSpecs {
@@ -336,7 +364,11 @@ impl ExclusionSpecs {
         Self {
             operator: CompiledSpecs::compile(policy.operator),
             operator_group: CompiledSpecs::default(),
-            caller: CompiledSpecs::compile(policy.caller),
+            caller: policy
+                .caller
+                .iter()
+                .map(|entry| entry.0.as_str().into())
+                .collect(),
         }
     }
 
@@ -347,21 +379,26 @@ impl ExclusionSpecs {
         self
     }
 
-    /// The list that excludes `key`, if either does. The operator fence is checked
-    /// first so a route that both lists name is reported as the standing policy
-    /// decision it is, not as one attempt's local exclusion.
-    pub fn source_for(&self, key: &str) -> Option<ExclusionSource> {
-        if self.operator.resolve(key, false) || self.operator_group.resolve(key, false) {
+    /// The list that excludes a route, if either does. The operator fence is
+    /// checked first so a route that both lists name is reported as the standing
+    /// policy decision it is, not as one attempt's local exclusion.
+    ///
+    /// The settings can name one variant, so they read the `route_key`. A caller
+    /// names whole models, which only the `capacity_key` tells apart: the route
+    /// key of variant `b` of model `a` looks like that of model `a/b`.
+    pub fn source_for(&self, route_key: &str, capacity_key: &str) -> Option<ExclusionSource> {
+        if self.operator_excludes(route_key) {
             return Some(ExclusionSource::Operator);
         }
-        if self.caller.resolve(key, false) {
+        if self.caller.contains(capacity_key) || self.caller.contains(key_provider(capacity_key)) {
             return Some(ExclusionSource::Caller);
         }
         None
     }
 
-    pub fn excludes(&self, key: &str) -> bool {
-        self.source_for(key).is_some()
+    /// Whether the settings keep a route out of automatic choice.
+    pub fn operator_excludes(&self, route_key: &str) -> bool {
+        self.operator.resolve(route_key, false) || self.operator_group.resolve(route_key, false)
     }
 }
 
@@ -371,22 +408,10 @@ pub fn filter_excluded_keys(
     available: &std::collections::HashSet<String>,
     exclude_entries: &[String],
 ) -> std::collections::HashSet<String> {
-    filter_excluded_keys_with_policy(available, ExclusionPolicy::caller_only(exclude_entries))
-}
-
-/// Remove every key either exclusion list rejects. Union semantics: see
-/// [`ExclusionPolicy`] for why the two lists are never concatenated.
-pub fn filter_excluded_keys_with_policy(
-    available: &std::collections::HashSet<String>,
-    policy: ExclusionPolicy<'_>,
-) -> std::collections::HashSet<String> {
-    if policy.operator.is_empty() && policy.caller.is_empty() {
-        return available.clone();
-    }
-    let specs = ExclusionSpecs::parse(policy);
+    let specs = CompiledSpecs::compile(exclude_entries);
     available
         .iter()
-        .filter(|key| !specs.excludes(key))
+        .filter(|key| !specs.resolve(key, false))
         .cloned()
         .collect()
 }
@@ -421,13 +446,13 @@ mod tests {
             "local/unsafe",
         ] {
             assert_eq!(
-                policy.source_for(key),
+                policy.source_for(key, key),
                 Some(ExclusionSource::Operator),
                 "{key}"
             );
         }
         for key in ["openai/pin/high", "local/safe", "other/model"] {
-            assert_eq!(policy.source_for(key), None, "{key}");
+            assert_eq!(policy.source_for(key, key), None, "{key}");
         }
         let group = vec!["openai/pin/high".into()];
         let policy = ExclusionSpecs::parse(ExclusionPolicy {
@@ -435,7 +460,7 @@ mod tests {
             caller: &[],
         })
         .with_operator_group(&group);
-        assert!(policy.excludes("openai/pin/high"));
+        assert!(policy.operator_excludes("openai/pin/high"));
     }
 
     fn specs(list: &[&str]) -> Vec<ParsedSpec> {
@@ -487,24 +512,24 @@ mod tests {
         // Resolved as one concatenated list the caller would win (last match wins),
         // which is exactly what union semantics must prevent.
         let operator = vec!["anthropic".to_string()];
-        let caller = vec!["-anthropic".to_string()];
+        let caller: Vec<RequestEntry> = vec!["-anthropic".into()];
         let specs = ExclusionSpecs::parse(ExclusionPolicy {
             operator: &operator,
             caller: &caller,
         });
         assert_eq!(
-            specs.source_for("anthropic/claude-opus-4-8"),
+            specs.source_for("anthropic/claude-opus-4-8", "anthropic/claude-opus-4-8"),
             Some(ExclusionSource::Operator)
         );
 
         // A caller-only exclusion still reports as the caller's own.
-        let caller_only = vec!["openai/gpt-5.4".to_string()];
+        let caller_only: Vec<RequestEntry> = vec!["openai/gpt-5.4".into()];
         let specs = ExclusionSpecs::parse(ExclusionPolicy::caller_only(&caller_only));
         assert_eq!(
-            specs.source_for("openai/gpt-5.4"),
+            specs.source_for("openai/gpt-5.4", "openai/gpt-5.4"),
             Some(ExclusionSource::Caller)
         );
-        assert_eq!(specs.source_for("openai/gpt-5.5"), None);
+        assert_eq!(specs.source_for("openai/gpt-5.5", "openai/gpt-5.5"), None);
 
         // An operator negation inside the operator's OWN list still works: the
         // union is between lists, not within one.
@@ -513,11 +538,49 @@ mod tests {
             operator: &operator,
             caller: &[],
         });
-        assert_eq!(specs.source_for("openai/gpt-5.5"), None);
+        assert_eq!(specs.source_for("openai/gpt-5.5", "openai/gpt-5.5"), None);
         assert_eq!(
-            specs.source_for("openai/gpt-5.4"),
+            specs.source_for("openai/gpt-5.4", "openai/gpt-5.4"),
             Some(ExclusionSource::Operator)
         );
+    }
+
+    #[test]
+    fn a_request_names_one_whole_model_where_a_setting_covers_all_below_it() {
+        let setting = vec!["synthetic/team".to_string()];
+        let setting = ExclusionSpecs::parse(ExclusionPolicy {
+            operator: &setting,
+            caller: &[],
+        });
+        let entry = RequestEntry::from("synthetic/team");
+        let request = ExclusionSpecs::parse(ExclusionPolicy {
+            operator: &[],
+            caller: std::slice::from_ref(&entry),
+        });
+        for (variant, model, by_setting, by_request) in [
+            (None, "team", true, true),
+            (Some("high"), "team", true, true),
+            (None, "team/small", true, false),
+            (Some("high"), "team/small", true, false),
+            (None, "teams", false, false),
+        ] {
+            let route_key = crate::make_route_key("synthetic", model, variant);
+            let capacity_key = crate::make_capacity_key("synthetic", model);
+            assert_eq!(
+                setting.source_for(&route_key, &capacity_key),
+                by_setting.then_some(ExclusionSource::Operator),
+                "{route_key}"
+            );
+            assert_eq!(
+                request.source_for(&route_key, &capacity_key),
+                by_request.then_some(ExclusionSource::Caller),
+                "{route_key}"
+            );
+            assert_eq!(entry.covers("synthetic", model), by_request, "{route_key}");
+        }
+        let provider = RequestEntry::from("synthetic");
+        assert!(provider.covers("synthetic", "team/small"));
+        assert!(!provider.covers("synthetic-two", "team/small"));
     }
 
     #[test]
@@ -528,16 +591,24 @@ mod tests {
             ..ExclusionPolicy::default()
         });
         assert_eq!(
-            specs.source_for("anthropic-platform/claude-opus-4-1"),
+            specs.source_for(
+                "anthropic-platform/claude-opus-4-1",
+                "anthropic-platform/claude-opus-4-1"
+            ),
             Some(ExclusionSource::Operator)
         );
         // The subscription provider whose name the platform provider extends
         // stays an ordinary automatic candidate.
-        assert_eq!(specs.source_for("anthropic/claude-opus-4-1"), None);
+        assert_eq!(
+            specs.source_for("anthropic/claude-opus-4-1", "anthropic/claude-opus-4-1"),
+            None
+        );
         // A pinned selection passes no operator list and admits the route.
         assert_eq!(
-            ExclusionSpecs::parse(ExclusionPolicy::none())
-                .source_for("anthropic-platform/claude-opus-4-1"),
+            ExclusionSpecs::parse(ExclusionPolicy::none()).source_for(
+                "anthropic-platform/claude-opus-4-1",
+                "anthropic-platform/claude-opus-4-1"
+            ),
             None
         );
     }

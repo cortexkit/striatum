@@ -26,11 +26,12 @@ use cortexkit_role_routing::select::{
     ToolsRequirement, EXPLANATION_MAX_CHARS,
 };
 use serde_json::{json, Value};
+use striatum_core::model_facts::RouteKeys;
 use striatum_core::model_router::{
     ModelRouteStateSnapshot, NoRouteError, RejectedRoute, RequiredCapabilities, RouteFailureReason,
     SelectedModelRoute,
 };
-use striatum_core::provider_model_spec::ExclusionSpecs;
+use striatum_core::provider_model_spec::{ExclusionSpecs, RequestEntry};
 use striatum_core::slot_saturation::{ConcurrencySlotState, ConcurrencySlots};
 use striatum_core::{fact_route_key, fact_route_keys, ModelFact, ModelRequirements, RoutingConfig};
 use striatum_store::V1Decision;
@@ -1683,11 +1684,15 @@ async fn select_at_tier_attempt(
             }),
         }
     };
-    // The selection's exclusion matcher reads a bare provider id as every
-    // route of that provider, so `exclude_providers` joins the request's
-    // route-key exclusions in the one list every selection path reads.
-    let mut exclude: Vec<String> = request.exclude.clone().unwrap_or_default();
-    exclude.extend(request.exclude_providers.clone().unwrap_or_default());
+    // An entry with a bare provider id covers every route of that provider, so
+    // `exclude_providers` joins the request's route-key exclusions in the one
+    // list every selection path reads.
+    let exclude: Vec<RequestEntry> = [&request.exclude, &request.exclude_providers]
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|entry| entry.as_str().into())
+        .collect();
     let consumer_exclude = operator_config.consumer_exclusions(&consumer);
     let consumer_routing_policy = operator_config.routing_policy_for(&consumer);
     let operator_exclude = &consumer_routing_policy.input.exclude;
@@ -1709,11 +1714,14 @@ async fn select_at_tier_attempt(
     // Whether the settings, the request and the catalog let the task use a
     // decision model. A route or account that is blocked for now still counts.
     let classifier_usable = |exclusions: &ExclusionSpecs, fact: &ModelFact| {
-        let key = fact_route_key(fact);
+        let RouteKeys {
+            route_key: key,
+            capacity_key,
+        } = fact_route_keys(fact);
         !fact.decommissioned
             && !fact.is_deprecated_upstream()
             && fact.mode_of.is_none()
-            && !exclusions.excludes(&key)
+            && exclusions.source_for(&key, &capacity_key).is_none()
             && !rejections.contains_key(&key)
             && operator_config.route_allowed(&consumer, &key, false)
             && !snapshot
@@ -2496,7 +2504,7 @@ struct Selection<'a> {
     required_capabilities: Option<RequiredCapabilities>,
     facts: &'a [ModelFact],
     snapshot: &'a ModelRouteStateSnapshot,
-    exclude: &'a [String],
+    exclude: &'a [RequestEntry],
     operator_exclude: &'a [String],
     consumer_exclude: &'a [String],
     subscription_keys: &'a HashSet<String>,
@@ -3344,8 +3352,10 @@ impl<'a> Selection<'a> {
                 None,
             ));
         }
-        if self.exclude.contains(&parsed.route_key())
-            || self.exclude.contains(&parsed.provider)
+        if self
+            .exclude
+            .iter()
+            .any(|entry| entry.covers(&parsed.provider, &parsed.model))
             || !self
                 .sources
                 .operator_config
@@ -3666,7 +3676,14 @@ impl<'a> Selection<'a> {
             .as_ref()
             .is_some_and(|saturation| saturation.queued_on.is_some());
         prefer.iter().find_map(|entry| {
-            let only = select_policy::routes_matching(usable, entry);
+            let entry = RequestEntry::from(entry.as_str());
+            let only: HashSet<String> = self
+                .facts
+                .iter()
+                .filter(|fact| entry.covers(&fact.provider_id, &fact.model_id))
+                .map(fact_route_key)
+                .filter(|key| usable.contains(key))
+                .collect();
             if only.is_empty() {
                 return None;
             }

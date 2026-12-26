@@ -10,7 +10,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-use cortexkit_role_routing::errors::Refusal;
+use cortexkit_role_routing::{errors::Refusal, panel::ShortfallCode};
 use serde::Serialize;
 use serde_json::{json, Value};
 
@@ -496,7 +496,8 @@ impl<'a> Simulation<'a> {
                     })
                     .collect();
                 if let Some(shortfall) = panel.shortfall.filter(|_| seats.is_empty()) {
-                    reply.refused = Some(empty_panel_code(&json!(shortfall))?.into());
+                    let code = empty_panel_code(panel.out_of_quota, &shortfall.code);
+                    reply.refused = Some(code.to_owned().into());
                 }
                 reply.seats = Some(seats);
             }
@@ -804,34 +805,20 @@ pub(super) fn refused_code(refusal: &PreviewRefusal) -> Result<Option<String>, R
     ))
 }
 
+/// Whether a refusal only says that no account has quota left or a free place.
+pub(super) fn out_of_quota(refusal: &Refusal) -> bool {
+    matches!(
+        refused_code(&PreviewRefusal::from(refusal)),
+        Ok(Some(code)) if code == OUT_OF_QUOTA
+    )
+}
+
 /// Why a panel seats nobody. Missing quota comes first, because the seats come
 /// back with it.
-fn empty_panel_code(shortfall: &Value) -> Result<String, Refusal> {
-    for cause in shortfall["detail"]["causes"]
-        .as_array()
-        .into_iter()
-        .flatten()
-    {
-        let reason = cause["reason"].as_str().unwrap_or_default();
-        // A member that lost its seat to a refusal carries the refusal.
-        let detail = &cause["detail"]["detail"];
-        let refusal = PreviewRefusal {
-            code: reason.to_owned(),
-            reason: detail["reason"].as_str().map(str::to_owned),
-            temporary: detail["reset_at_ms"].is_u64(),
-        };
-        if matches!(
-            reason,
-            "quota_exhausted" | "cooldown_active" | "backoff_active" | "concurrency_full"
-        ) || refused_code(&refusal)?.as_deref() == Some(OUT_OF_QUOTA)
-        {
-            return Ok(OUT_OF_QUOTA.into());
-        }
+fn empty_panel_code(out_of_quota: bool, shortfall: &ShortfallCode) -> &str {
+    match shortfall {
+        _ if out_of_quota => OUT_OF_QUOTA,
+        ShortfallCode::FloorUnmeetable => NOTHING_GOOD_ENOUGH,
+        code => code.as_str(),
     }
-    Ok(match shortfall["code"].as_str() {
-        Some("floor_unmeetable") => NOTHING_GOOD_ENOUGH,
-        Some(code) => code,
-        None => NO_MODEL_ALLOWED,
-    }
-    .into())
 }
