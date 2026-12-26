@@ -158,9 +158,6 @@ impl LiveQuota {
         self.place_seat_readings(&mut envelope)?;
         let windows = crate::quota_consumer::decode_usage_result(&envelope["result"])
             .map_err(|e| e.to_string())?;
-        let updated = incremental
-            .then(|| windows.first().map(reading_key))
-            .flatten();
         let mut cache = self
             .cache
             .lock()
@@ -196,12 +193,21 @@ impl LiveQuota {
         if incremental {
             cache.restored_from_ms = None;
         }
-        let decoded = account_quota::decode_usage_envelope_value(&envelope)?;
+        let mut decoded = account_quota::decode_usage_envelope_value(&envelope)?;
         let binding = account_quota::bindings::stage_new_bindings(&mut accounts, &decoded);
+        let discarded = account_quota::choose_usage_readings(&accounts, &mut decoded);
+        let window_rows: Vec<_> = windows
+            .into_iter()
+            .zip(envelope["result"].as_array().unwrap())
+            .enumerate()
+            .filter_map(|(position, row)| (!discarded.contains(&position)).then_some(row))
+            .collect();
+        let updated = incremental
+            .then(|| window_rows.first().map(|(entry, _)| reading_key(entry)))
+            .flatten();
         let baseline = (!incremental).then(|| InventoryCoverage {
-            entries: windows
+            entries: window_rows
                 .iter()
-                .zip(envelope["result"].as_array().unwrap())
                 .map(|(entry, raw)| {
                     (
                         reading_key(entry),
@@ -224,7 +230,21 @@ impl LiveQuota {
         });
         let (rows, completeness) =
             account_quota::apply_decoded_usage_reply(&mut accounts, decoded, at_ms as i64);
+        let windows: Vec<_> = window_rows.into_iter().map(|(entry, _)| entry).collect();
         let log_rows = crate::quota_reading_rows(self.store.as_ref(), &windows, at_ms)?;
+        if let Some(coverage) = &baseline {
+            // Only a complete inventory can say a login left. Keep listed
+            // degraded rows eligible for last-good windows in the merge below.
+            let degraded = &mut cache.retained_degraded_since_ms;
+            cache.windows.retain(|entry| {
+                let keep = !coverage.complete.contains(&entry.provider)
+                    || coverage.entries.contains_key(&reading_key(entry));
+                if !keep {
+                    degraded.remove(&crate::quota_cache_key(entry));
+                }
+                keep
+            });
+        }
         crate::apply_quota_refresh(&mut cache, windows, at_ms);
         self.store
             .apply_quota_delta(&log_rows, &rows, &completeness)

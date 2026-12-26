@@ -105,7 +105,7 @@ pub(crate) fn stage_new_bindings(
     let listing = Arc::clone(state.binding_listing.as_ref()?);
     let previous = state.roster.as_ref()?;
     let mut learned: BTreeMap<&str, Option<&str>> = BTreeMap::new();
-    for (entry, _) in &envelope.entries {
+    for DecodedEntry { entry, .. } in &envelope.entries {
         let (Some(credential), Some(account), Some(vendor)) = (
             entry.credential_ref(),
             entry.account_id(),

@@ -321,13 +321,13 @@ pub(super) fn quota_alias_inputs(
     let present: BTreeSet<_> = envelope
         .entries
         .iter()
-        .filter(|(row, _)| row.provider == provider)
-        .filter_map(|(row, _)| row.reading_account_id())
+        .filter(|row| row.entry.provider == provider)
+        .filter_map(|row| row.entry.reading_account_id())
         .collect();
     envelope
         .entries
         .iter()
-        .filter_map(|(row, _)| {
+        .filter_map(|DecodedEntry { entry: row, .. }| {
             if row.provider != provider {
                 return None;
             }
