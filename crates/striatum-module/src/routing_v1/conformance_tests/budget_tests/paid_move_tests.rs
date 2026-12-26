@@ -764,6 +764,49 @@ async fn a_repeated_move_checks_a_changed_price_even_for_the_same_key() {
 }
 
 #[tokio::test]
+async fn a_pending_extension_can_resume_after_the_target_login_returns() {
+    let (subject, runner) = setup(true, false).await;
+    set_input_rate(&subject, 2.0);
+    let owner = tracker(&subject, [allow(), card(), allow()].map(Reply::Now).into()).await;
+    let (_, params) = start(&runner, Continue).await;
+    refused(&runner, Continue, &params).await;
+    let first = calls(&owner);
+    assert_eq!(first.len(), 2);
+    assert_eq!(first[1]["params"]["hold_id"], HOLD);
+    let listed = subject
+        .harness()
+        .credentials()
+        .lock()
+        .unwrap()
+        .listed_credentials()
+        .to_vec();
+    let target = first[1]["params"]["credential_id"].as_str().unwrap();
+    let original = &first[0]["params"]["credential_id"];
+    assert_ne!(original, target);
+    let mut left = listed.clone();
+    left.retain(|row| *original == json!(row.id));
+    assert_eq!(left.len(), 1);
+    list(&subject, "fixture-no-alternate", left);
+    for attempt in [2, 3] {
+        let retry = again(Continue, &params, attempt);
+        let (ty, answer) = runner.call("route.account_for", &retry).await;
+        assert_eq!(ty, FrameType::Response, "{answer}");
+        assert_eq!(answer["result"]["kind"], "hold", "{answer}");
+        assert_eq!(runner.call("route.account_for", &retry).await, (ty, answer));
+        assert_eq!(calls(&owner), first);
+    }
+    list(&subject, "fixture-restored-login", listed);
+    let restored = again(Continue, &params, 4);
+    let offer = granted(&runner, Continue, &restored).await;
+    assert_eq!(offer["credential_id"], target);
+    assert_eq!(offer["decision_id"], first[1]["params"]["decision_id"]);
+    assert_eq!(granted(&runner, Continue, &restored).await, offer);
+    let asked = calls(&owner);
+    assert_eq!(asked.len(), 3);
+    assert_eq!(asked[2], first[1]);
+}
+
+#[tokio::test]
 async fn a_known_extension_card_replays_exactly_but_cannot_approve_a_changed_price() {
     for form in FORMS {
         let (subject, runner) = setup(true, false).await;

@@ -1321,11 +1321,13 @@ impl Budget {
             .filter(|prior| prior.request.strict_placement.is_some());
         let candidate = Arc::new(Mutex::new(None));
         let pass = Pass {
-            // The allocator records a refusal under this id. That must not use
-            // up the id under which the card's question is admitted later.
+            // A continuation or strict card checks the live roster before
+            // asking again. A missing login can leave a refusal in the ledger,
+            // so that check must not consume the card's original decision id.
+            // Other pending admissions replay the proposal without a lookup.
             decision_id: previous
                 .as_ref()
-                .filter(|_| strict_card.is_none())
+                .filter(|_| !continuation && strict_card.is_none())
                 .map(|prior| &prior.proposal)
                 .or(allowed.as_ref().map(|allowed| &allowed.proposal))
                 .map_or_else(
