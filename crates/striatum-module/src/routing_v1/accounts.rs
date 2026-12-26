@@ -99,7 +99,7 @@ const OBSERVE_MEMBERS: &[&str] = &[
 struct AccountCaller<'a> {
     module: &'a str,
     principal: String,
-    session: Option<&'a super::ScopeAuthority>,
+    session: Option<&'a crate::route_binding::ScopeAuthority>,
 }
 
 impl AccountCaller<'_> {

@@ -139,7 +139,7 @@ async fn operator(harness: &Arc<Harness>) -> Route {
 }
 
 /// Connected Devices' recorded bind for a paired app, retargeted at routing.
-async fn paired_app(harness: &Arc<Harness>) -> (Route, u16, u32) {
+async fn paired_app(harness: &Arc<Harness>) -> Route {
     let vectors: Value = serde_json::from_str(include_str!(
         "../../fixtures/callosum-provider-route-binds-v1.1/cases.json"
     ))
@@ -157,11 +157,7 @@ async fn paired_app(harness: &Arc<Harness>) -> (Route, u16, u32) {
     bind["target"] = json!({"kind":"management_surface","module_id":crate::DEFAULT_MODULE_ID});
     let channel = bind["route_channel"].as_u64().unwrap().try_into().unwrap();
     let epoch = bind["epoch"].as_u64().unwrap().try_into().unwrap();
-    (
-        harness.bind_frame(bind, channel, epoch).await,
-        channel,
-        epoch,
-    )
+    harness.bind_frame(bind, channel, epoch).await
 }
 
 fn every_provider() -> Value {
@@ -322,11 +318,10 @@ async fn agent_and_module_routes_are_refused() {
 #[tokio::test]
 async fn a_paired_app_through_connected_devices_is_admitted() {
     let harness = fixture();
-    let (route, channel, epoch) = paired_app(&harness).await;
+    let route = paired_app(&harness).await;
     let (ty, reply) = route.call(OP, &json!({})).await;
     assert_eq!(ty, FrameType::Response, "{reply}");
     assert_eq!(reply["result"], every_provider());
-    crate::route_transport::clear_route_scope(channel, epoch);
 }
 
 #[test]
@@ -362,7 +357,7 @@ async fn recorded_samples_match_the_handler() {
     let scoped_direct = harness
         .bind(json!({"kind":"direct"}), Some("example-project"))
         .await;
-    let (app, channel, epoch) = paired_app(&harness).await;
+    let app = paired_app(&harness).await;
     let warming = Harness::new("account-choices-warming");
     warming.set_credentials(BrocaCredentials::default());
     let warming_route = warming.bind(json!({"kind":"direct"}), None).await;
@@ -448,7 +443,6 @@ async fn recorded_samples_match_the_handler() {
             sums
         );
     }
-    crate::route_transport::clear_route_scope(channel, epoch);
 }
 
 /// The workspace seats of `listing()` with the vault's persons, if known.

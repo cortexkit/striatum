@@ -43,9 +43,10 @@ use tokio::sync::mpsc;
 use crate::account_quota::{self, AccountQuotaState};
 use crate::broca_credentials::BrocaCredentials;
 use crate::fusiform_catalog::CatalogReachHealth;
+use crate::route_binding::BoundRoutes;
 use crate::{
-    account_selection, QuotaCache, RouteEpochs, SharedBrocaCredentials, SharedQuotaCache,
-    SharedStore, DEFAULT_MODULE_ID,
+    account_selection, QuotaCache, SharedBrocaCredentials, SharedQuotaCache, SharedStore,
+    DEFAULT_MODULE_ID,
 };
 
 static NEXT_HARNESS: AtomicU64 = AtomicU64::new(0);
@@ -88,7 +89,7 @@ pub(super) struct Harness {
     config_path: Mutex<PathBuf>,
     config: Mutex<Value>,
     config_generation: AtomicU64,
-    route_epochs: tokio::sync::Mutex<RouteEpochs>,
+    routes: BoundRoutes,
     next_channel: AtomicU16,
     selection_profiles: Arc<Mutex<striatum_core::model_router::RouteTaskProfiles>>,
     subscription_pools: Mutex<Option<Box<dyn Send + Sync>>>,
@@ -190,7 +191,7 @@ impl Harness {
             config_path: Mutex::new(dir.join("routing-0.jsonc")),
             config: Mutex::new(with_recorded_defaults(crate::test_config::standard())),
             config_generation: AtomicU64::new(0),
-            route_epochs: tokio::sync::Mutex::new(RouteEpochs::new()),
+            routes: BoundRoutes::default(),
             next_channel: AtomicU16::new(100),
             selection_profiles: Default::default(),
             subscription_pools: Default::default(),
@@ -501,13 +502,12 @@ impl Harness {
         let (writer, replies) = mpsc::channel(4);
         let config_path = self.config_path.lock().unwrap().clone();
         let broca_credentials = Arc::clone(&self.broca_credentials.lock().unwrap());
-        let mut route_epochs = self.route_epochs.lock().await;
         let serving = crate::handle_frame(
             frame,
             &writer,
             &self.quota_cache,
             &self.store,
-            &mut route_epochs,
+            &self.routes,
             &Arc::new(Mutex::new(None)),
             &config_path,
             &config_path,
@@ -526,9 +526,29 @@ impl Harness {
             .enforcement_enabled
     }
 
-    /// Run a pre-rebind request frame through the production handler after a
-    /// rebind, bypassing only the transport's stale-frame drop.
+    /// The routes bound on this harness's connection.
+    pub(super) fn routes(&self) -> &BoundRoutes {
+        &self.routes
+    }
+
+    /// The caller that the frame loop would capture for `frame` now.
+    pub(super) fn caller_of(&self, frame: &Frame) -> super::Caller {
+        super::Caller::for_route(&self.routes, frame.header.channel, frame.header.epoch).unwrap()
+    }
+
+    /// Run a request frame through the v1 handler on this thread.
     pub(super) async fn finish_dispatched(&self, frame: Frame) -> (FrameType, Value) {
+        let caller = self.caller_of(&frame);
+        self.finish_dispatched_as(frame, caller).await
+    }
+
+    /// The same for a caller that was captured earlier, such as before its
+    /// channel was bound again.
+    pub(super) async fn finish_dispatched_as(
+        &self,
+        frame: Frame,
+        caller: super::Caller,
+    ) -> (FrameType, Value) {
         let (writer, mut replies) = mpsc::channel(4);
         let config_path = self.config_path.lock().unwrap().clone();
         let credentials = Arc::clone(&self.broca_credentials.lock().unwrap());
@@ -536,6 +556,7 @@ impl Harness {
         super::serve(
             frame,
             epoch,
+            caller,
             &writer,
             &super::Deps {
                 quota_cache: &self.quota_cache,
@@ -574,7 +595,7 @@ impl Route {
         let credentials = Arc::clone(&self.harness.broca_credentials.lock().unwrap());
         super::what_if::what_if_with_profile_lookup(
             params,
-            &super::Caller::for_route(self.channel, self.epoch),
+            &self.caller_for_test(),
             &super::Deps {
                 quota_cache: &self.harness.quota_cache,
                 store: &self.harness.store,
@@ -588,7 +609,7 @@ impl Route {
     }
 
     pub(super) fn caller_for_test(&self) -> super::Caller {
-        super::Caller::for_route(self.channel, self.epoch)
+        super::Caller::for_route(&self.harness.routes, self.channel, self.epoch).unwrap()
     }
 
     /// Preview a task under the live settings, capturing accounts and inputs as
@@ -628,7 +649,7 @@ impl Route {
                 out_of_quota: &out_of_quota.iter().map(|id| (*id).to_owned()).collect(),
                 cost_at,
             },
-            &super::Caller::for_route(self.channel, self.epoch),
+            &self.caller_for_test(),
             &deps,
             &super::select::live_profile_lookup,
         )
@@ -647,7 +668,7 @@ impl Route {
         let credentials = Arc::clone(&self.harness.broca_credentials.lock().unwrap());
         super::select::select_with_profile_lookup(
             params,
-            &super::Caller::for_route(self.channel, self.epoch),
+            &self.caller_for_test(),
             &super::Deps {
                 quota_cache: &self.harness.quota_cache,
                 store: &self.harness.store,
@@ -670,7 +691,7 @@ impl Route {
         let credentials = Arc::clone(&self.harness.broca_credentials.lock().unwrap());
         super::accounts::account_for(
             params,
-            &super::Caller::for_route(self.channel, self.epoch),
+            &self.caller_for_test(),
             &super::Deps {
                 quota_cache: &self.harness.quota_cache,
                 store: &self.harness.store,
@@ -692,7 +713,7 @@ impl Route {
         let credentials = Arc::clone(&self.harness.broca_credentials.lock().unwrap());
         super::accounts::account_for_with_budget(
             params,
-            &super::Caller::for_route(self.channel, self.epoch),
+            &self.caller_for_test(),
             &super::Deps {
                 quota_cache: &self.harness.quota_cache,
                 store: &self.harness.store,
@@ -2785,7 +2806,7 @@ async fn migration_065_restarts_replays_and_binds_preupgrade_admissions() {
     );
     drop(std::mem::replace(&mut state.store, placeholder));
     state.store = Arc::new(SqliteRouteStateStore::open(&descriptor).unwrap());
-    state.route_epochs = tokio::sync::Mutex::new(RouteEpochs::new());
+    state.routes = BoundRoutes::default();
     *crate::ACCOUNT_QUOTA.get().unwrap().lock().unwrap() = AccountQuotaState::default();
     let harness = Arc::new(state);
     install_catalog(&harness, &fixture::catalog());
@@ -3019,7 +3040,7 @@ pub(super) fn upgrade_harness(harness: Arc<Harness>) -> Arc<Harness> {
     );
     drop(std::mem::replace(&mut state.store, placeholder));
     state.store = Arc::new(striatum_store::SqliteRouteStateStore::open(&descriptor).unwrap());
-    state.route_epochs = tokio::sync::Mutex::new(RouteEpochs::new());
+    state.routes = BoundRoutes::default();
     Arc::new(state)
 }
 
@@ -3150,7 +3171,7 @@ async fn split_restart_replays_a_completed_admission_before_and_after_moving_his
     .unwrap();
     drop(std::mem::replace(&mut harness.store, Arc::new(placeholder)));
     harness.store = Arc::new(SqliteRouteStateStore::open(&descriptor).unwrap());
-    harness.route_epochs = tokio::sync::Mutex::new(RouteEpochs::new());
+    harness.routes = BoundRoutes::default();
     let harness = Arc::new(harness);
     let runner = harness.bind(reserved(fixture::RUNNER_ONE), None).await;
     let replay = runner.call("route.account_for", &request).await;

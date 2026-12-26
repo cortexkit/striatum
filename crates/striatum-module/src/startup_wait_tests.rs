@@ -244,9 +244,10 @@ async fn the_service_is_answered_during_the_load_and_requests_wait_for_its_end()
 
     let ready = service.ended().await.unwrap();
     assert_eq!(corrs(&ready), [200, 203, 204]);
-    let mut bound: Vec<_> = ready.epochs.into_iter().collect();
-    bound.sort_unstable();
-    assert_eq!(bound, [(CHANNEL, 1), (CHANNEL + 2, 2), (CHANNEL + 3, 1)]);
+    assert_eq!(
+        ready.routes.bound(),
+        [(CHANNEL, 1), (CHANNEL + 2, 2), (CHANNEL + 3, 1)]
+    );
     // Nothing but the answers read above was sent, so no request was refused.
     assert!(service.replies.try_recv().is_err());
 }

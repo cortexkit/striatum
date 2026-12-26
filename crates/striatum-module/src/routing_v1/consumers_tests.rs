@@ -2159,11 +2159,13 @@ async fn ownerless_config_consumer_is_selectable_by_unrelated_callers() {
 
     let channel = harness.reserve_channel();
     let old_route = scoped(&harness, "unrelated-owner", false, channel, 1).await;
-    let captured = Caller::for_route(channel, 1);
+    let captured = old_route.caller_for_test();
     let dispatched = old_route.request_frame("route.select", &select(consumer));
     scoped(&harness, "unrelated-owner", false, channel, 2).await;
     refused(
-        harness.finish_dispatched(dispatched).await,
+        harness
+            .finish_dispatched_as(dispatched, captured.clone())
+            .await,
         "consumer_not_owned",
         consumer,
     );
@@ -2338,7 +2340,8 @@ async fn delegated_select_requires_current_owner_authorized_scope_not_project_eq
     let harness = harness();
     let channel = harness.reserve_channel();
     let route = scoped(&harness, "prefrontal", true, channel, 1).await;
-    let authority = Caller::for_route(channel, 1).scope_authority.unwrap();
+    let stale = route.caller_for_test();
+    let authority = stale.scope_authority.clone().unwrap();
     assert_eq!(authority.owner, "reserved:prefrontal");
     assert_eq!(authority.reference, "codemode-run");
     assert_eq!(serde_json::to_value(authority.kind).unwrap(), "ephemeral");
@@ -2367,8 +2370,7 @@ async fn delegated_select_requires_current_owner_authorized_scope_not_project_eq
     // a stale epoch if a request was already dispatched when the channel rebound.
     let config = harness.operator_config();
     let registry = consumers::effective(&config);
-    let stale = Caller::for_route(channel, 1);
-    assert!(stale.scope_authority.is_none());
+    assert!(Caller::for_route(harness.routes(), channel, 1).is_none());
     assert_eq!(
         registry
             .admit("codemode", &stale)
@@ -2377,10 +2379,13 @@ async fn delegated_select_requires_current_owner_authorized_scope_not_project_eq
             .as_str(),
         "consumer_not_owned"
     );
-    crate::clear_route_scope(channel, 1);
-    assert!(Caller::for_route(channel, 3).scope_authority.is_some());
-    crate::clear_route_scope(channel, 3);
-    assert!(Caller::for_route(channel, 3).scope_authority.is_none());
+    harness.routes().release(channel, 1);
+    assert!(Caller::for_route(harness.routes(), channel, 3)
+        .unwrap()
+        .scope_authority
+        .is_some());
+    harness.routes().release(channel, 3);
+    assert!(Caller::for_route(harness.routes(), channel, 3).is_none());
 }
 
 #[tokio::test]
@@ -2407,7 +2412,7 @@ async fn a_dispatched_select_loses_authority_when_the_route_rebinds_before_admis
     let harness = harness();
     let channel = harness.reserve_channel();
     let old_route = scoped(&harness, "prefrontal", true, channel, 1).await;
-    let captured_caller = Caller::for_route(channel, 1);
+    let captured_caller = old_route.caller_for_test();
     let dispatched = old_route.request_frame("route.select", &select("codemode"));
     let current_route = scoped(&harness, "prefrontal", true, channel, 2).await;
     assert_eq!(
@@ -2419,7 +2424,9 @@ async fn a_dispatched_select_loses_authority_when_the_route_rebinds_before_admis
         "consumer_not_owned"
     );
     refused(
-        harness.finish_dispatched(dispatched).await,
+        harness
+            .finish_dispatched_as(dispatched, captured_caller)
+            .await,
         "consumer_not_owned",
         "codemode",
     );
@@ -2443,14 +2450,7 @@ fn body_claims_and_unattested_principals_never_grant_configured_ownership() {
         "reserved:",
         "reserved:unrelated",
     ] {
-        let caller = Caller {
-            binding: None,
-            principal: principal.into(),
-            operator_app: None,
-            scope: None,
-            scope_authority: None,
-            event_module: None,
-        };
+        let caller = Caller::unverified(principal);
         assert_eq!(
             registry
                 .admit("magic-context.dream.curate", &caller)

@@ -62,17 +62,6 @@ async fn request(
 ) -> Frame {
     static CHANNEL: std::sync::atomic::AtomicU16 = std::sync::atomic::AtomicU16::new(43000);
     let channel = CHANNEL.fetch_add(1, Ordering::Relaxed);
-    route_principals()
-        .lock()
-        .unwrap()
-        .insert(channel, crate::route_transport::test_principal(7, principal.into()));
-    let attested = match principal.strip_prefix("reserved:") {
-        Some(module) => Some(subc_protocol::Principal::Reserved {
-            module_id: module.into(),
-        }),
-        None => (principal == "direct").then_some(subc_protocol::Principal::Direct),
-    };
-    crate::head_choices::remember_bind(channel, 7, attested.as_ref(), false, "shell", "session");
     let frame = Frame::build(
         FrameType::Request,
         Flags::new(false, Priority::Interactive, false),
@@ -94,7 +83,7 @@ async fn request(
         &tx,
         &Arc::new(Mutex::new(QuotaCache::default())),
         store,
-        &mut RouteEpochs::from([(channel, 7)]),
+        &BoundRoutes::for_test(channel, 7, principal),
         &Arc::new(Mutex::new(None)),
         Path::new("/nonexistent/catalog-targets-routing.jsonc"),
         Path::new("/nonexistent/catalog-targets-operator.jsonc"),
@@ -104,7 +93,6 @@ async fn request(
     .await
     .unwrap());
     let response = rx.recv().await.unwrap();
-    route_principals().lock().unwrap().remove(&channel);
     assert_eq!(response.header.channel, channel);
     assert_eq!(response.header.epoch, 7);
     assert_eq!(response.header.corr, 42);

@@ -1214,15 +1214,13 @@ async fn recorded_callosum_phone_and_app_routes_can_read_head_choices() {
         let epoch = bind["epoch"].as_u64().unwrap().try_into().unwrap();
         let route = harness.bind_frame(bind, channel, epoch).await;
         assert_eq!(
-            crate::head_choices::recorded_operator_for_test(channel, epoch),
-            Some(operator),
+            route.caller_for_test().is_person(),
+            operator,
             "{name} operator status"
         );
         let (ty, reply) = route.call("route.head_choices", &params).await;
         assert_eq!(ty, FrameType::Response, "{name}: {reply}");
         check_contract(RUNNER, &reply["result"]);
-        // The recordings reuse a channel and epoch across separate connections.
-        crate::route_transport::clear_route_scope(channel, epoch);
     }
 }
 
@@ -1257,37 +1255,6 @@ async fn every_caller_can_read_choices_regardless_of_operator_claims() {
         assert_eq!(frame.header.ty, FrameType::Response, "{host}: {reply}");
         check_contract(RUNNER, &reply["result"]);
     }
-}
-
-#[tokio::test]
-async fn public_choices_do_not_depend_on_operator_bind_bookkeeping() {
-    let (harness, _) = fixture();
-    let route = bind_operator(
-        &harness,
-        json!({"kind":"direct"}),
-        "ck-desktop",
-        "install",
-        false,
-    )
-    .await;
-    let frame = route.request_frame("route.head_choices", &json!({"runner_module":RUNNER}));
-    let channel = frame.header.channel;
-    let epoch = frame.header.epoch;
-    crate::head_choices::remember_bind(
-        channel,
-        epoch + 1,
-        Some(&subc_protocol::Principal::Direct),
-        false,
-        "ck-desktop",
-        "install",
-    );
-    crate::head_choices::forget_bind(channel, epoch);
-    let (ty, reply) = route
-        .call("route.head_choices", &json!({"runner_module":RUNNER}))
-        .await;
-    assert_eq!(ty, FrameType::Response);
-    check_contract(RUNNER, &reply["result"]);
-    crate::head_choices::forget_bind(channel, epoch + 1);
 }
 
 #[tokio::test]

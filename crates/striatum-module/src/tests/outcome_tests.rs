@@ -628,17 +628,6 @@ async fn clear_fences_as(
     principal: &str,
     credential: &str,
 ) -> Frame {
-    route_principals().lock().unwrap().insert(
-        channel,
-        crate::route_transport::test_principal(1, principal.to_string()),
-    );
-    let attested = match principal.strip_prefix("reserved:") {
-        Some(module) => Some(subc_protocol::Principal::Reserved {
-            module_id: module.into(),
-        }),
-        None => (principal == "direct").then_some(subc_protocol::Principal::Direct),
-    };
-    crate::head_choices::remember_bind(channel, 1, attested.as_ref(), false, "shell", "session");
     let frame = Frame::build(
         FrameType::Request,
         Flags::new(false, Priority::Interactive, false),
@@ -658,7 +647,7 @@ async fn clear_fences_as(
         &tx,
         &Arc::new(Mutex::new(QuotaCache::default())),
         store,
-        &mut RouteEpochs::from([(channel, 1)]),
+        &BoundRoutes::for_test(channel, 1, principal),
         &Arc::new(Mutex::new(None)),
         &no_settings,
         &no_settings,

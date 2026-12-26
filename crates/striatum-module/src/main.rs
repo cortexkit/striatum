@@ -69,6 +69,7 @@ mod registration_session;
 mod repeated_failures;
 mod retention;
 mod route_access;
+mod route_binding;
 mod route_facts;
 mod route_operator;
 mod route_outcomes;
@@ -138,6 +139,7 @@ use broca_credentials::{BrocaCredentials, SharedBrocaCredentials};
 use cortexkit_store_types::StorageDescriptor;
 use fusiform_catalog::{CatalogReachHealth, SharedCatalogHealth};
 use quota_cache::*;
+use route_binding::{BoundRoute, BoundRoutes, DecisionScope};
 use route_operator::*;
 use route_outcomes::*;
 use route_transport::*;
@@ -499,7 +501,7 @@ where
     let startup_wait::Ready {
         next,
         mut held,
-        epochs: mut route_epochs,
+        routes,
     } = wait.finish();
     let mut pending_frame = Some(next);
     let mut read_half = None;
@@ -554,7 +556,7 @@ where
             &writer,
             &quota_cache,
             store,
-            &mut route_epochs,
+            &routes,
             &min_band,
             &override_path,
             &operator_config_path,
@@ -567,7 +569,7 @@ where
             Ok(false) => break Ok(()),
             Err(error) => break Err(error),
         }
-        if !profiles_started && !route_epochs.is_empty() {
+        if !profiles_started && !routes.is_empty() {
             // Start only after the first bind ACK is queued, never during store open.
             loops.spawn(
                 "task profile refresh",

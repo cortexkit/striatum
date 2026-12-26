@@ -529,7 +529,7 @@ pub(super) async fn handle_select_request(
     operator_config_path: &Path,
     broca_credentials: &SharedBrocaCredentials,
 ) -> Result<(), ModuleError> {
-    let caller = routing_v1::Caller::for_route(frame.header.channel, route_epoch);
+    let caller = routing_v1::Caller::unverified("unattested");
     let request = routing_v1::parse_route_body(&frame.body).unwrap_or_default();
     let decision = account_selection::RequestDecision::of_request(
         request["method"].as_str().unwrap_or_default(),

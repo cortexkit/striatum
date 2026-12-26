@@ -694,7 +694,7 @@ async fn continuation_offer_replays_after_store_reopen() {
     );
     drop(std::mem::replace(&mut state.store, placeholder));
     state.store = Arc::new(striatum_store::SqliteRouteStateStore::open(&descriptor).unwrap());
-    state.route_epochs = tokio::sync::Mutex::new(RouteEpochs::new());
+    state.routes = BoundRoutes::default();
     let harness = Arc::new(state);
     let previous = harness
         .store()

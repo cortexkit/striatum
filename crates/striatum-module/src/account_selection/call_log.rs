@@ -21,7 +21,7 @@ pub(crate) struct AccountCall {
     surface: &'static str,
     consumer: Option<String>,
     runner_module: Option<String>,
-    pub(super) attributed_agent: Option<crate::route_transport::AttributedAgent>,
+    pub(super) attributed_agent: Option<crate::route_binding::AttributedAgent>,
     pub(crate) head_call: bool,
     would_refuse: Arc<Mutex<Option<Value>>>,
 }

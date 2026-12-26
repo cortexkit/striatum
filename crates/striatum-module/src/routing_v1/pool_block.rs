@@ -19,7 +19,8 @@ fn authorize(caller: &Caller) -> Result<(), Refusal> {
     if caller.principal == "reserved:prefrontal"
         && caller.scope.is_none()
         && caller.scope_authority.is_none()
-        && caller.current_binding_matches(true)
+        && caller.own
+        && caller.binding_is_current()
     {
         Ok(())
     } else {

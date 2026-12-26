@@ -1380,7 +1380,7 @@ async fn clean_eof_and_goodbye_flush_the_last_published_cache() {
                 &writer,
                 &live.cache,
                 &live.store,
-                &mut crate::RouteEpochs::new(),
+                &Default::default(),
                 &Arc::new(Mutex::new(None)),
                 std::path::Path::new("unused-routing"),
                 std::path::Path::new("unused-operator"),

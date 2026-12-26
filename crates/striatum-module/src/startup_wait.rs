@@ -24,10 +24,8 @@ use crate::{
     managed_settings::{is_settings_frame, problem, Problem, Session, RETRY_AFTER_S, WAITING},
     registration_session::ClaimSession,
     repeated_failures::RepeatedFailures,
-    route_transport::{
-        clear_route_epoch, handle_control_request_with_readiness, send_pong, send_route_error_body,
-        RouteEpochs,
-    },
+    route_binding::BoundRoutes,
+    route_transport::{handle_control_request_with_readiness, send_pong, send_route_error_body},
     storage_answers, BrocaCredentials, ErrorBody, Frame, FrameType, ModuleError,
     SharedBrocaCredentials, SharedCatalogHealth, SharedQuotaCache,
 };
@@ -115,7 +113,7 @@ pub(super) struct StartupWait<'c, 'r, R> {
     credentials: SharedBrocaCredentials,
     waiting_for: WaitingFor,
     storage_fault: Option<StorageFault>,
-    epochs: RouteEpochs,
+    routes: BoundRoutes,
     held: VecDeque<HeldRequest>,
     /// Settings frames that came before the settings session, which starts only
     /// after the load because checking settings needs the stored catalog.
@@ -127,7 +125,7 @@ pub(super) struct StartupWait<'c, 'r, R> {
 pub(super) struct Ready<'r, R> {
     pub(super) next: NextFrame<'r, R>,
     pub(super) held: VecDeque<Frame>,
-    pub(super) epochs: RouteEpochs,
+    pub(super) routes: BoundRoutes,
 }
 
 enum Event<T> {
@@ -160,7 +158,7 @@ impl<'c, 'r, R: AsyncRead + Unpin + Send + 'r> StartupWait<'c, 'r, R> {
             credentials: Arc::new(Mutex::new(BrocaCredentials::default())),
             waiting_for: WaitingFor::State(None),
             storage_fault: None,
-            epochs: RouteEpochs::new(),
+            routes: BoundRoutes::default(),
             held: VecDeque::new(),
             early_settings: Vec::new(),
         }
@@ -267,7 +265,7 @@ impl<'c, 'r, R: AsyncRead + Unpin + Send + 'r> StartupWait<'c, 'r, R> {
         Ready {
             next: self.next,
             held: self.held.into_iter().map(|(_, frame)| frame).collect(),
-            epochs: self.epochs,
+            routes: self.routes,
         }
     }
 
@@ -328,7 +326,7 @@ impl<'c, 'r, R: AsyncRead + Unpin + Send + 'r> StartupWait<'c, 'r, R> {
         match header.ty {
             FrameType::Goodbye if header.channel == 0 => return Ok(false),
             FrameType::Goodbye => {
-                clear_route_epoch(&mut self.epochs, header.channel, header.epoch);
+                self.routes.release(header.channel, header.epoch);
                 self.drop_unbound_requests();
             }
             FrameType::Ping if header.channel == 0 => send_pong(self.writer, &frame).await?,
@@ -336,7 +334,7 @@ impl<'c, 'r, R: AsyncRead + Unpin + Send + 'r> StartupWait<'c, 'r, R> {
                 handle_control_request_with_readiness(
                     frame,
                     self.writer,
-                    &mut self.epochs,
+                    &self.routes,
                     self.catalog_health,
                     &self.credentials,
                     self.quota_cache,
@@ -346,7 +344,7 @@ impl<'c, 'r, R: AsyncRead + Unpin + Send + 'r> StartupWait<'c, 'r, R> {
                 .await?;
                 self.drop_unbound_requests();
             }
-            FrameType::Request if self.epochs.get(&header.channel) == Some(&header.epoch) => {
+            FrameType::Request if self.routes.is_bound(header.channel, header.epoch) => {
                 if self.held.len() == STARTUP_HOLD_LIMIT {
                     refuse_unready_request(self.writer, frame, &self.waiting_for).await?;
                 } else {
@@ -360,9 +358,9 @@ impl<'c, 'r, R: AsyncRead + Unpin + Send + 'r> StartupWait<'c, 'r, R> {
     }
 
     fn drop_unbound_requests(&mut self) {
-        let epochs = &self.epochs;
+        let routes = &self.routes;
         self.held
-            .retain(|(_, frame)| epochs.get(&frame.header.channel) == Some(&frame.header.epoch));
+            .retain(|(_, frame)| routes.is_bound(frame.header.channel, frame.header.epoch));
     }
 }
 

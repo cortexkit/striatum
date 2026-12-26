@@ -189,7 +189,7 @@ fn opt_in_fixture_providers(path: &Path, facts: &[ModelFact]) {
 
 pub(super) async fn run_route_wire_request_with_paths(
     store: &SharedStore,
-    mut request: serde_json::Value,
+    request: serde_json::Value,
     operator_config_path: &Path,
     broca_credentials: &SharedBrocaCredentials,
 ) -> Frame {
@@ -205,16 +205,6 @@ pub(super) async fn run_route_wire_request_with_paths(
     } else {
         &fixture_config
     };
-    // Legacy wire fixtures exercise executor availability from an explicit
-    // list or Broca substrate. Launch-mapping tests use their own fixture.
-    if request["method"] == ROUTE_SELECT_OP {
-        authorize_legacy_policy_fixture(&request["params"], operator_config_path);
-        request["params"]
-            .as_object_mut()
-            .unwrap()
-            .entry("executor")
-            .or_insert(json!("broca"));
-    }
     let frame = Frame::build(
         FrameType::Request,
         Flags::new(false, Priority::Interactive, false),
@@ -240,27 +230,6 @@ pub(super) async fn run_route_wire_request_with_paths(
     .await
     .unwrap();
     rx.recv().await.unwrap()
-}
-
-/// Policy fixtures own their legacy target labels. Admission itself is
-/// exercised by the route-bound routing/v1 harness, not these policy helpers.
-pub(super) fn authorize_legacy_policy_fixture(params: &serde_json::Value, config_path: &Path) {
-    if let Some(target) = params["targetAgent"].as_str() {
-        let operator = config_overrides::live_config(config_path);
-        let owner = operator
-            .consumer_owners()
-            .get(target)
-            .cloned()
-            .unwrap_or_else(|| "prefrontal".into());
-        routing_v1::consumers::replace_catalog(&json!([{
-            "module_id": owner, "nonce_verified": true,
-            "role_declarations": {"routing/v1": {"consumers": [{"name": target}]}}
-        }]));
-        route_principals().lock().unwrap().insert(
-            7,
-            crate::route_transport::test_principal(1, format!("reserved:{owner}")),
-        );
-    }
 }
 
 /// UTC RFC 3339 for a Unix-millisecond instant (civil-from-days), so quota
@@ -302,7 +271,7 @@ pub(super) async fn health_report_for_with_credentials(
     handle_control_request(
         frame,
         &writer,
-        &mut RouteEpochs::new(),
+        &BoundRoutes::default(),
         &Arc::new(Mutex::new(CatalogReachHealth::new(600_000))),
         broca_credentials,
         &Arc::new(Mutex::new(cache)),
