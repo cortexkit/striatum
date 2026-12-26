@@ -5,6 +5,18 @@ use striatum_core::RouteStateStore;
 pub(crate) struct ModelConfigPresence {
     pub dormant_keys: Vec<String>,
     pub manual_upsert_keys: HashSet<String>,
+    pub missing_choices: Vec<MissingChoice>,
+}
+
+/// A task's setting that names a model which can't be used any more.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct MissingChoice {
+    /// The setting, such as `consumers.mason.pin`.
+    pub setting: String,
+    pub consumer: String,
+    pub model: String,
+    /// The task has no other model, so all its requests are refused.
+    pub stops: bool,
 }
 
 #[derive(Default)]
@@ -52,6 +64,7 @@ impl LiveConfig {
                 ))
             })
             .collect::<Vec<_>>();
+        let mut catalog = None;
         if let Some(credentials) = credentials {
             let credentials = credentials
                 .lock()
@@ -65,7 +78,29 @@ impl LiveConfig {
             });
             striatum_core::score_alias::append_alias_rows(&mut served, &served_targets);
             striatum_core::score_alias::append_alias_rows(&mut manual, &manual_targets);
+            catalog.clone_from(&credentials.catalog_snapshot);
         }
+        // Until the catalog has arrived, every model would look missing.
+        let missing_choices = catalog.map_or_else(Vec::new, |catalog| {
+            let engines = crate::routing_v1::consumers::engine_declarations();
+            let known: HashSet<_> = served
+                .iter()
+                .chain(&manual)
+                .filter(|fact| !fact.decommissioned)
+                .map(|fact| striatum_core::make_capacity_key(&fact.provider_id, &fact.model_id))
+                .chain(
+                    engines
+                        .values()
+                        .flat_map(|slot| &slot.engines)
+                        .map(|engine| format!("{}/{}", engine.provider, engine.model)),
+                )
+                .collect();
+            self.missing_choices(&|model| {
+                !catalog.is_decommissioned(model)
+                    && (known.contains(model)
+                        || catalog.model(model).is_some_and(|row| row.present))
+            })
+        });
         let dormant_keys = self.dormant_model_keys(&served);
         let manual_upsert_keys = matching_model_keys(dormant_keys.iter(), &manual)
             .into_iter()
@@ -74,7 +109,49 @@ impl LiveConfig {
         Ok(ModelConfigPresence {
             dormant_keys,
             manual_upsert_keys,
+            missing_choices,
         })
+    }
+
+    /// The models that tasks' settings name although `usable` doesn't know them.
+    /// A fixed model is never replaced, and an order without a usable entry
+    /// doesn't fall back to automatic choice, so those tasks stand still.
+    fn missing_choices(&self, usable: &dyn Fn(&str) -> bool) -> Vec<MissingChoice> {
+        // Both a model's own name and its variant can follow a colon.
+        let missing = |entry: &str| {
+            !usable(entry)
+                && !entry
+                    .rsplit_once(':')
+                    .is_some_and(|(model, _)| usable(model))
+        };
+        let mut choices = Vec::new();
+        for (consumer, policy) in &self.config.consumers {
+            let mut add = |setting: &str, model: &str, stops: bool| {
+                choices.push(MissingChoice {
+                    setting: format!("consumers.{consumer}.{setting}"),
+                    consumer: consumer.clone(),
+                    model: model.to_owned(),
+                    stops,
+                });
+            };
+            if let Some(pin) = policy.pin.as_ref().filter(|pin| missing(&pin.model)) {
+                add("pin", &pin.model, true);
+            }
+            for (project, choice) in &policy.projects {
+                if missing(&choice.pin) {
+                    add(&format!("projects.{project}.pin"), &choice.pin, true);
+                }
+            }
+            if policy.operator_ladder() {
+                let entries = policy.ladder.as_deref().unwrap_or_default();
+                let gone: Vec<_> = entries.iter().filter(|entry| missing(entry)).collect();
+                for entry in &gone {
+                    add("ladder", entry, gone.len() == entries.len());
+                }
+            }
+        }
+        choices.sort_by(|a, b| (&a.setting, &a.model).cmp(&(&b.setting, &b.model)));
+        choices
     }
 
     pub(crate) fn dormant_model_keys(&self, facts: &[ModelFact]) -> Vec<String> {
@@ -177,6 +254,37 @@ mod tests {
             1500.0
         );
         assert!(!facts.iter().any(|fact| fact.model_id == "missing"));
+    }
+
+    #[test]
+    fn a_task_that_names_a_missing_model_is_reported_with_what_it_means() {
+        let config = LiveConfig::new(
+            parse_config(
+                r#"{"consumers":{
+                    "fixed":{"pin":{"model":"p/gone","variant":"high"}},
+                    "kept":{"pin":{"model":"p/here:70b"}, "projects":{"example":{"pin":"p/gone:low"}}},
+                    "order":{"mode":"ladder","ladder":["p/gone:high","p/here:high"]},
+                    "empty-order":{"mode":"ladder","ladder":["p/gone"]},
+                    "unused-order":{"mode":"demand","ladder":["p/gone"]}
+                }}"#,
+            )
+            .unwrap(),
+            None,
+        );
+        let missing = config.missing_choices(&|model| ["p/here", "p/here:70b"].contains(&model));
+        let missing: Vec<_> = missing
+            .iter()
+            .map(|choice| (choice.setting.as_str(), choice.model.as_str(), choice.stops))
+            .collect();
+        assert_eq!(
+            missing,
+            [
+                ("consumers.empty-order.ladder", "p/gone", true),
+                ("consumers.fixed.pin", "p/gone", true),
+                ("consumers.kept.projects.example.pin", "p/gone:low", true),
+                ("consumers.order.ladder", "p/gone:high", false),
+            ]
+        );
     }
 
     #[test]

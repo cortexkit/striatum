@@ -354,14 +354,12 @@ fn manifest_publishes_the_display_name_and_project_name() {
 
 /// The vault skips an entry that it can't read, without telling anybody.
 #[test]
-fn manifest_declares_to_the_vault_what_setup_grants() {
+fn manifest_declares_to_the_vault_only_what_every_chat_needs() {
     let manifest = serde_json::to_value(manifest(DEFAULT_MODULE_ID)).unwrap();
     assert_eq!(
         manifest["provider_declarations"]["claustrum"],
         serde_json::json!({"v": 1, "grants": [
             {"category": "llm-provider", "operation": "list"},
-            {"category": "llm-gateway", "operation": "list"},
-            {"category": "media-provider", "operation": "list"},
         ]})
     );
 }

@@ -1029,16 +1029,18 @@ fn phone_declaration() -> serde_json::Map<String, serde_json::Value> {
     entry
 }
 
-/// What the vault lets routing do on every computer: list the keys and logins
-/// that a model, a voice or an image can run on, never read one. Setup grants the
-/// same, but a person who removes such a grant leaves every chat without a model,
-/// and nothing would bring it back.
+/// What the vault lets routing do on every computer: list the logins and keys for
+/// language models, never read one. Without it no chat has a model, whoever
+/// removed the permission that Setup gave.
+///
+/// The other groups that Setup allows, company gateways and media, aren't
+/// declared. A person can take those away to keep routing off the keys, and a
+/// declared permission would come back at every start.
 fn vault_declaration() -> serde_json::Map<String, serde_json::Value> {
-    let grants =
-        broca_credentials::KEY_GROUPS.map(|group| json!({"category": group, "operation": "list"}));
+    let grant = json!({"category": broca_credentials::MODEL_KEYS, "operation": "list"});
     let mut entry = serde_json::Map::new();
     entry.insert("v".to_owned(), json!(1));
-    entry.insert("grants".to_owned(), json!(grants));
+    entry.insert("grants".to_owned(), json!([grant]));
     entry
 }
 

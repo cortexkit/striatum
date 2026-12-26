@@ -81,6 +81,7 @@ const CHECK_EMPTY_CANDIDATE_SETS: &str = "empty_candidate_sets";
 const CHECK_UNSCORED_ADMISSIBLE_MODEL: &str = "unscored_admissible_model";
 const CHECK_UNSCORED_REACHABLE_MODEL: &str = "unscored_reachable_model";
 const CHECK_DORMANT_MODEL_CONFIG: &str = "dormant_model_config";
+const CHECK_MISSING_MODEL_CHOICE: &str = "missing_model_choice";
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -116,6 +117,7 @@ pub(crate) struct Finding {
 pub(crate) struct Evidence {
     pub dormant_model_keys: Vec<String>,
     pub manual_upsert_model_keys: BTreeSet<String>,
+    pub missing_model_choices: Vec<crate::config_overrides::MissingChoice>,
     pub catalog_version: Option<i64>,
     pub unscored_admissible_models: Vec<striatum_store::UnscoredAdmissibleModel>,
     pub unscored_reachable_models: Vec<crate::unscored_reachable::ReachableModel>,
@@ -156,6 +158,7 @@ impl Evidence {
         Ok(Self {
             dormant_model_keys: Vec::new(),
             manual_upsert_model_keys: BTreeSet::new(),
+            missing_model_choices: Vec::new(),
             catalog_version: store
                 .fusiform_catalog_cursor()?
                 .map(|cursor| cursor.catalog_version),
@@ -216,6 +219,34 @@ pub(crate) fn report(evidence: &Evidence, now_ms: i64, window_ms: i64) -> Value 
     }));
     findings.extend(refusal_rate(evidence));
     findings.extend(empty_candidate_sets(evidence));
+    findings.extend(evidence.missing_model_choices.iter().map(|choice| Finding {
+        check: CHECK_MISSING_MODEL_CHOICE,
+        key: format!("{}={}", choice.setting, choice.model),
+        severity: if choice.stops {
+            Severity::Error
+        } else {
+            Severity::Warning
+        },
+        count: 1,
+        first_seen_ms: now_ms,
+        last_seen_ms: now_ms,
+        summary: clip(
+            &format!(
+                "{} names {}, which the Model Catalog doesn't offer any more, so {}",
+                choice.setting,
+                choice.model,
+                if choice.stops {
+                    format!("requests of {} are refused", choice.consumer)
+                } else {
+                    "routing goes on to the next model of the list".to_owned()
+                }
+            ),
+            MAX_SUMMARY_CHARS,
+        ),
+        samples: vec![json!({"config_key": choice.setting, "model": choice.model,
+            "catalog_version": evidence.catalog_version})],
+        hint: "Name another model there, or delete the entry to let routing choose.".into(),
+    }));
     findings.extend(evidence.dormant_model_keys.iter().map(|key| Finding {
         check: CHECK_DORMANT_MODEL_CONFIG,
         key: format!("models.{key}"),
@@ -1301,6 +1332,7 @@ fn answer(
         .map_err(store_error)?;
     evidence.dormant_model_keys = presence.dormant_keys;
     evidence.manual_upsert_model_keys = presence.manual_upsert_keys.into_iter().collect();
+    evidence.missing_model_choices = presence.missing_choices;
     evidence.unscored_reachable_models =
         crate::unscored_reachable::findings(store, config, credentials, &evidence.fences, now_ms)
             .map_err(store_error)?;
@@ -1354,6 +1386,7 @@ mod tests {
         Evidence {
             dormant_model_keys: Vec::new(),
             manual_upsert_model_keys: BTreeSet::new(),
+            missing_model_choices: Vec::new(),
             catalog_version: None,
             unscored_admissible_models: Vec::new(),
             unscored_reachable_models: Vec::new(),
@@ -1423,6 +1456,35 @@ mod tests {
         });
         evidence.dormant_model_keys = config.dormant_model_keys(&facts);
         assert!(findings(&evidence, CHECK_DORMANT_MODEL_CONFIG).is_empty());
+    }
+
+    #[test]
+    fn a_task_without_a_usable_model_comes_before_an_order_that_goes_on() {
+        let mut evidence = empty();
+        evidence.missing_model_choices = [
+            ("order.ladder", "order", false),
+            ("fixed.pin", "fixed", true),
+        ]
+        .map(
+            |(setting, consumer, stops)| crate::config_overrides::MissingChoice {
+                setting: format!("consumers.{setting}"),
+                consumer: consumer.into(),
+                model: "p/gone".into(),
+                stops,
+            },
+        )
+        .into();
+        let rows = findings(&evidence, CHECK_MISSING_MODEL_CHOICE);
+        assert_eq!(rows[0]["severity"], "error");
+        assert_eq!(rows[0]["samples"][0]["config_key"], "consumers.fixed.pin");
+        let summary = rows[0]["summary"].as_str().unwrap();
+        assert!(
+            summary.contains("requests of fixed are refused"),
+            "{summary}"
+        );
+        assert_eq!(rows[1]["severity"], "warning");
+        let summary = rows[1]["summary"].as_str().unwrap();
+        assert!(summary.contains("goes on to the next model"), "{summary}");
     }
 
     fn findings(evidence: &Evidence, check: &str) -> Vec<Value> {

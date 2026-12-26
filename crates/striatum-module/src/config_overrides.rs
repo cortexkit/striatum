@@ -46,6 +46,7 @@ mod managed_settings_tests;
 pub(crate) mod model_limits;
 mod settings_schema;
 pub(crate) mod settings_shape;
+pub(crate) use dormant_models::MissingChoice;
 pub(crate) use entity_rules::{RouteCost, SelectionPolicyMemo};
 pub(crate) use model_limits::ModelLimits;
 #[cfg(test)]
