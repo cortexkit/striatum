@@ -54,6 +54,7 @@ python3 world.py /tmp/overq/decisions.jsonl /tmp/overq/world.json
 python3 mason_tokens.py /tmp/overq/decisions.jsonl /tmp/overq/mason_tokens.json
 # Supply a private, cleanly closed snapshot: store.db and its matching
 # history.db, if split. The replay only writes its own disposable duplicate.
+mkdir -p ../../../crates/striatum-store/examples
 cp replay.rs ../../../crates/striatum-store/examples/overq_replay.rs
 cargo build --release -p striatum-store --example overq_replay
 BIN=../../../target/release/examples/overq_replay

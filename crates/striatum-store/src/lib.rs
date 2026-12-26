@@ -55,8 +55,8 @@ pub use report_delivery::{ContradictedLimit, V1ReportEffects, V1ReportOutcome, V
 #[cfg(test)]
 mod speed_sample_tests;
 // The backup table classification is a test oracle: the store's integration
-// tests, the engram catalog test and the restore rehearsal example check the
-// shipped catalog against it, and no production path reads it.
+// tests and the engram catalog test check the shipped catalog against it, and
+// no production path reads it.
 #[cfg(feature = "test-support")]
 pub mod backup;
 mod diagnostics;
@@ -161,8 +161,7 @@ pub use account_selection::{
     AccountRouteFence, AccountSizeRefusal, AccountTx, AdmissionGroupRows, AdmissionScanRow,
     AdmissionStateRow, ContinuationStateRow, CredentialProbeClaim, LatestAdmissionRow,
     PrunedAdmission, PrunedContinuation, ReservationRef, SignedOutObservationRow,
-    ACCOUNT_DEMAND_SQL, DECISION_MODE_SERVE, KEYED_EXCEPTION, OBSERVATION_BACKOFFS_SQL,
-    SIGNED_OUT_OBSERVATIONS_SQL,
+    ACCOUNT_DEMAND_SQL, DECISION_MODE_SERVE, KEYED_EXCEPTION, SIGNED_OUT_OBSERVATIONS_SQL,
 };
 
 mod catalog;

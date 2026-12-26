@@ -34,12 +34,8 @@ windows-sys = { version = "=0.61.2", features = ["Win32_System_Threading"] }
 [features]
 test-support = ["striatum-core/test-support"]
 
-[[example]]
-name = "block_parity_rehearsal"
-required-features = ["test-support"]
-
 [dev-dependencies]
 cortexkit-test-support = "=0.1.19"
-# Integration tests and examples compile the library as a dependency, without
-# cfg(test); this turns on the test-support modules they read.
+# Integration tests compile the library as a dependency, without cfg(test);
+# this turns on the test-support modules they read.
 striatum-store = { path = ".", features = ["test-support"] }
