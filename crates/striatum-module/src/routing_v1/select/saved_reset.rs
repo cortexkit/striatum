@@ -43,6 +43,7 @@ pub(super) fn lift_quota_walls<'a>(
     let lift = |state: &mut striatum_core::RouteRuntimeState| {
         state.quota_exhausted_until = None;
         state.needs_purchased_credit = false;
+        state.purchased_credit_unread = false;
         state.provider_reset_until = None;
         let Some(pool) = &mut state.subscription_pool else {
             return;

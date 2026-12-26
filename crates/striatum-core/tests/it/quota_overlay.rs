@@ -1384,3 +1384,91 @@ fn unmetered_pool_preserves_healthy_measured_sibling_pressure_and_walls_unknown_
         "an unknown unmetered charge must wall the pool at selection"
     );
 }
+
+#[test]
+fn bought_credit_pays_once_a_window_that_counts_for_the_model_is_full() {
+    use striatum_core::quota::{
+        next_request_spends_purchased_credit, plan_pays_again_at, SpendPool, Usage,
+    };
+    let spend: Vec<SpendPool> = serde_json::from_value(serde_json::json!([{
+        "id":"purchased", "label":"purchased", "funding":"purchased", "basis":"reported",
+        "remaining":{"minor":1_300, "exponent":2, "unit":"USD"}
+    }]))
+    .unwrap();
+    let (soon, later) = ("1970-01-01T01:16:40Z", "1970-01-08T00:16:40Z");
+    let window = |used: f64, reset: Option<&str>| serde_json::json!({"usedPercent":used, "windowMinutes":300, "resetsAt":reset});
+    let scoped = |id: &str| serde_json::json!([{"id":id, "window":window(100.0, Some(later))}]);
+    let hours = |hours: f64| Some(NOW + hours * 3_600_000.0);
+    for (case, usage, paid, again) in [
+        ("no plan", serde_json::json!({}), true, None),
+        (
+            "room",
+            serde_json::json!({"primary":window(99.0, Some(soon))}),
+            false,
+            None,
+        ),
+        (
+            "full",
+            serde_json::json!({"primary":window(100.0, Some(soon))}),
+            true,
+            hours(1.0),
+        ),
+        (
+            "one of two is full",
+            serde_json::json!({"primary":window(10.0, Some(soon)),
+                "secondary":window(100.0, Some(later))}),
+            true,
+            hours(168.0),
+        ),
+        (
+            "both are full",
+            serde_json::json!({"primary":window(100.0, Some(soon)),
+                "secondary":window(100.0, Some(later))}),
+            true,
+            hours(168.0),
+        ),
+        (
+            "its reset has passed",
+            serde_json::json!({"primary":window(100.0, Some("1970-01-01T00:16:00Z"))}),
+            false,
+            None,
+        ),
+        (
+            "full, and nobody knows until when",
+            serde_json::json!({"primary":window(100.0, None)}),
+            true,
+            None,
+        ),
+        (
+            "this model's own window is full",
+            serde_json::json!({"primary":window(10.0, Some(soon)), "extraRateWindows":scoped("model-a")}),
+            true,
+            hours(168.0),
+        ),
+        (
+            "another model's window is full",
+            serde_json::json!({"primary":window(10.0, Some(soon)), "extraRateWindows":scoped("model-b")}),
+            false,
+            None,
+        ),
+        (
+            "only another model has a window",
+            serde_json::json!({"extraRateWindows":scoped("model-b")}),
+            true,
+            None,
+        ),
+    ] {
+        let usage: Usage = serde_json::from_value(usage).unwrap();
+        let capacity = make_capacity_key("example-key", "model-a");
+        assert_eq!(
+            next_request_spends_purchased_credit(&spend, Some(&usage), &capacity, &[], NOW),
+            paid,
+            "{case}"
+        );
+        assert_eq!(
+            plan_pays_again_at(&spend, Some(&usage), &capacity, &[], NOW),
+            again,
+            "{case}"
+        );
+    }
+}

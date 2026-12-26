@@ -685,11 +685,16 @@ impl Selection<'_> {
                     .facts
                     .iter()
                     .find(|fact| fact_route_key(fact) == row.route_key)?;
-                purchased_credit::is_withheld(self.snapshot, &fact_route_keys(fact).capacity_key)
-                    .then_some(&fact.provider_id)
+                let capacity = fact_route_keys(fact).capacity_key;
+                purchased_credit::is_withheld(self.snapshot, &capacity).then(|| {
+                    (
+                        &fact.provider_id,
+                        purchased_credit::is_unread(self.snapshot, &capacity),
+                    )
+                })
             });
         match provider {
-            Some(provider) => purchased_credit::name_setting(refusal, provider),
+            Some((provider, unread)) => purchased_credit::name_setting(refusal, provider, unread),
             None => refusal,
         }
     }

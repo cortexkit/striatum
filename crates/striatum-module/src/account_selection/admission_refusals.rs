@@ -790,14 +790,19 @@ fn empty_roster_refusal_scoped(
     });
     let size_class = striatum_core::accounts::input_size_class(tokens);
     let mut fenced_cause = false;
-    let mut withheld_credit = false;
+    let mut withheld_credit = Vec::new();
     let mut row_resets: Vec<Option<i64>> = Vec::new();
     let mut windows = Vec::new();
     for row in &rows {
-        if classes.withheld_credit.contains(&row.id) {
-            withheld_credit = true;
-            exclusions.push(json!({"account_id":classes.account_id(row),
-                "credential_id":row.id, "reason":"bought_credit_withheld", "reset_at_ms":null}));
+        if let Some(credit) = classes.withheld_credit.get(&row.id) {
+            withheld_credit.push(credit);
+            let mut exclusion = json!({"account_id":classes.account_id(row),
+                "credential_id":row.id, "reason":"bought_credit_withheld",
+                "reset_at_ms":credit.plan_pays_again_at});
+            if credit.unread {
+                exclusion["quota"] = json!("unknown");
+            }
+            exclusions.push(exclusion);
             continue;
         }
         if let Some(until) = classes.reserved_probe_retry_at(provider, model, row) {
@@ -930,13 +935,23 @@ fn empty_roster_refusal_scoped(
         let window = limit_window::earliest(windows.into_iter().filter(|(at, _)| *at == earliest));
         return exhausted(earliest, &exclusions, window);
     }
-    if withheld_credit {
+    if !withheld_credit.is_empty() {
         checking("bought_credit_withheld");
-        return untimed(
-            "account_pool_exhausted",
-            crate::routing_v1::withheld_credit_sentence(provider),
-            &exclusions,
-        );
+        let unread = withheld_credit.iter().all(|credit| credit.unread);
+        let sentence = crate::routing_v1::withheld_credit_sentence(provider, unread);
+        // A full window of the key's plan opens again by itself.
+        let again = withheld_credit
+            .iter()
+            .filter_map(|credit| credit.plan_pays_again_at)
+            .min();
+        let mut refusal = match again {
+            Some(_) => exhausted(again, &exclusions, None)?,
+            None => untimed("account_pool_exhausted", String::new(), &exclusions)?,
+        };
+        if let OpReply::Error { message, .. } = &mut refusal {
+            *message = sentence;
+        }
+        return Some(refusal);
     }
     checking("account_policy_filter");
     untimed(

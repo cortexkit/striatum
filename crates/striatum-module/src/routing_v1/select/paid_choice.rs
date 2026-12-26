@@ -13,14 +13,15 @@ impl Selection<'_> {
         // A yes wouldn't help a key whose last credit is withheld.
         let withheld: Vec<_> = plans
             .iter()
-            .filter(|plan| self.withholds_credit_of(plan))
+            .filter(|plan| self.any_model_of(plan, purchased_credit::is_withheld))
             .copied()
             .collect();
         plans.retain(|plan| !withheld.contains(plan));
         if plans.is_empty() {
             return match withheld.first() {
                 Some(plan) if refusal.wait_until_ms().is_none() => {
-                    purchased_credit::name_setting(refusal, plan)
+                    let unread = self.any_model_of(plan, purchased_credit::is_unread);
+                    purchased_credit::name_setting(refusal, plan, unread)
                 }
                 _ => refusal,
             };
@@ -52,13 +53,15 @@ impl Selection<'_> {
         refusal
     }
 
-    fn withholds_credit_of(&self, plan: &str) -> bool {
+    fn any_model_of(
+        &self,
+        plan: &str,
+        holds: impl Fn(&ModelRouteStateSnapshot, &str) -> bool,
+    ) -> bool {
         self.facts
             .iter()
             .filter(|fact| fact.provider_id == plan)
-            .any(|fact| {
-                purchased_credit::is_withheld(self.snapshot, &fact_route_keys(fact).capacity_key)
-            })
+            .any(|fact| holds(self.snapshot, &fact_route_keys(fact).capacity_key))
     }
 
     /// The pay-per-use plans nobody has decided about that have a model for

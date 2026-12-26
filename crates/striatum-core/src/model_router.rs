@@ -101,6 +101,9 @@ pub struct RouteRuntimeState {
     /// still hold bought credit that the settings keep from this request. Then
     /// `quota_exhausted_until` closes the route but isn't a time it recovers.
     pub needs_purchased_credit: bool,
+    /// With [`Self::needs_purchased_credit`]: no reading says what the keys
+    /// hold, so their credit counts as bought.
+    pub purchased_credit_unread: bool,
     /// Provider reset for this selection's consumer and serving identity.
     pub provider_reset_until: Option<f64>,
     /// The vault credentials that would serve this route, all of which the
@@ -856,6 +859,7 @@ impl RouteRuntimeState {
         self.credential_refusal = None;
         self.quota_exhausted_until = None;
         self.needs_purchased_credit = false;
+        self.purchased_credit_unread = false;
         self.quota_pressure = None;
         self.quota_window_model = None;
         self.quota_abundance = None;

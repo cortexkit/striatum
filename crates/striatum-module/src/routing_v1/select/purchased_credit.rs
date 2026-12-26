@@ -21,6 +21,12 @@ pub(super) struct Rule<'a> {
 }
 
 impl Rule<'_> {
+    /// Whether the settings keep the provider's bought credit from this request.
+    pub fn withholds(&self, fact: &ModelFact) -> bool {
+        self.listed != Some(fact.provider_id.as_str())
+            && self.config.limits_purchased_credit(&fact.provider_id)
+    }
+
     pub fn decide(&self, entry: &ProviderUsage, capacity: &str) -> PurchasedCredit {
         let provider = provider_of(capacity);
         if self.listed == Some(provider) {
@@ -84,22 +90,73 @@ pub(in crate::routing_v1) fn is_withheld(
         .is_some_and(|state| state.needs_purchased_credit)
 }
 
+/// Whether [`is_withheld`] holds because no reading says what the keys hold.
+pub(in crate::routing_v1) fn is_unread(
+    snapshot: &ModelRouteStateSnapshot,
+    capacity_key: &str,
+) -> bool {
+    snapshot
+        .by_capacity
+        .get(capacity_key)
+        .is_some_and(|state| state.needs_purchased_credit && state.purchased_credit_unread)
+}
+
+/// Close a route whose keys would all spend bought credit that this request may
+/// not spend. The keys' own readings decide, as in the account request that
+/// follows: the walls of the quota snapshot say nothing about a key without one.
+pub(super) fn close_route(
+    snapshot: &mut ModelRouteStateSnapshot,
+    fact: &ModelFact,
+    credit: crate::account_selection::BoughtCredit,
+) {
+    let until = credit.plan_pays_again_at.map_or(
+        snapshot.now + striatum_core::quota::NO_RESET_REPROBE_HORIZON_MS,
+        |at| at as f64,
+    );
+    let state = snapshot
+        .by_capacity
+        .entry(fact_route_keys(fact).capacity_key)
+        .or_default();
+    state.quota_exhausted_until = Some(
+        state
+            .quota_exhausted_until
+            .map_or(until, |at| at.max(until)),
+    );
+    state.needs_purchased_credit = credit.plan_pays_again_at.is_none();
+    state.purchased_credit_unread = credit.unread;
+}
+
 /// What a refusal says about it. Waiting doesn't open such a key, so the setting
 /// that does is named instead of a time.
-pub(crate) fn withheld_sentence(provider: &str) -> String {
+pub(crate) fn withheld_sentence(provider: &str, unread: bool) -> String {
+    if unread {
+        return format!(
+            "Usage Limits has no reading of the balances on the key for \"{provider}\", so they \
+             count as bought credit, which the setting purchased_credit_for.{provider} keeps from \
+             this task. Check Usage Limits, or change the setting."
+        );
+    }
     format!(
         "Only bought credit is left on the key for \"{provider}\", and the setting \
          purchased_credit_for.{provider} keeps it from this task."
     )
 }
 
-/// Add it to a refusal's message.
-pub(super) fn name_setting(mut refusal: Refusal, provider: &str) -> Refusal {
+/// Add it to a refusal's message, and say in its detail that a reading is
+/// missing, as a plan with a kept share does.
+pub(super) fn name_setting(mut refusal: Refusal, provider: &str, unread: bool) -> Refusal {
+    if unread {
+        refusal.detail.insert("quota".into(), json!("unknown"));
+    }
     let stop = if refusal.message.ends_with('.') {
         ""
     } else {
         "."
     };
-    refusal.message = format!("{}{stop} {}", refusal.message, withheld_sentence(provider));
+    refusal.message = format!(
+        "{}{stop} {}",
+        refusal.message,
+        withheld_sentence(provider, unread)
+    );
     refusal
 }

@@ -878,15 +878,29 @@ impl<'a> Allocator<'a> {
         quota.eligible() || quota.only_below_soft_floor() || quota.last_resort.is_some()
     }
 
-    /// The provider would pay for this request from bought credit: the plan's
-    /// own limit is reached and there is credit to charge.
+    /// The provider may pay for this request from bought credit: the plan's own
+    /// limit is reached, and the last known reading showed credit to charge. A
+    /// used-up window is proof until its reset, and nothing says meanwhile that
+    /// the credit beside it is gone. So its age doesn't count here, as it does
+    /// for [`Self::spendable_credit`]: a spending question too many costs
+    /// nothing, a missing one costs money.
     fn charges_credit(&self, account: &str) -> bool {
-        self.using_credits(account)
-            || (self.spendable_credit(account).is_some()
-                && self
-                    .views
-                    .iter()
-                    .any(|view| view.account_id == account && self.free_exhausted(view)))
+        let older = self.context.older_credit.get(account);
+        let had_credit = older.is_some()
+            || self
+                .context
+                .credits
+                .get(account)
+                .is_some_and(|credit| credit.spendable);
+        let used_up = || {
+            self.views
+                .iter()
+                .any(|view| view.account_id == account && self.free_exhausted(view))
+                || older
+                    .and_then(|left_out| left_out.as_ref())
+                    .is_some_and(|reading| self.reads_exhausted(reading))
+        };
+        self.using_credits(account) || (had_credit && used_up())
     }
 
     /// Another account can serve this conversation from its plan right now.
@@ -1262,12 +1276,18 @@ impl<'a> Allocator<'a> {
         }
         // The prompt cache is worth a stay while the plan pays. On credit every
         // step costs money, so the next run goes back to a plan that has room.
-        if existing_affinity
-            && self.charges_credit(&affinity.account_id)
-            && (self.context.plans_only
-                || (!self.context.mid_run && self.free_quota_elsewhere(&affinity.account_id)))
-        {
-            return Leave(InvalidationReason::FreeQuotaElsewhere);
+        // With credit switched off it leaves in any case: the provider charges
+        // the account instead of refusing, so no refusal would end the stay.
+        if existing_affinity && self.charges_credit(&affinity.account_id) {
+            let next_run = !self.context.mid_run;
+            if next_run && !self.policy.paid_credits {
+                return Leave(InvalidationReason::PaidCreditsOff);
+            }
+            if self.context.plans_only
+                || (next_run && self.free_quota_elsewhere(&affinity.account_id))
+            {
+                return Leave(InvalidationReason::FreeQuotaElsewhere);
+            }
         }
         // Existing authorized, non-fenced affinity continues under missing or
         // stale quota, with the degraded reason recorded.

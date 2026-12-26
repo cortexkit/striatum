@@ -28,7 +28,7 @@ For the ordered strategy, whether your preferred account order is tried from the
 
 ## accounts.paid_credits
 
-Allow calls to draw on the account's paid credits.
+Allow calls to draw on the account's paid credits. When it is off, a conversation that already runs on them moves to another account at its next run, or waits until its plan has room again. A run in the middle of its work goes on to its end.
 
 ## accounts.soft_quota_remaining_percent
 
@@ -345,8 +345,10 @@ Whether this provider's API keys count as a flat-rate subscription (`true`) or a
 Who may spend the API credit you bought at a provider, as a map from provider ID to a list of consumer names, for example `{"deepseek": ["magic-context.dream.lab"]}`. This is about API keys whose granted or subscription balance is used up while a balance you bought remains.
 
 - No entry for the provider (the default): bought credit is ordinary pay-per-use money. A request may spend it by naming one of the provider's models. Tasks use it by themselves only where you allow that for the key, as for every other pay-per-use key. The Spending Tracker is asked before each run.
-- An empty list (`{"deepseek": []}`): nobody spends it. A request that needs it is refused, and the refusal names this setting.
+- An empty list (`{"deepseek": []}`): nobody spends it. A request that needs it is refused, and the refusal names this setting. If the key's plan only waits for a full limit to reset, the refusal also says when.
 - A list of consumers: only they may spend it, and only when their request names one of the provider's models. The Spending Tracker then refuses at the limit instead of asking you. Everybody else is refused as with an empty list.
+
+With an entry, routing has to know the key's balances. While Usage Limits has no reading of them, they count as bought credit: only listed consumers may use the key, and the refusal of the others names the missing reading. After a failed reading the last balances still count for up to 30 minutes, as quota windows do.
 
 Names match exactly; dotted children are not included. Granted and subscription balances stay open to everybody. A key that a plan covers keeps its bought credit closed unless a listed consumer asks for it. When every balance is empty, the key is used up whatever this setting says. Quota windows, provider billing refusals and concurrency limits still apply. This permission belongs to this computer's accounts, so it is never taken from a fleet value. Default: empty.
 

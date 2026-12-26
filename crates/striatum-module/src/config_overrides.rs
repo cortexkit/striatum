@@ -1703,7 +1703,7 @@ struct RoutingConfigFile {
     #[serde(default = "default_head_agents")]
     #[schemars(title = "Agents allowed to use reserved quota")]
     head_agents: Vec<String>,
-    /// Who may spend the API credit you bought at a provider, by provider ID. Without an entry, it's used like any other pay-per-use key. A list names the only tasks that may spend it, on runs that name one of the provider's models. An empty list means no task.
+    /// Who may spend the API credit you bought at a provider, by provider ID. Without an entry, it's used like any other pay-per-use key. A list names the only tasks that may spend it, on runs that name one of the provider's models. An empty list means no task. With an entry, a key whose balances Usage Limits can't read counts as one that spends bought credit.
     #[serde(default)]
     #[schemars(title = "Tasks allowed to spend bought API credit")]
     purchased_credit_for: BTreeMap<String, Vec<String>>,

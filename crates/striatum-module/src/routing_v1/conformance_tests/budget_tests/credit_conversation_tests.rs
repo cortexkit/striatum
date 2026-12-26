@@ -13,13 +13,22 @@ const USED_UP: [&str; 3] = ["account-4", "account-5", "account-6"];
 /// The first account is used up and has credit, the second has used `other`,
 /// and the rest are used up without credit.
 fn readings(other: f64) {
+    readings_from(other, 0, false);
+}
+
+/// The same from an earlier time, or marked as a value from before a failure.
+fn readings_from(other: f64, age_ms: i64, stale: bool) {
     let now = crate::account_selection::now_ms();
     let stamp = |ms: i64| crate::account_selection::rfc3339(now + ms);
     let reading = |account: &str, used: f64| {
-        json!({"provider":QUOTA_SOURCE,"apiProvider":fixture::SUBSCRIPTION_PROVIDER,
-            "account":account,"source":"vault","fetchedAt":stamp(0),
+        let mut reading = json!({"provider":QUOTA_SOURCE,"apiProvider":fixture::SUBSCRIPTION_PROVIDER,
+            "account":account,"source":"vault","fetchedAt":stamp(-age_ms),
             "usage":{"secondary":{"usedPercent":used,"windowMinutes":10_080,
-                "resetsAt":stamp(259_200_000)}}})
+                "resetsAt":stamp(259_200_000)}}});
+        if stale {
+            reading["stale"] = json!({"since":stamp(-age_ms), "class":"upstream_failed"});
+        }
+        reading
     };
     let mut paid = reading(CREDIT_ACCOUNT, 100.0);
     paid["spend"] = json!([{"id":"credits","spendable":true,
@@ -88,6 +97,62 @@ async fn the_next_run_leaves_credit_for_a_plan_with_room() {
     assert_eq!(next["account"]["account_id"], FREE_ACCOUNT, "{next}");
     assert!(next.get("budget_hold").is_none(), "{next}");
     assert_eq!(owner.calls.lock().unwrap().len(), 1, "a plan costs nothing");
+}
+
+/// How old the balance is says nothing about whether the provider still
+/// charges it: the used-up window beside it is proof until its reset.
+#[tokio::test]
+async fn a_conversation_on_credit_is_checked_also_on_an_older_reading() {
+    for (case, age_ms, stale, module_absent) in [
+        ("16 minutes old", 16 * 60_000, false, false),
+        ("marked as an older value", 0, true, false),
+        ("Usage Limits is gone", 60 * 60_000, false, true),
+    ] {
+        let (_subject, runner, owner) = on_credit(vec![Some(allow()), Some(allow())]).await;
+        readings_from(100.0, age_ms, stale);
+        if module_absent {
+            let quota = crate::ACCOUNT_QUOTA.get().unwrap().lock().unwrap();
+            quota.source.observe_catalog(false);
+        }
+        let second = placed(&runner, "same-run").await;
+        assert_eq!(second["account"]["account_id"], CREDIT_ACCOUNT, "{case}");
+        assert_eq!(second["budget_hold"]["hold_id"], HOLD, "{case}: {second}");
+        assert_eq!(owner.calls.lock().unwrap().len(), 2, "{case}");
+    }
+}
+
+/// The provider doesn't refuse such a conversation, it charges it. So the
+/// setting has to end it, but never in the middle of a run.
+#[tokio::test]
+async fn without_paid_credits_the_next_run_leaves_the_account_or_waits_for_the_plan() {
+    let credit_off = |subject: &KitSubject| {
+        subject
+            .harness()
+            .edit_config(|config| config["accounts"]["paid_credits"] = json!(false));
+    };
+    let (subject, runner, owner) = on_credit(vec![Some(allow()), Some(allow())]).await;
+    credit_off(&subject);
+    let same = placed(&runner, "same-run").await;
+    assert_eq!(same["account"]["account_id"], CREDIT_ACCOUNT, "{same}");
+    assert_eq!(owner.calls.lock().unwrap().len(), 2);
+
+    observe(&runner, "run_finished", "first-run").await;
+    observe(&runner, "run_finished", "same-run").await;
+    let (ty, refused) = runner.call("route.account_for", &step("next-run")).await;
+    assert_eq!(ty, FrameType::Error, "{refused}");
+    let (_, new_work) = runner.call("route.account_for", &request("new-work")).await;
+    assert_eq!(refused["code"], "account_pool_reserve_limited", "{refused}");
+    assert_eq!(refused["code"], new_work["code"], "{new_work}");
+    assert_eq!(
+        refused["detail"]["retry_after_s"], new_work["detail"]["retry_after_s"],
+        "{refused} {new_work}"
+    );
+    assert!(refused["detail"]["reset_at_ms"].is_u64(), "{refused}");
+
+    readings(10.0);
+    let moved = placed(&runner, "moved-run").await;
+    assert_eq!(moved["account"]["account_id"], FREE_ACCOUNT, "{moved}");
+    assert_eq!(owner.calls.lock().unwrap().len(), 2, "a plan costs nothing");
 }
 
 /// The limit is reached in the middle of a run. A plan with room takes over;

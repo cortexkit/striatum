@@ -231,6 +231,8 @@ impl AccountNote {
 pub enum InvalidationReason {
     /// The account charges credit, and another one has free quota again.
     FreeQuotaElsewhere,
+    /// The account charges credit, which the settings keep from new runs.
+    PaidCreditsOff,
     PolicyFloor,
     UserModelChange,
     IdleExpired,

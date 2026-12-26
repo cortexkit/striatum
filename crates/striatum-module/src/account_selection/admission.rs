@@ -1536,7 +1536,7 @@ pub(super) fn budget_checked(
             route.is_some_and(|(classes, fact)| {
                 // A plan pays for its key's usage, but not for bought credit.
                 classes.subscription_covers(fact, credential)
-                    && !classes.spends_bought_credit(credential, &fact.provider_id)
+                    && !classes.spends_bought_credit(credential, fact)
             })
         },
         || {

@@ -1341,7 +1341,8 @@ async fn candidates(
     for fact in &facts {
         let route = fact_route_keys(fact);
         if super::select::purchased_credit::is_withheld(&snapshot, &route.capacity_key) {
-            let sentence = super::withheld_credit_sentence(&fact.provider_id);
+            let unread = super::select::purchased_credit::is_unread(&snapshot, &route.capacity_key);
+            let sentence = super::withheld_credit_sentence(&fact.provider_id, unread);
             withheld.insert(route.route_key.clone(), sentence.clone());
             withheld.insert(route.capacity_key.clone(), sentence);
         }

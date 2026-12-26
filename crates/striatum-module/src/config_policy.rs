@@ -472,7 +472,7 @@ pub struct DefaultAccountsPolicy {
         extend("deprecated" = true)
     )]
     pub unknown_reset_retry: Option<AccountDuration>,
-    /// Allow calls to draw on the account's paid credits.
+    /// Allow calls to draw on the account's paid credits. When off, a conversation that already uses them leaves the account at its next run, or waits for the plan's reset.
     #[schemars(title = "Allow paid credits")]
     pub paid_credits: Option<bool>,
 }

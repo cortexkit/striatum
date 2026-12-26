@@ -3495,6 +3495,7 @@ impl<'a> Selection<'a> {
                 return purchased_credit::name_setting(
                     Refusal::pin_unavailable(pin, reason, None),
                     crate::select::provider_of(&pin_capacity),
+                    purchased_credit::is_unread(&snapshot, &pin_capacity),
                 );
             }
             let mut refusal = Refusal::pin_unavailable(pin, reason, reset);

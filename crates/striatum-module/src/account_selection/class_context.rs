@@ -6,6 +6,7 @@ use crate::storage_answers::StoreFailure;
 use striatum_core::blocks::QuotaWindows;
 
 mod bought_credit;
+pub(crate) use bought_credit::BoughtCredit;
 mod credit_expiry;
 
 /// The login that a conversation already uses, when logins are filtered for a
@@ -72,8 +73,8 @@ pub(crate) struct ClassContext {
     pub(super) transient_route_fences: Vec<striatum_store::AccountRouteFence>,
     pub(super) pool_walls: BTreeSet<(String, String)>,
     /// Keys whose last credit the settings keep from this request. Only an
-    /// account request fills it, because selection reads the same from its walls.
-    pub(super) withheld_credit: BTreeSet<String>,
+    /// account request fills it, because selection closes the route instead.
+    pub(super) withheld_credit: BTreeMap<String, BoughtCredit>,
     pub(super) catalog: std::sync::Arc<AccountCatalog>,
     /// The neutral row of the engine that a media request names.
     pub(super) engine_fact: Option<std::sync::Arc<striatum_core::ModelFact>>,
@@ -1574,7 +1575,7 @@ impl ClassContext {
             route_fences,
             transient_route_fences,
             pool_walls,
-            withheld_credit: BTreeSet::new(),
+            withheld_credit: BTreeMap::new(),
             catalog,
             engine_fact: None,
             tier_accounts: None,
@@ -2257,7 +2258,7 @@ impl ClassContext {
         row: &cortexkit_claustrum_client::ListedCredential,
         fact: &striatum_core::ModelFact,
     ) -> bool {
-        if self.withheld_credit.contains(&row.id) {
+        if self.withheld_credit.contains_key(&row.id) {
             return false;
         }
         // Keep account quota in the allocator's roster, not its entitlement
@@ -3854,12 +3855,25 @@ impl ClassContext {
                 .map(|row| &self.credentials.listed_credentials()[row.index])
             {
                 let account = self.account_id(row);
-                if let Some(reading) = self
+                let Some(reading) = self
                     .account_readings(row, fact)
                     .max_by_key(|reading| reading.fetched)
-                    .filter(|reading| !self.leftover_reading(reading, provider))
-                {
-                    add_credit_inputs(&mut context, account, &reading.reading.entry);
+                else {
+                    continue;
+                };
+                let entry = &reading.reading.entry;
+                if !self.leftover_reading(reading, provider) {
+                    add_credit_inputs(&mut context, account, entry);
+                } else if open_credit(entry).is_some_and(|credit| credit.spendable) {
+                    let left_out = reading.decoded.as_ref().and_then(|entry| {
+                        quota_reading_from_entry(
+                            entry,
+                            account,
+                            Some(&format!("{provider}/{model}")),
+                            self.config.quota_model_pools_ref(),
+                        )
+                    });
+                    context.older_credit.insert(account.to_owned(), left_out);
                 }
             }
         }
@@ -3920,30 +3934,31 @@ fn add_credit_inputs(
     entry: &Value,
 ) {
     use striatum_core::accounts::CreditReading;
-    let Some(at) = entry
-        .get("fetchedAt")
-        .and_then(Value::as_str)
-        .and_then(striatum_core::quota_extract::parse_rfc3339_ms)
-    else {
+    let Some(credit) = open_credit(entry) else {
         return;
     };
-    if entry
-        .get("errorClass")
-        .is_some_and(|value| !value.is_null())
-        || entry.get("error").is_some_and(|value| !value.is_null())
-        || entry.get("stale").is_some_and(|value| !value.is_null())
-    {
-        return;
-    }
-    if let Some(credit) = open_credit(entry) {
-        context.credits.insert(
-            account.to_owned(),
-            CreditReading {
-                observed_at_ms: at,
-                spendable: credit.spendable,
-                prepaid: credit.prepaid,
-            },
-        );
+    let read_at = entry
+        .get("fetchedAt")
+        .and_then(Value::as_str)
+        .and_then(striatum_core::quota_extract::parse_rfc3339_ms);
+    let marked = ["errorClass", "error", "stale"]
+        .iter()
+        .any(|mark| entry.get(mark).is_some_and(|value| !value.is_null()));
+    match read_at.filter(|_| !marked) {
+        Some(observed_at_ms) => {
+            context.credits.insert(
+                account.to_owned(),
+                CreditReading {
+                    observed_at_ms,
+                    spendable: credit.spendable,
+                    prepaid: credit.prepaid,
+                },
+            );
+        }
+        None if credit.spendable => {
+            context.older_credit.insert(account.to_owned(), None);
+        }
+        None => {}
     }
 }
 
