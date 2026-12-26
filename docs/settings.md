@@ -88,7 +88,7 @@ Routing preferences by consumer name.
 
 ## consumers.*.projects.*.pin
 
-Prefer this model in the project, as provider/model or provider/model:variant. Remove the project entry for ordinary selection.
+Always use this model in the project, as provider/model or provider/model:variant. Requests are refused while it can't serve. Remove the project entry for ordinary selection.
 
 ## consumers.*.runners.*
 

@@ -5,7 +5,7 @@ AI Model Routing decides which AI model and which of your accounts serve each mo
 ## What it does
 
 - **Chooses a model for each request.** A request says how much reasoning and collaboration quality it needs, plus any requirements such as context size, image support or tools. Routing keeps the models that are good enough, then prefers the one that costs least, counting subscription quota by how scarce it is. Among models that cost next to nothing it prefers the stronger, then the faster.
-- **Chooses an account for each run.** When you have several logins for one provider, routing picks the account that should serve the run. It keeps a conversation on the same account until the provider actually refuses it for a limit, so the provider's prompt cache for that conversation keeps working.
+- **Chooses an account for each run.** When you have several logins for one provider, routing picks the account that should serve the run. Unless you choose another way (`/accounts/strategy`), it keeps a conversation on the same account until the provider actually refuses it for a limit, so the provider's prompt cache for that conversation keeps working.
 - **Protects your money.** Routing spends subscription quota automatically. Pay-per-use models, billed per token through an API key or gateway, run only when a caller names them or your settings allow them to be chosen automatically, with two exceptions described under [Security](#security).
 - **Keeps quota for you.** You can reserve part of each provider's weekly quota for the sessions you talk to directly, keep a minimum of quota free in particular pools, and cap how many requests run at once.
 - **Waits for a saved reset instead of stopping.** ChatGPT and Claude give an account saved resets that set a used-up limit back once. When every account that a request may use is at a limit that its provider confirmed, work normally stops until the first limit comes back. If you chose in Usage Limits that saved resets are used when work would stop, routing first lets work use up the last percent that it keeps back by itself, then asks Usage Limits to use a reset, and tells the caller to come back in a few seconds. The work goes on by itself as soon as a new reading shows that an account is open again, also in the middle of a run on its own account. If nothing has opened after a minute, or Usage Limits says no, the caller gets the usual refusal with the time when the limit comes back. Usage Limits alone decides whether and which reset is used. Routing never asks for upkeep that nobody waits for, for an account that you keep partly free yourself, or while another account or model could still do the work, and it never opens an account that would go on with bought credit.
@@ -155,7 +155,7 @@ Routing doesn't need `history.db` to work. If the file is missing, damaged, or d
 
 Retention settings decide how long most records stay (see `/retention`). When your computer's clock has moved by more than a day, routing deletes nothing until the clock has been steady for an hour, so a wrong date doesn't cost you the history. The files aren't encrypted; anyone who can read your user account's files can read them.
 
-**Who can change what.** Your own settings file can change everything. A workspace or project settings file can change only a consumer's runners and service speeds, and the token limits of providers and models; if it sets anything else, the CortexKit service refuses the whole file for that project. A request can't pick a project for itself: routing uses the project the CortexKit service attaches to the caller. Only you can preview decisions and lift a block on a login or a model, on this computer or on a paired device. An agent's session can't. A recorded decision is shown only to the module that asked for it and to you. An agent you talk to can read routing's list of current problems, which names logins by their ID. Only the callers listed in `/pin_origin_callers` can mark a model choice as made by you.
+**Who can change what.** Your own settings file can change everything. A workspace or project settings file can change only a consumer's runners and service speeds, and the token limits of providers and models. If a project's file sets anything else, the CortexKit service leaves those lines out and uses the rest; a workspace's file is refused as a whole. A project's file is a preference, not a protection: it can't forbid a provider, and it doesn't change which models a person can choose for a chat. To steer the work that agents delegate in a project, name the allowed providers in `/consumers/runners/routes`. A request can't pick a project for itself: routing uses the project the CortexKit service attaches to the caller. Only you can preview decisions and lift a block on a login or a model, on this computer or on a paired device. An agent's session can't. A recorded decision is shown only to the module that asked for it and to you. An agent you talk to can read routing's list of current problems, which names logins by their ID. Only the callers listed in `/pin_origin_callers` can mark a model choice as made by you.
 
 **Approvals.** Routing asks for no approvals. It runs nothing and sends nothing to providers; it only answers which model and account to use.
 
@@ -164,7 +164,8 @@ Retention settings decide how long most records stay (see `/retention`). When yo
 - The pay-per-use rule above covers language models. Remote speech and transcription engines for Voice and Media are chosen automatically even when they are billed per use, because they have no subscription alternative; a provider's `pin_only` doesn't stop them. To keep one out, set `not_for` on its provider or model.
 - Classification requests (short labelling calls that Model Runner makes) don't get the built-in rule that pay-per-use models must be named, so routing can choose a per-token classification model by itself. A classification model that costs nothing still has to be named or allowed. Setting `pin_only: true` on the provider or model, or `not_for`, still keeps it out.
 - Quota readings come from Usage Limits and can be minutes old, so a run can still reach a provider's limit. Routing stops using an account once the provider refuses it, but it can't stop the provider from charging credits you allowed.
-- Concurrency limits hold back requests by default, including limits that a plan's provider publishes. To only count them, set `/concurrency/enforcement_enabled` to `false`.
+- Concurrency limits hold back requests by default, including limits that a plan's provider publishes. To only count them, set `/concurrency/enforcement_enabled` to `false`. Routing counts the requests of this computer only. If you use one account on several computers, divide its limit between them.
+- A company AI gateway serves Claude models only. The vault stores a gateway key for other vendors, too, but no model uses it yet. The Model Catalog has to know a model by the name that the gateway uses for it.
 
 ## Settings
 
@@ -228,10 +229,10 @@ Prefer accounts with at least this percentage of quota remaining, from 0 to 100.
 
 How routing chooses which of your accounts serves each conversation:
 
-- **Keep conversations on their account** (`sticky`): Keep each conversation on its account, and start new conversations on the account with the most headroom.
+- **Keep conversations on their account** (`sticky`): Keep each conversation on its account, and start new conversations where quota would otherwise run out unused first: routing weighs what an account has left against the time until its limit resets.
 - **Keep conversations, spread new ones** (`hybrid`): Keep each conversation on its account, and start new ones on the account with the fewest runs in progress. Among equals, the one that was used longest ago.
 - **Spread every run** (`round_robin`): Put each run on the account with the fewest runs in progress, without keeping conversations on an account. Among equals, the one that was used longest ago.
-- **Fixed order** (`ordered`): Always try accounts in the order set by `/accounts/order` and `/accounts/ordered`, and never wait for a blocked account.
+- **Fixed order** (`ordered`): Always try accounts in the order set by `/accounts/order` and `/accounts/ordered`, and never wait for a blocked account. This holds for running conversations, too: one that had to leave the first account goes back there with its next run once that account has room again. After each move the provider reads the whole conversation anew, without its prompt cache.
 
 By default, routing keeps conversations on their account (`sticky`).
 
@@ -349,11 +350,11 @@ The module responsible for this consumer. Omit it to use the owner the consumer 
 
 ### `/consumers/pin`
 
-A model to prefer for this consumer, with fields `model` and `variant`.
+The one model this consumer uses, with fields `model` and `variant`. Routing never replaces it: while the model can't serve, the consumer's requests are refused. To give routing a choice, use `/consumers/ladder` or no entry at all.
 
 ### `/consumers/pin/model`
 
-The model to prefer, written as `provider/model`. Required when `pin` is set.
+The model, written as `provider/model`. Required when `pin` is set.
 
 ### `/consumers/pin/variant`
 
@@ -361,11 +362,11 @@ An optional named variant of the model, such as a reasoning level. Omit it to us
 
 ### `/consumers/projects`
 
-Model preferences for this consumer in particular projects, keyed by project ID. Default: empty.
+The model this consumer uses in particular projects, keyed by project ID. Default: empty.
 
 ### `/consumers/projects/pin`
 
-In this project, prefer this model, written as `provider/model` or `provider/model:variant`. Remove the project entry to return to ordinary selection. Required in each entry.
+In this project, always use this model, written as `provider/model` or `provider/model:variant`. As with `/consumers/pin`, routing refuses rather than replaces it. Remove the project entry to return to ordinary selection. Required in each entry.
 
 ### `/consumers/runner`
 
@@ -946,7 +947,7 @@ Backup and Restore gives you `store.db` from a day you choose, but puts it into 
 4. Copy the restored `store.db` into the data folder.
 5. Run `ck module start striatum`.
 
-`history.db` can stay. If it doesn't match the restored `store.db`, routing starts an empty one by itself. What routing noted after the backup is gone: its decisions and usage records, which account serves each conversation, and which accounts and models are blocked for a while. The last two come back by themselves as requests run. Your settings aren't in these files and don't change.
+`history.db` can stay. If it doesn't match the restored `store.db`, routing starts an empty one by itself. What routing noted after the backup is gone: its decisions and usage records, which account serves each conversation, and which accounts and models are blocked for a while. The last two come back by themselves as requests run. A report that a model is retired has no time limit: if you had undone one after the backup, undo it again with `ck striatum fences clear --model <provider/model>`. Your settings aren't in these files and don't change.
 
 ### Live health
 
@@ -973,7 +974,7 @@ The health details also show whether the Model Catalog has been reached, how man
 - **A model or provider is skipped for a while.** After `/consecutive_terminal_failure_threshold` failed sends in a row, routing avoids the route for ten minutes, doubling up to one hour. A successful run resets the count.
 - **A model isn't chosen because it was reported as retired, but it still works.** Routing stops using a model when a provider answers that it's gone. If that was wrong, run `ck striatum fences clear --model <provider/model>`.
 - **A conversation stays on a nearly full account.** This is intended: routing moves a conversation only when the provider refuses the account for a limit, to keep its prompt cache. Use `/accounts/floors` or `/accounts/soft_quota_remaining_percent` to steer new conversations away from accounts earlier.
-- **A workspace or project settings file has no effect.** Those files may set only `/consumers/runners`, `/consumers/service_tier`, `/consumers/service_tiers` and `/model_limits` without `/model_limits/alfonsos`. If one sets anything else, the CortexKit service refuses the whole file for that project; `ck config status` shows the refusal.
+- **A workspace or project settings file has no effect.** Those files may set only `/consumers/runners`, `/consumers/service_tier`, `/consumers/service_tiers` and `/model_limits` without `/model_limits/alfonsos`. Anything else in a project's file is left out, and a workspace's file with such a line is refused as a whole; `ck config status` shows which.
 - **Your settings file is rejected.** Run `ck config status`: the CortexKit service names the setting at fault.
 - **Routing says that the disk is full or that its database is locked.** Free some space, or close the program that holds `store.db` open. Routing tries again by itself, so you don't have to restart it.
 - **A setting is refused because a name starts or ends with a space.** Names are compared exactly, so such a rule would never apply. Remove the space.

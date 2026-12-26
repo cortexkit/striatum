@@ -153,6 +153,11 @@ async fn absent_settings_pin_refusal_names_missing_catalog_row() {
     assert_eq!(ty, FrameType::Error, "{reply}");
     assert_eq!(reply["code"], "no_route", "{reply}");
     assert_eq!(reply["detail"]["reason"], "missing_capability", "{reply}");
+    let message = reply["message"].as_str().unwrap();
+    assert!(
+        message.contains(&format!("no usable model `{PLATFORM}/{MODEL}`")),
+        "{message}"
+    );
     assert_eq!(
         reply["detail"]["catalog"],
         json!({

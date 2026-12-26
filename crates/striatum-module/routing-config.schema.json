@@ -415,8 +415,8 @@
         },
         "pin": {
           "$ref": "#/$defs/SynthesizerPin",
-          "description": "Prefer a specific model and optional variant for this consumer.",
-          "title": "Preferred model",
+          "description": "Always use this model for this consumer, with an optional variant. Requests are refused while it can't serve.",
+          "title": "Fixed model",
           "x-ck-apply": "live",
           "x-ck-layers": [
             "user"
@@ -1401,8 +1401,8 @@
       "additionalProperties": false,
       "properties": {
         "pin": {
-          "description": "In this project, prefer provider/model or provider/model:variant; remove the entry for ordinary selection.",
-          "title": "Preferred model",
+          "description": "In this project, always use provider/model or provider/model:variant. Requests are refused while it can't serve; remove the entry for ordinary selection.",
+          "title": "Fixed model",
           "type": "string",
           "x-ck-apply": "live",
           "x-ck-layers": [

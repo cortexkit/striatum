@@ -148,6 +148,9 @@ pub(crate) fn empty_reachable(
     } else {
         let mut refusal = Refusal::no_route(NoRouteReason::MissingCapability, reset);
         if let Some(pin) = pin.filter(|_| parsed_pin.is_some() && relevant.is_empty()) {
+            refusal.message = format!(
+                "The Model Catalog lists no usable model `{pin}`. Check the name, or choose a model that it lists."
+            );
             refusal.detail.insert(
                 "catalog".into(),
                 json!({"pin":pin, "reason":"no_eligible_catalog_row"}),

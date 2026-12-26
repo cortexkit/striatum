@@ -536,8 +536,8 @@ pub enum BelowBarPolicy {
 #[derive(Debug, Clone, Default, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ProjectPolicy {
-    /// In this project, prefer provider/model or provider/model:variant; remove the entry for ordinary selection.
-    #[schemars(title = "Preferred model")]
+    /// In this project, always use provider/model or provider/model:variant. Requests are refused while it can't serve; remove the entry for ordinary selection.
+    #[schemars(title = "Fixed model")]
     pub pin: String,
 }
 
@@ -580,13 +580,13 @@ pub struct ConsumerPolicy {
     /// Limit this consumer to routes priced per token.
     #[schemars(title = "Only use pay-per-token routes")]
     pub pay_per_token: Option<bool>,
-    /// Prefer a specific model and optional variant for this consumer.
+    /// Always use this model for this consumer, with an optional variant. Requests are refused while it can't serve.
     #[serde(
         default,
         deserialize_with = "present_value",
         skip_serializing_if = "Option::is_none"
     )]
-    #[schemars(title = "Preferred model")]
+    #[schemars(title = "Fixed model")]
     pub pin: Option<SynthesizerPin>,
     /// Project-specific model preferences for this consumer.
     #[schemars(title = "Model preferences by project")]
