@@ -273,7 +273,7 @@ pub(super) fn assert_or_record_with_fingerprint(
             step["reply"] = json!({"code":refusal.code.as_str(),"message":refusal.message,"detail":refusal.detail});
         }
         if file == "core" {
-            project_removed_spend_policy(&mut expected);
+            project_removed_policy_members(&mut expected);
             for (method, steps) in REMOVED_CORE_STEPS {
                 assert_eq!(
                     answer_as_unknown_method(&mut expected, method),
@@ -410,9 +410,10 @@ pub(super) fn project_recorded_limits(bytes: &[u8], recording: &[u8]) -> Vec<u8>
     serde_json::to_vec(&observed).unwrap()
 }
 
-// The frozen describe reply recorded unused cap fields, not a budget exclusion.
-// Remove only those fields from the expected policies; the actual reply must omit them.
-fn project_removed_spend_policy(expected: &mut Value) {
+// The frozen describe reply recorded members that had no effect: spending caps
+// and the retry delay for an unknown reset. Remove only those from the expected
+// policies; the actual reply must omit them.
+fn project_removed_policy_members(expected: &mut Value) {
     let mut projected = 0;
     for case in expected["cases"].as_array_mut().unwrap() {
         for step in case["steps"].as_array_mut().unwrap() {
@@ -427,6 +428,9 @@ fn project_removed_spend_policy(expected: &mut Value) {
                 let policy = policy.as_object_mut().unwrap();
                 assert_eq!(policy.remove("spend_budget"), Some(Value::Null));
                 assert_eq!(policy.remove("spend_budget_reset_at_ms"), Some(Value::Null));
+                assert!(policy
+                    .remove("unknown_reset_retry_ms")
+                    .is_some_and(|delay| delay.is_i64()));
                 projected += 1;
             }
         }
@@ -459,9 +463,6 @@ fn apply_fence_lifetime_difference(value: &mut Value) {
                 for policy in policies.values_mut() {
                     if policy["principal_exclusion_max_ms"] == json!(86_400_000) {
                         policy["principal_exclusion_max_ms"] = json!(3_600_000);
-                    }
-                    if policy["unknown_reset_retry_ms"] == json!(21_600_000) {
-                        policy["unknown_reset_retry_ms"] = json!(900_000);
                     }
                 }
             }

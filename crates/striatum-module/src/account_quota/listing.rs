@@ -202,11 +202,16 @@ pub(super) fn mark_complete(roster: &mut Value) {
 
 /// Whether the snapshot holds everything this version reads from a listing. An
 /// older router may have saved the same view without listing metadata it did
-/// not yet understand. The first live read then replaces that snapshot.
+/// not yet understand, or without a whole entry that it couldn't decode. The
+/// first live read then replaces that snapshot.
 fn complete(roster: &Value) -> bool {
-    roster["listing"].is_object()
+    let listing = &roster["listing"];
+    listing.is_object()
         && roster["listing_format"] == LISTING_FORMAT
         && OLDER_MARKS.iter().all(|mark| roster[mark] == true)
+        && ["undecodable_credentials", "undecodable_grants"]
+            .iter()
+            .all(|key| listing[key].as_array().is_none_or(Vec::is_empty))
 }
 
 pub(crate) fn restore_credential_listing(
@@ -438,6 +443,62 @@ mod tests {
         let mut credentials = restart();
         assert_eq!(basis(&credentials), ChargeBasis::SubscriptionIncluded);
         assert!(!credentials.apply_listing(&live, 4));
+    }
+
+    /// The digest covers the vault's list, so it is the same whether or not the
+    /// version that saved the list could decode every entry.
+    #[test]
+    fn an_entry_that_an_older_version_could_not_decode_is_listed_after_the_update() {
+        let scratch = cortexkit_test_support::ScratchDir::new("listing-undecodable-entry");
+        let store = striatum_store::SqliteRouteStateStore::open(&striatum_store::dev_descriptor(
+            "striatum",
+            scratch.join("store.db").to_string_lossy().into_owned(),
+        ))
+        .unwrap();
+        let live = listing_of(full_row());
+        let restart = || {
+            let mut credentials = crate::BrocaCredentials::default();
+            restore_credential_listing(&store, &mut credentials);
+            credentials
+        };
+
+        // The older version saved the same list with an error in place of the entry.
+        let without_the_entry = ScopedCredentialListing {
+            view: live.view.clone(),
+            undecodable_credentials: vec!["apikey:example-plan: unknown field".into()],
+            ..Default::default()
+        };
+        let old =
+            super::super::apply_roster_listing(&mut Default::default(), &without_the_entry, 1)
+                .unwrap();
+        crate::account_writer::put_account_vault_roster(&store, &old).unwrap();
+
+        let mut credentials = restart();
+        assert_eq!(credentials.listed_credentials().len(), 0);
+        assert!(
+            credentials.apply_listing(&live, 2),
+            "the first live read counts"
+        );
+        assert_eq!(
+            credentials.listed_credentials()[0].id,
+            "apikey:example-plan"
+        );
+
+        // That read is also saved, so the next restart lists the entry at once.
+        let mut view = store
+            .account_vault_roster()
+            .unwrap()
+            .and_then(persisted_view);
+        assert_eq!(view, None);
+        super::super::reconcile::apply_listing(
+            &store,
+            &SharedAccountQuota::default(),
+            &live,
+            2,
+            &mut view,
+        )
+        .unwrap();
+        assert_eq!(restart().listed_credentials()[0].id, "apikey:example-plan");
     }
 
     #[test]

@@ -190,6 +190,14 @@ fn seat_no_seat_warning_is_claimed_once_per_workspace_per_hour() {
 }
 
 #[test]
+fn a_clock_that_is_set_back_does_not_silence_the_seat_warning() {
+    let workspace = "no-seat-warning-clock-set-back";
+    assert!(claim_no_seat_warning(workspace, 24 * 60 * 60_000));
+    assert!(claim_no_seat_warning(workspace, 1_000));
+    assert!(!claim_no_seat_warning(workspace, 1_001));
+}
+
+#[test]
 fn seat_keys_leave_a_combined_person_organization_row_unchanged() {
     // The vault's recorded Claude row: `person_id` present, and its
     // `account_id` already one person's `<person>:<organization>` account.

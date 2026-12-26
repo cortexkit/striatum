@@ -18,7 +18,10 @@ impl LogLimiter {
     pub(crate) fn admit(&mut self, actor: &str, reason: &str, now: i64) -> Option<u64> {
         let key = (actor.to_owned(), reason.to_owned());
         if let Some((last, suppressed)) = self.entries.get_mut(&key) {
-            if now.saturating_sub(*last) < INTERVAL_MS {
+            // A last time ahead of this one was taken before the clock was set
+            // back. Counting it as recent would keep the log quiet until the
+            // clock has caught up with it.
+            if (0..INTERVAL_MS).contains(&now.saturating_sub(*last)) {
                 *suppressed = suppressed.saturating_add(1);
                 return None;
             }
@@ -348,5 +351,14 @@ mod tests {
             limiter.admit("runner-a", "candidates_filter", 60_000),
             Some(2)
         );
+    }
+
+    #[test]
+    fn a_clock_that_is_set_back_does_not_silence_a_refusal() {
+        const DAY_MS: i64 = 24 * 60 * 60 * 1_000;
+        let mut limiter = LogLimiter::default();
+        assert_eq!(limiter.admit("runner-a", "pin_mismatch", DAY_MS), Some(0));
+        assert_eq!(limiter.admit("runner-a", "pin_mismatch", 1_000), Some(0));
+        assert_eq!(limiter.admit("runner-a", "pin_mismatch", 1_001), None);
     }
 }

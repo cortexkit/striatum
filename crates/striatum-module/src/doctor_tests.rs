@@ -174,7 +174,7 @@ fn settings_invalid_reports_only_path_and_validation_kind() {
     fs::write(&file, r#"{"catalog":{"poll_ms":"private-setting-value"}}"#).unwrap();
     let findings = homes.check(Mode::Quick);
     let finding = single(&findings, "settings.invalid", Severity::Error);
-    assert!(finding.summary().contains("ck-striatum --check-config"));
+    assert!(finding.summary().contains("`ck config status`"));
     assert_eq!(
         finding.evidence(),
         [

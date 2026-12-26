@@ -2,8 +2,7 @@
 //! conversation affinity, pin generations, admissions and the demand they
 //! charge, short holds, runner observations, confirmed-exhaustion fences and
 //! per-admission refusal exclusions. Specification:
-//! `docs/designs/account-selection.md` ("Proposed protocol", "Affinity,
-//! persistence and freeze semantics"); the schema is migration 44.
+//! `docs/specs/model-routing.md` ("State"); the schema is migration 44.
 //!
 //! The routing module runs one whole admission (read demand, affinity and
 //! fences, decide, write the result) inside [`SqliteRouteStateStore::account_transaction`],
@@ -47,7 +46,7 @@ const END_LEASE_SQL: &str = "UPDATE account_affinity SET lease_valid_until = ?2 
 
 /// Read account-wide observation backoffs with `(now_ms, oldest_receipt_ms)`.
 /// The bound-kind predicates match migration 79's sparse partial index.
-pub const OBSERVATION_BACKOFFS_SQL: &str =
+const OBSERVATION_BACKOFFS_SQL: &str =
     "SELECT json_extract(e.value,'$.provider'),json_extract(e.value,'$.account_id'),\
      MAX(MIN(json_extract(e.value,'$.retry_at_ms'),o.received_at+3600000)) \
      FROM account_observation o,json_each(CASE WHEN o.kind='transient_backoff' AND o.bound=1 \

@@ -57,7 +57,6 @@ pub(crate) fn read_catalog(reply: &Value) -> Arc<CatalogSnapshot> {
     CatalogPage::read(&serde_json::to_vec(reply).unwrap(), true)
         .unwrap()
         .finish()
-        .unwrap()
 }
 
 pub(crate) fn api_plane_for(reply: &Value) -> Vec<u8> {

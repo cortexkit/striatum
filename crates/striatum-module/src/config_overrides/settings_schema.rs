@@ -404,13 +404,16 @@ fn account_field(node: &mut Map<String, Value>, owner: &str, field: &str) {
         // A missing override inherits the operator's current global setting.
         node.remove("default");
         node.insert("x-ck-inherits".into(), json!(format!("/accounts/{field}")));
-        let description = node["description"].as_str().unwrap();
-        node.insert(
-            "description".into(),
-            json!(format!(
-                "{description} Leave unset to use the default account setting."
-            )),
-        );
+        // A retired setting has no default that leaving it unset could select.
+        if node.get("deprecated") != Some(&json!(true)) {
+            let description = node["description"].as_str().unwrap();
+            node.insert(
+                "description".into(),
+                json!(format!(
+                    "{description} Leave unset to use the default account setting."
+                )),
+            );
+        }
     }
 
     let choices: &[(&str, &str, &str)] = match field {
@@ -489,7 +492,6 @@ pub(super) fn account_defaults() -> Value {
         "floors": policy.pool_floors,
         "weekly_reserve_percent": policy.reserve_seven_day,
         "max_hold": format!("{}s", policy.max_hold_s),
-        "unknown_reset_retry": format!("{}s", policy.unknown_reset_retry_ms / 1000),
         "paid_credits": policy.paid_credits,
     })
 }

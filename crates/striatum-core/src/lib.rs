@@ -14,7 +14,6 @@ pub mod account_wall;
 pub mod accounts;
 pub mod billing;
 pub mod blocks;
-pub mod break_glass;
 pub mod canonical_scores;
 pub mod failure_backoff;
 pub mod fence_lifetimes;
@@ -44,9 +43,6 @@ pub mod time_windows;
 pub mod usage_facts;
 
 pub use billing::{BillingPlane, BillingRate};
-pub use break_glass::{
-    live_billing_wall_error, relax_earliest_reset, BreakGlassCandidate, RelaxedSnapshot,
-};
 pub use failure_backoff::{
     classify_failure_attribution, failure_backoff_transition, is_terminal_send_failure,
     FailureAttribution, FailureBackoffConfig, FailureBackoffTransition,

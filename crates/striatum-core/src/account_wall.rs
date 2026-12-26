@@ -5,22 +5,6 @@ use serde_json::Value;
 /// The worker's existing retry interval for a transient failure without a hint.
 pub const TRANSIENT_BACKOFF_MS: i64 = 5_000;
 
-/// The credential or account identity recorded in a structured provider error.
-pub fn credential_in_error(error: &str) -> Option<String> {
-    let value = serde_json::from_str::<Value>(error).ok()?;
-    let provider = value.get("provider").unwrap_or(&value);
-    ["credential_id", "auth_selection", "account_ref"]
-        .iter()
-        .find_map(|key| {
-            provider
-                .get(key)
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|id| !id.is_empty())
-                .map(str::to_owned)
-        })
-}
-
 /// A transient provider error is not evidence that an account's quota ran out
 /// or that a model is unavailable, so it never blocks the model. Read the
 /// structured provider fields, never diagnostic prose.

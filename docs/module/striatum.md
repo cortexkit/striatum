@@ -235,10 +235,6 @@ How routing chooses which of your accounts serves each conversation:
 
 By default, routing keeps conversations on their account (`sticky`).
 
-### `/accounts/unknown_reset_retry`
-
-How long to wait before trying an account again when its quota reset time is unknown, written like `900s`, `15m` or `1h`. Default: `900s`.
-
 ### `/accounts/weekly_reserve_percent`
 
 Share of each weekly quota that no request may use, from 0 to 100 percent. Default: `1`. Setting it to `0` does not lift a provider-reported quota limit. Where saved resets are used when work would stop, work may use up the default share before it stops; a share that you set yourself always stays.
@@ -775,10 +771,6 @@ Prefer this provider's accounts with at least this percentage of quota remaining
 
 How routing chooses which of this provider's accounts serves each conversation, as described under `/accounts/strategy`. Omit it to use the `/accounts` value.
 
-### `/providers/accounts/unknown_reset_retry`
-
-How long to wait before trying one of this provider's accounts again when its reset time is unknown, written like `15m`. Omit it to use the `/accounts` value.
-
 ### `/providers/accounts/weekly_reserve_percent`
 
 This provider's weekly quota reserve, from 0 to 100 percent. Omit it to use `/accounts/weekly_reserve_percent`. Unlike `/providers/keep_free_percent`, this reserve applies to all requests.
@@ -940,7 +932,7 @@ Routing's program, `ck-striatum`, is in CortexKit's program folder rather than o
 
 ### Offline diagnostics
 
-`ck doctor` checks routing's settings file and whether `store.db` or `history.db` was upgraded by a newer routing build; `ck upgrade` installs the newest release in that case. Run `ck-striatum --check-config` to see why a settings file was rejected. `ck doctor --full` also checks both databases for damage; [Put a backup back](#put-a-backup-back) says what to do about a damaged `store.db`. A finding about `history.db` that says nothing has to be done is only for your information: routing replaces that file by itself.
+`ck doctor` checks routing's settings file and whether `store.db` or `history.db` was upgraded by a newer routing build; `ck upgrade` installs the newest release in that case. Run `ck config status` to see why a settings file was rejected. `ck doctor --full` also checks both databases for damage; [Put a backup back](#put-a-backup-back) says what to do about a damaged `store.db`. A finding about `history.db` that says nothing has to be done is only for your information: routing replaces that file by itself.
 
 The version and integrity checks, and the check that both files belong together, need routing stopped. If routing or another program has either database in use, `ck doctor` reports `store.in_use` and names the file it skipped. Files that a crashed routing left behind don't count as in use: the check reads them, including the newest changes in the write-ahead log. It reports `store.not_checked` if nobody seems to use a database but reading it isn't possible without changing a file, for example after an interrupted write, which routing undoes at its next start. The finding says why. An old journal of an unfinished database beside a restored file is reported as `store.old_journal` or `history.old_journal`: nothing is undone then. At its next start, routing renames the journal to `<file>.set-aside-journal`, writes one warning to its log and uses the restored file; you can delete the renamed journal. Checks are read-only and offer no automatic fixes. Routing writes logs to stderr, which the CortexKit service captures in `run/logs/striatum.stderr.log`; `ck doctor` reads that file for routing's log lines.
 

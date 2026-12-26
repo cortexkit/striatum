@@ -465,7 +465,15 @@ pub(crate) fn claim_no_seat_warning(workspace: &str, now_ms: u64) -> bool {
         return false;
     };
     match warned.get(workspace) {
-        Some(&at) if now_ms.saturating_sub(at) < NO_SEAT_WARNING_INTERVAL_MS => false,
+        // A warning dated ahead of this one was given before the clock was set
+        // back, and doesn't count as recent.
+        Some(&at)
+            if now_ms
+                .checked_sub(at)
+                .is_some_and(|age| age < NO_SEAT_WARNING_INTERVAL_MS) =>
+        {
+            false
+        }
         _ => {
             warned.insert(workspace.to_owned(), now_ms);
             true

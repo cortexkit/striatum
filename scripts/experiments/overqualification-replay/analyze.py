@@ -1,6 +1,5 @@
 #!/usr/bin/env python3
-"""Aggregate the replay output into the tables of
-reports/2026-10-02-overqualification-replay.md. Prints markdown to stdout."""
+"""Aggregate the replay output into tables. Prints markdown to stdout."""
 
 import json
 import os

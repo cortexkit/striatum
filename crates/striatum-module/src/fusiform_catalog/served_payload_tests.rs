@@ -50,7 +50,7 @@ fn catalog_snapshot(
     if request["arguments"]["paged"] == true {
         let page = decode::CatalogPage::read(reply, true)?;
         assert!(page.next_page_token.is_some());
-        page.finish()
+        Ok(page.finish())
     } else {
         decode_catalog_get(reply)
     }
@@ -625,7 +625,7 @@ fn gemini_live_golden_preserves_prior_catalog_facts_except_published_additions()
                     }"#;
                     page.append(decode::CatalogPage::read(additions, true).unwrap())
                         .unwrap();
-                    page.finish().unwrap()
+                    page.finish()
                 }
                 "catalog.get — cache lifetimes dated openai/gpt-6.1-sol"
                 | "catalog.get — cache lifetimes openai/gpt-6.1-sol"

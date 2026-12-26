@@ -466,8 +466,11 @@ pub struct DefaultAccountsPolicy {
     /// Wait for an account only when its quota will reset within this time.
     #[schemars(title = "Longest time to wait for a quota reset")]
     pub hold_when_reset_within: Option<AccountDuration>,
-    /// Wait this long before retrying an account with an unknown quota reset time.
-    #[schemars(title = "Retry delay when reset time is unknown")]
+    /// This setting has no effect any more: an account whose quota reset time is unknown is tried again after 15 minutes. You can remove it.
+    #[schemars(
+        title = "Retry delay when reset time is unknown (no longer used)",
+        extend("deprecated" = true)
+    )]
     pub unknown_reset_retry: Option<AccountDuration>,
     /// Allow calls to draw on the account's paid credits.
     #[schemars(title = "Allow paid credits")]

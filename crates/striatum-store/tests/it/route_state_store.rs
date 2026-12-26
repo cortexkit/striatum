@@ -9,11 +9,11 @@ use striatum_core::model_facts::{
     Confidence, ModelFact, ModelScores, RoutePricing, ScoreProvenance,
 };
 use striatum_core::{
-    admit_routes, derive_provider_key, make_capacity_key, make_route_key, relax_earliest_reset,
-    select_model_route, BreakGlassCandidate, CatalogFactField, DecisionInput,
-    DecisionOutcomeUpdate, ExclusionPolicy, FactSource, FailureBackoffConfig, ModelRequirements,
-    RouteFailureReason, RouteOutcome, RouteStateStore, RouteStateUpdate, RouteWallClass,
-    RoutingConfig, SelectModelRouteInput, UsageObservation, FAILURE_BACKOFF_INITIAL_MS,
+    admit_routes, derive_provider_key, make_capacity_key, make_route_key, select_model_route,
+    CatalogFactField, DecisionInput, DecisionOutcomeUpdate, ExclusionPolicy, FactSource,
+    FailureBackoffConfig, ModelRequirements, RouteFailureReason, RouteOutcome, RouteStateStore,
+    RouteStateUpdate, RouteWallClass, RoutingConfig, SelectModelRouteInput, UsageObservation,
+    FAILURE_BACKOFF_INITIAL_MS,
 };
 use striatum_store::{
     dev_descriptor, DecisionListFilter, FusiformCatalogCursor, FusiformFactUpdate,
@@ -1550,7 +1550,7 @@ fn build_snapshot_propagates_capacity_shared_signals() {
 }
 
 #[test]
-fn wall_classes_round_trip_and_a_null_legacy_class_keeps_break_glass_behavior() {
+fn wall_classes_round_trip_and_a_legacy_row_has_none() {
     let rig = Rig::new("wall-class-round-trip");
     let store = rig.open();
     let billing_error = "personal-team-blocked:spending-limit: You have run out of credits or need a Grok subscription";
@@ -1616,34 +1616,11 @@ fn wall_classes_round_trip_and_a_null_legacy_class_keeps_break_glass_behavior() 
         .unwrap();
     assert_eq!(raw, "quota");
     assert_eq!(snapshot.by_route["legacy/pre-migration"].wall_class, None);
-
-    assert!(
-        relax_earliest_reset(
-            &snapshot,
-            &[BreakGlassCandidate {
-                route_key: "xai/grok-4.6".into(),
-                capacity_key: "xai/grok-4.6".into(),
-            }]
-        )
-        .is_none(),
-        "a live billing wall is not relaxable"
-    );
-    assert!(
-        relax_earliest_reset(
-            &snapshot,
-            &[BreakGlassCandidate {
-                route_key: "legacy/pre-migration".into(),
-                capacity_key: "legacy/pre-migration".into(),
-            }]
-        )
-        .is_some(),
-        "a NULL class preserves the pre-migration break-glass rule"
-    );
 }
 
 #[test]
-fn persisted_double_mirror_break_glass_clears_only_the_rejected_candidate() {
-    let rig = Rig::new("break-glass-double-mirror");
+fn a_stored_quota_wall_closes_its_route_until_both_scopes_are_clear() {
+    let rig = Rig::new("quota-wall-both-scopes");
     let store = rig.open();
     let route = fact("p", "candidate");
     let route_key = make_route_key("p", "candidate", None);
@@ -1659,16 +1636,6 @@ fn persisted_double_mirror_break_glass_clears_only_the_rejected_candidate() {
             },
         )
         .unwrap();
-    store
-        .update_route_state(
-            "p/not-a-candidate",
-            "p/not-a-candidate",
-            &RouteStateUpdate {
-                quota_exhausted_until: Some(2_000.0),
-                ..Default::default()
-            },
-        )
-        .unwrap();
 
     let snapshot = store.build_snapshot(1_000.0).unwrap();
     assert_eq!(
@@ -1679,70 +1646,42 @@ fn persisted_double_mirror_break_glass_clears_only_the_rejected_candidate() {
         snapshot.by_capacity[&capacity_key].quota_exhausted_until,
         Some(5_000.0)
     );
-    let available_models = std::collections::HashSet::from([route_key.clone()]);
-    let blocked = select_model_route(SelectModelRouteInput {
-        target_agent: "mason".into(),
-        target_is_head: false,
-        requirements: ModelRequirements { iq: 10.0, eq: 0.0 },
-        available_models: available_models.clone(),
-        facts: vec![route.clone()],
-        runtime_snapshot: Some(snapshot.clone()),
-        exclude_route_keys: Vec::new(),
-        operator_exclude_keys: Vec::new(),
+    let select = |snapshot| {
+        select_model_route(SelectModelRouteInput {
+            target_agent: "mason".into(),
+            target_is_head: false,
+            requirements: ModelRequirements { iq: 10.0, eq: 0.0 },
+            available_models: std::collections::HashSet::from([route_key.clone()]),
+            facts: vec![route.clone()],
+            runtime_snapshot: Some(snapshot),
+            exclude_route_keys: Vec::new(),
+            operator_exclude_keys: Vec::new(),
 
-        required_capabilities: None,
-        is_subscription_route: None,
-        min_best_effort_adequacy: None,
-        prefer_prompt_cache: false,
-        providers_without_prompt_cache: std::collections::HashSet::new(),
-        providers_without_cache_write_reports: std::collections::HashSet::new(),
-    });
+            required_capabilities: None,
+            is_subscription_route: None,
+            min_best_effort_adequacy: None,
+            prefer_prompt_cache: false,
+            providers_without_prompt_cache: std::collections::HashSet::new(),
+            providers_without_cache_write_reports: std::collections::HashSet::new(),
+        })
+    };
     assert_eq!(
-        blocked.unwrap_err().reason,
+        select(snapshot.clone()).unwrap_err().reason,
         RouteFailureReason::QuotaOrCooldownExhausted
     );
 
-    let relaxed = relax_earliest_reset(
-        &snapshot,
-        &[BreakGlassCandidate {
-            route_key: route_key.clone(),
-            capacity_key: capacity_key.clone(),
-        }],
-    )
-    .expect("rejected candidate is exhausted");
-    assert_eq!(relaxed.route_key, route_key);
-    assert_eq!(
-        relaxed.snapshot.by_route[&route_key].quota_exhausted_until,
-        None
-    );
-    assert_eq!(
-        relaxed.snapshot.by_capacity[&capacity_key].quota_exhausted_until,
-        None
-    );
-    assert_eq!(
-        relaxed.snapshot.by_route["p/not-a-candidate"].quota_exhausted_until,
-        Some(2_000.0)
-    );
-
-    let selected = select_model_route(SelectModelRouteInput {
-        target_agent: "mason".into(),
-        target_is_head: false,
-        requirements: ModelRequirements { iq: 10.0, eq: 0.0 },
-        available_models,
-        facts: vec![route],
-        runtime_snapshot: Some(relaxed.snapshot),
-        exclude_route_keys: Vec::new(),
-        operator_exclude_keys: Vec::new(),
-
-        required_capabilities: None,
-        is_subscription_route: None,
-        min_best_effort_adequacy: None,
-        prefer_prompt_cache: false,
-        providers_without_prompt_cache: std::collections::HashSet::new(),
-        providers_without_cache_write_reports: std::collections::HashSet::new(),
-    })
-    .expect("clearing both mirrors admits the candidate");
-    assert_eq!(selected.route_key, route_key);
+    let mut cleared = snapshot;
+    for state in [
+        cleared.by_route.get_mut(&route_key),
+        cleared.by_capacity.get_mut(&capacity_key),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        state.quota_exhausted_until = None;
+        state.cooldown_until = None;
+    }
+    assert_eq!(select(cleared).unwrap().route_key, route_key);
 }
 
 // ── Observed generation speed ──────────────────────────────────

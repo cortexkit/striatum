@@ -38,10 +38,6 @@ Prefer accounts with at least this percentage of quota remaining, from 0 to 100.
 
 How routing chooses which of your accounts serves each conversation.
 
-## accounts.unknown_reset_retry
-
-Wait this long before retrying an account whose reset time is unknown. Use seconds (`s`), minutes (`m`), or hours (`h`).
-
 ## accounts.weekly_reserve_percent
 
 Share of each weekly quota that no request may use, from 0 to 100 percent. Default: `1`. Set to `0` to use all quota that the provider still reports as available. Where saved resets are used when work would stop, work may use up the default share before it stops. A share that you set here always stays, even if you set `1`.

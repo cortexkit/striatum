@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use super::pools::PoolKey;
 use super::types::{CandidateRef, ConversationKeySource, EpochMs, GeneralWindow, ModelFamily};
 
-/// Reading age band (design, "Insula input and conservative degraded behavior").
+/// Reading age band.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AgeBand {
@@ -517,7 +517,7 @@ pub enum RefusalCode {
 pub struct Refusal {
     pub code: RefusalCode,
     pub retryable: bool,
-    /// `None` when the design names no retry time for the code.
+    /// `None` when no time to retry is known for the code.
     pub retry_after_s: Option<u64>,
 }
 
@@ -558,6 +558,7 @@ impl Decision {
         }
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub fn account_note(&self, account_id: &str) -> Option<&AccountNote> {
         self.explanation
             .accounts

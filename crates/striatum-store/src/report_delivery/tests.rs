@@ -794,7 +794,7 @@ fn crash_before_commit_rolls_back_and_after_commit_replays_without_effects() {
 }
 
 #[test]
-fn call_counts_keep_partial_window_across_restart_and_sum_staggered_instances() {
+fn call_counts_keep_their_window_across_a_restart() {
     let descriptor = descriptor();
     let store = SqliteRouteStateStore::open(&descriptor).unwrap();
     store
@@ -809,19 +809,9 @@ fn call_counts_keep_partial_window_across_restart_and_sum_staggered_instances() 
     store
         .record_routing_call("route.select", "legacy", "reserved:prefrontal")
         .unwrap();
-    let first = store.routing_call_counts().unwrap();
-    assert_eq!(first.started_at_ms, 100);
-    assert_eq!(first.counts[0].calls, 2);
-    let second = RoutingCallCounts {
-        started_at_ms: 200,
-        counts: vec![RoutingCallCount {
-            calls: 3,
-            ..first.counts[0].clone()
-        }],
-    };
-    let total = RoutingCallCounts::combine(&[first, second]).unwrap();
-    assert_eq!(total.started_at_ms, 200);
-    assert_eq!(total.counts[0].calls, 5);
+    let counts = store.routing_call_counts().unwrap();
+    assert_eq!(counts.started_at_ms, 100);
+    assert_eq!(counts.counts[0].calls, 2);
 }
 
 #[test]

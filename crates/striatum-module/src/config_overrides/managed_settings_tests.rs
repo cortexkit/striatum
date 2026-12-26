@@ -156,6 +156,33 @@ fn managed_settings_refuse_removed_account_spending_limits() {
     }
 }
 
+/// A settings file that already names the retired setting must stay valid.
+#[test]
+fn the_retired_retry_delay_is_accepted_and_changes_nothing() {
+    let policy = |document: &str| {
+        let config = super::parse_config(document).unwrap();
+        let provider = config.providers.get("p").map(|provider| &provider.accounts);
+        super::allocator_policy_from(&config.accounts, provider).unwrap()
+    };
+    for document in [
+        r#"{"accounts":{"unknown_reset_retry":"2h"}}"#,
+        r#"{"providers":{"p":{"accounts":{"unknown_reset_retry":"1m"}}}}"#,
+    ] {
+        validate_document(document).unwrap();
+        assert_eq!(policy(document), policy("{}"), "{document}");
+    }
+
+    let schema: serde_json::Value = serde_json::from_str(&super::routing_config_schema()).unwrap();
+    for table in ["DefaultAccountsPolicy", "ProviderAccountsPolicy"] {
+        let field = &schema["$defs"][table]["properties"]["unknown_reset_retry"];
+        assert_eq!(field["deprecated"], true, "{table}: {field}");
+        assert!(
+            field["description"].as_str().unwrap().contains("no effect"),
+            "{table}: {field}"
+        );
+    }
+}
+
 #[test]
 fn panel_cross_field_rules_are_checked_in_settings_validation() {
     let missing =
@@ -369,7 +396,7 @@ fn schema_pins_field_metadata_and_omission() {
         ("CapSettings", "/accounts/* /models/* /plans/* /providers/*"),
         ("ConsumerPolicy", "/below_bar /context_tokens /eq /iq /ladder /ladder/* /max_output_tokens /mode /owner /pay_per_token /pin /projects/* /runner /runners /runners/* /service_tier /service_tiers /service_tiers/* /tool_capabilities /tool_capabilities/* /workload"),
         ("ConsumerRunnerPolicy", "/harness /routes /routes/* /tool_capabilities/*"),
-        ("DefaultAccountsPolicy", "/floors/* /hold_when_reset_within /order/* /soft_quota_remaining_percent"),
+        ("DefaultAccountsPolicy", "/floors/* /hold_when_reset_within /order/* /soft_quota_remaining_percent /unknown_reset_retry"),
         ("ModelFactOverride", "/automatic_for /automatic_for/* /cost_per_mtok_out /elo /eq /not_for /not_for/* /only_for /only_for/* /output_tokens_per_second /pin_only /pin_only_for /pin_only_for/* /service_tier /speed_multiplier /subscription /subscription_multiplier /vision"),
         ("ModelLimits", "/* /alfonsos/* /alfonsos/*/*"),
         ("ModelLimitRule", "/context_tokens /output_tokens /workloads/*"),
@@ -543,17 +570,18 @@ fn schema_publishes_titled_account_choices_and_inheriting_overrides() {
         assert!(node.get("default").is_none(), "{field}");
         assert_eq!(node["x-ck-required"], false, "{field}");
         assert!(
-            node["description"]
-                .as_str()
-                .unwrap()
-                .ends_with("Leave unset to use the default account setting."),
+            node["deprecated"] == true
+                || node["description"]
+                    .as_str()
+                    .unwrap()
+                    .ends_with("Leave unset to use the default account setting."),
             "{field}"
         );
         assert_eq!(
             global[field].get("default").is_some(),
             !matches!(
                 field.as_str(),
-                "hold_when_reset_within" | "soft_quota_remaining_percent"
+                "hold_when_reset_within" | "soft_quota_remaining_percent" | "unknown_reset_retry"
             ),
             "{field}"
         );

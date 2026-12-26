@@ -2,9 +2,8 @@
 //! views, conversation affinity, confirmed-exhaustion fences, per-principal
 //! refusal exclusions, admission demand, the operator override and policy.
 //!
-//! Field names follow `docs/designs/account-selection.md` ("Proposed protocol",
-//! "New-session rule", "Exhaustion is evidence", "Insula input"). Times are
-//! epoch milliseconds on routing's clock unless a name says otherwise.
+//! Times are epoch milliseconds on routing's clock unless a name says
+//! otherwise.
 
 use serde::{Deserialize, Serialize};
 
@@ -325,7 +324,7 @@ impl FenceScope {
     }
 }
 
-/// Which confirmation source created a fence ("Exhaustion is evidence").
+/// Which confirmation source created a fence.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ConfirmationSource {
@@ -512,8 +511,7 @@ pub struct ScopeIdMapping {
 pub(super) const PRODUCER_SCOPE_IDS: &[(&str, u32, ModelFamily)] =
     &[("Fable", 10_080, ModelFamily::Fable)];
 
-/// Routing policy for account selection. `Default` carries the design's
-/// initial values.
+/// Routing policy for account selection. `Default` carries the built-in values.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AllocatorPolicy {
     #[serde(default)]
@@ -563,10 +561,6 @@ pub struct AllocatorPolicy {
     /// it from the vault listing; it is not part of the published policy.
     #[serde(skip)]
     pub account_workspaces: std::collections::BTreeMap<String, String>,
-    /// When a block has no known reset and no Retry-After hint, the next
-    /// admission may try the account this long after confirmation.
-    #[serde(default = "default_unknown_reset_retry_ms")]
-    pub unknown_reset_retry_ms: i64,
     /// Readings younger than this are in the full band.
     pub full_band_ms: i64,
     /// Readings at least this old are in the excluded band.
@@ -590,12 +584,6 @@ pub struct AllocatorPolicy {
     /// `quota_model_pools`). Not part of the published policy.
     #[serde(skip)]
     pub model_pools: Vec<crate::quota_extract::ModelPool>,
-}
-
-/// Fifteen minutes, the quota overlay's own recheck horizon for a window with no
-/// reported reset.
-fn default_unknown_reset_retry_ms() -> i64 {
-    crate::quota::NO_RESET_REPROBE_HORIZON_MS as i64
 }
 
 fn default_max_hold_s() -> u64 {
@@ -628,7 +616,6 @@ impl Default for AllocatorPolicy {
             account_request_principals: Vec::new(),
             account_order: Vec::new(),
             account_workspaces: Default::default(),
-            unknown_reset_retry_ms: default_unknown_reset_retry_ms(),
             full_band_ms: 5 * 60_000,
             excluded_band_ms: 20 * 60_000,
             discounted_floor_factor: 0.25,

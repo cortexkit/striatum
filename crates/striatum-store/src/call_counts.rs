@@ -40,39 +40,6 @@ pub struct RoutingCallCounts {
     pub counts: Vec<RoutingCallCount>,
 }
 
-impl RoutingCallCounts {
-    /// Every instance must have observed the entire window: the latest start
-    /// bounds the shared window, while a call on any instance counts.
-    pub fn combine(instances: &[Self]) -> Option<Self> {
-        let started_at_ms = instances.iter().map(|s| s.started_at_ms).max()?;
-        let mut counts = BTreeMap::<(String, String, String), (u64, i64)>::new();
-        for instance in instances {
-            for row in &instance.counts {
-                let aggregate = counts
-                    .entry((row.method.clone(), row.shape.clone(), row.principal.clone()))
-                    .or_default();
-                aggregate.0 += row.calls;
-                aggregate.1 = aggregate.1.max(row.last_called_at_ms);
-            }
-        }
-        Some(Self {
-            started_at_ms,
-            counts: counts
-                .into_iter()
-                .map(
-                    |((method, shape, principal), (calls, last_called_at_ms))| RoutingCallCount {
-                        method,
-                        shape,
-                        principal,
-                        calls,
-                        last_called_at_ms,
-                    },
-                )
-                .collect(),
-        })
-    }
-}
-
 /// The error itself holds the lock, so it can't be handed on.
 fn poisoned<T>(error: std::sync::PoisonError<T>) -> RouteStateStoreError {
     err(error.to_string())
@@ -162,43 +129,48 @@ impl SqliteRouteStateStore {
         // Keep the persisted read and pending snapshot on one side of a flush,
         // so the same batch cannot appear in both or disappear between them.
         let _flushing = self.call_counts.flushing.lock().map_err(poisoned)?;
-        let persisted = self.store.with_conn(|conn: &Connection| {
-            let started_at_ms = conn.query_row(
-                "SELECT started_at_ms FROM routing_call_window WHERE singleton=1", [], |row| row.get(0),
+        let (started_at_ms, mut counts) = self
+            .store
+            .with_conn(|conn: &Connection| {
+                let started_at_ms: i64 = conn.query_row(
+                    "SELECT started_at_ms FROM routing_call_window WHERE singleton=1",
+                    [],
+                    |row| row.get(0),
+                )?;
+                let mut statement = conn.prepare(
+                "SELECT method, shape, principal, calls, last_called_at_ms FROM routing_call_count",
             )?;
-            let mut statement = conn.prepare(
-                "SELECT method, shape, principal, calls, last_called_at_ms FROM routing_call_count ORDER BY method, shape, principal",
-            )?;
-            let counts = statement.query_map([], |row| Ok(RoutingCallCount {
-                method: row.get(0)?, shape: row.get(1)?, principal: row.get(2)?, calls: crate::sql_integer::get_u64(row, 3)?, last_called_at_ms: row.get(4)?,
-            }))?.collect::<rusqlite::Result<Vec<_>>>()?;
-            Ok(RoutingCallCounts { started_at_ms, counts })
-        }).map_err(err)?;
-        let counts = self
-            .call_counts
-            .pending
-            .lock()
-            .map_err(poisoned)?
-            .deltas
-            .iter()
-            .map(
-                |((method, shape, principal), (calls, last_called_at_ms))| RoutingCallCount {
-                    method: method.clone(),
-                    shape: shape.clone(),
-                    principal: principal.clone(),
-                    calls: *calls,
-                    last_called_at_ms: *last_called_at_ms,
-                },
-            )
-            .collect();
-        Ok(RoutingCallCounts::combine(&[
-            persisted,
-            RoutingCallCounts {
-                started_at_ms: i64::MIN,
-                counts,
-            },
-        ])
-        .unwrap())
+                let counts = statement
+                    .query_map([], |row| {
+                        Ok((
+                            (row.get(0)?, row.get(1)?, row.get(2)?),
+                            (crate::sql_integer::get_u64(row, 3)?, row.get(4)?),
+                        ))
+                    })?
+                    .collect::<rusqlite::Result<CallDeltas>>()?;
+                Ok((started_at_ms, counts))
+            })
+            .map_err(err)?;
+        for (key, (calls, last)) in &self.call_counts.pending.lock().map_err(poisoned)?.deltas {
+            let count = counts.entry(key.clone()).or_default();
+            count.0 += calls;
+            count.1 = count.1.max(*last);
+        }
+        Ok(RoutingCallCounts {
+            started_at_ms,
+            counts: counts
+                .into_iter()
+                .map(
+                    |((method, shape, principal), (calls, last_called_at_ms))| RoutingCallCount {
+                        method,
+                        shape,
+                        principal,
+                        calls,
+                        last_called_at_ms,
+                    },
+                )
+                .collect(),
+        })
     }
 }
 

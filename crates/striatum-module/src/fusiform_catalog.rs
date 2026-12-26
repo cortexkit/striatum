@@ -1212,7 +1212,7 @@ pub(crate) fn decode_catalog_get(
 ) -> Result<Arc<CatalogSnapshot>, FusiformCatalogError> {
     let page = decode::CatalogPage::read(bytes.as_ref(), false)?;
     drop(bytes);
-    page.finish()
+    Ok(page.finish())
 }
 
 #[cfg(test)]
@@ -1492,32 +1492,53 @@ fn decode_model_entry(
 /// decode would repeat without news; a new version is worth one line even if
 /// the list is unchanged.
 fn report_unreadable_entries_once(catalog_version: i64, unreadable: &[(String, String)]) {
-    const NAMED: usize = 3;
     static LAST_REPORTED_VERSION: Mutex<Option<i64>> = Mutex::new(None);
-    if unreadable.is_empty() {
+    report_skipped_once(
+        &LAST_REPORTED_VERSION,
+        catalog_version,
+        "unreadable entries, their stored routes left unchanged",
+        unreadable,
+    );
+}
+
+/// The same for the rows that a catalog lists beside its models.
+fn report_left_out_rows_once(catalog_version: i64, left_out: &[(String, String)]) {
+    static LAST_REPORTED_VERSION: Mutex<Option<i64>> = Mutex::new(None);
+    report_skipped_once(
+        &LAST_REPORTED_VERSION,
+        catalog_version,
+        "unusable rows beside the models",
+        left_out,
+    );
+}
+
+fn report_skipped_once(
+    last_reported_version: &Mutex<Option<i64>>,
+    catalog_version: i64,
+    what: &str,
+    skipped: &[(String, String)],
+) {
+    const NAMED: usize = 3;
+    if skipped.is_empty() {
         return;
     }
-    let Ok(mut last) = LAST_REPORTED_VERSION.lock() else {
+    let Ok(mut last) = last_reported_version.lock() else {
         return;
     };
     if *last == Some(catalog_version) {
         return;
     }
     *last = Some(catalog_version);
-    let named = unreadable
+    let named = skipped
         .iter()
         .take(NAMED)
         .map(|(key, reason)| format!("{key} ({reason})"))
         .collect::<Vec<_>>()
         .join(", ");
-    let more = if unreadable.len() > NAMED {
-        ", ..."
-    } else {
-        ""
-    };
+    let more = if skipped.len() > NAMED { ", ..." } else { "" };
     eprintln!(
-        "[striatum] fusiform catalog version {catalog_version}: skipped {} unreadable entries, their stored routes left unchanged: {named}{more}",
-        unreadable.len()
+        "[striatum] fusiform catalog version {catalog_version}: skipped {} {what}: {named}{more}",
+        skipped.len()
     );
 }
 

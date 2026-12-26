@@ -101,8 +101,7 @@ pub struct RouteRuntimeState {
     /// still hold bought credit that the settings keep from this request. Then
     /// `quota_exhausted_until` closes the route but isn't a time it recovers.
     pub needs_purchased_credit: bool,
-    /// Provider reset for this selection's consumer and serving identity. Unlike
-    /// quota telemetry this cannot be bypassed by a speculative break-glass probe.
+    /// Provider reset for this selection's consumer and serving identity.
     pub provider_reset_until: Option<f64>,
     /// The vault credentials that would serve this route, all of which the
     /// provider refused permanently, so automatic selection rejects the route.
@@ -819,8 +818,7 @@ pub(crate) fn merged_runtime_state(
             };
         // Hard blocks compose across both scopes: a stale route deadline cannot
         // shorten a live capacity-wide block. The wall's typed cause and error text
-        // are not merged here: break-glass reads them per scope from the snapshot
-        // (live_billing_wall_error), and no selection arm reads the merged copy.
+        // are not merged here, because no selection arm reads the merged copy.
         merged.cooldown_until = latest_deadline(merged.cooldown_until, route_state.cooldown_until);
         merged.quota_exhausted_until = latest_deadline(
             merged.quota_exhausted_until,
@@ -3091,8 +3089,8 @@ pub(crate) fn classify_empty_admission(rejected: &[RejectedRoute]) -> RouteFailu
     let reasons: HashSet<&str> = rejected.iter().map(|r| r.reason.as_str()).collect();
     // Prioritize the most RECOVERABLE/actionable signal, even when reasons are
     // mixed. A quota/cooldown-blocked route passed the capability gates, so its
-    // presence means a capable route merely needs to reset: break-glass can
-    // relax it. This must win over "not_available" peers.
+    // presence means a capable route merely needs to reset. This must win over
+    // "not_available" peers.
     if reasons.contains("quota_exhausted")
         || reasons.contains("cooldown_active")
         || reasons.contains("backoff_active")

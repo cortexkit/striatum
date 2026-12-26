@@ -1,11 +1,9 @@
 //! Account selection: the pure allocator behind `route.account_for`.
 //!
-//! Specification: `docs/designs/account-selection.md` ("New-session rule:
-//! sticky-balanced first", "Exhaustion is evidence, not a status-word
-//! shortcut", "Insula input and conservative degraded behavior"). This module
-//! holds only pure decisions. SQLite transactions and migrations belong to
-//! routing-store; the wire, inventory, polling and observations belong to
-//! routing-module.
+//! Specification: `docs/specs/model-routing.md` ("State" and "Routing and
+//! refresh"). This module holds only pure decisions. SQLite transactions and
+//! migrations belong to routing-store; the wire, inventory, polling and
+//! observations belong to routing-module.
 //!
 //! - [`decide`] picks the account for one admission and explains why.
 //! - [`evidence::confirm_exhaustion`] decides whether one observation confirms

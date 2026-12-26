@@ -46,7 +46,7 @@ pub(crate) fn every_row(edit: impl Fn(&mut Value)) -> Arc<CatalogSnapshot> {
     for page in pages {
         catalog.append(page).unwrap();
     }
-    catalog.finish().unwrap()
+    catalog.finish()
 }
 
 pub(crate) fn snapshot() -> Arc<CatalogSnapshot> {
@@ -66,7 +66,7 @@ pub(crate) fn snapshot() -> Arc<CatalogSnapshot> {
             "catalog.get — speed twin Fireworks DeepSeek Flash 1214 base",
         ))
         .unwrap();
-    snapshot.finish().unwrap()
+    snapshot.finish()
 }
 
 #[test]

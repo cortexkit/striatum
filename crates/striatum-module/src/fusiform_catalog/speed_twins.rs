@@ -105,7 +105,7 @@ mod tests {
         let mut page = CatalogPage::read(first.to_string().as_bytes(), true).unwrap();
         page.append(CatalogPage::read(second.to_string().as_bytes(), true).unwrap())
             .unwrap();
-        let snapshot = page.finish().unwrap();
+        let snapshot = page.finish();
         assert_eq!(
             snapshot.speed_twin_ids().collect::<Vec<_>>(),
             [("p", "twin")]
