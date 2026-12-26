@@ -162,7 +162,7 @@ async fn reassigning_after_a_restart_asks_under_the_runs_own_id() {
     let (subject, runner) = setup(true, false).await;
     let owner = Provider::register(
         &subject.harness(),
-        running_owner(),
+        searching_owner(),
         vec![Some(allow()), Some(allow()), Some(allow())],
     )
     .await;
@@ -194,7 +194,7 @@ async fn a_move_after_restart_respects_the_new_keys_limit_without_releasing_the_
     let (subject, runner) = setup(true, false).await;
     let owner = Provider::register(
         &subject.harness(),
-        running_owner(),
+        searching_owner(),
         vec![Some(allow()), Some(refuse())],
     )
     .await;

@@ -213,7 +213,7 @@ async fn play(
 }
 
 async fn tracker(subject: &KitSubject, answers: Vec<Option<Value>>) -> Provider {
-    Provider::register(&subject.harness(), running_owner(), answers).await
+    Provider::register(&subject.harness(), searching_owner(), answers).await
 }
 
 #[tokio::test]

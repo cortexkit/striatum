@@ -84,7 +84,7 @@ async fn three_keys() -> (KitSubject, Route) {
 }
 
 async fn tracker(subject: &KitSubject, answers: Vec<Reply>) -> Provider {
-    Provider::script(&subject.harness(), running_owner(), answers).await
+    Provider::script(&subject.harness(), searching_owner(), answers).await
 }
 
 /// Nothing that the spending checks keep in memory outlives a restart.
@@ -94,7 +94,7 @@ fn restart(subject: &KitSubject, owner: &Provider) {
     credentials.spending_tracker = Default::default();
     credentials
         .spending_tracker
-        .replace_catalog(&running_owner(), &owner.consumer);
+        .replace_catalog(&searching_owner(), &owner.consumer);
 }
 
 /// Start the run on its first key, and return the request that moves it away.
@@ -502,6 +502,109 @@ async fn a_card_of_one_reassignment_doesnt_approve_the_key_of_the_next() {
         ask["request_id"],
         extension(Reassign, &next, &ask["credential_id"])
     );
+}
+
+/// An old tracker could take the search for a changed question and close the run's
+/// card, and could answer the question about the new key with the old key's hold.
+/// So routing sends it neither, and the move waits for the update.
+#[tokio::test]
+async fn a_move_without_a_known_hold_waits_until_an_old_tracker_is_updated() {
+    for form in FORMS {
+        let (subject, runner) = setup(true, false).await;
+        let owner = Provider::register(
+            &subject.harness(),
+            running_owner(),
+            vec![Some(allow()), Some(allow()), Some(allow())],
+        )
+        .await;
+        let (first, params) = start(&runner, form).await;
+        let modules = |modules: Value| {
+            let shared = subject.harness().credentials();
+            let credentials = shared.lock().unwrap();
+            credentials
+                .spending_tracker
+                .replace_catalog(&modules, &owner.consumer);
+        };
+        restart(&subject, &owner);
+        modules(running_owner());
+        for attempt in [1, 2] {
+            let params = again(form, &params, attempt);
+            let (ty, answer) = runner.call("route.account_for", &params).await;
+            let detail = if form == Continue {
+                assert_eq!(ty, FrameType::Response, "{answer}");
+                let hold = &answer["result"];
+                assert_eq!(hold["kind"], "hold", "{answer}");
+                assert_eq!(hold["routing_code"], "account_selection_unavailable");
+                assert!(hold["until_ms"].as_u64().unwrap() > crate::now_ms());
+                assert!(hold["detail"]["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains("Spending Tracker needs an update"));
+                hold["detail"].clone()
+            } else {
+                assert_eq!(ty, FrameType::Error, "{form:?}: {answer}");
+                assert_eq!(answer["code"], "account_selection_unavailable");
+                assert!(answer["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains("Spending Tracker needs an update"));
+                no_admission(&subject, "fixture-moved");
+                answer["detail"].clone()
+            };
+            assert_eq!(detail["cause"], "spending_tracker_update_needed");
+            assert_eq!(detail["retry_after_ms"], 60_000, "{form:?}: {detail}");
+            assert!(!matches!(
+                cortexkit_role_routing::refusals::retry_class(
+                    "account_selection_unavailable",
+                    &detail
+                ),
+                cortexkit_role_routing::refusals::RetryClass::Permanent
+            ));
+            assert_eq!(calls(&owner).len(), 1, "{form:?}: no verdict was asked");
+        }
+
+        modules(searching_owner());
+        granted(&runner, form, &again(form, &params, 3)).await;
+        let asked = calls(&owner);
+        assert_eq!(asked.len(), 3, "{form:?}: {asked:?}");
+        looks_for_hold(&asked[1]);
+        checks_new_key(&asked[2], &first);
+        assert_eq!(asked[2]["params"]["hold_id"], HOLD);
+    }
+}
+
+/// The update is needed for the search alone. An old tracker still extends a hold
+/// that routing knows, and without any tracker a move goes on as before.
+#[tokio::test]
+async fn an_old_or_absent_tracker_changes_nothing_else_about_a_move() {
+    for form in FORMS {
+        let (subject, runner) = setup(true, false).await;
+        let owner = Provider::register(
+            &subject.harness(),
+            running_owner(),
+            vec![Some(allow()), Some(allow())],
+        )
+        .await;
+        let (_, params) = start(&runner, form).await;
+        granted(&runner, form, &params).await;
+        let asked = calls(&owner);
+        assert_eq!(asked.len(), 2, "{form:?}: {asked:?}");
+        assert_eq!(asked[1]["params"]["hold_id"], HOLD, "{form:?}");
+
+        let (subject, runner) = setup(true, false).await;
+        let owner = tracker(&subject, vec![Reply::Now(allow())]).await;
+        let (_, params) = start(&runner, form).await;
+        restart(&subject, &owner);
+        subject
+            .harness()
+            .credentials()
+            .lock()
+            .unwrap()
+            .spending_tracker
+            .replace_catalog(&json!([]), &owner.consumer);
+        granted(&runner, form, &params).await;
+        assert_eq!(calls(&owner).len(), 1, "{form:?}");
+    }
 }
 
 /// The person approved a key that is gone by now. The next key has its own limit.

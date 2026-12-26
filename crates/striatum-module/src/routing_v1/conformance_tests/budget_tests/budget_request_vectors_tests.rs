@@ -466,7 +466,7 @@ async fn capture_found_hold(samples: &mut BTreeMap<String, Vec<u8>>, reassign: b
     let refused = sample_refuse();
     let owner = RawOwner::register(
         &subject.harness(),
-        running_owner(),
+        searching_owner(),
         vec![
             Some(found.clone()),
             Some(found.clone()),
@@ -544,7 +544,7 @@ async fn capture_continuation_fresh(samples: &mut BTreeMap<String, Vec<u8>>) {
     let card = sample_pending(SAMPLE_CARD_FRESH);
     let owner = RawOwner::register(
         &subject.harness(),
-        running_owner(),
+        searching_owner(),
         vec![Some(open.clone()), Some(open.clone()), Some(card.clone())],
     )
     .await;

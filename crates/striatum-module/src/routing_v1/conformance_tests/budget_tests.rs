@@ -242,6 +242,11 @@ fn running_owner() -> Value {
     json!([{"module_id":BUDGET_MODULE,"state":"running","capabilities":{"provides":["budget/v1"]},"roles":[],"control_ops":[]}])
 }
 
+/// A Spending Tracker that can look for the hold of a run that moves.
+fn searching_owner() -> Value {
+    unpriced_tests::owner_with(&[cortexkit_role_budget::BUDGET_RUN_ESTIMATE_CAPABILITY])
+}
+
 async fn setup(paid: bool, one: bool) -> (KitSubject, Route) {
     let subject = KitSubject {
         observe_blocks: Mutex::new(false),
@@ -580,7 +585,7 @@ async fn fresh_continuation_selection_rechecks_the_existing_card_under_the_run_i
     let card = json!({"decision":"pending","limit":limit(),"card_id":"fixture-card"});
     let owner = Provider::register(
         &subject.harness(),
-        running_owner(),
+        searching_owner(),
         vec![
             Some(json!({"decision":"allow"})),
             // Nothing is held for the run yet.

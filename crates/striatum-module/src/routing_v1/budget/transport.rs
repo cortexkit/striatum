@@ -117,6 +117,8 @@ impl Endpoint {
         &self.owner.module
     }
 
+    /// The version that takes a run's estimate also returns a hold by its request
+    /// id alone, so a search for the hold can't change what the id stands for.
     pub(super) fn accepts_run_estimate(&self) -> bool {
         self.owner.run_estimate
     }

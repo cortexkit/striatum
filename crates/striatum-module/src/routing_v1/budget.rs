@@ -202,7 +202,7 @@ enum Phase {
         run: Arc<Mutex<Option<ServedRun>>>,
         changed: Arc<Mutex<Option<Refusal>>>,
     },
-    Hold(SpendLimitReached),
+    Hold(ContinueHold),
 }
 
 #[derive(Clone, Debug)]
@@ -371,6 +371,27 @@ fn run_moved() -> Refusal {
     Refusal::new(
         RefusalCode::parse("account_selection_unavailable"),
         "The run on the chosen login ended or changed while routing was checking the spending limit. Retry the admission.",
+    )
+}
+
+/// How long a move waits before it asks whether the Spending Tracker was updated.
+const UPDATE_RETRY_S: u64 = 60;
+
+/// The Spending Tracker is too old to look for a run's hold: it could take the
+/// search for a changed question and close the card that the run has open.
+/// Without the search, its answer could be about the key that the run leaves.
+fn tracker_update_needed() -> Refusal {
+    Refusal::with(
+        RefusalCode::AccountSelectionUnavailable,
+        "The Spending Tracker needs an update before routing can check the spending limit of the key that this run would move to. Update it on the Modules page; the run then goes on by itself.",
+        &json!({
+            "code": "account_selection_unavailable",
+            "cause": "spending_tracker_update_needed",
+            "retry_after_s": UPDATE_RETRY_S,
+            "retry_after_ms": UPDATE_RETRY_S * 1000,
+            "decision_id": null,
+            "exclusions": [],
+        }),
     )
 }
 
@@ -575,12 +596,10 @@ impl Pass {
     }
 
     pub(crate) fn continuation_hold(&self) -> Option<ContinueHold> {
-        let Phase::Hold(detail) = &self.phase else {
-            return None;
-        };
-        let mut hold = ContinueHold::new(CODE, json!(detail));
-        hold.until_ms = Some(detail.limit.resets_at_ms);
-        Some(hold)
+        match &self.phase {
+            Phase::Hold(hold) => Some(hold.clone()),
+            _ => None,
+        }
     }
 
     pub(crate) fn check<'a>(
@@ -1107,6 +1126,14 @@ impl Budget {
             Some(prior) => prior.recovery,
             None => moving.is_some() && extended.is_none() && allowed.is_none(),
         };
+        if recovering
+            && previous.is_none()
+            && endpoint
+                .as_ref()
+                .is_ok_and(|owner| !owner.accepts_run_estimate())
+        {
+            return self.wait_for_update(continuation, proposal, allocate);
+        }
         let (mut request, mut unpriced, mut estimate) = match &previous {
             Some(prior) if !prior.recovery => {
                 (prior.request.clone(), prior.unpriced, prior.estimate)
@@ -1240,6 +1267,12 @@ impl Budget {
                                     .await;
                             }
                         }
+                    } else if endpoint
+                        .as_ref()
+                        .is_ok_and(|owner| !owner.accepts_run_estimate())
+                    {
+                        // The tracker was replaced by an older one meanwhile.
+                        return self.wait_for_update(continuation, proposal, allocate);
                     }
                 }
                 Err(unanswered) => {
@@ -1414,9 +1447,11 @@ impl Budget {
                     state.continuation_pending.remove(&original);
                 }
                 drop(state);
+                let mut hold = ContinueHold::new(CODE, json!(limit));
+                hold.until_ms = Some(limit.limit.resets_at_ms);
                 return Attempt::Answered(allocate(Pass {
                     decision_id: proposal.decision_id,
-                    phase: Phase::Hold(limit),
+                    phase: Phase::Hold(hold),
                 }));
             }
             // Without a new answer nothing changes: the runner asks again soon,
@@ -1593,6 +1628,27 @@ impl Budget {
             state.holds.insert(original, kept);
         }
         Attempt::Answered(answer)
+    }
+
+    /// Have a move wait until the Spending Tracker can look for the run's hold.
+    fn wait_for_update<R: AllocationReply>(
+        &self,
+        continuation: bool,
+        proposal: Proposal,
+        allocate: impl Fn(Pass) -> R,
+    ) -> Attempt<R> {
+        let refusal = tracker_update_needed();
+        if !continuation {
+            return Attempt::Answered(R::refused(refusal));
+        }
+        let mut detail = refusal.detail;
+        detail.insert("message".into(), json!(refusal.message));
+        let mut hold = ContinueHold::new(refusal.code.as_str(), json!(detail));
+        hold.until_ms = Some(crate::now_ms().saturating_add(UPDATE_RETRY_S * 1000));
+        Attempt::Answered(allocate(Pass {
+            decision_id: proposal.decision_id,
+            phase: Phase::Hold(hold),
+        }))
     }
 
     /// The question that looked for the run's hold was allowed. Its card is
