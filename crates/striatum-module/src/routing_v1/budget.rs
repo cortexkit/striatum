@@ -139,6 +139,8 @@ enum Phase {
         /// the run that it is for.
         places_hold: bool,
         estimate: Estimate,
+        /// The live run on the pin now, to compare with the proposal's.
+        run: Arc<Mutex<Option<ServedRun>>>,
         changed: Arc<Mutex<Option<Refusal>>>,
     },
     Hold(SpendLimitReached),
@@ -201,6 +203,13 @@ fn tier_moved() -> Refusal {
     Refusal::new(
         RefusalCode::parse("account_selection_unavailable"),
         "The chosen service tier changed while routing was checking the spending limit. Retry the admission.",
+    )
+}
+
+fn run_moved() -> Refusal {
+    Refusal::new(
+        RefusalCode::parse("account_selection_unavailable"),
+        "The run on the chosen login ended or changed while routing was checking the spending limit. Retry the admission.",
     )
 }
 
@@ -327,7 +336,7 @@ impl Pass {
     }
 
     pub(crate) fn note_run(&self, served: Option<ServedRun>) {
-        if let Phase::Propose { run, .. } = &self.phase {
+        if let Phase::Propose { run, .. } | Phase::Commit { run, .. } = &self.phase {
             *run.lock().unwrap() = served;
         }
     }
@@ -471,8 +480,12 @@ impl Pass {
                 Err(AdmissionError::Budget)
             }
             Phase::Commit {
-                proposal, changed, ..
+                proposal,
+                run,
+                changed,
+                ..
             } => {
+                let live = run.lock().unwrap().clone();
                 let refusal = if credential_id != proposal.credential_id
                     || account_id != proposal.account_id
                     || fingerprint != proposal.fingerprint
@@ -480,6 +493,12 @@ impl Pass {
                     Some(moved())
                 } else if chosen_tier != proposal.chosen_tier.as_deref() {
                     Some(tier_moved())
+                } else if live.map(|run| run.admission_id)
+                    != proposal.run.as_ref().map(|run| run.admission_id.clone())
+                {
+                    // The hold is the run's. Once it has ended, somebody else
+                    // gives that hold back, and this work would spend without one.
+                    Some(run_moved())
                 } else {
                     None
                 };
@@ -906,6 +925,7 @@ impl Budget {
             .as_ref()
             .map(|endpoint| endpoint.module().to_owned());
         let changed = Arc::new(Mutex::new(None));
+        let live_run: Arc<Mutex<Option<ServedRun>>> = Arc::default();
         let answer = allocate(Pass {
             decision_id: proposal.decision_id.clone(),
             phase: Phase::Commit {
@@ -918,21 +938,49 @@ impl Budget {
                     && request.hold_id.is_none()
                     && request.request_id == original.1,
                 estimate,
+                run: live_run.clone(),
                 changed: changed.clone(),
             },
         });
         if !answer.placed(continuation) {
+            let changed = changed.lock().unwrap().take();
+            let run_changed = changed.is_some()
+                && live_run
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .map(|run| &run.admission_id)
+                    != run_key.as_ref().map(|(_, run)| run);
+            let nobodys_hold = {
+                let mut state = self.0.lock().unwrap();
+                if run_changed {
+                    // A card for the other run's question answers no later one.
+                    state.standing.remove(&original);
+                }
+                // The end of an unused run can give its hold back before the
+                // question is answered. The answer then placed a new hold
+                // under the ended run's id, and no other end releases that one.
+                run_changed
+                    && hold.as_ref().is_some_and(|hold| {
+                        run_hold
+                            .iter()
+                            .chain(state.holds.values())
+                            .all(|run| run.hold.hold_id != hold.hold_id)
+                    })
+            };
             if let (Some(endpoint), Some(hold)) = (endpoint, &hold) {
                 // Releasing an extension of the still-running original hold
                 // would close that hold, not just undo this continuation. The
                 // same holds for a renewal that repeated the run's question.
-                if request.hold_id.as_ref() != Some(&hold.hold_id) && run_key.is_none() {
+                if request.hold_id.as_ref() != Some(&hold.hold_id)
+                    && (run_key.is_none() || nobodys_hold)
+                {
                     self.1.release(endpoint, &hold.hold_id).await;
                 }
             }
             // A changed placement cannot reuse this verdict's request id safely:
             // the owner may replay the first placement's verdict after release.
-            return changed.lock().unwrap().take().map_or(answer, R::refused);
+            return changed.map_or(answer, R::refused);
         }
         let mut state = self.0.lock().unwrap();
         if continuation {
