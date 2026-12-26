@@ -164,6 +164,34 @@ fn later_reads_add_new_rows_and_forget_days_that_fall_out() {
 }
 
 #[test]
+fn a_clock_correction_refills_days_the_warmer_dropped() {
+    let warmed = ledger("demand-clock-correction");
+    let fresh = ledger("demand-clock-fresh");
+    for source in [&warmed, &fresh] {
+        source.record("oldest", TODAY - 13 * DAY_MS, r#"{"iq":10}"#, CHOSEN);
+        source.record("recent", TODAY, r#"{"iq":20}"#, CHOSEN);
+    }
+    assert_eq!(warmed.counts(TODAY, 14), [(10, 0, 1), (20, 0, 1)]);
+    warmed
+        .store
+        .warm_recorded_demands(TODAY + 20 * DAY_MS)
+        .unwrap();
+    assert_eq!(warmed.counts(TODAY, 14), fresh.counts(TODAY, 14));
+}
+
+#[test]
+fn future_rows_stay_cached_without_counting_before_their_day() {
+    let ledger = ledger("demand-future");
+    ledger.record("today", TODAY, r#"{"iq":10}"#, CHOSEN);
+    ledger.record("tomorrow", TODAY + DAY_MS, r#"{"iq":20}"#, CHOSEN);
+    assert_eq!(ledger.counts(TODAY, 1), [(10, 0, 1)]);
+    assert_eq!(ledger.counts(TODAY, 0), []);
+    assert_eq!(ledger.store.recorded_demand_rows_read_for_test(), 2);
+    assert_eq!(ledger.counts(TODAY + DAY_MS, 1), [(20, 0, 1)]);
+    assert_eq!(ledger.store.recorded_demand_rows_read_for_test(), 2);
+}
+
+#[test]
 fn shutdown_stops_a_cold_demand_read_between_days() {
     let ledger = ledger("demand-stop");
     ledger.record("first-day", TODAY - 13 * DAY_MS, r#"{"iq":10}"#, CHOSEN);

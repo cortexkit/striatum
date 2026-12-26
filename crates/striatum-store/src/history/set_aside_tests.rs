@@ -151,7 +151,7 @@ fn damage_schema(path: &Path) {
 #[test]
 fn an_unusable_archive_is_set_aside_unchanged_and_routing_starts() {
     type Spoil = fn(&Folder);
-    let cases: [(&str, Spoil); 6] = [
+    let cases: [(&str, Spoil); 7] = [
         ("it is not a database", |folder| {
             std::fs::write(folder.archive(), vec![0x5a; 8192]).unwrap();
         }),
@@ -170,6 +170,12 @@ fn an_unusable_archive_is_set_aside_unchanged_and_routing_starts() {
             Connection::open(folder.archive())
                 .unwrap()
                 .execute_batch("DROP TABLE history_binding")
+                .unwrap();
+        }),
+        ("it is not laid out as a routing history file", |folder| {
+            Connection::open(folder.archive())
+                .unwrap()
+                .execute_batch("DROP TABLE quota_reading_log")
                 .unwrap();
         }),
         ("it belongs to another routing store", |folder| {
@@ -221,6 +227,29 @@ fn an_unusable_archive_is_set_aside_unchanged_and_routing_starts() {
         assert_eq!(state.generation, state_generation.unwrap_or(0), "{reason}");
         folder.assert_works(reason);
     }
+}
+
+#[test]
+fn a_missing_archive_index_is_recreated_without_losing_history() {
+    let folder = Folder::used("set-aside-missing-index");
+    let initial_pair = folder.pair();
+    Connection::open(folder.archive())
+        .unwrap()
+        .execute_batch("DROP INDEX account_hold_by_created")
+        .unwrap();
+
+    for (minutes_too_old, retained) in [(2, 1), (1, 2)] {
+        let store = folder.open();
+        assert!(folder.copies().is_empty());
+        assert_eq!(readings(&folder.archive()), retained);
+        // Even when there are no holds to prune, this needs the named index.
+        assert_eq!(store.prune_history(Kind::Hold, NOW, 1).unwrap(), Some(0));
+        folder.move_reading(&store, minutes_too_old);
+    }
+    let (state, archive) = folder.pair();
+    assert_eq!(state, archive);
+    assert_eq!(archive.id, initial_pair.1.id);
+    assert_eq!(readings(&folder.archive()), 3);
 }
 
 #[test]

@@ -264,18 +264,29 @@ class ReleaseManifestTests(unittest.TestCase):
 class TestedRunTests(unittest.TestCase):
     """A tag takes the packages of the one run that people tested."""
 
-    def find(self, *runs):
-        """`runs` holds (id, commit, event, conclusion, workflow file)."""
-        answers = {
-            "repos/o/r/actions/artifacts?name=release-assets&per_page=100": {
-                "artifacts": [{"expired": False, "workflow_run": {"id": run[0], "head_sha": run[1]}} for run in runs]
-            },
-        }
-        for run_id, _, event, conclusion, path in runs:
+    def find(self, *runs, later=()):
+        """Each page holds (id, commit, event, conclusion, workflow file)."""
+        endpoint = "repos/o/r/actions/artifacts?name=release-assets&per_page=100"
+        pages = [
+            {"artifacts": [{"expired": False, "workflow_run": {"id": run[0], "head_sha": run[1]}} for run in page]}
+            for page in ((runs, later) if later else (runs,))
+        ]
+        answers = {}
+        for run_id, _, event, conclusion, path in (*runs, *later):
             answers[f"repos/o/r/actions/runs/{run_id}"] = {"event": event, "conclusion": conclusion, "path": path}
+
+        def gh(command, *, check, stdout):
+            self.assertEqual(command[:2], ["gh", "api"])
+            path = command[2]
+            if path == endpoint:
+                answer = pages if command[3:] == ["--paginate", "--slurp"] else pages[0]
+            else:
+                answer = answers[path]
+            return subprocess.CompletedProcess(command, 0, stdout=json.dumps(answer).encode())
+
         printed = io.StringIO()
         with mock.patch.dict(os.environ, GITHUB_REPOSITORY="o/r"), \
-                mock.patch.object(assets, "github", answers.__getitem__), redirect_stdout(printed):
+                mock.patch.object(subprocess, "run", gh), redirect_stdout(printed):
             assets.tested_run(argparse.Namespace(revision=REVISION))
         return printed.getvalue().strip()
 
@@ -294,6 +305,21 @@ class TestedRunTests(unittest.TestCase):
             self.find((4, "f" * 40, "workflow_dispatch", "success", ours))
         with self.assertRaisesRegex(ValueError, r"runs \[7, 8\] all made packages"):
             self.find((8, REVISION, "workflow_dispatch", "success", ours), (7, REVISION, "workflow_dispatch", "success", ours))
+
+    def test_finds_the_only_tested_run_on_the_second_page(self):
+        ours = ".github/workflows/release.yml"
+        self.assertEqual("7", self.find(
+            (4, "f" * 40, "workflow_dispatch", "success", ours),
+            later=((7, REVISION, "workflow_dispatch", "success", ours),),
+        ))
+
+    def test_refuses_tested_runs_on_different_pages(self):
+        ours = ".github/workflows/release.yml"
+        with self.assertRaisesRegex(ValueError, r"runs \[7, 8\] all made packages"):
+            self.find(
+                (7, REVISION, "workflow_dispatch", "success", ours),
+                later=((8, REVISION, "workflow_dispatch", "success", ours),),
+            )
 
 
 class ReleaseWorkflowTests(unittest.TestCase):

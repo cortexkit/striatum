@@ -42,6 +42,8 @@ pub(crate) struct DemandCounts {
     /// while creation times are taken before a write waits for the writer, so a
     /// cursor on the time could skip a row.
     last_row: Option<i64>,
+    /// The first UTC day for which rows through `last_row` are accounted for.
+    first_complete_day: Option<i64>,
     /// Counts by UTC day.
     days: BTreeMap<i64, HashMap<Demand, u64>>,
     #[cfg(any(test, feature = "test-support"))]
@@ -129,13 +131,17 @@ impl DemandCounts {
             })
             .map_err(err)?;
         let Some(newest) = newest else { return Ok(()) };
-        // A ledger that shrank below the cursor is another ledger.
-        let known = self.last_row.filter(|last| *last <= newest);
+        let first_day = today - i64::from(RECORDED_DEMAND_DAYS) + 1;
+        // A ledger that shrank below the cursor is another ledger. A clock
+        // correction can also expose days that the cache no longer covers.
+        let known = self.last_row.filter(|last| {
+            *last <= newest && self.first_complete_day.is_some_and(|day| day <= first_day)
+        });
         if known == Some(newest) {
+            self.keep_from(first_day);
             return Ok(());
         }
         // Collected apart, so a read that fails halfway counts nothing twice.
-        let first_day = today - i64::from(RECORDED_DEMAND_DAYS) + 1;
         let mut found: Vec<(i64, Demand)> = Vec::new();
         let mut read = 0;
         let mut query = |sql, from, through| {
@@ -174,6 +180,7 @@ impl DemandCounts {
             }
         }
         self.last_row = Some(newest);
+        self.keep_from(first_day);
         #[cfg(any(test, feature = "test-support"))]
         {
             self.rows_read += read;
@@ -181,6 +188,11 @@ impl DemandCounts {
         #[cfg(not(any(test, feature = "test-support")))]
         let _ = read;
         Ok(())
+    }
+
+    fn keep_from(&mut self, first_day: i64) {
+        self.days = self.days.split_off(&first_day);
+        self.first_complete_day = Some(first_day);
     }
 }
 
@@ -233,13 +245,9 @@ impl SqliteRouteStateStore {
     /// Fill the same cache as the page, without building a reply. A store
     /// without a decision ledger has nothing to warm.
     pub fn warm_recorded_demands(&self, now_ms: i64) -> RouteStateResult<()> {
-        let today = day(now_ms);
-        let mut counts = self.demand_counts();
-        counts.refresh(self, today, true, || self.recorded_demand_reads_stopped())?;
-        // Without a page nothing else drops the days that fell out of the window.
-        let kept_from = today - i64::from(RECORDED_DEMAND_DAYS) + 1;
-        counts.days = counts.days.split_off(&kept_from);
-        Ok(())
+        self.demand_counts().refresh(self, day(now_ms), true, || {
+            self.recorded_demand_reads_stopped()
+        })
     }
 
     fn demand_counts(&self) -> std::sync::MutexGuard<'_, DemandCounts> {
@@ -264,13 +272,11 @@ impl SqliteRouteStateStore {
         let today = day(now_ms);
         let first_day = |days: u32| today - i64::from(days.min(RECORDED_DEMAND_DAYS)) + 1;
         let mut counts = self.demand_counts();
-        let kept_from = first_day(RECORDED_DEMAND_DAYS);
         counts.refresh(self, today, false, || self.recorded_demand_reads_stopped())?;
-        counts.days = counts.days.split_off(&kept_from);
         let mut total: BTreeMap<&Demand, u64> = BTreeMap::new();
         for (demand, requests) in counts
             .days
-            .range(first_day(days)..)
+            .range(first_day(days)..today + 1)
             .flat_map(|(_, day)| day)
         {
             *total.entry(demand).or_default() += requests;

@@ -147,6 +147,14 @@ def main():
     started = time.perf_counter()
     swapped = False
     try:
+        # Opening SQLite can replay a journal against a different, restored file.
+        journal = source.with_name(source.name + "-journal")
+        if journal.exists() or journal.is_symlink():
+            raise RuntimeError(
+                f"found rollback journal {journal}; start routing once and stop it again, "
+                "or restore the backup as described under 'Put a backup back' "
+                "on the AI Model Routing module page"
+            )
         with timed("check module stopped and capture window"):
             outside_capture_window(datetime.datetime.now(datetime.timezone.utc))
             stopped(args.ck)

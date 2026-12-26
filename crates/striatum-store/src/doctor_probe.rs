@@ -132,7 +132,9 @@ pub fn probe_pair(
             PairProbe::Fits
         }
         Ok(Found::Unusable(problem)) => PairProbe::HistoryReplaced(problem.code()),
-        Ok(Found::Paired | Found::Unused | Found::Newer) => PairProbe::Fits,
+        Ok(Found::Paired | Found::Unused | Found::RepairIndexes(_) | Found::Newer) => {
+            PairProbe::Fits
+        }
         Err(_) => PairProbe::HistoryRefused,
     }
 }
