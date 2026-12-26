@@ -199,7 +199,12 @@ enum Phase {
         run: Arc<Mutex<Option<ServedRun>>>,
         inheritance: Option<InheritanceProbe>,
         plans_only: bool,
-        replay_extension: bool,
+        /// Only find out what would be placed now, to compare it with an open
+        /// question. Nothing is admitted, not even work that needs no money.
+        probe: bool,
+        /// The card of `standing` holds only for the terms it was opened for,
+        /// so the allocator has to say what they are now.
+        needs_live_terms: bool,
     },
     Commit {
         proposal: Proposal,
@@ -338,6 +343,53 @@ impl Proposal {
     /// The run that its question is about.
     fn run_id(&self) -> Option<&str> {
         self.run.as_ref().map(|run| run.admission_id.as_str())
+    }
+}
+
+impl Proposal {
+    /// Whether the question of an open card also covers this proposal, by the
+    /// contract's own comparison. An amount is compared in the form that the
+    /// card has: for a step or a whole run, or none when no price was known.
+    fn is_covered_by(
+        &self,
+        card: &Standing,
+        agent_id: Option<&str>,
+        project_id: Option<&str>,
+        now: u64,
+    ) -> Result<bool, &str> {
+        let whole_run = card
+            .request
+            .est_covers
+            .as_ref()
+            .and_then(|_| self.whole_run_estimate(now));
+        let covers_run = whole_run.is_some();
+        let nanos = match whole_run {
+            Some(estimate) => estimate,
+            None => self.step_estimate(now, || {})?,
+        }
+        .nanos;
+        // A tracker that needs an amount was sent the minimum in place of an
+        // unknown price. A price that is still unknown is compared the same way.
+        let named_minimum = card.estimate.rule == estimate::UNPRICED_MINIMUM_RULE;
+        let mut request = VerdictRequest::new(
+            &card.request.request_id,
+            card.request.kind,
+            nanos.unwrap_or(estimate::UNPRICED_MINIMUM_NANOS),
+        )
+        .with_strict_placement();
+        if covers_run {
+            request = request.with_est_covers(EstCovers::Run);
+        }
+        request.credential_id = Some(self.credential_id.clone());
+        request.agent_id = agent_id.map(str::to_owned);
+        request.project_id = project_id.map(str::to_owned);
+        Ok(
+            transport::as_sent(&request, nanos.is_none() && !named_minimum)
+                .strict_placement_is_covered_by(Some(&transport::as_sent(
+                    &card.request,
+                    card.unpriced,
+                ))),
+        )
     }
 }
 
@@ -681,6 +733,7 @@ impl Pass {
             output,
             admission_body,
             standing,
+            needs_live_terms,
             ..
         } = &self.phase
         else {
@@ -690,11 +743,13 @@ impl Pass {
             if prior.admission_body.as_deref() != Some(body) {
                 return Some(admission_conflict());
             }
-            // A paused admission asks the card's original question even when
-            // the roster no longer has a suitable login. An allow still has
-            // to pass the allocator again before any spend can start.
-            *output.lock().unwrap() = Some(prior.clone());
-            return Some(moved());
+            if !needs_live_terms {
+                // A paused admission asks the card's original question even when
+                // the roster no longer has a suitable login. An allow still has
+                // to pass the allocator again before any spend can start.
+                *output.lock().unwrap() = Some(prior.clone());
+                return Some(moved());
+            }
         }
         let _ = admission_body.set(body.to_owned());
         None
@@ -773,15 +828,15 @@ impl Pass {
                 paid_credits,
                 run,
                 inheritance,
-                replay_extension,
+                probe,
                 ..
             } => {
                 let uses_paid_credits = paid_credits.load(Ordering::Relaxed);
-                if !replay_extension && !pays_for_use(uses_paid_credits) {
+                if !probe && !pays_for_use(uses_paid_credits) {
                     return Ok(());
                 }
                 let (mut fact, input_tokens, time_windows, catalog) = price_inputs();
-                if !replay_extension
+                if !probe
                     && normalized_tier(chosen_tier) == "standard"
                     && fact.as_ref().is_some_and(estimate::is_explicitly_free)
                 {
@@ -1257,10 +1312,18 @@ impl Budget {
         };
         let replay = previous.as_ref().filter(|prior| !prior.recovery);
         let extension_replay = replay.filter(|prior| prior.request.hold_id.is_some());
+        // An approval covers what its card said. So a strict placement is asked
+        // about again only while the work would still get those terms.
+        let strict_card = previous
+            .as_ref()
+            .filter(|prior| prior.request.strict_placement.is_some());
         let candidate = Arc::new(Mutex::new(None));
         let pass = Pass {
+            // The allocator records a refusal under this id. That must not use
+            // up the id under which the card's question is admitted later.
             decision_id: previous
                 .as_ref()
+                .filter(|_| strict_card.is_none())
                 .map(|prior| &prior.proposal)
                 .or(allowed.as_ref().map(|allowed| &allowed.proposal))
                 .map_or_else(
@@ -1276,13 +1339,16 @@ impl Budget {
                     .map(|prior| prior.proposal.clone()),
                 paid_credits: Arc::default(),
                 run: Arc::default(),
-                inheritance: (continuation || reassign).then(|| InheritanceProbe {
-                    original: original.clone(),
-                    state: self.0.clone(),
-                    found: Arc::default(),
+                inheritance: (continuation || reassign && strict_card.is_none()).then(|| {
+                    InheritanceProbe {
+                        original: original.clone(),
+                        state: self.0.clone(),
+                        found: Arc::default(),
+                    }
                 }),
                 plans_only: false,
-                replay_extension: extension_replay.is_some(),
+                probe: extension_replay.is_some() || strict_card.is_some(),
+                needs_live_terms: strict_card.is_some(),
             },
         };
         let reply = allocate(pass);
@@ -1292,6 +1358,7 @@ impl Budget {
             return Attempt::Answered(reply);
         };
         let inherited = proposal.inherited.take();
+        let live = strict_card.map(|_| proposal.clone());
         if let Some(prior) = &previous {
             if !continuation && prior.proposal.fingerprint != proposal.fingerprint {
                 self.release_unused(allowed).await;
@@ -1301,6 +1368,7 @@ impl Budget {
             // become the best placement since the card was opened.
             let recovery = prior.recovery;
             let prior = prior.proposal.clone();
+            proposal.decision_id.clone_from(&prior.decision_id);
             if !continuation || extension_replay.is_some() {
                 proposal = prior;
             } else if !recovery {
@@ -1447,6 +1515,29 @@ impl Budget {
             };
             if let Some(outdated) = wait {
                 return self.wait_for_update(outdated, continuation, proposal, allocate);
+            }
+        }
+        if let (true, Some(card), Some(live)) = (strict, strict_card, live) {
+            match live.is_covered_by(card, agent_id, project_id, now) {
+                Ok(true) => {
+                    // The hold stays under the id of the run that was asked about.
+                    proposal = Proposal {
+                        decision_id: proposal.decision_id,
+                        run: proposal.run,
+                        ..live
+                    };
+                }
+                Ok(false) => {
+                    return self.refuse_placement(
+                        &original,
+                        &card.request,
+                        moving.is_some(),
+                        proposal.decision_id,
+                        continuation,
+                        allocate,
+                    );
+                }
+                Err(tier) => return Attempt::Answered(R::refused(missing_quote(tier))),
             }
         }
         let (mut request, mut unpriced, mut estimate) = match replay {
@@ -1678,25 +1769,14 @@ impl Budget {
             }
         };
         if mismatch {
-            self.record_mismatch(
+            return self.refuse_placement(
                 &original,
-                placement,
                 &request,
-                continuation,
                 moving.is_some(),
+                proposal.decision_id,
+                continuation,
+                allocate,
             );
-            let refusal = placement_changed();
-            return Attempt::Answered(if continuation {
-                allocate(Pass {
-                    decision_id: proposal.decision_id,
-                    phase: Phase::Continue(ContinueAnswer::Refuse(ContinueRefusal::new(
-                        refusal.code.as_str(),
-                        json!(refusal.detail),
-                    ))),
-                })
-            } else {
-                R::refused(refusal)
-            });
         }
         // An older tracker that took over during the call can't have checked
         // the placement. That isn't the silence of an absent one.
@@ -1758,7 +1838,7 @@ impl Budget {
         }
         if estimate.nanos.is_none() && !unpriced {
             estimate = Estimate {
-                rule: "unpriced_minimum",
+                rule: estimate::UNPRICED_MINIMUM_RULE,
                 nanos: Some(estimate::UNPRICED_MINIMUM_NANOS),
             };
         }
@@ -1915,7 +1995,8 @@ impl Budget {
                         run: Arc::default(),
                         inheritance: None,
                         plans_only: true,
-                        replay_extension: false,
+                        probe: false,
+                        needs_live_terms: false,
                     },
                 });
                 if !reply.is_error() {
@@ -2085,30 +2166,46 @@ impl Budget {
         }
     }
 
-    /// Forget the question that `original` asked, but neither withdraw its card
-    /// nor give a hold back: they belong to the earlier terms.
-    fn record_mismatch(
+    /// The earlier answer to `request` is for other terms. Forget the question
+    /// of `original`, but neither withdraw its card nor give a hold back: they
+    /// belong to those terms.
+    fn refuse_placement<R: AllocationReply>(
         &self,
         original: &Key,
-        placement: Key,
         request: &VerdictRequest,
-        continuation: bool,
         for_live_run: bool,
-    ) {
-        let mut state = self.0.lock().unwrap();
-        state.refused.remove(original);
-        state.pending_cards.remove(original, &request.request_id);
-        if continuation {
-            state.continuation_pending.remove(original);
-        } else {
-            state.forget_standing(original);
+        decision_id: String,
+        continuation: bool,
+        allocate: impl Fn(Pass) -> R,
+    ) -> Attempt<R> {
+        {
+            let mut state = self.0.lock().unwrap();
+            state.refused.remove(original);
+            state.pending_cards.remove(original, &request.request_id);
+            if continuation {
+                state.continuation_pending.remove(original);
+            } else {
+                state.forget_standing(original);
+            }
+            state.dispute(
+                (original.0.clone(), request.request_id.clone()),
+                request.hold_id.clone(),
+                for_live_run,
+                crate::now_ms(),
+            );
         }
-        state.dispute(
-            placement,
-            request.hold_id.clone(),
-            for_live_run,
-            crate::now_ms(),
-        );
+        let refusal = placement_changed();
+        Attempt::Answered(if continuation {
+            allocate(Pass {
+                decision_id,
+                phase: Phase::Continue(ContinueAnswer::Refuse(ContinueRefusal::new(
+                    refusal.code.as_str(),
+                    json!(refusal.detail),
+                ))),
+            })
+        } else {
+            R::refused(refusal)
+        })
     }
 
     /// Have paid work wait until the modules can check it safely.

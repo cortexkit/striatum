@@ -4,9 +4,9 @@ use std::time::Duration;
 
 use cortexkit_role_budget::{
     decode_verdict_reply_with_approval, decode_withdraw_reply, ReleaseRequest, ReplyDecodeError,
-    UnpricedVerdictRequest, Verdict, VerdictReply, VerdictRequest, WithdrawReply, WithdrawRequest,
-    BUDGET_RUN_ESTIMATE_CAPABILITY, BUDGET_STRICT_PLACEMENT_CAPABILITY, BUDGET_UNPRICED_CAPABILITY,
-    BUDGET_UNPRICED_EXTEND_CAPABILITY, CONTRACT, MALFORMED,
+    UnpricedVerdictRequest, Verdict, VerdictAsk, VerdictReply, VerdictRequest, WithdrawReply,
+    WithdrawRequest, BUDGET_RUN_ESTIMATE_CAPABILITY, BUDGET_STRICT_PLACEMENT_CAPABILITY,
+    BUDGET_UNPRICED_CAPABILITY, BUDGET_UNPRICED_EXTEND_CAPABILITY, CONTRACT, MALFORMED,
 };
 use serde_json::{json, Value};
 use subc_client_rs::{CallError, CallOptions, NotSentCause, OutcomeUnknownCause, SubcConsumer};
@@ -118,6 +118,15 @@ fn without_estimate(request: &VerdictRequest) -> UnpricedVerdictRequest {
     unpriced.card = request.card;
     unpriced.strict_placement = request.strict_placement;
     unpriced
+}
+
+/// `request` in the form in which it is sent.
+pub(super) fn as_sent(request: &VerdictRequest, unpriced: bool) -> VerdictAsk {
+    if unpriced {
+        VerdictAsk::Unpriced(without_estimate(request))
+    } else {
+        VerdictAsk::Priced(request.clone())
+    }
 }
 
 impl Endpoint {

@@ -1085,6 +1085,18 @@ async fn an_approval_for_one_key_isnt_used_for_another() {
             withdraw_credential(&subject, approved.as_str().unwrap());
 
             let params = again(form, &params, 2);
+            if !held {
+                // The strict card names the key that is gone, so the run doesn't
+                // go on with another one, and nobody uses or closes the card.
+                let answer = runner.call("route.account_for", &params).await;
+                strict_placement_tests::stops_for_good(form, &answer);
+                if form != Continue {
+                    no_admission(&subject, "fixture-moved");
+                }
+                finish(&runner, RUN, "end").await;
+                assert_eq!(calls(&owner).len(), card_call + 1, "{form:?}");
+                continue;
+            }
             login_changed(&runner.call("route.account_for", &params).await);
             refused(&runner, form, &params).await;
             let asked = calls(&owner);

@@ -3,9 +3,9 @@
 //! and the program on the very route of the request both know it.
 
 use super::super::budget_request_vectors_tests::{
-    linked_run_request, start_linked_run, RUN_PRICE_NANOS, STEP_PRICE_NANOS,
+    bind_sample_reader, linked_run_request, start_linked_run, RUN_PRICE_NANOS, STEP_PRICE_NANOS,
 };
-use super::super::pricing_tests::setup_with_rates;
+use super::super::pricing_tests::{set_rates, setup_with_rates};
 use super::super::unpriced_tests::owner_with;
 use super::*;
 use cortexkit_role_budget::{
@@ -75,7 +75,7 @@ fn is_strict(call: &Value) -> bool {
 }
 
 /// The final refusal. It names no time, so nobody waits for it or repeats it.
-fn stops_for_good(form: Form, (ty, answer): &(FrameType, Value)) {
+pub(super) fn stops_for_good(form: Form, (ty, answer): &(FrameType, Value)) {
     let (code, detail) = if form == Continue {
         assert_eq!(*ty, FrameType::Response, "{answer}");
         let result = &answer["result"];
@@ -755,5 +755,316 @@ async fn disputes_dont_stop_the_cleanup_of_other_admissions() {
         cancel(&runner, rejected).await;
         finish(&runner, rejected, &format!("end-{restarted}")).await;
         assert_eq!(calls(&owner).len(), 3, "restarted={restarted}");
+    }
+}
+
+const CARDED: &str = "fixture-carded";
+
+/// Work of any form whose strict question opened a card. The tracker would
+/// allow the next question, whatever it is about.
+struct Carded {
+    subject: KitSubject,
+    runner: Route,
+    owner: Provider,
+    form: Form,
+    /// The same work asks again with it.
+    params: Value,
+    question: Value,
+}
+
+/// An admission, or a move of a run that has no hold.
+#[derive(Clone, Copy, Debug)]
+enum Work {
+    Admission(Form),
+    Move(Form),
+}
+
+const WORK: [Work; 5] = [
+    Work::Admission(Reassign),
+    Work::Admission(CallerBearing),
+    Work::Move(Continue),
+    Work::Move(Reassign),
+    Work::Move(CallerBearing),
+];
+
+impl Carded {
+    async fn open(subject: KitSubject, modules: Value, work: Work) -> Self {
+        let (mut answers, form) = match work {
+            Work::Admission(form) => (vec![], form),
+            Work::Move(form) => (vec![Some(no_hold()), Some(no_hold())], form),
+        };
+        answers.extend([Some(card()), Some(allow())]);
+        let owner = Provider::register(&subject.harness(), modules, answers).await;
+        let runner = strict_runner(&subject).await;
+        let params = match work {
+            Work::Admission(_) => admission(CARDED, form),
+            Work::Move(_) => start(&runner, form).await.1,
+        };
+        refused(&runner, form, &params).await;
+        let question = calls(&owner).pop().unwrap();
+        assert!(is_strict(&question), "{question}");
+        Self {
+            params: again(form, &params, 2),
+            subject,
+            runner,
+            owner,
+            form,
+            question,
+        }
+    }
+
+    /// The card's exact question is asked again, and its approval is used.
+    async fn goes_on(&self) {
+        let before = calls(&self.owner).len();
+        let answer = granted(&self.runner, self.form, &self.params).await;
+        if self.form != Continue {
+            assert_eq!(answer["budget_hold"]["hold_id"], HOLD, "{answer}");
+        }
+        let asked = calls(&self.owner);
+        assert_eq!(asked.len(), before + 1, "{asked:?}");
+        assert_eq!(asked[before], self.question);
+    }
+
+    /// The approval isn't asked for, nothing is admitted, and neither the card
+    /// nor what it approved is taken back later.
+    async fn ends_on(&self, route: &Route) {
+        let before = calls(&self.owner).len();
+        let answer = route.call("route.account_for", &self.params).await;
+        stops_for_good(self.form, &answer);
+        if self.form == Continue {
+            // The selection keeps this answer.
+            let again = route.call("route.account_for", &self.params).await;
+            assert_eq!(again, answer);
+        } else {
+            let id = self.params["admission_id"].as_str().unwrap();
+            no_admission(&self.subject, id);
+            cancel(&self.runner, id).await;
+        }
+        if self.params["admission_id"] != CARDED {
+            finish(&self.runner, RUN, "fixture-end").await;
+        }
+        assert_eq!(calls(&self.owner).len(), before, "{:?}", self.form);
+    }
+}
+
+async fn priced_at_two(one: bool) -> KitSubject {
+    let (subject, _) = setup(true, one).await;
+    set_input_rate(&subject, 2.0);
+    subject
+}
+
+#[tokio::test]
+async fn an_open_strict_card_covers_the_same_and_a_lower_price() {
+    for rate in [2.0, 1.0] {
+        for work in WORK {
+            let carded = Carded::open(priced_at_two(false).await, strict_owner(), work).await;
+            set_input_rate(&carded.subject, rate);
+            carded.goes_on().await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn an_open_strict_card_doesnt_cover_a_higher_price() {
+    for work in WORK {
+        let carded = Carded::open(priced_at_two(false).await, strict_owner(), work).await;
+        set_input_rate(&carded.subject, 3.0);
+        carded.ends_on(&carded.runner).await;
+    }
+}
+
+#[tokio::test]
+async fn an_open_strict_card_doesnt_cover_another_agent_or_project() {
+    for work in WORK {
+        let carded = Carded::open(priced_at_two(false).await, strict_owner(), work).await;
+        // The same runner and the same id, but for another agent and project.
+        let scoped = bind_sample_reader(
+            &carded.subject.harness(),
+            Some(vec![FINAL_ON_RESUME.into()]),
+        )
+        .await;
+        carded.ends_on(&scoped).await;
+    }
+}
+
+fn rows(subject: &KitSubject) -> Vec<cortexkit_claustrum_client::ListedCredential> {
+    let shared = subject.harness().credentials();
+    let credentials = shared.lock().unwrap();
+    credentials.listed_credentials().to_vec()
+}
+
+/// A plan that has room again pays for the other login. Looking at what would
+/// be placed now must not place it, although it needs no money.
+#[tokio::test]
+async fn an_open_strict_card_doesnt_cover_another_login() {
+    use cortexkit_claustrum_client::ChargeBasis;
+    for plan in [false, true] {
+        for work in WORK {
+            let (subject, _) = three_keys().await;
+            let carded = Carded::open(subject, strict_owner(), work).await;
+            let asked = &carded.question["params"]["credential_id"];
+            let mut others = rows(&carded.subject);
+            others.retain(|row| *asked != json!(row.id));
+            for row in &mut others {
+                if plan {
+                    row.charge_basis = ChargeBasis::SubscriptionIncluded;
+                }
+            }
+            list(&carded.subject, "fixture-other-logins", others);
+            if let (Work::Admission(_), true) = (work, plan) {
+                // Without a card the plan would take the work at once.
+                granted(&carded.runner, Reassign, &request("fixture-control")).await;
+                assert_eq!(calls(&carded.owner).len(), 1);
+            }
+            if let (Work::Move(Continue), true) = (work, plan) {
+                // `continue` never moves a paid run to a plan, so there is no
+                // login to compare with.
+                let before = calls(&carded.owner).len();
+                let (_, answer) = carded
+                    .runner
+                    .call("route.account_for", &carded.params)
+                    .await;
+                assert_eq!(answer["result"]["kind"], "hold", "{answer}");
+                assert_eq!(calls(&carded.owner).len(), before);
+                continue;
+            }
+            carded.ends_on(&carded.runner).await;
+        }
+    }
+}
+
+/// The login costs nothing by now. That is still the card's login and no higher
+/// price, so the work goes on, but only with the answer to the card.
+#[tokio::test]
+async fn an_open_strict_card_isnt_bypassed_when_its_login_becomes_free() {
+    for work in WORK {
+        let carded = Carded::open(priced_at_two(false).await, strict_owner(), work).await;
+        set_rates(
+            &carded.subject,
+            [Some(0.0), Some(0.0)],
+            &[("rate.input", 0.0), ("rate.output", 0.0)],
+        );
+        carded.goes_on().await;
+    }
+}
+
+/// Without any login there are no terms to compare. The work gets the
+/// allocator's answer, and the card can still be used once the login is back.
+#[tokio::test]
+async fn an_open_strict_card_waits_for_a_login() {
+    for work in WORK {
+        let carded = Carded::open(priced_at_two(false).await, strict_owner(), work).await;
+        let before = calls(&carded.owner).len();
+        let listed = rows(&carded.subject);
+        // A run that moves has left its first login already. That one has to stay
+        // listed, or routing would forget why it can't be used.
+        let mut left = listed.clone();
+        let first = calls(&carded.owner)[0]["params"]["credential_id"].clone();
+        left.retain(|row| matches!(work, Work::Move(_)) && first == json!(row.id));
+        list(&carded.subject, "fixture-no-logins", left);
+        let (ty, answer) = carded
+            .runner
+            .call("route.account_for", &carded.params)
+            .await;
+        let code = if carded.form == Continue {
+            assert_eq!(answer["result"]["kind"], "hold", "{work:?}: {answer}");
+            &answer["result"]["routing_code"]
+        } else {
+            assert_eq!(ty, FrameType::Error, "{work:?}: {answer}");
+            &answer["code"]
+        };
+        assert_ne!(code, "account_unservable", "{work:?}: {answer}");
+        assert_eq!(calls(&carded.owner).len(), before, "{work:?}");
+        list(&carded.subject, "fixture-login-is-back", listed);
+        let carded = Carded {
+            params: again(carded.form, &carded.params, 3),
+            ..carded
+        };
+        carded.goes_on().await;
+    }
+}
+
+/// A price that became known, or unknown, isn't the one the card was about.
+#[tokio::test]
+async fn an_open_strict_card_keeps_a_known_and_an_unknown_price_apart() {
+    for work in WORK {
+        // What the tracker is told of an unknown price depends on its version.
+        for modules in [unpriced_strict_owner(), strict_owner()] {
+            let unpriced = || async { setup_priced(false, false).await };
+            let carded = Carded::open(unpriced().await, modules.clone(), work).await;
+            replace_modules(&carded.subject, &carded.owner, &unpriced_strict_owner());
+            carded.goes_on().await;
+
+            let carded = Carded::open(unpriced().await, modules.clone(), work).await;
+            set_input_rate(&carded.subject, 2.0);
+            carded.ends_on(&carded.runner).await;
+
+            let carded = Carded::open(priced_at_two(false).await, modules, work).await;
+            set_rates(&carded.subject, [None; 2], &[]);
+            carded.ends_on(&carded.runner).await;
+        }
+    }
+}
+
+/// A card for a whole run is compared with the price of a whole run, and one for
+/// a step with the price of a step, although the tracker learned the other form
+/// meanwhile.
+#[tokio::test]
+async fn an_open_strict_card_is_compared_in_its_own_form() {
+    for whole_run in [true, false] {
+        for dearer_step in [false, true] {
+            let subject = priced_at_two(true).await;
+            let modules = if whole_run {
+                strict_owner()
+            } else {
+                owner_with(&[BUDGET_STRICT_PLACEMENT_CAPABILITY])
+            };
+            let owner = Provider::register(
+                &subject.harness(),
+                modules,
+                vec![Some(card()), Some(allow())],
+            )
+            .await;
+            let runner = strict_runner(&subject).await;
+            let params = linked_run_request(&subject.harness(), CARDED).await;
+            refused(&runner, Reassign, &params).await;
+            replace_modules(&subject, &owner, &strict_owner());
+            if dearer_step {
+                set_input_rate(&subject, 3.0);
+            }
+            // The selection's quote for the whole run didn't change.
+            let covered = whole_run || !dearer_step;
+            let answer = runner.call("route.account_for", &params).await;
+            let asked = calls(&owner);
+            assert_eq!(asked[0]["params"]["est_covers"] == "run", whole_run);
+            if covered {
+                assert_eq!(answer.0, FrameType::Response, "{}", answer.1);
+                assert_eq!(asked.len(), 2);
+                assert_eq!(asked[1], asked[0]);
+            } else {
+                stops_for_good(Reassign, &answer);
+                assert_eq!(asked.len(), 1);
+                no_admission(&subject, CARDED);
+            }
+        }
+    }
+}
+
+/// The final refusal of changed terms needs a runner that can stop on it. An
+/// older one is told to wait instead.
+#[tokio::test]
+async fn changed_terms_under_a_strict_card_wait_on_an_old_pair() {
+    for work in WORK {
+        let carded = Carded::open(priced_at_two(false).await, strict_owner(), work).await;
+        let before = calls(&carded.owner).len();
+        set_input_rate(&carded.subject, 3.0);
+        let old = carded
+            .subject
+            .harness()
+            .bind(reserved(fixture::RUNNER_ONE), None)
+            .await;
+        let answer = old.call("route.account_for", &carded.params).await;
+        waits_for(OLD_RUNNER, carded.form, &answer);
+        assert_eq!(calls(&carded.owner).len(), before, "{work:?}");
     }
 }

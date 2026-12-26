@@ -36,6 +36,9 @@ fn nanos(dollars: f64) -> u64 {
         .clamp(1.0, MAX_NANOS as f64) as u64
 }
 
+/// The rule of an estimate that is [`UNPRICED_MINIMUM_NANOS`].
+pub(super) const UNPRICED_MINIMUM_RULE: &str = "unpriced_minimum";
+
 /// The amount named to a Spending Tracker that refuses a request without one,
 /// when no price is known.
 pub(super) const UNPRICED_MINIMUM_NANOS: u64 = 1;
