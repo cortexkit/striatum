@@ -243,6 +243,46 @@ async fn picker_has_a_list_read_that_ran_out_while_the_computer_slept() {
     assert_eq!(ids(&reply), ["openai/a-head"]);
 }
 
+/// Runners send no notice when a program was installed.
+#[tokio::test]
+async fn an_empty_picker_has_the_runners_asked_again() {
+    let _clock = InjectedClock::set(NOW);
+    let harness = picker();
+    let wake = harness
+        .credentials()
+        .lock()
+        .unwrap()
+        .runner_logins_wake
+        .clone();
+    let woken = || async {
+        tokio::time::timeout(std::time::Duration::ZERO, wake.notified())
+            .await
+            .is_ok()
+    };
+    publish(&harness, json!({FIRST:first_model(), SECOND:[]}));
+    // Installing the logins has woken the reader before.
+    let _ = woken().await;
+
+    query_harness(&harness, RUNNER, Some(FIRST)).await;
+    assert!(!woken().await, "a picker with models");
+
+    check_empty(&query_harness(&harness, RUNNER, Some(SECOND)).await, None);
+    assert!(woken().await);
+    check_empty(&query_harness(&harness, RUNNER, Some(SECOND)).await, None);
+    assert!(!woken().await, "a page that asks again at once");
+    let _later = InjectedClock::set(NOW + MINUTE / 2);
+    check_empty(&query_harness(&harness, RUNNER, Some(SECOND)).await, None);
+    assert!(woken().await);
+
+    let _much_later = InjectedClock::set(NOW + MINUTE);
+    harness.edit_config(|config| config["providers"]["openai"]["not_for"] = json!(["head"]));
+    check_empty(
+        &query_harness(&harness, RUNNER, Some(FIRST)).await,
+        Some("switched_off"),
+    );
+    assert!(!woken().await, "a picker that the settings empty");
+}
+
 #[tokio::test]
 async fn picker_judges_current_lists_when_other_starting_harnesses_never_answer() {
     let _clock = InjectedClock::set(NOW);

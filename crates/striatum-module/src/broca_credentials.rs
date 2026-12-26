@@ -408,9 +408,12 @@ pub struct CredentialData {
     /// Tells the requests that wait for a lapsed list (see
     /// `routing_v1::lapsed_lists`) that a list was read, or that reading failed.
     pub(crate) list_reads: Arc<tokio::sync::watch::Sender<()>>,
-    /// Wakes the reader of the runners' lists when the vault's list changed,
-    /// because a runner serves only providers it has a login for.
+    /// Wakes the reader of the runners' lists when they may have changed: with
+    /// the vault's list, because a runner serves only providers it has a login
+    /// for, and when a person looks at a picker without models.
     pub(crate) runner_logins_wake: Arc<tokio::sync::Notify>,
+    /// When a picker without models last woke that reader.
+    empty_picker_at_ms: Arc<std::sync::atomic::AtomicU64>,
     pub(crate) runner_service_tiers:
         BTreeMap<String, crate::routing_v1::runners::RunnerServiceTiers>,
     pub(crate) runner_routed_accounts: BTreeMap<String, Vec<String>>,
@@ -1183,6 +1186,23 @@ impl CredentialData {
 
     /// Every successful poll renews freshness. Only a changed view rebuilds the
     /// join, even if tokens refreshed or the previous call failed.
+    /// Ask the runners for their lists again, because somebody looks at a picker
+    /// without models and may just have installed the program. The reader asks
+    /// several times over half a minute, so a page that stays open doesn't start
+    /// it anew before that.
+    pub(crate) fn ask_for_first_models(&self, at_ms: u64) {
+        use std::sync::atomic::Ordering;
+
+        const ROUND_MS: u64 = 30_000;
+        let last = self.empty_picker_at_ms.load(Ordering::Relaxed);
+        // A clock that was set back must not keep the reader asleep.
+        if last != 0 && last.abs_diff(at_ms) < ROUND_MS {
+            return;
+        }
+        self.empty_picker_at_ms.store(at_ms, Ordering::Relaxed);
+        self.runner_logins_wake.notify_one();
+    }
+
     /// Whether the vault holds a login for language models that nobody has to
     /// renew first, whatever provider it's for.
     pub(crate) fn has_working_model_login(&self) -> bool {

@@ -254,7 +254,11 @@ pub(super) fn ladder_choices(
 }
 
 pub(super) fn head_choices(params: &Value, deps: &Deps<'_>) -> Result<Value, Refusal> {
-    head_choices_with_config(params, deps, &super::operator_config(deps), false)
+    let reply = head_choices_with_config(params, deps, &super::operator_config(deps), false)?;
+    if let Ok(credentials) = deps.broca_credentials.lock() {
+        crate::head_choices::follow_empty_answer(&reply, &credentials);
+    }
+    Ok(reply)
 }
 
 pub(super) fn head_choices_with_config(

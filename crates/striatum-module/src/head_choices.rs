@@ -3,6 +3,7 @@ use cortexkit_claustrum_client::ListedCredential;
 use cortexkit_role_routing::head_choices::EmptyReason;
 use striatum_store::PublishedEfforts;
 
+use crate::broca_credentials::CredentialData;
 use crate::storage_answers::StoreFailure;
 
 mod ladder;
@@ -279,6 +280,24 @@ pub(crate) fn choices_for_harness_with_effort_detail(
         reply["empty"] = json!({"reason": reason});
     }
     Ok(reply)
+}
+
+/// Have the runners asked again when a person was shown no model that a program
+/// could list by now. Runners send no notice when their lists change, and a program
+/// that was installed a moment ago would otherwise stay empty for minutes.
+pub(crate) fn follow_empty_answer(reply: &serde_json::Value, credentials: &CredentialData) {
+    let shown = reply["models"]
+        .as_array()
+        .is_none_or(|models| !models.is_empty());
+    // A list that is still missing is asked for already, and one that the settings
+    // leave empty stays empty.
+    let settled = matches!(
+        reply["empty"]["reason"].as_str(),
+        Some("list_pending" | "switched_off")
+    );
+    if !shown && !settled {
+        credentials.ask_for_first_models(now_ms());
+    }
 }
 
 /// Whether a login that works, or none at all, serves a model on the runner's
@@ -560,6 +579,7 @@ pub(super) async fn serve(
             &params.params.runner_module,
             params.params.harness.as_deref(),
         )
+        .inspect(|reply| follow_empty_answer(reply, &guard))
     })();
     let result = match result {
         Ok(result) => result,
