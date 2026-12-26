@@ -1117,6 +1117,46 @@ fn install_catalog_with(
     install_facts: impl FnOnce(&Harness, &[ModelFact]),
     with_quota_readings: bool,
 ) {
+    // These fixtures replace the runner settings to control exactly which
+    // runners can serve. Install their declarations without a second source
+    // of enrollment that would add the original runners back.
+    install_catalog_inputs(
+        harness,
+        catalog,
+        install_facts,
+        with_quota_readings,
+        |modules, credentials| {
+            credentials.runner_declarations = super::runners::declarations_from_catalog(modules);
+        },
+    );
+}
+
+/// A runner asking about a blocked pool must have been verified by the service.
+/// An entry in the person's settings is not evidence of that verification.
+fn install_verified_catalog(harness: &Harness, catalog: &Catalog) {
+    install_catalog_inputs(
+        harness,
+        catalog,
+        Harness::install_facts,
+        true,
+        |modules, credentials| {
+            super::runners::DescribeCache::default().catalog(
+                modules,
+                &[],
+                credentials,
+                crate::now_ms() as i64,
+            );
+        },
+    );
+}
+
+fn install_catalog_inputs(
+    harness: &Harness,
+    catalog: &Catalog,
+    install_facts: impl FnOnce(&Harness, &[ModelFact]),
+    with_quota_readings: bool,
+    install_runners: impl FnOnce(&Value, &mut BrocaCredentials),
+) {
     let facts: Vec<ModelFact> = catalog
         .models
         .iter()
@@ -1240,12 +1280,7 @@ fn install_catalog_with(
                 })
             })
             .collect();
-        super::runners::DescribeCache::default().catalog(
-            &json!(declarations),
-            &[],
-            &mut credentials,
-            crate::now_ms() as i64,
-        );
+        install_runners(&json!(declarations), &mut credentials);
         credentials.runner_serves.clear();
         assert_eq!(credentials.runner_declarations.len(), catalog.runners.len());
         for runner in &catalog.runners {
@@ -1638,7 +1673,7 @@ impl RoutingSubject for KitSubject {
             .map_err(|e| e.to_string())?
             .map_err(|e| e.to_string())?;
         }
-        install_catalog(&harness, catalog);
+        install_verified_catalog(&harness, catalog);
         if catalog.accounts.is_empty() {
             harness.credentials().lock().unwrap().apply_listing(
                 &ScopedCredentialListing {
@@ -1690,7 +1725,7 @@ impl RoutingSubject for KitSubject {
             .iter()
             .map(|credential| credential.account.clone())
             .collect();
-        install_catalog(&harness, &catalog);
+        install_verified_catalog(&harness, &catalog);
         for credential in credentials {
             for model in catalog.models.iter().filter(|model| {
                 model.provider == credential.account.provider

@@ -218,12 +218,12 @@ async fn recorded_samples_match_the_handler() {
     // The rest of the describe reply (ops, runners, account policies) is
     // recorded by other sample sets; these two members carry the titles.
     // These samples were published before `consumer_descriptions` existed.
-    let capabilities: Vec<_> = reply["result"]["capabilities"]
-        .as_array()
-        .unwrap()
+    let mut capabilities = super::consumer_descriptions_tests::consumer_sample_capabilities(&reply);
+    let index = capabilities
         .iter()
-        .filter(|group| **group != "consumer_descriptions")
-        .collect();
+        .position(|group| group == "consumer_descriptions")
+        .unwrap();
+    capabilities.remove(index);
     samples.push((
         "role-describe.json",
         json!({
