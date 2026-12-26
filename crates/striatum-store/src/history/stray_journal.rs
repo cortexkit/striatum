@@ -68,8 +68,8 @@ fn has_more_than_the_owner(database: &Path) -> rusqlite::Result<bool> {
 /// unfinished creation. Changes nothing. An error means that this can't be found
 /// out now.
 pub(crate) fn is_beside(database: &Path) -> RouteStateResult<bool> {
-    let refuse = |error: &dyn std::fmt::Display| err(format!("{}: {error}", database.display()));
-    if !database.exists() || !undoes_a_creation(database).map_err(|error| refuse(&error))? {
+    let refuse = |error: RouteStateStoreError| error.within(database.display());
+    if !database.exists() || !undoes_a_creation(database).map_err(|error| refuse(err(error)))? {
         return Ok(false);
     }
     match has_more_than_the_owner(database) {
@@ -77,14 +77,14 @@ pub(crate) fn is_beside(database: &Path) -> RouteStateResult<bool> {
         // Everything after the owner may still be in the write-ahead log alone.
         Ok(false) => {
             let header =
-                first_bytes(database, LOG_FORMAT as u64 + 1).map_err(|error| refuse(&error))?;
+                first_bytes(database, LOG_FORMAT as u64 + 1).map_err(|error| refuse(err(error)))?;
             Ok(header.get(LOG_FORMAT) == Some(&2))
         }
         // A file that isn't a readable database is an unfinished creation. A
         // failure that can pass, such as a disk error, says nothing about it, and
         // opening the file for writing then could empty a good one.
         Err(error) => {
-            problem_in(error).map_err(|error| refuse(&error))?;
+            problem_in(error).map_err(|error| refuse(err(error)))?;
             Ok(false)
         }
     }
@@ -109,7 +109,7 @@ pub(crate) fn move_aside<L>(
     let moved = beside(database, MOVED);
     std::fs::rename(beside(database, "-journal"), &moved)
         .and_then(|()| flush_folder(database))
-        .map_err(|error| err(format!("{}: {error}", database.display())))?;
+        .map_err(|error| err(error).within(database.display()))?;
     tracing::warn!(
         file = %database.display(),
         set_aside = %moved.display(),

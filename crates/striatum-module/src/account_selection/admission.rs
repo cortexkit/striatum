@@ -1078,7 +1078,7 @@ fn replay_command(
                 row.clone()
             } else {
                 tx.admission(&principal, &row.admission_id)?
-                    .ok_or_else(|| RouteStateStoreError("admission disappeared; retry".into()))?
+                    .ok_or_else(|| RouteStateStoreError::other("admission disappeared; retry"))?
             };
             let (reply, replayed_move) = replay(tx, &principal, row, same_request, now)?;
             let reply = finish_reply(tx, reply, finish.as_ref(), now, classes.as_ref())?;
@@ -1094,7 +1094,7 @@ fn replay_command(
 
 pub(super) fn admission_error(error: crate::routing_v1::accounts::AdmissionError) -> OpReply {
     match error {
-        crate::routing_v1::accounts::AdmissionError::Store(error) if error.0 == STALE_VAULT_ACCOUNT => {
+        crate::routing_v1::accounts::AdmissionError::Store(error) if error.text == STALE_VAULT_ACCOUNT => {
             OpReply::typed("account_selection_unavailable", "The vault account identity changed while routing prepared this admission; retry shortly.",
                 json!({"reason": STALE_VAULT_ACCOUNT, "retry_after_s": 1}))
         }
@@ -2608,9 +2608,8 @@ pub(super) fn serve_with_details(
                 // The claim above only answers `Claimed` or `Blocked`. Nothing
                 // here would change the allocator's next pick, so retrying
                 // would spin inside the account writer; fail the command.
-                return Err(RouteStateStoreError(
-                    "credential probe claim answered `Unfenced`, which admission cannot act on"
-                        .into(),
+                return Err(RouteStateStoreError::other(
+                    "credential probe claim answered `Unfenced`, which admission cannot act on",
                 ));
             }
             striatum_store::CredentialProbeClaim::Blocked => {
@@ -2807,7 +2806,7 @@ pub(super) fn serve_with_details(
         ) {
             // Roll back the prepared decision and any probe claims. The v1
             // handler will rebuild the request's roster once before replying.
-            return Err(RouteStateStoreError(STALE_VAULT_ACCOUNT.into()));
+            return Err(RouteStateStoreError::other(STALE_VAULT_ACCOUNT));
         }
     }
     if let Some(call) = params.call.as_ref().filter(|_| !gate.enforced()) {
@@ -3143,14 +3142,16 @@ pub(super) fn replay(
         state = "expired".into();
     }
     let mut reply: Value = serde_json::from_str(&existing.reply_json).map_err(|error| {
-        RouteStateStoreError(format!("stored admission reply undecodable: {error}"))
+        RouteStateStoreError::other(format!("stored admission reply undecodable: {error}"))
     })?;
     let mut replayed_move = false;
     if existing.request_mode == "admit" && state == "started" {
         if let Some(current) = tx.latest_used_continuation(principal, &existing.admission_id)? {
             replayed_move = true;
             reply = serde_json::from_str(&current.reply_json).map_err(|error| {
-                RouteStateStoreError(format!("stored continuation reply undecodable: {error}"))
+                RouteStateStoreError::other(format!(
+                    "stored continuation reply undecodable: {error}"
+                ))
             })?;
             reply["admission"]["id"] = json!(existing.admission_id);
         }
@@ -3211,7 +3212,7 @@ fn commit_admission(
             pin_generation,
         } => {
             let row = affinity_row.ok_or_else(|| {
-                RouteStateStoreError("allocator retained an affinity routing does not hold".into())
+                RouteStateStoreError::other("allocator retained an affinity routing does not hold")
             })?;
             // Accepted use renews affinity at most once a minute; the lease
             // moves on every admission.
@@ -3229,8 +3230,8 @@ fn commit_admission(
                 expires_at,
                 Some(lease_valid_until),
             )? {
-                return Err(RouteStateStoreError(
-                    "conversation pin changed inside the admission transaction".into(),
+                return Err(RouteStateStoreError::other(
+                    "conversation pin changed inside the admission transaction",
                 ));
             }
             (pin_id.clone(), *pin_generation, expires_at, false)
@@ -3283,8 +3284,8 @@ fn commit_admission(
                 expected,
             )?;
             if !applied {
-                return Err(RouteStateStoreError(
-                    "conversation pin changed inside the admission transaction".into(),
+                return Err(RouteStateStoreError::other(
+                    "conversation pin changed inside the admission transaction",
                 ));
             }
             (pin_id, *pin_generation, expires_at, true)

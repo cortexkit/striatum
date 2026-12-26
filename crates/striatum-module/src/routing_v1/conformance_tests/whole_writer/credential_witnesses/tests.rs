@@ -134,7 +134,6 @@ impl World {
         let at = self.now as i64;
         self.adapter("listing witness/actual credential refusal", |store| {
             crate::credential_fences::record(store, &shared, &refusal, at)
-                .map_err(striatum_core::RouteStateStoreError)
         });
         let before = self.held_credential_origin(&credential);
         self.catalog.accounts.remove(index);

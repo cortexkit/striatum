@@ -3,6 +3,8 @@
 
 use std::any::Any;
 
+use striatum_core::{RouteStateStoreError, StoreErrorKind};
+
 use crate::{AccountTx, RouteStateResult};
 
 /// A private working copy for a writer batch. Forking must share unchanged
@@ -28,7 +30,7 @@ pub trait AccountStateBridge: Send + Sync {
     fn load(&self, tx: &AccountTx<'_>) -> RouteStateResult<Box<dyn AccountWorkingState>>;
     fn publish(&self, state: &dyn AccountWorkingState, generation: u64);
     fn snapshot(&self) -> RouteStateResult<std::sync::Arc<dyn Any + Send + Sync>>;
-    fn failed(&self, error: &str);
+    fn failed(&self, error: &RouteStateStoreError);
     fn reload_requested(&self) -> bool {
         false
     }
@@ -36,16 +38,23 @@ pub trait AccountStateBridge: Send + Sync {
     fn request_reload(&self) {}
     /// The longest a caller waits on a load of the state: the installing
     /// caller and a retry after a failed load. A load still running after it
-    /// keeps running and publishes; the caller gets
-    /// [`ACCOUNT_STATE_LOAD_PENDING`].
+    /// keeps running and publishes; the caller gets [`still_loading`].
     fn load_wait(&self) -> std::time::Duration {
         std::time::Duration::from_secs(60)
     }
 }
 
-/// The start of the error a caller gets when a load of the account state is
-/// still running at the end of its wait.
-pub const ACCOUNT_STATE_LOAD_PENDING: &str = "account state not loaded within";
+/// The error a caller gets when a load of the account state is still running at
+/// the end of its wait.
+pub fn still_loading(waited: std::time::Duration) -> RouteStateStoreError {
+    RouteStateStoreError::new(
+        StoreErrorKind::Loading,
+        format!(
+            "account state not loaded within {}ms; retry the operation",
+            waited.as_millis()
+        ),
+    )
+}
 
 /// What the running batch did to the state so far.
 #[derive(Default)]
@@ -153,7 +162,7 @@ impl WriterAccountState {
                 // Never compute on a copy the failed load meant to replace:
                 // without a working state the next batch loads again.
                 self.working = None;
-                bridge.failed(&error.to_string());
+                bridge.failed(&crate::err(error.clone()));
                 Err(error)
             }
         }
@@ -300,7 +309,7 @@ impl crate::SqliteRouteStateStore {
             bridge.request_reload();
         }
         let result = self.initialize_account_writer_state();
-        *flight = result.as_ref().err().map(ToString::to_string);
+        *flight = result.as_ref().err().cloned();
         self.account_state_retries.fetch_add(1, Ordering::Release);
         result
     }

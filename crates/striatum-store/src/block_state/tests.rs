@@ -76,7 +76,7 @@ impl AccountStateBridge for TestOwner {
             .map(|state| state as _)
             .ok_or_else(|| err("not loaded"))
     }
-    fn failed(&self, _error: &str) {}
+    fn failed(&self, _error: &striatum_core::RouteStateStoreError) {}
     fn reload_requested(&self) -> bool {
         self.reload.swap(false, Ordering::AcqRel)
     }

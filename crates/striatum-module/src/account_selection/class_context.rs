@@ -2,6 +2,7 @@
 //! Keep credential coverage and eligibility together so selection and allocation use the same snapshot.
 
 use super::*;
+use crate::storage_answers::StoreFailure;
 
 mod bought_credit;
 mod credit_expiry;
@@ -945,12 +946,11 @@ impl ClassContext {
     /// also serves language models. A neutral model fact lets the allocator
     /// look up quota readings by provider/model without inventing LLM scores
     /// or token prices for engine selection.
-    pub(crate) fn for_engine(&mut self, provider: &str, model: &str) -> Result<(), String> {
+    pub(crate) fn for_engine(&mut self, provider: &str, model: &str) -> Result<(), StoreFailure> {
         let fact = serde_json::from_value(json!({
             "providerID": provider, "modelID": model,
             "scores": {"elo": 0, "eq": 0, "speed": 0}, "confidence": "unknown"
-        }))
-        .map_err(|error| error.to_string())?;
+        }))?;
         self.engine_fact = Some(std::sync::Arc::new(fact));
         self.media_route = true;
         Ok(())
@@ -966,7 +966,7 @@ impl ClassContext {
         &mut self,
         provider: &str,
         model: &str,
-    ) -> Result<bool, String> {
+    ) -> Result<bool, StoreFailure> {
         self.for_engine(provider, model)?;
         if !self
             .credentials
@@ -1312,10 +1312,8 @@ impl ClassContext {
         config: std::sync::Arc<crate::config_overrides::LiveConfig>,
         accounts: Option<&SharedAccountQuota>,
         now_ms: i64,
-    ) -> Result<Self, String> {
-        let snapshot = store
-            .get_selection_catalog()
-            .map_err(|error| error.to_string())?;
+    ) -> Result<Self, StoreFailure> {
+        let snapshot = store.get_selection_catalog()?;
         Self::read_for_sweep(
             store,
             credentials,
@@ -1335,7 +1333,7 @@ impl ClassContext {
         catalog_snapshot: &striatum_store::CatalogFactsSnapshot,
         now_ms: i64,
         sweep: Option<&dry_run::Sweep>,
-    ) -> Result<Self, String> {
+    ) -> Result<Self, StoreFailure> {
         #[cfg(test)]
         if let Some(oracle) = sweep.and_then(|sweep| sweep.oracle.as_ref()) {
             return Self::read_for_sweep(
@@ -1366,16 +1364,11 @@ impl ClassContext {
             None => crate::credential_fences::live_with_eligibility(store, credentials, true)?,
         };
         let probe_scope = std::sync::Arc::downgrade(credentials);
-        let credentials = credentials
-            .lock()
-            .map_err(|error| error.to_string())?
-            .snapshot();
+        let credentials = credentials.lock()?.snapshot();
         let eligibility = dry_run::published(store, sweep, now_ms)
-            .and_then(|blocks| blocks.account_eligibility())
-            .map_err(|error| error.to_string())?;
+            .and_then(|blocks| blocks.account_eligibility())?;
         let mut size_refusals = dry_run::published(store, sweep, now_ms)
-            .and_then(|blocks| blocks.account_size_refusals(now_ms))
-            .map_err(|error| error.to_string())?;
+            .and_then(|blocks| blocks.account_size_refusals(now_ms))?;
         let catalog = AccountCatalog::prepared(catalog_snapshot, &credentials);
         let media_providers: BTreeSet<_> = credentials
             .listed_credentials()
@@ -1401,7 +1394,7 @@ impl ClassContext {
                 Some(sweep) => sweep.pool_walls(now_ms),
                 None => crate::account_writer::held_pool_keys(store, now_ms),
             };
-            read_walls().map_err(|error| error.to_string())?
+            read_walls()?
         };
         pool_walls.retain(|(provider, _)| pools.contains(provider.as_str()));
         let read_quota = || {
@@ -1417,9 +1410,8 @@ impl ClassContext {
         let quota_module_absent = quota.source.absent();
         let vendorless_quota = quota_route::vendorless_quota(&quota, &catalog_snapshot.facts);
         let account_ids = credentials.quota_account_ids(&quota);
-        let size_clocks = dry_run::published(store, sweep, now_ms)
-            .and_then(|blocks| blocks.fence_rechecks())
-            .map_err(|error| error.to_string())?;
+        let size_clocks =
+            dry_run::published(store, sweep, now_ms).and_then(|blocks| blocks.fence_rechecks())?;
         for fact in &size_refusals {
             if !size_clocks.iter().any(|origin| {
                 origin.kind == "size"
@@ -1455,32 +1447,23 @@ impl ClassContext {
                         &fact.model,
                         fact.size_class,
                         fact.observed_at.saturating_add(1),
-                    )
-                    .map_err(|error| error.to_string())?;
+                    )?;
                 }
             }
         }
         // Each read below takes the state published after the commands
         // above, so it sees what they changed.
         size_refusals = dry_run::published(store, sweep, now_ms)
-            .and_then(|blocks| blocks.account_size_refusals(now_ms))
-            .map_err(|error| error.to_string())?;
-        let blocks = dry_run::published(store, sweep, now_ms).map_err(|error| error.to_string())?;
-        let mut route_fences = blocks
-            .account_route_fences(now_ms)
-            .map_err(|error| error.to_string())?;
+            .and_then(|blocks| blocks.account_size_refusals(now_ms))?;
+        let blocks = dry_run::published(store, sweep, now_ms)?;
+        let mut route_fences = blocks.account_route_fences(now_ms)?;
         let recorded_route_fences = route_fences.clone();
-        let latest_reports = blocks
-            .route_fence_latest_reports()
-            .map_err(|error| error.to_string())?;
-        let transient_route_fences = blocks
-            .transient_account_route_fences(now_ms)
-            .map_err(|error| error.to_string())?;
+        let latest_reports = blocks.route_fence_latest_reports()?;
+        let transient_route_fences = blocks.transient_account_route_fences(now_ms)?;
         drop(blocks);
         if let Some(sweep) = sweep {
             for (provider, credential, model, at) in
-                route_fence_recoveries(sweep, &account_ids, &quota, &config, now_ms)
-                    .map_err(|e| e.to_string())?
+                route_fence_recoveries(sweep, &account_ids, &quota, &config, now_ms)?
             {
                 match model {
                     Some(model) => sweep.clear_route(&provider, &credential, &model, at),
@@ -1491,8 +1474,7 @@ impl ClassContext {
             repair_route_fences(store, &account_ids, &quota, &config, now_ms, || {})?;
         }
         route_fences = dry_run::published(store, sweep, now_ms)
-            .and_then(|blocks| blocks.account_route_fences(now_ms))
-            .map_err(|error| error.to_string())?;
+            .and_then(|blocks| blocks.account_route_fences(now_ms))?;
         for fence in &mut route_fences {
             if let Some(reset) = route_exhausted_reset(&quota, &account_ids, fence, &config, now_ms)
             {
@@ -1522,8 +1504,7 @@ impl ClassContext {
                             fence,
                             until,
                             latest_reports[&fence.credential_id],
-                        )
-                        .map_err(|error| error.to_string())?;
+                        )?;
                     }
                     fence.until_ms = until;
                 }
@@ -1540,8 +1521,7 @@ impl ClassContext {
                 now_ms,
                 true,
                 &mut false,
-            )
-            .map_err(|e| e.to_string())?
+            )?
         } else {
             refresh_credential_quota_holds(
                 store,
@@ -1553,19 +1533,16 @@ impl ClassContext {
                 now_ms,
             )?
         };
-        let blocks = dry_run::published(store, sweep, now_ms).map_err(|error| error.to_string())?;
+        let blocks = dry_run::published(store, sweep, now_ms)?;
         let fences = catalog
             .providers_with_rows()
             .chain(media_providers.iter().map(String::as_str))
             .collect::<BTreeSet<_>>()
             .into_iter()
             .map(|provider| Ok((provider.to_owned(), load_fences(&blocks, provider)?)))
-            .collect::<RouteStateResult<_>>()
-            .map_err(|error| error.to_string())?;
-        let rechecks = blocks.fence_rechecks().map_err(|error| error.to_string())?;
-        let probe_authorizations = blocks
-            .probe_authorizations_for_origins(&rechecks)
-            .map_err(|error| error.to_string())?;
+            .collect::<RouteStateResult<_>>()?;
+        let rechecks = blocks.fence_rechecks()?;
+        let probe_authorizations = blocks.probe_authorizations_for_origins(&rechecks)?;
         drop(blocks);
         let mut context = Self {
             serving_index: crate::serving_index::ServingIndex::get(
@@ -1627,19 +1604,17 @@ impl ClassContext {
                     sweep.clear_contradicted_route(provider, credential, model, *at);
                 }
                 for id in &recovered {
-                    sweep
-                        .repair(
-                            striatum_store::DryRunRepair::ClearFence(
-                                id.clone(),
-                                "fresh_headroom".into(),
-                            ),
-                            now_ms,
-                        )
-                        .map_err(|e| e.to_string())?;
+                    sweep.repair(
+                        striatum_store::DryRunRepair::ClearFence(
+                            id.clone(),
+                            "fresh_headroom".into(),
+                        ),
+                        now_ms,
+                    )?;
                 }
                 let mut fences = fences;
                 for (provider, fences) in &mut fences {
-                    *fences = load_fences(sweep, provider).map_err(|e| e.to_string())?;
+                    *fences = load_fences(sweep, provider)?;
                 }
                 fences
             } else {
@@ -1663,14 +1638,12 @@ impl ClassContext {
                         *fences = load_fences(&*tx, provider)?;
                     }
                     Ok(fences)
-                })
-                .map_err(|error| error.to_string())?
+                })?
             };
             context.replace_fences(fences);
             context.replace_rechecks(
                 dry_run::published(store, sweep, now_ms)
-                    .and_then(|blocks| blocks.fence_rechecks())
-                    .map_err(|error| error.to_string())?,
+                    .and_then(|blocks| blocks.fence_rechecks())?,
             );
         }
         Ok(context)
@@ -1707,7 +1680,7 @@ impl ClassContext {
         &mut self,
         store: &SqliteRouteStateStore,
         credentials: &crate::broca_credentials::SharedBrocaCredentials,
-    ) -> Result<(), String> {
+    ) -> Result<(), StoreFailure> {
         self.reserve_selection_probes_where(store, credentials, |_| true)
     }
 
@@ -1716,7 +1689,7 @@ impl ClassContext {
         store: &SqliteRouteStateStore,
         credentials: &crate::broca_credentials::SharedBrocaCredentials,
         consider: impl Fn(&striatum_core::ModelFact) -> bool,
-    ) -> Result<(), String> {
+    ) -> Result<(), StoreFailure> {
         let mut probes = Vec::new();
         for row in self.credentials.listed_credentials() {
             for fact in self.facts() {
@@ -1752,8 +1725,7 @@ impl ClassContext {
         )?);
         self.replace_rechecks(
             crate::account_state::published(store, self.now_ms)
-                .and_then(|blocks| blocks.fence_rechecks())
-                .map_err(|error| error.to_string())?,
+                .and_then(|blocks| blocks.fence_rechecks())?,
         );
         Ok(())
     }

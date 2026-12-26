@@ -37,8 +37,8 @@ impl AccountCommand<'_> {
         let _entry =
             striatum_store::writer_entry_trace::enter("account_command::reconcile_vault_accounts");
         let Some(state) = self.state.as_deref_mut() else {
-            return Err(RouteStateStoreError(
-                "vault reconciliation requires the live account writer state".into(),
+            return Err(RouteStateStoreError::other(
+                "vault reconciliation requires the live account writer state",
             ));
         };
         let rows = rekey_keys(&state.admissions, changes);

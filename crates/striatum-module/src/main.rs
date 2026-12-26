@@ -1154,6 +1154,7 @@ fn declared_provenance() -> Option<ManifestProvenance> {
 #[derive(Debug)]
 enum ModuleError {
     Message(String),
+    Store(storage_answers::StoreFailure),
     Json(serde_json::Error),
 }
 
@@ -1161,6 +1162,7 @@ impl fmt::Display for ModuleError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Message(m) => write!(f, "{m}"),
+            Self::Store(failure) => write!(f, "{failure}"),
             Self::Json(e) => write!(f, "json: {e}"),
         }
     }

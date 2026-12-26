@@ -3,8 +3,13 @@ use crate::{dev_descriptor, SqliteRouteStateStore};
 use cortexkit_test_support::ScratchDir;
 use rusqlite::Connection;
 
-fn fault(error: impl std::fmt::Display) -> Option<StorageFault> {
-    StorageFault::in_text(&format!("route-state store: storage backend: {error}"))
+/// The fault that the error's type tells, which is also what remains of it once
+/// the store library has turned it into text.
+fn fault(error: impl std::error::Error + 'static) -> Option<StorageFault> {
+    let typed = StorageFault::of(kind_of(&error));
+    let library = StoreError::Backend(error.to_string());
+    assert_eq!(StorageFault::of(kind_of(&library)), typed, "{error}");
+    typed
 }
 
 /// The messages come from SQLite, so provoke each fault instead of trusting a
@@ -110,8 +115,14 @@ fn an_operating_system_error_is_recognized_by_its_number() {
         (1117, StorageFault::Disk),
     ];
     for (number, expected) in numbers {
-        let error = std::io::Error::from_raw_os_error(number).to_string();
-        assert_eq!(StorageFault::at_open(&error), Some(expected), "{error}");
+        let error = std::io::Error::from_raw_os_error(number);
+        assert_eq!(StorageFault::of(kind_of(&error)), Some(expected), "{error}");
+        let error = error.to_string();
+        assert_eq!(
+            StorageFault::in_library_text(&error),
+            Some(expected),
+            "{error}"
+        );
         // Such a number in another message is about something else, such as a
         // connection.
         assert_eq!(StorageFault::in_text(&error), None, "{error}");
@@ -127,6 +138,37 @@ fn faults_in_routing_itself_are_not_storage_faults() {
         "store.db: the store was upgraded by a newer routing build",
         "database ownership mismatch: recorded owner (\"a\", \"b\")",
     ] {
-        assert_eq!(StorageFault::at_open(error), None, "{error}");
+        assert_eq!(StorageFault::in_library_text(error), None, "{error}");
     }
+}
+
+/// An error passes through several layers before anybody decides on it. Each of
+/// them adds words or another type around it.
+#[test]
+fn an_error_keeps_its_kind_through_sql_and_added_words() {
+    let diverged = RouteStateStoreError::new(StoreErrorKind::Diverged, "rows differ");
+    let through_sql = crate::err(carried(diverged));
+    assert_eq!(through_sql.kind, StoreErrorKind::Diverged);
+    assert_eq!(through_sql.text, "rows differ");
+    let worded = crate::err(through_sql).within("reload account state");
+    assert_eq!(worded.kind, StoreErrorKind::Diverged);
+    assert_eq!(
+        worded.text,
+        "reload account state: route-state store: rows differ"
+    );
+
+    let dir = ScratchDir::new("storage-fault-kept");
+    let path = dir.path().join("store.db");
+    let store =
+        SqliteRouteStateStore::open(&dev_descriptor("storage-fault", path.to_str().unwrap()))
+            .unwrap();
+    let error = store
+        .with_reader_for_test(|_| -> rusqlite::Result<()> {
+            Err(carried(RouteStateStoreError::new(
+                StoreErrorKind::RefusedInput,
+                "quotes: database is locked",
+            )))
+        })
+        .unwrap_err();
+    assert_eq!(error.kind, StoreErrorKind::RefusedInput, "{error}");
 }

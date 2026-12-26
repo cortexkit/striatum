@@ -194,7 +194,7 @@ impl SqliteRouteStateStore {
             store: &SqliteRouteStateStore,
             remaining: usize,
             tap: &'static GroupTap,
-        ) -> Result<(), cortexkit_store::StoreError> {
+        ) -> Result<(), crate::connection_store::ConnectionError> {
             if remaining == 0 {
                 return Ok(());
             }
@@ -252,7 +252,7 @@ impl SqliteRouteStateStore {
             store: &SqliteRouteStateStore,
             remaining: usize,
             tap: &'static BlockTap,
-        ) -> Result<(), cortexkit_store::StoreError> {
+        ) -> Result<(), crate::connection_store::ConnectionError> {
             if remaining == 0 {
                 return Ok(());
             }

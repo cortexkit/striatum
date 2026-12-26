@@ -3,6 +3,8 @@ use cortexkit_claustrum_client::ListedCredential;
 use cortexkit_role_routing::head_choices::EmptyReason;
 use striatum_store::PublishedEfforts;
 
+use crate::storage_answers::StoreFailure;
+
 mod ladder;
 pub(crate) use ladder::ladder_choices;
 
@@ -110,13 +112,13 @@ fn not_ready() -> ErrorBody {
     }
 }
 
-fn store_error(error: impl fmt::Display) -> ErrorBody {
-    crate::storage_answers::body(&error.to_string()).unwrap_or_else(|| {
-        ErrorBody::new(
-            "store_error",
-            "Routing couldn't read its stored model facts, so it can't list a head's choices right now. Try again.",
-        )
-    })
+fn store_error(error: impl Into<StoreFailure>) -> ErrorBody {
+    let failure: StoreFailure = error.into();
+    let mut body = failure.body();
+    if body.code == "store_error" {
+        body.message = "Routing couldn't read its stored model facts, so it can't list a head's choices right now. Try again.".into();
+    }
+    body
 }
 
 fn ready_catalog(

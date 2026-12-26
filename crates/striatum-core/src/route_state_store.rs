@@ -63,15 +63,72 @@ impl FactSource {
     }
 }
 
+/// What a failed store operation ran into. The store sets it where the error
+/// comes up; whoever decides on a store error, such as whether to try again,
+/// decides by this and not by the text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StoreErrorKind {
+    /// The account state in memory and the tables disagree. The writer loads
+    /// the state again and repeats the batch.
+    Diverged,
+    /// The account state is still being loaded.
+    Loading,
+    /// Another connection held a lock, or every reader was busy, for longer
+    /// than routing waits.
+    Busy,
+    /// Another routing process holds the store.
+    OtherProcess,
+    /// The disk is full.
+    Full,
+    /// The database file is damaged, or is no database.
+    Damaged,
+    /// The files can't be opened or changed.
+    ReadOnly,
+    /// The disk reported an error.
+    Disk,
+    /// A newer build of routing wrote the store.
+    NewerSchema,
+    /// The caller passed something that the store can't keep.
+    RefusedInput,
+    /// Everything else, mostly faults in routing itself.
+    Other,
+}
+
 /// Errors a route-state store backend can surface. Kept backend-agnostic (a
-/// `String` detail) so the trait does not leak `rusqlite`/`tokio-postgres` types
-/// into `-core`.
+/// kind and a `String` detail) so the trait does not leak
+/// `rusqlite`/`tokio-postgres` types into `-core`.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RouteStateStoreError(pub String);
+pub struct RouteStateStoreError {
+    pub kind: StoreErrorKind,
+    /// For people and logs.
+    pub text: String,
+}
+
+impl RouteStateStoreError {
+    pub fn new(kind: StoreErrorKind, text: impl Into<String>) -> Self {
+        Self {
+            kind,
+            text: text.into(),
+        }
+    }
+
+    /// An error that callers have no reason to treat in a special way.
+    pub fn other(text: impl Into<String>) -> Self {
+        Self::new(StoreErrorKind::Other, text)
+    }
+
+    /// The same error with the place or the step it came up in before its text.
+    pub fn within(self, context: impl std::fmt::Display) -> Self {
+        Self {
+            text: format!("{context}: {}", self.text),
+            ..self
+        }
+    }
+}
 
 impl std::fmt::Display for RouteStateStoreError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "route-state store: {}", self.0)
+        write!(f, "route-state store: {}", self.text)
     }
 }
 

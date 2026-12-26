@@ -1,3 +1,4 @@
+use crate::storage_answers::StoreFailure;
 use crate::{ModuleError, SharedStore};
 use cortexkit_store_types::{StorageBackend, StorageDescriptor};
 use std::io::{self, Write};
@@ -15,7 +16,8 @@ pub(crate) fn open_route_state_store(
     descriptor: &StorageDescriptor,
 ) -> Result<SharedStore, ModuleError> {
     let store = SqliteRouteStateStore::open(descriptor)
-        .map_err(|error| ModuleError::Message(format!("open route-state store: {error}")))?;
+        .map_err(|error| StoreFailure::from(error).within("open route-state store"))
+        .map_err(ModuleError::Store)?;
     write_startup_catalog(descriptor);
     Ok(Arc::new(store))
 }

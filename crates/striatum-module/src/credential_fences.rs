@@ -378,14 +378,13 @@ pub(crate) fn clear_quota_holds(
     store: &SqliteRouteStateStore,
     fence: &CredentialEntitlementFence,
     reason: &str,
-) -> Result<(), String> {
+) -> RouteStateResult<()> {
     let fence = fence.clone();
     let reason = reason.to_owned();
     let now = crate::account_selection::now_ms();
     crate::account_writer::repair(store, move |tx| {
         clear_quota_holds_in(tx, &fence, &reason, now)
     })
-    .map_err(|error| error.to_string())
 }
 
 fn clear_quota_holds_in(
@@ -477,7 +476,7 @@ pub(crate) fn record(
     credentials: &SharedBrocaCredentials,
     refusal: &CredentialRefusal,
     observed_at_ms: i64,
-) -> Result<(), String> {
+) -> RouteStateResult<()> {
     let fingerprint = credentials.lock().ok().and_then(|guard| {
         match guard.refusal_fingerprint(&refusal.credential_id) {
             ListingLookup::Listed(fingerprint) => Some(fingerprint),
@@ -489,8 +488,7 @@ pub(crate) fn record(
         refusal,
         fingerprint.as_deref(),
         observed_at_ms,
-    )
-    .map_err(|e| e.to_string())?;
+    )?;
     eprintln!(
         "[striatum] credential entitlement fence recorded provider={} credential={} code={}",
         refusal.provider_id, refusal.credential_id, refusal.code
@@ -549,13 +547,10 @@ pub(crate) fn live_with_eligibility(
     store: &SqliteRouteStateStore,
     credentials: &SharedBrocaCredentials,
     reconcile_eligibility: bool,
-) -> Result<Vec<CredentialEntitlementFence>, String> {
-    let blocks = crate::account_state::published(store, crate::account_selection::now_ms())
-        .map_err(|e| e.to_string())?;
-    let fences = blocks
-        .report_credential_refusals()
-        .map_err(|e| e.to_string())?;
-    let walls = blocks.pool_billing_walls().map_err(|e| e.to_string())?;
+) -> RouteStateResult<Vec<CredentialEntitlementFence>> {
+    let blocks = crate::account_state::published(store, crate::account_selection::now_ms())?;
+    let fences = blocks.report_credential_refusals()?;
+    let walls = blocks.pool_billing_walls()?;
     let (lookups, listings, wall_repairs) = match credentials.lock() {
         Ok(guard) => {
             // One pass over the listing: each id's first row, and the ids with
@@ -625,15 +620,11 @@ pub(crate) fn live_with_eligibility(
             .iter()
             .map(|(id, fp)| (id.as_str(), fp.as_str()))
             .collect();
-        blocks
-            .account_eligibility()
-            .map_err(|e| e.to_string())?
-            .iter()
-            .any(|fact| {
-                fact.listing_fingerprint.is_none()
-                    || fact.listing_fingerprint.as_deref()
-                        != fingerprints.get(fact.credential_id.as_str()).copied()
-            })
+        blocks.account_eligibility()?.iter().any(|fact| {
+            fact.listing_fingerprint.is_none()
+                || fact.listing_fingerprint.as_deref()
+                    != fingerprints.get(fact.credential_id.as_str()).copied()
+        })
     } else {
         false
     };
@@ -744,8 +735,7 @@ pub(crate) fn live_with_eligibility(
                 tx.reconcile_account_eligibility(listings)?;
             }
             Ok(kept)
-        })
-        .map_err(|e| e.to_string())?;
+        })?;
         live.extend(kept);
     }
     Ok(live)
@@ -756,7 +746,7 @@ pub(crate) fn live_with_eligibility(
 pub(crate) fn live(
     store: &SqliteRouteStateStore,
     credentials: &SharedBrocaCredentials,
-) -> Result<Vec<CredentialEntitlementFence>, String> {
+) -> RouteStateResult<Vec<CredentialEntitlementFence>> {
     live_with_eligibility(store, credentials, false)
 }
 
@@ -772,10 +762,9 @@ pub(crate) fn probe_note(provider_id: &str, credential_id: &str) -> String {
 pub(crate) fn lift_for_operator(
     store: &SqliteRouteStateStore,
     credential_id: &str,
-) -> Result<Vec<CredentialEntitlementFence>, String> {
+) -> RouteStateResult<Vec<CredentialEntitlementFence>> {
     let route_fences =
-        crate::account_writer::clear_all_account_route_fences_for_credential(store, credential_id)
-            .map_err(|e| e.to_string())?;
+        crate::account_writer::clear_all_account_route_fences_for_credential(store, credential_id)?;
     if route_fences > 0 {
         eprintln!(
             "[striatum] account route fences lifted credential={credential_id} count={route_fences}: operator lift after top-up"
@@ -784,8 +773,7 @@ pub(crate) fn lift_for_operator(
     let lifted = crate::account_writer::clear_credential_entitlement_fences_for_credential(
         store,
         credential_id,
-    )
-    .map_err(|e| e.to_string())?;
+    )?;
     for fence in &lifted {
         clear_quota_holds(store, fence, "operator_lift")?;
         eprintln!(

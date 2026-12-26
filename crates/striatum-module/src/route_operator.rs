@@ -2,6 +2,7 @@
 //! These requests inspect decisions and lift specific fences without rerunning selection.
 
 use super::*;
+use crate::storage_answers::StoreFailure;
 
 #[derive(Debug, Default, Deserialize)]
 struct RouteExplainParams {
@@ -134,14 +135,15 @@ pub(super) async fn handle_route_explain(
             .await;
         }
         Err(error) => {
-            return send_route_error(
+            return send_route_error_body(
                 writer,
                 ver,
                 channel,
                 epoch,
                 corr,
-                "store_error",
-                &format!("route.explain {key_name} lookup: {error}"),
+                StoreFailure::from(error)
+                    .within(format_args!("route.explain {key_name} lookup"))
+                    .body(),
             )
             .await;
         }
@@ -264,14 +266,15 @@ pub(super) async fn handle_clear_credential_fences(
     let lifted = match credential_fences::lift_for_operator(store, &params.credential_id) {
         Ok(lifted) => lifted,
         Err(error) => {
-            return send_route_error(
+            return send_route_error_body(
                 writer,
                 ver,
                 channel,
                 epoch,
                 corr,
-                "store_error",
-                &format!("route.clear_credential_fences: {error}"),
+                StoreFailure::from(error)
+                    .within("route.clear_credential_fences")
+                    .body(),
             )
             .await;
         }
@@ -351,14 +354,15 @@ pub(super) async fn handle_clear_cooldown(
             .await;
         }
         Err(error) => {
-            return send_route_error(
+            return send_route_error_body(
                 writer,
                 ver,
                 channel,
                 epoch,
                 corr,
-                "store_error",
-                &format!("route.clear_cooldown: {error}"),
+                StoreFailure::from(error)
+                    .within("route.clear_cooldown")
+                    .body(),
             )
             .await;
         }

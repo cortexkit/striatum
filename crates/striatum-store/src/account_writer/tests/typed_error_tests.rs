@@ -87,7 +87,10 @@ fn typed_store_divergence_still_reloads_and_reruns_the_batch_once() {
     let (command, result) = typed_queued(move |tx| {
         let answer = insert(tx, "eventual")?;
         if count.fetch_add(1, Ordering::SeqCst) == 0 {
-            return Err(TestError::Store(err(STATE_DIVERGED)));
+            return Err(TestError::Store(RouteStateStoreError::new(
+                StoreErrorKind::Diverged,
+                STATE_DIVERGED,
+            )));
         }
         Ok(answer)
     });
@@ -110,4 +113,51 @@ fn typed_store_divergence_still_reloads_and_reruns_the_batch_once() {
     }
     assert_eq!(attempts.load(Ordering::SeqCst), 2);
     assert_eq!(result.recv().unwrap().unwrap(), "eventual");
+}
+
+/// How often a batch runs a command that fails with `error` the first time, and
+/// what the command answers.
+fn runs_after(name: &str, error: RouteStateStoreError) -> (u64, RouteStateResult<String>) {
+    let (_scratch, store) = fixture(name);
+    let runs = Arc::new(AtomicU64::new(0));
+    let count = runs.clone();
+    let (command, answer) = queued(move |tx| {
+        let written = insert(tx, "row")?;
+        if count.fetch_add(1, Ordering::SeqCst) == 0 {
+            return Err(error.clone());
+        }
+        Ok(written)
+    });
+    let mut batch = vec![command];
+    store
+        .store
+        .with_conn(|conn| {
+            assert!(run_batch(
+                conn,
+                &mut batch,
+                &mut stateless(),
+                &store.account_write_transactions
+            )
+            .unwrap());
+            Ok(())
+        })
+        .unwrap();
+    for command in batch {
+        command.command.publish(None, ReplyTiming::default());
+    }
+    (runs.load(Ordering::SeqCst), answer.recv().unwrap())
+}
+
+#[test]
+fn the_kind_of_an_error_repeats_a_batch_and_its_text_does_not() {
+    let quoting = RouteStateStoreError::other(format!("undecodable answer: {STATE_DIVERGED}"));
+    assert_eq!(
+        runs_after("quoted-divergence", quoting.clone()),
+        (1, Err(quoting))
+    );
+    let reworded = RouteStateStoreError::new(StoreErrorKind::Diverged, "the tables moved on");
+    assert_eq!(
+        runs_after("reworded-divergence", reworded),
+        (2, Ok("row".into()))
+    );
 }

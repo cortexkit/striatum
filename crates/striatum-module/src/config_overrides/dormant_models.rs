@@ -1,4 +1,5 @@
 use super::*;
+use crate::storage_answers::StoreFailure;
 use striatum_core::RouteStateStore;
 
 pub(crate) struct ModelConfigPresence {
@@ -29,22 +30,19 @@ impl LiveConfig {
         &self,
         store: &striatum_store::SqliteRouteStateStore,
         credentials: Option<&crate::broca_credentials::SharedBrocaCredentials>,
-    ) -> Result<ModelConfigPresence, String> {
+    ) -> Result<ModelConfigPresence, StoreFailure> {
         let mut served = store
-            .get_catalog_facts()
-            .map_err(|error| error.to_string())?
+            .get_catalog_facts()?
             .into_iter()
             .filter(|row| row.fusiform_present == Some(true))
             .map(|row| row.fact)
             .collect::<Vec<_>>();
         let override_keys = store
-            .list_override_route_keys()
-            .map_err(|error| error.to_string())?
+            .list_override_route_keys()?
             .into_iter()
             .collect::<HashSet<_>>();
         let mut manual = store
-            .get_facts()
-            .map_err(|error| error.to_string())?
+            .get_facts()?
             .into_iter()
             .filter(|fact| {
                 override_keys.contains(&make_route_key(
@@ -57,7 +55,7 @@ impl LiveConfig {
         if let Some(credentials) = credentials {
             let credentials = credentials
                 .lock()
-                .map_err(|_| "credential cache poisoned".to_owned())?;
+                .map_err(|_| "credential cache poisoned")?;
             let served_targets = credentials.catalog_targets(&served);
             let manual_targets = credentials.catalog_targets(&manual);
             manual.retain(|fact| {

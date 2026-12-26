@@ -2323,7 +2323,7 @@ async fn apply_live_listing(
                         // quota state is published, and reads as usage-unknown.
                         credentials
                             .lock()
-                            .map_err(|_| RouteStateStoreError("credential cache poisoned".into()))?
+                            .map_err(|_| RouteStateStoreError::other("credential cache poisoned"))?
                             .apply_listing(&listing, at_ms.max(0) as u64);
                         Ok(())
                     },
@@ -2416,7 +2416,7 @@ pub(crate) async fn persist_roster_if_changed(
     let store = Arc::clone(store);
     let mut view = persisted_view.clone();
     *persisted_view = crate::stage_timing::spawn_job_blocking(move || {
-        persist_roster(&store, row, &mut view)?;
+        persist_roster(&store, row, &mut view).map_err(|error| error.to_string())?;
         Ok::<_, String>(view)
     })
     .await
@@ -2435,19 +2435,15 @@ fn persist_roster(
     store: &SqliteRouteStateStore,
     row: PersistedVaultRoster,
     persisted_view: &mut Option<String>,
-) -> Result<(), String> {
-    let confirmed = || {
-        store
-            .account_vault_roster_confirmed_at()
-            .map_err(|error| error.to_string())
-    };
+) -> striatum_core::RouteStateResult<()> {
+    let confirmed = || store.account_vault_roster_confirmed_at();
     // A stored time ahead of this one comes from a clock that was corrected
     // since. Left alone, it would keep an old listing in use for longer.
     if persisted_view.as_ref() != Some(&row.view)
         || confirmed()?
             .is_none_or(|at| !(0..ROSTER_CONFIRM_MS).contains(&row.fetched_at.saturating_sub(at)))
     {
-        crate::account_writer::put_account_vault_roster(store, &row).map_err(|e| e.to_string())?;
+        crate::account_writer::put_account_vault_roster(store, &row)?;
         *persisted_view = Some(row.view);
     }
     Ok(())

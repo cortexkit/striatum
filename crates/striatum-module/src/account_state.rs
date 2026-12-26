@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::{cell::RefCell, collections::BTreeSet};
 
-use striatum_core::route_state_store::{RouteStateResult, RouteStateStoreError};
+use striatum_core::route_state_store::{RouteStateResult, RouteStateStoreError, StoreErrorKind};
 use striatum_store::{
     AccountAdmissionRow, AccountAffinityRow, AccountDemandRow, AccountStateBridge, AccountTx,
     AccountWorkingState, AffinityRetentionBatch, SqliteRouteStateStore, V1Recorded,
@@ -253,10 +253,13 @@ fn keyed_exception() {
 }
 
 /// The error a command returns when SQL and its working state disagree. The
-/// writer recognises it, rolls the command back and reloads the state.
+/// writer goes by its kind, rolls the batch back and reloads the state.
 fn diverged(detail: String) -> RouteStateStoreError {
     tracing::error!(%detail, "account state diverged from SQL; reloading");
-    RouteStateStoreError(format!("{}: {detail}", striatum_store::STATE_DIVERGED))
+    RouteStateStoreError::new(
+        StoreErrorKind::Diverged,
+        format!("{}: {detail}", striatum_store::STATE_DIVERGED),
+    )
 }
 
 /// The admission an account request names, if the published state holds it
@@ -335,17 +338,13 @@ fn first_load_wait() -> std::time::Duration {
     FIRST_LOAD_WAIT
 }
 
-/// The start of the error a reader gets when the first load is still
-/// running at the end of the wait.
-const FIRST_LOAD_PENDING: &str = striatum_store::ACCOUNT_STATE_LOAD_PENDING;
-
 /// Publication swaps one Arc under a short write lock;
 /// readers only hold the read lock long enough to clone it. This provides
 /// atomic snapshot publication without another synchronization dependency.
 #[derive(Default)]
 struct StateOwner {
     published: RwLock<Option<Arc<AccountState>>>,
-    ready: (Mutex<Option<Result<(), String>>>, Condvar),
+    ready: (Mutex<Option<RouteStateResult<()>>>, Condvar),
     reload: AtomicBool,
     #[cfg(test)]
     loads: Arc<std::sync::atomic::AtomicU64>,
@@ -393,8 +392,8 @@ impl AccountStateBridge for StateOwner {
         self.published_snapshot().map(|snapshot| snapshot as _)
     }
 
-    fn failed(&self, error: &str) {
-        *self.ready.0.lock().unwrap() = Some(Err(error.to_owned()));
+    fn failed(&self, error: &RouteStateStoreError) {
+        *self.ready.0.lock().unwrap() = Some(Err(error.clone()));
         self.ready.1.notify_all();
     }
 
@@ -432,13 +431,10 @@ impl StateOwner {
             })
             .unwrap();
         if waited.timed_out() {
-            return Err(RouteStateStoreError(format!(
-                "{FIRST_LOAD_PENDING} {}ms; retry the operation",
-                first_load_wait().as_millis()
-            )));
+            return Err(striatum_store::still_loading(first_load_wait()));
         }
         if let Some(Err(error)) = ready.as_ref() {
-            return Err(RouteStateStoreError(error.clone()));
+            return Err(error.clone());
         }
         drop(ready);
         let snapshot = self
@@ -514,7 +510,7 @@ pub(crate) fn snapshot(store: &SqliteRouteStateStore) -> RouteStateResult<Arc<Ac
         .unwrap()
         .snapshot()?
         .downcast::<AccountState>()
-        .map_err(|_| RouteStateStoreError("account state publisher has the wrong type".into()))
+        .map_err(|_| RouteStateStoreError::other("account state publisher has the wrong type"))
 }
 
 /// Compare published `AccountState` with a fresh SQL load. Publication
@@ -1112,7 +1108,7 @@ impl AccountCommand<'_> {
         match self.admission_state() {
             Some(state) => state
                 .signed_out_credentials(principal, admission_id, run_id)
-                .map_err(RouteStateStoreError),
+                .map_err(RouteStateStoreError::other),
             None => self
                 .sql
                 .signed_out_credentials(principal, admission_id, run_id),
@@ -2017,7 +2013,7 @@ pub(crate) fn initialize(store: &SqliteRouteStateStore) -> RouteStateResult<()> 
         Ok(_) => Ok(()),
         // The first load is still running: answer that. A retry would
         // queue a second load behind it and wait for both without a bound.
-        Err(error) if error.to_string().contains(FIRST_LOAD_PENDING) => Err(error),
+        Err(error) if error.kind == StoreErrorKind::Loading => Err(error),
         Err(_) => {
             store.retry_account_state_load_after(arrived)?;
             bridge.snapshot().map(|_| ())

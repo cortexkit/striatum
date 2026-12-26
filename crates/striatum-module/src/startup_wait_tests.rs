@@ -1,7 +1,9 @@
 use super::*;
+use crate::storage_answers::StoreFailure;
 use cortexkit_role_routing::refusals::{retry_class, RetryClass};
 use cortexkit_test_support::ScratchDir;
 use serde_json::json;
+use striatum_core::{RouteStateStoreError, StoreErrorKind};
 use subc_protocol::claim::{Claim, ClaimMintReply, ClaimMintRequest, ClaimPurpose};
 use subc_transport::write_frame;
 use tokio::{
@@ -515,9 +517,11 @@ impl FailingStart {
         }
     }
 
-    async fn fail(&mut self, error: &str) -> Instant {
+    async fn fail(&mut self, kind: StoreErrorKind, text: &str) -> Instant {
         let (at, end) = within(self.attempts.recv()).await.unwrap();
-        end.send(Err(ModuleError::Message(error.into()))).unwrap();
+        let error = RouteStateStoreError::new(kind, text);
+        let failure = StoreFailure::from(error).within("open route-state store");
+        end.send(Err(ModuleError::Store(failure))).unwrap();
         at
     }
 
@@ -533,14 +537,14 @@ impl FailingStart {
     }
 }
 
-const FULL: &str = "open route-state store: route-state store: /data/striatum/store.db: storage backend: database or disk is full";
+const FULL: &str = "/data/striatum/store.db: storage backend: database or disk is full";
 
 #[tokio::test(start_paused = true)]
 async fn a_start_waits_for_a_fault_to_pass_with_growing_pauses() {
     let mut start = FailingStart::new();
-    let mut before = start.fail(FULL).await;
+    let mut before = start.fail(StoreErrorKind::Full, FULL).await;
     for pause in [1, 2, 4, 8, 16, 30, 30] {
-        let at = start.fail(FULL).await;
+        let at = start.fail(StoreErrorKind::Full, FULL).await;
         assert_eq!((at - before).as_secs(), pause);
         before = at;
     }
@@ -552,7 +556,7 @@ async fn a_start_waits_for_a_fault_to_pass_with_growing_pauses() {
 #[tokio::test(start_paused = true)]
 async fn a_start_that_waits_for_the_disk_says_so() {
     let mut start = FailingStart::new();
-    start.fail(FULL).await;
+    start.fail(StoreErrorKind::Full, FULL).await;
     let health = start.ask(0, 72, json!({"op":"health.check"})).await;
     assert_eq!(health["status"], "degraded", "{health}");
     assert_eq!(health["metrics"]["serving"], false, "{health}");
@@ -592,15 +596,27 @@ async fn a_start_that_waits_for_the_disk_says_so() {
 
 #[tokio::test(start_paused = true)]
 async fn a_start_ends_for_a_fault_that_cannot_pass() {
-    for error in [
-        "open route-state store: store.db: storage backend: database disk image is malformed",
-        "open route-state store: store.db: file is not a database",
-        "open route-state store: store.db: database ownership mismatch: recorded owner",
-        "open route-state store: store.db was written by a newer build",
+    for (kind, error) in [
+        (
+            StoreErrorKind::Damaged,
+            "store.db: storage backend: database disk image is malformed",
+        ),
+        (StoreErrorKind::Damaged, "store.db: file is not a database"),
+        (
+            StoreErrorKind::Other,
+            "store.db: database ownership mismatch: recorded owner",
+        ),
+        (
+            StoreErrorKind::NewerSchema,
+            "store.db was written by a newer build",
+        ),
     ] {
         let mut start = FailingStart::new();
-        start.fail(error).await;
+        start.fail(kind, error).await;
         let ended = within(start.start).await.unwrap();
-        assert_eq!(ended.err().unwrap().to_string(), error);
+        assert_eq!(
+            ended.err().unwrap().to_string(),
+            format!("open route-state store: route-state store: {error}")
+        );
     }
 }

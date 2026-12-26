@@ -3,6 +3,7 @@
 use super::*;
 #[cfg(test)]
 use crate::account_selection::class_context::LaunchRefusal;
+use crate::storage_answers::StoreFailure;
 use striatum_core::quota::PurchasedCredit;
 
 /// One refresh snapshot supplies both profiles and provider reporting metadata.
@@ -258,7 +259,7 @@ pub(super) fn prepare_selection_inputs(
     quota_cache: &SharedQuotaCache,
     store: &SharedStore,
     config: &config_overrides::LiveConfig,
-) -> Result<PreparedSelectionInputs, String> {
+) -> Result<PreparedSelectionInputs, StoreFailure> {
     prepare_selection_inputs_for_sweep(quota_cache, store, config, None)
 }
 
@@ -267,18 +268,20 @@ pub(super) fn prepare_selection_inputs_for_sweep(
     store: &SharedStore,
     config: &config_overrides::LiveConfig,
     sweep: Option<&account_selection::Sweep>,
-) -> Result<PreparedSelectionInputs, String> {
+) -> Result<PreparedSelectionInputs, StoreFailure> {
     let now = now_ms() as f64;
     let pricing = config.pricing();
     let (catalog_snapshot, facts) = store
         .get_facts_with_observed_speed_and_generation(now, pricing)
-        .map_err(|e| format!("reading facts from route-state store: {e}"))?;
+        .map_err(|error| {
+            StoreFailure::from(error).within("reading facts from route-state store")
+        })?;
     let mut snapshot = match sweep {
         Some(sweep) => sweep.route_snapshot(now),
         None => crate::account_state::published(store, now as i64)
             .and_then(|blocks| blocks.route_state_snapshot(now)),
     }
-    .map_err(|e| format!("building route-state snapshot: {e}"))?;
+    .map_err(|error| StoreFailure::from(error).within("building route-state snapshot"))?;
     // Retain cached windows through a transient quota outage: dropping
     // last-known pressure the moment one refresh fails would make every blip
     // look optimistically free. Past the staleness bound, though, the windows
@@ -392,7 +395,7 @@ pub(super) fn price_selection_inputs(
 ) -> Result<PricedSelection, ModuleError> {
     let catalog_snapshot = store
         .get_selection_catalog()
-        .map_err(|e| ModuleError::Message(e.to_string()))?;
+        .map_err(|error| ModuleError::Store(error.into()))?;
     price_selection_inputs_for_sweep(
         facts,
         quota_signal_json,
@@ -443,7 +446,7 @@ pub(super) fn price_selection_inputs_for_sweep(
                 now_ms() as i64,
                 sweep,
             )
-            .map_err(ModuleError::Message)?,
+            .map_err(ModuleError::Store)?,
         )
     } else {
         None
@@ -451,7 +454,7 @@ pub(super) fn price_selection_inputs_for_sweep(
     if let Some(classes) = classes.as_mut().filter(|_| reserve_probes) {
         classes
             .reserve_selection_probes(store, broca_credentials)
-            .map_err(ModuleError::Message)?;
+            .map_err(ModuleError::Store)?;
     }
     let outcome = sources.live_config.apply(facts);
     let provenance = DecisionProvenance {
@@ -471,7 +474,7 @@ pub(super) fn price_selection_inputs_for_sweep(
         sweep.initial.blocks.overlay_model_retirements(facts);
     } else {
         crate::account_state::published(store, now_ms() as i64)
-            .map_err(|error| ModuleError::Message(error.to_string()))?
+            .map_err(|error| ModuleError::Store(error.into()))?
             .overlay_model_retirements(facts);
     }
     facts.retain(|fact| fact.mode_of.is_none());

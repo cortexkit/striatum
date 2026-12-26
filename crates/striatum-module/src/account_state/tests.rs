@@ -147,7 +147,7 @@ fn failed_initial_load_never_publishes_or_allows_serving() {
     let (_scratch, store) = fixture("state-startup-failure");
     let owner = Arc::new(StateOwner::default());
     *owner.load_hook.lock().unwrap() = Some(Box::new(|| {
-        Err(RouteStateStoreError("forced load failure".into()))
+        Err(RouteStateStoreError::other("forced load failure"))
     }));
     assert!(store.install_account_state_bridge(owner.clone()).is_err());
     assert!(owner.published.read().unwrap().is_none());
@@ -218,16 +218,13 @@ fn a_stalled_first_load_answers_a_request_within_the_bound() {
     let answer = answer
         .recv_timeout(Duration::from_secs(5))
         .expect("the request is answered while the first load still runs");
-    let error = answer.unwrap_err().to_string();
-    assert!(error.contains(super::FIRST_LOAD_PENDING), "{error}");
+    let error = answer.unwrap_err();
+    assert_eq!(error.kind, StoreErrorKind::Loading, "{error}");
     resume.send(()).unwrap();
     // The installer waits within the same bound: it may have answered that
     // the load is still running before the load was resumed.
     if let Err(error) = loader.join().unwrap() {
-        assert!(
-            error.to_string().contains(super::FIRST_LOAD_PENDING),
-            "{error}"
-        );
+        assert_eq!(error.kind, StoreErrorKind::Loading, "{error}");
     }
     request.join().unwrap();
     super::FIRST_LOAD_WAIT_FOR_TEST.store(5_000, Ordering::Relaxed);
@@ -252,7 +249,7 @@ fn a_stalled_load_answers_its_installer_and_its_retry_within_the_bound() {
     let first = std::sync::atomic::AtomicBool::new(true);
     *owner.load_hook.lock().unwrap() = Some(Box::new(move || {
         if first.swap(false, Ordering::Relaxed) {
-            return Err(RouteStateStoreError("first load failed".into()));
+            return Err(RouteStateStoreError::other("first load failed"));
         }
         let _ = paused.lock().unwrap().recv();
         Ok(())
@@ -276,15 +273,15 @@ fn a_stalled_load_answers_its_installer_and_its_retry_within_the_bound() {
         .contains("first load failed"));
     let retrying = store.clone();
     let retried = bounded("the retry", Box::new(move || super::initialize(&retrying)));
-    let error = retried.unwrap_err().to_string();
-    assert!(error.contains(super::FIRST_LOAD_PENDING), "{error}");
+    let error = retried.unwrap_err();
+    assert_eq!(error.kind, StoreErrorKind::Loading, "{error}");
     let asking = store.clone();
     let asked = bounded(
         "a reader during the retry",
         Box::new(move || super::initialize(&asking)),
     );
-    let error = asked.unwrap_err().to_string();
-    assert!(error.contains(super::FIRST_LOAD_PENDING), "{error}");
+    let error = asked.unwrap_err();
+    assert_eq!(error.kind, StoreErrorKind::Loading, "{error}");
     resume.send(()).unwrap();
     let ready = store.clone();
     bounded(
@@ -395,7 +392,7 @@ fn command_rollback_restores_the_working_copy_for_its_batch_sibling() {
         .enqueue_account_state_command::<()>(AccountCommandKind::Admit, |tx, state| {
             let mut tx = AccountCommand::new(tx, state);
             tx.salt(1, || "rolled-back".into())?;
-            Err(RouteStateStoreError("forced command failure".into()))
+            Err(RouteStateStoreError::other("forced command failure"))
         })
         .unwrap();
     let sibling = store
@@ -624,7 +621,7 @@ fn generated_salt_sequences_match_sql_replies_and_round_trip() {
                 }
                 let salt = tx.salt(step, || format!("salt-{seed}-{step}"))?;
                 if op == 1 {
-                    return Err(RouteStateStoreError("generated rollback".into()));
+                    return Err(RouteStateStoreError::other("generated rollback"));
                 }
                 Ok(Some(salt))
             };
@@ -695,7 +692,7 @@ fn a_failed_load_is_retried_by_the_next_command_instead_of_stopping_the_writer()
     *owner.load_hook.lock().unwrap() = Some(Box::new(move || {
         if remaining.load(Ordering::Relaxed) > 0 {
             remaining.fetch_sub(1, Ordering::Relaxed);
-            return Err(RouteStateStoreError("transient load failure".into()));
+            return Err(RouteStateStoreError::other("transient load failure"));
         }
         Ok(())
     }));
@@ -848,7 +845,7 @@ fn concurrent_retries_after_a_failed_load_share_one_reload() {
         counted.fetch_add(1, Ordering::Relaxed);
         // Long enough for every caller below to arrive while it runs.
         std::thread::sleep(Duration::from_millis(300));
-        Err(RouteStateStoreError("load keeps failing".into()))
+        Err(RouteStateStoreError::other("load keeps failing"))
     }));
     assert!(store.install_account_state_bridge(owner).is_err());
     let initial = loads.load(Ordering::Relaxed);

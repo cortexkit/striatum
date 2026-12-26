@@ -639,7 +639,7 @@ fn apply(
             let failed = both(store, oracle, move |tx| {
                 admit(tx, &admission, true)?;
                 tx.release_expired_continuations(now)?;
-                Err::<(), _>(RouteStateStoreError("generated rollback".into()))
+                Err::<(), _>(RouteStateStoreError::other("generated rollback"))
             });
             assert!(failed.is_err());
             Ok(())
@@ -1518,8 +1518,8 @@ fn every_end_of_a_command_publishes_what_the_tables_hold() {
     let refused = admission("p", "refused", "pin-3", 3, 3_000, 60_000);
     run(&store, move |tx| {
         admit(tx, &refused, true)?;
-        Err::<(), _>(RouteStateStoreError(
-            "a check after the writes failed".into(),
+        Err::<(), _>(RouteStateStoreError::other(
+            "a check after the writes failed",
         ))
     })
     .unwrap_err();

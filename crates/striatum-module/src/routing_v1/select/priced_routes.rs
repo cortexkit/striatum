@@ -58,7 +58,7 @@ impl RequestInputs {
             false,
             Some(accounts),
         )
-        .map_err(|error| store_refusal(error.to_string()))?;
+        .map_err(store_refusal)?;
         let classes = priced
             .classes
             .ok_or_else(|| store_refusal("the accounts could not be read"))?;

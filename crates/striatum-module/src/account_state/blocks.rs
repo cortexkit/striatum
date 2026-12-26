@@ -61,7 +61,7 @@ pub(crate) trait BlockReads {
     fn repair(&self, repair: striatum_store::DryRunRepair, now: i64) -> RouteStateResult<bool> {
         let command = self
             .writer()
-            .ok_or_else(|| RouteStateStoreError("block write outside an account command".into()))?;
+            .ok_or_else(|| RouteStateStoreError::other("block write outside an account command"))?;
         crate::account_writer::apply_block_repair(command, repair, now)
     }
 }

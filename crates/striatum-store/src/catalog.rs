@@ -1432,7 +1432,7 @@ impl crate::AccountTx<'_> {
         let _writer_entry = crate::writer_entry_trace::enter("account_tx::catalog::upsert_fact");
         let route = fact_to_route(fact);
         derive_provider_key(&fact.provider_id)
-            .ok_or_else(|| err("model fact has no canonical provider key"))?;
+            .ok_or_else(|| refused("model fact has no canonical provider key"))?;
         let scores_json = serde_json::to_string(&fact.scores).map_err(err)?;
         let prompt_defaults_json = fact
             .prompt_defaults

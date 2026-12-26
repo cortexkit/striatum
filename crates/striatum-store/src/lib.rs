@@ -28,7 +28,7 @@ use striatum_core::{
     derive_provider_key, fact_to_route, failure_backoff_transition, CatalogFactField,
     CooldownState, DecisionInput, DecisionOutcomeUpdate, DecisionRow, FactSource,
     FailureBackoffTransition, ProviderCooldownState, RouteStateResult, RouteStateStore,
-    RouteStateStoreError, RouteStateUpdate, RouteWallClass, UsageObservation,
+    RouteStateStoreError, RouteStateUpdate, RouteWallClass, StoreErrorKind, UsageObservation,
     OBSERVED_SPEED_MIN_OUTPUT_TOKENS, OBSERVED_SPEED_MIN_SAMPLES, OBSERVED_SPEED_SAMPLE_LIMIT,
     OBSERVED_SPEED_WINDOW_MS, USAGE_MIN_DURATION_MS, USAGE_MIN_OUTPUT_TOKENS,
 };
@@ -178,7 +178,7 @@ pub use catalog::{
     CatalogFact, CatalogFactsSnapshot, CatalogFingerprintKey, FusiformCatalogCursor,
 };
 pub use connection_store::store_now_ms;
-use connection_store::{err, now_ms};
+use connection_store::{err, now_ms, refused};
 #[cfg(test)]
 use decision_ledger::short_id;
 pub use decision_ledger::{
@@ -857,12 +857,12 @@ fn migrate_route_state(store: &SqliteStore, migrations: &[Migration]) -> RouteSt
                 Err(rusqlite::Error::InvalidQuery)
             }
         })
-        .map_err(|error| err(format!("cleaning up route-state migration: {error}")))?;
+        .map_err(|error| err(error).within("cleaning up route-state migration"))?;
     let outcome = migration?;
     // A previous binary must refuse a newer schema, not silently serve tables
     // that its shorter migration chain cannot query.
     if outcome.store_ahead() {
-        return Err(err(format!(
+        return Err(RouteStateStoreError::new(StoreErrorKind::NewerSchema, format!(
             "store_ahead: namespace {ROUTE_STATE_NAMESPACE} is at version {} but this binary's chain ends at {}; \
              this binary would serve a schema it cannot query (binary rollback or reset numbering); \
              deploy a binary carrying version {} or newer",
@@ -943,7 +943,7 @@ pub struct SqliteRouteStateStore {
     account_state: std::sync::Arc<std::sync::OnceLock<std::sync::Arc<dyn AccountStateBridge>>>,
     /// Single-flight retries of a failed account state load: held while one
     /// runs, with the last one's error.
-    account_state_retry: Mutex<Option<String>>,
+    account_state_retry: Mutex<Option<RouteStateStoreError>>,
     /// How many single-flight retries have finished. Read without the lock,
     /// so a caller can tell that a retry finished while it waited.
     account_state_retries: AtomicU64,
@@ -994,7 +994,7 @@ mod later_columns;
 mod reader_authorizer;
 pub use account_writer::{AccountCommandError, AccountCommandKind, AccountReply, STATE_DIVERGED};
 mod account_state;
-pub use account_state::{AccountStateBridge, AccountWorkingState, ACCOUNT_STATE_LOAD_PENDING};
+pub use account_state::{still_loading, AccountStateBridge, AccountWorkingState};
 #[cfg(any(test, feature = "test-support"))]
 pub use connection_store::record_stage_timing_for_test;
 pub use connection_store::{scope_stage_timing, StoreStageTiming};

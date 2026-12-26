@@ -246,7 +246,7 @@ mod retry_hints;
 pub(crate) mod shared_answers;
 
 fn store_error(error: RouteStateStoreError) -> OpReply {
-    if let Some(sentence) = crate::storage_answers::passing(&error.0) {
+    if let Some(sentence) = crate::storage_answers::passing(error.kind) {
         return OpReply::typed(
             "account_selection_unavailable",
             sentence,
@@ -264,7 +264,7 @@ fn store_error(error: RouteStateStoreError) -> OpReply {
         "account_selection_unavailable",
         format!(
             "routing could not read or commit account state: {}",
-            error.0
+            error.text
         ),
         json!({
             "code": "account_selection_unavailable",

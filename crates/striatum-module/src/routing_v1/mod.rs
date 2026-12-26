@@ -25,6 +25,7 @@ use subc_protocol::{ErrorBody, Flags, Frame, FrameType, Priority};
 use tokio::sync::mpsc;
 
 use crate::account_selection::RequestDecision;
+use crate::storage_answers::StoreFailure;
 use crate::{
     account_selection, send, storage_answers, ModuleError, SharedBrocaCredentials,
     SharedQuotaCache, SharedStore,
@@ -937,49 +938,41 @@ fn provider_refusal(code: &str, message: impl Into<String>) -> Refusal {
     }
 }
 
-fn store_refusal(error: impl std::fmt::Display) -> Refusal {
-    let error = error.to_string();
-    match storage_answers::passing(&error) {
-        Some(sentence) => Refusal {
-            code: RefusalCode::parse("routing_not_ready"),
-            message: sentence.into(),
-            detail: storage_answers::detail(),
-        },
-        None => provider_refusal("store_error", format!("route-state store: {error}")),
+/// The refusal for something that routing couldn't read or save.
+fn store_refusal(error: impl Into<StoreFailure>) -> Refusal {
+    let failure: StoreFailure = error.into();
+    match storage_answers::passing(failure.kind) {
+        Some(sentence) => passing_refusal(sentence),
+        None => provider_refusal("store_error", format!("route-state store: {failure}")),
     }
 }
 
-/// Give every answer about a passing storage fault the same form, also where an
-/// operation built the refusal itself and kept only the code or the text.
-fn name_storage_fault(method: &str, refusal: Refusal) -> Refusal {
-    if !matches!(
-        refusal.code.as_str(),
-        "store_error" | "routing_not_ready" | "account_selection_unavailable"
-    ) {
+/// The refusal while a storage fault lasts that can pass by itself.
+fn passing_refusal(sentence: &str) -> Refusal {
+    Refusal {
+        code: RefusalCode::parse("routing_not_ready"),
+        message: sentence.into(),
+        detail: storage_answers::detail(),
+    }
+}
+
+/// Give an answer about a passing storage fault the form that callers of
+/// `method` read. The refusal says by its cause that it is about one.
+fn name_storage_fault(method: &str, mut refusal: Refusal) -> Refusal {
+    if refusal.detail.get("cause").and_then(Value::as_str) != Some(storage_answers::CAUSE) {
         return refusal;
     }
-    let Some(sentence) = storage_answers::passing(&refusal.message) else {
-        return refusal;
-    };
-    let for_account = refusal.code == RefusalCode::AccountSelectionUnavailable
-        || matches!(method, ops::ROUTE_ACCOUNT_FOR | ops::ROUTE_ACCOUNT_OBSERVE);
-    let mut detail = refusal.detail;
-    detail.extend(storage_answers::detail());
-    if for_account {
-        detail.insert(
+    refusal.detail.extend(storage_answers::detail());
+    if refusal.code == RefusalCode::AccountSelectionUnavailable
+        || matches!(method, ops::ROUTE_ACCOUNT_FOR | ops::ROUTE_ACCOUNT_OBSERVE)
+    {
+        refusal.code = RefusalCode::AccountSelectionUnavailable;
+        refusal.detail.insert(
             "retry_after_s".into(),
             json!(storage_answers::RETRY_AFTER_S),
         );
     }
-    Refusal {
-        code: if for_account {
-            RefusalCode::AccountSelectionUnavailable
-        } else {
-            RefusalCode::parse("routing_not_ready")
-        },
-        message: sentence.into(),
-        detail,
-    }
+    refusal
 }
 
 /// The account-selection context the runner ops and pin admission read.

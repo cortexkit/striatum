@@ -17,8 +17,10 @@ use striatum_core::key_pool::{PoolBlockedKey, EXPLICIT_PROVIDER_POOL_EXHAUSTED};
 use serde_json::{json, Value};
 use striatum_core::runner::RunnerModel;
 use striatum_store::{PoolAcquire, PoolAcquireOutcome, SqliteRouteStateStore};
+use subc_protocol::ErrorBody;
 
 use crate::broca_credentials::{SharedBrocaCredentials, EXPLICIT_PROVIDER_CREDENTIAL_UNRESOLVED};
+use crate::storage_answers::StoreFailure;
 
 /// A provider that is not a key-pool provider asked for a key.
 pub const NOT_A_POOL_PROVIDER: &str = "not_a_pool_provider";
@@ -39,19 +41,23 @@ pub struct PoolRefusal {
 }
 
 fn refusal(code: &str, message: String) -> PoolRefusal {
-    if code == "store_error" {
-        if let Some(body) = crate::storage_answers::body(&message) {
-            return PoolRefusal {
-                code: body.code,
-                message: body.message,
-                detail: body.detail,
-            };
-        }
-    }
     PoolRefusal {
         code: code.into(),
         message,
         detail: None,
+    }
+}
+
+fn store_refusal(failure: StoreFailure) -> PoolRefusal {
+    let ErrorBody {
+        code,
+        message,
+        detail,
+    } = failure.body();
+    PoolRefusal {
+        code,
+        message,
+        detail,
     }
 }
 
@@ -167,10 +173,10 @@ pub fn acquire(
     // A key the provider refused permanently (no entitlement, or no balance) is
     // fenced until its vault listing changes: only the pool's other keys are leased.
     let fences = crate::credential_fences::live(ctx.store, ctx.credentials)
-        .map_err(|error| refusal("store_error", format!("key pool: {error}")))?;
+        .map_err(|error| store_refusal(StoreFailure::from(error).within("key pool")))?;
     let clocks = crate::account_state::published(ctx.store, ctx.now_ms)
         .and_then(|blocks| blocks.fence_rechecks())
-        .map_err(|error| refusal("store_error", error.to_string()))?;
+        .map_err(|error| store_refusal(error.into()))?;
     let classes = ctx
         .config
         .map(|config| {
@@ -183,7 +189,7 @@ pub fn acquire(
             )
         })
         .transpose()
-        .map_err(|error| refusal("store_error", error))?;
+        .map_err(store_refusal)?;
     let mut recovered = Vec::new();
     let accounts = classes
         .as_ref()
@@ -287,7 +293,7 @@ pub fn acquire(
         &recovered,
         &accounts,
     )
-    .map_err(|error| refusal("store_error", format!("key pool: {error}")))?;
+    .map_err(|error| store_refusal(StoreFailure::from(error).within("key pool")))?;
     let lease = match outcome {
         PoolAcquireOutcome::Leased(lease) => lease,
         PoolAcquireOutcome::Exhausted(mut blocked) => {

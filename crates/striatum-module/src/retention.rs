@@ -615,7 +615,7 @@ fn run_retention_pass_with_affinity_sweep(
     let counted = |result: Result<usize, striatum_core::RouteStateStoreError>| {
         result
             .map(|deleted| (deleted, deleted))
-            .map_err(|error| error.0)
+            .map_err(|error| error.text)
     };
 
     let (shadow, shadow_drained) = drain(
@@ -777,7 +777,7 @@ fn run_retention_pass_with_affinity_sweep(
                     details_sampled += batch.sampled;
                     (batch.stripped, batch.examined)
                 })
-                .map_err(|error| error.0)
+                .map_err(|error| error.text)
         },
     );
     // Continuations go before the v1 decisions they name, so one pass can
@@ -801,7 +801,7 @@ fn run_retention_pass_with_affinity_sweep(
                     v1_report_deliveries += batch.deliveries;
                     (batch.decisions, batch.decisions)
                 })
-                .map_err(|error| error.0)
+                .map_err(|error| error.text)
         });
     let (orphan_reports, orphan_reports_drained) =
         drain("routing_v1_report", control, per_table, batches, || {

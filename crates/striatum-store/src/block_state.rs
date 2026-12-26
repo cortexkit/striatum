@@ -370,7 +370,7 @@ impl crate::AccountTx<'_> {
 
     /// Check that SQL holds every block row of each of `providers` as the
     /// working state does (`BlockState::check_provider_rows`), raising
-    /// `STATE_DIVERGED` on a difference. A probe clock (a `fence_recheck`
+    /// `StoreErrorKind::Diverged` on a difference. A probe clock (a `fence_recheck`
     /// row) schedules the single recovery test of one block. A decision that
     /// chose which probe
     /// clocks apply from the state (a route clear removes one; an account
@@ -397,7 +397,7 @@ impl crate::AccountTx<'_> {
     }
 
     /// Check that SQL holds one admission's principal exclusions as the
-    /// working state does, raising `STATE_DIVERGED` on a difference: an
+    /// working state does, raising `StoreErrorKind::Diverged` on a difference: an
     /// admission decides which credentials it may use on them.
     pub fn check_admission_exclusions(
         &self,
@@ -481,9 +481,12 @@ impl crate::AccountTx<'_> {
 
 /// The error a claim or probe write returns when SQL did not hold the row
 /// the working state decided on. The writer rolls the batch back, reloads
-/// the state and runs the batch again (`account_writer::STATE_DIVERGED`).
+/// the state and runs the batch again (`StoreErrorKind::Diverged`).
 pub(crate) fn diverged(what: impl std::fmt::Display) -> rusqlite::Error {
-    rusqlite::Error::ToSqlConversionFailure(format!("{}: {what}", crate::STATE_DIVERGED).into())
+    crate::storage_fault::carried(striatum_core::RouteStateStoreError::new(
+        striatum_core::StoreErrorKind::Diverged,
+        format!("{}: {what}", crate::STATE_DIVERGED),
+    ))
 }
 
 /// Fail with [`diverged`] unless a keyed write changed exactly `expected` rows.

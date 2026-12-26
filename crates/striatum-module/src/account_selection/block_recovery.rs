@@ -715,10 +715,9 @@ pub(crate) fn repair_route_fences(
     config: &crate::config_overrides::LiveConfig,
     now_ms: i64,
     after_read: impl FnOnce(),
-) -> Result<(), String> {
+) -> RouteStateResult<()> {
     let recoveries = crate::account_state::published(store, now_ms)
-        .and_then(|blocks| route_fence_recoveries(&blocks, account_ids, quota, config, now_ms))
-        .map_err(|error| error.to_string())?;
+        .and_then(|blocks| route_fence_recoveries(&blocks, account_ids, quota, config, now_ms))?;
     if recoveries.is_empty() {
         return Ok(());
     }
@@ -741,7 +740,6 @@ pub(crate) fn repair_route_fences(
         }
         Ok(())
     })
-    .map_err(|error| error.to_string())
 }
 
 /// Reconcile both newly reported and persisted credential refusals. Once an
@@ -758,7 +756,7 @@ pub(crate) fn refresh_credential_quota_holds(
     refusals: Vec<striatum_core::route_state_store::CredentialEntitlementFence>,
     route_fences: &[striatum_store::AccountRouteFence],
     now: EpochMs,
-) -> Result<Vec<striatum_core::route_state_store::CredentialEntitlementFence>, String> {
+) -> RouteStateResult<Vec<striatum_core::route_state_store::CredentialEntitlementFence>> {
     // With no refusal evidence there is nothing to reconcile; ordinary reads
     // must not reserve SQLite's writer just to iterate an empty list.
     if refusals.is_empty() {
@@ -766,21 +764,19 @@ pub(crate) fn refresh_credential_quota_holds(
     }
     let captured_refusals = refusals.clone();
     let mut changed = false;
-    let kept = crate::account_state::published(store, now)
-        .and_then(|blocks| {
-            reconcile_credential_quota_holds(
-                &blocks,
-                credentials,
-                quota,
-                config,
-                refusals,
-                route_fences,
-                now,
-                false,
-                &mut changed,
-            )
-        })
-        .map_err(|error| error.to_string())?;
+    let kept = crate::account_state::published(store, now).and_then(|blocks| {
+        reconcile_credential_quota_holds(
+            &blocks,
+            credentials,
+            quota,
+            config,
+            refusals,
+            route_fences,
+            now,
+            false,
+            &mut changed,
+        )
+    })?;
     if !changed {
         return Ok(kept);
     }
@@ -824,7 +820,6 @@ pub(crate) fn refresh_credential_quota_holds(
             now,
         )
     })
-    .map_err(|error| error.to_string())
 }
 
 /// Reconcile both newly reported and persisted credential refusals. Once an

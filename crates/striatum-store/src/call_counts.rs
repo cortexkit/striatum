@@ -8,7 +8,7 @@ use std::task::{Poll, Waker};
 use rusqlite::{params, Connection};
 
 use super::{err, SqliteRouteStateStore};
-use striatum_core::route_state_store::RouteStateResult;
+use striatum_core::route_state_store::{RouteStateResult, RouteStateStoreError};
 
 type CallKey = (String, String, String);
 type CallDeltas = BTreeMap<CallKey, (u64, i64)>;
@@ -73,6 +73,11 @@ impl RoutingCallCounts {
     }
 }
 
+/// The error itself holds the lock, so it can't be handed on.
+fn poisoned<T>(error: std::sync::PoisonError<T>) -> RouteStateStoreError {
+    err(error.to_string())
+}
+
 impl SqliteRouteStateStore {
     pub fn record_routing_call(
         &self,
@@ -80,7 +85,7 @@ impl SqliteRouteStateStore {
         shape: &str,
         principal: &str,
     ) -> RouteStateResult<()> {
-        let mut pending = self.call_counts.pending.lock().map_err(err)?;
+        let mut pending = self.call_counts.pending.lock().map_err(poisoned)?;
         let worker = if pending.deltas.is_empty() {
             pending.worker.take()
         } else {
@@ -122,8 +127,8 @@ impl SqliteRouteStateStore {
     /// Diagnostics are batched off the request path. A crash may lose the
     /// current batch; a failed flush restores it for the next timer tick.
     pub fn flush_routing_calls(&self) -> RouteStateResult<usize> {
-        let _flushing = self.call_counts.flushing.lock().map_err(err)?;
-        let deltas = std::mem::take(&mut self.call_counts.pending.lock().map_err(err)?.deltas);
+        let _flushing = self.call_counts.flushing.lock().map_err(poisoned)?;
+        let deltas = std::mem::take(&mut self.call_counts.pending.lock().map_err(poisoned)?.deltas);
         if deltas.is_empty() {
             return Ok(0);
         }
@@ -142,7 +147,7 @@ impl SqliteRouteStateStore {
             tx.commit()
         }).map_err(err);
         if let Err(error) = result {
-            let mut pending = self.call_counts.pending.lock().map_err(err)?;
+            let mut pending = self.call_counts.pending.lock().map_err(poisoned)?;
             for (key, (calls, last)) in deltas {
                 let delta = pending.deltas.entry(key).or_default();
                 delta.0 += calls;
@@ -156,7 +161,7 @@ impl SqliteRouteStateStore {
     pub fn routing_call_counts(&self) -> RouteStateResult<RoutingCallCounts> {
         // Keep the persisted read and pending snapshot on one side of a flush,
         // so the same batch cannot appear in both or disappear between them.
-        let _flushing = self.call_counts.flushing.lock().map_err(err)?;
+        let _flushing = self.call_counts.flushing.lock().map_err(poisoned)?;
         let persisted = self.store.with_conn(|conn: &Connection| {
             let started_at_ms = conn.query_row(
                 "SELECT started_at_ms FROM routing_call_window WHERE singleton=1", [], |row| row.get(0),
@@ -173,7 +178,7 @@ impl SqliteRouteStateStore {
             .call_counts
             .pending
             .lock()
-            .map_err(err)?
+            .map_err(poisoned)?
             .deltas
             .iter()
             .map(

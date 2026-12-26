@@ -823,7 +823,7 @@ fn report_crash(point: &str) {
 }
 
 fn sql_error(error: RouteStateStoreError) -> rusqlite::Error {
-    rusqlite::Error::ToSqlConversionFailure(Box::new(std::io::Error::other(error.to_string())))
+    rusqlite::Error::ToSqlConversionFailure(Box::new(error))
 }
 
 fn apply_account_effects(
@@ -847,9 +847,7 @@ fn apply_account_effects(
         tx.record_eligibility(fact).map_err(sql_error)?;
     }
     if let Some((refusal, fingerprint)) = &effects.credential_refusal {
-        let state = tx
-            .current_blocks()
-            .map_err(crate::fence_rechecks::command_error)?;
+        let state = tx.current_blocks().map_err(crate::storage_fault::carried)?;
         state.check_source(
             conn,
             "credential",

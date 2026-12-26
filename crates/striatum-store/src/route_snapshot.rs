@@ -116,7 +116,7 @@ fn wall_class(stored: Option<&str>) -> RouteStateResult<Option<RouteWallClass>> 
 /// The canonical provider key `get_provider_cooldown` looks up.
 pub(crate) fn provider_lookup_key(provider_key: &str) -> RouteStateResult<&str> {
     derive_provider_key(provider_key)
-        .ok_or_else(|| crate::err("provider cooldown lookup has no canonical provider key"))
+        .ok_or_else(|| crate::refused("provider cooldown lookup has no canonical provider key"))
 }
 
 /// What `get_provider_cooldown` answers for the row it found, if any.
