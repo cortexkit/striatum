@@ -285,6 +285,38 @@ jobs:
       - name: Verify the packaged binary and checksum the final ZIP
         run: python scripts/release/assets.py verify-target target/release-assets "$RELEASE_TARGET" "$RELEASE_VERSION" "$RELEASE_REVISION"
 
+      - name: Get the previous public Linux package
+        if: matrix.target == 'linux-x64'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          name=ck-striatum-linux-x64.zip
+          previous=$(gh release list --exclude-drafts --limit 1 --json tagName --jq '.[0].tagName')
+          [[ "$previous" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ && "$previous" != "v$RELEASE_VERSION" ]]
+          echo "Checking the upgrade from $previous to v$RELEASE_VERSION"
+          digest=$(gh release view "$previous" --json assets --jq '.assets[] | select(.name == "ck-striatum-linux-x64.zip") | .digest')
+          [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
+          gh release download "$previous" -p "$name" -D "$RUNNER_TEMP/previous"
+          cd "$RUNNER_TEMP/previous"
+          printf '%s  %s\n' "${digest#sha256:}" "$name" | sha256sum --check
+
+      - name: Upgrade the previous program's databases and check its settings
+        if: matrix.target == 'linux-x64'
+        run: |
+          set -euo pipefail
+          name=ck-striatum-linux-x64.zip
+          unzip -q "$RUNNER_TEMP/previous/$name" ck-striatum -d "$RUNNER_TEMP/previous"
+          unzip -q "target/release-assets/$name" ck-striatum -d "$RUNNER_TEMP/candidate"
+          export STRIATUM_UPGRADE_FROM="$RUNNER_TEMP/previous/ck-striatum"
+          export STRIATUM_UPGRADE_TO="$RUNNER_TEMP/candidate/ck-striatum"
+          "$STRIATUM_UPGRADE_FROM" --version
+          "$STRIATUM_UPGRADE_TO" --version
+          cargo test --locked -p striatum-module --test it -- \
+            --ignored --exact managed_settings::release_upgrade_tests::upgrade_from_previous_public_release \
+            --nocapture 2>&1 | tee "$RUNNER_TEMP/upgrade.log"
+          grep -q '^test result: ok. 1 passed;' "$RUNNER_TEMP/upgrade.log"
+
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: build-${{ matrix.target }}

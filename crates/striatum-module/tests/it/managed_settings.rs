@@ -52,8 +52,20 @@ impl Rig {
         std::fs::create_dir_all(config.parent().unwrap()).unwrap();
         std::fs::write(&config, file).unwrap();
         let binary = stage_test_binary(Path::new(env!("CARGO_BIN_EXE_ck-striatum")));
+        Self::launch(scratch, cap, &binary, startup).await
+    }
+
+    async fn launch(
+        scratch: ScratchDir,
+        cap: bool,
+        binary: &Path,
+        mut startup: StartupTrace,
+    ) -> Self {
+        let root = scratch.path();
+        let xdg = root.join("conf");
+        let config = xdg.join("cortexkit").join("striatum.jsonc");
         startup.mark("executable staged");
-        let mut command = fenced_command(&binary, root);
+        let mut command = fenced_command(binary, root);
         command
             .env("XDG_CONFIG_HOME", &xdg)
             .env_remove("SUBC_MODULE_ID");
@@ -185,7 +197,11 @@ impl Rig {
         body(&frame)
     }
 
-    async fn finish(mut self) -> String {
+    async fn finish(self) -> String {
+        self.stop().await.1
+    }
+
+    async fn stop(mut self) -> (ScratchDir, String) {
         self.send(FrameType::Goodbye, 0, Value::Null).await;
         let output = timeout(DEADLINE, self.child.wait_with_output())
             .await
@@ -200,9 +216,11 @@ impl Rig {
         }) {
             eprintln!("{line}");
         }
-        stderr
+        (self._scratch, stderr)
     }
 }
+
+mod release_upgrade_tests;
 
 pub(super) const KEY: [u8; 32] = [7; 32];
 pub(super) const DAEMON_ID: [u8; 16] = [0; 16];
