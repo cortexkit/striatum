@@ -1454,7 +1454,7 @@ async fn candidates(
         apply(&spare.route_key, &mut spare.prompt_params);
     }
     let mut rejected: Vec<_> = rejected.into_iter().map(Rejected::for_good).collect();
-    // An answer doesn't name withdrawn models.
+    // An answer doesn't name decommissioned models.
     let scored_out = panel
         .rejected_causes
         .iter()
@@ -1606,7 +1606,8 @@ mod rejection_tests {
             .into(),
             ..Default::default()
         };
-        // The words of a full model and of a pause, for one that is gone.
+        // The answer says that this model is full and paused, but waiting won't
+        // bring it back.
         let mut wording = PanelRejectedCandidate::new("example/first", "backoff_active");
         wording.detail = Some(json!(Refusal::no_route(
             NoRouteReason::ConcurrencyFull,

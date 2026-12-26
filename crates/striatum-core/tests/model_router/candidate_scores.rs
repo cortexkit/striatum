@@ -1,7 +1,7 @@
 use super::*;
 
-/// A decision lists every route of the catalog that isn't withdrawn, ordered by
-/// key. Rows with the same key stay apart, in the order of the catalog.
+/// A decision lists every route of the catalog that isn't decommissioned, ordered
+/// by key. Rows with the same key stay apart, in the order of the catalog.
 #[test]
 fn every_candidate_row_says_whether_its_exact_route_was_admitted() {
     let row = |model: &str, variant: Option<&str>, elo: f64| {

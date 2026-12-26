@@ -296,9 +296,9 @@ fn main() {
         if std::env::var_os("OVERQ_TODAY_FENCE").is_none() {
             operator.extend(strs(&d["listed_operator_excluded"]));
         }
-        // The recorded walls and caller exclusions are route keys, which can name
-        // one variant. A request's own list takes only whole models, so they join
-        // the fence.
+        // The decision's rejections for a used-up quota, a pause or the caller's
+        // own exclusion are route keys, which can name one variant. A request's
+        // list takes only whole models, so they join the fence.
         operator.extend(strs(&d["walls"]));
         operator.extend(strs(&d["caller_excluded"]));
 

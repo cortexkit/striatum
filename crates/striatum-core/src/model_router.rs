@@ -454,7 +454,7 @@ impl CandidateQualityScore {
     }
 }
 
-/// The scores of every route that isn't withdrawn, in the order of their keys.
+/// The scores of every route that isn't decommissioned, ordered by route key.
 /// `admitted` is a set because a broad selection looks up hundreds of routes
 /// among as many admitted ones.
 fn candidate_quality_scores(
