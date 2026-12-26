@@ -489,8 +489,9 @@ async fn models_that_differ_only_in_case_stay_apart() {
 }
 
 /// The other of two such models under an id that is taken is another request.
-/// The older form, which names its caller, recognises a repeated request by a
-/// fingerprint with the model's name in small letters.
+/// A `route.account_for` that names its `caller` is recognised as a repeated one
+/// by a fingerprint with the model's name in small letters; without `caller`,
+/// the whole body is compared.
 #[tokio::test]
 async fn a_taken_admission_id_never_answers_for_another_model() {
     let _clock = crate::InjectedClock::set(NOW);
