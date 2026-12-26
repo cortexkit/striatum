@@ -1,0 +1,1 @@
+{"request":{"method":"route.select","params":{"consumer":"colliculus.voice_message","kind":"transcribe","privacy":"remote_allowed","requirements":{"duration_ms":30000,"format":"audio/wav"}}},"reply":{"code":"routing_not_ready","message":"Routing hasn't read the vault's current list of media keys yet. Ask again in a moment.","detail":{"retry_after_ms":1000,"retryable":true}}}
