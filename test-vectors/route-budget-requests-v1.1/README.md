@@ -29,13 +29,36 @@ Routing therefore asks about that key under another id, and only extends the hol
    - The owner returns a hold: routing extends it as in 1 (`08` and `09`, `10` and
      `11`). The hold stays the run's when the new key is refused.
    - The owner allows without a hold: routing asks about the new key with the
-     step's cost, under the run's own id (`06`, `07`).
+     step's cost, under the run's own id (`06`, `07`). Another decision may have
+     placed a hold under that id since the search, so this question is strict
+     (see below).
    - The owner refuses, because a limit is reached or a card is open under that
      id: the move is refused, and routing asks nothing more.
 
 Routing searches only while the owner lists `budget-run-estimate/v1`. An older owner
 gets neither the search nor a question about the new key, and the move waits
 until the owner is updated.
+
+## Strict placements
+
+`strict_placement: true` has the owner compare a question with the earlier one
+under the same id before it changes anything. Routing sends it only if the owner
+lists `budget-strict-placement/v1` and the runner named
+`account-final-on-resume/v1` in `consumer_capabilities` when it opened the route
+that carries the request.
+
+- With both, every question that places money without a `hold_id` has the member,
+  priced or not: a new admission, and the question of a move after an empty search
+  (`07`). The search, an extension and a renewal on the run's own key never have it.
+- Without one of them, a new admission is asked about as before (`01` to `04`). A
+  move whose search found no hold waits until both are updated, and so does an open
+  card whose question was strict. That question is never repeated in a weaker form.
+
+After `placement_mismatch` routing refuses for good with `account_unservable` and
+`detail.reason: "spending_placement_changed"`. It neither releases the earlier hold
+nor withdraws the earlier card.
+
+## Other rules for a move
 
 A question about the new key names the request's own card policy, if any. Routing
 repeats the question of an open card unchanged. If an extension is approved but
@@ -97,7 +120,8 @@ hold under the run's own id.
 - `05-continuation-extend`: routing knows that run `sample-run-extend` holds
   `sample-hold-extend`. The new key is refused, so the run stays paused.
 - `06-continuation-find-no-hold`, `07-continuation-fresh`: nothing is held for run
-  `sample-run-fresh`. The question about the new key opens card
+  `sample-run-fresh`. The owner and the runner's route both know strict
+  placements, so the question about the new key is strict. It opens card
   `sample-card-fresh`.
 - `08-continuation-find-hold`, `09-continuation-extend-found-hold`: the owner
   still has `sample-hold-found` for run `sample-run-restarted`. The new key is

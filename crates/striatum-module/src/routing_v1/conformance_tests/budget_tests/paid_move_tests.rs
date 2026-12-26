@@ -112,14 +112,25 @@ async fn tracker(subject: &KitSubject, answers: Vec<Reply>) -> Provider {
     Provider::script(&subject.harness(), searching_owner(), answers).await
 }
 
+/// A tracker and a route of the runner that both know strict placements. Only
+/// they may place money for a move whose run has no hold.
+async fn strict_pair(subject: &KitSubject, answers: Vec<Reply>) -> (Route, Provider) {
+    let owner = Provider::script(&subject.harness(), strict_owner(), answers).await;
+    (strict_runner(subject).await, owner)
+}
+
 /// Nothing that the spending checks keep in memory outlives a restart.
 fn restart(subject: &KitSubject, owner: &Provider) {
+    restart_with(subject, owner, &searching_owner());
+}
+
+fn restart_with(subject: &KitSubject, owner: &Provider, modules: &Value) {
     let shared = subject.harness().credentials();
     let mut credentials = shared.lock().unwrap();
     credentials.spending_tracker = Default::default();
     credentials
         .spending_tracker
-        .replace_catalog(&searching_owner(), &owner.consumer);
+        .replace_catalog(modules, &owner.consumer);
 }
 
 /// Start the run on its first key, and return the request that moves it away.
@@ -300,8 +311,8 @@ async fn a_hold_found_after_a_restart_doesnt_hide_the_new_keys_limit() {
 async fn a_move_without_a_hold_asks_about_the_new_key_under_the_runs_id() {
     for form in FORMS {
         for limited in [false, true] {
-            let (subject, runner) = setup(true, false).await;
-            let owner = tracker(
+            let (subject, _) = setup(true, false).await;
+            let (runner, owner) = strict_pair(
                 &subject,
                 vec![
                     Reply::Now(no_hold()),
@@ -428,7 +439,13 @@ async fn shared_hold_after_restart(form: Form, renew: bool, expired: bool) {
         Reply::Wait(waiting),
         Reply::Now(refuse()),
     ]);
-    let owner = tracker(&subject, replies).await;
+    // Without the expired hold the move has to place one.
+    let (runner, owner, modules) = if expired {
+        let (runner, owner) = strict_pair(&subject, replies).await;
+        (runner, owner, strict_owner())
+    } else {
+        (runner, tracker(&subject, replies).await, searching_owner())
+    };
     if renew {
         // A different open renewal of the same scoped conversation is not
         // the predecessor and must not supply its saved hold.
@@ -444,7 +461,7 @@ async fn shared_hold_after_restart(form: Form, renew: bool, expired: bool) {
     let (_, inherited) = start_inherited_hold(&runner, renew).await;
     assert_eq!(inherited["budget_hold"]["hold_id"], HOLD);
     let prior = if renew { 4 } else { 2 };
-    restart(&subject, &owner);
+    restart_with(&subject, &owner, &modules);
     let _later = expired.then(|| crate::InjectedClock::set(now + 1_000));
     let params = move_from_inherited(&runner, &inherited, form).await;
     let (detail, ()) = tokio::join!(refused(&runner, form, &params), async {
@@ -865,8 +882,8 @@ async fn an_older_card_of_the_run_doesnt_approve_the_new_key() {
                 .as_object_mut()
                 .unwrap()
                 .extend(filed.as_object().unwrap().clone());
-            let (subject, runner) = setup(true, false).await;
-            let owner = tracker(
+            let (subject, _) = setup(true, false).await;
+            let (runner, owner) = strict_pair(
                 &subject,
                 vec![
                     Reply::Now(no_hold()),
@@ -879,7 +896,7 @@ async fn an_older_card_of_the_run_doesnt_approve_the_new_key() {
             )
             .await;
             let (first, params) = start(&runner, form).await;
-            restart(&subject, &owner);
+            restart_with(&subject, &owner, &strict_owner());
             for attempt in [1, 2] {
                 let detail = refused(&runner, form, &again(form, &params, attempt)).await;
                 assert_eq!(detail["card_id"], "fixture-card", "{form:?}");
@@ -906,8 +923,8 @@ async fn an_older_card_of_the_run_doesnt_approve_the_new_key() {
 /// another key, because both ask under the run's id.
 #[tokio::test]
 async fn a_card_of_one_reassignment_doesnt_approve_the_key_of_the_next() {
-    let (subject, runner) = three_keys().await;
-    let owner = tracker(
+    let (subject, _) = three_keys().await;
+    let (runner, owner) = strict_pair(
         &subject,
         [
             no_hold(),
@@ -1048,7 +1065,7 @@ async fn an_old_or_absent_tracker_changes_nothing_else_about_a_move() {
 async fn an_approval_for_one_key_isnt_used_for_another() {
     for form in FORMS {
         for held in [false, true] {
-            let (subject, runner) = three_keys().await;
+            let (subject, old_runner) = three_keys().await;
             let mut answers = if held {
                 vec![Reply::Now(allow())]
             } else {
@@ -1056,7 +1073,11 @@ async fn an_approval_for_one_key_isnt_used_for_another() {
             };
             answers.extend([card(), allow(), refuse()].map(Reply::Now));
             let card_call = answers.len() - 3;
-            let owner = tracker(&subject, answers).await;
+            let (runner, owner) = if held {
+                (old_runner, tracker(&subject, answers).await)
+            } else {
+                strict_pair(&subject, answers).await
+            };
             let (_, params) = start(&runner, form).await;
             refused(&runner, form, &again(form, &params, 1)).await;
             let approved = calls(&owner)[card_call]["params"]["credential_id"].clone();
@@ -1192,15 +1213,22 @@ async fn a_settings_change_keeps_the_answer_about_an_unchanged_move() {
     };
     for form in FORMS {
         for held in [false, true] {
-            let (subject, runner) = setup(true, false).await;
+            let (subject, old_runner) = setup(true, false).await;
             subject
                 .harness()
                 .edit_config(|config| output_limit(config, 8_000));
             let (verdict, waiting) = tokio::sync::oneshot::channel();
             let found = || Reply::Now(if held { allow() } else { no_hold() });
-            let owner = tracker(&subject, vec![found(), found(), Reply::Wait(waiting)]).await;
+            let answers = vec![found(), found(), Reply::Wait(waiting)];
+            let (runner, owner, modules) = if held {
+                let owner = tracker(&subject, answers).await;
+                (old_runner, owner, searching_owner())
+            } else {
+                let (runner, owner) = strict_pair(&subject, answers).await;
+                (runner, owner, strict_owner())
+            };
             let (_, params) = start(&runner, form).await;
-            restart(&subject, &owner);
+            restart_with(&subject, &owner, &modules);
             let (answer, ()) = tokio::join!(granted(&runner, form, &params), async {
                 while owner.calls.lock().unwrap().len() < 3 {
                     owner.received.notified().await;
