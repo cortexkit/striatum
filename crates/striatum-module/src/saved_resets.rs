@@ -48,17 +48,30 @@ impl Question {
     const MAX_CREDENTIALS: usize = 64;
     const MAX_MODEL_WINDOWS: usize = 16;
 
+    /// Cuts both lists to what `insula` accepts. This happens here and not when
+    /// the question is sent, because its answer counts for exactly the logins
+    /// that it named.
+    pub(crate) fn new(
+        provider: String,
+        mut credential_refs: Vec<String>,
+        mut model_window_ids: Vec<String>,
+    ) -> Self {
+        credential_refs.truncate(Self::MAX_CREDENTIALS);
+        model_window_ids.truncate(Self::MAX_MODEL_WINDOWS);
+        Self {
+            provider,
+            credential_refs,
+            model_window_ids,
+        }
+    }
+
     pub(crate) fn body(&self) -> Value {
         let mut params = json!({
             "provider": self.provider,
-            "credential_refs": self.credential_refs.iter().take(Self::MAX_CREDENTIALS).collect::<Vec<_>>(),
+            "credential_refs": self.credential_refs,
         });
         if !self.model_window_ids.is_empty() {
-            params["model_window_ids"] = json!(self
-                .model_window_ids
-                .iter()
-                .take(Self::MAX_MODEL_WINDOWS)
-                .collect::<Vec<_>>());
+            params["model_window_ids"] = json!(self.model_window_ids);
         }
         json!({"method": "usage.request_saved_reset", "params": params})
     }
