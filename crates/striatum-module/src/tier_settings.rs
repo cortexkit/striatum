@@ -68,28 +68,33 @@ impl RunnerChoice {
         }
     }
 
-    fn narrow(&self, enrolled: &[RunnerPolicy], user: &[RunnerPolicy]) -> Option<RunnerPolicy> {
-        let mut policy = enrolled
-            .iter()
-            .find(|entry| {
-                entry.module == self.module
-                    && (self.harness.is_none()
-                        || entry.harness.is_none()
-                        || entry.harness == self.harness)
-            })?
-            .clone();
-        if self.harness.is_some() {
-            policy.harness.clone_from(&self.harness);
-        }
-        if let Some(routes) = &self.routes {
-            policy.routes = Some(policy.routes.as_ref().map_or_else(
-                || routes.clone(),
-                |allowed| intersect_routes(allowed, routes),
-            ));
-        }
+    /// The placement this entry gets, or `None` when the user's settings leave
+    /// nothing of it. A user list for the consumer replaces the global one, so
+    /// an entry has to pass both: checked against the global list alone, it
+    /// would lift what the user allowed for this consumer only.
+    fn narrow(
+        &self,
+        enrolled: &[RunnerPolicy],
+        user: Option<&[RunnerPolicy]>,
+    ) -> Option<RunnerPolicy> {
+        let choice = self.policy();
+        let in_enrolled =
+            |choice: &RunnerPolicy| enrolled.iter().find_map(|entry| within(choice, entry));
+        let mut policy = match user {
+            None => in_enrolled(&choice)?,
+            Some(user) => user
+                .iter()
+                .filter_map(|entry| in_enrolled(&within(&choice, entry)?))
+                .find(|policy| {
+                    policy
+                        .routes
+                        .as_ref()
+                        .is_none_or(|routes| !routes.is_empty())
+                })?,
+        };
         // A scoped list replaces the placement order, not user-only metadata
         // for the same runner. The user's bare module entry covers its harnesses.
-        for entry in user.iter().filter(|entry| {
+        for entry in user.unwrap_or_default().iter().filter(|entry| {
             entry.module == policy.module
                 && (entry.harness.is_none() || entry.harness == policy.harness)
         }) {
@@ -102,6 +107,30 @@ impl RunnerChoice {
         }
         Some(policy)
     }
+}
+
+/// `choice` cut to what `allowed` permits: its harness and routes where both
+/// agree, everything else from `allowed`. `None` when the two name different
+/// modules or harnesses.
+pub(crate) fn within(choice: &RunnerPolicy, allowed: &RunnerPolicy) -> Option<RunnerPolicy> {
+    if allowed.module != choice.module
+        || (choice.harness.is_some()
+            && allowed.harness.is_some()
+            && allowed.harness != choice.harness)
+    {
+        return None;
+    }
+    let mut policy = allowed.clone();
+    if choice.harness.is_some() {
+        policy.harness.clone_from(&choice.harness);
+    }
+    if let Some(routes) = &choice.routes {
+        policy.routes = Some(policy.routes.as_ref().map_or_else(
+            || routes.clone(),
+            |allowed| intersect_routes(allowed, routes),
+        ));
+    }
+    Some(policy)
 }
 
 fn intersect_routes(enrolled: &[String], project: &[String]) -> Vec<String> {
@@ -247,7 +276,7 @@ impl Layers {
                 .iter()
                 .map(|choice| {
                     choice
-                        .narrow(enrolled, user_runners.unwrap_or_default())
+                        .narrow(enrolled, user_runners)
                         .map_or_else(|| (choice.policy(), false), |policy| (policy, true))
                 })
                 .collect(),
@@ -283,7 +312,7 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn project_runner_keeps_matching_user_metadata_without_borrowing_it_for_other_runners() {
+    fn project_runner_keeps_matching_user_metadata_and_gets_no_placement_the_user_left_out() {
         let enrolled: Vec<RunnerPolicy> = serde_json::from_value(json!([
             {"module":"chosen", "tool_capabilities":["enrolled/v1"]},
             {"module":"unmatched", "tool_capabilities":["unmatched/v1"]},
@@ -325,7 +354,6 @@ mod tests {
             serde_json::to_value(runners).unwrap(),
             json!([
                 {"module":"chosen", "harness":"requested", "via_vault":true, "tool_capabilities":["enrolled/v1", "user/v1"]},
-                {"module":"unmatched", "harness":"requested", "via_vault":false, "tool_capabilities":["unmatched/v1"]},
             ])
         );
     }

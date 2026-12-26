@@ -210,7 +210,11 @@ const REVIEWED: &[Reviewed] = &[
         release,
         [NOT_A_RUNNER, NOT_A_RUNNER, FLOW, NOT_A_RUNNER],
     ),
-    reviewed("route.account_status", account, [None, None, FLOW, None]),
+    reviewed(
+        "route.account_status",
+        account,
+        [None, NOT_A_RUNNER, FLOW, None],
+    ),
     reviewed("route.head_choices", head_runner, [None, None, FLOW, None]),
     reviewed(
         "route.pool_block",
@@ -416,6 +420,62 @@ async fn no_module_or_agent_reads_an_account_address() {
         .call("route.account_quota_status", &json!({}))
         .await;
     assert_eq!(reply["code"], "unknown_method");
+}
+
+/// Everybody may ask for the description, and an account id can be the email
+/// address of the person who signed in.
+#[tokio::test]
+async fn role_describe_names_no_account_of_a_configured_order() {
+    let (harness, _) = configured().await;
+    harness.edit_config(|config| {
+        config["providers"][fixture::SUBSCRIPTION_PROVIDER]["accounts"] =
+            json!({"strategy":"ordered","order":[EMAIL, "account-1"]});
+    });
+    let [stranger, agent, _, person] = callers(&harness).await;
+    for route in [&stranger, &agent, &person] {
+        let (ty, reply) = route.call("role.describe", &json!({})).await;
+        assert_eq!(ty, FrameType::Response, "{reply}");
+        let policy = &reply["result"]["account_policies"][fixture::SUBSCRIPTION_PROVIDER];
+        assert_eq!(policy["strategy"], "ordered");
+        for name in [EMAIL, "account-1", "account_request_principals"] {
+            assert!(!reply.to_string().contains(name), "{name}: {reply}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn account_status_serves_modules_and_the_person_but_no_agent() {
+    let (harness, _, runner) = coordination().await;
+    let [stranger, agent, _, person] = callers(&harness).await;
+    let coordination = harness.bind(reserved("prefrontal"), None).await;
+    let paired_device = harness.bind(reserved("callosum"), None).await;
+    // Both ask on the route of the work they do, too.
+    let runner_for_a_run = scoped(&harness, reserved(fixture::RUNNER_ONE), false).await;
+    let coordination_for_a_task = scoped(&harness, reserved("prefrontal"), false).await;
+    for (caller, route) in [
+        ("runner", &runner),
+        ("runner under a scope", &runner_for_a_run),
+        ("Agent Coordination", &coordination),
+        ("Agent Coordination under a scope", &coordination_for_a_task),
+        ("another module", &stranger),
+        ("person", &person),
+        ("paired device", &paired_device),
+    ] {
+        let (ty, reply) = route.call("route.account_status", &account()).await;
+        assert_eq!(ty, FrameType::Response, "{caller}: {reply}");
+        assert_eq!(reply["result"]["account_id"], "account-1", "{caller}");
+    }
+    let relayed_agent = scoped(&harness, reserved("bridge-relay"), false).await;
+    let unverified = harness.bind(json!({"kind":"unverified"}), None).await;
+    for (caller, route) in [
+        ("agent", &agent),
+        ("agent through a module", &relayed_agent),
+        ("unverified", &unverified),
+    ] {
+        let (ty, reply) = route.call("route.account_status", &account()).await;
+        assert_eq!(ty, FrameType::Error, "{caller}: {reply}");
+        assert_eq!(reply["code"], "account_not_authorized", "{caller}: {reply}");
+    }
 }
 
 /// Agent Coordination with a consumer of its own, and a runner.

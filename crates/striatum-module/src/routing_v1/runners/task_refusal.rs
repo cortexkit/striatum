@@ -5,10 +5,15 @@ use serde_json::{json, Value};
 
 use super::{explicit_needs, task_needs, EffectiveRunner, Refusal, Registry, SelectRequest};
 use crate::config_policy::{ConsumerPolicy, RunnerPolicy};
+use crate::tier_settings::within;
 
 // A connected runner normally answers quickly, but a harness may still be
 // loading its catalog. Don't make callers poll it every second while it starts.
 const RUNNER_READY_RETRY_MS: u64 = 10_000;
+
+/// The filter of a workspace or project entry that asks for more than the
+/// user's own list for the task allows.
+const PROJECT_SETTINGS: &str = "project_settings";
 
 pub(crate) fn empty_reachable(
     request: &SelectRequest,
@@ -185,6 +190,12 @@ impl TaskRunnerDiagnostics {
         project_candidates: Option<Vec<(RunnerPolicy, bool)>>,
         enrolled: &[RunnerPolicy],
     ) -> Self {
+        // A module named by the older single-runner setting that isn't enrolled
+        // leaves an empty list, which doesn't mean that no runner may serve.
+        let user_list = policy
+            .runners
+            .clone()
+            .filter(|list| policy.runner.is_none() || !list.is_empty());
         let mut candidates = match project_candidates {
             Some(entries) => {
                 policy.runners = Some(
@@ -198,11 +209,19 @@ impl TaskRunnerDiagnostics {
                 entries
                     .into_iter()
                     .map(|(entry, allowed)| {
-                        let harness_not_allowed =
-                            !allowed && enrolled.iter().any(|p| p.module == entry.module);
+                        let excluded_by = if allowed {
+                            None
+                        } else if enrolled.iter().any(|p| within(&entry, p).is_some()) {
+                            Some(PROJECT_SETTINGS)
+                        } else {
+                            enrolled
+                                .iter()
+                                .any(|p| p.module == entry.module)
+                                .then_some("global_enrollment")
+                        };
                         Candidate {
                             policy: entry,
-                            excluded_by: harness_not_allowed.then_some("global_enrollment"),
+                            excluded_by,
                         }
                     })
                     .collect()
@@ -215,7 +234,9 @@ impl TaskRunnerDiagnostics {
                 .filter(|entry| entry.module == module)
                 .cloned()
                 .collect();
+            // An empty list of the user allows no runner, whatever a project names.
             let all_outside = !candidates.is_empty()
+                && user_list.as_ref().is_none_or(|list| !list.is_empty())
                 && candidates.iter().all(|entry| entry.policy.module != module);
             for entry in &mut candidates {
                 if entry.policy.module != module {
@@ -231,9 +252,10 @@ impl TaskRunnerDiagnostics {
                 if !allowed.is_empty() {
                     // Fall back to the operator's placements for the declared runner,
                     // retaining their harness and route limits.
+                    let fallback = declared_placements(user_list.as_deref(), module, allowed);
                     policy.runner = None;
-                    policy.runners = Some(allowed.clone());
-                    candidates.extend(allowed.into_iter().map(|policy| Candidate {
+                    policy.runners = Some(fallback.clone());
+                    candidates.extend(fallback.into_iter().map(|policy| Candidate {
                         policy,
                         excluded_by: None,
                     }));
@@ -265,6 +287,9 @@ impl TaskRunnerDiagnostics {
                 let mut row = match entry.excluded_by {
                     Some(filter) => {
                         let mut row = filtered(filter);
+                        if filter == PROJECT_SETTINGS {
+                            row["message"] = json!(format!("The workspace or project settings file (.cortexkit/striatum.jsonc) asks for a runner, a harness or routes that your own runner list for {} doesn't allow.", request.consumer));
+                        }
                         if let Some(module) = self.declared_module.as_deref() {
                             row["declared_module"] = json!(module);
                         }
@@ -327,6 +352,12 @@ impl TaskRunnerDiagnostics {
             })
         {
             self.model_route_message(request, registry)
+        } else if rows.iter().any(|row| row["filter"] == PROJECT_SETTINGS)
+            && self.candidates.iter().zip(&rows).all(|(entry, row)| {
+                entry.excluded_by.is_some() || row["reason"] == "not_registered"
+            })
+        {
+            Some(format!("The workspace or project settings file (.cortexkit/striatum.jsonc) leaves no runner for {}: your own runner list for this task allows none of its entries.", request.consumer))
         } else {
             None
         };
@@ -393,6 +424,40 @@ fn capability_message(rows: &[Value]) -> Option<String> {
         })
         .collect();
     (!gaps.is_empty()).then(|| gaps.into_iter().collect::<Vec<_>>().join("; "))
+}
+
+/// The placements of the runner that a task is declared for, when no entry in
+/// use names it. The user's list for the task keeps its limits: its own entries
+/// for that runner apply as they are, and otherwise its routes do.
+fn declared_placements(
+    user_list: Option<&[RunnerPolicy]>,
+    module: &str,
+    enrolled: Vec<RunnerPolicy>,
+) -> Vec<RunnerPolicy> {
+    let Some(list) = user_list else {
+        return enrolled;
+    };
+    let named: Vec<_> = list
+        .iter()
+        .filter(|entry| entry.module == module)
+        .cloned()
+        .collect();
+    if !named.is_empty() {
+        return named;
+    }
+    // One entry without routes allows every route for the task.
+    let routes: Option<Vec<_>> = list.iter().map(|entry| entry.routes.clone()).collect();
+    let any_harness = RunnerPolicy {
+        module: module.to_owned(),
+        harness: None,
+        routes: routes.map(|routes| routes.concat()),
+        tool_capabilities: Vec::new(),
+        via_vault: false,
+    };
+    enrolled
+        .iter()
+        .filter_map(|entry| within(&any_harness, entry))
+        .collect()
 }
 
 fn configured(policy: &ConsumerPolicy, enrolled: &[RunnerPolicy]) -> Vec<Candidate> {

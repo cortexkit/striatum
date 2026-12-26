@@ -405,7 +405,7 @@ pub struct ProviderPolicy {
     /// Divide the estimated cost of using a subscription by this number. Use a number greater than 0.
     #[schemars(title = "Subscription cost divisor")]
     pub subscription_multiplier: Option<f64>,
-    /// Reserve this percentage of each account's weekly quota for operator-facing sessions, from 0 to 100. Background work doesn't start on an account that has no more than this left. Work that has already started may finish there.
+    /// Reserve this percentage of each account's weekly quota for operator-facing sessions, from 0 to 100. Background work whose model routing chooses doesn't start on an account that has no more than this left. Work that has already started may finish there, and a job that names its model may use the share, also when an agent named it.
     #[schemars(title = "Weekly quota kept free for agents (%)")]
     pub keep_free_percent: Option<f64>,
     /// Count saved quota resets as extra weekly quota where Usage Limits uses them by itself when work would stop (`automatic`), or always (`capacity`).
@@ -457,8 +457,11 @@ pub struct DefaultAccountsPolicy {
     /// Minimum remaining quota for individual quota pools.
     #[schemars(title = "Minimum quotas by pool")]
     pub floors: Option<Vec<AccountPoolFloor>>,
-    /// Share of each weekly quota no request may use, 0 to 100 percent.
-    #[schemars(title = "Weekly quota always kept free (%)", range(min = 0, max = 100))]
+    /// Weekly quota for running conversations only; `floors` stops them, too.
+    #[schemars(
+        title = "Weekly quota kept from new conversations (%)",
+        range(min = 0, max = 100)
+    )]
     pub weekly_reserve_percent: Option<f64>,
     /// Set the longest time a request may wait for an account.
     #[schemars(title = "Maximum wait for an account")]
@@ -570,7 +573,7 @@ pub struct ConsumerPolicy {
     /// Name of the preferred module that runs this consumer's models.
     #[schemars(title = "Preferred runner")]
     pub runner: Option<String>,
-    /// Replace the global runner list for this consumer and its dotted subgroups. An empty list disables all runners.
+    /// Replace the global runner list for this consumer and its dotted subgroups. An empty list disables all runners. A workspace or project settings file can only narrow this list.
     #[serde(skip_serializing_if = "Option::is_none")]
     #[schemars(title = "Runner list override")]
     pub runners: Option<Vec<RunnerPolicy>>,
