@@ -803,6 +803,95 @@ async fn harness_choice_keeps_each_candidates_serves_list_separate() {
     .await;
 }
 
+/// A login pays for a model on whichever harness it runs, so a runner asks once
+/// for each row. What each harness runs still comes from its own list.
+#[tokio::test]
+async fn harness_choice_shares_login_checks_but_no_list() {
+    describe::with_candidate_capabilities(&[GROUP], async {
+        let _clock = crate::InjectedClock::set(1_792_000_000_000);
+        let (harness, _route) = configured().await;
+        setup(&harness, json!([{"module":"declaring"}]));
+        install(
+            &harness,
+            "declaring",
+            &slot(json!({"primary":{"starts_sessions":true}})),
+        );
+        offers(
+            &harness,
+            "declaring",
+            json!({
+                "primary":entries_without(&[fixture::PRICED_PROVIDER]),
+                "secondary":entries_without(&[fixture::SUBSCRIPTION_PROVIDER]),
+                "inherited":entries_without(&[]),
+            }),
+        );
+        let config = harness.operator_config();
+        let credentials = harness.credentials().lock().unwrap().snapshot();
+        let facts = harness.store().get_facts().unwrap();
+        let now = crate::now_ms();
+        let listed: std::collections::BTreeSet<_> = fixture::catalog()
+            .models
+            .into_iter()
+            .map(|model| (model.provider, model.model))
+            .collect();
+        let rows = facts
+            .iter()
+            .filter(|fact| listed.contains(&(fact.provider_id.clone(), fact.model_id.clone())))
+            .count();
+        assert!(rows > 0);
+
+        super::super::LOGIN_CHECKS.with(|checks| checks.set(0));
+        let policy = crate::config_policy::ConsumerPolicy::default();
+        let task = super::super::Registry::build_for_task(
+            super::super::RunnerPolicies::for_consumer(&config, &policy),
+            &credentials,
+            &facts,
+            now,
+            None,
+            &cortexkit_role_routing::select::Requirements::iq(0),
+        );
+        assert_eq!(
+            super::super::LOGIN_CHECKS.with(|checks| checks.get()),
+            rows,
+            "three harnesses and the runner as a whole ask once for a row"
+        );
+
+        // What each harness runs when it's looked at alone, in the order in
+        // which a task tries them.
+        let alone = ["primary", "secondary", "inherited"].map(|name| {
+            let registry = super::super::Registry::build_for_harness(
+                config.as_ref(),
+                &credentials,
+                &facts,
+                now,
+                Some(name),
+            );
+            (name, registry)
+        });
+        let runner = task.get("declaring").unwrap();
+        let mut chosen = std::collections::BTreeSet::new();
+        for fact in &facts {
+            let keys = striatum_core::fact_route_keys(fact);
+            let (route, capacity) = (&keys.route_key, &keys.capacity_key);
+            let expected = alone
+                .iter()
+                .find(|(_, registry)| registry.runs("declaring", route, capacity))
+                .map(|(name, _)| (*name).to_owned());
+            chosen.extend(expected.clone());
+            assert_eq!(
+                runner.harness_for_route(None, route, capacity),
+                expected,
+                "{route}"
+            );
+        }
+        assert!(
+            chosen.contains("primary") && chosen.contains("secondary"),
+            "{chosen:?}"
+        );
+    })
+    .await;
+}
+
 #[tokio::test]
 async fn harness_choice_output_need_uses_declared_and_operator_defaults() {
     describe::with_candidate_capabilities(&[GROUP], async {

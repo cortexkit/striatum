@@ -1226,7 +1226,12 @@ async fn prepare_selection(
         .clone()
         .unwrap_or_default();
     let classifier = super::classifier::matches_consumer(&consumer);
-    let credentials = deps.broca_credentials.lock();
+    // A snapshot, so that nobody waits for the logins while the runners' reach is
+    // worked out.
+    let credentials = deps
+        .broca_credentials
+        .lock()
+        .map(|credentials| credentials.snapshot());
     let placement = if declared_placement.is_some() {
         let credentials = credentials.as_ref().map_err(store_refusal)?;
         super::consumers::declared::placement_module(

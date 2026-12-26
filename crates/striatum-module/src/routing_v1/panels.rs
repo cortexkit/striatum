@@ -917,7 +917,12 @@ fn field(
     let config = &shared.operator_config;
     let aliases = &shared.catalog_targets;
     let registry = {
-        let credentials = deps.broca_credentials.lock().map_err(store_refusal)?;
+        // A snapshot, so that nobody waits for the logins during the build.
+        let credentials = deps
+            .broca_credentials
+            .lock()
+            .map_err(store_refusal)?
+            .snapshot();
         shared.task_registry(
             &prepared,
             &credentials,

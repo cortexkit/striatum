@@ -416,7 +416,7 @@ pub(super) fn price_selection_inputs(
 ///
 /// `catalog_snapshot` is the catalog view the facts were read from, so the
 /// accounts are judged by that same view. The facts differ from its rows only in
-/// speed, class and price, which no account question reads.
+/// speed, class, price and withdrawal, which no account question reads.
 /// Evaluations pass private sweep accounts and `reserve_probes: false`:
 /// they never claim a credential's next retry after a provider refusal.
 #[allow(clippy::too_many_arguments)]

@@ -263,7 +263,11 @@ pub(super) fn head_choices_with_config(
 ) -> Result<Value, Refusal> {
     refuse_unknown_members(params, &["runner_module", "harness"])?;
     let request = cortexkit_role_routing::head_choices::parse_head_choices_request(params)?;
-    let credentials = deps.broca_credentials.lock().map_err(store_refusal)?;
+    let credentials = deps
+        .broca_credentials
+        .lock()
+        .map_err(store_refusal)?
+        .snapshot();
     crate::head_choices::choices_for_harness_with_effort_detail(
         deps.store,
         config,

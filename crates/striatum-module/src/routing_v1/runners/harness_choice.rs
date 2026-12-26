@@ -4,7 +4,8 @@ use cortexkit_role_routing::errors::{NoRouteReason, Refusal};
 use cortexkit_role_routing::placement::HarnessCapability;
 use cortexkit_role_routing::select::{Requirements, SelectRequest, ToolsRequirement};
 
-use super::{EffectiveRunner, Registry, RunnerKey, RunnerPolicies};
+use super::{EffectiveRunner, Reach, Registry, RunnerKey, RunnerPolicies};
+use crate::config_policy::RunnerPolicy;
 
 #[path = "task_refusal.rs"]
 mod task_refusal;
@@ -15,6 +16,24 @@ pub(crate) use task_refusal::TaskRunnerDiagnostics;
 pub(super) struct Candidate {
     harness: String,
     runner: EffectiveRunner,
+}
+
+/// One settings entry's runner on each harness that a task asks about. Several
+/// questions of a task lead to the same harness, so each is worked out once.
+struct Placements<'a> {
+    reach: &'a Reach<'a>,
+    policy: RunnerPolicy,
+    by_harness: std::collections::BTreeMap<Option<String>, EffectiveRunner>,
+}
+
+impl Placements<'_> {
+    /// The runner on `harness`, or without one on all that start sessions.
+    fn on(&mut self, harness: Option<&str>) -> EffectiveRunner {
+        self.by_harness
+            .entry(harness.map(str::to_owned))
+            .or_insert_with(|| self.reach.runner(self.policy.clone(), harness))
+            .clone()
+    }
 }
 
 /// The parts of a task's requirements that choose its runners' harnesses.
@@ -122,38 +141,38 @@ impl Registry {
         requirements: &Requirements,
     ) -> Self {
         let source = policies.into();
-        let catalog = facts.iter().collect();
-        let config = source.config;
-        let original = source.enrolled(credentials, now_ms);
-        let source_policies = original.clone();
+        let source_policies = source.enrolled(credentials, now_ms);
+        let reach = Reach::new(&source, credentials, facts, now_ms);
+        let mut placements: Vec<_> = source_policies
+            .iter()
+            .map(|policy| Placements {
+                reach: &reach,
+                policy: policy.clone(),
+                by_harness: Default::default(),
+            })
+            .collect();
         // A settings entry's harness narrows only where new sessions start.
         // The head-choice picker still lists every model the runner can open
         // on any harness, even when the settings entry names one harness.
         let mut registry = Self {
-            entries: original
-                .iter()
-                .flat_map(|policy| {
-                    Self::build_resolved(
-                        RunnerPolicies {
-                            policies: vec![policy.clone()],
-                            config,
-                            consumer: None,
-                            auto_enroll: false,
-                            sign_in_required: None,
-                        },
-                        credentials,
-                        facts,
-                        now_ms,
-                        requested.or(policy.harness.as_deref()),
-                        true,
-                        &catalog,
-                    )
-                    .entries
+            entries: placements
+                .iter_mut()
+                .map(|placements| {
+                    let named = requested.or(placements.policy.harness.as_deref());
+                    let selected = reach
+                        .starting_harness(&placements.policy.module, named)
+                        .map(str::to_owned);
+                    placements.on(selected.as_deref())
                 })
                 .collect(),
         };
         let TaskNeeds { needs, explicit } = &TaskNeeds::of(requirements);
-        for (entry, policy) in registry.entries.iter_mut().zip(original) {
+        for ((entry, policy), placements) in registry
+            .entries
+            .iter_mut()
+            .zip(&source_policies)
+            .zip(&mut placements)
+        {
             let requested = requested.or(policy.harness.as_deref());
             let declaring = entry
                 .wire_declaration
@@ -192,88 +211,37 @@ impl Registry {
                         })
                 })
                 .map(|harness| Candidate {
-                    runner: Self::build_resolved(
-                        RunnerPolicies {
-                            policies: vec![policy.clone()],
-                            config,
-                            consumer: None,
-                            auto_enroll: false,
-                            sign_in_required: None,
-                        },
-                        credentials,
-                        facts,
-                        now_ms,
-                        Some(harness),
-                        false,
-                        &catalog,
-                    )
-                    .entries
-                    .remove(0),
+                    runner: placements.on(Some(harness)),
                     harness: harness.to_owned(),
                 })
                 .collect::<Vec<_>>();
             // The parent retains runner-wide credential metadata for account
             // selection. Route admission uses each candidate's own permitted
             // served models, never a union for a single selected harness.
-            let mut parent = Self::build_resolved(
-                RunnerPolicies {
-                    policies: vec![policy.clone()],
-                    config,
-                    consumer: None,
-                    auto_enroll: false,
-                    sign_in_required: None,
-                },
-                credentials,
-                facts,
-                now_ms,
-                None,
-                false,
-                &catalog,
-            )
-            .entries
-            .remove(0);
+            let mut parent = placements.on(None);
             parent.harness_choices = Some(candidates);
             parent.policy.routes = Some(
-                facts
+                reach
+                    .rows
                     .iter()
-                    .map(|fact| {
-                        (
-                            striatum_core::make_route_key(
-                                &fact.provider_id,
-                                &fact.model_id,
-                                fact.variant.as_deref(),
-                            ),
-                            format!("{}/{}", fact.provider_id, fact.model_id),
-                        )
+                    .filter(|row| {
+                        parent.matches_route(&row.route, &row.capacity, |runner| {
+                            &runner.reachable_models
+                        })
                     })
-                    .filter(|(route, capacity)| {
-                        parent.matches_route(route, capacity, |runner| &runner.reachable_models)
-                    })
-                    .map(|(route, _)| route)
+                    .map(|row| row.route.clone())
                     .collect(),
             );
             *entry = parent;
         }
-        for (entry, policy) in registry.entries.iter_mut().zip(&source_policies) {
+        for ((entry, policy), placements) in registry
+            .entries
+            .iter_mut()
+            .zip(&source_policies)
+            .zip(&mut placements)
+        {
             if requested.is_some() || policy.harness.is_some() || !explicit.is_empty() {
-                entry.placement_baseline = Self::build_resolved(
-                    RunnerPolicies {
-                        policies: vec![policy.clone()],
-                        config,
-                        consumer: None,
-                        auto_enroll: false,
-                        sign_in_required: None,
-                    },
-                    credentials,
-                    facts,
-                    now_ms,
-                    None,
-                    false,
-                    &catalog,
-                )
-                .entries
-                .pop()
-                .map(Box::new);
+                entry.placement_baseline = Some(Box::new(placements.on(None)));
             }
         }
         registry.keep_distinct_placement_keys(&source_policies);
