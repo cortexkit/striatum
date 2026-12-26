@@ -626,7 +626,9 @@ async fn a_disputed_hold_of_a_run_isnt_given_back_at_its_end() {
 /// refuses the question then, which is no permission.
 #[tokio::test]
 async fn a_tracker_that_turns_the_strict_form_down_makes_the_work_wait() {
-    const TURNED_DOWN: &[u8] = br#"{"code":"malformed","message":"Strict placement must be true.","detail":{"field":"strict_placement"}}"#;
+    // Recorded by the Spending Tracker with budget 0.1.15 after a hold lookup.
+    // See test-vectors/route-budget-requests-v1.1/07-continuation-fresh.request.json.
+    const TURNED_DOWN: &[u8] = br#"{"code":"malformed","message":"Malformed budget request","detail":{"field":"strict_placement"}}"#;
     for form in FORMS {
         let (subject, _) = setup(true, false).await;
         let (runner, owner) = strict_pair(
