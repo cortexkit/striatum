@@ -454,12 +454,9 @@ impl Published<'_> {
     }
 
     pub(crate) fn fence_rechecks(&self) -> RouteStateResult<Vec<FenceRecheck>> {
-        match self.blocks() {
-            Some(blocks) => match self {
-                Self::State { now_ms, .. } => blocks.fence_rechecks(*now_ms),
-                Self::Sql(_) => unreachable!("SQL has no in-memory blocks"),
-            },
-            None => self.store().fence_rechecks(),
+        match self {
+            Self::State { state, now_ms } => state.blocks.fence_rechecks(*now_ms),
+            Self::Sql(store) => store.fence_rechecks(),
         }
     }
 

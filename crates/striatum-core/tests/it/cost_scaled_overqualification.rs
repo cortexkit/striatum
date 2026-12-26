@@ -175,8 +175,7 @@ fn replay(config: &RoutingConfig) -> Vec<serde_json::Value> {
             request
         };
         let shortlist =
-            price_selection_shortlist_with_profiles(request(), config, false, false, &profiles)
-                .unwrap();
+            price_selection_shortlist_with_profiles(request(), config, &profiles).unwrap();
         let selected = select_model_route_with_profiles(
             request(),
             config,

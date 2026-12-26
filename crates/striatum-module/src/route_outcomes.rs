@@ -717,10 +717,24 @@ pub(super) async fn handle_record_usage(
         frame.header.epoch,
         frame.header.corr,
     );
+    const REQUIRED_SPEED_SAMPLE: &str = "record_usage requires speed_sample: true";
     let params: striatum_core::NativeUsageFacts =
         match serde_json::from_slice::<MethodParamsBody<_>>(&frame.body) {
             Ok(body) => body.params,
             Err(error) => {
+                // A missing speed flag still explains the refusal when the
+                // body also lacks fields required by a real timing sample.
+                let detail = match serde_json::from_slice::<MethodParamsBody<serde_json::Value>>(
+                    &frame.body,
+                ) {
+                    Ok(body)
+                        if body.params.get("speed_sample").and_then(|v| v.as_bool())
+                            != Some(true) =>
+                    {
+                        REQUIRED_SPEED_SAMPLE.to_owned()
+                    }
+                    _ => format!("record_usage params not decodable: {error}"),
+                };
                 return send_route_error(
                     writer,
                     ver,
@@ -728,82 +742,36 @@ pub(super) async fn handle_record_usage(
                     epoch,
                     corr,
                     "invalid_request",
-                    &format!("record_usage params not decodable: {error}"),
+                    &detail,
                 )
                 .await;
             }
         };
-    if params.speed_sample {
-        let result =
-            usage_facts::speed_sample_observation_from_store(&params, store).and_then(|sample| {
-                match sample {
-                    Some(sample) => store
-                        .record_speed_sample_delivery(&sample)
-                        .map_err(|e| e.to_string()),
-                    None => Ok(striatum_core::route_state_store::UsageRecordResult::default()),
-                }
-            });
-        return match result {
-            Ok(result) => {
-                let body = serde_json::to_vec(&json!({ "result": {
-                    "recorded": result.recorded, "usage_recorded": false,
-                }}))
-                .map_err(ModuleError::Json)?;
-                let response = Frame::build_with_version(
-                    ver,
-                    FrameType::Response,
-                    Flags::new(false, Priority::Interactive, false),
-                    channel,
-                    epoch,
-                    corr,
-                    body,
-                )
-                .map_err(|error| ModuleError::Message(error.to_string()))?;
-                send(writer, response).await
-            }
-            Err(error) => {
-                send_route_error(
-                    writer,
-                    ver,
-                    channel,
-                    epoch,
-                    corr,
-                    "store_error",
-                    &format!("record_usage: {error}"),
-                )
-                .await
-            }
-        };
-    }
-    let observation = match usage_facts::usage_observation_from_store(params, store) {
-        Ok(observation) => observation,
-        Err(error) => {
-            return send_route_error(writer, ver, channel, epoch, corr, "store_error", &error)
-                .await;
-        }
-    };
-    let Some(observation) = observation else {
-        let body = serde_json::to_vec(
-            &json!({ "result": { "recorded": false, "usage_recorded": false } }),
-        )
-        .map_err(ModuleError::Json)?;
-        let response = Frame::build_with_version(
+    if !params.speed_sample {
+        return send_route_error(
+            writer,
             ver,
-            FrameType::Response,
-            Flags::new(false, Priority::Interactive, false),
             channel,
             epoch,
             corr,
-            body,
+            "invalid_request",
+            REQUIRED_SPEED_SAMPLE,
         )
-        .map_err(|error| ModuleError::Message(error.to_string()))?;
-        return send(writer, response).await;
-    };
-    match store.record_usage_delivery(&observation) {
-        Ok(result) => {
+        .await;
+    }
+    let result =
+        usage_facts::speed_sample_observation_from_store(&params, store).and_then(|sample| {
+            match sample {
+                Some(sample) => store
+                    .record_speed_sample_delivery(&sample)
+                    .map_err(|e| e.to_string()),
+                None => Ok(false),
+            }
+        });
+    match result {
+        Ok(recorded) => {
             let body = serde_json::to_vec(&json!({ "result": {
-                "recorded": result.recorded,
-                "usage_recorded": result.usage_recorded,
+                "recorded": recorded, "usage_recorded": false,
             }}))
             .map_err(ModuleError::Json)?;
             let response = Frame::build_with_version(

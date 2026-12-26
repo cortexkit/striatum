@@ -1,103 +1,10 @@
-//! Launch-time request and pricing policy resolution shared by every route-selection path.
+//! Routing policy resolution shared by the route-selection paths.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 
-use crate::model_facts::ModelRequirements;
-use crate::model_router::RequiredCapabilities;
 use crate::provider_model_spec::CompiledSpecs;
-
-#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct RequestedCapabilities {
-    #[serde(default)]
-    pub vision: Option<bool>,
-    #[serde(default)]
-    pub min_context: Option<f64>,
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct RequestedModelRequirements {
-    #[serde(default)]
-    pub iq: Option<f64>,
-    #[serde(default)]
-    pub eq: Option<f64>,
-    #[serde(default)]
-    pub caps: Option<RequestedCapabilities>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct ResolvedLaunchRequirements {
-    pub requirements: ModelRequirements,
-    pub required_capabilities: Option<RequiredCapabilities>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct LaunchRequirementsError {
-    pub message: String,
-}
-
-fn clamp_demand(value: Option<f64>) -> f64 {
-    match value {
-        Some(value) if value.is_finite() => value.clamp(0.0, 100.0),
-        _ => 0.0,
-    }
-}
-
-fn default_requirements(target_agent: &str) -> Option<ModelRequirements> {
-    match target_agent {
-        "explore" => Some(ModelRequirements { iq: 30.0, eq: 0.0 }),
-        "librarian" => Some(ModelRequirements { iq: 50.0, eq: 20.0 }),
-        _ => None,
-    }
-}
-
-/// Resolve the caller's raw optional demand vector before entering the shared scorer.
-/// Mason has no meaningful role-level default, while specialist workers retain their
-/// established fallback vectors when no non-zero demand was supplied.
-pub fn resolve_launch_requirements(
-    target_agent: &str,
-    requested: Option<&RequestedModelRequirements>,
-) -> Result<ResolvedLaunchRequirements, LaunchRequirementsError> {
-    let mut requirements = ModelRequirements {
-        iq: clamp_demand(requested.and_then(|value| value.iq)),
-        eq: clamp_demand(requested.and_then(|value| value.eq)),
-    };
-    let has_demand = requirements.iq > 0.0 || requirements.eq > 0.0;
-
-    if target_agent == "mason" && (requested.is_none() || !has_demand) {
-        return Err(LaunchRequirementsError {
-            message: format!(
-                "{target_agent} requires explicit model_requirements (iq/eq, 0-100). Pick what THIS task needs, e.g. {{ iq: 90 }} to solve a hard problem, or {{ iq: 30, eq: 10 }} for a straightforward task."
-            ),
-        });
-    }
-    if requested.is_none() || !has_demand {
-        if let Some(fallback) = default_requirements(target_agent) {
-            requirements = fallback;
-        }
-    }
-
-    let required_capabilities = requested
-        .and_then(|value| value.caps.as_ref())
-        .filter(|caps| {
-            caps.vision == Some(true)
-                || caps
-                    .min_context
-                    .is_some_and(|min_context| min_context.is_finite() && min_context != 0.0)
-        })
-        .map(|caps| RequiredCapabilities {
-            vision: caps.vision,
-            min_context: caps.min_context,
-        });
-
-    Ok(ResolvedLaunchRequirements {
-        requirements,
-        required_capabilities,
-    })
-}
 
 #[derive(Debug, Clone, Default, PartialEq, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -112,12 +19,6 @@ pub struct ModelRoutingPolicyInput {
     pub exclude: Vec<String>,
     #[serde(default)]
     pub subscription: Vec<String>,
-    /// The operator file's old `score_alias` map, still parsed by the config
-    /// loader. No selection path reads it: a provider with no catalog rows now
-    /// resolves through its credentials' `serves` vendors
-    /// ([`crate::score_alias::resolve_catalog_targets`]).
-    #[serde(default)]
-    pub score_alias: BTreeMap<String, String>,
 }
 
 /// Immutable rule tables and their wire/explanation strings, built together.
@@ -459,65 +360,13 @@ mod tests {
             resolved.subscription_keys,
             vec!["anthropic/claude-opus-4-1"]
         );
-        // The old operator map is no longer read: without a resolution the
-        // provider is judged on its own id like any other.
+        // Without a catalog target the provider is judged on its own id.
         let unresolved = resolve_routing_policy(
             keys.iter().map(|key| (*key).to_string()),
-            &ModelRoutingPolicyInput {
-                score_alias: targets.clone(),
-                ..operator
-            },
+            &operator,
             &ModelRoutingPolicyInput::default(),
             &auth,
         );
         assert_eq!(unresolved.subscription_keys, keys);
-    }
-
-    #[test]
-    fn launch_requirements_preserve_specialist_defaults_and_mason_explicit_rule() {
-        assert_eq!(
-            resolve_launch_requirements("explore", None)
-                .unwrap()
-                .requirements,
-            ModelRequirements { iq: 30.0, eq: 0.0 }
-        );
-        assert_eq!(
-            resolve_launch_requirements("librarian", None)
-                .unwrap()
-                .requirements,
-            ModelRequirements { iq: 50.0, eq: 20.0 }
-        );
-        assert!(resolve_launch_requirements("mason", None)
-            .unwrap_err()
-            .message
-            .contains("requires explicit model_requirements"));
-        assert!(
-            resolve_launch_requirements("mason", Some(&RequestedModelRequirements::default()))
-                .is_err()
-        );
-    }
-
-    #[test]
-    fn launch_requirements_clamp_demands_and_shape_capabilities() {
-        let requested = RequestedModelRequirements {
-            iq: Some(120.0),
-            eq: Some(-10.0),
-            caps: Some(RequestedCapabilities {
-                vision: Some(true),
-                min_context: Some(200_000.0),
-            }),
-        };
-        let resolved = resolve_launch_requirements("mason", Some(&requested)).unwrap();
-        assert_eq!(
-            resolved.requirements,
-            ModelRequirements { iq: 100.0, eq: 0.0 }
-        );
-        assert_eq!(
-            resolved.required_capabilities,
-            Some(RequiredCapabilities {
-                vision: Some(true),
-                min_context: Some(200_000.0),
-            })
-        );
     }
 }

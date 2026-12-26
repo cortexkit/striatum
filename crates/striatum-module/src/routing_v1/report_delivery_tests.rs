@@ -186,6 +186,47 @@ pub(super) async fn report_run_repeat_returns_first_answer_and_usage_but_new_run
 }
 
 #[tokio::test]
+async fn report_usage_survives_without_the_selection_ledger() {
+    let (harness, route) = configured().await;
+    let selected = result(
+        route
+            .call(
+                "route.select",
+                &json!({"consumer":fixture::SUMMARY,"requirements":{"iq":50},
+                    "pin":"example-subscription/model-c","task_ref":"task:one"}),
+            )
+            .await,
+    );
+    let id = selected["decision_id"].as_str().unwrap().to_owned();
+    let conn = rusqlite::Connection::open(harness.store_path()).unwrap();
+    assert_eq!(
+        conn.execute("DELETE FROM model_route_decisions WHERE id=?1", [&id])
+            .unwrap(),
+        1
+    );
+
+    let first = json!({"decision_id":id,"outcome":"completed","usage":{"run_id":"first","output_tokens":20}});
+    let second = json!({"decision_id":id,"outcome":"completed","usage":{"run_id":"second","output_tokens":30}});
+    let answer = result(route.call("route.report", &first).await);
+    result(route.call("route.report", &second).await);
+    assert_eq!(result(route.call("route.report", &first).await), answer);
+
+    // The task comes from the decision's binding, so its cost figures stay whole.
+    let totals: (i64, i64) = conn
+        .query_row(
+            "SELECT count(*), coalesce(sum(output_tokens), 0) FROM model_route_usage
+             WHERE substr(id,1,length(?1))=?1 AND task_id='task:one' AND task_workload=?2",
+            [
+                format!("routing-v1-report:{id}:run:"),
+                fixture::SUMMARY.to_owned(),
+            ],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(totals, (2, 50));
+}
+
+#[tokio::test]
 async fn outcome_only_idempotency_is_separate_from_run_usage_in_both_orders() {
     for usage_first in [false, true] {
         let (_harness, route) = configured().await;

@@ -464,13 +464,6 @@ pub struct ModelFact {
     /// Read-time EQ provenance: a Fusiform operator grade or a settings override.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub eq_source: Option<String>,
-    /// Optional class vector computed at read time by `get_facts_with_observed_speed`.
-    /// Never persisted onto a stored fact row.
-    #[serde(skip)]
-    pub class_vector: Option<ClassVector>,
-    /// Flag indicating that `class_vector` is an overlay value.
-    #[serde(skip)]
-    pub class_vector_is_overlay: bool,
     /// Fusiform's `model.status` for this route, as models.dev publishes it
     /// (`deprecated`, `beta`, `alpha`), or `None` when no status is stated.
     /// models.dev marks a model OpenCode has withdrawn as `deprecated` rather
@@ -520,35 +513,6 @@ pub const UPSTREAM_STATUS_DEPRECATED: &str = "deprecated";
 /// not opened its API. A plan can already serve it and be valued by that price.
 pub const UPSTREAM_STATUS_ANNOUNCED: &str = "announced";
 
-/// The five-counter complete-case token profile for a workload class.
-/// Computed over the trailing 7-day window (now - 7d, now] on rows where
-/// all five counters are non-NULL.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ClassVector {
-    pub workload_class: String,
-    pub fresh_input: f64,
-    pub output_excluding_reasoning: f64,
-    pub reasoning: f64,
-    pub cached_read: f64,
-    pub cache_write: f64,
-    pub sample_count: u64,
-    pub trailing_window_days: f64,
-    pub statistic: String,
-    pub is_overlay: bool,
-}
-
-pub const CLASS_VECTOR_SAMPLE_FLOOR: u64 = 50;
-pub const CLASS_VECTOR_TRAILING_WINDOW_DAYS: f64 = 7.0;
-pub const CLASS_VECTOR_TRAILING_WINDOW_MS: f64 = 7.0 * 24.0 * 60.0 * 60.0 * 1_000.0;
-pub const ENUMERATED_WORKLOAD_CLASSES: [&str; 4] = ["ephemeral", "head", "gather", "hire"];
-
-impl ClassVector {
-    pub fn is_usable(&self) -> bool {
-        self.sample_count >= CLASS_VECTOR_SAMPLE_FLOOR
-    }
-}
-
 #[derive(Debug, Clone, PartialEq)]
 pub struct ModelRoute {
     pub provider_id: String,
@@ -577,40 +541,6 @@ impl ModelFact {
     /// Fusiform's lineage is used verbatim; an absent lineage belongs to `other`.
     pub fn grand_family_id(&self) -> Option<&str> {
         Some(self.family.as_deref().unwrap_or("other"))
-    }
-
-    /// The ephemeral vector attached by `get_facts_with_observed_speed`, whether
-    /// it is the route's own or the fleet-wide overlay (see
-    /// [`ModelFact::own_ephemeral_vector`] for the distinction).
-    pub fn ephemeral_vector(&self) -> Option<&ClassVector> {
-        self.class_vector
-            .as_ref()
-            .filter(|v| v.workload_class == "ephemeral")
-    }
-
-    /// The ephemeral vector measured on this route alone. A vector carried with
-    /// `class_vector_is_overlay` set is the fleet-wide statistic laid over every
-    /// fact at read time (the routing store computes one whole-population
-    /// ephemeral mean and stamps it on each fact), so it is not the route's own.
-    pub fn own_ephemeral_vector(&self) -> Option<&ClassVector> {
-        self.ephemeral_vector()
-            .filter(|_| !self.class_vector_is_overlay)
-    }
-
-    /// The fleet-wide ephemeral vector this fact carries as a read-time overlay.
-    pub fn fleet_ephemeral_vector(&self) -> Option<&ClassVector> {
-        self.ephemeral_vector()
-            .filter(|_| self.class_vector_is_overlay)
-    }
-
-    /// True when all four catalog rates a basket can use are served. Basket
-    /// pricing no longer requires this: a dimension the workload never uses
-    /// needs no rate (see [`ModelFact::basket_price`]).
-    pub fn has_required_basket_rates(&self) -> bool {
-        self.cost_per_m_tok_out.is_some()
-            && self.input_rate.is_some()
-            && self.cache_read_rate.is_some()
-            && self.cache_write_rate.is_some()
     }
 
     /// True when the rate source [`ModelFact::basket_rate`] reads states BOTH
@@ -687,52 +617,6 @@ impl ModelFact {
         }
         rate
     }
-
-    /// Prices one message of `vector`'s workload on this route, dimension by
-    /// dimension: the sum of tokens x rate over the five token dimensions, divided
-    /// by the subscription multiplier, normalized against
-    /// BASKET_REFERENCE_COST_PER_MESSAGE. Known prices may exceed the reference.
-    ///
-    /// A dimension with no tokens needs no rate: it contributes zero whatever its
-    /// rate would be (Codex runs record no cache-write tokens, so a catalog row
-    /// without a cache-write rate still prices fully). A dimension with tokens
-    /// and no usable rate makes the route unpriceable; `cost` is then `None` and
-    /// `unpriced` names every such dimension. On a free route an absent cache or
-    /// reasoning rate is zero, not missing (see [`ModelFact::basket_rate`]). The
-    /// vector's sample floor is the caller's concern.
-    pub fn basket_price(&self, vector: &ClassVector) -> BasketPrice {
-        let multiplier = self
-            .subscription_multiplier
-            .filter(|m| m.is_finite() && *m > 0.0)
-            .unwrap_or(1.0);
-        let mut raw_cost = 0.0;
-        let mut unpriced = Vec::new();
-        for dimension in BasketDimension::ALL {
-            let tokens = dimension.tokens(vector);
-            if tokens <= 0.0 || tokens.is_nan() {
-                continue;
-            }
-            match self.basket_rate(dimension).filter(|rate| rate.is_finite()) {
-                Some(rate) => raw_cost += tokens * rate,
-                None => unpriced.push(dimension),
-            }
-        }
-        let cost = unpriced.is_empty().then(|| {
-            let basket_unscaled =
-                raw_cost / 1_000_000.0 / crate::routing_config::BASKET_REFERENCE_COST_PER_MESSAGE;
-            (basket_unscaled / multiplier).clamp(0.0, f64::INFINITY)
-        });
-        BasketPrice { cost, unpriced }
-    }
-
-    /// Basket price per message on this fact's attached ephemeral vector,
-    /// normalized against BASKET_REFERENCE_COST_PER_MESSAGE. Returns None when
-    /// the vector is absent or below the sample floor, or when a dimension the
-    /// vector uses has no rate (see [`ModelFact::basket_price`]).
-    pub fn basket_cost(&self) -> Option<f64> {
-        let vector = self.ephemeral_vector().filter(|v| v.is_usable())?;
-        self.basket_price(vector).cost
-    }
 }
 
 /// One token dimension of a basket price.
@@ -774,38 +658,6 @@ impl BasketDimension {
             Self::CacheWrite => "rate.cache_write",
         }
     }
-
-    /// The legacy catalog field a reader would look for when unpriced.
-    pub fn rate_name(self) -> &'static str {
-        match self {
-            BasketDimension::FreshInput => "input_rate",
-            BasketDimension::OutputExcludingReasoning => "cost_per_m_tok_out",
-            BasketDimension::Reasoning => "reasoning_rate or cost_per_m_tok_out",
-            BasketDimension::CachedRead => "cache_read_rate",
-            BasketDimension::CacheWrite => "cache_write_rate",
-        }
-    }
-
-    /// Mean tokens per message on this dimension. Output excludes reasoning and
-    /// is floored at zero, as the store computes it.
-    pub fn tokens(self, vector: &ClassVector) -> f64 {
-        match self {
-            BasketDimension::FreshInput => vector.fresh_input,
-            BasketDimension::OutputExcludingReasoning => vector.output_excluding_reasoning.max(0.0),
-            BasketDimension::Reasoning => vector.reasoning,
-            BasketDimension::CachedRead => vector.cached_read,
-            BasketDimension::CacheWrite => vector.cache_write,
-        }
-    }
-}
-
-/// Result of [`ModelFact::basket_price`].
-#[derive(Debug, Clone, PartialEq)]
-pub struct BasketPrice {
-    /// Normalized basket cost (0..1), or None when a used dimension has no rate.
-    pub cost: Option<f64>,
-    /// Dimensions with tokens > 0 and no usable rate, in dimension order.
-    pub unpriced: Vec<BasketDimension>,
 }
 
 /// Derive the canonical provider key from a routing key.

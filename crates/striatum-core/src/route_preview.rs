@@ -14,18 +14,17 @@ use std::rc::Rc;
 
 use crate::concurrency_availability::ConcurrencyAvailability;
 use crate::model_facts::{
-    fact_route_keys, fact_to_route, ClassVector, ModelFact, ModelRequirements, ModelRoute,
-    ScoreProvenance,
+    fact_route_keys, fact_to_route, ModelFact, ModelRequirements, ModelRoute, ScoreProvenance,
 };
 use crate::model_router::{
-    admit_without_demand, all_zero, classify_empty_admission, cost_basis, fleet_ephemeral_vector,
-    hold_back_paid, merged_runtime_state, normalized_metered_cost, overqualification, price_route,
-    pricing_unit, prompt_params, quality_gate, rank_shortlist, requirements_are_valid,
-    reserve_rejection, route_basket_vector, route_is_paid, route_is_uncached, selected_model,
-    subscription_route_covered, surplus_term, wall_rejection, HardAdmission, NoRouteError,
-    ObjectiveBreakdown, PricingMode, PricingUnit, QualityGate, RankCandidate, RecoveryCandidates,
-    RejectedRoute, RouteFailureReason, RouteRuntimeState, RouteTaskProfiles, SelectModelRouteInput,
-    SelectedModelRoute, SelectedRouteScore,
+    admit_without_demand, all_zero, classify_empty_admission, cost_basis, hold_back_paid,
+    merged_runtime_state, normalized_metered_cost, overqualification, price_route, prompt_params,
+    quality_gate, rank_shortlist, requirements_are_valid, reserve_rejection, route_is_paid,
+    route_is_uncached, selected_model, shortlist_has_task_profiles, subscription_route_covered,
+    surplus_term, wall_rejection, HardAdmission, NoRouteError, ObjectiveBreakdown, PricingMode,
+    QualityGate, RankCandidate, RecoveryCandidates, RejectedRoute, RouteFailureReason,
+    RouteRuntimeState, RouteTaskProfiles, SelectModelRouteInput, SelectedModelRoute,
+    SelectedRouteScore,
 };
 use crate::provider_model_spec::ExclusionPolicy;
 use crate::route_scoring::{DemandBars, Fit};
@@ -33,7 +32,6 @@ use crate::routing_config::{
     QualityScale, QualityScaleRecord, RoutingConfig, TopRoutableScores, MIN_BEST_EFFORT_ADEQUACY,
 };
 use crate::task_profile::TaskProfile;
-use crate::usage_facts::{CLASS_PRODUCER, COUNTERS_PRODUCER};
 
 /// How many routes after the pick a preview names.
 const FOLLOWING: usize = 4;
@@ -45,7 +43,6 @@ struct PreviewRoute {
     paid: bool,
     uncached: bool,
     metered_cost: f64,
-    has_vector: bool,
     /// Every account that could serve the route is at its concurrency cap.
     full: bool,
     /// Index into the preview's distinct grades.
@@ -67,7 +64,6 @@ pub struct ProfileSet(usize);
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum PriceBasis {
     Profile(ProfileSet),
-    Basket,
     OutputOnly,
 }
 
@@ -92,7 +88,6 @@ pub struct RoutePreview<'a> {
     rejected: Vec<RejectedRoute>,
     top_routable: TopRoutableScores,
     quality_scale: QualityScale,
-    fleet_vector: Option<ClassVector>,
     /// One fact for each distinct grade: routes with equal scores fit every
     /// demand equally, and catalogs repeat a model under many providers.
     grades: Vec<ModelFact>,
@@ -213,7 +208,6 @@ impl<'a> RoutePreview<'a> {
             availability_rejections,
             allow_unscored_decisions,
         );
-        let fleet_vector = fleet_ephemeral_vector(&input.facts).cloned();
         let mut grades = Vec::new();
         let mut kept = Vec::new();
         for (route, runtime) in admitted {
@@ -228,7 +222,6 @@ impl<'a> RoutePreview<'a> {
                 paid: route_is_paid(&route, covered, input.runtime_snapshot.as_ref()),
                 uncached: route_is_uncached(&input, &route),
                 metered_cost: normalized_metered_cost(&route.fact),
-                has_vector: route_basket_vector(&route.fact, fleet_vector.as_ref()).is_some(),
                 full: concurrency.accounts(&route.route_key).is_some(),
                 grade: grade_index(&mut grades, &route.fact),
                 route,
@@ -245,7 +238,6 @@ impl<'a> RoutePreview<'a> {
             rejected,
             top_routable,
             quality_scale,
-            fleet_vector,
             grades,
             profiles: Default::default(),
             prices: Default::default(),
@@ -310,14 +302,8 @@ impl<'a> RoutePreview<'a> {
                     .is_some_and(|c| c.vision == Some(true) || c.min_context.is_some()))
     }
 
-    fn unit(&self, shortlist: &[usize], profiles: &Profiles) -> PricingUnit {
-        pricing_unit(
-            shortlist,
-            COUNTERS_PRODUCER,
-            CLASS_PRODUCER,
-            |idx| profiles.routes[idx].is_some(),
-            |idx| self.admitted[idx].has_vector,
-        )
+    fn use_task_profiles(&self, shortlist: &[usize], profiles: &Profiles) -> bool {
+        shortlist_has_task_profiles(shortlist, |idx| profiles.routes[idx].is_some())
     }
 
     fn empty<T>(&self) -> Rc<Vec<OnceCell<T>>> {
@@ -338,13 +324,11 @@ impl<'a> RoutePreview<'a> {
             route.covered,
             cost_basis(
                 &route.route,
-                basis != PriceBasis::OutputOnly,
                 matches!(basis, PriceBasis::Profile(_)).then(|| {
                     profiles.routes[idx]
                         .as_ref()
                         .expect("profile pricing requires one for every shortlisted route")
                 }),
-                self.fleet_vector.as_ref(),
                 &profiles.providers_without_cache_write_reports,
             ),
             self.input.target_is_head,
@@ -388,8 +372,8 @@ impl<'a> RoutePreview<'a> {
             (route.covered && !full, route.paid)
         });
         let profiles = self.profiles.borrow()[set.0].clone();
-        let unit = self.unit(&gate.shortlist, &profiles);
-        let basis = price_basis(&unit, set);
+        let use_profiles = self.use_task_profiles(&gate.shortlist, &profiles);
+        let basis = price_basis(use_profiles, set);
         let prices = self
             .prices
             .borrow_mut()
@@ -464,7 +448,7 @@ impl<'a> RoutePreview<'a> {
                     metrics: Default::default(),
                     objective,
                     also_adequate: Vec::new(),
-                    pricing_mode: if unit.use_basket {
+                    pricing_mode: if use_profiles {
                         PricingMode::Basket
                     } else {
                         PricingMode::OutputOnly
@@ -476,7 +460,7 @@ impl<'a> RoutePreview<'a> {
                 rejected: Vec::new(),
                 explanation: Vec::new(),
                 below_floor: None,
-                priced_with_basket: unit.use_basket,
+                priced_with_basket: use_profiles,
                 slot_saturation: None,
             },
             following: ranking.order[1..]
@@ -711,7 +695,7 @@ impl<'a> RoutePreview<'a> {
         } else {
             gate.shortlist
         };
-        let unit = self.unit(&shortlist, &profiles);
+        let use_profiles = self.use_task_profiles(&shortlist, &profiles);
         let usable: HashMap<&str, usize> = self
             .admitted
             .iter()
@@ -727,11 +711,7 @@ impl<'a> RoutePreview<'a> {
                     .get(route.route_key.as_str())
                     .and_then(|&idx| profiles.routes[idx].as_ref())
                     .or_else(|| others.get(&route.route_key));
-                if unit.use_profiles && profile.is_none()
-                    || !unit.use_profiles
-                        && unit.use_basket
-                        && route_basket_vector(&route.fact, self.fleet_vector.as_ref()).is_none()
-                {
+                if use_profiles && profile.is_none() {
                     return None;
                 }
                 let runtime = merged_runtime_state(&route, self.input.runtime_snapshot.as_ref());
@@ -743,9 +723,7 @@ impl<'a> RoutePreview<'a> {
                     covered,
                     cost_basis(
                         &route,
-                        unit.use_basket,
-                        profile.filter(|_| unit.use_profiles),
-                        self.fleet_vector.as_ref(),
+                        profile.filter(|_| use_profiles),
                         &profiles.providers_without_cache_write_reports,
                     ),
                     self.input.target_is_head,
@@ -828,11 +806,9 @@ impl EarliestRecoveries {
     }
 }
 
-fn price_basis(unit: &PricingUnit, set: ProfileSet) -> PriceBasis {
-    if unit.use_profiles {
+fn price_basis(use_profiles: bool, set: ProfileSet) -> PriceBasis {
+    if use_profiles {
         PriceBasis::Profile(set)
-    } else if unit.use_basket {
-        PriceBasis::Basket
     } else {
         PriceBasis::OutputOnly
     }

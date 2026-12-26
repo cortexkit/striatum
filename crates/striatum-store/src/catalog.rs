@@ -399,8 +399,6 @@ pub(super) fn row_to_fact(row: &Row<'_>) -> rusqlite::Result<ModelFact> {
         subscription_multiplier: None,
         score_provenance: source.provenance(),
         eq_source: None,
-        class_vector: None,
-        class_vector_is_overlay: false,
         upstream_status: row.get::<_, Option<String>>("upstream_status")?,
         model_type: row.get("model_type")?,
         model_kind: row.get("model_kind")?,

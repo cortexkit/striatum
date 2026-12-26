@@ -1,0 +1,1 @@
+DROP INDEX IF EXISTS model_route_usage_workload_class_observed_idx;

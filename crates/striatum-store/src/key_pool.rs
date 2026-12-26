@@ -429,17 +429,6 @@ impl SqliteRouteStateStore {
         self.read_first_key_states(provider, now_ms, after_read)
     }
 
-    /// Always synchronize recheck clocks in a write transaction before reading
-    /// the held keys. Tests compare rows and routing answers against
-    /// [`Self::held_pool_keys`], which checks whether synchronization is needed.
-    #[cfg(feature = "test-support")]
-    pub fn synchronized_pool_walls_for_test(
-        &self,
-        now_ms: i64,
-    ) -> RouteStateResult<BTreeSet<(String, String)>> {
-        self.account_transaction(|tx| tx.held_pool_keys_on(now_ms).map_err(err))
-    }
-
     /// The pool keys that a wall or a cooldown holds back at `now_ms`, each as
     /// its provider and credential, from `published`, the account state's block
     /// tables. A command synchronizes the clocks first only when the state shows

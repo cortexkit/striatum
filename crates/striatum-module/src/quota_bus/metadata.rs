@@ -48,7 +48,7 @@ pub(crate) async fn with_metadata<T>(
                     // error so the caller retries attachment on the connection
                     // backoff; timeouts and permission refusals only retry info.
                     if super::no_durable(&error) {
-                        return Err(error);
+                        return error;
                     }
                     tracing::warn!(
                         error,
@@ -62,12 +62,10 @@ pub(crate) async fn with_metadata<T>(
             };
             tokio::time::sleep(delay).await;
         }
-        #[allow(unreachable_code)]
-        Ok::<(), String>(())
     };
     tokio::select! {
         biased;
-        result = monitor => { result?; Err("metadata monitor stopped".into()) }
+        error = monitor => Err(error),
         result = work => result,
     }
 }

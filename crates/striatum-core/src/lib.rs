@@ -54,30 +54,24 @@ pub use failure_backoff::{
     DEFAULT_CONSECUTIVE_TERMINAL_FAILURE_THRESHOLD, FAILURE_BACKOFF_INITIAL_MS,
     FAILURE_BACKOFF_MAX_MS,
 };
-pub use launch_policy::{
-    resolve_launch_requirements, resolve_routing_policy, LaunchRequirementsError,
-    ModelRoutingPolicyInput, RequestedCapabilities, RequestedModelRequirements,
-    ResolvedLaunchRequirements, ResolvedRoutingPolicy,
-};
+pub use launch_policy::{resolve_routing_policy, ModelRoutingPolicyInput, ResolvedRoutingPolicy};
 pub use model_facts::{
     derive_provider_key, fact_route_key, fact_route_keys, fact_to_route, is_valid_grand_family_id,
-    make_capacity_key, make_route_key, normalize_grand_family_id, BasketDimension, BasketPrice,
-    ClassVector, Confidence, FamilySource, GrandFamily, ModelFact, ModelMetric,
-    ModelPromptDefaults, ModelRequirements, ModelRoute, ModelScores, ReasoningEffort, RoutePricing,
-    ScoreProvenance, CLASS_VECTOR_SAMPLE_FLOOR, CLASS_VECTOR_TRAILING_WINDOW_DAYS,
-    CLASS_VECTOR_TRAILING_WINDOW_MS, ENUMERATED_WORKLOAD_CLASSES, GRAND_FAMILY_NORMALIZATIONS,
-    MODEL_METRICS,
+    make_capacity_key, make_route_key, normalize_grand_family_id, BasketDimension, Confidence,
+    FamilySource, GrandFamily, ModelFact, ModelMetric, ModelPromptDefaults, ModelRequirements,
+    ModelRoute, ModelScores, ReasoningEffort, RoutePricing, ScoreProvenance,
+    GRAND_FAMILY_NORMALIZATIONS, MODEL_METRICS,
 };
 pub use model_facts_seed::model_facts_seed;
 pub use model_router::{
     admit_routes, select_model_route, select_model_route_with_config,
     select_model_route_with_slots, selection_cost, AdmissionResult, AdmittedRoute,
-    BasketRoutePricing, BasketVectorSource, BelowFloorWarning, CredentialRefusalMark,
-    ModelRouteStateSnapshot, NoRouteError, ObjectiveBreakdown, PricingMode, PromptParams,
-    RejectedCandidate, RejectedRoute, RequiredCapabilities, RouteFailureReason, RouteRuntimeState,
-    SelectModelRouteInput, SelectedModel, SelectedModelRoute, SelectedRouteScore,
-    REASON_CREDENTIAL_BILLING_EXHAUSTED, REASON_CREDENTIAL_UNENTITLED, REASON_DEPRECATED_UPSTREAM,
-    REASON_EXCLUDED, REASON_EXCLUDED_BY_OPERATOR, REASON_NOT_AVAILABLE,
+    BelowFloorWarning, CredentialRefusalMark, ModelRouteStateSnapshot, NoRouteError,
+    ObjectiveBreakdown, PricingMode, PromptParams, RejectedCandidate, RejectedRoute,
+    RequiredCapabilities, RouteFailureReason, RouteRuntimeState, SelectModelRouteInput,
+    SelectedModel, SelectedModelRoute, SelectedRouteScore, REASON_CREDENTIAL_BILLING_EXHAUSTED,
+    REASON_CREDENTIAL_UNENTITLED, REASON_DEPRECATED_UPSTREAM, REASON_EXCLUDED,
+    REASON_EXCLUDED_BY_OPERATOR, REASON_NOT_AVAILABLE,
 };
 pub use panel::{
     select_panel, select_panel_with_config, select_panel_with_policy,
@@ -129,8 +123,4 @@ pub use slot_saturation::{
     REASON_PROVIDER_SATURATED,
 };
 pub mod concurrency_availability;
-pub use usage_facts::{
-    build_model_speed_observation, map_agent_to_workload_class, parse_workload_class,
-    use_basket_permitted, BrocaUsageFacts, NativeUsageFacts, VariantFact, ACCOUNT_PRODUCER,
-    CLASS_PRODUCER, COUNTERS_PRODUCER, VALID_WORKLOAD_CLASSES,
-};
+pub use usage_facts::{NativeUsageFacts, VariantFact};

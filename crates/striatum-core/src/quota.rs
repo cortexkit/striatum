@@ -1208,7 +1208,6 @@ mod tests {
     }
     use crate::model_facts::{Confidence, ModelRequirements, ModelScores, ScoreProvenance};
     use crate::model_router::{RouteRuntimeState, SelectModelRouteInput};
-    use crate::usage_facts::ACCOUNT_PRODUCER;
 
     const NOW_MS: f64 = 1_893_456_000_000.0; // 2030-01-01T00:00:00Z
 
@@ -1245,8 +1244,6 @@ mod tests {
             subscription_multiplier: None,
             score_provenance: ScoreProvenance::Curated,
             eq_source: None,
-            class_vector: None,
-            class_vector_is_overlay: false,
             upstream_status: None,
             model_type: None,
             model_kind: None,
@@ -1449,8 +1446,6 @@ mod tests {
 
     #[test]
     fn account_producer_deferral_preserves_operator_multiplier_and_one_fallback_selection() {
-        assert!(!ACCOUNT_PRODUCER);
-
         let mut operator_route = fact("openai", "operator-priced", 50.0);
         operator_route.cost_per_m_tok_out = Some(20.0);
         operator_route.subscription_multiplier = Some(40.0);

@@ -374,14 +374,12 @@ impl History {
             cache_write_tokens: count(&mut self.random).filter(|_| *provider == "reporting"),
             output_tokens: self.random.below(5_000) as f64,
             reasoning_tokens: count(&mut self.random),
-            duration_ms: 1_000.0,
-            workload_class: None,
             account_key: None,
             observed_at: at as f64,
         };
         self.rig
             .store
-            .record_usage_delivery_for_decision(&observation, decision)
+            .seed_report_usage(&observation, decision)
             .unwrap();
         self.tasks[task].last_used = self.tasks[task].last_used.max(at);
     }
@@ -546,21 +544,22 @@ fn the_daily_full_read_corrects_what_hourly_passes_cannot_see() {
         let (rig, _) = closed_history(label, &["one-more"]);
         if label == OLD_REPORT {
             rig.store
-                .record_usage_delivery(&UsageObservation {
-                    id: "old-report".into(),
-                    route_key: "openai/gpt-6-sol".into(),
-                    capacity_key: "openai/gpt-6-sol".into(),
-                    provider_id: "openai".into(),
-                    input_tokens: None,
-                    cached_read_tokens: None,
-                    cache_write_tokens: Some(5.0),
-                    output_tokens: 1.0,
-                    reasoning_tokens: None,
-                    duration_ms: 1_000.0,
-                    workload_class: None,
-                    account_key: None,
-                    observed_at: (NOW - PROFILE_WINDOW_MS + HOUR_MS / 2) as f64,
-                })
+                .seed_report_usage(
+                    &UsageObservation {
+                        id: "old-report".into(),
+                        route_key: "openai/gpt-6-sol".into(),
+                        capacity_key: "openai/gpt-6-sol".into(),
+                        provider_id: "openai".into(),
+                        input_tokens: None,
+                        cached_read_tokens: None,
+                        cache_write_tokens: Some(5.0),
+                        output_tokens: 1.0,
+                        reasoning_tokens: None,
+                        account_key: None,
+                        observed_at: (NOW - PROFILE_WINDOW_MS + HOUR_MS / 2) as f64,
+                    },
+                    "",
+                )
                 .unwrap();
         }
         let mut kept = None;
@@ -716,12 +715,12 @@ pub(super) fn measure_passes(rig: &Rig) {
          SELECT 'new-'||x,'new-'||x,target_agent,consumer,selected_workload,requirements_json,selected_route_key,selected_model_id,selected_variant,'{{}}','[]',1,created_at
            FROM n JOIN model_route_decisions d ON d.id='d-'||x;
          WITH RECURSIVE n(x) AS (VALUES(0) UNION ALL SELECT x+1 FROM n WHERE x<6899)
-         INSERT INTO model_route_usage(id,task_id,task_workload,workload_class,route_key,capacity_key,provider_id,input_tokens,cached_read_tokens,cache_write_tokens,output_tokens,reasoning_tokens,observed_at)
-         SELECT 'new-'||x,'new-'||(x%100),task_workload,workload_class,route_key,capacity_key,provider_id,input_tokens,cached_read_tokens,cache_write_tokens,output_tokens,reasoning_tokens,{closed}-x
+          INSERT INTO model_route_usage(id,task_id,task_workload,route_key,capacity_key,provider_id,input_tokens,cached_read_tokens,cache_write_tokens,output_tokens,reasoning_tokens,observed_at)
+          SELECT 'new-'||x,'new-'||(x%100),task_workload,route_key,capacity_key,provider_id,input_tokens,cached_read_tokens,cache_write_tokens,output_tokens,reasoning_tokens,{closed}-x
            FROM n JOIN model_route_usage u ON u.id='u-'||(x%100);
          WITH RECURSIVE n(x) AS (VALUES(0) UNION ALL SELECT x+1 FROM n WHERE x<23999)
-         INSERT INTO model_route_usage(id,task_id,task_workload,workload_class,route_key,capacity_key,provider_id,input_tokens,cached_read_tokens,cache_write_tokens,output_tokens,reasoning_tokens,observed_at)
-         SELECT 'open-'||x,task_id,task_workload,workload_class,route_key,capacity_key,provider_id,input_tokens,cached_read_tokens,cache_write_tokens,output_tokens,reasoning_tokens,{now}-x*3000
+          INSERT INTO model_route_usage(id,task_id,task_workload,route_key,capacity_key,provider_id,input_tokens,cached_read_tokens,cache_write_tokens,output_tokens,reasoning_tokens,observed_at)
+          SELECT 'open-'||x,task_id,task_workload,route_key,capacity_key,provider_id,input_tokens,cached_read_tokens,cache_write_tokens,output_tokens,reasoning_tokens,{now}-x*3000
            FROM n JOIN model_route_usage u ON u.id='u-'||(1000+x%350);",
         closed = now - TASK_CLOSE_MS,
     ))

@@ -50,8 +50,6 @@ fn fact(model: &str, elo: f64, family: Option<&str>) -> ModelFact {
         subscription_multiplier: None,
         score_provenance: ScoreProvenance::Curated,
         eq_source: None,
-        class_vector: None,
-        class_vector_is_overlay: false,
         upstream_status: None,
         model_type: None,
         model_kind: None,

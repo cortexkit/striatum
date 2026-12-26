@@ -17,9 +17,10 @@ use striatum_core::model_facts_seed::model_facts_seed;
 use striatum_core::model_router::{
     admit_routes, admit_routes_with_score_policy, evaluate_model_route_with_concurrency,
     price_selection_shortlist, select_model_route, select_model_route_with_config,
-    BasketVectorSource, ModelRouteStateSnapshot, PricingMode, RequiredCapabilities,
-    RouteFailureReason, RouteRuntimeState, SelectModelRouteInput,
+    select_model_route_with_profiles, ModelRouteStateSnapshot, PricingMode, RequiredCapabilities,
+    RouteFailureReason, RouteRuntimeState, RouteTaskProfiles, SelectModelRouteInput,
 };
+use striatum_core::task_profile::{ProfileLevel, TaskProfile, TokenVector};
 use striatum_core::{
     select_panel, AvailabilitySubstrate, ExclusionPolicy, ModelMetric, OverqualificationConfig,
     PanelCauseReason, PanelClass, PanelDiversity, PanelRosterEntry, PanelSelection,
@@ -62,12 +63,10 @@ struct FactBuilder {
     supports_vision: Option<bool>,
     prompt_defaults: Option<ModelPromptDefaults>,
     confidence: Option<Confidence>,
-    class_vector: Option<striatum_core::ClassVector>,
 }
 
 /// `fact({ providerID, modelID, scores, ...partial })`: confidence defaults to curated.
 fn fact(b: FactBuilder) -> ModelFact {
-    let has_vector = b.class_vector.is_some();
     ModelFact {
         billing_plane: None,
         auth_methods: None,
@@ -96,8 +95,6 @@ fn fact(b: FactBuilder) -> ModelFact {
         subscription_multiplier: None,
         score_provenance: ScoreProvenance::Curated,
         eq_source: None,
-        class_vector: b.class_vector,
-        class_vector_is_overlay: has_vector,
         upstream_status: None,
         model_type: None,
         model_kind: None,
@@ -2528,149 +2525,7 @@ fn counters_producer_false_complete_rate_card_selection_bit_identical() {
     );
 }
 
-#[test]
-fn selection_cost_prices_with_basket_on_a_usable_class_vector_and_rates_for_every_used_dimension() {
-    use striatum_core::{selection_cost, ClassVector};
-
-    let mut fact_item = fact(FactBuilder {
-        provider_id: "p".into(),
-        model_id: "m".into(),
-        scores: scores(80.0, 1800.0, 100.0),
-        cost_per_m_tok_out: Some(10.0),
-        ..Default::default()
-    });
-    fact_item.input_rate = Some(2.0);
-    fact_item.cache_read_rate = Some(0.5);
-    fact_item.cache_write_rate = Some(1.5);
-    fact_item.reasoning_rate = Some(10.0);
-
-    // No vector: falls back to normalized_metered_cost (10.0 / 30.0)
-    assert_eq!(selection_cost(&fact_item, false, true), 10.0 / 30.0);
-
-    // Unusable vector (sample_count 49 < 50): falls back to normalized_metered_cost
-    fact_item.class_vector = Some(ClassVector {
-        workload_class: "ephemeral".into(),
-        fresh_input: 1000.0,
-        output_excluding_reasoning: 500.0,
-        reasoning: 100.0,
-        cached_read: 2000.0,
-        cache_write: 50.0,
-        sample_count: 49,
-        trailing_window_days: 7.0,
-        statistic: "arithmetic_mean".into(),
-        is_overlay: true,
-    });
-    assert_eq!(selection_cost(&fact_item, false, true), 10.0 / 30.0);
-
-    // Usable vector (sample_count 50 >= 50): prices with basket
-    fact_item.class_vector = Some(ClassVector {
-        workload_class: "ephemeral".into(),
-        fresh_input: 1000.0,
-        output_excluding_reasoning: 500.0,
-        reasoning: 100.0,
-        cached_read: 2000.0,
-        cache_write: 50.0,
-        sample_count: 50,
-        trailing_window_days: 7.0,
-        statistic: "arithmetic_mean".into(),
-        is_overlay: true,
-    });
-    let basket_cost = fact_item.basket_cost().unwrap();
-    assert_ne!(basket_cost, 10.0 / 30.0);
-    assert_eq!(selection_cost(&fact_item, false, true), basket_cost);
-
-    // Missing reasoning rate: prices reasoning counter at cost_per_m_tok_out
-    fact_item.reasoning_rate = None;
-    assert_eq!(selection_cost(&fact_item, false, true), basket_cost);
-
-    // Missing input rate while the vector carries fresh input: the route cannot
-    // be priced on the basket and takes the unpriced-route cost (max), not the
-    // output-only ladder. Pricing it output-only would put it in a different
-    // unit from every other route in the same basket-priced selection.
-    fact_item.input_rate = None;
-    assert_eq!(selection_cost(&fact_item, false, true), 1.0);
-    assert!(fact_item.basket_cost().is_none());
-
-    // A missing rate on a dimension the workload never uses changes nothing.
-    fact_item.input_rate = Some(2.0);
-    fact_item.cache_write_rate = None;
-    let mut no_writes = fact_item.class_vector.clone().unwrap();
-    no_writes.cache_write = 0.0;
-    fact_item.class_vector = Some(no_writes);
-    let expected = (1000.0 * 2.0 + 500.0 * 10.0 + 100.0 * 10.0 + 2000.0 * 0.5) / 1e6 / 0.05;
-    assert!((selection_cost(&fact_item, false, true) - expected).abs() < 1e-12);
-}
-
-#[test]
-fn select_model_route_consults_ephemeral_vector_and_names_ephemeral() {
-    use striatum_core::ClassVector;
-
-    let mut f = fact(FactBuilder {
-        provider_id: "p".into(),
-        model_id: "m".into(),
-        scores: scores(80.0, 1800.0, 100.0),
-        cost_per_m_tok_out: Some(10.0),
-        ..Default::default()
-    });
-    f.input_rate = Some(2.0);
-    f.cache_read_rate = Some(0.5);
-    f.cache_write_rate = Some(1.5);
-    f.class_vector = Some(ClassVector {
-        workload_class: "ephemeral".into(),
-        fresh_input: 1000.0,
-        output_excluding_reasoning: 500.0,
-        reasoning: 100.0,
-        cached_read: 2000.0,
-        cache_write: 50.0,
-        sample_count: 50,
-        trailing_window_days: 7.0,
-        statistic: "arithmetic_mean".into(),
-        is_overlay: true,
-    });
-    f.class_vector_is_overlay = true;
-
-    assert_eq!(f.ephemeral_vector().unwrap().workload_class, "ephemeral");
-
-    let res = select_model_route(input(vec![f], req(50.0, 0.0), Extra::default())).unwrap();
-    assert!(
-        res.explanation.iter().any(|e| e.contains("basket pricing")),
-        "explanation was {:?}",
-        res.explanation
-    );
-}
-
-// ── Basket cost, whole-selection engagement, degrade, and cache separation fixtures ──
-
-use striatum_core::selection_cost;
-
-fn make_ephemeral_vector(
-    fresh_input: f64,
-    output_excluding_reasoning: f64,
-    reasoning: f64,
-    cached_read: f64,
-    cache_write: f64,
-    sample_count: u64,
-) -> striatum_core::ClassVector {
-    striatum_core::ClassVector {
-        workload_class: "ephemeral".into(),
-        fresh_input,
-        output_excluding_reasoning,
-        reasoning,
-        cached_read,
-        cache_write,
-        sample_count,
-        trailing_window_days: 7.0,
-        statistic: "arithmetic_mean".into(),
-        is_overlay: true,
-    }
-}
-
-fn make_complete_basket_fact(
-    provider: &str,
-    model: &str,
-    speed: f64,
-    vector: Option<striatum_core::ClassVector>,
-) -> ModelFact {
+fn make_complete_priced_fact(provider: &str, model: &str, speed: f64) -> ModelFact {
     let mut f = fact(FactBuilder {
         provider_id: provider.into(),
         model_id: model.into(),
@@ -2682,886 +2537,73 @@ fn make_complete_basket_fact(
     f.cache_read_rate = Some(0.5);
     f.cache_write_rate = Some(1.5);
     f.reasoning_rate = Some(8.0);
-    f.class_vector = vector;
-    f.class_vector_is_overlay = f.class_vector.is_some();
     f
 }
 
-#[test]
-fn numeric_fixture_complete_card_prices_to_stated_value() {
-    let vec = make_ephemeral_vector(1000.0, 500.0, 100.0, 2000.0, 50.0, 50);
-    let fact_mult_1 = make_complete_basket_fact("p", "m", 100.0, Some(vec.clone()));
-
-    // Numerator: 1000*2.0 + 500*10.0 + 100*8.0 + 2000*0.5 + 50*1.5 = 2000 + 5000 + 800 + 1000 + 75 = 8875.0
-    // Raw cost: 8875.0 / 1e6 = 0.008875
-    // Multiplier 1 cost: (0.008875 / 0.05) / 1.0 = 0.1775
-    let stated_value = 0.1775;
-    let cost_1 = fact_mult_1.basket_cost().unwrap();
-    assert!((cost_1 - stated_value).abs() < 1e-9);
-    assert!((selection_cost(&fact_mult_1, false, true) - stated_value).abs() < 1e-9);
-
-    // Multiplier 40 prices at exactly 1/40th of multiplier 1:
-    let mut fact_mult_40 = fact_mult_1.clone();
-    fact_mult_40.subscription_multiplier = Some(40.0);
-    let cost_40 = fact_mult_40.basket_cost().unwrap();
-    assert_eq!(cost_40, cost_1 / 40.0);
-    assert!((cost_40 - stated_value / 40.0).abs() < 1e-9);
-
-    // Explicit zero rate is honoured as zero:
-    let mut fact_zero_cache = fact_mult_1.clone();
-    fact_zero_cache.cache_read_rate = Some(0.0);
-    // Numerator without cached_read (2000 * 0.5 = 1000): 8875 - 1000 = 7875.0
-    // (7875.0 / 1e6 / 0.05) = 0.1575
-    assert!((fact_zero_cache.basket_cost().unwrap() - 0.1575).abs() < 1e-9);
-
-    // Card serving output, input and both cache rates with reasoning_rate Unpriced or omitted
-    // still takes the basket path and prices reasoning at cost_per_m_tok_out:
-    let mut fact_omitted_reasoning = fact_mult_1.clone();
-    fact_omitted_reasoning.reasoning_rate = None;
-    // Reasoning counter prices at cost_per_m_tok_out (10.0 instead of 8.0):
-    // 8875 - 800 + (100 * 10.0) = 9075.0
-    // (9075.0 / 1e6 / 0.05) = 0.1815
-    assert!((fact_omitted_reasoning.basket_cost().unwrap() - 0.1815).abs() < 1e-9);
-    assert!((selection_cost(&fact_omitted_reasoning, false, true) - 0.1815).abs() < 1e-9);
-}
-
-#[test]
-fn whole_selection_engagement_all_candidates_complete_prices_in_basket() {
-    let vec = make_ephemeral_vector(1000.0, 500.0, 100.0, 2000.0, 50.0, 50);
-    let fact_a = make_complete_basket_fact("p", "model_a", 100.0, Some(vec.clone()));
-    let fact_b = make_complete_basket_fact("p", "model_b", 120.0, Some(vec));
-
-    let res = select_without_overqualification(input(
-        vec![fact_a.clone(), fact_b.clone()],
-        req(50.0, 0.0),
-        Extra::default(),
-    ))
-    .unwrap();
-
-    // Both candidates had complete cards and usable ephemeral vector: basket engages for selection.
-    assert_eq!(res.score.selection_cost, fact_a.basket_cost().unwrap());
-    let exp = res.explanation.join("\n");
-    assert!(exp.contains("basket pricing (list dollars)"), "{exp}");
-}
-
-/// Prices `facts` the way selection does (producers on, term off) and returns
-/// the shortlist verdict.
-fn price_basket_selection(facts: Vec<ModelFact>) -> striatum_core::model_router::PricedShortlist {
-    price_selection_shortlist(
-        input(facts, req(50.0, 0.0), Extra::default()),
-        &RoutingConfig {
-            overqualification: OverqualificationConfig {
-                base: 0.0,
-                ..DEFAULT_OVERQUALIFICATION
-            },
-            ..DEFAULT_ROUTING_CONFIG
-        },
-        true,
-        true,
-    )
-    .unwrap()
-}
-
-fn priced_entry<'p>(
-    priced: &'p striatum_core::model_router::PricedShortlist,
-    route_key: &str,
-) -> &'p striatum_core::model_router::PricedShortlistEntry {
-    priced
-        .routes
+fn select_with_token_profile(
+    input: SelectModelRouteInput<'_>,
+    tokens: TokenVector,
+    config: &RoutingConfig,
+) -> striatum_core::SelectedModelRoute {
+    let profiles: RouteTaskProfiles = input
+        .facts
         .iter()
-        .find(|route| route.route_key == route_key)
-        .unwrap_or_else(|| panic!("{route_key} not shortlisted: {priced:?}"))
-}
-
-// A shortlisted route missing a rate for a dimension the workload uses used to
-// switch the WHOLE selection to output-only pricing, so one catalog gap on a
-// low-ranked route changed every other route's cost and the winner with it.
-// Pricing is per route now: that route alone is unpriceable and ranks at the
-// maximum; the complete route keeps its basket price and the selection stays
-// on the basket.
-#[test]
-fn one_candidate_missing_a_used_rate_prices_at_max_and_the_selection_stays_on_the_basket() {
-    let vec = make_ephemeral_vector(1000.0, 500.0, 100.0, 2000.0, 50.0, 50);
-    let fact_complete = make_complete_basket_fact("p", "model_complete", 100.0, Some(vec.clone()));
-    let complete_basket = fact_complete.basket_cost().unwrap();
-
-    let mut missing_cache = fact_complete.clone();
-    missing_cache.model_id = "missing_cache".into();
-    missing_cache.cache_read_rate = None;
-    missing_cache.cache_write_rate = None;
-
-    let mut no_input = fact_complete.clone();
-    no_input.model_id = "no_input".into();
-    no_input.input_rate = None;
-
-    let mut tier_only = fact(FactBuilder {
-        provider_id: "p".into(),
-        model_id: "tier_only".into(),
-        scores: scores(80.0, 1800.0, 100.0),
-        cost_tier: Some(3.0),
-        ..Default::default()
-    });
-    tier_only.class_vector = Some(vec.clone());
-    tier_only.class_vector_is_overlay = true;
-
-    let mut no_output = fact_complete.clone();
-    no_output.model_id = "no_output".into();
-    no_output.cost_per_m_tok_out = None;
-
-    for (incomplete, unpriced) in [
-        (missing_cache, vec!["cached_read"]),
-        (no_input, vec!["fresh_input"]),
-        (
-            tier_only,
-            vec![
-                "fresh_input",
-                "output",
-                "reasoning",
-                "cached_read",
-                "cache_write",
-            ],
-        ),
-        (no_output, vec!["output"]),
-    ] {
-        let incomplete_key = format!("p/{}", incomplete.model_id);
-        let facts = vec![fact_complete.clone(), incomplete];
-        let priced = price_basket_selection(facts.clone());
-        assert!(priced.use_basket, "{incomplete_key}: {priced:?}");
-        assert_eq!(priced.degraded_by, None);
-        assert_eq!(priced.pricing_fallback, None);
-        let complete = priced_entry(&priced, "p/model_complete");
-        assert_eq!(complete.cost, complete_basket, "{incomplete_key}");
-        let gap = priced_entry(&priced, &incomplete_key);
-        assert_eq!(gap.cost, 1.0, "{incomplete_key} prices at the maximum");
-        assert_eq!(
-            gap.basket_pricing.as_ref().unwrap().unpriced_dimensions,
-            unpriced,
-            "{incomplete_key}"
-        );
-
-        let res = select_without_overqualification(input(facts, req(50.0, 0.0), Extra::default()))
-            .unwrap();
-        assert_eq!(res.route_key, "p/model_complete");
-        assert_eq!(res.score.selection_cost, complete_basket);
-        assert_eq!(res.score.pricing_mode, PricingMode::Basket);
-        assert!(res.priced_with_basket);
-        let exp = res.explanation.join("\n");
-        assert!(exp.contains("basket pricing (list dollars)"), "{exp}");
-        assert!(
-            exp.contains("pricing: basket for the whole shortlist"),
-            "{exp}"
-        );
-    }
-}
-
-// A decoder-refused rate decodes to None on the fact. It is never read as a
-// zero rate: the refusing route is unpriceable (max), and it cannot switch the
-// complete route off the basket.
-#[test]
-fn refused_rate_prices_its_route_at_max_without_switching_the_selection() {
-    let vec = make_ephemeral_vector(1000.0, 500.0, 100.0, 2000.0, 50.0, 50);
-    let fact_complete = make_complete_basket_fact("p", "model_complete", 100.0, Some(vec.clone()));
-
-    let mut fact_refused = fact_complete.clone();
-    fact_refused.model_id = "model_refused".into();
-    fact_refused.cache_read_rate = None;
-
-    let priced = price_basket_selection(vec![fact_complete.clone(), fact_refused]);
-    assert!(priced.use_basket);
-    assert_eq!(
-        priced_entry(&priced, "p/model_complete").cost,
-        fact_complete.basket_cost().unwrap()
-    );
-    let refused = priced_entry(&priced, "p/model_refused");
-    assert_eq!(refused.cost, 1.0);
-    assert_eq!(
-        refused.basket_pricing.as_ref().unwrap().unpriced_dimensions,
-        vec!["cached_read"]
-    );
-}
-
-// The incomplete route's gap stays on the incomplete route: the complete one is
-// priced at its own basket cost (0.1775), never at the output-only ladder
-// (10/30) it was dragged to while one route's gap decided the whole selection.
-#[test]
-fn incomplete_route_cannot_move_the_complete_route_off_its_basket_price() {
-    let vec = make_ephemeral_vector(1000.0, 500.0, 100.0, 2000.0, 50.0, 50);
-    let fact_complete = make_complete_basket_fact("p", "complete_route", 100.0, Some(vec.clone()));
-    let mut fact_incomplete = fact_complete.clone();
-    fact_incomplete.model_id = "incomplete_route".into();
-    fact_incomplete.cache_read_rate = None;
-
-    let res = select_without_overqualification(input(
-        vec![fact_complete.clone(), fact_incomplete],
-        req(50.0, 0.0),
-        Extra::default(),
-    ))
-    .unwrap();
-
-    assert_eq!(res.route_key, "p/complete_route");
-    assert_eq!(
-        res.score.selection_cost,
-        fact_complete.basket_cost().unwrap()
-    );
-    assert_ne!(res.score.selection_cost, 10.0 / 30.0);
-}
-
-#[test]
-fn cache_separation_fixture_routes_rank_apart_on_cached_read_term() {
-    use striatum_core::routing_config::{
-        BASKET_REFERENCE_COST_PER_MESSAGE, EFFECTIVELY_FREE_SELECTION_COST,
-    };
-
-    let vec = make_ephemeral_vector(1000.0, 200.0, 0.0, 5000.0, 0.0, 50);
-
-    // Route A (prompt caching): cache_read_rate = 0.2
-    let mut route_caching = fact(FactBuilder {
-        provider_id: "p".into(),
-        model_id: "caching".into(),
-        scores: scores(80.0, 1800.0, 100.0),
-        cost_per_m_tok_out: Some(5.0),
-        ..Default::default()
-    });
-    route_caching.input_rate = Some(1.0);
-    route_caching.cache_read_rate = Some(0.2);
-    route_caching.cache_write_rate = Some(1.0);
-    route_caching.class_vector = Some(vec.clone());
-    route_caching.class_vector_is_overlay = true;
-
-    // Route B (no prompt caching): equal cost_per_m_tok_out (5.0), cache_read_rate = input_rate (1.0),
-    // and higher speed (150.0 vs 100.0) so that under today's ladder Route B wins speed tie-break!
-    let mut route_nocache = fact(FactBuilder {
-        provider_id: "p".into(),
-        model_id: "nocache".into(),
-        scores: scores(80.0, 1800.0, 150.0),
-        cost_per_m_tok_out: Some(5.0),
-        ..Default::default()
-    });
-    route_nocache.input_rate = Some(1.0);
-    route_nocache.cache_read_rate = Some(1.0); // Prices cached reads at input rate!
-    route_nocache.cache_write_rate = Some(1.0);
-    route_nocache.class_vector = Some(vec);
-    route_nocache.class_vector_is_overlay = true;
-
-    let cost_caching = route_caching.basket_cost().unwrap();
-    let cost_nocache = route_nocache.basket_cost().unwrap();
-
-    // Both costs strictly above EFFECTIVELY_FREE_SELECTION_COST (0.05) and strictly below clamp ceiling (1.0)
-    assert!(
-        cost_caching > EFFECTIVELY_FREE_SELECTION_COST,
-        "cost_caching {cost_caching} <= {EFFECTIVELY_FREE_SELECTION_COST}"
-    );
-    assert!(
-        cost_caching < 1.0,
-        "cost_caching {cost_caching} reached ceiling"
-    );
-    assert!(
-        cost_nocache > EFFECTIVELY_FREE_SELECTION_COST,
-        "cost_nocache {cost_nocache} <= {EFFECTIVELY_FREE_SELECTION_COST}"
-    );
-    assert!(
-        cost_nocache < 1.0,
-        "cost_nocache {cost_nocache} reached ceiling"
-    );
-    assert!(
-        cost_caching < cost_nocache,
-        "caching {cost_caching} not separated from nocache {cost_nocache}"
-    );
-
-    // Shipped reference constant (0.05):
-    assert_eq!(BASKET_REFERENCE_COST_PER_MESSAGE, 0.05);
-    assert!((cost_caching - 0.06).abs() < 1e-9);
-    assert!((cost_nocache - 0.14).abs() < 1e-9);
-
-    // Under basket pricing, route_caching wins because cost is lower (0.06 < 0.14)
-    let winner = select_model_route(input(
-        vec![route_caching.clone(), route_nocache.clone()],
-        req(50.0, 0.0),
-        Extra::default(),
-    ))
-    .unwrap();
-    assert_eq!(winner.model.model_id, "caching");
-
-    // Explanation names cached-read term and states quantity (list dollars)
-    let exp = winner.explanation.join("\n");
-    assert!(exp.contains("list dollars"), "{exp}");
-    assert!(exp.contains("cached-read term"), "{exp}");
-
-    // A route without a cache-read rate while the workload reads from cache
-    // cannot be priced on the basket: it ranks at the maximum and the caching
-    // route keeps its basket price. It no longer switches the pair to the
-    // output-only ladder, where nocache won on speed at equal output price.
-    let mut route_nocache_absent = route_nocache.clone();
-    route_nocache_absent.cache_read_rate = None;
-
-    let winner_absent = select_model_route(input(
-        vec![route_caching.clone(), route_nocache_absent.clone()],
-        req(50.0, 0.0),
-        Extra::default(),
-    ))
-    .unwrap();
-    assert_eq!(winner_absent.model.model_id, "caching");
-    assert_eq!(winner_absent.score.pricing_mode, PricingMode::Basket);
-    let priced = price_selection_shortlist(
-        input(
-            vec![route_caching.clone(), route_nocache_absent],
-            req(50.0, 0.0),
-            Extra::default(),
-        ),
-        &DEFAULT_ROUTING_CONFIG,
-        true,
-        true,
-    )
-    .unwrap();
-    let absent = priced
-        .routes
-        .iter()
-        .find(|route| route.route_key == "p/nocache")
-        .unwrap();
-    assert_eq!(absent.cost, 1.0);
-    assert_eq!(
-        absent.basket_pricing.as_ref().unwrap().unpriced_dimensions,
-        vec!["cached_read"]
-    );
-}
-
-#[test]
-fn decision_explanation_cost_line_states_quantity_and_subscription_quota_proxy() {
-    let vec = make_ephemeral_vector(1000.0, 200.0, 0.0, 5000.0, 0.0, 50);
-    let mut route = make_complete_basket_fact("sub", "model_sub", 100.0, Some(vec));
-    route.cost_per_m_tok_out = Some(5.0);
-    route.subscription_multiplier = Some(2.0);
-
-    let res = select_model_route(input(
-        vec![route],
-        req(50.0, 0.0),
-        Extra {
-            is_subscription_route: Some(Box::new(|r: &ModelRoute| r.provider_id == "sub")),
-            ..Default::default()
-        },
-    ))
-    .unwrap();
-
-    let exp = res.explanation.join("\n");
-    assert!(
-        exp.contains("basket-per-message quota proxy"),
-        "expected quota proxy in explanation: {exp}"
-    );
-    assert!(
-        exp.contains("cached-read term"),
-        "expected cached-read term in explanation: {exp}"
-    );
-    assert!(
-        exp.contains("subscription-covered"),
-        "expected subscription-covered in explanation: {exp}"
-    );
-}
-
-// ── Pinned catalog-and-readings replay (reference calibration) ───────────────
-//
-// Host: this machine. Stores copied read-only to /tmp/calibration-readonly on
-// 2026-09-17: ~/.local/share/opencode/opencode.db, prefrontal-core/store.db,
-// prefrontal-routing/store.db, fusiform/store.db.
-// Window: trailing 7 days ending 2026-09-17 17:48:19 UTC
-// (MAX(message.time_created)=1789667299857).
-//
-// Readings SQL (n=61878 mason assistant rows):
-//   ATTACH core; mason := manager_task.agent='mason' with session_id;
-//   AVG tokens.input/output/reasoning/cache.read/cache.write on message.data
-//   where role=assistant and time_created > now-7d.
-//   Means: 4723.88 / 225.29 / 161.18 / 137755.25 / 171.12.
-//
-// Catalog: routing model_facts joined to latest Fusiform era rates
-// (live routing schema is v35; rate columns from migration 037 are not on
-// the store, so rates come from the Fusiform producer the catalog-sync path
-// would copy). Routable (not excluded) n=209; complete four rates n=29.
-// Median complete rate card (n=29): input 3.0, output 15.0, cache_read 0.25,
-// cache_write 3.75. Measured ephemeral basket at that card: $0.055049/message.
-// Clamp census (cost component == 1.0): today 7, basket at 0.05 = 13 (exceeds
-// today), basket at 0.12 = 3.
-//
-// Decisions: model_route_decisions target_agent='mason' in the same window,
-// n=732. The ledger does not persist shortlists; they are reconstructed from
-// the scored routable catalog (14 non-fast rows with non-zero Elo/EQ) plus
-// each decision's requirements_json. Every reconstructed shortlist includes
-// openai/gpt-5.6-sol-pro, which has no Fusiform rate eras, so use_basket is
-// false for 732/732. No BASKET_REFERENCE_COST_PER_MESSAGE can engage the
-// basket. Calibration stops rather than inventing a fixture.
-
-use striatum_core::routing_config::EFFECTIVELY_FREE_SELECTION_COST;
-use striatum_core::{CLASS_PRODUCER, COUNTERS_PRODUCER};
-
-/// Scored non-fast routable catalog captured 2026-09-17 (14 rows). Rates are
-/// latest Fusiform eras; openai/gpt-5.6-sol-pro has none.
-fn scored_routable_catalog() -> Vec<ModelFact> {
-    let vec = make_ephemeral_vector(4723.88, 225.29, 161.18, 137755.25, 171.12, 61_878);
-    let rows: &[(
-        &str,
-        &str,
-        f64,
-        f64,
-        f64,
-        Option<f64>,
-        Option<f64>,
-        Option<f64>,
-        Option<f64>,
-        f64,
-        Confidence,
-    )] = &[
-        (
-            "openai",
-            "gpt-5.6-sol",
-            1838.0,
-            1610.0,
-            55.0,
-            Some(20.0),
-            Some(4.0),
-            Some(0.4),
-            Some(5.0),
-            33.0,
-            Confidence::Curated,
-        ),
-        (
-            "openai",
-            "gpt-5.6-sol-pro",
-            1838.0,
-            1610.0,
-            15.0,
-            Some(30.0),
-            None,
-            None,
-            None,
-            33.0,
-            Confidence::Curated,
-        ),
-        (
-            "openai",
-            "gpt-5.6-terra-pro",
-            1685.0,
-            1590.0,
-            22.0,
-            Some(15.0),
-            None,
-            None,
-            None,
-            33.0,
-            Confidence::Curated,
-        ),
-        (
-            "openai",
-            "gpt-5.6-luna",
-            1621.0,
-            1555.0,
-            160.0,
-            Some(1.2),
-            Some(0.2),
-            Some(0.02),
-            Some(0.25),
-            33.0,
-            Confidence::Curated,
-        ),
-        (
-            "openai",
-            "gpt-5.6-luna-pro",
-            1621.0,
-            1555.0,
-            35.0,
-            Some(6.0),
-            None,
-            None,
-            None,
-            33.0,
-            Confidence::Curated,
-        ),
-        (
-            "ollama-cloud",
-            "glm-5.2",
-            1660.0,
-            1565.0,
-            196.0,
-            Some(4.4),
-            Some(1.4),
-            Some(0.26),
-            None,
-            3.0,
-            Confidence::Curated,
-        ),
-        (
-            "ollama-cloud",
-            "minimax-m3",
-            1311.0,
-            1520.0,
-            44.0,
-            Some(2.4),
-            Some(0.6),
-            Some(0.12),
-            None,
-            3.0,
-            Confidence::Curated,
-        ),
-        (
-            "ollama-cloud",
-            "deepseek-v4-pro",
-            1284.0,
-            1599.8,
-            48.0,
-            Some(1.98),
-            Some(0.66),
-            Some(0.022),
-            None,
-            3.0,
-            Confidence::Curated,
-        ),
-        (
-            "ollama-cloud",
-            "mistral-large-3",
-            520.0,
-            1450.0,
-            42.0,
-            None,
-            None,
-            None,
-            None,
-            3.0,
-            Confidence::Curated,
-        ),
-        (
-            "google",
-            "gemini-3.8-flash",
-            1710.0,
-            1620.0,
-            0.0,
-            Some(3.75),
-            Some(0.75),
-            Some(0.075),
-            None,
-            22.0,
-            Confidence::Unknown,
-        ),
-        (
-            "ollama-cloud",
-            "glm-5.3",
-            1732.0,
-            1579.0,
-            0.0,
-            Some(4.4),
-            Some(1.4),
-            Some(0.26),
-            None,
-            3.0,
-            Confidence::Unknown,
-        ),
-        (
-            "ollama-cloud",
-            "glm-5.3-flash",
-            1610.0,
-            1510.0,
-            0.0,
-            Some(0.5),
-            Some(0.15),
-            Some(0.03),
-            None,
-            3.0,
-            Confidence::Unknown,
-        ),
-        (
-            "openai",
-            "gpt-6-astra",
-            1902.0,
-            1750.0,
-            55.0,
-            Some(20.0),
-            Some(10.0),
-            Some(1.0),
-            Some(12.5),
-            33.0,
-            Confidence::Curated,
-        ),
-        (
-            "ollama-cloud",
-            "deepseek-v4.1-flash",
-            1660.0,
-            1710.0,
-            0.0,
-            Some(0.6),
-            Some(0.15),
-            Some(0.003),
-            None,
-            3.0,
-            Confidence::Unknown,
-        ),
-    ];
-    rows.iter()
-        .map(
-            |(provider, model, elo, eq, speed, out, inp, cr, cw, mult, conf)| {
-                let mut f = fact(FactBuilder {
-                    provider_id: (*provider).into(),
-                    model_id: (*model).into(),
-                    scores: scores(*elo, *eq, *speed),
-                    cost_per_m_tok_out: *out,
-                    confidence: Some(*conf),
-                    class_vector: Some(vec.clone()),
-                    ..Default::default()
-                });
-                f.input_rate = *inp;
-                f.cache_read_rate = *cr;
-                f.cache_write_rate = *cw;
-                f.subscription_multiplier = Some(*mult);
-                f.class_vector_is_overlay = true;
-                f
-            },
-        )
-        .collect()
-}
-
-/// Unique (iq, eq, count) over the 732 in-window mason decisions.
-const MASON_DECISION_REQS: &[(f64, f64, usize)] = &[
-    (100.0, 40.0, 99),
-    (100.0, 30.0, 76),
-    (70.0, 0.0, 54),
-    (100.0, 60.0, 43),
-    (85.0, 50.0, 27),
-    (100.0, 70.0, 19),
-    (85.0, 55.0, 19),
-    (80.0, 55.0, 15),
-    (85.0, 40.0, 15),
-    (75.0, 40.0, 13),
-    (80.0, 50.0, 13),
-    (70.0, 40.0, 12),
-    (88.0, 45.0, 11),
-    (80.0, 40.0, 10),
-    (60.0, 0.0, 9),
-    (80.0, 30.0, 9),
-    (85.0, 45.0, 9),
-    (90.0, 40.0, 9),
-    (100.0, 50.0, 8),
-    (85.0, 65.0, 8),
-    (85.0, 75.0, 8),
-    (70.0, 35.0, 7),
-    (85.0, 80.0, 7),
-    (95.0, 35.0, 7),
-    (100.0, 35.0, 6),
-    (100.0, 85.0, 6),
-    (30.0, 0.0, 6),
-    (70.0, 50.0, 6),
-    (80.0, 45.0, 6),
-    (85.0, 35.0, 6),
-    (85.0, 60.0, 6),
-    (85.0, 70.0, 6),
-    (55.0, 30.0, 5),
-    (60.0, 35.0, 5),
-    (62.0, 40.0, 5),
-    (70.0, 30.0, 5),
-    (70.0, 60.0, 5),
-    (75.0, 30.0, 5),
-    (75.0, 45.0, 5),
-    (78.0, 45.0, 5),
-    (65.0, 0.0, 4),
-    (75.0, 50.0, 4),
-    (75.0, 55.0, 4),
-    (78.0, 40.0, 4),
-    (88.0, 55.0, 4),
-    (90.0, 45.0, 4),
-    (92.0, 40.0, 4),
-    (92.0, 45.0, 4),
-    (60.0, 30.0, 3),
-    (75.0, 60.0, 3),
-    (78.0, 50.0, 3),
-    (78.0, 55.0, 3),
-    (82.0, 45.0, 3),
-    (88.0, 35.0, 3),
-    (90.0, 30.0, 3),
-    (90.0, 50.0, 3),
-    (92.0, 50.0, 3),
-    (95.0, 50.0, 3),
-    (100.0, 55.0, 2),
-    (100.0, 65.0, 2),
-    (100.0, 75.0, 2),
-    (50.0, 0.0, 2),
-    (50.0, 75.0, 2),
-    (60.0, 45.0, 2),
-    (62.0, 45.0, 2),
-    (65.0, 45.0, 2),
-    (65.0, 50.0, 2),
-    (68.0, 45.0, 2),
-    (70.0, 45.0, 2),
-    (70.0, 55.0, 2),
-    (72.0, 0.0, 2),
-    (72.0, 70.0, 2),
-    (75.0, 25.0, 2),
-    (78.0, 30.0, 2),
-    (80.0, 75.0, 2),
-    (82.0, 50.0, 2),
-    (88.0, 50.0, 2),
-    (90.0, 70.0, 2),
-    (92.0, 30.0, 2),
-    (92.0, 55.0, 2),
-    (95.0, 30.0, 2),
-    (95.0, 85.0, 2),
-    (100.0, 45.0, 1),
-    (100.0, 90.0, 1),
-    (20.0, 0.0, 1),
-    (40.0, 0.0, 1),
-    (40.0, 20.0, 1),
-    (50.0, 40.0, 1),
-    (50.0, 60.0, 1),
-    (55.0, 35.0, 1),
-    (65.0, 35.0, 1),
-    (70.0, 65.0, 1),
-    (70.0, 75.0, 1),
-    (72.0, 40.0, 1),
-    (72.0, 50.0, 1),
-    (75.0, 35.0, 1),
-    (75.0, 70.0, 1),
-    (78.0, 35.0, 1),
-    (80.0, 60.0, 1),
-    (82.0, 40.0, 1),
-    (85.0, 0.0, 1),
-    (88.0, 40.0, 1),
-    (90.0, 35.0, 1),
-    (92.0, 60.0, 1),
-    (92.0, 65.0, 1),
-    (95.0, 0.0, 1),
-    (95.0, 55.0, 1),
-    (95.0, 60.0, 1),
-    (95.0, 70.0, 1),
-];
-
-// Every reconstructed shortlist holds openai/gpt-5.6-sol-pro, whose catalog row
-// serves only an output price. Under the whole-selection rate gate it switched
-// all 732 mason decisions to output-only pricing. Per-dimension pricing keeps
-// every one of them on the basket and prices sol-pro alone as unpriceable.
-#[test]
-fn reconstructed_mason_shortlists_stay_on_the_basket_and_price_gpt_5_6_sol_pro_as_unpriced() {
-    let catalog = scored_routable_catalog();
-    let total: usize = MASON_DECISION_REQS.iter().map(|(_, _, n)| n).sum();
-    assert_eq!(total, 732);
-    let mut basket_priced = 0usize;
-    for &(iq, eq, n) in MASON_DECISION_REQS {
-        let priced = price_selection_shortlist(
-            input(catalog.clone(), req(iq, eq), Extra::default()),
-            &DEFAULT_ROUTING_CONFIG,
-            COUNTERS_PRODUCER,
-            CLASS_PRODUCER,
-        )
-        .unwrap_or_else(|err| panic!("iq {iq} eq {eq} failed to price: {err:?}"));
-        assert!(
-            priced.use_basket,
-            "iq {iq} eq {eq} left the basket: {:?}",
-            priced.pricing_fallback
-        );
-        assert_eq!(priced.degraded_by, None, "iq {iq} eq {eq}");
-        let sol_pro = priced
-            .routes
-            .iter()
-            .find(|route| route.route_key == "openai/gpt-5.6-sol-pro")
-            .unwrap_or_else(|| panic!("iq {iq} eq {eq}: sol-pro not shortlisted"));
-        assert_eq!(sol_pro.cost, 1.0, "iq {iq} eq {eq}");
-        assert_eq!(
-            sol_pro.basket_pricing.as_ref().unwrap().unpriced_dimensions,
-            vec!["fresh_input", "cached_read", "cache_write"],
-            "iq {iq} eq {eq}"
-        );
-        basket_priced += n;
-    }
-    assert_eq!(basket_priced, 732);
-}
-
-// Two routes on one subscription plan share one quota pool, so they compare
-// as equal cost whatever the basket says. The 0.05 threshold was calibrated
-// on output-only costs; the morning the token profile filled (2026-09-18
-// 11:28Z) basket pricing engaged, astra priced above the threshold, and every
-// iq-100 selection went to sol on a basket difference the shared pool makes
-// meaningless. Across plans the basket still orders (see the flagship-versus-
-// flash test above), and metered routes never enter the bucket this way.
-#[test]
-fn same_plan_subscription_routes_compare_as_equal_cost_under_basket_pricing() {
-    let catalog = scored_routable_catalog();
-    let pair: Vec<ModelFact> = catalog
-        .into_iter()
-        .filter(|f| f.model_id == "gpt-5.6-sol" || f.model_id == "gpt-6-astra")
+        .map(|fact| {
+            (
+                striatum_core::fact_route_key(fact),
+                TaskProfile {
+                    tokens,
+                    level: ProfileLevel::OwnCell,
+                    task_count: 20,
+                    own_task_count: 20,
+                    own_weight: 1.0,
+                    keeps_tokenizer: true,
+                },
+            )
+        })
         .collect();
-    assert_eq!(pair.len(), 2, "both openai rows are in the pinned catalog");
+    select_model_route_with_profiles(input, config, None, &[], &HashMap::new(), &profiles).unwrap()
+}
 
-    // Anti-vacuity: with the basket engaged both routes price above the
-    // threshold, so only coverage can put them in the bucket.
-    let priced = striatum_core::model_router::price_selection_shortlist(
-        input(
-            pair.clone(),
-            req(100.0, 40.0),
-            Extra {
-                is_subscription_route: Some(Box::new(|_: &ModelRoute| true)),
-                ..Default::default()
-            },
-        ),
+fn select_subscription_task(input: SelectModelRouteInput<'_>) -> striatum_core::SelectedModelRoute {
+    select_with_token_profile(
+        input,
+        TokenVector {
+            fresh_input: 1000.0,
+            output_excluding_reasoning: 1000.0,
+            ..Default::default()
+        },
         &DEFAULT_ROUTING_CONFIG,
-        COUNTERS_PRODUCER,
-        CLASS_PRODUCER,
     )
-    .unwrap();
-    assert!(
-        priced.use_basket,
-        "basket pricing engages on the pinned rows: {:?}",
-        priced.degraded_by
-    );
-    for route in &priced.routes {
-        assert!(
-            route.selection_cost > EFFECTIVELY_FREE_SELECTION_COST,
-            "{} prices above the threshold under the basket ({})",
-            route.route_key,
-            route.selection_cost
-        );
-    }
+}
 
-    let covered = select_model_route(input(
-        pair.clone(),
-        req(100.0, 40.0),
-        Extra {
-            is_subscription_route: Some(Box::new(|_: &ModelRoute| true)),
-            ..Default::default()
-        },
-    ))
-    .unwrap();
-    assert_eq!(
-        covered.model.model_id, "gpt-6-astra",
-        "iq 100 under a subscription buys the stronger model"
+#[test]
+fn complete_task_profile_prices_each_dimension_and_only_the_unpriced_route_degrades() {
+    let tokens = TokenVector {
+        fresh_input: 1000.0,
+        output_excluding_reasoning: 500.0,
+        reasoning: 100.0,
+        cached_read: 2000.0,
+        cache_write: 50.0,
+    };
+    let complete = make_complete_priced_fact("p", "complete", 100.0);
+    let mut unpriced = complete.clone();
+    unpriced.model_id = "unpriced".into();
+    unpriced.cache_read_rate = None;
+    let selected = select_with_token_profile(
+        input(vec![complete, unpriced], req(50.0, 0.0), Extra::default()),
+        tokens,
+        &term_off(),
     );
-
-    // Metered, the same pair orders by price: the pool rule is for sunk dollars.
-    let metered = select_model_route(input(
-        pair.clone(),
-        req(100.0, 40.0),
-        Extra {
-            is_subscription_route: Some(Box::new(|_: &ModelRoute| false)),
-            ..Default::default()
-        },
-    ))
-    .unwrap();
-    assert_eq!(
-        metered.model.model_id, "gpt-5.6-sol",
-        "metered routes above the threshold still order by cost"
-    );
-
-    // Two plans, both covered: different pools, so the basket still orders.
-    let mut cross = pair;
-    for f in cross.iter_mut() {
-        if f.model_id == "gpt-6-astra" {
-            f.provider_id = "other-plan".into();
-        }
-    }
-    let across = select_model_route(input(
-        cross,
-        req(100.0, 40.0),
-        Extra {
-            is_subscription_route: Some(Box::new(|_: &ModelRoute| true)),
-            ..Default::default()
-        },
-    ))
-    .unwrap();
-    assert_eq!(
-        across.model.model_id, "gpt-5.6-sol",
-        "across plans the cheaper basket wins"
-    );
+    assert_eq!(selected.route_key, "p/complete");
+    assert_eq!(selected.score.pricing_mode, PricingMode::Basket);
+    let pricing = selected.score.objective.task_pricing.unwrap();
+    assert!((pricing.list_cost_usd.unwrap() - 0.008875).abs() < 1e-12);
+    assert!((pricing.normalized_cost - 0.1775).abs() < 1e-12);
+    assert!(selected
+        .explanation
+        .iter()
+        .any(|line| line == "route p/unpriced: price_unknown (ranked after known prices)"));
 }
 
 // Route ordering must be a total order whatever mix of providers, plans and
@@ -3743,8 +2785,6 @@ fn overqualification_at_demand_30_hands_flash_the_work_opus_won_on_speed() {
     let priced = price_selection_shortlist(
         input(facts, req(30.0, 0.0), covered()),
         &DEFAULT_ROUTING_CONFIG,
-        false,
-        false,
     )
     .unwrap();
     let term = |key: &str| {
@@ -3802,8 +2842,6 @@ fn overqualification_has_no_term_when_iq_demand_is_zero() {
     let priced = price_selection_shortlist(
         input(facts.clone(), req(0.0, 30.0), covered()),
         &DEFAULT_ROUTING_CONFIG,
-        false,
-        false,
     )
     .unwrap();
     assert!(!priced.routes.is_empty());
@@ -3835,8 +2873,6 @@ fn overqualification_guard_keeps_opus_when_the_term_would_pick_a_route_short_on_
     let priced = price_selection_shortlist(
         input(facts.clone(), req(55.0, 40.0), covered()),
         &DEFAULT_ROUTING_CONFIG,
-        false,
-        false,
     )
     .unwrap();
     let opus_entry = priced
@@ -4014,488 +3050,6 @@ mod slot_saturation {
     }
 }
 
-// ── Per-dimension basket pricing: live-shaped mason IQ band ─────────────────
-//
-// Live-shaped facts. Opus 5.5 and Sol 6.1 are on subscription plans (x18 and
-// x25); the Grok-shaped route is metered and its catalog row serves no
-// cache-write rate, as Grok, Kimi and GLM rows do. Its elo (1700) clears the
-// mason iq bar up to iq 75 and drops out of the shortlist from iq 78 up.
-// Opus has more quota headroom than Sol, which decides between them whenever
-// both sit in the effectively-free bucket.
-
-fn mason_live_vector() -> striatum_core::ClassVector {
-    make_ephemeral_vector(4723.88, 225.29, 161.18, 137755.25, 171.12, 61_878)
-}
-
-fn live_rated(
-    provider: &str,
-    model: &str,
-    elo: f64,
-    speed: f64,
-    rates: (f64, f64, f64, Option<f64>),
-    multiplier: Option<f64>,
-) -> ModelFact {
-    let (out, inp, cache_read, cache_write) = rates;
-    let mut f = fact(FactBuilder {
-        provider_id: provider.into(),
-        model_id: model.into(),
-        scores: scores(elo, 1_500.0, speed),
-        cost_per_m_tok_out: Some(out),
-        class_vector: Some(mason_live_vector()),
-        ..Default::default()
-    });
-    f.input_rate = Some(inp);
-    f.cache_read_rate = Some(cache_read);
-    f.cache_write_rate = cache_write;
-    f.subscription_multiplier = multiplier;
-    f
-}
-
-fn live_band_facts() -> Vec<ModelFact> {
-    vec![
-        live_rated(
-            "anthropic",
-            "claude-opus-5-5",
-            1_960.0,
-            120.0,
-            (20.0, 4.0, 0.20, Some(5.0)),
-            Some(18.0),
-        ),
-        live_rated(
-            "openai",
-            "gpt-6.1-sol",
-            1_884.0,
-            80.0,
-            (10.0, 2.0, 0.10, Some(2.50)),
-            Some(25.0),
-        ),
-        live_rated(
-            "xai",
-            "grok-5",
-            1_700.0,
-            90.0,
-            (15.0, 3.0, 0.75, None),
-            None,
-        ),
-    ]
-}
-
-fn live_band_extra<'a>() -> Extra<'a> {
-    let abundance = |value: f64| RouteRuntimeState {
-        quota_abundance: Some(value),
-        quota_abundance_window: Some("weekly".into()),
-        ..Default::default()
-    };
-    Extra {
-        runtime_snapshot: Some(ModelRouteStateSnapshot {
-            now: 1_000.0,
-            by_route: HashMap::new(),
-            by_capacity: HashMap::from([
-                ("anthropic/claude-opus-5-5".to_string(), abundance(0.9)),
-                ("openai/gpt-6.1-sol".to_string(), abundance(0.3)),
-            ]),
-            ..Default::default()
-        }),
-        is_subscription_route: Some(Box::new(|r: &ModelRoute| r.provider_id != "xai")),
-        ..Default::default()
-    }
-}
-
-// Grok prices cache-write tokens at its input rate because no separate rate
-// is published. Its token basket costs more than the $0.05 per-message
-// reference, and Sol stays cheaper across the quality cutoff.
-#[test]
-fn mason_iq_band_keeps_one_pricing_mode_and_one_winner_across_the_grok_cutoff() {
-    let mut grok_shortlisted = Vec::new();
-    for iq in [60.0, 70.0, 75.0, 80.0] {
-        let priced = price_selection_shortlist(
-            input(live_band_facts(), req(iq, 0.0), live_band_extra()),
-            &DEFAULT_ROUTING_CONFIG,
-            COUNTERS_PRODUCER,
-            CLASS_PRODUCER,
-        )
-        .unwrap();
-        assert!(
-            priced.use_basket,
-            "iq {iq} left the basket: {:?}",
-            priced.pricing_fallback
-        );
-        let cost = |key: &str| {
-            priced
-                .routes
-                .iter()
-                .find(|route| route.route_key == key)
-                .map(|route| route.cost)
-        };
-        assert!((cost("anthropic/claude-opus-5-5").unwrap() - 0.061_146).abs() < 1e-5);
-        assert!((cost("openai/gpt-6.1-sol").unwrap() - 0.022_013).abs() < 1e-5);
-        if let Some(grok) = priced.routes.iter().find(|r| r.route_key == "xai/grok-5") {
-            grok_shortlisted.push(iq);
-            assert_eq!(grok.cost, 2.475_969_75, "iq {iq}");
-            assert!(
-                grok.basket_pricing
-                    .as_ref()
-                    .unwrap()
-                    .unpriced_dimensions
-                    .is_empty(),
-                "write tokens use input pricing at iq {iq}"
-            );
-        }
-
-        let selected =
-            select_model_route(input(live_band_facts(), req(iq, 0.0), live_band_extra())).unwrap();
-        assert_eq!(selected.route_key, "openai/gpt-6.1-sol", "iq {iq}");
-        assert_eq!(selected.score.pricing_mode, PricingMode::Basket, "iq {iq}");
-        assert_eq!(selected.score.pricing_fallback, None);
-    }
-    // Anti-vacuity: the fixture must straddle the cutoff the defect lived on.
-    assert_eq!(grok_shortlisted, vec![60.0, 70.0, 75.0]);
-}
-
-#[test]
-fn muse_route_with_input_fallback_is_cheaper_than_luna_and_selected() {
-    let muse = live_rated(
-        "meta",
-        "muse-spark-1.3-contributor",
-        1_900.0,
-        90.0,
-        (0.2, 0.1, 0.002, None),
-        None,
-    );
-    let luna = live_rated(
-        "anthropic",
-        "luna",
-        1_900.0,
-        90.0,
-        (0.5, 0.1, 0.002, Some(0.125)),
-        None,
-    );
-    let vector = mason_live_vector();
-    assert!(muse.basket_cost().unwrap() < luna.basket_cost().unwrap());
-    let expected_raw = vector.fresh_input * 0.1
-        + vector.output_excluding_reasoning * 0.2
-        + vector.reasoning * 0.2
-        + vector.cached_read * 0.002
-        + vector.cache_write * 0.1;
-    let expected = (expected_raw / 1_000_000.0 / striatum_core::BASKET_REFERENCE_COST_PER_MESSAGE)
-        .clamp(0.0, 1.0);
-    assert!((muse.basket_cost().unwrap() - expected).abs() < 1e-12);
-
-    let selected =
-        select_without_overqualification(input(vec![luna, muse], req(50.0, 0.0), Extra::default()))
-            .unwrap();
-    assert_eq!(selected.model.model_id, "muse-spark-1.3-contributor");
-    assert_eq!(selected.score.pricing_mode, PricingMode::Basket);
-    assert!(selected
-        .explanation
-        .join("\n")
-        .contains("cache-write rate taken from input"));
-}
-
-// A stated cache-write rate wins over the input fallback, and a billing plane's
-// missing cache-write rate falls back to that plane's own input rate, not the
-// fact's catalog rates.
-#[test]
-fn cache_write_rate_prefers_the_stated_rate_and_a_billing_plane_falls_back_to_its_input() {
-    use striatum_core::billing::{BillingPlane, BillingRate};
-    use striatum_core::model_facts::BasketDimension;
-    let vector = mason_live_vector();
-    let muse = live_rated(
-        "meta",
-        "muse-spark-1.3-contributor",
-        1_900.0,
-        90.0,
-        (0.2, 0.1, 0.002, None),
-        None,
-    );
-    let mut explicit_write_rate = muse.clone();
-    explicit_write_rate.cache_write_rate = Some(0.125);
-    let explicit_raw = vector.fresh_input * 0.1
-        + vector.output_excluding_reasoning * 0.2
-        + vector.reasoning * 0.2
-        + vector.cached_read * 0.002
-        + vector.cache_write * 0.125;
-    let explicit_expected =
-        explicit_raw / 1_000_000.0 / striatum_core::BASKET_REFERENCE_COST_PER_MESSAGE;
-    assert!(
-        (explicit_write_rate.basket_price(&vector).cost.unwrap() - explicit_expected).abs() < 1e-12
-    );
-
-    let mut plane = live_rated(
-        "meta",
-        "muse-spark-1.3-contributor",
-        1_900.0,
-        90.0,
-        (0.2, 99.0, 99.0, Some(99.0)),
-        None,
-    );
-    plane.billing_plane = Some(BillingPlane {
-        provider_id: "meta".into(),
-        auth_method: "oauth".into(),
-        kind: "test".into(),
-        selection_reason: "fixture".into(),
-        rates: [
-            ("rate.input".into(), BillingRate::Priced { rate: 0.1 }),
-            ("rate.output".into(), BillingRate::Priced { rate: 0.2 }),
-            (
-                "rate.cache_read".into(),
-                BillingRate::Priced { rate: 0.002 },
-            ),
-        ]
-        .into_iter()
-        .collect(),
-    });
-    assert_eq!(plane.basket_rate(BasketDimension::CacheWrite), Some(0.1));
-    // The plane's rates equal muse's catalog rates, so the basket price must too.
-    assert_eq!(
-        plane.basket_price(&vector).cost,
-        muse.basket_price(&vector).cost
-    );
-}
-
-// OpenCode's free models: Fusiform states input and output as zero and serves
-// no cache-write or reasoning rate. A cached or reasoning token cannot cost
-// more than a free input or output token, so the missing rates price at zero.
-fn free_rated(model: &str, speed: f64) -> ModelFact {
-    let mut f = live_rated(
-        "opencode",
-        model,
-        1_900.0,
-        speed,
-        (0.0, 0.0, 0.0, None),
-        None,
-    );
-    f.reasoning_rate = None;
-    f
-}
-
-// The priced route is faster, so it would win every tie-break; only the free
-// route's zero cost can put it first. Before the free-route rule the free route
-// read as price_unknown and ranked after the priced one.
-#[test]
-fn ladder_with_an_adequate_free_route_and_an_adequate_priced_route_picks_the_free_one() {
-    let facts = || {
-        vec![
-            live_rated(
-                "acme",
-                "paid",
-                1_900.0,
-                200.0,
-                (10.0, 2.0, 0.10, Some(2.50)),
-                None,
-            ),
-            free_rated("free", 40.0),
-        ]
-    };
-    let selected = select_model_route(input(facts(), req(60.0, 0.0), Extra::default())).unwrap();
-    let explanation = selected.explanation.join("\n");
-    assert_eq!(selected.route_key, "opencode/free", "{explanation}");
-    assert_eq!(selected.score.pricing_mode, PricingMode::Basket);
-    assert!(!explanation.contains("price_unknown"), "{explanation}");
-
-    let priced = price_selection_shortlist(
-        input(facts(), req(60.0, 0.0), Extra::default()),
-        &DEFAULT_ROUTING_CONFIG,
-        COUNTERS_PRODUCER,
-        CLASS_PRODUCER,
-    )
-    .unwrap();
-    let free = priced
-        .routes
-        .iter()
-        .find(|route| route.route_key == "opencode/free")
-        .unwrap();
-    assert_eq!(free.cost, 0.0);
-    assert!(free
-        .basket_pricing
-        .as_ref()
-        .unwrap()
-        .unpriced_dimensions
-        .is_empty());
-
-    // The basket prices the free route's absent cache-write, reasoning and
-    // cache-read rates at zero; the output-only ladder is zero too because the
-    // route states a zero output rate.
-    let vector = mason_live_vector();
-    // Anti-vacuity: the workload writes cache and reasons, so the absent rates are priced.
-    assert!(vector.cache_write > 0.0 && vector.reasoning > 0.0);
-    let mut free = free_rated("free", 90.0);
-    assert!(free.states_free_rates());
-    assert_eq!(selection_cost(&free, false, true), 0.0);
-    assert_eq!(selection_cost(&free, false, false), 0.0);
-    free.cache_read_rate = None;
-    assert_eq!(free.basket_price(&vector).cost, Some(0.0));
-}
-
-// A missing cache-write rate falls back to input, so its route is basket priced
-// and the selection explanation records the rate source.
-#[test]
-fn route_with_cache_write_tokens_uses_input_rate_when_separate_rate_is_absent() {
-    let vec = make_ephemeral_vector(1000.0, 500.0, 100.0, 2000.0, 50.0, 50);
-    let complete = make_complete_basket_fact("p", "complete", 100.0, Some(vec.clone()));
-    let complete_basket = complete.basket_cost().unwrap();
-    let mut no_cache_write =
-        make_complete_basket_fact("q", "no_cache_write", 100.0, Some(vec.clone()));
-    no_cache_write.cache_write_rate = None;
-    let expected = no_cache_write
-        .basket_cost()
-        .expect("cache-write tokens use the stated input rate");
-
-    let priced = price_basket_selection(vec![complete, no_cache_write.clone()]);
-    assert!(priced.use_basket);
-    assert_eq!(priced_entry(&priced, "p/complete").cost, complete_basket);
-    let entry = priced_entry(&priced, "q/no_cache_write");
-    assert_eq!(entry.cost, expected);
-    assert!(entry.cost < 1.0);
-    assert!(entry
-        .basket_pricing
-        .as_ref()
-        .unwrap()
-        .unpriced_dimensions
-        .is_empty());
-
-    let selected = select_without_overqualification(input(
-        vec![no_cache_write],
-        req(50.0, 0.0),
-        Extra::default(),
-    ))
-    .unwrap();
-    let explanation = selected.explanation.join("\n");
-    assert!(
-        explanation.contains("cache-write rate taken from input"),
-        "{explanation}"
-    );
-    assert!(!explanation.contains("price unknown"), "{explanation}");
-
-    // The fallback needs a stated input rate: with none, cache writes stay unpriced.
-    let mut no_input = make_complete_basket_fact("p", "no_input", 100.0, Some(vec));
-    no_input.input_rate = None;
-    no_input.cache_write_rate = None;
-    assert_eq!(
-        no_input.basket_rate(striatum_core::model_facts::BasketDimension::CacheWrite),
-        None
-    );
-    let selected =
-        select_without_overqualification(input(vec![no_input], req(50.0, 0.0), Extra::default()))
-            .unwrap();
-    assert!(selected.score.objective.price_unknown);
-}
-
-fn own_vector(sample_count: u64) -> striatum_core::ClassVector {
-    striatum_core::ClassVector {
-        is_overlay: false,
-        ..make_ephemeral_vector(500.0, 250.0, 0.0, 1000.0, 0.0, sample_count)
-    }
-}
-
-fn with_own_vector(mut fact: ModelFact, vector: striatum_core::ClassVector) -> ModelFact {
-    fact.class_vector = Some(vector);
-    fact.class_vector_is_overlay = false;
-    fact
-}
-
-#[test]
-fn route_with_no_usable_own_vector_prices_on_the_fleet_vector_and_says_so() {
-    let fleet = make_ephemeral_vector(1000.0, 500.0, 100.0, 2000.0, 50.0, 60);
-    let on_fleet = make_complete_basket_fact("p", "on_fleet", 100.0, Some(fleet.clone()));
-    let own = with_own_vector(
-        make_complete_basket_fact("q", "own", 100.0, None),
-        own_vector(80),
-    );
-    let thin_own = with_own_vector(
-        make_complete_basket_fact("r", "thin_own", 100.0, None),
-        own_vector(49),
-    );
-
-    let priced = price_basket_selection(vec![on_fleet.clone(), own.clone(), thin_own.clone()]);
-    assert!(priced.use_basket, "{:?}", priced.pricing_fallback);
-    let source = |key: &str| {
-        priced_entry(&priced, key)
-            .basket_pricing
-            .as_ref()
-            .unwrap()
-            .vector
-    };
-    assert_eq!(source("p/on_fleet"), BasketVectorSource::Fleet);
-    assert_eq!(source("q/own"), BasketVectorSource::Own);
-    // An own vector below the sample floor is not used; the fleet's is.
-    assert_eq!(source("r/thin_own"), BasketVectorSource::Fleet);
-    assert_eq!(
-        priced_entry(&priced, "r/thin_own").cost,
-        thin_own.basket_price(&fleet).cost.unwrap()
-    );
-    assert_eq!(
-        priced_entry(&priced, "q/own").cost,
-        own.basket_price(&own_vector(80)).cost.unwrap()
-    );
-
-    // With only the thin route in the input there is no fleet vector at all,
-    // so the selection has nothing to basket-price it on.
-    let selected =
-        select_without_overqualification(input(vec![thin_own], req(50.0, 0.0), Extra::default()))
-            .unwrap();
-    assert_eq!(selected.score.pricing_mode, PricingMode::OutputOnly);
-    assert_eq!(
-        selected.score.pricing_fallback.as_deref(),
-        Some("r/thin_own has no usable ephemeral vector of its own and no fleet ephemeral vector")
-    );
-
-    let with_fleet = select_without_overqualification(input(
-        vec![
-            make_complete_basket_fact("r", "thin_own", 100.0, None),
-            on_fleet,
-        ],
-        req(50.0, 0.0),
-        Extra::default(),
-    ))
-    .unwrap();
-    let exp = with_fleet.explanation.join("\n");
-    assert!(
-        exp.contains("fleet vector (60 samples), no usable own vector"),
-        "{exp}"
-    );
-    let json = serde_json::to_value(&with_fleet.score).unwrap();
-    assert_eq!(json["pricingMode"], "basket");
-    assert_eq!(json["objective"]["basketPricing"]["vector"], "fleet");
-    assert!(json.get("pricingFallback").is_none());
-}
-
-// The only whole-selection fallback left: a shortlisted route with no usable
-// own vector while the fleet vector is below the sample floor. It names the
-// route and the floor.
-#[test]
-fn unusable_fleet_vector_is_the_only_whole_selection_fallback_and_names_its_cause() {
-    let thin_fleet = make_ephemeral_vector(1000.0, 500.0, 100.0, 2000.0, 50.0, 12);
-    let a = make_complete_basket_fact("p", "a", 100.0, Some(thin_fleet.clone()));
-    let b = with_own_vector(
-        make_complete_basket_fact("q", "b", 100.0, None),
-        own_vector(80),
-    );
-
-    let priced = price_basket_selection(vec![a.clone(), b.clone()]);
-    assert!(!priced.use_basket);
-    assert_eq!(priced.degraded_by.as_deref(), Some("p/a"));
-    assert_eq!(
-        priced.pricing_fallback.as_deref(),
-        Some("p/a has no usable ephemeral vector of its own and fleet ephemeral vector has 12 samples, below the floor of 50")
-    );
-    assert!(priced.routes.iter().all(|r| r.basket_pricing.is_none()));
-
-    let selected =
-        select_without_overqualification(input(vec![a, b], req(50.0, 0.0), Extra::default()))
-            .unwrap();
-    assert_eq!(selected.score.pricing_mode, PricingMode::OutputOnly);
-    assert!(!selected.priced_with_basket);
-    let exp = selected.explanation.join("\n");
-    assert!(
-        exp.contains("pricing: output-only for the whole shortlist (p/a has no usable ephemeral vector of its own and fleet ephemeral vector has 12 samples, below the floor of 50)"),
-        "{exp}"
-    );
-    let json = serde_json::to_value(&selected.score).unwrap();
-    assert_eq!(json["pricingMode"], "output_only");
-    assert!(json["objective"].get("basketPricing").is_none());
-}
-
 fn quota_account(used: f64) -> striatum_core::subscription::QuotaAccount {
     striatum_core::subscription::QuotaAccount {
         weekly_used: used,
@@ -4563,19 +3117,6 @@ fn subscription_scenario(
         } else {
             4.0
         });
-        f.class_vector = Some(striatum_core::ClassVector {
-            workload_class: "ephemeral".into(),
-            fresh_input: 1000.0,
-            output_excluding_reasoning: 1000.0,
-            reasoning: 0.0,
-            cached_read: 0.0,
-            cache_write: 0.0,
-            sample_count: 100,
-            trailing_window_days: 7.0,
-            statistic: "mean".into(),
-            is_overlay: true,
-        });
-        f.class_vector_is_overlay = true;
     }
     let mut snapshot = ModelRouteStateSnapshot {
         now: 1_000_000.0,
@@ -4805,12 +3346,11 @@ fn all_reserved_single_selection_returns_a_typed_refusal() {
 
 #[test]
 fn subscription_today_iq70_claude_wins_then_reserve_pressure_flips_to_sol() {
-    let selected = select_model_route(subscription_scenario(
+    let selected = select_subscription_task(subscription_scenario(
         &[3.0, 3.0, 51.0, 53.0, 100.0],
         20.0,
         "mason",
-    ))
-    .unwrap();
+    ));
     assert_eq!(selected.route_key, "anthropic/claude-opus");
     let pricing = selected.score.objective.subscription_pricing.unwrap();
     assert_eq!(pricing.available_points, Some(210.0));
@@ -4818,15 +3358,16 @@ fn subscription_today_iq70_claude_wins_then_reserve_pressure_flips_to_sol() {
     assert_eq!(pricing.value_multiplier, 38.1);
     assert!((pricing.list_cost_usd - 0.03).abs() < 1e-12);
     assert!((pricing.dollars() - 0.002_232).abs() < 0.000_000_5);
-    assert!(selected.explanation.iter().any(
-        |line| line.contains("astrocyte 2026-10-09") && line.contains("keep-free margin 20.0%")
-    ));
-    let selected = select_model_route(subscription_scenario(
+    assert_eq!(pricing.keep_free_percent, 20.0);
+    assert!(selected
+        .explanation
+        .iter()
+        .any(|line| line.contains("astrocyte 2026-10-09")));
+    let selected = select_subscription_task(subscription_scenario(
         &[78.0, 78.0, 78.0, 78.0, 100.0],
         20.0,
         "mason",
-    ))
-    .unwrap();
+    ));
     assert_eq!(selected.route_key, "openai/gpt-6.1-sol");
     assert_eq!(
         selected
@@ -4930,8 +3471,6 @@ fn subscription_task_cost_examples_and_api_list_cost() {
             fact.input_rate = Some(0.0);
             fact.cost_per_m_tok_out = Some(list * 1000.0);
             if multiplier.is_none() {
-                fact.class_vector = None;
-                fact.class_vector_is_overlay = false;
                 fact.cost_per_m_tok_out = Some(1.0);
                 fact.billing_plane = Some(BillingPlane {
                     provider_id: provider.into(),
@@ -4965,7 +3504,11 @@ fn subscription_task_cost_examples_and_api_list_cost() {
                     ..Default::default()
                 },
             );
-            let selected = select_model_route(input).unwrap();
+            let selected = if multiplier.is_some() {
+                select_subscription_task(input)
+            } else {
+                select_model_route(input).unwrap()
+            };
             if let Some(multiplier) = multiplier {
                 let price = selected
                     .score
@@ -5012,7 +3555,7 @@ fn unpriced_subscription_cannot_win_basket_or_plan_value_pricing() {
                 }
             }
         }
-        let selected = select_model_route(input).unwrap();
+        let selected = select_subscription_task(input);
         assert_eq!(selected.model.provider_id, "openai", "measured={measured}");
         assert!(selected.explanation.join("\n").contains("price_unknown"));
     }
@@ -5034,7 +3577,7 @@ fn subscription_close_economic_prices_preserve_quality_tiebreak() {
     measured.latest.as_mut().unwrap().multiplier = 30.2;
     pool.plans = vec![subscription_plan("pro_200", 200.0, &[3.0])];
     pool.plans[0].measured = Some(measured);
-    let selected = select_model_route(input).unwrap();
+    let selected = select_subscription_task(input);
     assert_eq!(selected.route_key, "openai/gpt-6.1-sol");
 }
 
@@ -5121,7 +3664,7 @@ fn uncovered_plan_names_the_missing_multiplier_or_prices_at_list() {
     use striatum_core::billing::{BillingPlane, BillingRate};
 
     fn uncovered_plan(multiplier: Option<f64>, uncovered: bool) -> ModelFact {
-        let mut plan = make_complete_basket_fact("giraffe", "stripes-1", 90.0, None);
+        let mut plan = make_complete_priced_fact("giraffe", "stripes-1", 90.0);
         plan.subscription_multiplier = multiplier;
         let rates = if uncovered {
             [
@@ -5163,13 +3706,27 @@ fn uncovered_plan_names_the_missing_multiplier_or_prices_at_list() {
         plan
     }
 
-    let vector = make_ephemeral_vector(10_000.0, 2_000.0, 0.0, 5_000.0, 0.0, 50);
-    let mut unpriced = uncovered_plan(None, true);
-    unpriced.class_vector = Some(vector.clone());
-    unpriced.class_vector_is_overlay = true;
-    let selected =
-        select_without_overqualification(input(vec![unpriced], req(20.0, 0.0), Extra::default()))
-            .expect("the sole adequate route stays selectable");
+    let tokens = TokenVector {
+        fresh_input: 10_000.0,
+        output_excluding_reasoning: 2_000.0,
+        cached_read: 5_000.0,
+        ..Default::default()
+    };
+    let select = |fact| {
+        select_with_token_profile(
+            input(
+                vec![fact],
+                req(20.0, 0.0),
+                Extra {
+                    is_subscription_route: Some(Box::new(|_| true)),
+                    ..Default::default()
+                },
+            ),
+            tokens,
+            &term_off(),
+        )
+    };
+    let selected = select(uncovered_plan(None, true));
     assert!(selected.score.objective.price_unknown);
     let explanation = selected.explanation.join("\n");
     assert!(
@@ -5179,18 +3736,13 @@ fn uncovered_plan_names_the_missing_multiplier_or_prices_at_list() {
     );
 
     // The same route with a configured multiplier prices at list divided by it.
-    let mut priced = uncovered_plan(Some(15.0), false);
-    priced.class_vector = Some(vector.clone());
-    priced.class_vector_is_overlay = true;
     let list_dollars = (10_000.0 * 2.0 + 2_000.0 * 6.0 + 5_000.0 * 0.5) / 1_000_000.0;
     let expected =
         list_dollars / striatum_core::routing_config::BASKET_REFERENCE_COST_PER_MESSAGE / 15.0;
-    let price = priced.basket_price(&vector);
-    assert!(price.unpriced.is_empty(), "{:?}", price.unpriced);
-    assert!((price.cost.expect("a priced route") - expected).abs() < 1e-12);
-    let selected =
-        select_without_overqualification(input(vec![priced], req(20.0, 0.0), Extra::default()))
-            .expect("the sole adequate route stays selectable");
+    let selected = select(uncovered_plan(Some(15.0), false));
+    let price = selected.score.objective.task_pricing.as_ref().unwrap();
+    assert!(price.unpriced_dimensions.is_empty());
+    assert!((price.normalized_cost - expected).abs() < 1e-12);
     let explanation = selected.explanation.join("\n");
     assert!(!selected.score.objective.price_unknown, "{explanation}");
     assert!(
@@ -5203,14 +3755,7 @@ fn uncovered_plan_names_the_missing_multiplier_or_prices_at_list() {
     // than the missing plan pricing.
     let mut without_rates = uncovered_plan(Some(15.0), true);
     without_rates.cost_per_m_tok_out = None;
-    without_rates.class_vector = Some(vector.clone());
-    without_rates.class_vector_is_overlay = true;
-    let selected = select_without_overqualification(input(
-        vec![without_rates],
-        req(20.0, 0.0),
-        Extra::default(),
-    ))
-    .expect("the sole adequate route stays selectable");
+    let selected = select(without_rates);
     let explanation = selected.explanation.join("\n");
     assert!(selected.score.objective.price_unknown, "{explanation}");
 }

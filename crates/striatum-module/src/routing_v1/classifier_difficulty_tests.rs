@@ -180,7 +180,7 @@ fn finished(harness: &Harness, name: &str, requirements: Value, count: usize, to
             .unwrap();
         harness
             .store()
-            .record_usage_delivery_for_decision(
+            .seed_report_usage(
                 &UsageObservation {
                     id: id.clone(),
                     route_key: FLASH.into(),
@@ -191,8 +191,6 @@ fn finished(harness: &Harness, name: &str, requirements: Value, count: usize, to
                     cache_write_tokens: Some(0.0),
                     output_tokens: 0.0,
                     reasoning_tokens: Some(0.0),
-                    duration_ms: 1.0,
-                    workload_class: None,
                     account_key: None,
                     observed_at: (crate::now_ms() as i64 - 2 * DAY_MS) as f64,
                 },

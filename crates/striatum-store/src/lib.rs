@@ -19,15 +19,11 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use striatum_core::canonical_scores::resolve_canonical_scores;
 use striatum_core::model_facts::{
-    ClassVector, Confidence, FamilySource, GrandFamily, ModelFact, ModelPromptDefaults,
-    ModelScores, CLASS_VECTOR_TRAILING_WINDOW_DAYS, CLASS_VECTOR_TRAILING_WINDOW_MS,
-    ENUMERATED_WORKLOAD_CLASSES,
+    Confidence, FamilySource, GrandFamily, ModelFact, ModelPromptDefaults, ModelScores,
 };
 use striatum_core::model_router::ModelRouteStateSnapshot;
 use striatum_core::quota::quota_poll::reading_log_retention_cutoff;
-use striatum_core::route_state_store::{
-    QuotaReadingLogRow, QuotaStaleDisclosure, UsageRecordResult,
-};
+use striatum_core::route_state_store::{QuotaReadingLogRow, QuotaStaleDisclosure};
 use striatum_core::{
     derive_provider_key, fact_to_route, failure_backoff_transition, CatalogFactField,
     CooldownState, DecisionInput, DecisionOutcomeUpdate, DecisionRow, FactSource,
@@ -195,8 +191,7 @@ pub use routing_checkpoints::{
     PersistedAccountReading, PersistedProviderCompleteness, PersistedQuotaSnapshot,
     PersistedVaultRoster,
 };
-use usage_measurements::CachedClassVector;
-pub use usage_measurements::{OBSERVED_SPEED_SAMPLES_SQL, WORKLOAD_CLASS_USAGE_SAMPLES_SQL};
+pub use usage_measurements::OBSERVED_SPEED_SAMPLES_SQL;
 
 const ROUTE_STATE_NAMESPACE: &str = "route_state";
 
@@ -354,7 +349,7 @@ const MIGRATION_068: &str = include_str!("../migrations/068_account_demand_by_ac
 const MIGRATION_069: &str = include_str!("../migrations/069_task_workload.sql");
 const MIGRATION_071: &str = include_str!("../migrations/071_service_tiers.sql");
 
-fn route_state_migrations() -> [Migration; 113] {
+fn route_state_migrations() -> [Migration; 114] {
     [
         Migration {
             version: 1,
@@ -806,6 +801,10 @@ fn route_state_migrations() -> [Migration; 113] {
             statements: include_str!("../migrations/114_model_facts_provider_model_index.sql"),
         },
         Migration {
+            version: 115,
+            statements: include_str!("../migrations/115_retire_usage_class_index.sql"),
+        },
+        Migration {
             version: 116,
             statements: include_str!("../migrations/116_selection_admission_explain_index.sql"),
         },
@@ -955,19 +954,6 @@ pub struct SqliteRouteStateStore {
     after_history: close_diagnostics::NextCloseStep,
     close_progress: Option<StoreCloseProgress>,
     call_counts: call_counts::RoutingCallBuffer,
-    /// Class vectors are means over every complete token profile in a seven-day
-    /// window, recomputed from the whole population on every route selection
-    /// before this cache existed (Loop R184: 1.9 million VM steps per selection
-    /// at 100k profiles). A computed vector is reused until a usage write
-    /// changes that class's population (its entry in `class_generations`
-    /// moves) or the window's minute boundary passes, so selection pays the
-    /// scan at most once a minute per class while that class is quiet and never
-    /// serves a vector that predates a write to it. Usage of another class, or
-    /// a write that only fills columns outside the token profile, leaves the
-    /// cached vector in place.
-    class_vectors: Mutex<HashMap<String, CachedClassVector>>,
-    /// One generation per entry of `ENUMERATED_WORKLOAD_CLASSES`, in order.
-    class_generations: [AtomicU64; ENUMERATED_WORKLOAD_CLASSES.len()],
     /// Same-model score disagreements already logged by this process, so a
     /// read on every selection does not repeat the same warning.
     reported_score_conflicts: Mutex<HashSet<String>>,

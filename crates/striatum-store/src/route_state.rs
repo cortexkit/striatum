@@ -611,9 +611,6 @@ impl RouteStateStore for SqliteRouteStateStore {
             .map_err(err)
     }
 
-    fn record_usage_delivery(&self, obs: &UsageObservation) -> RouteStateResult<UsageRecordResult> {
-        self.record_usage_delivery_with_decision(obs, None)
-    }
     fn append_quota_readings(&self, rows: &[QuotaReadingLogRow]) -> RouteStateResult<usize> {
         if rows.is_empty() {
             return Ok(0);
@@ -670,41 +667,6 @@ impl RouteStateStore for SqliteRouteStateStore {
             return Ok(None);
         }
         self.get_observed_speed_for_tier(route_key, None, None, now)
-    }
-
-    fn get_class_vector(
-        &self,
-        workload_class: &str,
-        now: f64,
-    ) -> RouteStateResult<Option<ClassVector>> {
-        if !ENUMERATED_WORKLOAD_CLASSES.contains(&workload_class) {
-            return Ok(None);
-        }
-        let generation = self.class_generation(workload_class);
-        let window_minute = (now / 60_000.0).floor() as i64;
-        if let Some(cached) = self
-            .class_vectors
-            .lock()
-            .expect("class vector cache poisoned")
-            .get(workload_class)
-        {
-            if cached.class_generation == generation && cached.window_minute == window_minute {
-                return Ok(cached.vector.clone());
-            }
-        }
-        let vector = self.compute_class_vector(workload_class, now)?;
-        self.class_vectors
-            .lock()
-            .expect("class vector cache poisoned")
-            .insert(
-                workload_class.to_string(),
-                CachedClassVector {
-                    class_generation: generation,
-                    window_minute,
-                    vector: vector.clone(),
-                },
-            );
-        Ok(vector)
     }
 
     fn get_facts_with_observed_speed(

@@ -692,7 +692,7 @@ async fn real_history_lends_the_answered_routes_workload_and_iq_profile() {
                 )
                 .unwrap();
             h.store()
-                .record_usage_delivery_for_decision(
+                .seed_report_usage(
                     &UsageObservation {
                         id: id.clone(),
                         route_key: C.into(),
@@ -703,8 +703,6 @@ async fn real_history_lends_the_answered_routes_workload_and_iq_profile() {
                         cache_write_tokens: Some(0.0),
                         output_tokens: output,
                         reasoning_tokens: Some(0.0),
-                        duration_ms: 1000.0,
-                        workload_class: None,
                         account_key: None,
                         observed_at: (1_800_000_000_000 - 2 * TASK_CLOSE_MS) as f64,
                     },

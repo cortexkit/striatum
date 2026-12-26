@@ -2,9 +2,7 @@
 
 use crate::account_selection::admission::after_roster_prepared;
 use crate::account_selection::block_recovery::repair_route_fences;
-use crate::account_selection::class_context::{
-    before_launch_command, CONTEXT_LOADS, LEGACY_CONTEXT_REPAIRS,
-};
+use crate::account_selection::class_context::{before_launch_command, CONTEXT_LOADS};
 use std::sync::Arc;
 
 use cortexkit_claustrum_client::{ListedCredential, ScopedCredentialListing};
@@ -5601,6 +5599,7 @@ fn s4b_seed_trigger(
             )).unwrap();
         }
         "size" => {
+            // Fresh headroom removes the size refusal in one repair command.
             harness
                 .store()
                 .record_account_size_refusal(&striatum_store::AccountSizeRefusal {
@@ -5615,14 +5614,18 @@ fn s4b_seed_trigger(
             oauth_weekly_reading_at(10.0, reset, now);
         }
         "route_headroom" => {
+            // The newer headroom reading clears the fenced route in one commit.
             s4b_route(harness, now - 100, reset);
             oauth_weekly_reading_at(10.0, reset, now);
         }
         "route_reset" => {
+            // The changed quota window ends the old route fence in one commit.
             s4b_route(harness, now - 100, reset + 3_600_000);
             oauth_weekly_reading_at(100.0, reset, now);
         }
         "quota_create" | "quota_reset" | "quota_headroom" => {
+            // The hold is respectively created, rekeyed to the new window,
+            // or cleared by headroom. Each update is one repair command.
             oauth_weekly_reading_at(100.0, reset + 3_600_000, now - 100);
             s4b_refusal(harness, now - 100);
             if trigger != "quota_create" {
@@ -5639,6 +5642,7 @@ fn s4b_seed_trigger(
             );
         }
         "account" => {
+            // Matching headroom clears the existing account fence in one repair.
             exhaust_oauth(harness, "synthetic");
             oauth_weekly_reading_at(10.0, reset, now);
             // The seeded account fence is for the five-hour pool, so recovery
@@ -5769,17 +5773,9 @@ struct S4bReplayStep {
     admission: Value,
 }
 
-async fn s4b_replay(legacy: bool) -> Vec<S4bReplayStep> {
+async fn s4b_replay() -> Vec<S4bReplayStep> {
     let mut inputs = striatum_store::replay::Inputs::new(NOW as i64 + 10_000);
     let _replay = inputs.install();
-    struct ResetLegacy;
-    impl Drop for ResetLegacy {
-        fn drop(&mut self) {
-            LEGACY_CONTEXT_REPAIRS.store(false, std::sync::atomic::Ordering::SeqCst);
-        }
-    }
-    let _reset = ResetLegacy;
-    LEGACY_CONTEXT_REPAIRS.store(legacy, std::sync::atomic::Ordering::SeqCst);
     let (harness, mut credentials) = setup("synthetic", false);
     let caller = harness.bind(reserved(OWNER), None).await;
     let runner = harness.bind(reserved(RUNNER), None).await;
@@ -5844,36 +5840,35 @@ async fn s4b_replay(legacy: bool) -> Vec<S4bReplayStep> {
 }
 
 #[tokio::test]
-async fn s4b_trigger_sequences_match_pre_read_first_rows_context_picks_and_admissions() {
+async fn repair_sequence_keeps_rows_context_picks_and_admissions_repeatable() {
     let _clock = crate::InjectedClock::set(NOW + 10_000);
     // Replay inputs keep all generated identities and answers comparable;
     // nothing is masked, including admission answers and persisted claim owners.
-    let before = s4b_replay(true).await;
-    let after = s4b_replay(false).await;
-    for (index, (before, after)) in before.iter().zip(&after).enumerate() {
-        assert_eq!(before, after, "trigger sequence diverged at step {index}");
-    }
+    let first = s4b_replay().await;
+    let repeat = s4b_replay().await;
+    assert_eq!(first, repeat);
 }
 
 #[tokio::test]
-async fn s4b_selection_reserving_a_probe_keeps_its_commit_count() {
+async fn selecting_with_a_due_probe_commits_the_reservation_once() {
     let _clock = crate::InjectedClock::set(NOW);
     let mut counts = Vec::new();
-    for legacy in [true, false] {
+    for due_probe in [false, true] {
         let _replay = striatum_store::replay::Inputs::new(NOW as i64).install();
         let (harness, _) = setup("synthetic", false);
-        crate::credential_fences::record(
-            harness.store(),
-            &harness.credentials(),
-            &CredentialRefusal {
-                provider_id: "synthetic".into(),
-                credential_id: "oauth:test".into(),
-                code: "ENTITLEMENT_ERROR".into(),
-            },
-            NOW as i64 - 7_200_000,
-        )
-        .unwrap();
-        LEGACY_CONTEXT_REPAIRS.store(legacy, std::sync::atomic::Ordering::SeqCst);
+        if due_probe {
+            crate::credential_fences::record(
+                harness.store(),
+                &harness.credentials(),
+                &CredentialRefusal {
+                    provider_id: "synthetic".into(),
+                    credential_id: "oauth:test".into(),
+                    code: "ENTITLEMENT_ERROR".into(),
+                },
+                NOW as i64 - 7_200_000,
+            )
+            .unwrap();
+        }
         let caller = harness.bind(reserved(OWNER), None).await;
         let commits = harness.store().writer_commit_count_for_test();
         let selected = caller
@@ -5882,7 +5877,6 @@ async fn s4b_selection_reserving_a_probe_keeps_its_commit_count() {
                 &json!({"consumer":"mason","requirements":{"iq":30}}),
             )
             .await;
-        LEGACY_CONTEXT_REPAIRS.store(false, std::sync::atomic::Ordering::SeqCst);
         assert_eq!(selected.0, FrameType::Response, "{}", selected.1);
         counts.push(harness.store().writer_commit_count_for_test() - commits);
         let runner = harness.bind(reserved(RUNNER), None).await;
@@ -5892,14 +5886,20 @@ async fn s4b_selection_reserving_a_probe_keeps_its_commit_count() {
                 &account_request("synthetic", "reserved-elsewhere"),
             )
             .await;
-        assert_eq!(
-            reserved.1["code"], "account_pool_exhausted",
-            "selection must really reserve the only subscription probe: {}",
-            reserved.1
-        );
+        if due_probe {
+            assert_eq!(
+                reserved.1["code"], "account_pool_exhausted",
+                "selection must really reserve the only subscription probe: {}",
+                reserved.1
+            );
+        } else {
+            assert_eq!(reserved.0, FrameType::Response, "{}", reserved.1);
+        }
     }
     assert!(counts[0] > 0);
-    assert_eq!(counts[0], counts[1]);
+    // Both selections record a decision. Only the due probe also binds its
+    // authorization in a writer command before that decision is recorded.
+    assert_eq!(counts[1], counts[0] + 1);
 }
 
 #[tokio::test]

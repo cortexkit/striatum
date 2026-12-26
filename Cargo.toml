@@ -13,11 +13,6 @@ debug = "line-tables-only"
 [profile.test]
 debug = "line-tables-only"
 
-[profile.release-heapprof]
-inherits = "release"
-debug = 1
-strip = false
-
 [workspace.dependencies]
 cortexkit-claustrum-client = "=0.24.0"
 subc-protocol = "=0.40.13"

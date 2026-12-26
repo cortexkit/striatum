@@ -319,9 +319,7 @@ mod tests {
             cache_write_tokens: Some(33.0),
             output_tokens: 55.0,
             reasoning_tokens: Some(44.0),
-            duration_ms: 1_000.0,
             // The coarse class stays independent of the decision's consumer.
-            workload_class: Some("ephemeral".into()),
             account_key: None,
             observed_at: at as f64,
         }
@@ -329,7 +327,7 @@ mod tests {
 
     fn usage(store: &SqliteRouteStateStore, id: &str, decision: &str, at: i64) {
         store
-            .record_usage_delivery_for_decision(&observation(id, at), decision)
+            .seed_report_usage(&observation(id, at), decision)
             .unwrap();
     }
 
@@ -403,19 +401,16 @@ mod tests {
         let (request_tx, request_rx) = mpsc::channel();
         let request = std::thread::spawn(move || {
             request_tx
-                .send(store.record_usage_delivery(&observation("foreground", NOW)))
+                .send(store.seed_report_usage(&observation("foreground", NOW), ""))
                 .unwrap();
         });
         let response = request_rx.recv_timeout(Duration::from_millis(500));
         release_tx.send(()).unwrap();
         refresh.join().unwrap().unwrap();
         request.join().unwrap();
-        assert!(
-            response
-                .expect("request waited for the paused profile reader")
-                .unwrap()
-                .usage_recorded
-        );
+        assert!(response
+            .expect("request waited for the paused profile reader")
+            .unwrap());
     }
 
     #[test]
@@ -595,7 +590,7 @@ mod tests {
         let mut silent = observation("silent", previous + 1);
         silent.provider_id = "silent".into();
         silent.cache_write_tokens = None;
-        store.record_usage_delivery(&silent).unwrap();
+        store.seed_report_usage(&silent, "").unwrap();
         let mut changes = store.task_usage_changes(previous, NOW).unwrap();
         let refs = |tasks: &[ClosedTaskUsage]| -> Vec<String> {
             tasks.iter().map(|task| task.task_ref.clone()).collect()
@@ -643,9 +638,7 @@ mod tests {
         assert!(!rows[0].multi_provider);
         let mut second = observation("u2", NOW - 2 * DAY_MS);
         second.provider_id = "other-provider".into();
-        store
-            .record_usage_delivery_for_decision(&second, "d")
-            .unwrap();
+        store.seed_report_usage(&second, "d").unwrap();
         let rows = store.closed_task_usage(NOW).unwrap();
         assert_eq!(rows[0].provider_id, None);
         assert!(rows[0].multi_provider);
@@ -667,7 +660,7 @@ mod tests {
             let mut row = observation(id, at);
             row.provider_id = provider.into();
             row.cache_write_tokens = cache_write;
-            store.record_usage_delivery(&row).unwrap();
+            store.seed_report_usage(&row, "").unwrap();
         }
         let rows = store.provider_token_reporting(NOW).unwrap();
         assert_eq!(
@@ -841,10 +834,8 @@ mod tests {
         );
         assert_eq!(store.get_decisions_for_task("wi:one").unwrap().len(), 1);
         let obs = observation("u", NOW - 2 * DAY_MS);
-        store.record_usage_delivery(&obs).unwrap();
-        assert!(store.closed_task_usage(NOW).unwrap().is_empty());
-        store.record_usage_delivery_for_decision(&obs, "d").unwrap();
-        store.record_usage_delivery_for_decision(&obs, "d").unwrap();
+        assert!(store.seed_report_usage(&obs, "d").unwrap());
+        assert!(!store.seed_report_usage(&obs, "d").unwrap());
         decision(
             &store,
             "other",
@@ -854,41 +845,27 @@ mod tests {
             75.0,
             NOW,
         );
-        store
-            .record_usage_delivery_for_decision(&obs, "other")
-            .unwrap();
+        assert!(!store.seed_report_usage(&obs, "other").unwrap());
         let tasks = store.closed_task_usage(NOW).unwrap();
         assert_eq!(tasks.len(), 1);
         assert_eq!(tasks[0].task_ref, "wi:one");
         assert_eq!(tasks[0].workload, "mason");
         assert_eq!(tasks[0].totals.fresh_input, Some(11.0));
-        let stored: (String, String, String) = store
+        let stored: (String, String) = store
             .store
             .with_conn(|c: &Connection| {
                 c.query_row(
-                    "SELECT task_id, task_workload, workload_class FROM model_route_usage WHERE id='u'",
+                    "SELECT task_id, task_workload FROM model_route_usage WHERE id='u'",
                     [],
-                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                    |r| Ok((r.get(0)?, r.get(1)?)),
                 )
             })
             .unwrap();
-        assert_eq!(
-            stored,
-            ("wi:one".into(), "mason".into(), "ephemeral".into())
-        );
-        let class = store
-            .get_class_vector("ephemeral", NOW as f64)
-            .unwrap()
-            .unwrap();
-        assert_eq!(class.sample_count, 1);
-        assert_eq!(class.fresh_input, 11.0);
+        assert_eq!(stored, ("wi:one".into(), "mason".into()));
 
         decision(&store, "untagged", None, "mason", ("sol", None), 45.0, NOW);
         usage(&store, "anonymous", "untagged", NOW - 2 * DAY_MS);
         assert_eq!(store.closed_task_usage(NOW).unwrap(), tasks);
-        assert!(store
-            .record_usage_delivery_for_decision(&observation("unknown", NOW), "missing")
-            .is_err());
     }
 
     #[test]
@@ -1135,7 +1112,7 @@ mod tests {
         obs.cache_write_tokens = None;
         obs.cached_read_tokens = None;
         obs.reasoning_tokens = Some(100.0);
-        store.record_usage_delivery_for_decision(&obs, "z").unwrap();
+        store.seed_report_usage(&obs, "z").unwrap();
         let tasks = store.closed_task_usage(NOW).unwrap();
         assert_eq!(tasks[0].iq_bucket, Some(4));
         assert_eq!(
@@ -1162,7 +1139,7 @@ mod tests {
         }
         obs.id = "missing-reasoning".into();
         obs.reasoning_tokens = None;
-        store.record_usage_delivery_for_decision(&obs, "z").unwrap();
+        store.seed_report_usage(&obs, "z").unwrap();
         assert_eq!(
             store.closed_task_usage(NOW).unwrap()[0]
                 .totals

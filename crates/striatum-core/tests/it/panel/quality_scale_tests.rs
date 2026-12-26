@@ -159,7 +159,7 @@ fn a_score_at_or_above_the_strongest_model_changes_no_bar_or_choice() {
 #[test]
 fn a_model_above_the_scale_pays_the_same_surcharge_as_one_exactly_at_it() {
     let surcharges = |iq: f64, quality: Option<f64>| {
-        price_selection_shortlist(request(facts(), iq, 0.0), &config(quality), true, true)
+        price_selection_shortlist(request(facts(), iq, 0.0), &config(quality))
             .unwrap()
             .routes
             .into_iter()

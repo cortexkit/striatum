@@ -123,7 +123,7 @@ fn selection_catalog_and_speed_reads_only_take_the_writer_for_the_change_key() {
         assert_eq!(store.writer_commit_count_for_test(), commits);
         assert!(
             writer_steps.load(Ordering::Relaxed) < 100,
-            "facts, class vectors and speed seeks must run on a reader"
+            "facts and speed seeks must run on a reader"
         );
         if let Some(previous) = previous {
             assert!(Arc::ptr_eq(&previous, &snapshot));

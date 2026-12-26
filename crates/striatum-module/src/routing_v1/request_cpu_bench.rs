@@ -235,7 +235,6 @@ async fn panel_select_request_cpu() {
                 .collect()
         };
         assert_eq!(picks(&warm), expected, "{warm}");
-        // The remote profiling helper resets its counters after this warmup.
         let mut measured = Samples::default();
         for _ in 0..samples {
             let answer = call(
@@ -259,7 +258,6 @@ async fn panel_select_request_cpu() {
             "{label} picks={}",
             serde_json::to_string(&expected).unwrap()
         );
-        // The remote profiling helper prints inclusive CPU per call here.
     }
 }
 

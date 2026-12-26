@@ -134,7 +134,6 @@ impl CompiledPolicy {
                 ModelRoutingPolicyInput {
                     exclude: clean_spec_entries(config.model_routing.exclude.all.clone()),
                     subscription: clean_spec_entries(config.model_routing.subscription.clone()),
-                    score_alias: BTreeMap::new(),
                 },
             ),
             allocator_default: allocator(None),
@@ -1581,6 +1580,47 @@ mod live_snapshot_tests {
     }
 
     #[test]
+    fn live_policy_defaults_and_publishes_prompt_cache_and_routing_edits() {
+        let scratch = cortexkit_test_support::ScratchDir::new("live-policy-default-and-edit");
+        let path = scratch.path().join("routing.jsonc");
+        let now = Instant::now();
+        let missing = live_config_at(&path, now).unwrap();
+        assert_eq!(
+            missing.operator_policy(),
+            ModelRoutingPolicyInput::default()
+        );
+        assert!(missing.providers_without_prompt_cache().is_empty());
+
+        crate::test_config::write(
+            &path,
+            r#"{"providers":{"first":{"prompt_cache":false,"pin_only":true}}}"#,
+        )
+        .unwrap();
+        live_config_at(&path, now).unwrap();
+        let first = live_config_at(&path, now + RELOAD_DEBOUNCE).unwrap();
+        assert_eq!(first.providers_without_prompt_cache(), ["first"]);
+        assert_eq!(first.operator_policy().exclude, ["first"]);
+
+        crate::test_config::write(
+            &path,
+            r#"{"providers":{"second":{"prompt_cache":false,"pin_only":true}}}"#,
+        )
+        .unwrap();
+        let edit_time = now + RELOAD_DEBOUNCE;
+        assert!(Arc::ptr_eq(
+            &first,
+            &live_config_at(&path, edit_time).unwrap()
+        ));
+        let second = live_config_at(&path, edit_time + RELOAD_DEBOUNCE).unwrap();
+        assert_eq!(second.providers_without_prompt_cache(), ["second"]);
+        assert_eq!(second.operator_policy().exclude, ["second"]);
+        assert_ne!(
+            operator_policy_revision(first.operator_policy_ref()),
+            operator_policy_revision(second.operator_policy_ref())
+        );
+    }
+
+    #[test]
     fn changed_config_is_debounced_and_in_flight_snapshot_stays_immutable() {
         let dir = cortexkit_test_support::scratch_root()
             .join(format!("routing-config-debounce-{}", std::process::id()));
@@ -1622,25 +1662,6 @@ mod live_snapshot_tests {
         assert!(Arc::ptr_eq(&published, &retained));
         std::fs::remove_dir_all(dir).unwrap();
     }
-}
-
-#[derive(Debug, Clone)]
-#[cfg(test)]
-struct PromptCacheProvidersCache {
-    /// Freshness key is (mtime, byte length), not mtime alone: two writes can
-    /// land inside one filesystem clock tick (Linux coarse clocks tick ~4ms;
-    /// the CI runner hit it deterministically), and a same-tick same-length
-    /// rewrite is the only shape this still misses. See memory rule: a check
-    /// whose resolution limit coincides with its use is worse than absent.
-    modified_at: Option<SystemTime>,
-    byte_len: Option<u64>,
-    providers: Vec<String>,
-}
-
-#[cfg(test)]
-fn prompt_cache_providers_cache() -> &'static Mutex<HashMap<PathBuf, PromptCacheProvidersCache>> {
-    static CACHE: OnceLock<Mutex<HashMap<PathBuf, PromptCacheProvidersCache>>> = OnceLock::new();
-    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
 #[derive(Debug, Deserialize, Serialize, Clone, JsonSchema)]
@@ -2607,204 +2628,6 @@ pub fn apply_live_selection_config(
     Ok(LiveConfig::new(config, document).apply(facts))
 }
 
-/// Read the cache capability deny-list for the gather-seat preference. The file
-/// is checked at selection time so changing this operational policy does not need a
-/// routing-module restart, but the JSONC is reparsed only after its mtime changes.
-/// A missing file or missing field uses the safe default.
-#[cfg(test)]
-pub fn read_providers_without_prompt_cache(path: &Path) -> Result<Vec<String>, String> {
-    read_providers_without_prompt_cache_with_reader(path, |path| {
-        std::fs::read_to_string(path)
-            .map_err(|error| format!("reading {}: {error}", path.display()))
-    })
-}
-
-#[cfg(test)]
-fn read_providers_without_prompt_cache_with_reader<F>(
-    path: &Path,
-    read_file: F,
-) -> Result<Vec<String>, String>
-where
-    F: FnOnce(&Path) -> Result<String, String>,
-{
-    let (modified_at, byte_len) = match std::fs::metadata(path) {
-        Ok(metadata) => {
-            let modified = metadata.modified().map(Some).map_err(|error| {
-                format!("reading modification time for {}: {error}", path.display())
-            })?;
-            (modified, Some(metadata.len()))
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => (None, None),
-        Err(error) => return Err(format!("reading metadata for {}: {error}", path.display())),
-    };
-    let mut cache = prompt_cache_providers_cache()
-        .lock()
-        .map_err(|_| "prompt-cache provider cache lock poisoned".to_string())?;
-    if let Some(cached) = cache.get(path) {
-        if cached.modified_at == modified_at && cached.byte_len == byte_len {
-            return Ok(cached.providers.clone());
-        }
-    }
-
-    let providers = match modified_at {
-        None => Ok(Vec::new()),
-        Some(_) => read_file(path).and_then(|doc| {
-            let json = jsonc_to_json(&doc)
-                .map_err(|message| format!("invalid jsonc in {}: {message}", path.display()))?;
-            let config = parse_config(&json)?;
-            let mut providers = config
-                .model_routing
-                .providers_without_prompt_cache
-                .into_iter()
-                .map(|provider| provider.trim().to_string())
-                .filter(|provider| !provider.is_empty())
-                .collect::<Vec<_>>();
-            providers.sort();
-            providers.dedup();
-            Ok(providers)
-        }),
-    };
-
-    match providers {
-        Ok(providers) => {
-            cache.insert(
-                path.to_path_buf(),
-                PromptCacheProvidersCache {
-                    modified_at,
-                    byte_len,
-                    providers: providers.clone(),
-                },
-            );
-            Ok(providers)
-        }
-        Err(error) => {
-            // A malformed live edit must not leave a previously parsed policy in
-            // the cache: the caller falls back to the default until it is repaired.
-            cache.remove(path);
-            Err(error)
-        }
-    }
-}
-
-/// The operator's routing policy as it was last read, keyed by config path.
-#[derive(Debug, Clone)]
-#[cfg(test)]
-struct OperatorPolicyCache {
-    /// Freshness key of the document behind `policy`: (mtime, byte length). Same
-    /// two-part key as the prompt-cache provider list, for the same reason: two
-    /// writes can land inside one filesystem clock tick.
-    key: (Option<SystemTime>, Option<u64>),
-    /// The last document that parsed. A malformed live edit keeps this value: an
-    /// operator who breaks their config while editing must not silently lose the
-    /// fence and have routing start picking the models they excluded.
-    policy: ModelRoutingPolicyInput,
-    /// Freshness key of the malformed document already reported, so a broken file
-    /// logs once per edit rather than once per selection.
-    reported_failure: Option<(Option<SystemTime>, Option<u64>)>,
-}
-
-#[cfg(test)]
-fn operator_policy_cache() -> &'static Mutex<HashMap<PathBuf, OperatorPolicyCache>> {
-    static CACHE: OnceLock<Mutex<HashMap<PathBuf, OperatorPolicyCache>>> = OnceLock::new();
-    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
-}
-
-/// The operator's `model_routing` policy from the routing-owned config.
-///
-/// This is the routing fence, so it never fails into an empty policy: a missing
-/// file or missing field IS an empty policy (the operator excluded nothing), but a
-/// malformed file keeps the last policy that parsed and logs once per edit. The
-/// file is re-read only after its mtime or length changes, so selection reads it
-/// on the hot path without re-parsing per request and an operator edit takes
-/// effect on the next selection with no restart.
-#[cfg(test)]
-pub fn read_operator_routing_policy(path: &Path) -> ModelRoutingPolicyInput {
-    live_config(path).operator_policy()
-}
-
-#[cfg(test)]
-fn read_operator_routing_policy_with_reader<F>(path: &Path, read_file: F) -> ModelRoutingPolicyInput
-where
-    F: FnOnce(&Path) -> Result<String, String>,
-{
-    let (key, missing) = match std::fs::metadata(path) {
-        Ok(metadata) => ((metadata.modified().ok(), Some(metadata.len())), false),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => ((None, None), true),
-        // Unreadable for another reason: fall through to the read, which reports
-        // the concrete error and preserves the last good policy.
-        Err(_) => ((None, None), false),
-    };
-
-    // A poisoned lock means some other thread panicked while holding a plain
-    // cache. Recover the map instead of returning an empty fence.
-    let mut cache = operator_policy_cache()
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    if let Some(cached) = cache.get(path) {
-        if cached.key == key || cached.reported_failure == Some(key) {
-            return cached.policy.clone();
-        }
-    }
-
-    let parsed = if missing {
-        Ok(ModelRoutingPolicyInput::default())
-    } else {
-        read_file(path).and_then(|doc| parse_operator_routing_policy(path, &doc))
-    };
-
-    match parsed {
-        Ok(policy) => {
-            cache.insert(
-                path.to_path_buf(),
-                OperatorPolicyCache {
-                    key,
-                    policy: policy.clone(),
-                    reported_failure: None,
-                },
-            );
-            policy
-        }
-        Err(error) => {
-            let last_good = cache.get(path).cloned();
-            let policy = last_good
-                .as_ref()
-                .map(|cached| cached.policy.clone())
-                .unwrap_or_default();
-            eprintln!(
-                "[striatum] operator routing policy {} is unusable ({error}); keeping the last good policy ({} exclusion entries)",
-                path.display(),
-                policy.exclude.len()
-            );
-            cache.insert(
-                path.to_path_buf(),
-                OperatorPolicyCache {
-                    // Keep the last GOOD document's key so repairing the file (or
-                    // reverting it) is seen as a change and re-read.
-                    key: last_good.map(|cached| cached.key).unwrap_or((None, None)),
-                    policy: policy.clone(),
-                    reported_failure: Some(key),
-                },
-            );
-            policy
-        }
-    }
-}
-
-#[cfg(test)]
-fn parse_operator_routing_policy(
-    path: &Path,
-    document: &str,
-) -> Result<ModelRoutingPolicyInput, String> {
-    let config = parse_config(document)
-        .map_err(|error| format!("invalid config in {}: {error}", path.display()))?;
-    let section = config.model_routing;
-    Ok(ModelRoutingPolicyInput {
-        exclude: clean_spec_entries(section.exclude.all),
-        subscription: clean_spec_entries(section.subscription),
-        score_alias: BTreeMap::new(),
-    })
-}
-
 fn clean_spec_entries(entries: Vec<String>) -> Vec<String> {
     entries
         .into_iter()
@@ -2914,8 +2737,6 @@ fn apply_overrides<S: RouteStateStore>(
                 subscription_multiplier: None,
                 score_provenance: ScoreProvenance::Curated,
                 eq_source: None,
-                class_vector: None,
-                class_vector_is_overlay: false,
                 upstream_status: None,
                 model_type: None,
                 model_kind: None,
@@ -3039,8 +2860,6 @@ mod tests {
             subscription_multiplier: None,
             score_provenance: ScoreProvenance::Curated,
             eq_source: None,
-            class_vector: None,
-            class_vector_is_overlay: false,
             upstream_status: None,
             model_type: None,
             model_kind: None,
@@ -3490,291 +3309,6 @@ mod tests {
         let config_path3 = dir.join("striatum-nan.jsonc");
         crate::test_config::write(&config_path3, r#"{"min_best_effort_adequacy":NaN}"#).unwrap();
         assert!(super::read_min_best_effort_adequacy(&config_path3).is_err());
-
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn prompt_cache_provider_policy_defaults_and_reloads() {
-        use std::sync::atomic::{AtomicU64, Ordering};
-
-        static TEST_COUNTER: AtomicU64 = AtomicU64::new(0);
-        let n = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let dir = cortexkit_test_support::scratch_root().join(format!(
-            "striatum-cache-policy-test-{}-{n}",
-            std::process::id()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-        let missing = dir.join("missing.jsonc");
-        assert_eq!(
-            read_providers_without_prompt_cache(&missing).unwrap(),
-            Vec::<String>::new()
-        );
-
-        let path = dir.join("striatum.jsonc");
-        crate::test_config::write(
-            &path,
-            r#"{"providers":{"ollama-cloud":{"prompt_cache":false},"custom":{"prompt_cache":false}}}"#,
-        )
-        .unwrap();
-        assert_eq!(
-            read_providers_without_prompt_cache(&path).unwrap(),
-            vec!["custom", "ollama-cloud"]
-        );
-        crate::test_config::write(
-            &path,
-            r#"{"providers":{"cacheless-two":{"prompt_cache":false}}}"#,
-        )
-        .unwrap();
-        assert_eq!(
-            read_providers_without_prompt_cache(&path).unwrap(),
-            vec!["cacheless-two"]
-        );
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn prompt_cache_provider_policy_caches_by_mtime_and_drops_bad_live_edits() {
-        use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-        use std::time::{Duration, UNIX_EPOCH};
-
-        static TEST_COUNTER: AtomicU64 = AtomicU64::new(0);
-        let n = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let dir = cortexkit_test_support::scratch_root().join(format!(
-            "striatum-cache-policy-mtime-test-{}-{n}",
-            std::process::id()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("striatum.jsonc");
-        let set_mtime = |seconds| {
-            let file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
-            file.set_times(
-                std::fs::FileTimes::new().set_modified(UNIX_EPOCH + Duration::from_secs(seconds)),
-            )
-            .unwrap();
-        };
-        let reads = AtomicUsize::new(0);
-        let read_file = |path: &std::path::Path| {
-            reads.fetch_add(1, Ordering::Relaxed);
-            std::fs::read_to_string(path).map_err(|error| error.to_string())
-        };
-
-        crate::test_config::write(&path, r#"{"providers":{"first":{"prompt_cache":false}}}"#)
-            .unwrap();
-        set_mtime(1_700_000_000);
-        assert_eq!(
-            read_providers_without_prompt_cache_with_reader(&path, read_file).unwrap(),
-            vec!["first"]
-        );
-        assert_eq!(
-            read_providers_without_prompt_cache_with_reader(&path, read_file).unwrap(),
-            vec!["first"]
-        );
-        assert_eq!(
-            reads.load(Ordering::Relaxed),
-            1,
-            "unchanged mtime reused cache"
-        );
-
-        crate::test_config::write(&path, r#"{"providers":{"second":{"prompt_cache":false}}}"#)
-            .unwrap();
-        set_mtime(1_700_000_001);
-        assert_eq!(
-            read_providers_without_prompt_cache_with_reader(&path, read_file).unwrap(),
-            vec!["second"]
-        );
-        assert_eq!(
-            reads.load(Ordering::Relaxed),
-            2,
-            "changed mtime reparsed config"
-        );
-
-        crate::test_config::write(&path, "{ not jsonc").unwrap();
-        set_mtime(1_700_000_002);
-        assert!(read_providers_without_prompt_cache_with_reader(&path, read_file).is_err());
-        assert_eq!(reads.load(Ordering::Relaxed), 3);
-
-        crate::test_config::write(
-            &path,
-            r#"{"providers":{"repaired":{"prompt_cache":false}}}"#,
-        )
-        .unwrap();
-        set_mtime(1_700_000_003);
-        assert_eq!(
-            read_providers_without_prompt_cache_with_reader(&path, read_file).unwrap(),
-            vec!["repaired"]
-        );
-        assert_eq!(
-            reads.load(Ordering::Relaxed),
-            4,
-            "parse failure did not serve stale policy"
-        );
-
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn operator_routing_policy_defaults_to_empty_and_reloads_on_edit() {
-        use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-        use std::time::{Duration, UNIX_EPOCH};
-
-        static TEST_COUNTER: AtomicU64 = AtomicU64::new(0);
-        let n = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let dir = cortexkit_test_support::scratch_root().join(format!(
-            "striatum-operator-policy-test-{}-{n}",
-            std::process::id()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-
-        // A missing file is an empty policy: the operator excluded nothing.
-        let missing = dir.join("missing.jsonc");
-        assert_eq!(
-            read_operator_routing_policy(&missing),
-            ModelRoutingPolicyInput::default()
-        );
-
-        let path = dir.join("striatum.jsonc");
-        let set_mtime = |seconds| {
-            let file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
-            file.set_times(
-                std::fs::FileTimes::new().set_modified(UNIX_EPOCH + Duration::from_secs(seconds)),
-            )
-            .unwrap();
-        };
-        let reads = AtomicUsize::new(0);
-        let read_file = |path: &std::path::Path| {
-            reads.fetch_add(1, Ordering::Relaxed);
-            std::fs::read_to_string(path).map_err(|error| error.to_string())
-        };
-
-        // Comments and trailing commas: the operator's real file is JSONC.
-        crate::test_config::write(
-            &path,
-            r#"{
-              // routing fence
-              "providers": {
-                "anthropic": {"pin_only": true},
-                "kimi-for-coding": {"subscription": true},
-                "ollama-cloud": {"subscription": true},
-                "opencode-go": {"subscription": true},
-              },
-              "models": {"ollama-cloud/glm-5.1": {"pin_only": true}},
-            }"#,
-        )
-        .unwrap();
-        set_mtime(1_700_000_000);
-        let first = read_operator_routing_policy_with_reader(&path, read_file);
-        assert_eq!(first.exclude, vec!["anthropic", "ollama-cloud/glm-5.1"]);
-        assert_eq!(
-            first.subscription,
-            vec!["kimi-for-coding", "ollama-cloud", "opencode-go"]
-        );
-        assert_eq!(
-            read_operator_routing_policy_with_reader(&path, read_file),
-            first
-        );
-        assert_eq!(
-            reads.load(Ordering::Relaxed),
-            1,
-            "unchanged mtime reused the cached policy"
-        );
-
-        // A live edit takes effect on the next read with no restart.
-        crate::test_config::write(&path, r#"{"providers":{"xai":{"pin_only":true}}}"#).unwrap();
-        set_mtime(1_700_000_001);
-        let reloaded = read_operator_routing_policy_with_reader(&path, read_file);
-        assert_eq!(reloaded.exclude, vec!["xai"]);
-        assert_eq!(reads.load(Ordering::Relaxed), 2, "changed mtime reparsed");
-
-        // An absent model_routing block is an empty policy, not a parse failure.
-        crate::test_config::write(&path, r#"{}"#).unwrap();
-        set_mtime(1_700_000_002);
-        assert_eq!(
-            read_operator_routing_policy_with_reader(&path, read_file),
-            ModelRoutingPolicyInput::default()
-        );
-
-        // Two policies differ by revision; the same policy hashes the same.
-        assert_ne!(
-            operator_policy_revision(&first),
-            operator_policy_revision(&reloaded)
-        );
-        assert_eq!(
-            operator_policy_revision(&first),
-            operator_policy_revision(&first.clone())
-        );
-
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn malformed_operator_config_keeps_the_last_good_policy_and_reports_once() {
-        use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-        use std::time::{Duration, UNIX_EPOCH};
-
-        static TEST_COUNTER: AtomicU64 = AtomicU64::new(0);
-        let n = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let dir = cortexkit_test_support::scratch_root().join(format!(
-            "striatum-operator-policy-broken-test-{}-{n}",
-            std::process::id()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("striatum.jsonc");
-        let set_mtime = |seconds| {
-            let file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
-            file.set_times(
-                std::fs::FileTimes::new().set_modified(UNIX_EPOCH + Duration::from_secs(seconds)),
-            )
-            .unwrap();
-        };
-        let reads = AtomicUsize::new(0);
-        let read_file = |path: &std::path::Path| {
-            reads.fetch_add(1, Ordering::Relaxed);
-            std::fs::read_to_string(path).map_err(|error| error.to_string())
-        };
-
-        crate::test_config::write(&path, r#"{"providers":{"anthropic":{"pin_only":true}}}"#)
-            .unwrap();
-        set_mtime(1_700_000_000);
-        assert_eq!(
-            read_operator_routing_policy_with_reader(&path, read_file).exclude,
-            vec!["anthropic"]
-        );
-
-        // Half-finished edit. The fence must NOT drop to empty: routing would
-        // immediately start selecting the very routes the operator excluded.
-        crate::test_config::write(&path, "{ \"model_routing\": { \"exclude\": [").unwrap();
-        set_mtime(1_700_000_001);
-        assert_eq!(
-            read_operator_routing_policy_with_reader(&path, read_file).exclude,
-            vec!["anthropic"],
-            "a malformed file keeps the last policy that parsed"
-        );
-        assert_eq!(reads.load(Ordering::Relaxed), 2);
-
-        // Still broken and unedited: no re-read, so no repeated report either.
-        assert_eq!(
-            read_operator_routing_policy_with_reader(&path, read_file).exclude,
-            vec!["anthropic"]
-        );
-        assert_eq!(
-            read_operator_routing_policy_with_reader(&path, read_file).exclude,
-            vec!["anthropic"]
-        );
-        assert_eq!(
-            reads.load(Ordering::Relaxed),
-            2,
-            "a broken file is reported once per edit, not once per selection"
-        );
-
-        // Repairing it is an edit, so the new policy is picked up.
-        crate::test_config::write(&path, r#"{"providers":{"xai":{"pin_only":true}}}"#).unwrap();
-        set_mtime(1_700_000_002);
-        assert_eq!(
-            read_operator_routing_policy_with_reader(&path, read_file).exclude,
-            vec!["xai"]
-        );
-        assert_eq!(reads.load(Ordering::Relaxed), 3);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

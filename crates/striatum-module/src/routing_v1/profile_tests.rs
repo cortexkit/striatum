@@ -68,7 +68,7 @@ async fn select_does_not_read_task_profiles_from_the_store() {
     let (harness, route) = configured().await;
     let connection = rusqlite::Connection::open(harness.store_path()).unwrap();
     // Only the task aggregation query requires this index. Ordinary routing
-    // fact, speed and cold-start class-vector reads still work without it.
+    // fact and speed reads still work without it.
     connection
         .execute_batch("DROP INDEX model_route_usage_task_idx")
         .unwrap();

@@ -247,6 +247,38 @@ fn broca_account_limits_keep_route_neutral_and_named_accounts_try_fresh_admissio
 }
 
 #[tokio::test]
+async fn record_usage_refuses_non_speed_deliveries() {
+    let (harness, _) = core("record-usage-requires-speed").await;
+    let coordination = coordination(&harness).await;
+    let mut body = json!({
+        "messageID":"retired-usage", "providerID":"fake", "modelID":"fake",
+        "variant":"standard", "outputTokens":100, "createdMs":0, "completedMs":1000
+    });
+    for speed_sample in [None, Some(false)] {
+        if let Some(value) = speed_sample {
+            body["speed_sample"] = json!(value);
+        }
+        let (ty, reply) = coordination.call("route.record_usage", &body).await;
+        assert_eq!(ty, subc_protocol::FrameType::Error, "{reply}");
+        assert_eq!(reply["code"], "invalid_request");
+        assert!(reply.to_string().contains("speed_sample"), "{reply}");
+    }
+    let (ty, reply) = coordination
+        .call("route.record_usage", &json!({"speed_sample":"true"}))
+        .await;
+    assert_eq!(ty, subc_protocol::FrameType::Error, "{reply}");
+    assert_eq!(reply["code"], "invalid_request");
+    assert!(reply.to_string().contains("speed_sample"), "{reply}");
+    let conn = rusqlite::Connection::open(harness.store_path()).unwrap();
+    let count: i64 = conn
+        .query_row("SELECT count(*) FROM model_route_usage", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    assert_eq!(count, 0);
+}
+
+#[tokio::test]
 async fn broca_generation_multi_entry_keeps_two_speed_samples_without_a_token_total() {
     let (harness, _) = core("core-generation-speed-samples").await;
     let coordination = coordination(&harness).await;
@@ -322,11 +354,6 @@ async fn no_token_relay_state(label: &str, kind: &str) {
             .unwrap(),
         0
     );
-    assert!(harness
-        .store()
-        .get_class_vector("ephemeral", crate::now_ms() as f64 + 1000.0)
-        .unwrap()
-        .is_none());
 }
 #[tokio::test]
 async fn a_mason_broca_run_keeps_usage_without_sending_a_token_relay_row() {
@@ -338,41 +365,27 @@ async fn redelivery_and_a_second_legacy_run_never_restore_the_deleted_token_rela
 }
 
 fn observation_fixture(test: &str) {
-    use striatum_core::usage_facts::{
-        build_model_speed_observation, build_speed_sample_observation, build_usage_observation,
-    };
+    use striatum_core::usage_facts::build_speed_sample_observation;
     let mut compared = 0;
-    for kind in [
-        "usage_observation",
-        "model_speed_observation",
-        "speed_observation",
-    ] {
-        for case in cases(kind).into_iter().filter(|case| {
-            case["input"]["test"]
-                .as_str()
-                .is_some_and(|name| name.ends_with(&format!("::{test}")))
-        }) {
-            let facts: striatum_core::NativeUsageFacts =
-                serde_json::from_value(case["input"]["facts"].clone()).unwrap();
-            let observed = match kind {
-                "usage_observation" => format!("{:?}", build_usage_observation(&facts, &[])),
-                "model_speed_observation" => {
-                    format!("{:?}", build_model_speed_observation(&facts, &[]))
-                }
-                _ => format!("{:?}", build_speed_sample_observation(&facts, &[])),
-            };
-            assert_eq!(json!(observed), case["expected"], "{test}");
-            compared += 1;
-            if test == "broca_service_tier_generation_without_tiers_is_standard" {
-                let observation = build_speed_sample_observation(&facts, &[]).unwrap();
-                assert_eq!(
-                    striatum_core::usage_facts::speed_sample_population(
-                        observation.service_tier.as_deref(),
-                        observation.speed.as_deref()
-                    ),
-                    (Some("standard"), Some("standard"))
-                );
-            }
+    for case in cases("speed_observation").into_iter().filter(|case| {
+        case["input"]["test"]
+            .as_str()
+            .is_some_and(|name| name.ends_with(&format!("::{test}")))
+    }) {
+        let facts: striatum_core::NativeUsageFacts =
+            serde_json::from_value(case["input"]["facts"].clone()).unwrap();
+        let observed = format!("{:?}", build_speed_sample_observation(&facts, &[]));
+        assert_eq!(json!(observed), case["expected"], "{test}");
+        compared += 1;
+        if test == "broca_service_tier_generation_without_tiers_is_standard" {
+            let observation = build_speed_sample_observation(&facts, &[]).unwrap();
+            assert_eq!(
+                striatum_core::usage_facts::speed_sample_population(
+                    observation.service_tier.as_deref(),
+                    observation.speed.as_deref()
+                ),
+                (Some("standard"), Some("standard"))
+            );
         }
     }
     assert!(compared > 0, "missing observations for {test}");
@@ -382,11 +395,6 @@ macro_rules! observation_tests {
 }
 observation_tests! {
     broca_generation_live_openai_entry_without_applied_tier_is_standard,
-    broca_generation_routing_usage_does_not_turn_partial_timing_into_speed,
-    provider_fallback_routing_usage_keeps_unknown_reasoning,
-    a_run_usage_names_the_tasks_model_agent_and_run,
-    workload_classes_follow_routings_agent_mapping,
-    replay_core_usage_attribution,
     broca_service_tier_usage_routing_and_generation_samples,
     broca_service_tier_generation_without_tiers_is_standard,
     finished_sidekick_run_reports_generation_duration_and_requested_tier,

@@ -1,12 +1,11 @@
 use serde::Deserialize;
 use serde_json::json;
 use striatum_core::quota::quota_poll::{
-    admit_reading_intervals, analyze_reading_log, reading_log_rows_for_poll, render_account_key,
+    admit_reading_intervals, reading_log_rows_for_poll, render_account_key,
     READING_INTERVAL_MIN_ELAPSED_MS,
 };
 use striatum_core::quota::ProviderUsage;
-use striatum_core::route_state_store::{QuotaReadingLogRow, UsageObservation};
-use striatum_core::usage_facts::ACCOUNT_PRODUCER;
+use striatum_core::route_state_store::QuotaReadingLogRow;
 
 const EPOCH_MS: i64 = 1_893_456_000_000;
 
@@ -29,24 +28,6 @@ fn reading(
         banked_credit_count,
         fetched_at: fetched_minute.map(|minute| EPOCH_MS + minute * 60_000),
         stale: None,
-    }
-}
-
-fn usage(account_key: &str, observed_at: i64, tokens: f64) -> UsageObservation {
-    UsageObservation {
-        id: format!("usage-{account_key}-{observed_at}"),
-        route_key: "openai/gpt-5.4/high".into(),
-        capacity_key: "openai/gpt-5.4".into(),
-        provider_id: "openai".into(),
-        input_tokens: Some(tokens),
-        output_tokens: 1.0,
-        reasoning_tokens: Some(0.0),
-        cached_read_tokens: Some(0.0),
-        cache_write_tokens: Some(0.0),
-        duration_ms: 1_000.0,
-        workload_class: Some("ephemeral".into()),
-        account_key: Some(account_key.into()),
-        observed_at: observed_at as f64,
     }
 }
 
@@ -362,11 +343,7 @@ struct ReplayFixture {
 }
 
 #[test]
-fn account_producer_false_replay_admits_time_but_never_invents_tokens_or_fit() {
-    assert!(
-        !ACCOUNT_PRODUCER,
-        "fixture is the named producer-deferral branch"
-    );
+fn replay_admits_twenty_reading_intervals() {
     let fixture: ReplayFixture =
         serde_json::from_str(include_str!("../fixtures/quota-reading-log-replay-v1.json")).unwrap();
     let readings = fixture
@@ -389,58 +366,7 @@ fn account_producer_false_replay_admits_time_but_never_invents_tokens_or_fit() {
             }
         })
         .collect::<Vec<_>>();
-    let usage_rows = (1..=25)
-        .map(|index| {
-            let account = if index % 2 == 0 {
-                fixture.account_key.as_str()
-            } else {
-                "openai/sibling"
-            };
-            usage(
-                account,
-                fixture.start_observed_at + index * 10 * 60_000,
-                20_000.0,
-            )
-        })
-        .collect::<Vec<_>>();
-
-    let analysis = analyze_reading_log(&readings, &usage_rows, ACCOUNT_PRODUCER);
-
-    assert_eq!(analysis.time_admitted_intervals.len(), 20);
-    assert!(analysis.usage_admitted_intervals.is_empty());
-    assert_eq!(analysis.token_population, None);
-    assert!(!analysis.token_floor_applied);
-    assert_eq!(analysis.fitted_raw_percent_per_token, None);
-}
-
-#[test]
-fn enabled_usage_join_scopes_tokens_to_the_burning_account() {
-    let readings = (0..=20)
-        .map(|index| {
-            reading(
-                "openai/team-a",
-                "primary",
-                index * 10,
-                Some(index * 10),
-                Some(10.0 + index as f64),
-                Some(2),
-            )
-        })
-        .collect::<Vec<_>>();
-    let mut usage_rows = Vec::new();
-    for index in 1..=20 {
-        let observed_at = EPOCH_MS + index * 10 * 60_000;
-        usage_rows.push(usage("openai/team-a", observed_at, 10_000.0));
-        usage_rows.push(usage("openai/sibling", observed_at, 1_000_000.0));
-    }
-
-    let analysis = analyze_reading_log(&readings, &usage_rows, true);
-
-    assert_eq!(analysis.time_admitted_intervals.len(), 20);
-    assert_eq!(analysis.usage_admitted_intervals.len(), 20);
-    assert_eq!(analysis.token_population, Some(20));
-    let fitted = analysis.fitted_raw_percent_per_token.unwrap();
-    assert!((fitted - 1.0 / 10_001.0).abs() < 1e-12);
+    assert_eq!(admit_reading_intervals(&readings).len(), 20);
 }
 
 #[test]
