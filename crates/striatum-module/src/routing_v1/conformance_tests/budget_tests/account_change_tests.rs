@@ -179,6 +179,43 @@ async fn reassigning_after_a_restart_asks_under_the_runs_own_id() {
     assert!(calls[1]["params"].get("hold_id").is_none(), "{calls:?}");
 }
 
+/// The tracker may still have the hold after routing has lost its id. The
+/// original request id finds the hold, but the new sign-in's limit still applies.
+#[tokio::test]
+async fn a_move_after_restart_respects_the_new_keys_limit_without_releasing_the_runs_hold() {
+    let (subject, runner) = setup(true, false).await;
+    let owner = Provider::register(
+        &subject.harness(),
+        running_owner(),
+        vec![Some(allow()), Some(refuse())],
+    )
+    .await;
+    let first = started(&runner).await;
+    key_refused(&runner, &first).await;
+    subject
+        .harness()
+        .credentials()
+        .lock()
+        .unwrap()
+        .spending_tracker
+        .forget_holds_for_test();
+    let moved = under_pin("fixture-moved", "reassign", &first);
+    let (ty, answer) = runner.call("route.account_for", &moved).await;
+    assert_eq!(ty, FrameType::Error, "{answer}");
+    assert_eq!(answer["code"], "spend_limit_reached", "{answer}");
+    assert_eq!(answer["detail"], json!({"limit":limit()}));
+    no_admission(&subject, "fixture-moved");
+    let calls = owner.calls.lock().unwrap();
+    assert_eq!(calls.len(), 2, "{calls:?}");
+    assert_eq!(calls[1]["method"], "budget.verdict");
+    let retry = &calls[1]["params"];
+    assert_eq!(retry["request_id"], "fixture-run");
+    assert!(retry.get("hold_id").is_none());
+    assert!(retry["est_cost_nanos"].as_u64().unwrap() > 0);
+    assert!(retry["credential_id"].is_string());
+    assert_ne!(retry["credential_id"], first["account"]["credential_id"]);
+}
+
 /// A card for a move nobody waits for any more must not stay open once the
 /// run has ended.
 #[tokio::test]
