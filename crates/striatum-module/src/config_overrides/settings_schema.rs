@@ -350,7 +350,7 @@ fn reshape(node: &mut Value, scalars: &Map<String, Value>, owner: &str, field: &
         ("SynthesizerPin", "model") => {
             node.insert("x-ck-kind".into(), json!("model_ref"));
         }
-        ("CapSettings", "models") => {
+        ("" | "CapSettings", "models") => {
             node.insert("x-ck-key-kind".into(), json!("model_ref"));
         }
         _ => {}

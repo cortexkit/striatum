@@ -2269,6 +2269,7 @@
       "unevaluatedProperties": false,
       "x-ck-apply": "live",
       "x-ck-fleet": true,
+      "x-ck-key-kind": "model_ref",
       "x-ck-layers": [
         "user"
       ],

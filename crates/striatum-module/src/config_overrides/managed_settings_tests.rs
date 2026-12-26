@@ -432,6 +432,10 @@ fn schema_pins_field_metadata_and_omission() {
     assert!(fields["variant"].get("x-ck-kind").is_none());
     let caps = &defs["CapSettings"]["properties"];
     assert_eq!(caps["models"]["x-ck-key-kind"], "model_ref");
+    let overrides = &schema["properties"]["models"];
+    assert_eq!(overrides["x-ck-key-kind"], "model_ref");
+    let allowed = &defs["ProviderPolicy"]["properties"]["models"];
+    assert!(allowed["items"].get("x-ck-kind").is_none());
     for other in ["providers", "plans", "accounts"] {
         assert!(caps[other].get("x-ck-key-kind").is_none());
     }
