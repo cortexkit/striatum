@@ -130,7 +130,7 @@ macro_rules! read {
 impl AccountCommand<'_> {
     /// The working state's block tables with this command's own writes so
     /// far laid over a copy, or `None` to read SQL.
-    fn working_blocks(&self) -> RouteStateResult<Option<Cow<'_, BlockState>>> {
+    pub(crate) fn working_blocks(&self) -> RouteStateResult<Option<Cow<'_, BlockState>>> {
         // The writer gives the command's transaction the same block tables,
         // with the command's own writes kept laid over them between reads.
         if let Some(blocks) = self.sql.working_blocks()? {

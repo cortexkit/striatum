@@ -6,7 +6,6 @@ use cortexkit_claustrum_client::{ListedCredential, ScopedCredentialListing};
 use striatum_core::accounts::{AllocatorPolicy, ResetTime};
 use striatum_core::model_router::ModelRouteStateSnapshot;
 use striatum_core::quota::merge_quota_overlay;
-use striatum_core::RouteStateStore as _;
 
 #[path = "supply_tests.rs"]
 mod supply_tests;
@@ -289,7 +288,7 @@ async fn complete_inventory_omissions_leave_the_same_overlay_as_a_fresh_healthy_
     ingest_snapshot(&live, at, &[busy.clone(), undecodable], true).await;
     assert!(stored_rows(&live)
         .iter()
-        .all(|row| row.tombstoned_at_ms.is_none()));
+        .all(|row| row.tombstoned_at.is_none()));
     assert_eq!(
         live_selection_overlay(&live, at).by_capacity["anthropic/synthetic-model"]
             .quota_exhausted_until,
@@ -305,7 +304,7 @@ async fn complete_inventory_omissions_leave_the_same_overlay_as_a_fresh_healthy_
         .into_iter()
         .find(|row| row.account_id == A)
         .unwrap();
-    assert_eq!(removed.tombstoned_at_ms, Some(at));
+    assert_eq!(removed.tombstoned_at, Some(at));
     assert_eq!(live.cache.lock().unwrap().windows.len(), 1);
     assert_eq!(
         live_selection_overlay(&live, at).by_capacity["anthropic/synthetic-model"]
@@ -343,7 +342,7 @@ async fn complete_inventory_keeps_only_the_winning_spelling_of_a_resolved_login(
     let rows = stored_rows(&live);
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].account_id, A);
-    assert_eq!(rows[0].tombstoned_at_ms, None);
+    assert_eq!(rows[0].tombstoned_at, None);
     assert_eq!(
         serde_json::from_str::<Value>(&rows[0].entry_json).unwrap(),
         credential_only

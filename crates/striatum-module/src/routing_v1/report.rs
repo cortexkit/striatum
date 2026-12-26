@@ -663,7 +663,7 @@ mod tests {
         let credentials = Arc::new(Mutex::new(
             crate::broca_credentials::BrocaCredentials::default(),
         ));
-        let quota = Mutex::new(crate::QuotaCache::default());
+        let quota = Arc::new(Mutex::new(crate::QuotaCache::default()));
         let deps = Deps {
             quota_cache: &quota,
             store: &store,

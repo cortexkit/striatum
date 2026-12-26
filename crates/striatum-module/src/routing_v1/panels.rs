@@ -378,8 +378,9 @@ async fn seat_panel_once(
         }
         let scored = panel
             .policy
-            .as_ref()
-            .and_then(|p| p.seats.iter().find(|s| s.route_key == member.route_key));
+            .seats
+            .iter()
+            .find(|seat| seat.route_key == member.route_key);
         let slot = scored.map_or(seats.len() as u64, |seat| seat.slot as u64);
         let top = policy.top_k as u64;
         let seat = seat_select(request, member, &catalog)?;
