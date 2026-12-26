@@ -271,10 +271,9 @@ pub(crate) struct Reached {
     allowed: Option<Box<Allowed>>,
 }
 
-/// An open hold, and the question it was placed for. The Spending Tracker
-/// matches a hold by its request id, also after the hold was released: a second
-/// question under the same id would get the released hold back, whatever it
-/// asks. So the hold stays open until the new proposal is known.
+/// Keep the hold open while checking a new proposal after a settings change.
+/// A repeat under the same request id can return the existing hold, so the
+/// proposal must still match the question that placed it.
 struct Allowed {
     endpoint: transport::Endpoint,
     hold: BudgetHold,
@@ -1208,6 +1207,13 @@ impl Budget {
         });
         if let (Some(endpoint), Some(verdict)) = (&endpoint, &verdict) {
             let mut state = self.0.lock().unwrap();
+            // Neither a refusal nor an allowance without a hold fixes a price.
+            // The next check may use a different key or fall in a peak period.
+            if request.hold_id.is_none()
+                && matches!(verdict, Verdict::Refuse { .. } | Verdict::Allow { hold_id: None, .. })
+            {
+                state.placements.forget(&(original.0.clone(), request.request_id.clone()));
+            }
             if matches!(verdict, Verdict::Allow { .. }) {
                 state.refused.remove(&original);
             }
@@ -1421,8 +1427,8 @@ impl Budget {
                     self.1.release(endpoint, &hold.hold_id).await;
                 }
             }
-            // A changed placement cannot reuse this verdict's request id safely:
-            // the owner may replay the first placement's verdict after release.
+            // A changed placement needs its own verdict. The runner decides
+            // whether to try again after this admission failed.
             return Attempt::Answered(changed.map_or(answer, R::refused));
         }
         let mut state = self.0.lock().unwrap();

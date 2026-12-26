@@ -863,7 +863,47 @@ async fn start_linked_run(runner: &Route, id: &str) {
 }
 
 #[tokio::test]
-async fn first_step_without_capability_stays_a_step_on_no_hold_renewal() {
+async fn after_a_refusal_a_fresh_check_uses_the_current_price_and_scope() {
+    let _guards = install_deterministic_clocks();
+    let (subject, runner) = setup(true, true).await;
+    let harness = subject.harness();
+    let owner = Provider::register(
+        &harness,
+        running_owner(),
+        vec![
+            Some(json!({"decision":"refuse", "limit":limit()})),
+            Some(allow()),
+        ],
+    )
+    .await;
+    let id = "fixture-repriced";
+    let params = linked_run_request(&harness, id).await;
+    let (frame, refused) = runner.call("route.account_for", &params).await;
+    assert_eq!(frame, FrameType::Error, "{refused}");
+    assert_eq!(refused["code"], "spend_limit_reached");
+    no_admission(&subject, id);
+    harness
+        .credentials()
+        .lock()
+        .unwrap()
+        .spending_tracker
+        .replace_catalog(&run_estimate_owner(), &owner.consumer);
+    let (frame, answer) = runner.call("route.account_for", &params).await;
+    assert_eq!(frame, FrameType::Response, "{answer}");
+    let calls = owner.calls.lock().unwrap();
+    assert_eq!(calls.len(), 2, "{calls:?}");
+    let first = &calls[0]["params"];
+    let retry = &calls[1]["params"];
+    assert_eq!(first["request_id"], id);
+    assert_eq!(retry["request_id"], id);
+    assert_eq!(first["est_cost_nanos"], STEP_PRICE_NANOS);
+    assert!(first.get("est_covers").is_none());
+    assert_eq!(retry["est_cost_nanos"], RUN_PRICE_NANOS);
+    assert_eq!(retry["est_covers"], "run");
+}
+
+#[tokio::test]
+async fn no_hold_renewal_prices_the_current_step_even_after_an_owner_upgrade() {
     let _guards = install_deterministic_clocks();
     let (subject, runner) = setup(true, true).await;
     let harness = subject.harness();
@@ -888,6 +928,7 @@ async fn first_step_without_capability_stays_a_step_on_no_hold_renewal() {
     let mut renewed =
         super::account_change_tests::under_pin("fixture-renew", "renew", &admitted["result"]);
     renewed["decision_id"] = params["decision_id"].clone();
+    renewed["initial_input_bytes"] = json!(8192);
     let (frame, answer) = runner.call("route.account_for", &renewed).await;
     assert_eq!(frame, FrameType::Response, "{answer}");
     let calls = owner.calls.lock().unwrap();
@@ -895,9 +936,14 @@ async fn first_step_without_capability_stays_a_step_on_no_hold_renewal() {
     for call in &*calls {
         let ask = &call["params"];
         assert_eq!(ask["request_id"], id);
-        assert_eq!(ask["est_cost_nanos"], STEP_PRICE_NANOS);
         assert!(ask.get("est_covers").is_none(), "{ask}");
     }
+    assert_eq!(calls[0]["params"]["est_cost_nanos"], STEP_PRICE_NANOS);
+    // The second prompt adds 1,024 tokens at the fixture's $3 per million.
+    assert_eq!(
+        calls[1]["params"]["est_cost_nanos"],
+        STEP_PRICE_NANOS + 3_072_000
+    );
 }
 
 #[tokio::test]
