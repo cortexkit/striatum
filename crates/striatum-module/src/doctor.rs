@@ -49,7 +49,7 @@ fn check(data_home: &Path, config_home: &Path, mode: Mode) -> Result<Vec<Finding
         findings.push(finding(
             "settings.invalid",
             Severity::Error,
-            "AI Model Routing can't use a value in its settings file. Run `ck-striatum --check-config` to see which one.",
+            "AI Model Routing can't use a value in its settings file. Run `ck config status` to see which one.",
             vec![
                 path_evidence("path", PathCategory::Config, &config)?,
                 code_evidence(code),
