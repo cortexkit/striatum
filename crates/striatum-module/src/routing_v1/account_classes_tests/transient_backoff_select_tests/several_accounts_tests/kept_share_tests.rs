@@ -1,0 +1,276 @@
+//! The share of the week that a person keeps for their own chats
+//! (`keep_free_percent`) holds on each account, for automatic work that starts.
+
+use super::*;
+
+const CONSUMER: &str = "prefrontal.sidekick.map";
+const THIRD_LOGIN: (&str, &str) = ("account-c", "oauth:codex:c");
+
+fn keep(harness: &Harness, percent: u32) {
+    harness.edit_config(|config| {
+        config["providers"]["openai"]["keep_free_percent"] = json!(percent);
+    });
+}
+
+/// Accounts tried in the order of their names.
+async fn ordered(count: usize) -> Fixture {
+    let logins = [LOGINS[0], LOGINS[1], THIRD_LOGIN];
+    let harness = accounts_with_models(&logins[..count], &MODELS);
+    harness.edit_config(|config| {
+        config["providers"]["openai"]["accounts"] = json!({
+            "strategy":"ordered", "order":logins.map(|(account, _)| account)
+        });
+    });
+    Fixture {
+        owner: harness.bind(reserved("prefrontal"), None).await,
+        runner: harness.bind(reserved("broca"), None).await,
+        harness,
+    }
+}
+
+impl Fixture {
+    /// Every account's use of the week, in the order of their names.
+    fn weeks(&self, weeks: &[f64]) -> impl Drop + use<> {
+        let readings: Vec<_> = [LOGINS[0].0, LOGINS[1].0, THIRD_LOGIN.0]
+            .iter()
+            .zip(weeks)
+            .map(|(account, week)| Some(entry(account, &used(*week))))
+            .collect();
+        publish(&self.harness, &readings, true)
+    }
+
+    async fn selected(&self) -> Value {
+        let (ty, answer) = self.owner.call("route.select", &select()).await;
+        assert_eq!(ty, FrameType::Response, "{answer}");
+        answer["result"].clone()
+    }
+
+    async fn ask(&self, selected: &Value, id: &str) -> (FrameType, Value) {
+        let mut request = request(id);
+        request["decision_id"] = selected["decision_id"].clone();
+        request["model"] = selected["route"]["model"].clone();
+        self.runner.call("route.account_for", &request).await
+    }
+
+    async fn served(&self, selected: &Value, id: &str) -> String {
+        let (ty, answer) = self.ask(selected, id).await;
+        assert_eq!(ty, FrameType::Response, "{id}: {answer}");
+        answer["result"]["account"]["account_id"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    }
+
+    async fn observe(&self, body: Value) {
+        let (ty, answer) = self.runner.call("route.account_observe", &body).await;
+        assert_eq!(ty, FrameType::Response, "{answer}");
+    }
+
+    async fn start(&self, id: &str) {
+        self.observe(
+            json!({"kind":"admission_started","event_id":format!("{id}-started"),
+            "admission_id":id,"run_id":id}),
+        )
+        .await;
+    }
+}
+
+/// Only work that routing starts by itself leaves the share alone.
+#[tokio::test]
+async fn new_work_passes_over_an_account_inside_the_share() {
+    let _clock = crate::InjectedClock::set(NOW);
+    for (case, account) in [
+        ("worker", "account-b"),
+        ("chat", "account-a"),
+        ("named in the settings", "account-a"),
+    ] {
+        let fixture = ordered(2).await;
+        keep(&fixture.harness, 15);
+        fixture.harness.edit_config(|config| match case {
+            "chat" => config["head_agents"] = json!([CONSUMER]),
+            "worker" => {}
+            _ => {
+                config["consumers"][CONSUMER]["pin"] =
+                    json!({"model":format!("openai/{}", MODELS[0])})
+            }
+        });
+        let _pools = fixture.weeks(&[91.0, 40.0]);
+        let selected = fixture.selected().await;
+        assert_eq!(fixture.served(&selected, "run").await, account, "{case}");
+    }
+}
+
+#[tokio::test]
+async fn a_changed_share_counts_for_a_decision_made_before() {
+    let _clock = crate::InjectedClock::set(NOW);
+    let fixture = ordered(2).await;
+    let _pools = fixture.weeks(&[91.0, 40.0]);
+    let selected = fixture.selected().await;
+    for (percent, account) in [(0, "account-a"), (15, "account-b"), (5, "account-a")] {
+        keep(&fixture.harness, percent);
+        let id = format!("kept-{percent}");
+        assert_eq!(fixture.served(&selected, &id).await, account, "{percent}");
+    }
+}
+
+#[tokio::test]
+async fn an_older_decision_does_not_know_the_share() {
+    let _clock = crate::InjectedClock::set(NOW);
+    let fixture = ordered(2).await;
+    keep(&fixture.harness, 15);
+    let _pools = fixture.weeks(&[91.0, 40.0]);
+    let selected = fixture.selected().await;
+    fixture
+        .harness
+        .store()
+        .forget_decision_facts_for_test(selected["decision_id"].as_str().unwrap())
+        .unwrap();
+    assert_eq!(fixture.served(&selected, "older").await, "account-a");
+}
+
+#[tokio::test]
+async fn an_established_conversation_stays_inside_the_share() {
+    let _clock = crate::InjectedClock::set(NOW);
+    let fixture = accounts(2).await;
+    keep(&fixture.harness, 15);
+    let before = fixture.weeks(&[30.0, 60.0]);
+    let selected = fixture.selected().await;
+    assert_eq!(fixture.served(&selected, "first").await, "account-a");
+    fixture.start("first").await;
+    fixture
+        .observe(json!({"kind":"run_finished","event_id":"first-finished",
+            "admission_id":"first","run_id":"first"}))
+        .await;
+    drop(before);
+    let _after = fixture.weeks(&[91.0, 40.0]);
+    let mut again = request("second");
+    again["conversation_key"] = json!("first");
+    again["decision_id"] = selected["decision_id"].clone();
+    again["model"] = selected["route"]["model"].clone();
+    let (_, answer) = fixture.runner.call("route.account_for", &again).await;
+    assert_eq!(
+        answer["result"]["account"]["account_id"], "account-a",
+        "{answer}"
+    );
+    assert_eq!(fixture.served(&selected, "new").await, "account-b");
+}
+
+/// A run whose account is used up in the middle of its work.
+#[tokio::test]
+async fn a_move_in_the_middle_of_a_run_uses_the_share_last() {
+    let _clock = crate::InjectedClock::set(NOW);
+    for (weeks, account) in [
+        ([99.9, 91.0, 40.0], "account-c"),
+        ([99.9, 91.0, 100.0], "account-b"),
+    ] {
+        let fixture = ordered(3).await;
+        keep(&fixture.harness, 15);
+        let before = fixture.weeks(&[20.0, 20.0, 20.0]);
+        let selected = fixture.selected().await;
+        assert_eq!(fixture.served(&selected, "run").await, "account-a");
+        fixture.start("run").await;
+        drop(before);
+        let _after = fixture.weeks(&weeks);
+        let (ty, answer) = fixture
+            .runner
+            .call(
+                "route.account_for",
+                &json!({"mode":"continue","run_id":"run","admission_id":"run",
+                    "conversation_key":"run","selection_id":"move",
+                    "previous_decision_id":selected["decision_id"],
+                    "exhausted":{"credential_id":LOGINS[0].1,"account":LOGINS[0].0,
+                        "limit_window":"seven_day","observed_at_ms":NOW,
+                        "resets_at_ms":NOW as i64 + 4 * DAY}}),
+            )
+            .await;
+        assert_eq!(ty, FrameType::Response, "{answer}");
+        assert_eq!(answer["result"]["kind"], "offer", "{answer}");
+        assert_eq!(answer["result"]["account"], account, "{answer}");
+    }
+}
+
+/// The plan has quota left. That a part of it is kept is no reason to pay.
+#[tokio::test]
+async fn a_request_with_every_account_inside_the_share_is_refused_and_never_paid() {
+    let _clock = crate::InjectedClock::set(NOW);
+    let fixture = ordered(2).await;
+    let before = fixture.weeks(&[20.0, 20.0]);
+    let selected = fixture.selected().await;
+    drop(before);
+    keep(&fixture.harness, 15);
+    let mut paid = used(91.0);
+    paid.credit = true;
+    let _pools = publish(
+        &fixture.harness,
+        &[
+            Some(entry(LOGINS[0].0, &paid)),
+            Some(entry(LOGINS[1].0, &used(88.0))),
+        ],
+        true,
+    );
+    let (ty, answer) = fixture.ask(&selected, "run").await;
+    assert_eq!(ty, FrameType::Error, "{answer}");
+    assert_eq!(answer["code"], "account_pool_reserve_limited", "{answer}");
+    let excluded = |account: &str| {
+        json!({"account_id":account,"reason":"below_reserve","window":"seven_day",
+            "keep_free_percent":15.0})
+    };
+    assert_eq!(
+        answer["detail"]["exclusions"],
+        json!([excluded(LOGINS[0].0), excluded(LOGINS[1].0)]),
+        "{answer}"
+    );
+    // The choice of a model says no, too, and when to ask again.
+    let (ty, refused) = fixture.owner.call("route.select", &select()).await;
+    assert_eq!(ty, FrameType::Error, "{refused}");
+    assert!(refused["detail"]["reset_at_ms"].is_u64(), "{refused}");
+}
+
+/// A model that is offered although every account request for it is refused
+/// stops the work: its caller selects the same one again.
+#[tokio::test]
+async fn an_offered_model_always_has_an_account_outside_the_share() {
+    let _clock = crate::InjectedClock::set(NOW);
+    let fixture = ordered(2).await;
+    let before = fixture.weeks(&[20.0, 20.0]);
+    let selected = fixture.selected().await;
+    drop(before);
+    let states: Vec<_> = [(10.0, 40.0), (10.0, 91.0), (10.0, 100.0), (100.0, 40.0)]
+        .into_iter()
+        .flat_map(|(five_hours, week)| {
+            [false, true].map(|credit| Reading {
+                five_hours: (five_hours, 4 * 60 * MINUTE),
+                credit,
+                ..used(week)
+            })
+        })
+        .collect();
+    let mut wrong = Vec::new();
+    let mut asked = 0;
+    for paid_credits in [true, false] {
+        fixture.harness.edit_config(|config| {
+            config["providers"]["openai"]["keep_free_percent"] = json!(15);
+            config["providers"]["openai"]["accounts"]["paid_credits"] = json!(paid_credits);
+        });
+        for a in &states {
+            for b in &states {
+                let readings = [entry(LOGINS[0].0, a), entry(LOGINS[1].0, b)].map(Some);
+                let _pools = publish(&fixture.harness, &readings, true);
+                let case = format!("credit allowed {paid_credits}: {a:?} + {b:?}");
+                let offered = fixture.selects().await;
+                asked += 1;
+                let (ty, answer) = fixture.ask(&selected, &format!("run-{asked}")).await;
+                let served = ty == FrameType::Response;
+                // The choice of a model doesn't count on credit behind a used-up
+                // short window, though the account request would spend it.
+                let behind_short_window = [a, b]
+                    .iter()
+                    .any(|reading| reading.credit && reading.five_hours.0 >= 100.0);
+                if offered && !served || served && !offered && !behind_short_window {
+                    wrong.push(format!("{case}: offered {offered}, {answer}"));
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}

@@ -2001,6 +2001,7 @@ async fn select_at_tier_attempt(
         request_pin,
         pin_reason,
         pin_outcome,
+        respects_keep_free,
     } = match decided {
         Ok(decided) => decided,
         Err(choose::Undecided::Instead(saved_reset::Instead::Open(opened))) => {
@@ -2393,6 +2394,7 @@ async fn select_at_tier_attempt(
                 .unwrap_or_default(),
         }),
         login_not_required: keyless,
+        respects_keep_free,
         hold_wait_max_s: Some(hold_cap),
         estimated_task_usd: price
             .as_ref()

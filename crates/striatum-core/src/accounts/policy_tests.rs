@@ -1035,3 +1035,134 @@ fn a_refusal_waits_for_the_window_that_blocks() {
     assert_eq!(refusal.code, RefusalCode::AccountPoolReserveLimited);
     assert_eq!(refusal.retry_after_s, Some(86_400 + margin));
 }
+
+/// Accounts "a", "b" and so on with these uses of the week, tried in this
+/// order, and a request that may not use the last 15 percent.
+fn kept_share(uses: &[f64]) -> (AllocatorState, AllocationContext) {
+    let ids = ["a", "b", "c"];
+    let mut state = state(&ids[..uses.len()]);
+    state.policy.strategy = AccountStrategy::Ordered;
+    state.policy.account_order = ids.iter().map(|id| id.to_string()).collect();
+    let accounts = &mut state.roster.as_mut().unwrap().accounts;
+    for (account, used) in accounts.iter_mut().zip(uses) {
+        account.quota = Some(weekly(*used));
+    }
+    let context = AllocationContext {
+        keep_free_percent: 15.0,
+        ..Default::default()
+    };
+    (state, context)
+}
+
+fn reserve_limited(decision: &Decision) {
+    let Outcome::Refuse(refusal) = &decision.outcome else {
+        panic!("{decision:?}");
+    };
+    assert_eq!(refusal.code, RefusalCode::AccountPoolReserveLimited);
+}
+
+#[test]
+fn the_kept_share_closes_each_account_to_new_work() {
+    for (used, account) in [(84.9, "a"), (85.0, "b"), (91.0, "b")] {
+        let (state, context) = kept_share(&[used, 40.0]);
+        let decision = decide_with_context(&request(), &state, NOW, &context);
+        assert_eq!(chosen(decision), account, "{used}");
+        assert_eq!(chosen(decide(&request(), &state, NOW)), "a", "{used}");
+    }
+}
+
+#[test]
+fn an_explanation_tells_the_kept_share_from_routings_reserve() {
+    let (state, context) = kept_share(&[91.0, 99.5]);
+    let decision = decide_with_context(&request(), &state, NOW, &context);
+    reserve_limited(&decision);
+    for (account, kept) in [("a", Some(15.0)), ("b", None)] {
+        let note = decision.account_note(account).unwrap();
+        assert_eq!(
+            note.exclusions,
+            [ExclusionReason::BelowReserve {
+                windows: vec![ApplicableWindow::SevenDay]
+            }]
+        );
+        assert_eq!(note.keep_free_percent, kept, "{account}");
+    }
+}
+
+/// The plan has quota left, so that a part of it is kept is no reason to pay.
+#[test]
+fn the_kept_share_never_brings_in_bought_credit() {
+    // The account beside it is inside the share, too, or used up.
+    for other in [88.0, 99.5, 100.0] {
+        let (state, mut context) = kept_share(&[91.0, other]);
+        for account in ["a", "b"] {
+            context.credits.insert(account.into(), credit(true));
+        }
+        reserve_limited(&decide_with_context(&request(), &state, NOW, &context));
+    }
+    // With every plan used up, credit carries this work like any other.
+    let (state, mut context) = kept_share(&[100.0, 100.0]);
+    context.credits.insert("b".into(), credit(true));
+    let decision = decide_with_context(&request(), &state, NOW, &context);
+    assert_eq!(
+        decision.admission().unwrap().reason,
+        AdmitReason::PaidCredits
+    );
+}
+
+#[test]
+fn a_conversation_stays_on_its_account_inside_the_kept_share() {
+    let (mut state, mut context) = kept_share(&[91.0, 40.0]);
+    state.affinity = Some(affinity());
+    // This strategy places every run anew, but not one in progress.
+    let ordered =
+        |context: &AllocationContext| chosen(decide_with_context(&request(), &state, NOW, context));
+    assert_eq!(ordered(&context), "b");
+    context.mid_run = true;
+    assert_eq!(ordered(&context), "a");
+    context.mid_run = false;
+    state.policy.strategy = AccountStrategy::Sticky;
+    let decision = decide_with_context(&request(), &state, NOW, &context);
+    assert_eq!(chosen(decision), "a");
+}
+
+#[test]
+fn work_that_has_begun_uses_the_kept_share_last() {
+    let finishing = |uses: &[f64]| {
+        let (state, mut context) = kept_share(uses);
+        context.finishes_work = true;
+        decide_with_context(&request(), &state, NOW, &context)
+    };
+    assert_eq!(chosen(finishing(&[91.0, 40.0])), "b");
+    assert_eq!(chosen(finishing(&[91.0, 100.0])), "a");
+    // Routing's own reserve still holds.
+    reserve_limited(&finishing(&[99.5, 100.0]));
+}
+
+#[test]
+fn an_old_reading_inside_the_kept_share_closes_its_account_until_the_reset() {
+    let decision = |used, reset| {
+        let (mut state, context) = kept_share(&[used]);
+        let account = &mut state.roster.as_mut().unwrap().accounts[0];
+        let quota = account.quota.as_mut().unwrap();
+        quota.observed_at_ms = Some(NOW - 6 * 3_600_000);
+        quota.general_windows.as_mut().unwrap()[0].resets_at = ResetTime::At(reset);
+        decide_with_context(&request(), &state, NOW, &context)
+    };
+    let ahead = NOW + 3_600_000;
+    assert_eq!(chosen(decision(40.0, ahead)), "a");
+    reserve_limited(&decision(91.0, ahead));
+    assert_eq!(chosen(decision(91.0, NOW - 1)), "a");
+}
+
+#[test]
+fn a_login_named_for_a_new_conversation_leaves_the_kept_share() {
+    let (state, context) = kept_share(&[91.0, 40.0]);
+    let mut request = request();
+    request.preferred_existing_account = Some(AccountRef::AccountId("a".into()));
+    let decision = decide_with_context(&request, &state, NOW, &context);
+    assert!(matches!(
+        decision.explanation.import,
+        Some(ImportNote::Rejected { .. })
+    ));
+    assert_eq!(chosen(decision), "b");
+}

@@ -10,6 +10,7 @@ use super::*;
 use crate::saved_resets::{AccountStates, Candidate, Help, Question, WAITING_FOR};
 use cortexkit_claustrum_client::ListedCredential;
 use striatum_core::accounts::limits::{limits, Limits};
+use striatum_core::accounts::{GeneralWindow, PoolFloor, PoolKey};
 
 /// Accounts that one more evaluation of the same request may use although their
 /// readings close them.
@@ -142,12 +143,12 @@ impl Route<'_> {
 fn route<'a>(
     classes: &'a ClassContext,
     fact: &striatum_core::ModelFact,
+    policy: &AllocatorPolicy,
     priced: bool,
     size: Option<u32>,
     just_refused: Option<&str>,
     usable: impl Fn(&ListedCredential) -> bool,
 ) -> Route<'a> {
-    let policy = classes.config.allocator_policy(&fact.provider_id);
     Route {
         model: fact.model_id.clone(),
         logins: classes
@@ -157,7 +158,7 @@ fn route<'a>(
             .filter(|row| usable(row) && !cannot_come_back(classes, size, fact, row))
             .map(|row| {
                 let refused = just_refused == Some(classes.account_id(row));
-                login(classes, fact, &policy, row, refused)
+                login(classes, fact, policy, row, refused)
             })
             .collect(),
     }
@@ -171,7 +172,8 @@ pub(crate) fn route_for_selection<'a>(
     priced: bool,
 ) -> Route<'a> {
     let key = format!("{}/{}", fact.provider_id, fact.model_id);
-    route(classes, fact, priced, None, None, |row| {
+    let policy = classes.config.allocator_policy_ref(&fact.provider_id);
+    route(classes, fact, policy, priced, None, None, |row| {
         classes.tier_accounts.as_ref().is_none_or(|accounts| {
             accounts
                 .get(&key)
@@ -197,10 +199,21 @@ pub(super) fn next(
             .request_input_tokens
             .unwrap_or_else(|| params.initial_input_bytes.div_ceil(4)),
     );
+    let mut policy = classes.config.allocator_policy(&fact.provider_id);
+    let keep_free = params.keep_free_percent(Some(classes));
+    if keep_free > 0.0 && !params.moves_a_run() {
+        // A reset of another window doesn't open the share of the week that a
+        // person keeps from this work. A run that moves may use it.
+        policy.pool_floors.push(PoolFloor {
+            key: PoolKey::general(GeneralWindow::SevenDay),
+            remaining_percent: keep_free,
+        });
+    }
     let find = || {
         vec![route(
             classes,
             fact,
+            &policy,
             priced,
             Some(size),
             asker.refused_account,

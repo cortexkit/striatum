@@ -1656,7 +1656,7 @@
         },
         "keep_free_percent": {
           "default": 0.0,
-          "description": "Reserve this percentage of weekly quota for operator-facing sessions, from 0 to 100.",
+          "description": "Reserve this percentage of each account's weekly quota for operator-facing sessions, from 0 to 100. Background work doesn't start on an account that has no more than this left. Work that has already started may finish there.",
           "title": "Weekly quota kept free for agents (%)",
           "type": "number",
           "x-ck-apply": "live",

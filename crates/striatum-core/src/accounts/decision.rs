@@ -189,6 +189,11 @@ pub struct AccountNote {
     /// The record this admission would bind, when one is usable.
     pub credential_id: Option<String>,
     pub exclusions: Vec<ExclusionReason>,
+    /// Set when `below_reserve` for the week stands for the share that a person
+    /// keeps for their own chats, and not for routing's weekly reserve: the
+    /// percent that is kept.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keep_free_percent: Option<f64>,
     pub scoped_list: Option<ScopedListState>,
     pub age_band: Option<AgeBand>,
     pub age_factor: Option<f64>,
@@ -207,6 +212,7 @@ impl AccountNote {
             account_id: account_id.to_string(),
             credential_id: None,
             exclusions: Vec::new(),
+            keep_free_percent: None,
             scoped_list: None,
             age_band: None,
             age_factor: None,

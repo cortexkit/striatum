@@ -786,7 +786,7 @@ When a saved quota reset counts as an extra weekly window in the price of this p
 
 ### `/providers/keep_free_percent`
 
-Percentage of each account's weekly quota to keep free for the sessions you talk to directly, from 0 to 100. Background workers can't use that share; your own sessions can. Workers are also refused when no account of the plan has a quota reading and this is above 0, because nobody can tell then whether that share is left; the refusal says so. Default: `0`.
+Percentage of each account's weekly quota to keep free for the sessions you talk to directly, from 0 to 100. It counts for each account by itself, and only for the weekly quota: a background worker doesn't start on an account that has no more than this left, even while another account of the plan has plenty. Work that has already started may finish on its account. If it has to move to another account in the middle, it uses the kept share only when no account outside it is free. Your own sessions can always use the share, and so can work for which you named the model in the settings. Credit you bought isn't spent to protect the share: it comes in only when no account has weekly quota left. A changed percentage counts at once. Workers are also refused when no account of the plan has a quota reading and this is above 0, because nobody can tell then whether that share is left; the refusal says so. Default: `0`.
 
 ### `/providers/models`
 

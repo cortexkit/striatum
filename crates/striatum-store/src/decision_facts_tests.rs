@@ -51,6 +51,7 @@ fn facts() -> DecisionFacts {
             logins: vec!["oauth:example:first".into(), "oauth:example:second".into()],
         }),
         login_not_required: true,
+        respects_keep_free: false,
         hold_wait_max_s: Some(120),
         estimated_task_usd: Some(0.25),
         task: Some(TaskAttribution {
@@ -124,9 +125,17 @@ fn a_binding_keeps_its_facts_without_a_ledger_row() {
                 chosen_by: ChosenBy::Routing,
                 service_tier: None,
                 login_not_required: false,
+                respects_keep_free: false,
                 hold_wait_max_s: None,
                 estimated_task_usd: None,
                 task: None,
+            },
+        ),
+        (
+            "worker",
+            DecisionFacts {
+                respects_keep_free: true,
+                ..facts()
             },
         ),
     ] {
@@ -222,6 +231,19 @@ fn facts_with_members_of_a_later_version_are_still_read() {
     );
 }
 
+/// The rows of an older version don't have the member, and a row where it
+/// doesn't hold looks the same.
+#[test]
+fn the_kept_share_is_named_only_where_it_holds() {
+    let mut stored = serde_json::to_value(facts()).unwrap();
+    assert!(stored.get("respects_keep_free").is_none(), "{stored}");
+    let read: DecisionFacts = serde_json::from_value(stored.clone()).unwrap();
+    assert!(!read.respects_keep_free);
+    stored["respects_keep_free"] = json!(true);
+    let read: DecisionFacts = serde_json::from_value(stored).unwrap();
+    assert!(read.respects_keep_free);
+}
+
 #[test]
 fn an_older_binding_has_the_facts_of_its_ledger_row_and_answer() {
     let rig = rig("decision-facts-older");
@@ -264,6 +286,7 @@ fn an_older_binding_has_the_facts_of_its_ledger_row_and_answer() {
             chosen_by: ChosenBy::Routing,
             service_tier: None,
             login_not_required: false,
+            respects_keep_free: false,
             hold_wait_max_s: None,
             estimated_task_usd: Some(0.25),
             task: None,

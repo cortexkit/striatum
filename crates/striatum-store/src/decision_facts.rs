@@ -37,6 +37,11 @@ pub struct DecisionFacts {
     /// admit.
     #[serde(default)]
     pub login_not_required: bool,
+    /// The share of each account's week that a person keeps for their own chats
+    /// (`keep_free_percent`) holds for this work. How large it is, the settings
+    /// say at each account request. Absent, and so false, in older rows.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub respects_keep_free: bool,
     /// The longest wait, in seconds, that the selection allowed for an account.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hold_wait_max_s: Option<u64>,
@@ -205,6 +210,7 @@ fn facts_of_older_decision(
                     logins: Vec::new(),
                 }),
             login_not_required: false,
+            respects_keep_free: false,
             hold_wait_max_s: None,
             estimated_task_usd: estimated_task_usd(&answer),
             task: None,
@@ -282,6 +288,7 @@ fn ledger_facts(
                     },
                     service_tier,
                     login_not_required: requirements["login_not_required"] == true,
+                    respects_keep_free: false,
                     hold_wait_max_s: requirements["hold_wait_max_s"].as_u64(),
                     estimated_task_usd: answer.and_then(estimated_task_usd),
                     task,

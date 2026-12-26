@@ -97,6 +97,11 @@ impl RecoveryView {
             .or_insert_with(|| {
                 let mut policy = self.recovered.config.allocator_policy_ref(provider).clone();
                 policy.reserve_seven_day = policy.reserve_seven_day.max(keep_free);
+                if keep_free > 0.0 {
+                    // Bought credit doesn't carry work past this margin, so it
+                    // must not hide when the week resets.
+                    policy.paid_credits = false;
+                }
                 policy
             });
         self.recovered

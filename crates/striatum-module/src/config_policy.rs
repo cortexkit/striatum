@@ -405,7 +405,7 @@ pub struct ProviderPolicy {
     /// Divide the estimated cost of using a subscription by this number. Use a number greater than 0.
     #[schemars(title = "Subscription cost divisor")]
     pub subscription_multiplier: Option<f64>,
-    /// Reserve this percentage of weekly quota for operator-facing sessions, from 0 to 100.
+    /// Reserve this percentage of each account's weekly quota for operator-facing sessions, from 0 to 100. Background work doesn't start on an account that has no more than this left. Work that has already started may finish there.
     #[schemars(title = "Weekly quota kept free for agents (%)")]
     pub keep_free_percent: Option<f64>,
     /// Count saved quota resets as extra weekly quota where Usage Limits uses them by itself when work would stop (`automatic`), or always (`capacity`).

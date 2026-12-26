@@ -68,6 +68,17 @@ pub struct AllocationContext {
     /// The conversation has a run in progress. It stays where it is: only its
     /// next run leaves an account that charges credit.
     pub mid_run: bool,
+    /// The request moves or goes on with work that has begun, which should end
+    /// rather than stop at the share in `keep_free_percent`.
+    pub finishes_work: bool,
+    /// The percent of each account's week that a person keeps for their own
+    /// chats, for a request that may not use it. 0 when nothing is kept from
+    /// this request.
+    ///
+    /// It stands beside the reserves of the policy, because it isn't one that
+    /// bought credit may step over or that waiting work may use up: it only
+    /// decides where work is placed.
+    pub keep_free_percent: f64,
     /// Place this request on a plan or not at all, because paying is refused.
     pub plans_only: bool,
     /// The retry time of a short observation backoff on the established pin.

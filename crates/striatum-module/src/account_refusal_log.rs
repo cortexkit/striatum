@@ -104,8 +104,14 @@ fn exclusions(detail: &Value) -> String {
         .into_iter()
         .flatten()
         .filter_map(|entry| {
+            // The share kept for a person's own chats and routing's last percent
+            // have the same reason code.
+            let kept = entry["keep_free_percent"]
+                .as_f64()
+                .map(|percent| format!("(keep_free_percent={percent})"))
+                .unwrap_or_default();
             Some(format!(
-                "{}:{}",
+                "{}:{}{kept}",
                 entry["account_id"].as_str()?,
                 entry["reason"].as_str()?
             ))
@@ -337,6 +343,19 @@ mod tests {
             .unwrap()
             .push(json!({"account_id":"other"}));
         assert!(!all_offered_accounts_at_limit(&params, &detail));
+    }
+
+    #[test]
+    fn the_kept_share_is_told_from_routings_reserve() {
+        let detail = json!({"exclusions":[
+            {"account_id":"kept", "reason":"below_reserve", "window":"seven_day",
+                "keep_free_percent":15.0},
+            {"account_id":"last-percent", "reason":"below_reserve", "window":"seven_day"}
+        ]});
+        assert_eq!(
+            exclusions(&detail),
+            "kept:below_reserve(keep_free_percent=15),last-percent:below_reserve"
+        );
     }
 
     #[test]

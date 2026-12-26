@@ -357,7 +357,8 @@ pub(super) fn decision_record(input: RecordInput<'_>) -> AccountDecisionRecord {
 
 /// Per-account exclusions as a refusal reports them: one entry per account
 /// and reason, `{"account_id", "reason", ...}`, with a reserve exclusion split
-/// into one entry per window it names (`"window": "seven_day"`).
+/// into one entry per window it names (`"window": "seven_day"`). The share kept
+/// for a person's own chats adds its `keep_free_percent`.
 fn wire_exclusions(decision: &Decision) -> Vec<Value> {
     let mut out = Vec::new();
     for note in &decision.explanation.accounts {
@@ -369,6 +370,9 @@ fn wire_exclusions(decision: &Decision) -> Vec<Value> {
                 for window in windows {
                     let mut entry = fields.clone();
                     entry.insert("account_id".into(), json!(note.account_id));
+                    if let Some(kept) = note.keep_free_percent.filter(|_| window == "seven_day") {
+                        entry.insert("keep_free_percent".into(), json!(kept));
+                    }
                     entry.insert("window".into(), window);
                     out.push(Value::Object(entry));
                 }
@@ -601,6 +605,29 @@ impl AccountForParams {
     pub(super) fn extends_running_work(&self) -> bool {
         self.mode == RequestMode::Renew
             && !matches!(self.renewed_run, renewal::RenewedRun::Over { .. })
+    }
+
+    /// The request moves a run in the middle of its work to another login.
+    pub(super) fn moves_a_run(&self) -> bool {
+        // Only a continuation gets its admission id from routing.
+        self.admission_id_generated
+    }
+
+    /// The percent of each account's week that a person keeps from this work,
+    /// as the settings are now, not as they were when the model was chosen. A
+    /// renewal starts nothing, so nothing is kept from it.
+    pub(super) fn keep_free_percent(&self, classes: Option<&ClassContext>) -> f64 {
+        let respects = self.mode != RequestMode::Renew
+            && self
+                .decision
+                .if_read()
+                .is_some_and(|decision| decision.facts().respects_keep_free);
+        classes.filter(|_| respects).map_or(0.0, |classes| {
+            classes
+                .config
+                .pricing()
+                .keep_free_percent(&normalize(&self.provider))
+        })
     }
 
     /// The accounts that this request can be placed on: the runner's list, or
@@ -2232,6 +2259,8 @@ pub(super) fn serve_with_details(
         tx.live_run_on_pin(principal, &hash, provider, &pin.account_id)
             .is_some()
     });
+    inputs.finishes_work = inputs.mid_run || params.moves_a_run();
+    inputs.keep_free_percent = params.keep_free_percent(ctx.classes.as_ref());
     if let Some(route_fenced) = route_fenced {
         inputs.route_fenced.extend(route_fenced.keys().cloned());
         if let Some(pin) = affinity_row.as_ref().filter(|_| established) {

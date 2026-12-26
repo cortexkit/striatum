@@ -300,6 +300,36 @@ async fn a_keep_free_share_forbids_the_question() {
     }
 }
 
+/// The five hours are used up, and the week stands inside the share. A reset of
+/// the five hours wouldn't open the account to this work.
+#[tokio::test]
+async fn a_keep_free_share_beside_the_limit_forbids_it_for_the_account_too() {
+    let _clock = crate::InjectedClock::set(NOW);
+    for (share, asks) in [(0, true), (15, false)] {
+        let mut rig = Rig::selecting(&[FIRST], |_| ()).await;
+        let selected = rig
+            .select(json!({"pin":format!("{PROVIDER}/{MODEL}")}))
+            .await;
+        chosen(&selected, PROVIDER);
+        rig.use_up(FIRST, "five_hour").await;
+        rig.read(Reading {
+            five_hours: json!({"usedPercent":100.0}),
+            ..Reading::new(FIRST, NOW - 1_000, 91.0)
+        });
+        rig.harness.edit_config(|config| {
+            config["providers"][PROVIDER]["keep_free_percent"] = json!(share);
+        });
+        let reply = rig.launch(&selected, "work").await;
+        if asks {
+            waits(&reply);
+            rig.question();
+        } else {
+            refused(&reply);
+        }
+        rig.no_question();
+    }
+}
+
 impl Rig {
     /// The plan's quota as the scorer prices it, from the readings.
     fn pools(&self) -> impl Drop {
