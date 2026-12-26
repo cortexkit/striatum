@@ -8,6 +8,13 @@ fn caller_bearing(id: &str) -> Value {
 }
 
 async fn bind_head(harness: &Arc<Harness>) -> Route {
+    bind_head_with_capabilities(harness, None).await
+}
+
+async fn bind_head_with_capabilities(
+    harness: &Arc<Harness>,
+    consumer_capabilities: Option<Vec<String>>,
+) -> Route {
     use subc_protocol::scope::{ScopeAttributes, ScopeKind, ScopeStamp};
     use subc_protocol::session::ModuleControlRequest;
     use subc_protocol::{BindIdentity, Principal, RouteTarget};
@@ -28,7 +35,7 @@ async fn bind_head(harness: &Arc<Harness>) -> Route {
         },
         identity: BindIdentity::new("fixture-project", "fixture-session"),
         principal: Some(principal(fixture::RUNNER_ONE)),
-        consumer_capabilities: None,
+        consumer_capabilities,
         role_versions: None,
         admission_facts: None,
         scope: Some(scope),
@@ -37,6 +44,28 @@ async fn bind_head(harness: &Arc<Harness>) -> Route {
     let mut bind = serde_json::to_value(bind).unwrap();
     bind["scope"]["project_id"] = json!("fixture-project");
     harness.bind_frame(bind, channel, 1).await
+}
+
+#[tokio::test]
+async fn a_runner_declares_final_refusal_support_on_each_binding_separately() {
+    let (subject, _) = setup(true, false).await;
+    let harness = subject.harness();
+    let marked = bind_head_with_capabilities(
+        &harness,
+        Some(vec!["other/v1".into(), "account-final-on-resume/v1".into()]),
+    )
+    .await;
+    let old = bind_head(&harness).await;
+    let unknown =
+        bind_head_with_capabilities(&harness, Some(vec!["account-final-on-resume/v10".into()]))
+            .await;
+    for (route, expected) in [(marked, true), (old, false), (unknown, false)] {
+        let caller =
+            crate::routing_v1::Caller::for_route(harness.routes(), route.channel, route.epoch)
+                .unwrap();
+        assert_eq!(caller.attested_module(), Some(fixture::RUNNER_ONE));
+        assert_eq!(caller.account_final_on_resume, expected);
+    }
 }
 
 #[tokio::test]
