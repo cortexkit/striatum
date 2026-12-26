@@ -19,6 +19,7 @@ type Choice = (
     Option<PinOutcome>,
     Option<String>,
     bool,
+    bool,
 );
 
 /// The route a selection settled on, before its effort and runner are resolved.
@@ -29,6 +30,9 @@ pub(super) struct Decided {
     pub request_pin: Option<String>,
     pub pin_reason: Option<String>,
     pub pin_outcome: Option<PinOutcome>,
+    /// The share kept for a person's own chats held for this choice, however
+    /// large it was at the time.
+    pub respects_keep_free: bool,
 }
 
 /// Why no route was chosen. The scorer's failures stay unformatted, because
@@ -291,6 +295,18 @@ impl Selection<'_> {
                 preferred = true;
             }
         }
+        // The same cases for which the scorer lifts the margin of the route.
+        let keep_free_exempt = match &ordered {
+            Ok((_, select_policy::OrderBasis::RequestPin)) => request_pin_exempt,
+            Ok((_, select_policy::OrderBasis::ProjectPin)) => true,
+            Ok((_, select_policy::OrderBasis::Mode)) => {
+                !classifier && consumer_policy.operator_ladder()
+            }
+            Ok((_, select_policy::OrderBasis::Continuing)) | Err(_) => false,
+        };
+        let respects_keep_free = !(keep_free_exempt
+            || self.priced_per_token
+            || self.sources.operator_config.is_head_agent(self.consumer));
         Ok((
             ordered,
             request_pin,
@@ -298,6 +314,7 @@ impl Selection<'_> {
             pin_outcome,
             ladder_variant,
             preferred,
+            respects_keep_free,
         ))
     }
 
@@ -389,7 +406,15 @@ impl Selection<'_> {
                 return Err(Undecided::Instead(instead));
             }
         }
-        let (ordered, request_pin, pin_reason, pin_outcome, ladder_variant, preferred) = choice;
+        let (
+            ordered,
+            request_pin,
+            pin_reason,
+            pin_outcome,
+            ladder_variant,
+            preferred,
+            respects_keep_free,
+        ) = choice;
         let (selected, basis, explicit_variant) = match ordered {
             Ok((selected, order)) => {
                 let explicit = match order {
@@ -466,6 +491,7 @@ impl Selection<'_> {
             request_pin,
             pin_reason,
             pin_outcome,
+            respects_keep_free,
         })
     }
 

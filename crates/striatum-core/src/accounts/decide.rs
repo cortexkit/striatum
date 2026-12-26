@@ -16,11 +16,11 @@ use super::eligibility::{evaluate_quota, fable_freshly_exhausted, QuotaEval};
 use super::evidence::{hold_until, retry_after_with_jitter};
 use super::policy::{AccountRuns, AccountStrategy, AllocationContext, RECENT_WORK_MS};
 use super::pools::{block_end, PoolKey};
-use super::quota_now::{age_band, reset_over};
+use super::quota_now::{age_band, reset_over, StatedWindow};
 use super::types::{
     AccountRef, AccountRequest, AccountView, AdmissionState, AllocatorPolicy, AllocatorState,
-    ConversationAffinity, CredentialRecord, EpochMs, Fence, ModelFamily, OperatorOverride,
-    QuotaReading, ResetTime,
+    ConversationAffinity, CredentialRecord, EpochMs, Fence, GeneralWindow, ModelFamily,
+    OperatorOverride, QuotaReading, ResetTime,
 };
 
 fn previous_pin(affinity: &ConversationAffinity) -> PreviousPin {
@@ -192,6 +192,11 @@ impl ColdEval<'_> {
                 .quota
                 .as_ref()
                 .is_some_and(QuotaEval::eligible_below_preference)
+    }
+
+    /// Cold placement can use this account, if only when no better one can.
+    fn may_serve(&self) -> bool {
+        self.eligible() || self.eligible_below_preference() || self.last_resort().is_some()
     }
 }
 
@@ -967,6 +972,65 @@ impl<'a> Allocator<'a> {
         }
     }
 
+    /// Whether the account's week leaves no more than the share that a person
+    /// keeps for their own chats. Never asked when credit is decided: that the
+    /// plan's last part is kept is no reason to pay.
+    fn inside_kept_share(&self, view: &AccountView) -> bool {
+        let kept = self.context.keep_free_percent;
+        // A run in progress uses this account already, also under a strategy
+        // that places every request anew.
+        let runs_here = self.context.mid_run
+            && self
+                .state
+                .affinity
+                .as_ref()
+                .is_some_and(|affinity| affinity.account_id == view.account_id);
+        // On credit, or let through at its limit, the reading doesn't count.
+        let reading_counts = !self.using_credits(&view.account_id)
+            && !self.context.at_limit.contains(&view.account_id);
+        kept > 0.0
+            && !runs_here
+            && reading_counts
+            && view.quota.as_ref().is_some_and(|reading| {
+                reading.window(GeneralWindow::SevenDay).is_some_and(|week| {
+                    let used = if StatedWindow::from(week).is_over(reading.observed_at_ms, self.now)
+                    {
+                        0.0
+                    } else {
+                        // The figure that the choice of the model reads.
+                        week.measured()
+                    };
+                    // Of a week that is used up nothing is left to keep: the
+                    // limit itself decides about that account.
+                    let left = 100.0 - used;
+                    left > 0.0 && left <= kept
+                })
+            })
+    }
+
+    /// [`Self::evaluate_cold`] for work that starts on the account: the share
+    /// kept for a person's own chats closes it, too.
+    fn evaluate_placement(&self, view: &'a AccountView) -> ColdEval<'a> {
+        let mut eval = self.evaluate_cold(view);
+        let Some(quota) = &mut eval.quota else {
+            return eval;
+        };
+        let held_by_routing = quota.reserve.iter().any(|reason| {
+            matches!(reason, ExclusionReason::BelowReserve { windows }
+                if windows.contains(&ApplicableWindow::SevenDay))
+        });
+        if !held_by_routing && self.inside_kept_share(view) {
+            let reason = kept_share_reason();
+            quota.reserve.push(reason.clone());
+            // Usage only grows until the reset, so an old reading that is
+            // inside the share still is.
+            quota.last_resort = None;
+            eval.note.exclusions.push(reason);
+            eval.note.keep_free_percent = Some(self.context.keep_free_percent);
+        }
+        eval
+    }
+
     // ---- affinity (step 2) ---------------------------------------------
 
     /// A full-band reading routing can trust: no entry-level error, a valid
@@ -1237,7 +1301,7 @@ impl<'a> Allocator<'a> {
             .iter()
             .copied()
             .filter(|view| &view.account_id != account)
-            .map(|view| self.evaluate_cold(view))
+            .map(|view| self.evaluate_placement(view))
             .any(|eval| eval.eligible() || eval.eligible_below_preference())
             .then(|| InvalidationReason::ConfirmedExhaustion {
                 pool: fence.pool.clone(),
@@ -1299,6 +1363,8 @@ impl<'a> Allocator<'a> {
             if !quota.eligible() {
                 reasons.extend(quota.unknown);
                 reasons.extend(quota.reserve);
+            } else if self.inside_kept_share(view) {
+                reasons.push(kept_share_reason());
             }
         }
         let Some(credential_id) = hard.credential_id.filter(|_| reasons.is_empty()) else {
@@ -1516,13 +1582,21 @@ impl<'a> Allocator<'a> {
                 Some(ROSTER_RETRY_S),
             );
         }
-        let mut evals: Vec<ColdEval> = self
+        let open: Vec<&AccountView> = self
             .views
             .iter()
+            .copied()
             .filter(|view| !self.context.route_fenced.contains(&view.account_id))
             .filter(|view| skipped_probe_account != Some(view.account_id.as_str()))
-            .map(|view| self.evaluate_cold(view))
             .collect();
+        let mut evals: Vec<ColdEval> = open
+            .iter()
+            .map(|view| self.evaluate_placement(view))
+            .collect();
+        if self.context.finishes_work && !evals.iter().any(ColdEval::may_serve) {
+            // Work that has begun should end, if need be on the kept share.
+            evals = open.iter().map(|view| self.evaluate_cold(view)).collect();
+        }
         if evals.is_empty() {
             return refuse(
                 self.explanation,
@@ -1969,6 +2043,14 @@ impl<'a> Allocator<'a> {
             }),
             explanation: self.explanation,
         }
+    }
+}
+
+/// The share kept for a person's own chats, as callers see it: a reserve on the
+/// weekly window. [`AccountNote::keep_free_percent`] tells it from routing's own.
+fn kept_share_reason() -> ExclusionReason {
+    ExclusionReason::BelowReserve {
+        windows: vec![ApplicableWindow::SevenDay],
     }
 }
 

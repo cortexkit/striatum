@@ -3,6 +3,7 @@
 //! chosen for an account that is then refused stops the work.
 
 mod clock_tests;
+mod kept_share_tests;
 mod paid_key_tests;
 use super::tests::select;
 use super::*;

@@ -395,16 +395,7 @@ impl SubscriptionPool {
     }
 
     pub fn available(&self, keep_free: f64, head: bool) -> bool {
-        // Prepaid credits carry an account past its plan limit, so the keep-free
-        // margin, which protects the plan's own quota, cannot leave a pool with
-        // such an account empty. The account allocator then spends the credits
-        // under its paid-credits policy.
-        let credit_backed = self.plans.iter().any(|plan| {
-            plan.accounts
-                .iter()
-                .any(|account| account.prepaid_credits && !account.short_walled)
-        });
-        credit_backed
+        self.runs_on_bought_credit()
             || self.plans.is_empty() && (head || keep_free == 0.0)
             || self
                 .plans
@@ -413,6 +404,16 @@ impl SubscriptionPool {
                     Some(points) => points > 0.0,
                     None => head || keep_free == 0.0,
                 })
+    }
+
+    /// Bought credit carries work on only when no account has weekly quota left.
+    /// Before that, the margin protects what is left of the plans. The account
+    /// allocator pays with credit under the same condition, for all accounts of
+    /// the provider together, so that it doesn't refuse what is offered here.
+    fn runs_on_bought_credit(&self) -> bool {
+        let accounts = || self.plans.iter().flat_map(|plan| &plan.accounts);
+        accounts().all(|account| account.short_walled || account.weekly_used >= 100.0)
+            && accounts().any(|account| account.prepaid_credits && !account.short_walled)
     }
 
     pub fn price(
@@ -848,6 +849,43 @@ mod tests {
             !walled.available(5.0, false),
             "a short window still walls the account"
         );
+    }
+
+    #[test]
+    fn bought_credit_does_not_open_the_share_that_plans_have_left() {
+        let pool = |uses: &[&[f64]], margin| SubscriptionPool {
+            provider: "openai".into(),
+            keep_free_percent: margin,
+            plans: uses
+                .iter()
+                .map(|uses| {
+                    let mut p = plan(0.0);
+                    p.accounts = uses
+                        .iter()
+                        .map(|used| plan(*used).accounts.remove(0))
+                        .collect();
+                    p
+                })
+                .collect(),
+            now_ms: 1,
+            ..Default::default()
+        };
+        // (use of each plan's accounts, open for workers); the first account
+        // of the first plan holds credit.
+        for (uses, workers) in [
+            (&[&[85.0, 90.0][..]][..], false),
+            (&[&[100.0, 90.0]], false),
+            (&[&[100.0, 100.0]], true),
+            // The allocator chooses among the accounts of both plans, so it
+            // doesn't pay with the first one's credit either.
+            (&[&[100.0], &[90.0]], false),
+            (&[&[100.0], &[100.0]], true),
+        ] {
+            let mut pool = pool(uses, 20.0);
+            pool.plans[0].accounts[0].prepaid_credits = true;
+            assert_eq!(pool.available(20.0, false), workers, "{uses:?}");
+            assert!(pool.available(20.0, true), "{uses:?}");
+        }
     }
 
     #[test]
