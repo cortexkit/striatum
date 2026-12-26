@@ -94,6 +94,7 @@ async fn the_hold_of_a_started_run_is_left_to_its_runner() {
             .await;
         assert_eq!(ty, FrameType::Response, "{answer}");
         assert_eq!(answer["result"]["release"]["released"], false);
+        assert_eq!(answer["result"]["release"]["lease_ended"], false);
         observe(&runner, caller_bearing, "run_finished", id, "end").await;
         let calls = owner.calls.lock().unwrap();
         assert_eq!(calls.len(), 1, "caller={caller_bearing}: {calls:?}");

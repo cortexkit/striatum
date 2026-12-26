@@ -167,6 +167,11 @@ async fn run_finish_releases_its_hold_before_withdrawing_a_continuation_card() {
     assert_eq!(ty, FrameType::Response, "{answer}");
     assert_eq!(answer["result"]["detail"]["card_id"], "fixture-card");
 
+    // A late cancellation of the initial grant must not cancel a later move
+    // of the running job. Only run_finished can take back its card and hold.
+    assert!(!cancel(&runner, id).await);
+    assert_eq!(owner.calls.lock().unwrap().len(), 2);
+
     let finish =
         json!({"kind":"run_finished","event_id":"fixture-finished","admission_id":id,"run_id":id});
     let (ty, answer) = runner.call("route.account_observe", &finish).await;

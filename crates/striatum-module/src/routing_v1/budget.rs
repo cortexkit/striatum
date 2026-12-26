@@ -767,13 +767,13 @@ impl Budget {
             };
             (cards, hold)
         };
-        let gives_back = hold.is_some();
+        let mut returned = false;
         if let Some((owner, hold_id)) = hold {
             if let Some(endpoint) = self.1.endpoint_for(owner.as_deref()) {
-                self.1.release(endpoint, &hold_id).await;
+                returned = self.1.release(endpoint, &hold_id).await;
             }
         }
-        self.withdraw_cards(cards).await || gives_back
+        self.withdraw_cards(cards).await || returned
     }
 
     /// Whether the Spending Tracker took any of the cards back. One that was
