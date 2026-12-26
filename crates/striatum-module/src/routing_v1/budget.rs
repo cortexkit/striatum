@@ -135,6 +135,9 @@ enum Phase {
     Commit {
         proposal: Proposal,
         hold: Option<BudgetHold>,
+        /// The hold was placed under this admission's own id, not shared with
+        /// the run that it is for.
+        places_hold: bool,
         estimate: Estimate,
         changed: Arc<Mutex<Option<Refusal>>>,
     },
@@ -275,11 +278,33 @@ impl End {
 
 /// The hold that an admission's stored answer names.
 pub(crate) fn stored_hold(reply_json: &str) -> Option<BudgetHold> {
-    // Most answers name none, and parsing them all would cost more.
+    hold_in(stored_reply(reply_json)?)
+}
+
+/// Beside `budget_hold` in the stored answer of a renewal or reassignment that
+/// placed the hold itself. The answers on the wire don't carry it.
+pub(crate) const PLACED_HOLD: &str = "budget_hold_placed";
+
+/// The hold that an admission placed itself, from its stored answer. `None` for
+/// a renewal or reassignment that shares the hold of its run: its end must not
+/// release money that the run may still need.
+pub(crate) fn placed_hold(request_mode: &str, reply_json: &str) -> Option<BudgetHold> {
+    let reply = stored_reply(reply_json)?;
+    // A new admission has no run that it could share a hold with.
+    (request_mode == "admit" || reply[PLACED_HOLD] == true)
+        .then(|| hold_in(reply))
+        .flatten()
+}
+
+fn stored_reply(reply_json: &str) -> Option<Value> {
+    // Most answers name no hold, and parsing them all would cost more.
     if !reply_json.contains("budget_hold") {
         return None;
     }
-    let mut reply: Value = serde_json::from_str(reply_json).ok()?;
+    serde_json::from_str(reply_json).ok()
+}
+
+fn hold_in(mut reply: Value) -> Option<BudgetHold> {
     serde_json::from_value(reply["budget_hold"].take()).ok()
 }
 
@@ -355,6 +380,17 @@ impl Pass {
             Phase::Commit { hold, .. } => hold.as_ref(),
             _ => None,
         }
+    }
+
+    /// Whether the admission placed [`Self::hold`] itself.
+    pub(crate) fn places_hold(&self) -> bool {
+        matches!(
+            self.phase,
+            Phase::Commit {
+                places_hold: true,
+                ..
+            }
+        )
     }
 
     pub(crate) fn continuation_hold(&self) -> Option<ContinueHold> {
@@ -554,7 +590,7 @@ impl Budget {
                         }
                     }
                     // Routing was restarted since the grant. The stored answer
-                    // doesn't say who placed the hold.
+                    // doesn't say which module placed the hold.
                     (None, End::Unused(Some(hold)))
                         if hold.expires_at_ms > crate::now_ms()
                             && !state
@@ -875,6 +911,12 @@ impl Budget {
             phase: Phase::Commit {
                 proposal,
                 hold: hold.clone(),
+                // A continuation's hold belongs to its run, whose id is
+                // `original` here.
+                places_hold: hold.is_some()
+                    && !continuation
+                    && request.hold_id.is_none()
+                    && request.request_id == original.1,
                 estimate,
                 changed: changed.clone(),
             },

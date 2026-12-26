@@ -241,7 +241,10 @@ impl<'a> Group<'a> {
     }
 
     fn candidate(&self, asker: &Asker<'_>) -> Candidate {
+        // The accounts with a saved reset first: if a question can't name every
+        // account, it must not leave out the ones that it is about.
         let mut credential_refs: Vec<String> = Vec::new();
+        let mut without_reset: Vec<String> = Vec::new();
         let mut unconfirmed: Vec<String> = Vec::new();
         let mut states = AccountStates::new();
         let refused = |id: &str| {
@@ -258,29 +261,31 @@ impl<'a> Group<'a> {
             {
                 unconfirmed.push(id.clone());
             }
-            if credential_refs.contains(id) {
+            if states.contains_key(id) {
                 continue;
             }
-            credential_refs.push(id.clone());
-            let mut state = self
-                .entries
-                .get(login.account)
-                .map(|entry| used_percents(entry))
-                .unwrap_or_default();
+            let entry = self.entries.get(login.account);
+            if entry.is_some_and(|entry| shows_saved_reset(entry)) {
+                credential_refs.push(id.clone());
+            } else {
+                without_reset.push(id.clone());
+            }
+            let mut state = entry.map(|entry| used_percents(entry)).unwrap_or_default();
             state.insert("refused".into(), u64::from(refused(id)));
             states.insert(id.clone(), state);
         }
+        credential_refs.append(&mut without_reset);
         let windows: BTreeSet<_> = self
             .routes
             .iter()
             .flat_map(|route| model_windows(self.entries.values().copied(), &route.model))
             .collect();
         Candidate {
-            question: Question {
-                provider: self.provider.to_owned(),
+            question: Question::new(
+                self.provider.to_owned(),
                 credential_refs,
-                model_window_ids: windows.into_iter().collect(),
-            },
+                windows.into_iter().collect(),
+            ),
             has_saved_reset: self.has_saved_reset(),
             may_ask: asker.may_ask,
             unconfirmed,
@@ -607,3 +612,7 @@ pub(crate) fn after_refusal(mut params: AccountForParams, ctx: &Ctx<'_>) -> Next
         |_| true,
     )
 }
+
+#[cfg(test)]
+#[path = "saved_reset_tests.rs"]
+mod tests;

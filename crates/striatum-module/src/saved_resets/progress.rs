@@ -38,6 +38,8 @@ pub(crate) struct Candidate {
     /// refusal of the provider and without bought credit that a request could
     /// spend. Empty for a request that isn't let through to them.
     pub unconfirmed: Vec<String>,
+    /// Every account in the request's way, also those that the question had no
+    /// room for.
     pub states: AccountStates,
 }
 
@@ -159,11 +161,12 @@ impl Progress {
                 ..
             }) => {
                 // The reading after a use can show the reset gone before it
-                // shows the limit back. Its own account keeps waiting then.
+                // shows the limit back. Its own account keeps waiting then,
+                // also when a new question would leave it out for others.
                 if !candidate.has_saved_reset
                     && !accounts
                         .iter()
-                        .any(|account| candidate.question.credential_refs.contains(account))
+                        .any(|account| candidate.states.contains_key(account))
                 {
                     return Step::Refuse;
                 }
@@ -198,6 +201,10 @@ impl Progress {
     fn ask(&mut self, candidate: &Candidate, now_ms: i64, until_ms: i64, wait: Wait) -> Step {
         self.last_number += 1;
         let number = self.last_number;
+        // The answer says nothing about an account that the question left out,
+        // so a change there doesn't end the rest after it.
+        let mut states = candidate.states.clone();
+        states.retain(|account, _| candidate.question.credential_refs.contains(account));
         self.providers.insert(
             candidate.question.provider.clone(),
             Phase::Waiting {
@@ -205,7 +212,7 @@ impl Progress {
                 sent_at_ms: now_ms,
                 sent: Sent::Running(number),
                 accounts: candidate.question.credential_refs.clone(),
-                states: candidate.states.clone(),
+                states,
             },
         );
         Step::Ask {

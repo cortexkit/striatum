@@ -17,11 +17,7 @@ macro_rules! sample {
 
 fn question(provider: &str, accounts: &[&str], windows: &[&str]) -> Question {
     let owned = |ids: &[&str]| ids.iter().map(|id| (*id).to_owned()).collect();
-    Question {
-        provider: provider.into(),
-        credential_refs: owned(accounts),
-        model_window_ids: owned(windows),
-    }
+    Question::new(provider.into(), owned(accounts), owned(windows))
 }
 
 #[test]

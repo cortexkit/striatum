@@ -524,6 +524,51 @@ async fn a_silent_call_goes_on_only_with_a_key_that_new_work_could_use() {
     }
 }
 
+/// A call was granted while the clock ran two hours ahead, and nothing was
+/// heard of it since. Its times are no sign of life after the correction, or it
+/// would count as running until the clock got there again. A grant after the
+/// correction is one.
+#[tokio::test]
+async fn a_silent_call_from_a_clock_that_ran_ahead_is_over_after_the_correction() {
+    for reports_start in [false, true] {
+        for granted_since in [false, true] {
+            let _clock = crate::InjectedClock::set(BACKOFF_AT);
+            let harness = google();
+            let route = harness.bind(reserved("colliculus"), None).await;
+            let call = {
+                let ahead = BACKOFF_AT + 2 * HOUR;
+                let _ahead = crate::InjectedClock::set(ahead);
+                let (frame, call) = admit(&route, "call", None).await;
+                assert_eq!(frame, FrameType::Response, "{call}");
+                if reports_start {
+                    observe(&route, "call", "admission_started", ahead, json!({})).await;
+                }
+                call
+            };
+            assert_eq!(admit(&route, "job", None).await.0, FrameType::Response);
+            if granted_since {
+                assert_renewed(&route, &call, "call/renew/1").await;
+            }
+            let paused = BACKOFF_AT + MINUTE;
+            {
+                let _paused = crate::InjectedClock::set(paused);
+                backoff(&route, "job", paused, paused + HOUR).await;
+            }
+            if granted_since {
+                let _soon = crate::InjectedClock::set(BACKOFF_AT + 20 * MINUTE);
+                assert_renewed(&route, &call, "call/renew/2").await;
+            }
+            // More than half an hour after everything that counts.
+            let _later = crate::InjectedClock::set(BACKOFF_AT + 55 * MINUTE);
+            assert_refused(
+                route
+                    .call("route.account_for", &renewal(&call, "call/renew/3"))
+                    .await,
+            );
+        }
+    }
+}
+
 /// A choice doesn't name an engine whose only key the admission would refuse.
 #[tokio::test]
 async fn an_engine_behind_a_spending_limit_is_chosen_again_when_its_test_is_due() {

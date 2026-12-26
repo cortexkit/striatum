@@ -516,11 +516,7 @@ pub(super) fn record_observation(
 /// The end of an admission that no run used, with the hold that it placed unless
 /// something else still needs that one.
 fn unused_end(tx: &crate::account_state::AccountCommand<'_>, row: &AccountAdmissionRow) -> End {
-    // A renewal or reassignment can name the hold of the run that it was for,
-    // and only that run's own admission is known to have placed it.
-    let placed = (row.request_mode == "admit")
-        .then(|| crate::routing_v1::budget::stored_hold(&row.reply_json))
-        .flatten();
+    let placed = crate::routing_v1::budget::placed_hold(&row.request_mode, &row.reply_json);
     End::Unused(placed.filter(|hold| !tx.another_admission_needs_hold(row, &hold.hold_id)))
 }
 

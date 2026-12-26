@@ -488,6 +488,39 @@ async fn models_that_differ_only_in_case_stay_apart() {
     result(world.select(large).await);
 }
 
+/// The other of two such models under an id that is taken is another request.
+/// A `route.account_for` that names its `caller` is recognised as a repeated one
+/// by a fingerprint with the model's name in small letters; without `caller`,
+/// the whole body is compared.
+#[tokio::test]
+async fn a_taken_admission_id_never_answers_for_another_model() {
+    let _clock = crate::InjectedClock::set(NOW);
+    let (large, small) = ("example/Twin-Model", "example/twin-model");
+    let world = world(&[large, small], &[PLAN]).await;
+    for (older, ended) in [(true, false), (true, true), (false, false)] {
+        let id = format!("taken-{older}-{ended}");
+        let body = |model: &str| {
+            let mut body = request(model, &id);
+            if older {
+                body["caller"] = json!({"runner":RUNNER});
+            }
+            body
+        };
+        let admitted = result(world.admit(&body(large)).await);
+        if ended {
+            world.start(&id).await;
+            world.finish(&id).await;
+        }
+        let refusal = refused(world.admit(&body(small)).await);
+        assert_eq!(refusal["code"], "admission_conflict", "{id}: {refusal}");
+        let repeated = result(world.admit(&body(large)).await);
+        for member in ["account", "pin", "reason"] {
+            assert_eq!(repeated[member], admitted[member], "{id}");
+        }
+        assert_eq!(world.admission(&id).model, large);
+    }
+}
+
 /// Settings that name the model by its catalog key apply to it.
 #[tokio::test]
 async fn settings_apply_to_a_model_with_capitals() {
