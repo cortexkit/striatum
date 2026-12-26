@@ -1,5 +1,5 @@
 //! Per-account quota checks for cold work: the family scope check, the reserve
-//! and the weight (design steps 3-5 and "Insula input").
+//! and the weight.
 
 use super::decision::{
     AccountNote, AgeBand, ApplicableWindow, ExclusionReason, ScopedListState, WindowWeight,
@@ -370,11 +370,10 @@ pub fn evaluate_quota(
         let w = quota.expect("checked above");
         let applicable = ApplicableWindow::from(window);
         let weight = window_weight(applicable, w.into(), reserve_for(applicable, policy), now);
-        // The Broca floor was introduced as a wall (the prefrontal repository's
-        // docs/designs/account-selection.md, "New-session rule" step 4): a
-        // Broca run is frozen to its account and core ends it at the first
-        // `account_limit_exhausted`, so it cannot move between requests the
-        // way a plugin session can. It is now a preference: the reason still
+        // The Broca floor was introduced as a wall: a Broca run was frozen to
+        // its account and ended at the first `account_limit_exhausted`, so it
+        // couldn't move between requests the way a plugin session can. It is
+        // now a preference: the reason still
         // keeps the account out of normal scoring, but when no account clears
         // the floor, cold placement admits the one with the most headroom
         // (`eligible_below_preference`) rather than refusing every new run

@@ -1155,10 +1155,10 @@ impl<'a> Allocator<'a> {
                 pool: fence.pool.clone(),
             },
         }));
-        // The hold rule (design, "Accounts"): the window that blocks
-        // continuation decides, whatever kind of window it is. With several,
-        // the account frees only when the last of them resets, so a blocker
-        // with an unknown reset, or the latest known reset, decides.
+        // The hold rule: the window that blocks continuation decides, whatever
+        // kind of window it is. With several, the account frees only when the
+        // last of them resets, so a blocker with an unknown reset, or the
+        // latest known reset, decides.
         let deciding = blockers.iter().max_by_key(|blocker| match blocker.reset {
             ResetTime::At(at) => (1, at),
             // Unknown recovery outranks every known reset.

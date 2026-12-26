@@ -1,10 +1,10 @@
 -- Migration 44 (namespace "route_state"): the account-selection store that
 -- `route.account_for` and its reports write, and the shadow decisions routing
--- records before it serves any. Specification: docs/specs/model-routing.md
--- ("State").
+-- records before it serves any. Specification: docs/designs/account-selection.md
+-- ("Proposed protocol", "Affinity, persistence and freeze semantics").
 --
--- Every table is append-or-update: nothing here is ever deleted. What
--- expires (an unstarted reservation after 60 s, conversation affinity after
+-- Every table is append-or-update: nothing here is ever deleted. What the design
+-- says expires (an unstarted reservation after 60 s, conversation affinity after
 -- seven idle days, a plugin lease after two minutes) expires by comparing the
 -- stored time with the clock, never by removing the row. Times are local Unix
 -- milliseconds.

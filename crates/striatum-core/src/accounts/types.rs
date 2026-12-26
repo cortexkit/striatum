@@ -23,7 +23,7 @@ pub enum GeneralWindow {
 
 impl GeneralWindow {
     /// The window's own length, used as the weighting horizon when no future
-    /// reset is known (design step 5).
+    /// reset is known.
     pub fn window_minutes(self) -> u32 {
         match self {
             GeneralWindow::FiveHour => 300,
@@ -59,7 +59,7 @@ pub enum ModelFamily {
 
 /// A reset time as the producer reported it. `Unparsable` and `Missing` stay
 /// distinct so the explanation can say which; both behave as "no reset" for
-/// weighting and both migrate rather than hold (design, short hold).
+/// weighting and both migrate rather than hold.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", tag = "kind", content = "at_ms")]
 pub enum ResetTime {
@@ -151,8 +151,7 @@ impl ScopedWindow {
 }
 
 /// The entry's scoped list. A missing list and an explicitly empty list both
-/// pass the scope check, but they stay distinguishable in the explanation
-/// (design step 3; Port fidelity, absent scope).
+/// pass the scope check, but they stay distinguishable in the explanation.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", tag = "kind", content = "windows")]
 pub enum ScopedList {
@@ -177,7 +176,7 @@ pub struct StaleDisclosure {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct QuotaReading {
     /// The account's observation point: the Insula entry's `fetchedAt`, or the
-    /// time of a newer accepted complete header reading (design step 6). Age,
+    /// time of a newer accepted complete header reading. Age,
     /// the age band and pending demand are all measured from it. `None` when
     /// the producer sent no usable timestamp.
     pub observed_at_ms: Option<EpochMs>,
@@ -310,7 +309,7 @@ pub enum FenceScope {
     /// A family's scoped window (Fable). Applies only to that family.
     Family(ModelFamily),
     /// `account_limit_exhausted` with no `limit_window`: blocks the requested
-    /// family only (design, exhaustion table).
+    /// family only.
     UnknownScope(ModelFamily),
 }
 
@@ -390,7 +389,7 @@ pub struct PrincipalExclusion {
     pub recorded_at_ms: EpochMs,
 }
 
-/// Lifecycle state of a committed admission (design, Admission lifecycle).
+/// Lifecycle state of a committed admission.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AdmissionState {
@@ -449,7 +448,7 @@ impl RunnerCandidates {
 }
 
 /// Who is asking. Broca runs are frozen for their whole life, so Broca cold
-/// admissions need the extra spendable floor (design step 4).
+/// admissions need the extra spendable floor.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CallerKind {

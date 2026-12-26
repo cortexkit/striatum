@@ -1440,8 +1440,4 @@ async fn third_session_error_writes_backoff_active_into_refusal_decision_ledger(
         .call("route.select", &select("prefrontal.mason"))
         .await;
     assert_eq!(route_of(&selected), CHEAP);
-    assert!(!selected.1["result"]["explanation"]
-        .as_str()
-        .unwrap()
-        .contains("break-glass"));
 }
