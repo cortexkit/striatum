@@ -99,8 +99,6 @@ pub(super) fn fact(provider: &str, model: &str) -> ModelFact {
         subscription_multiplier: None,
         score_provenance: ScoreProvenance::Curated,
         eq_source: None,
-        class_vector: None,
-        class_vector_is_overlay: false,
         upstream_status: None,
         model_type: None,
         model_kind: None,
@@ -1747,98 +1745,39 @@ fn persisted_double_mirror_break_glass_clears_only_the_rejected_candidate() {
     assert_eq!(selected.route_key, route_key);
 }
 
-// ── usage observations (observed TPS) ──────────────────────────────────
+// ── Observed generation speed ──────────────────────────────────
 
-fn obs(id: &str, route: &str, out: f64, dur: f64, at: f64) -> UsageObservation {
-    UsageObservation {
+fn obs(
+    id: &str,
+    route: &str,
+    out: f64,
+    dur: f64,
+    at: f64,
+) -> striatum_core::usage_facts::SpeedSampleObservation {
+    let mut parts = route.splitn(3, '/');
+    striatum_core::usage_facts::SpeedSampleObservation {
         id: id.into(),
         route_key: route.into(),
-        capacity_key: "p/m".into(),
-        provider_id: "p".into(),
-        input_tokens: None,
+        provider_id: parts.next().unwrap().into(),
+        model_id: parts.next().unwrap().into(),
+        variant: parts.next().map(str::to_owned),
+        service_tier: None,
+        speed: None,
         output_tokens: out,
         reasoning_tokens: None,
-        cached_read_tokens: None,
-        cache_write_tokens: None,
         duration_ms: dur,
-        workload_class: None,
-        account_key: None,
         observed_at: at,
     }
-}
-
-#[derive(Debug, PartialEq, Eq)]
-struct StoredUsageRow {
-    route_key: String,
-    capacity_key: String,
-    provider_id: String,
-    input_tokens: Option<i64>,
-    output_tokens: Option<i64>,
-    reasoning_tokens: Option<i64>,
-    cached_read_tokens: Option<i64>,
-    cache_write_tokens: Option<i64>,
-    duration_ms: Option<i64>,
-    workload_class: Option<String>,
-    account_key: Option<String>,
-    observed_at: i64,
-}
-
-fn stored_usage_row(rig: &Rig, id: &str) -> StoredUsageRow {
-    rusqlite::Connection::open(rig.db_path())
-        .unwrap()
-        .query_row(
-            "SELECT route_key, capacity_key, provider_id, input_tokens, output_tokens,
-                    reasoning_tokens, cached_read_tokens, cache_write_tokens, duration_ms,
-                    workload_class, account_key, observed_at
-             FROM model_route_usage
-             WHERE id = ?1",
-            [id],
-            |row| {
-                Ok(StoredUsageRow {
-                    route_key: row.get(0)?,
-                    capacity_key: row.get(1)?,
-                    provider_id: row.get(2)?,
-                    input_tokens: row.get(3)?,
-                    output_tokens: row.get(4)?,
-                    reasoning_tokens: row.get(5)?,
-                    cached_read_tokens: row.get(6)?,
-                    cache_write_tokens: row.get(7)?,
-                    duration_ms: row.get(8)?,
-                    workload_class: row.get(9)?,
-                    account_key: row.get(10)?,
-                    observed_at: row.get(11)?,
-                })
-            },
-        )
-        .unwrap()
-}
-
-fn usage_row_counts(rig: &Rig) -> (i64, i64) {
-    rusqlite::Connection::open(rig.db_path())
-        .unwrap()
-        .query_row(
-            "SELECT COUNT(*), COUNT(DISTINCT id) FROM model_route_usage",
-            [],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )
-        .unwrap()
-}
-
-fn complete_usage(id: &str) -> UsageObservation {
-    let mut observation = obs(id, "p/m/high", 500.0, 5_000.0, 1_000.0);
-    observation.input_tokens = Some(100.0);
-    observation.reasoning_tokens = Some(25.0);
-    observation.cached_read_tokens = Some(300.0);
-    observation.cache_write_tokens = Some(0.0);
-    observation.workload_class = Some("ephemeral".into());
-    observation.account_key = Some("p/primary".into());
-    observation
 }
 
 #[test]
 fn migration_036_extends_the_single_usage_table_and_adds_the_class_time_index() {
     let rig = Rig::new("usage-profile-migration");
-    let store = rig.open();
+    let store = SqliteRouteStateStore::open_at_version_for_test(
+        &dev_descriptor("usage-profile-migration", rig.db_path()),
+        36,
+    )
+    .unwrap();
     let connection = rusqlite::Connection::open(rig.db_path()).unwrap();
     let columns = connection
         .prepare("PRAGMA table_info(model_route_usage)")
@@ -1879,138 +1818,21 @@ fn migration_036_extends_the_single_usage_table_and_adds_the_class_time_index() 
     assert_eq!(index_count, 1);
     drop(connection);
     drop(store);
-}
 
-#[test]
-fn usage_records_rows_below_speed_eligibility_but_rejects_empty_ids() {
-    let rig = Rig::new("usage-gates");
-    let store = rig.open();
-    assert!(!store
-        .record_usage_observation(&obs("a", "p/m", 50.0, 5_000.0, 1_000.0))
-        .unwrap());
-    assert!(!store
-        .record_usage_observation(&obs("b", "p/m", 500.0, 500.0, 1_000.0))
-        .unwrap());
-    assert!(!store
-        .record_usage_observation(&obs("", "p/m", 500.0, 5_000.0, 1_000.0))
-        .unwrap());
-    assert!(store
-        .record_usage_observation(&obs("c", "p/m", 500.0, 5_000.0, 1_000.0))
-        .unwrap());
-    assert_eq!(usage_row_counts(&rig), (3, 3));
-}
-
-#[test]
-fn later_usable_delivery_fills_null_speed_columns_without_adding_a_row() {
-    let rig = Rig::new("usage-upgrade");
-    let store = rig.open();
-    let mut unusable = complete_usage("upgrade");
-    unusable.output_tokens = f64::NAN;
-    unusable.duration_ms = f64::INFINITY;
-    assert!(!store.record_usage_observation(&unusable).unwrap());
-    let before = stored_usage_row(&rig, "upgrade");
-    assert_eq!(before.output_tokens, None);
-    assert_eq!(before.duration_ms, None);
-
-    let mut later = complete_usage("upgrade");
-    later.route_key = "other/route".into();
-    later.capacity_key = "other/capacity".into();
-    later.provider_id = "other".into();
-    later.input_tokens = Some(999.0);
-    later.output_tokens = 250.0;
-    later.reasoning_tokens = Some(99.0);
-    later.cached_read_tokens = Some(999.0);
-    later.cache_write_tokens = Some(999.0);
-    later.duration_ms = 2_000.0;
-    later.workload_class = Some("head".into());
-    later.account_key = Some("other/account".into());
-    later.observed_at = 2_000.0;
-    assert!(store.record_usage_observation(&later).unwrap());
-
-    let after = stored_usage_row(&rig, "upgrade");
-    assert_eq!(after.output_tokens, Some(250));
-    assert_eq!(after.duration_ms, Some(2_000));
-    assert_eq!(after.input_tokens, before.input_tokens);
-    assert_eq!(after.reasoning_tokens, before.reasoning_tokens);
-    assert_eq!(after.cached_read_tokens, before.cached_read_tokens);
-    assert_eq!(after.cache_write_tokens, before.cache_write_tokens);
-    assert_eq!(after.workload_class, before.workload_class);
-    assert_eq!(after.account_key, before.account_key);
-    assert_eq!(after.route_key, before.route_key);
-    assert_eq!(after.capacity_key, before.capacity_key);
-    assert_eq!(after.provider_id, before.provider_id);
-    assert_eq!(after.observed_at, before.observed_at);
-    assert_eq!(usage_row_counts(&rig), (1, 1));
-}
-
-#[test]
-fn complete_usage_row_is_immutable_on_redelivery_and_message_ids_stay_unique() {
-    let rig = Rig::new("usage-complete-redelivery");
-    let store = rig.open();
-    let original = complete_usage("complete");
-    assert!(store.record_usage_observation(&original).unwrap());
-    let before = stored_usage_row(&rig, "complete");
-
-    let mut redelivery = complete_usage("complete");
-    redelivery.route_key = "other/route".into();
-    redelivery.capacity_key = "other/capacity".into();
-    redelivery.provider_id = "other".into();
-    redelivery.input_tokens = Some(200.0);
-    redelivery.output_tokens = 900.0;
-    redelivery.reasoning_tokens = Some(200.0);
-    redelivery.cached_read_tokens = Some(900.0);
-    redelivery.cache_write_tokens = Some(50.0);
-    redelivery.duration_ms = 9_000.0;
-    redelivery.workload_class = Some("head".into());
-    redelivery.account_key = Some("other/account".into());
-    redelivery.observed_at = 9_000.0;
-    assert!(!store.record_usage_observation(&redelivery).unwrap());
-    assert_eq!(stored_usage_row(&rig, "complete"), before);
-
-    let mut incomplete = complete_usage("upgrade");
-    incomplete.output_tokens = 0.0;
-    incomplete.duration_ms = -1.0;
-    assert!(!store.record_usage_observation(&incomplete).unwrap());
-    assert!(store
-        .record_usage_observation(&obs("upgrade", "p/m/high", 100.0, 1_000.0, 2_000.0))
-        .unwrap());
-    assert_eq!(usage_row_counts(&rig), (2, 2));
-}
-
-#[test]
-fn invalid_output_and_duration_are_stored_as_null() {
-    let rig = Rig::new("usage-invalid-output-and-duration");
-    let store = rig.open();
-    for (id, output) in [
-        ("output-nan", f64::NAN),
-        ("output-positive-infinity", f64::INFINITY),
-        ("output-negative-infinity", f64::NEG_INFINITY),
-        ("output-negative", -1.0),
-        ("output-zero", 0.0),
-        ("output-floor-zero", 0.99),
-    ] {
-        assert!(!store
-            .record_usage_observation(&obs(id, "p/m", output, 1_000.0, 1_000.0))
-            .unwrap());
-        assert_eq!(stored_usage_row(&rig, id).output_tokens, None, "{id}");
-    }
-
-    for (id, duration) in [
-        ("nan", f64::NAN),
-        ("positive-infinity", f64::INFINITY),
-        ("negative-infinity", f64::NEG_INFINITY),
-        ("negative", -0.1),
-    ] {
-        assert!(!store
-            .record_usage_observation(&obs(id, "p/m", 100.0, duration, 1_000.0))
-            .unwrap());
-        assert_eq!(stored_usage_row(&rig, id).duration_ms, None);
-    }
-
-    assert!(!store
-        .record_usage_observation(&obs("zero", "p/m", 100.0, 0.0, 1_000.0))
-        .unwrap());
-    assert_eq!(stored_usage_row(&rig, "zero").duration_ms, Some(0));
+    let _migrated = rig.open();
+    let connection = rusqlite::Connection::open(rig.db_path()).unwrap();
+    let remaining: i64 = connection
+        .query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index'
+         AND name = 'model_route_usage_workload_class_observed_idx'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(remaining, 0);
+    connection
+        .prepare("SELECT duration_ms, workload_class FROM model_route_usage")
+        .unwrap();
 }
 
 #[test]
@@ -2020,7 +1842,7 @@ fn observed_speed_needs_min_samples_then_takes_the_median_sample_speed() {
     // 4 eligible samples < MIN_SAMPLES (5) → not enough trusted signal.
     for i in 0..4 {
         store
-            .record_usage_observation(&obs(
+            .record_speed_sample_delivery(&obs(
                 &format!("m{i}"),
                 "p/m",
                 1000.0,
@@ -2033,7 +1855,7 @@ fn observed_speed_needs_min_samples_then_takes_the_median_sample_speed() {
     // 5th sample crosses MIN_SAMPLES: every sample runs 1000 tok over 1000 ms,
     // so the median sample speed is 1000 tok/s.
     store
-        .record_usage_observation(&obs("m4", "p/m", 1000.0, 1000.0, 1005.0))
+        .record_speed_sample_delivery(&obs("m4", "p/m", 1000.0, 1000.0, 1005.0))
         .unwrap();
     let speed = store.get_observed_speed("p/m", 10_000.0).unwrap().unwrap();
     assert!((speed - 1000.0).abs() < 1e-9, "got {speed}");
@@ -2047,7 +1869,7 @@ fn observed_speed_ignores_rows_outside_the_trailing_window() {
     let ancient = 1000.0;
     for i in 0..5 {
         store
-            .record_usage_observation(&obs(
+            .record_speed_sample_delivery(&obs(
                 &format!("old{i}"),
                 "p/m",
                 1000.0,
@@ -2087,7 +1909,7 @@ fn aggregated_observed_speeds_match_the_former_per_fact_overlay() {
     // query retains only the same most-recent twenty samples as the old loop.
     for i in 0..26 {
         store
-            .record_usage_observation(&obs(
+            .record_speed_sample_delivery(&obs(
                 &format!("prompt-{i}"),
                 "p/prompt-default/high",
                 1_000.0 + (i * 10) as f64,
@@ -2098,7 +1920,7 @@ fn aggregated_observed_speeds_match_the_former_per_fact_overlay() {
     }
     for i in 0..5 {
         store
-            .record_usage_observation(&obs(
+            .record_speed_sample_delivery(&obs(
                 &format!("variant-{i}"),
                 "p/own-variant/low",
                 2_000.0,
@@ -2109,7 +1931,7 @@ fn aggregated_observed_speeds_match_the_former_per_fact_overlay() {
     }
     for i in 0..4 {
         store
-            .record_usage_observation(&obs(
+            .record_speed_sample_delivery(&obs(
                 &format!("insufficient-{i}"),
                 "p/insufficient-samples",
                 1_000.0,
@@ -2176,7 +1998,7 @@ fn facts_with_observed_speed_overlays_only_routes_with_trusted_signal() {
     // Feed 5 eligible samples at 2000 tok/s (2000 tok over 1000 ms each).
     for i in 0..5 {
         store
-            .record_usage_observation(&obs(
+            .record_speed_sample_delivery(&obs(
                 &format!("s{i}"),
                 "p/m",
                 2000.0,
@@ -2216,7 +2038,7 @@ fn one_runaway_sample_does_not_set_the_observed_speed() {
     // Ordinary samples: 1000 tokens over 24,700..25,240 ms, i.e. 39.6..40.5 tok/s.
     for i in 0..19 {
         store
-            .record_usage_observation(&obs(
+            .record_speed_sample_delivery(&obs(
                 &format!("ordinary-{i}"),
                 "p/m",
                 1_000.0,
@@ -2226,7 +2048,7 @@ fn one_runaway_sample_does_not_set_the_observed_speed() {
             .unwrap();
     }
     store
-        .record_usage_observation(&obs("runaway", "p/m", 128_000.0, 2_305_748.0, 1_100.0))
+        .record_speed_sample_delivery(&obs("runaway", "p/m", 128_000.0, 2_305_748.0, 1_100.0))
         .unwrap();
 
     let now = 10_000.0;
@@ -2264,7 +2086,7 @@ fn an_unmeasured_route_enters_at_the_fleet_median_rather_than_at_zero() {
         store.upsert_fact(&measured, FactSource::Override).unwrap();
         for i in 0..5 {
             store
-                .record_usage_observation(&obs(
+                .record_speed_sample_delivery(&obs(
                     &format!("{model}{i}"),
                     &format!("p/{model}"),
                     tps,
@@ -2583,7 +2405,7 @@ fn speed_multiplier_applies_after_observed_speed_overlay() {
 
     for i in 0..5 {
         store
-            .record_usage_observation(&obs(
+            .record_speed_sample_delivery(&obs(
                 &format!("s{i}"),
                 "pmult/mmult",
                 2000.0,
@@ -3569,521 +3391,6 @@ fn catalog_trust_is_stored_beside_the_cursor_and_survives_an_upgrade() {
     assert!(!store.fusiform_catalog_withdrawn().unwrap());
 }
 
-fn class_obs(
-    id: &str,
-    class: Option<&str>,
-    input: Option<f64>,
-    out: Option<f64>,
-    reasoning: Option<f64>,
-    cached_read: Option<f64>,
-    cache_write: Option<f64>,
-    dur: Option<f64>,
-    at: f64,
-) -> UsageObservation {
-    UsageObservation {
-        id: id.into(),
-        route_key: "p/m".into(),
-        capacity_key: "p/m".into(),
-        provider_id: "p".into(),
-        input_tokens: input,
-        output_tokens: out.unwrap_or(0.0),
-        reasoning_tokens: reasoning,
-        cached_read_tokens: cached_read,
-        cache_write_tokens: cache_write,
-        duration_ms: dur.unwrap_or(-1.0),
-        workload_class: class.map(str::to_string),
-        account_key: None,
-        observed_at: at,
-    }
-}
-
-#[test]
-fn get_facts_with_observed_speed_computes_class_vector_arithmetic_mean_over_trailing_window() {
-    let rig = Rig::new("class-vector-mean");
-    let store = rig.open();
-    for i in 0..CATALOG_LEN {
-        store
-            .upsert_fact(
-                &fact(&format!("p-{}", i % 2), &format!("m-{i}")),
-                FactSource::Override,
-            )
-            .unwrap();
-    }
-    let now = 10_000_000.0;
-
-    let mut total_fresh_input = 0.0;
-    let mut total_output_excl = 0.0;
-    let mut total_reasoning = 0.0;
-    let mut total_cached_read = 0.0;
-    let mut total_cache_write = 0.0;
-
-    for i in 0..50 {
-        let input = 1000.0 + (i * 10) as f64;
-        let reasoning = 100.0 + (i * 5) as f64;
-        let output_excl = 500.0 + (i * 20) as f64;
-        let output = output_excl + reasoning;
-        let cached_read = 2000.0 + (i * 50) as f64;
-        let cache_write = 50.0 + i as f64;
-        // Last row has NULL duration, but all 5 token counters non-NULL
-        let dur = if i == 49 { None } else { Some(1000.0) };
-
-        total_fresh_input += input;
-        total_output_excl += output_excl;
-        total_reasoning += reasoning;
-        total_cached_read += cached_read;
-        total_cache_write += cache_write;
-
-        store
-            .record_usage_delivery(&class_obs(
-                &format!("msg-{i}"),
-                Some("ephemeral"),
-                Some(input),
-                Some(output),
-                Some(reasoning),
-                Some(cached_read),
-                Some(cache_write),
-                dur,
-                now - 1000.0 - (i * 10) as f64,
-            ))
-            .unwrap();
-    }
-
-    let facts = store
-        .get_facts_with_observed_speed(now, &RoutePricing::default())
-        .unwrap();
-    assert!(!facts.is_empty());
-    for fact in &facts {
-        let vec = fact
-            .class_vector
-            .as_ref()
-            .expect("ephemeral vector must be present on overlaid facts");
-        assert_eq!(vec.workload_class, "ephemeral");
-        assert_eq!(vec.sample_count, 50);
-        assert!(vec.is_usable());
-        assert!(fact.class_vector_is_overlay);
-        assert!((vec.fresh_input - total_fresh_input / 50.0).abs() < 1e-9);
-        assert!((vec.output_excluding_reasoning - total_output_excl / 50.0).abs() < 1e-9);
-        assert!((vec.reasoning - total_reasoning / 50.0).abs() < 1e-9);
-        assert!((vec.cached_read - total_cached_read / 50.0).abs() < 1e-9);
-        assert!((vec.cache_write - total_cache_write / 50.0).abs() < 1e-9);
-    }
-}
-
-#[test]
-fn complete_ephemeral_row_trailing_window_boundary_pinned_to_now_argument() {
-    let rig = Rig::new("class-vector-boundary");
-    let store = rig.open();
-    let now = 1_000_000_000.0;
-    let seven_days_ms = 7.0 * 24.0 * 60.0 * 60.0 * 1000.0;
-
-    // now - 7d exactly: NOT in (now - 7d, now]
-    store
-        .record_usage_delivery(&class_obs(
-            "at-boundary-old",
-            Some("ephemeral"),
-            Some(100.0),
-            Some(100.0),
-            Some(0.0),
-            Some(100.0),
-            Some(10.0),
-            Some(1000.0),
-            now - seven_days_ms,
-        ))
-        .unwrap();
-
-    // now - 7d - 1000.0: NOT in
-    store
-        .record_usage_delivery(&class_obs(
-            "older-than-boundary",
-            Some("ephemeral"),
-            Some(100.0),
-            Some(100.0),
-            Some(0.0),
-            Some(100.0),
-            Some(10.0),
-            Some(1000.0),
-            now - seven_days_ms - 1000.0,
-        ))
-        .unwrap();
-
-    // now - 7d + 1.0 (eps): IN
-    store
-        .record_usage_delivery(&class_obs(
-            "inside-lower-eps",
-            Some("ephemeral"),
-            Some(200.0),
-            Some(100.0),
-            Some(0.0),
-            Some(100.0),
-            Some(10.0),
-            Some(1000.0),
-            now - seven_days_ms + 1.0,
-        ))
-        .unwrap();
-
-    // now exactly: IN
-    store
-        .record_usage_delivery(&class_obs(
-            "inside-upper",
-            Some("ephemeral"),
-            Some(300.0),
-            Some(100.0),
-            Some(0.0),
-            Some(100.0),
-            Some(10.0),
-            Some(1000.0),
-            now,
-        ))
-        .unwrap();
-
-    // now + 1.0 (future relative to now): NOT in
-    store
-        .record_usage_delivery(&class_obs(
-            "future",
-            Some("ephemeral"),
-            Some(400.0),
-            Some(100.0),
-            Some(0.0),
-            Some(100.0),
-            Some(10.0),
-            Some(1000.0),
-            now + 1.0,
-        ))
-        .unwrap();
-
-    let vec = store
-        .get_class_vector("ephemeral", now)
-        .unwrap()
-        .expect("vector formed from rows in window");
-    assert_eq!(
-        vec.sample_count, 2,
-        "exactly now-7d+eps and now are in population"
-    );
-    assert!((vec.fresh_input - 250.0).abs() < 1e-9);
-}
-
-// A Broca-reported run reaches the class vector with its reasoning counted once.
-// Source: a real Codex mason run's Broca usage block (below). Broca's canonical
-// output_tokens includes reasoning (broca-protocol crates/broca-protocol/src/
-// usage.rs:22 in Broca checkout 6c45a375: reasoning is "ALWAYS A SUBSET of
-// `output_tokens`"). The vector's output_excluding_reasoning must be the 28,338
-// visible tokens; 39,620 would price the 11,282 reasoning tokens twice.
-#[test]
-fn broca_codex_run_usage_reaches_the_class_vector_with_reasoning_counted_once() {
-    use striatum_core::usage_facts::build_usage_observation;
-    use striatum_core::{BrocaUsageFacts, NativeUsageFacts};
-
-    let rig = Rig::new("class-vector-broca-reasoning");
-    let store = rig.open();
-    let now = 10_000_000.0;
-    let usage: BrocaUsageFacts = serde_json::from_str(
-        r#"{"input_tokens":339380,"cached_input_tokens":20647936,"cache_write_tokens":0,"output_tokens":39620,"reasoning_tokens":11282}"#,
-    )
-    .unwrap();
-    let mut facts = NativeUsageFacts {
-        message_id: "codex-mason-run".into(),
-        provider_id: "openai".into(),
-        model_id: "gpt-6.1-sol".into(),
-        variant: Some("xhigh".into()),
-        agent: Some("mason".into()),
-        created_ms: now - 2_000.0,
-        completed_ms: now - 1_000.0,
-        ..Default::default()
-    };
-    facts.apply_broca_usage(Some(&usage));
-    let observation = build_usage_observation(&facts, &[]).unwrap();
-    store.record_usage_delivery(&observation).unwrap();
-
-    let vector = store.get_class_vector("ephemeral", now).unwrap().unwrap();
-    assert_eq!(vector.sample_count, 1);
-    assert!((vector.output_excluding_reasoning - 28_338.0).abs() < 1e-9);
-    assert!((vector.reasoning - 11_282.0).abs() < 1e-9);
-    assert!(
-        (vector.output_excluding_reasoning + vector.reasoning - 39_620.0).abs() < 1e-9,
-        "visible + reasoning must equal Broca's output total"
-    );
-    assert!((vector.fresh_input - 339_380.0).abs() < 1e-9);
-    assert!((vector.cached_read - 20_647_936.0).abs() < 1e-9);
-    assert_eq!(vector.cache_write, 0.0);
-}
-
-#[test]
-fn class_vector_floor_50_requires_complete_rows_and_null_duration_reaches_floor() {
-    let rig = Rig::new("class-vector-floor-50");
-    let store = rig.open();
-    let now = 10_000_000.0;
-
-    // 49 incomplete rows (NULL cached read)
-    for i in 0..49 {
-        store
-            .record_usage_delivery(&class_obs(
-                &format!("incomplete-{i}"),
-                Some("ephemeral"),
-                Some(0.0),
-                Some(100.0),
-                Some(0.0),
-                None,
-                Some(0.0),
-                Some(1000.0),
-                now - 1000.0 - i as f64,
-            ))
-            .unwrap();
-    }
-    // 1 complete row with cached_read = 50.0
-    store
-        .record_usage_delivery(&class_obs(
-            "complete-1",
-            Some("ephemeral"),
-            Some(100.0),
-            Some(100.0),
-            Some(0.0),
-            Some(50.0),
-            Some(10.0),
-            Some(1000.0),
-            now - 500.0,
-        ))
-        .unwrap();
-
-    let vec = store.get_class_vector("ephemeral", now).unwrap().unwrap();
-    assert_eq!(
-        vec.sample_count, 1,
-        "only complete-case rows count toward floor"
-    );
-    assert!(!vec.is_usable(), "1 row is unusable (< 50)");
-    assert!((vec.cached_read - 50.0).abs() < 1e-9);
-
-    // Plant 48 more complete rows (total 49 complete)
-    for i in 2..50 {
-        store
-            .record_usage_delivery(&class_obs(
-                &format!("complete-{i}"),
-                Some("ephemeral"),
-                Some(100.0),
-                Some(100.0),
-                Some(0.0),
-                Some(50.0),
-                Some(10.0),
-                Some(1000.0),
-                now - 100.0 - i as f64,
-            ))
-            .unwrap();
-    }
-    let vec49 = store.get_class_vector("ephemeral", now).unwrap().unwrap();
-    assert_eq!(vec49.sample_count, 49);
-    assert!(!vec49.is_usable(), "49 complete rows is unusable");
-
-    // 50th complete row: all five counters present, but duration is NULL
-    store
-        .record_usage_delivery(&class_obs(
-            "complete-50-null-duration",
-            Some("ephemeral"),
-            Some(100.0),
-            Some(100.0),
-            Some(0.0),
-            Some(50.0),
-            Some(10.0),
-            None,
-            now - 10.0,
-        ))
-        .unwrap();
-
-    let vec50 = store.get_class_vector("ephemeral", now).unwrap().unwrap();
-    assert_eq!(
-        vec50.sample_count, 50,
-        "duration is not part of complete-case predicate"
-    );
-    assert!(vec50.is_usable(), "50 complete rows makes vector usable");
-}
-
-#[test]
-fn planted_rows_of_each_enumerated_class_produce_four_separate_vectors_and_selection_consults_ephemeral(
-) {
-    let rig = Rig::new("class-vectors-four-classes");
-    let store = rig.open();
-    let now = 10_000_000.0;
-
-    for (class, val) in [
-        ("ephemeral", 100.0),
-        ("head", 200.0),
-        ("gather", 300.0),
-        ("hire", 400.0),
-    ] {
-        for i in 0..50 {
-            store
-                .record_usage_delivery(&class_obs(
-                    &format!("{class}-{i}"),
-                    Some(class),
-                    Some(val),
-                    Some(val),
-                    Some(0.0),
-                    Some(val),
-                    Some(val),
-                    Some(1000.0),
-                    now - 100.0 - i as f64,
-                ))
-                .unwrap();
-        }
-    }
-
-    // Plant 50 unclassified (NULL) and 50 unrecognized class rows
-    for i in 0..50 {
-        store
-            .record_usage_delivery(&class_obs(
-                &format!("none-class-{i}"),
-                None,
-                Some(999.0),
-                Some(999.0),
-                Some(0.0),
-                Some(999.0),
-                Some(999.0),
-                Some(1000.0),
-                now - 100.0 - i as f64,
-            ))
-            .unwrap();
-        store
-            .record_usage_delivery(&class_obs(
-                &format!("unrec-class-{i}"),
-                Some("unrecognized_class"),
-                Some(888.0),
-                Some(888.0),
-                Some(0.0),
-                Some(888.0),
-                Some(888.0),
-                Some(1000.0),
-                now - 100.0 - i as f64,
-            ))
-            .unwrap();
-    }
-
-    // Four separate vectors
-    let v_eph = store.get_class_vector("ephemeral", now).unwrap().unwrap();
-    let v_head = store.get_class_vector("head", now).unwrap().unwrap();
-    let v_gather = store.get_class_vector("gather", now).unwrap().unwrap();
-    let v_hire = store.get_class_vector("hire", now).unwrap().unwrap();
-
-    assert_eq!(v_eph.workload_class, "ephemeral");
-    assert!((v_eph.fresh_input - 100.0).abs() < 1e-9);
-    assert_eq!(
-        v_eph.sample_count, 50,
-        "unrecognized rows never pooled into ephemeral"
-    );
-
-    assert_eq!(v_head.workload_class, "head");
-    assert!((v_head.fresh_input - 200.0).abs() < 1e-9);
-
-    assert_eq!(v_gather.workload_class, "gather");
-    assert!((v_gather.fresh_input - 300.0).abs() < 1e-9);
-
-    assert_eq!(v_hire.workload_class, "hire");
-    assert!((v_hire.fresh_input - 400.0).abs() < 1e-9);
-
-    assert!(store
-        .get_class_vector("unrecognized_class", now)
-        .unwrap()
-        .is_none());
-    assert!(store.get_class_vector("", now).unwrap().is_none());
-
-    let facts = store
-        .get_facts_with_observed_speed(now, &RoutePricing::default())
-        .unwrap();
-    for fact in facts {
-        let cv = fact.class_vector.as_ref().unwrap();
-        assert_eq!(cv.workload_class, "ephemeral");
-        assert!((cv.fresh_input - 100.0).abs() < 1e-9);
-    }
-}
-
-#[test]
-fn class_vector_lands_as_overlay_value_and_is_never_written_back_to_stored_fact() {
-    let rig = Rig::new("class-vector-overlay-persisted");
-    let store = rig.open();
-    let now = 10_000_000.0;
-
-    let mut custom = fact("p", "custom-model");
-    custom.cost_per_m_tok_out = Some(10.0);
-    custom.input_rate = Some(2.0);
-    custom.cache_read_rate = Some(0.5);
-    custom.cache_write_rate = Some(1.5);
-    custom.reasoning_rate = Some(10.0);
-    store.upsert_fact(&custom, FactSource::Override).unwrap();
-
-    let base_fact = store
-        .get_facts()
-        .unwrap()
-        .into_iter()
-        .find(|f| f.provider_id == "p" && f.model_id == "custom-model")
-        .unwrap();
-    assert!(base_fact.class_vector.is_none());
-    assert!(!base_fact.class_vector_is_overlay);
-    let baseline_cost = striatum_core::selection_cost(&base_fact, false, true);
-
-    for i in 0..50 {
-        store
-            .record_usage_delivery(&class_obs(
-                &format!("msg-{i}"),
-                Some("ephemeral"),
-                Some(1000.0),
-                Some(1200.0),
-                Some(200.0),
-                Some(5000.0),
-                Some(100.0),
-                Some(1000.0),
-                now - 100.0 - i as f64,
-            ))
-            .unwrap();
-    }
-
-    // BEFORE overlay: stored fact has NO vector and selection_cost is UNCHANGED
-    let raw_fact = store
-        .get_facts()
-        .unwrap()
-        .into_iter()
-        .find(|f| f.provider_id == "p" && f.model_id == "custom-model")
-        .unwrap();
-    assert!(
-        raw_fact.class_vector.is_none(),
-        "stored fact must have no class_vector"
-    );
-    assert!(!raw_fact.class_vector_is_overlay);
-    let pre_overlay_cost = striatum_core::selection_cost(&raw_fact, false, true);
-    assert_eq!(
-        pre_overlay_cost, baseline_cost,
-        "planted usage rows must NOT change selection_cost before overlay runs"
-    );
-
-    // Run overlay: now selection_cost changes
-    let overlaid = store
-        .get_facts_with_observed_speed(now, &RoutePricing::default())
-        .unwrap();
-    let overlaid_fact = overlaid
-        .into_iter()
-        .find(|f| f.provider_id == "p" && f.model_id == "custom-model")
-        .unwrap();
-    assert!(overlaid_fact.class_vector.is_some());
-    assert!(overlaid_fact.class_vector_is_overlay);
-    let overlaid_cost = striatum_core::selection_cost(&overlaid_fact, false, true);
-    assert_ne!(
-        overlaid_cost, baseline_cost,
-        "planted usage rows must change selection_cost after overlay runs"
-    );
-
-    // Attempt to persist overlaid fact back to store: it must NOT survive into stored fact
-    store
-        .upsert_fact(&overlaid_fact, FactSource::Override)
-        .unwrap();
-    let reloaded = store
-        .get_facts()
-        .unwrap()
-        .into_iter()
-        .find(|f| f.provider_id == "p" && f.model_id == "custom-model")
-        .unwrap();
-    assert!(
-        reloaded.class_vector.is_none(),
-        "vector must never be persisted on a stored fact"
-    );
-    assert!(!reloaded.class_vector_is_overlay);
-}
-
 fn route_input<'a>(facts: Vec<ModelFact>) -> SelectModelRouteInput<'a> {
     let mut available_models = std::collections::HashSet::new();
     for f in &facts {
@@ -4111,115 +3418,6 @@ fn route_input<'a>(facts: Vec<ModelFact>) -> SelectModelRouteInput<'a> {
         providers_without_prompt_cache: std::collections::HashSet::new(),
         providers_without_cache_write_reports: std::collections::HashSet::new(),
     }
-}
-
-#[test]
-fn vector_absence_is_whole_selection_fallback_and_a_missing_rate_degrades_only_its_route() {
-    let mut f1 = fact("p1", "m1");
-    f1.cost_per_m_tok_out = Some(10.0);
-    f1.input_rate = Some(2.0);
-    f1.cache_read_rate = Some(0.5);
-    f1.cache_write_rate = Some(1.5);
-    f1.scores.elo = 1800.0;
-
-    let mut f2 = fact("p2", "m2");
-    f2.cost_per_m_tok_out = Some(15.0);
-    f2.input_rate = Some(3.0);
-    f2.cache_read_rate = Some(0.8);
-    f2.cache_write_rate = Some(2.0);
-    f2.scores.elo = 1800.0;
-
-    let res_none = select_model_route(route_input(vec![f1.clone(), f2.clone()])).unwrap();
-    assert_eq!(res_none.score.objective.cost, 10.0 / 30.0);
-
-    let vec = striatum_core::ClassVector {
-        workload_class: "ephemeral".into(),
-        fresh_input: 1000.0,
-        output_excluding_reasoning: 500.0,
-        reasoning: 100.0,
-        cached_read: 2000.0,
-        cache_write: 50.0,
-        sample_count: 50,
-        trailing_window_days: 7.0,
-        statistic: "arithmetic_mean".into(),
-        is_overlay: true,
-    };
-    f1.class_vector = Some(vec.clone());
-    f1.class_vector_is_overlay = true;
-    f2.class_vector = Some(vec);
-    f2.class_vector_is_overlay = true;
-
-    let res_basket = select_model_route(route_input(vec![f1.clone(), f2.clone()])).unwrap();
-    assert_ne!(res_basket.score.objective.cost, 10.0 / 30.0);
-    assert_eq!(res_basket.score.objective.cost, f1.basket_cost().unwrap());
-
-    // A missing rate on a used dimension degrades only the route that lacks it
-    // (priced at the maximum); f1 keeps its basket cost. Vector absence above is
-    // the only thing that still moves the whole selection.
-    let mut f2_incomplete = f2.clone();
-    f2_incomplete.input_rate = None;
-    let res_degraded = select_model_route(route_input(vec![f1.clone(), f2_incomplete])).unwrap();
-    assert_eq!(res_degraded.route_key, "p1/m1");
-    assert_eq!(res_degraded.score.objective.cost, f1.basket_cost().unwrap());
-}
-/// A class vector is served from the store's cache until usage is written
-/// through the store: a row that appears behind its back is not seen, a row
-/// recorded through record_usage_delivery is (Loop R184: before the cache
-/// every selection re-read the whole seven-day population).
-#[test]
-fn class_vector_is_cached_until_usage_is_recorded() {
-    let rig = Rig::new("class-vector-cache");
-    let store = rig.open();
-    let now = 1_800_000_000_000.0;
-    store
-        .record_usage_delivery(&class_obs(
-            "cached-1",
-            Some("ephemeral"),
-            Some(100.0),
-            Some(100.0),
-            Some(0.0),
-            Some(50.0),
-            Some(10.0),
-            Some(1000.0),
-            now - 500.0,
-        ))
-        .unwrap();
-    let first = store.get_class_vector("ephemeral", now).unwrap().unwrap();
-    assert_eq!(first.sample_count, 1);
-
-    // Behind the store's back: a second complete profile in the window.
-    let raw = rusqlite::Connection::open(rig.db_path()).unwrap();
-    raw.execute(
-        "INSERT INTO model_route_usage (id,route_key,capacity_key,provider_id,input_tokens,output_tokens,duration_ms,observed_at,reasoning_tokens,cached_read_tokens,cache_write_tokens,workload_class)
-         VALUES ('behind-back','p/m','p/m','p',300,100,1000,?1,0,50,10,'ephemeral')",
-        rusqlite::params![(now - 400.0) as i64],
-    )
-    .unwrap();
-    let cached = store.get_class_vector("ephemeral", now).unwrap().unwrap();
-    assert_eq!(
-        cached.sample_count, 1,
-        "the cached vector is served without a re-read"
-    );
-
-    store
-        .record_usage_delivery(&class_obs(
-            "cached-2",
-            Some("ephemeral"),
-            Some(500.0),
-            Some(100.0),
-            Some(0.0),
-            Some(50.0),
-            Some(10.0),
-            Some(1000.0),
-            now - 300.0,
-        ))
-        .unwrap();
-    let recomputed = store.get_class_vector("ephemeral", now).unwrap().unwrap();
-    assert_eq!(
-        recomputed.sample_count, 3,
-        "a write through the store recomputes over everything"
-    );
-    assert_eq!(recomputed.fresh_input, 300.0);
 }
 
 #[test]
@@ -4797,7 +3995,7 @@ fn migration_83_preserves_unknown_classification_and_catalog_refreshes_all_varia
 }
 
 #[test]
-fn observed_speed_and_class_vector_match_unsplit_before_the_mover_and_after_restart() {
+fn observed_speed_matches_before_the_mover_and_after_restart() {
     use striatum_core::usage_facts::SpeedSampleObservation;
     let old_rig = Rig::new("observed-before-split");
     let new_rig = Rig::new("observed-after-split");
@@ -4809,22 +4007,6 @@ fn observed_speed_and_class_vector_match_unsplit_before_the_mover_and_after_rest
     let new = new_rig.open();
     let now = 1_800_000_000_000.0;
     for store in [&old, &new] {
-        assert!(store.get_class_vector("ephemeral", now).unwrap().is_none());
-        for index in 0..50 {
-            store
-                .record_usage_delivery(&class_obs(
-                    &format!("usage-{index}"),
-                    Some("ephemeral"),
-                    Some(100.0),
-                    Some(200.0),
-                    Some(80.0),
-                    Some(30.0),
-                    Some(50.0),
-                    None,
-                    now - 100.0,
-                ))
-                .unwrap();
-        }
         for index in 0..5 {
             let mut facts = striatum_core::usage_facts::NativeUsageFacts {
                 message_id: format!("speed-{index}"),
@@ -4839,23 +4021,12 @@ fn observed_speed_and_class_vector_match_unsplit_before_the_mover_and_after_rest
             facts.reasoning_tokens = Some(40.0);
             let sample: SpeedSampleObservation =
                 striatum_core::usage_facts::build_speed_sample_observation(&facts, &[]).unwrap();
-            assert!(
-                store
-                    .record_speed_sample_delivery(&sample)
-                    .unwrap()
-                    .recorded
-            );
+            assert!(store.record_speed_sample_delivery(&sample).unwrap());
         }
     }
-    let vector = old.get_class_vector("ephemeral", now).unwrap().unwrap();
     let speed = old.get_observed_speed("p/m", now).unwrap().unwrap();
     let compare = |store: &SqliteRouteStateStore| {
         assert_eq!(store.get_observed_speed("p/m", now).unwrap(), Some(speed));
-        assert_eq!(
-            serde_json::to_value(store.get_class_vector("ephemeral", now).unwrap().unwrap())
-                .unwrap(),
-            serde_json::to_value(&vector).unwrap()
-        );
     };
     compare(&new);
     drop(new);

@@ -2140,8 +2140,8 @@ mod multiplier_fallback_tests {
         }
     }
 
-    /// The decision path's inputs: list rates from the catalog base, the
-    /// plane's coverage verdict, and a token basket the workload actually uses.
+    /// The decision path's inputs: list rates from the catalog base and the
+    /// plane's coverage verdict.
     fn fact(
         provider: &str,
         model: &str,
@@ -2155,18 +2155,6 @@ mod multiplier_fallback_tests {
         fact.input_rate = Some(2.0);
         fact.cache_read_rate = Some(0.5);
         fact.subscription_multiplier = multiplier;
-        fact.class_vector = Some(striatum_core::ClassVector {
-            workload_class: "ephemeral".into(),
-            sample_count: 50,
-            trailing_window_days: 7.0,
-            statistic: "mean".into(),
-            is_overlay: true,
-            fresh_input: 10_000.0,
-            output_excluding_reasoning: 2_000.0,
-            reasoning: 0.0,
-            cached_read: 5_000.0,
-            cache_write: 0.0,
-        });
         fact
     }
 
@@ -2234,17 +2222,16 @@ mod multiplier_fallback_tests {
         let priced = priced_by_oauth_route(&pricing);
         assert_eq!(priced.subscription_multiplier, Some(multiplier));
         let list_dollars = (10_000.0 * 2.0 + 2_000.0 * 6.0 + 5_000.0 * 0.5) / 1_000_000.0;
-        let expected = list_dollars / striatum_core::BASKET_REFERENCE_COST_PER_MESSAGE / multiplier;
-        let basket = priced.basket_price(priced.class_vector.as_ref().unwrap());
-        assert!(basket.unpriced.is_empty(), "{:?}", basket.unpriced);
-        assert!((basket.cost.unwrap() - expected).abs() < 1e-12);
-        assert!(
-            (selection_cost(&priced, false, true) - expected).abs() < 1e-12,
-            "basket prices at list divided by the multiplier"
-        );
-        // The output-only ladder divides by the same multiplier.
+        let tokens = striatum_core::task_profile::TokenVector {
+            fresh_input: 10_000.0,
+            output_excluding_reasoning: 2_000.0,
+            cached_read: 5_000.0,
+            ..Default::default()
+        };
+        assert!((tokens.list_cost(&priced).unwrap() - list_dollars).abs() < 1e-12);
+        // The output-based selection cost divides by the plan's multiplier.
         assert_eq!(
-            selection_cost(&priced, false, false),
+            selection_cost(&priced),
             (6.0 / multiplier) / striatum_core::routing_config::COST_REFERENCE_PER_MTOK
         );
     }
@@ -2316,8 +2303,7 @@ mod multiplier_fallback_tests {
         assert_eq!(plane.rate("rate.output"), None);
         assert_eq!(plane.rate("rate.cache_read"), None);
         assert_eq!(plane.rates.get("rate.input"), Some(&BillingRate::Unpriced));
-        assert_eq!(selection_cost(&priced, false, true), 1.0);
-        assert_eq!(selection_cost(&priced, false, false), 1.0);
+        assert_eq!(selection_cost(&priced), 1.0);
 
         let selection = striatum_core::model_router::select_model_route(
             striatum_core::model_router::SelectModelRouteInput {

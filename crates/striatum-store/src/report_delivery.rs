@@ -1,9 +1,7 @@
 //! One report claim and all its durable effects share the connection transaction.
 
 use super::*;
-use crate::usage_measurements::{
-    floored_i64, stored_output_tokens, stored_token_count, stored_workload_class,
-};
+use crate::usage_measurements::{floored_i64, stored_output_tokens, stored_token_count};
 use striatum_core::{route_state_store::CredentialRefusal, RouteOutcome};
 
 #[derive(Clone, Default)]
@@ -140,20 +138,15 @@ impl SqliteRouteStateStore {
                 let effects = &effects;
                 let usage = usage.as_ref();
                 let tx = account.conn;
-                (|| -> rusqlite::Result<(Option<V1ReportOutcome>, Option<String>)> {
+                (|| -> rusqlite::Result<Option<V1ReportOutcome>> {
                     let standing = report_delivery(tx, decision_id, delivery_key)?;
                     if let Some(standing) = standing {
-                        return Ok((
-                            if standing.matches_report_delivery(delivery_key, &recorded.body_json) {
-                                Some(V1ReportOutcome {
-                                    recorded: standing,
-                                    duplicate: true,
-                                })
-                            } else {
-                                None
-                            },
-                            None,
-                        ));
+                        return Ok(standing
+                            .matches_report_delivery(delivery_key, &recorded.body_json)
+                            .then_some(V1ReportOutcome {
+                                recorded: standing,
+                                duplicate: true,
+                            }));
                     }
                     let incompatible: bool = if delivery_key == "usage"
                         || delivery_key == "outcome"
@@ -170,7 +163,7 @@ impl SqliteRouteStateStore {
                         false
                     };
                     if incompatible {
-                        return Ok((None, None));
+                        return Ok(None);
                     }
                     tx.execute(
                         "INSERT INTO routing_v1_report_delivery VALUES (?1,?2,?3,?4,?5,?6)",
@@ -252,19 +245,15 @@ impl SqliteRouteStateStore {
                             )
                             .map_err(sql_error)?;
                     }
-                    let changed_class = match usage {
-                        Some(usage) => insert_usage(&tx, decision_id, usage)?,
-                        None => None,
-                    };
+                    if let Some(usage) = usage {
+                        insert_usage(tx, decision_id, usage)?;
+                    }
                     #[cfg(test)]
                     report_crash("before_commit");
-                    Ok((
-                        Some(V1ReportOutcome {
-                            recorded: recorded.clone(),
-                            duplicate: false,
-                        }),
-                        changed_class,
-                    ))
+                    Ok(Some(V1ReportOutcome {
+                        recorded: recorded.clone(),
+                        duplicate: false,
+                    }))
                 })()
                 .map_err(err)
             };
@@ -278,12 +267,24 @@ impl SqliteRouteStateStore {
         };
         #[cfg(test)]
         report_crash("after_commit");
-        // The only in-memory change is a cache invalidation, after commit,
-        // and only for the class whose profile population the report grew.
-        if let Some(class) = result.1.as_deref() {
-            self.invalidate_class_vectors(Some(class));
-        }
-        Ok(result.0)
+        Ok(result)
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn seed_report_usage(
+        &self,
+        observation: &UsageObservation,
+        decision_id: &str,
+    ) -> RouteStateResult<bool> {
+        let usage = V1ReportUsage {
+            observation: observation.clone(),
+            tier_applied: None,
+            tier_served: None,
+            cost: None,
+        };
+        self.store
+            .with_conn(|conn| insert_usage(conn, decision_id, &usage))
+            .map_err(err)
     }
 }
 
@@ -895,39 +896,14 @@ fn apply_account_effects(
     Ok(())
 }
 
-/// Insert a report's usage row. Returns the workload class whose
-/// class-vector population the new row joined: one with a class and every
-/// token count of the profile. Any other row cannot move a class vector.
+/// A report's counters can still be stored if its selection record expired.
+/// The legacy `duration_ms` and `workload_class` columns remain on disk but are unused.
 fn insert_usage(
     conn: &Connection,
     decision_id: &str,
     usage: &V1ReportUsage,
-) -> rusqlite::Result<Option<String>> {
+) -> rusqlite::Result<bool> {
     let obs = &usage.observation;
-    let profile = [
-        obs.input_tokens.and_then(stored_token_count),
-        stored_output_tokens(obs.output_tokens),
-        obs.reasoning_tokens.and_then(stored_token_count),
-        obs.cached_read_tokens.and_then(stored_token_count),
-        obs.cache_write_tokens.and_then(stored_token_count),
-    ];
-    let class = stored_workload_class(obs.workload_class.as_deref());
-    let inserted = conn.execute(
-        "INSERT INTO model_route_usage (id,task_id,route_key,capacity_key,provider_id,input_tokens,output_tokens,
-         duration_ms,observed_at,reasoning_tokens,cached_read_tokens,cache_write_tokens,workload_class,account_key,task_workload)
-         SELECT ?1,task_id,?2,?3,?4,?5,?6,NULL,?7,?8,?9,?10,?11,?12,
-           CASE WHEN task_id IS NOT NULL THEN COALESCE(consumer,selected_workload,target_agent) END
-         FROM (SELECT 1) LEFT JOIN model_route_decisions AS decision ON decision.id=?13
-         WHERE true ON CONFLICT(id) DO NOTHING",
-        params![obs.id, obs.route_key, obs.capacity_key, obs.provider_id,
-            obs.input_tokens.and_then(stored_token_count), stored_output_tokens(obs.output_tokens),
-            floored_i64(obs.observed_at), obs.reasoning_tokens.and_then(stored_token_count),
-            obs.cached_read_tokens.and_then(stored_token_count), obs.cache_write_tokens.and_then(stored_token_count),
-            stored_workload_class(obs.workload_class.as_deref()), obs.account_key, decision_id],
-    )?;
-    if inserted == 0 {
-        return Ok(None);
-    }
     let price_status = if usage.tier_served.is_some() && usage.cost.is_none() {
         Some("served_unpriced")
     } else if usage.tier_served.is_some() {
@@ -937,20 +913,24 @@ fn insert_usage(
     } else {
         None
     };
-    conn.execute(
-        "UPDATE model_route_usage SET service_tier_applied=?2, service_tier_served=?3,
-        service_tier_price_status=?4, service_tier_cost_usd=?5 WHERE id=?1",
+    let inserted = conn.execute(
+        "INSERT INTO model_route_usage (id,task_id,route_key,capacity_key,provider_id,input_tokens,output_tokens,
+         observed_at,reasoning_tokens,cached_read_tokens,cache_write_tokens,account_key,task_workload,
+         service_tier_applied,service_tier_served,service_tier_price_status,service_tier_cost_usd)
+         SELECT ?1,task_id,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,
+           CASE WHEN task_id IS NOT NULL THEN COALESCE(consumer,selected_workload,target_agent) END,
+           ?13,?14,?15,?16
+         FROM (SELECT 1) LEFT JOIN model_route_decisions AS decision ON decision.id=?12
+         WHERE true ON CONFLICT(id) DO NOTHING",
         params![
-            obs.id,
-            usage.tier_applied,
-            usage.tier_served,
-            price_status,
-            usage.cost
+            obs.id, obs.route_key, obs.capacity_key, obs.provider_id,
+            obs.input_tokens.and_then(stored_token_count), stored_output_tokens(obs.output_tokens),
+            floored_i64(obs.observed_at), obs.reasoning_tokens.and_then(stored_token_count),
+            obs.cached_read_tokens.and_then(stored_token_count), obs.cache_write_tokens.and_then(stored_token_count),
+            obs.account_key, decision_id, usage.tier_applied, usage.tier_served, price_status, usage.cost
         ],
     )?;
-    Ok(profile.iter().all(Option::is_some)
-        .then(|| class.map(str::to_owned))
-        .flatten())
+    Ok(inserted == 1)
 }
 
 fn report_outcome(

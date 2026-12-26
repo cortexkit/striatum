@@ -121,19 +121,17 @@ fn prepare_selection_inputs_preserves_the_catalog_observed_speed_overlay() {
     let observed_at = now_ms().saturating_sub(10_000) as f64;
     for index in 0..25 {
         store
-            .record_usage_observation(&UsageObservation {
+            .record_speed_sample_delivery(&striatum_core::usage_facts::SpeedSampleObservation {
                 id: format!("selection-input-observed-{index}"),
                 route_key: "observed-caller/fixture/high".into(),
-                capacity_key: "observed-caller/fixture".into(),
                 provider_id: "observed-caller".into(),
-                input_tokens: None,
+                model_id: "fixture".into(),
+                variant: Some("high".into()),
+                service_tier: None,
+                speed: None,
                 output_tokens: 1_000.0 + index as f64,
                 reasoning_tokens: None,
-                cached_read_tokens: None,
-                cache_write_tokens: None,
                 duration_ms: 1_000.0,
-                workload_class: None,
-                account_key: None,
                 observed_at: observed_at + index as f64,
             })
             .unwrap();

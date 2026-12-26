@@ -83,7 +83,7 @@ fn seed_completed_history(harness: &Harness) {
             .unwrap();
         harness
             .store()
-            .record_usage_delivery_for_decision(
+            .seed_report_usage(
                 &UsageObservation {
                     id: id.clone(),
                     route_key: SUBSCRIPTION.into(),
@@ -94,8 +94,6 @@ fn seed_completed_history(harness: &Harness) {
                     cache_write_tokens: Some(0.0),
                     output_tokens: 10_000.0,
                     reasoning_tokens: Some(0.0),
-                    duration_ms: 1000.0,
-                    workload_class: None,
                     account_key: None,
                     observed_at: observed_at as f64,
                 },

@@ -3,16 +3,12 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::quota::ProviderUsage;
 use crate::quota_extract::{extract_windows, fetched_at_ms};
 use crate::route_state_store::{
-    QuotaReadingLogRow, QuotaStaleDisclosure, RouteStateResult, RouteStateStore, UsageObservation,
+    QuotaReadingLogRow, QuotaStaleDisclosure, RouteStateResult, RouteStateStore,
 };
 
-/// Days the quota reading log keeps a reading. Nothing reads the log in
-/// production yet; three days covers any rate fit over recent polls (twenty
-/// intervals of at least ten minutes each).
+/// Keep three days of recent quota history for interval analysis.
 pub const READING_LOG_RETENTION_DAYS: i64 = 3;
 pub const READING_INTERVAL_MIN_ELAPSED_MS: i64 = 10 * 60_000;
-pub const READING_INTERVAL_MIN_ACCOUNT_TOKENS: f64 = 10_000.0;
-pub const READING_RATE_MIN_INTERVALS: usize = 20;
 
 const DAY_MS: i64 = 24 * 60 * 60_000;
 
@@ -190,109 +186,6 @@ fn clean_parts(row: &QuotaReadingLogRow) -> Option<(i64, f64, i64)> {
         raw_used_percent,
         banked_credit_count,
     ))
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub struct QuotaUsageInterval {
-    pub reading: QuotaReadingInterval,
-    pub tokens: f64,
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub struct QuotaReadingAnalysis {
-    pub time_admitted_intervals: Vec<QuotaReadingInterval>,
-    pub usage_admitted_intervals: Vec<QuotaUsageInterval>,
-    /// `None` means usage attribution is not a producer and was not queried.
-    pub token_population: Option<usize>,
-    pub token_floor_applied: bool,
-    /// Raw used-percent movement per token, fitted through the origin.
-    pub fitted_raw_percent_per_token: Option<f64>,
-}
-
-/// Join time-admitted intervals to every usage consumer of the burning account.
-/// The account-producer gate precedes both token population and token-floor logic.
-pub fn analyze_reading_log(
-    readings: &[QuotaReadingLogRow],
-    usage: &[UsageObservation],
-    account_producer: bool,
-) -> QuotaReadingAnalysis {
-    let time_admitted_intervals = admit_reading_intervals(readings);
-    if !account_producer {
-        return QuotaReadingAnalysis {
-            time_admitted_intervals,
-            usage_admitted_intervals: Vec::new(),
-            token_population: None,
-            token_floor_applied: false,
-            fitted_raw_percent_per_token: None,
-        };
-    }
-
-    let burning_accounts = time_admitted_intervals
-        .iter()
-        .map(|interval| interval.account_key.as_str())
-        .collect::<BTreeSet<_>>();
-    let token_population = usage
-        .iter()
-        .filter(|sample| {
-            sample
-                .account_key
-                .as_deref()
-                .is_some_and(|account| burning_accounts.contains(account))
-                && total_tokens(sample).is_some_and(|tokens| tokens.is_finite() && tokens > 0.0)
-        })
-        .count();
-    let mut usage_admitted_intervals = Vec::new();
-    for interval in &time_admitted_intervals {
-        let tokens = usage
-            .iter()
-            .filter(|sample| sample.account_key.as_deref() == Some(interval.account_key.as_str()))
-            .filter(|sample| {
-                sample.observed_at > interval.from_observed_at as f64
-                    && sample.observed_at <= interval.to_observed_at as f64
-            })
-            .filter_map(total_tokens)
-            .sum::<f64>();
-        if tokens >= READING_INTERVAL_MIN_ACCOUNT_TOKENS && interval.raw_used_percent_delta > 0.0 {
-            usage_admitted_intervals.push(QuotaUsageInterval {
-                reading: interval.clone(),
-                tokens,
-            });
-        }
-    }
-
-    let fitted_raw_percent_per_token =
-        (usage_admitted_intervals.len() >= READING_RATE_MIN_INTERVALS).then(|| {
-            let numerator = usage_admitted_intervals
-                .iter()
-                .map(|sample| sample.tokens * sample.reading.raw_used_percent_delta)
-                .sum::<f64>();
-            let denominator = usage_admitted_intervals
-                .iter()
-                .map(|sample| sample.tokens * sample.tokens)
-                .sum::<f64>();
-            numerator / denominator
-        });
-
-    QuotaReadingAnalysis {
-        time_admitted_intervals,
-        usage_admitted_intervals,
-        token_population: Some(token_population),
-        token_floor_applied: true,
-        fitted_raw_percent_per_token: fitted_raw_percent_per_token
-            .filter(|rate| rate.is_finite() && *rate > 0.0),
-    }
-}
-
-fn total_tokens(sample: &UsageObservation) -> Option<f64> {
-    // `output_tokens` already stores output plus reasoning. Requiring the separate
-    // reasoning field keeps this a complete attribution without double-counting it.
-    sample.reasoning_tokens?;
-    Some(
-        sample.input_tokens?
-            + sample.output_tokens
-            + sample.cached_read_tokens?
-            + sample.cache_write_tokens?,
-    )
 }
 
 pub fn reading_log_retention_cutoff(now_ms: i64) -> i64 {

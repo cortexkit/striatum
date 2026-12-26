@@ -720,7 +720,7 @@ mod tests {
             at: i64,
         ) {
             self.store
-                .record_usage_delivery_for_decision(
+                .seed_report_usage(
                     &UsageObservation {
                         id: id.into(),
                         route_key: format!("{provider}/{model}"),
@@ -731,8 +731,6 @@ mod tests {
                         cache_write_tokens: None,
                         output_tokens: tokens,
                         reasoning_tokens: Some(0.0),
-                        duration_ms: 1_000.0,
-                        workload_class: None,
                         account_key: None,
                         observed_at: at as f64,
                     },
@@ -952,9 +950,8 @@ mod tests {
         ).unwrap();
         tx.execute(
             &format!("WITH RECURSIVE n(x) AS (VALUES(0) UNION ALL SELECT x+1 FROM n WHERE x<{})
-             INSERT INTO model_route_usage(id,task_id,task_workload,workload_class,route_key,capacity_key,provider_id,input_tokens,cached_read_tokens,cache_write_tokens,output_tokens,reasoning_tokens,observed_at)
+             INSERT INTO model_route_usage(id,task_id,task_workload,route_key,capacity_key,provider_id,input_tokens,cached_read_tokens,cache_write_tokens,output_tokens,reasoning_tokens,observed_at)
              SELECT 'u-'||x,'task-'||(x%10530),'workload-'||((x%10530)%3),
-                    CASE x%3 WHEN 0 THEN 'ephemeral' WHEN 1 THEN 'coding' ELSE 'reasoning' END,
                     m.route,m.route,m.provider,1000+x%100,100,50,500+x%50,100,?1-x%17*1000
               FROM n JOIN cpu_models m ON m.n=(x%10530)%67",if heap {707464} else {726485}), [NOW - 2 * 24 * 60 * 60 * 1000],
         ).unwrap();

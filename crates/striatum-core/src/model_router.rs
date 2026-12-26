@@ -20,9 +20,8 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::model_facts::{
-    fact_route_key, fact_route_keys, fact_to_route, BasketDimension, BasketPrice, ClassVector,
-    ModelFact, ModelMetric, ModelRequirements, ModelRoute, ScoreProvenance,
-    CLASSIFIER_SERVING_KINDS, CLASS_VECTOR_SAMPLE_FLOOR,
+    fact_route_key, fact_route_keys, fact_to_route, BasketDimension, ModelFact, ModelMetric,
+    ModelRequirements, ModelRoute, ScoreProvenance, CLASSIFIER_SERVING_KINDS,
 };
 use crate::provider_model_spec::{ExclusionPolicy, ExclusionSource, ExclusionSpecs};
 use crate::route_scoring::{score_adequacy, AdequacyScore, MetricFit};
@@ -37,7 +36,6 @@ use crate::slot_saturation::{
 };
 use crate::subscription::free_before_reset::{FreeResetKey, ResetProjection};
 use crate::task_profile::{TaskProfile, TokenVector};
-use crate::usage_facts::{use_basket_permitted, CLASS_PRODUCER, COUNTERS_PRODUCER};
 
 /// Profiles resolved for one select's workload and intelligence-demand bucket,
 /// keyed by exact route key. The caller supplies a single in-memory refresh snapshot; selection
@@ -244,11 +242,6 @@ pub struct ObjectiveBreakdown {
     /// preferable to repeating these short strings.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub quota_abundance_window: Option<String>,
-    /// How the route's cost was computed when its selection priced by the token
-    /// basket: which ephemeral vector it used and which dimensions, if any, had
-    /// tokens but no rate. Absent for task-profile and output-only pricing.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub basket_pricing: Option<BasketRoutePricing>,
     /// Task economics, including the cold-start basis when no profile serves.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub task_pricing: Option<TaskRoutePricing>,
@@ -292,38 +285,6 @@ impl TaskRoutePricing {
         legacy.short_window_pressure = None;
         serde_json::to_string(&legacy).expect("task pricing contains finite numbers")
     }
-}
-
-/// Where the token profile a route was basket-priced on came from.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum BasketVectorSource {
-    /// The route's own ephemeral vector, above the sample floor.
-    Own,
-    /// The fleet-wide ephemeral vector, used because the route has no usable
-    /// vector of its own.
-    Fleet,
-}
-
-impl BasketVectorSource {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            BasketVectorSource::Own => "own",
-            BasketVectorSource::Fleet => "fleet",
-        }
-    }
-}
-
-/// Per-route record of how a basket price was formed.
-#[derive(Debug, Clone, PartialEq, serde::Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct BasketRoutePricing {
-    pub vector: BasketVectorSource,
-    /// Dimensions the workload uses (tokens > 0) for which the route serves no
-    /// rate. Non-empty means the route could not be priced and carries the
-    /// unpriced-route cost instead (see [`selection_cost`]).
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub unpriced_dimensions: Vec<String>,
 }
 
 /// The unit a whole selection was priced in.
@@ -514,9 +475,6 @@ pub struct PricedShortlistEntry {
     pub overqualification: f64,
     /// Cached-read term in list dollars: `cached_read * cache_read_rate / 1e6`.
     pub cached_read_term_usd: Option<f64>,
-    /// How the route was cold-start basket-priced; None for task profiles and
-    /// output-only pricing.
-    pub basket_pricing: Option<BasketRoutePricing>,
     pub task_pricing: Option<TaskRoutePricing>,
 }
 
@@ -526,11 +484,7 @@ pub struct PricedShortlistEntry {
 #[derive(Debug, Clone, PartialEq)]
 pub struct PricedShortlist {
     pub use_basket: bool,
-    /// First shortlisted route with neither a usable ephemeral vector of its
-    /// own nor a usable fleet vector to fall back on. A missing rate never
-    /// names a route here: it prices that one route as unpriced and leaves the
-    /// selection's mode alone. Independent of the producer flags: when those
-    /// flags forbid the basket, this still names the vector degrader if any.
+    /// First route named by `pricing_fallback` when the shortlist uses output pricing.
     pub degraded_by: Option<String>,
     /// Why the selection priced output-only, when it did.
     pub pricing_fallback: Option<String>,
@@ -1299,25 +1253,11 @@ fn normalized_speed(speed: f64) -> f64 {
     ((speed - SPEED_FLOOR_TPS) / (SPEED_CEILING_TPS - SPEED_FLOOR_TPS)).clamp(0.0, 1.0)
 }
 
-/// Cached-read term in list dollars on `vector`. None when there is no vector
-/// or the cache-read rate is missing; an explicit zero rate is a present term
-/// of $0.
-fn cached_read_term_usd(fact: &ModelFact, vector: Option<&ClassVector>) -> Option<f64> {
-    let vector = vector?;
-    let rate = fact.basket_rate(crate::model_facts::BasketDimension::CachedRead)?;
-    Some((vector.cached_read * rate) / 1_000_000.0)
-}
-
 /// The comparison unit for one route, decided for the whole selection.
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum CostBasis<'v> {
     /// The output $/Mtok ladder (effective price, tier, unpriced rule).
     OutputOnly,
-    /// A token basket on `vector`, which came from `source`.
-    Basket {
-        vector: &'v ClassVector,
-        source: BasketVectorSource,
-    },
     TaskProfile {
         profile: &'v TaskProfile,
         omit_cache_write: bool,
@@ -1326,7 +1266,7 @@ pub(crate) enum CostBasis<'v> {
 
 /// The output-only ladder: effective output price, then tier, then the
 /// unpriced-route rule.
-fn output_only_cost(fact: &ModelFact, _is_subscription: bool) -> f64 {
+pub fn selection_cost(fact: &ModelFact) -> f64 {
     effective_cost_per_m_tok_out(fact).map_or_else(
         || normalized_metered_cost(fact),
         |rate| (rate / COST_REFERENCE_PER_MTOK).clamp(0.0, f64::INFINITY),
@@ -1335,68 +1275,6 @@ fn output_only_cost(fact: &ModelFact, _is_subscription: bool) -> f64 {
 
 fn output_price_unknown(fact: &ModelFact) -> bool {
     effective_cost_per_m_tok_out(fact).is_none()
-}
-
-/// The basket cost of one route on `vector`, with the dimension-level detail.
-/// A route that cannot be priced (a dimension with tokens and no rate) takes
-/// the unpriced-route cost (1.0), regardless of subscription coverage. Only that
-/// route is affected; the selection keeps its basket mode.
-fn basket_route_cost(
-    fact: &ModelFact,
-    _is_subscription: bool,
-    vector: &ClassVector,
-) -> (f64, BasketPrice) {
-    let price = fact.basket_price(vector);
-    let cost = match price.cost {
-        Some(cost) => cost,
-        None => 1.0,
-    };
-    (cost, price)
-}
-
-/// Selection cost among models that already clear the quality bar. Lower wins.
-/// COST-PRIMARY: selectionCost is purely economic (continuous effective cost +
-/// soft quota pressure). Speed is NOT blended in: it is a strict tie-break.
-///
-/// Cost is a property of the ROUTE, read from its model fact: every route is
-/// priced at its effective output $/Mtok (list price ÷ subscription multiplier),
-/// normalized against the reference price. Subscription coverage no longer zeroes
-/// the cost term — it is reported in the explanation only, so two subscription
-/// routes with different list prices are no longer indistinguishable. The
-/// explanation carries the effective price, the list price, the multiplier when it
-/// is not 1.0, and whether the route is subscription-covered, so a reader can tell
-/// "cheap because subsidized" from "cheap because it is a cheap model".
-/// Subscription coverage is not evidence of zero consumption. An unpublished
-/// price takes the maximum proxy cost and sorts after every priced candidate.
-///
-/// Under the basket (`use_basket`), the route is priced on its attached
-/// ephemeral vector when that vector clears the sample floor, dimension by
-/// dimension: a dimension the workload never uses needs no rate, and a route
-/// with a used dimension it has no rate for takes the unpriced-route cost above.
-/// Without a usable vector the output-only ladder prices it.
-pub fn selection_cost(fact: &ModelFact, is_subscription: bool, use_basket: bool) -> f64 {
-    if use_basket {
-        if let Some(vector) = fact.ephemeral_vector().filter(|v| v.is_usable()) {
-            return basket_route_cost(fact, is_subscription, vector).0;
-        }
-    }
-    output_only_cost(fact, is_subscription)
-}
-
-/// Whether this route has no separate cache-write rate and can use its input rate
-/// instead. Billing-plane facts are authoritative, so a fact-column value cannot
-/// fill a missing rate when the attached plane omits it.
-fn cache_write_rate_uses_input(fact: &ModelFact) -> bool {
-    let write_rate_missing = match &fact.billing_plane {
-        Some(plane) => !plane
-            .rates
-            .contains_key(crate::model_facts::BasketDimension::CacheWrite.fact_key()),
-        None => fact.cache_write_rate.is_none(),
-    };
-    write_rate_missing
-        && fact
-            .basket_rate(crate::model_facts::BasketDimension::FreshInput)
-            .is_some_and(|rate| rate.is_finite())
 }
 
 pub(crate) fn compute_objective(
@@ -1430,70 +1308,8 @@ pub(crate) fn compute_objective(
     } else {
         "metered"
     };
-    let mut basket_pricing = None;
-    let (cost, detail) = if let CostBasis::Basket { vector, source } = basis {
-        let (cost, price) = basket_route_cost(&route.fact, is_subscription, vector);
-        let quantity = if is_subscription {
-            "basket-per-message quota proxy"
-        } else {
-            "list dollars"
-        };
-        let mut detail = format!("basket pricing ({quantity})");
-        if price.unpriced.is_empty() {
-            if let Some(cr) = cached_read_term_usd(&route.fact, Some(vector)) {
-                detail.push_str(&format!(", cached-read term ${:.4}", cr));
-            }
-        } else {
-            // Name every used dimension the catalog row serves no rate for, so a
-            // route losing on cost because it could not be priced does not read
-            // like one losing because it is expensive.
-            let missing = price
-                .unpriced
-                .iter()
-                .map(|dimension| {
-                    format!(
-                        "{} {:.0} tokens/message, no {}",
-                        dimension.as_str(),
-                        dimension.tokens(vector),
-                        dimension.rate_name()
-                    )
-                })
-                .collect::<Vec<_>>()
-                .join("; ");
-            detail.push_str(&format!(
-                ", price unknown, unpriceable, ranked as max ({missing})"
-            ));
-        }
-        if vector.cache_write > 0.0 && cache_write_rate_uses_input(&route.fact) {
-            detail.push_str(", cache-write rate taken from input");
-        }
-        detail.push_str(&format!(
-            ", {} vector ({} samples)",
-            source.as_str(),
-            vector.sample_count
-        ));
-        if source == BasketVectorSource::Fleet {
-            detail.push_str(", no usable own vector");
-        }
-        if (multiplier - 1.0).abs() > f64::EPSILON {
-            detail.push_str(&format!(", x{} subsidy", fmt_num(multiplier)));
-        }
-        detail.push_str(&format!(", {coverage}"));
-        basket_pricing = Some(BasketRoutePricing {
-            vector: source,
-            unpriced_dimensions: price
-                .unpriced
-                .iter()
-                .map(|dimension| dimension.as_str().to_string())
-                .collect(),
-        });
-        (cost, detail)
-    } else {
-        (
-            output_only_cost(&route.fact, is_subscription),
-            output_only_detail(route, is_subscription, multiplier, coverage),
-        )
-    };
+    let cost = selection_cost(&route.fact);
+    let detail = output_only_detail(route, is_subscription, multiplier, coverage);
     notes.push(format!("cost +{cost:.2} ({detail})"));
     if let Some(plane) = &route.fact.billing_plane {
         notes.push(format!(
@@ -1502,48 +1318,15 @@ pub(crate) fn compute_objective(
         ));
     }
 
-    let (mut objective, mut notes) =
-        objective_tail(route, runtime, is_subscription, cost, basket_pricing, notes);
-    objective.price_unknown = match basis {
-        CostBasis::Basket { vector, .. } => route.fact.basket_price(vector).cost.is_none(),
-        CostBasis::OutputOnly => output_price_unknown(&route.fact),
-        CostBasis::TaskProfile { .. } => unreachable!("task profiles were priced above"),
-    };
+    let (mut objective, mut notes) = objective_tail(route, runtime, is_subscription, cost, notes);
+    objective.price_unknown = output_price_unknown(&route.fact);
     if is_subscription {
         if let Some(pool) = &runtime.subscription_pool {
-            // The pool starts from list dollars, before a subsidy or normalization.
-            let (list_usd, reference) = match basis {
-                CostBasis::Basket { vector, .. } => {
-                    let mut dollars = 0.0;
-                    let mut priced = true;
-                    for dimension in crate::model_facts::BasketDimension::ALL {
-                        let tokens = dimension.tokens(vector);
-                        if tokens > 0.0 {
-                            if let Some(rate) =
-                                route.fact.basket_rate(dimension).filter(|r| r.is_finite())
-                            {
-                                dollars += tokens * rate / 1_000_000.0;
-                            } else {
-                                priced = false;
-                            }
-                        }
-                    }
-                    (
-                        priced.then_some(dollars),
-                        crate::routing_config::BASKET_REFERENCE_COST_PER_MESSAGE,
-                    )
-                }
-                // Without a usable workload vector the common comparison unit
-                // remains one million output tokens, not an invented message.
-                CostBasis::OutputOnly => (
-                    route
-                        .fact
-                        .basket_rate(crate::model_facts::BasketDimension::OutputExcludingReasoning),
-                    crate::routing_config::COST_REFERENCE_PER_MTOK,
-                ),
-                CostBasis::TaskProfile { .. } => unreachable!("task profiles were priced above"),
-            };
-            if let Some(list_usd) = list_usd {
+            // The pool starts from list dollars per million output tokens.
+            if let Some(list_usd) = route
+                .fact
+                .basket_rate(BasketDimension::OutputExcludingReasoning)
+            {
                 if let Some(mut pricing) = pool.price_with_reset_rule(
                     list_usd,
                     route.fact.subscription_multiplier,
@@ -1551,9 +1334,7 @@ pub(crate) fn compute_objective(
                     head,
                     allow_free_before_reset,
                 ) {
-                    if matches!(basis, CostBasis::OutputOnly) {
-                        pricing.price_unit = "million output tokens";
-                    }
+                    pricing.price_unit = "million output tokens";
                     notes.retain(|note| {
                         !note.starts_with("cost +")
                             && !note.starts_with("quota +")
@@ -1561,7 +1342,7 @@ pub(crate) fn compute_objective(
                             && !note.starts_with("quota abundance")
                     });
                     notes.push(pricing.explanation());
-                    objective.cost = pricing.dollars() / reference;
+                    objective.cost = pricing.dollars() / COST_REFERENCE_PER_MTOK;
                     objective.quota = 0.0;
                     objective.selection_cost = objective.cost;
                     objective.subscription_pricing = Some(pricing);
@@ -1649,7 +1430,7 @@ fn compute_profile_objective(
         .map(|dollars| dollars / crate::routing_config::BASKET_REFERENCE_COST_PER_MESSAGE)
         .unwrap_or(1.0);
     let (mut objective, mut notes) =
-        objective_tail(route, runtime, is_subscription, cost, None, Vec::new());
+        objective_tail(route, runtime, is_subscription, cost, Vec::new());
     // Plan pressure is already in the dollar price. No independent legacy quota
     // surcharge applies to a task estimate, including one with no account pool.
     objective.quota = 0.0;
@@ -1721,25 +1502,9 @@ fn compute_profile_objective(
 fn record_cold_start_pricing(
     objective: &mut ObjectiveBreakdown,
     fact: &ModelFact,
-    basis: CostBasis<'_>,
     is_subscription: bool,
 ) {
-    let tokens = match basis {
-        CostBasis::Basket { vector, .. } => Some(TokenVector {
-            fresh_input: vector.fresh_input,
-            cached_read: vector.cached_read,
-            cache_write: vector.cache_write,
-            output_excluding_reasoning: vector.output_excluding_reasoning,
-            reasoning: vector.reasoning,
-        }),
-        CostBasis::OutputOnly => None,
-        CostBasis::TaskProfile { .. } => unreachable!("only cold-start bases are recorded here"),
-    };
-    let list_cost_usd = if let Some(tokens) = tokens {
-        tokens.list_cost(fact)
-    } else {
-        fact.basket_rate(BasketDimension::OutputExcludingReasoning)
-    };
+    let list_cost_usd = fact.basket_rate(BasketDimension::OutputExcludingReasoning);
     let (value_multiplier, value_source, pressure) =
         if let Some(p) = &objective.subscription_pricing {
             (p.value_multiplier, p.value_source.clone(), p.plan_pressure)
@@ -1761,12 +1526,8 @@ fn record_cold_start_pricing(
         });
     objective.task_pricing = Some(TaskRoutePricing {
         profile: None,
-        tokens,
-        price_unit: if tokens.is_some() {
-            "message"
-        } else {
-            "million output tokens"
-        },
+        tokens: None,
+        price_unit: "million output tokens",
         list_cost_usd,
         value_multiplier,
         value_source: if is_subscription {
@@ -1786,11 +1547,7 @@ fn record_cold_start_pricing(
         final_cost_usd,
         normalized_cost: objective.cost,
         omitted_dimensions: Vec::new(),
-        unpriced_dimensions: objective
-            .basket_pricing
-            .as_ref()
-            .map(|p| p.unpriced_dimensions.clone())
-            .unwrap_or_default(),
+        unpriced_dimensions: Vec::new(),
     });
 }
 
@@ -1881,7 +1638,6 @@ fn objective_tail(
     runtime: &RouteRuntimeState,
     is_subscription: bool,
     cost: f64,
-    basket_pricing: Option<BasketRoutePricing>,
     mut notes: Vec<String>,
 ) -> (ObjectiveBreakdown, Vec<String>) {
     // A subscription route with NO pressure reading must say so, or a decision
@@ -1939,7 +1695,6 @@ fn objective_tail(
             subscription_covered: is_subscription,
             quota_abundance,
             quota_abundance_window,
-            basket_pricing,
             task_pricing: None,
         },
         notes,
@@ -2069,8 +1824,7 @@ struct Scored {
     idx: usize,
     objective: ObjectiveBreakdown,
     objective_notes: Vec<String>,
-    /// Cached-read term on the vector the route was priced on (or, when the
-    /// selection priced output-only, on the fact's attached vector).
+    /// Cached-read term in list dollars for task-profile pricing.
     cached_read_term_usd: Option<f64>,
 }
 
@@ -2084,46 +1838,6 @@ struct PricedAdmission {
     best_effort: bool,
     cleared_count: usize,
     quality_scale: Option<QualityScaleRecord>,
-}
-
-/// The fleet-wide ephemeral vector: the overlay the routing store lays over
-/// every fact (one whole-population statistic, so every overlaid fact carries
-/// the same one). When facts disagree, the one with the most samples is taken;
-/// the first such fact wins a tie so the choice does not depend on anything
-/// but input order.
-pub(crate) fn fleet_ephemeral_vector(facts: &[ModelFact]) -> Option<&ClassVector> {
-    facts
-        .iter()
-        .filter_map(ModelFact::fleet_ephemeral_vector)
-        .fold(None, |best: Option<&ClassVector>, candidate| match best {
-            Some(best) if best.sample_count >= candidate.sample_count => Some(best),
-            _ => Some(candidate),
-        })
-}
-
-/// The vector one route is basket-priced on: its own when that clears the
-/// sample floor, else the fleet vector when that does.
-pub(crate) fn route_basket_vector<'v>(
-    fact: &'v ModelFact,
-    fleet: Option<&'v ClassVector>,
-) -> Option<(&'v ClassVector, BasketVectorSource)> {
-    if let Some(own) = fact.own_ephemeral_vector().filter(|v| v.is_usable()) {
-        return Some((own, BasketVectorSource::Own));
-    }
-    fleet
-        .filter(|v| v.is_usable())
-        .map(|v| (v, BasketVectorSource::Fleet))
-}
-
-/// Why no usable vector exists for a route that has none of its own.
-fn fleet_vector_unusable_reason(fleet: Option<&ClassVector>) -> String {
-    match fleet {
-        None => "no fleet ephemeral vector".to_string(),
-        Some(vector) => format!(
-            "fleet ephemeral vector has {} samples, below the floor of {}",
-            vector.sample_count, CLASS_VECTOR_SAMPLE_FLOOR
-        ),
-    }
 }
 
 /// What the quality bar makes of the admitted routes.
@@ -2221,56 +1935,20 @@ pub(crate) fn hold_back_paid(
     held
 }
 
-/// The unit one shortlist is priced in, the same for all of its routes.
-pub(crate) struct PricingUnit {
-    pub use_profiles: bool,
-    pub use_basket: bool,
-    pub producers_permit: bool,
-    /// The first shortlisted route without any usable token vector.
-    pub degraded_by: Option<usize>,
-}
-
-pub(crate) fn pricing_unit(
+/// A shortlist uses task prices only when every candidate has a profile.
+/// Otherwise the whole shortlist compares output prices per million tokens.
+pub(crate) fn shortlist_has_task_profiles(
     shortlist: &[usize],
-    counters_producer: bool,
-    class_producer: bool,
     has_profile: impl Fn(usize) -> bool,
-    has_vector: impl Fn(usize) -> bool,
-) -> PricingUnit {
-    // Fleet fallback makes profile support selection-wide: either all candidates
-    // have a resolved task estimate, or all retain the cold-start comparison unit.
-    // Never mix dollars per task and dollars per legacy message in one select.
-    let use_profiles = !shortlist.is_empty() && shortlist.iter().all(|&idx| has_profile(idx));
-    // Cold-start basket gate. Basket pricing is decided per route and per dimension: a
-    // missing rate only affects the route that lacks it (see
-    // `basket_route_cost`), so no catalog gap anywhere in the shortlist can
-    // switch the whole selection's unit. The one whole-selection fallback left
-    // is a shortlisted route with no usable token profile at all: neither its
-    // own ephemeral vector nor the fleet's clears the sample floor, so nothing
-    // can be basket-priced on equal terms. The producer flags are the other
-    // precondition; account_producer is not in this predicate.
-    let degraded_by = shortlist
-        .iter()
-        .copied()
-        .filter(|_| !use_profiles)
-        .find(|&idx| !has_vector(idx));
-    let producers_permit = use_basket_permitted(counters_producer, class_producer);
-    PricingUnit {
-        use_profiles,
-        use_basket: use_profiles
-            || (producers_permit && !shortlist.is_empty() && degraded_by.is_none()),
-        producers_permit,
-        degraded_by,
-    }
+) -> bool {
+    !shortlist.is_empty() && shortlist.iter().all(|&idx| has_profile(idx))
 }
 
 /// How one route of the shortlist is priced in that unit. `profile` is present
 /// exactly when the whole shortlist is priced by task profiles.
 pub(crate) fn cost_basis<'v>(
-    route: &'v ModelRoute,
-    use_basket: bool,
+    route: &ModelRoute,
     profile: Option<&'v TaskProfile>,
-    fleet_vector: Option<&'v ClassVector>,
     providers_without_cache_write_reports: &HashSet<String>,
 ) -> CostBasis<'v> {
     if let Some(profile) = profile {
@@ -2278,10 +1956,6 @@ pub(crate) fn cost_basis<'v>(
             profile,
             omit_cache_write: providers_without_cache_write_reports.contains(&route.provider_id),
         }
-    } else if use_basket {
-        let (vector, source) = route_basket_vector(&route.fact, fleet_vector)
-            .expect("the basket gate admitted only routes with a usable vector");
-        CostBasis::Basket { vector, source }
     } else {
         CostBasis::OutputOnly
     }
@@ -2307,7 +1981,7 @@ pub(crate) fn price_route(
         !best_effort,
     );
     if !matches!(basis, CostBasis::TaskProfile { .. }) {
-        record_cold_start_pricing(&mut breakdown, &route.fact, basis, is_subscription);
+        record_cold_start_pricing(&mut breakdown, &route.fact, is_subscription);
     }
     (breakdown, notes)
 }
@@ -2351,8 +2025,6 @@ pub struct EvaluatedRoute {
 fn admit_and_price_shortlist(
     input: &SelectModelRouteInput<'_>,
     config: &RoutingConfig,
-    counters_producer: bool,
-    class_producer: bool,
     operator_group: &[String],
     availability_rejections: &HashMap<String, String>,
     profiles: &RouteTaskProfiles,
@@ -2582,30 +2254,22 @@ fn admit_and_price_shortlist(
         });
     }
 
-    let fleet_vector = fleet_ephemeral_vector(&input.facts);
-    let PricingUnit {
-        use_profiles,
-        use_basket,
-        producers_permit,
-        degraded_by,
-    } = pricing_unit(
-        &shortlist,
-        counters_producer,
-        class_producer,
-        |idx| profiles.contains_key(&admissible[idx].route.route_key),
-        |idx| route_basket_vector(&admissible[idx].route.fact, fleet_vector).is_some(),
-    );
-    let degraded_by = degraded_by.map(|idx| admissible[idx].route.route_key.clone());
+    let use_basket = shortlist_has_task_profiles(&shortlist, |idx| {
+        profiles.contains_key(&admissible[idx].route.route_key)
+    });
+    let degraded_by = if use_basket {
+        None
+    } else {
+        shortlist
+            .first()
+            .map(|&idx| admissible[idx].route.route_key.clone())
+    };
+    // Keep the existing output-price fallback text in selection explanations.
     let pricing_fallback = if use_basket {
         None
-    } else if !producers_permit {
-        Some(format!(
-            "basket producers absent (counters_producer={counters_producer}, class_producer={class_producer})"
-        ))
     } else if let Some(route_key) = &degraded_by {
         Some(format!(
-            "{route_key} has no usable ephemeral vector of its own and {}",
-            fleet_vector_unusable_reason(fleet_vector)
+            "{route_key} has no usable ephemeral vector of its own and no fleet ephemeral vector"
         ))
     } else {
         Some("empty shortlist".to_string())
@@ -2618,18 +2282,8 @@ fn admit_and_price_shortlist(
             let is_sub = covered(&a.route);
             let basis = cost_basis(
                 &a.route,
-                use_basket,
-                use_profiles.then(|| &profiles[&a.route.route_key]),
-                fleet_vector,
+                use_basket.then(|| &profiles[&a.route.route_key]),
                 &input.providers_without_cache_write_reports,
-            );
-            let cached_read_term = cached_read_term_usd(
-                &a.route.fact,
-                match basis {
-                    CostBasis::Basket { vector, .. } => Some(vector),
-                    CostBasis::OutputOnly => a.route.fact.ephemeral_vector(),
-                    CostBasis::TaskProfile { .. } => None,
-                },
             );
             let cached_read_term = if let CostBasis::TaskProfile { profile, .. } = basis {
                 a.route
@@ -2637,7 +2291,7 @@ fn admit_and_price_shortlist(
                     .basket_rate(BasketDimension::CachedRead)
                     .map(|rate| profile.tokens.cached_read * rate / 1_000_000.0)
             } else {
-                cached_read_term
+                None
             };
             let (mut breakdown, mut notes) = price_route(
                 &a.route,
@@ -2729,45 +2383,22 @@ fn admit_and_price_shortlist(
 /// Prices every shortlisted route the way [`select_model_route`] would, including
 /// the selection's pricing mode. The bucket-membership replay uses this so a
 /// route is judged free in the selection it was actually priced in.
-///
-/// `counters_producer` and `class_producer` are the two flags that may engage
-/// the basket; there is no `account_producer` argument because its absence must
-/// never force the basket off.
-///
-/// Reference calibration is measured off the host stores, not invented. When
-/// the whole selection had to be all-or-nothing on rate cards, every
-/// reconstructed mason shortlist held a route with no rate card
-/// (gpt-5.6-sol-pro) and the basket never engaged. Pricing is per dimension
-/// now: that route prices as unpriced and the rest of the shortlist stays on
-/// the basket. See the catalog-and-readings replay test.
 pub fn price_selection_shortlist(
     input: SelectModelRouteInput<'_>,
     config: &RoutingConfig,
-    counters_producer: bool,
-    class_producer: bool,
 ) -> Result<PricedShortlist, NoRouteError> {
-    price_selection_shortlist_with_profiles(
-        input,
-        config,
-        counters_producer,
-        class_producer,
-        &RouteTaskProfiles::new(),
-    )
+    price_selection_shortlist_with_profiles(input, config, &RouteTaskProfiles::new())
 }
 
 /// Shortlist replay with the same pre-resolved profile snapshot as selection.
 pub fn price_selection_shortlist_with_profiles(
     input: SelectModelRouteInput<'_>,
     config: &RoutingConfig,
-    counters_producer: bool,
-    class_producer: bool,
     profiles: &RouteTaskProfiles,
 ) -> Result<PricedShortlist, NoRouteError> {
     let priced = admit_and_price_shortlist(
         &input,
         config,
-        counters_producer,
-        class_producer,
         &[],
         &HashMap::new(),
         profiles,
@@ -2791,7 +2422,6 @@ pub fn price_selection_shortlist_with_profiles(
                     selection_cost: s.objective.selection_cost,
                     overqualification: s.objective.overqualification,
                     cached_read_term_usd: s.cached_read_term_usd,
-                    basket_pricing: s.objective.basket_pricing.clone(),
                     task_pricing: s.objective.task_pricing.clone(),
                 }
             })
@@ -2921,8 +2551,6 @@ pub fn evaluate_model_route_with_concurrency(
     } = admit_and_price_shortlist(
         &input,
         config,
-        COUNTERS_PRODUCER,
-        CLASS_PRODUCER,
         operator_group,
         availability_rejections,
         profiles,
@@ -3054,15 +2682,7 @@ pub fn evaluate_model_route_with_concurrency(
     // basket: per-route lines above say how each route was priced, this one
     // says which comparison they were all part of.
     explanation.push(match &pricing_fallback {
-        None if winner
-            .objective
-            .task_pricing
-            .as_ref()
-            .is_some_and(|p| p.profile.is_some()) =>
-        {
-            "pricing: task profiles for the whole shortlist".to_string()
-        }
-        None if use_basket => "pricing: basket for the whole shortlist".to_string(),
+        None if use_basket => "pricing: task profiles for the whole shortlist".to_string(),
         Some(reason) => format!("pricing: output-only for the whole shortlist ({reason})"),
         None => "pricing: output-only for the whole shortlist".to_string(),
     });
@@ -3866,15 +3486,10 @@ mod task_profile_pricing_tests {
         let priced = price_selection_shortlist_with_profiles(
             input(facts, false),
             &crate::routing_config::ROUTING_CONFIG_WITHOUT_OVERQUALIFICATION,
-            false,
-            false,
             &profiles,
         )
         .unwrap();
-        assert!(
-            priced.use_basket,
-            "profiles do not depend on legacy producer flags"
-        );
+        assert!(priced.use_basket);
         let opus = priced
             .routes
             .iter()
@@ -4141,21 +3756,8 @@ mod task_profile_pricing_tests {
     }
 
     #[test]
-    fn task_profiles_supersede_class_vectors_and_thin_fleets_stay_cold() {
-        let mut fact = model("api", "sol");
-        fact.class_vector = Some(ClassVector {
-            workload_class: "ephemeral".into(),
-            fresh_input: 9000000.0,
-            output_excluding_reasoning: 9000000.0,
-            reasoning: 0.0,
-            cached_read: 0.0,
-            cache_write: 0.0,
-            sample_count: 50,
-            trailing_window_days: 7.0,
-            statistic: "mean".into(),
-            is_overlay: false,
-        });
-        let facts = vec![fact];
+    fn task_profiles_price_tasks_and_thin_fleets_stay_cold() {
+        let facts = vec![model("api", "sol")];
         let profiles = profiles(&facts, vec![profile(1000.0)]);
         let selected = select(input(facts.clone(), false), &profiles);
         close(
@@ -4298,8 +3900,6 @@ mod abundance_tests {
             subscription_multiplier: None,
             score_provenance: ScoreProvenance::Curated,
             eq_source: None,
-            class_vector: None,
-            class_vector_is_overlay: false,
             upstream_status: None,
             model_type: None,
             model_kind: None,
@@ -4445,7 +4045,6 @@ mod abundance_tests {
             subscription_covered: false,
             quota_abundance: None,
             quota_abundance_window: None,
-            basket_pricing: None,
             task_pricing: None,
         };
 

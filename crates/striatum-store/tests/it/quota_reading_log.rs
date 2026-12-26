@@ -97,8 +97,6 @@ fn usage_row(account_key: String) -> UsageObservation {
         reasoning_tokens: Some(20.0),
         cached_read_tokens: Some(10_000.0),
         cache_write_tokens: Some(0.0),
-        duration_ms: 2_000.0,
-        workload_class: Some("ephemeral".into()),
         account_key: Some(account_key),
         observed_at: EPOCH_MS as f64,
     }
@@ -156,7 +154,7 @@ fn usage_and_reading_rows_share_a_byte_equal_account_key_and_join() {
     let store = rig.open();
     let account_key = render_account_key("openai", Some("team-a"));
     store
-        .record_usage_delivery(&usage_row(account_key.clone()))
+        .seed_report_usage(&usage_row(account_key.clone()), "")
         .unwrap();
     assert_eq!(
         record_reading_log_poll(&store, &poll_entry(false), "openai", &[], EPOCH_MS).unwrap(),

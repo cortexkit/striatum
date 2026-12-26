@@ -1,7 +1,5 @@
 use super::*;
-use striatum_core::usage_facts::{
-    build_speed_sample_observation, build_usage_observation, NativeUsageFacts,
-};
+use striatum_core::usage_facts::{build_speed_sample_observation, NativeUsageFacts};
 
 fn test_store(label: &str) -> (cortexkit_test_support::ScratchDir, SqliteRouteStateStore) {
     let scratch = cortexkit_test_support::ScratchDir::new(label);
@@ -27,18 +25,26 @@ fn facts(id: &str, output: f64, duration: f64, observed: f64) -> NativeUsageFact
 }
 
 #[test]
-fn speed_samples_partition_tiers_and_merge_with_legacy_heads() {
+fn speed_samples_partition_tiers_without_merging_legacy_usage() {
     let (_scratch, store) = test_store("speed-sample-tiers");
     let now = 100_000.0;
     let route = "test/model/high";
     for index in 0..3 {
-        let head = facts(&format!("head-{index}"), 200.0, 2_000.0, now);
         store
-            .record_usage_delivery(&build_usage_observation(&head, &[]).unwrap())
+            .store
+            .with_conn(|conn| {
+                conn.execute(
+                    "INSERT INTO model_route_usage
+              (id, route_key, capacity_key, provider_id, output_tokens, duration_ms, observed_at)
+             VALUES (?1, ?2, 'test/model', 'test', 200, 2000, ?3)",
+                    params![format!("old-{index}"), route, now as i64],
+                )
+            })
             .unwrap();
     }
-    // Neither source alone reaches five samples: their standard population must merge.
+    // Alternate spellings share a population without counting legacy usage rows.
     for (tier, speed, count, output) in [
+        (None, None, 3, 200.0),
         (Some("default"), None, 1, 200.0),
         (None, Some("standard"), 1, 200.0),
         (Some("standard"), Some("fast"), 5, 400.0),
@@ -54,12 +60,7 @@ fn speed_samples_partition_tiers_and_merge_with_legacy_heads() {
             sample.speed = speed.map(str::to_owned);
             let observation = build_speed_sample_observation(&sample, &[]).unwrap();
             assert_eq!(observation.variant.as_deref(), Some("high"));
-            assert!(
-                !store
-                    .record_speed_sample_delivery(&observation)
-                    .unwrap()
-                    .usage_recorded
-            );
+            assert!(store.record_speed_sample_delivery(&observation).unwrap());
         }
     }
     assert_eq!(
@@ -106,7 +107,7 @@ fn speed_samples_partition_tiers_and_merge_with_legacy_heads() {
                 c.query_row("SELECT COUNT(*) FROM model_route_speed_samples", [], |r| {
                     r.get::<_, i64>(0)
                 })?,
-                27
+                30
             );
             Ok(())
         })
@@ -126,19 +127,11 @@ fn speed_samples_apply_window_limit_and_idempotency_per_population() {
         );
         sample.speed_sample = true;
         let observation = build_speed_sample_observation(&sample, &[]).unwrap();
-        assert!(
-            store
-                .record_speed_sample_delivery(&observation)
-                .unwrap()
-                .recorded
-        );
+        assert!(store.record_speed_sample_delivery(&observation).unwrap());
         let mut duplicate = observation.clone();
         duplicate.output_tokens = 99_999.0;
         duplicate.service_tier = Some("fast".into());
-        assert_eq!(
-            store.record_speed_sample_delivery(&duplicate).unwrap(),
-            UsageRecordResult::default()
-        );
+        assert!(!store.record_speed_sample_delivery(&duplicate).unwrap());
     }
     for (id, observed) in [
         ("too-old", now - OBSERVED_SPEED_WINDOW_MS),

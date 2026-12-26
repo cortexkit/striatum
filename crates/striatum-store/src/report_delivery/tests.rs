@@ -429,7 +429,6 @@ fn commit(
             reasoning_tokens: None,
             cached_read_tokens: None,
             cache_write_tokens: None,
-            workload_class: None,
             account_key: None,
         },
         tier_applied: None,

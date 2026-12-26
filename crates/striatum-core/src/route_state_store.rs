@@ -12,7 +12,7 @@
 //! domain. Quota windows are NOT here; they live in `insula` (formerly `ai-provider-quota`) and are
 //! consumed module-to-module (see `crate::quota`).
 
-use crate::model_facts::{ClassVector, FamilySource, GrandFamily, ModelFact, RoutePricing};
+use crate::model_facts::{FamilySource, GrandFamily, ModelFact, RoutePricing};
 use crate::model_router::ModelRouteStateSnapshot;
 
 /// Provenance of a stored fact. Existing `source='seed'` rows read as curated;
@@ -381,22 +381,8 @@ pub struct UsageObservation {
     pub reasoning_tokens: Option<f64>,
     pub cached_read_tokens: Option<f64>,
     pub cache_write_tokens: Option<f64>,
-    /// Model time for the output, in milliseconds. Not finite or negative
-    /// when unknown: the store then records no duration, and the row is never
-    /// a speed sample.
-    pub duration_ms: f64,
-    pub workload_class: Option<String>,
     pub account_key: Option<String>,
     pub observed_at: f64,
-}
-
-/// Per-delivery effects of the usage-row upsert.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct UsageRecordResult {
-    /// This delivery newly made the stored row speed-eligible.
-    pub recorded: bool,
-    /// This delivery inserted the message-id row rather than updating it.
-    pub usage_recorded: bool,
 }
 
 /// The optional producer disclosure attached to a preserved quota reading.
@@ -557,17 +543,6 @@ pub trait RouteStateStore {
         Ok(0)
     }
 
-    // ── Usage observations (observed TPS) ───────────────────
-    /// Return both effects of one completed-message usage upsert. A later delivery
-    /// only fills measurements that are still NULL.
-    fn record_usage_delivery(&self, obs: &UsageObservation) -> RouteStateResult<UsageRecordResult>;
-
-    /// Compatibility projection for callers that only need to know whether this
-    /// delivery newly made the stored row eligible for observed speed.
-    fn record_usage_observation(&self, obs: &UsageObservation) -> RouteStateResult<bool> {
-        Ok(self.record_usage_delivery(obs)?.recorded)
-    }
-
     // ── Quota reading log ────────────────────────────────────
     /// Append poll samples without changing an existing composite-key row.
     fn append_quota_readings(&self, _rows: &[QuotaReadingLogRow]) -> RouteStateResult<usize> {
@@ -585,7 +560,7 @@ pub trait RouteStateStore {
     }
 
     /// Observed output tokens/sec for a route: the median per-sample speed of its
-    /// most recent eligible usage rows, or `None` if there is not enough trusted
+    /// most recent eligible speed samples, or `None` if there is not enough trusted
     /// signal. `now` is the window anchor.
     fn get_observed_speed(&self, route_key: &str, now: f64) -> RouteStateResult<Option<f64>>;
 
@@ -602,16 +577,6 @@ pub trait RouteStateStore {
         now: f64,
         pricing: &RoutePricing,
     ) -> RouteStateResult<Vec<ModelFact>>;
-
-    /// Compute the complete-case token profile vector for a workload class over the
-    /// trailing 7-day window (now - 7d, now].
-    fn get_class_vector(
-        &self,
-        _workload_class: &str,
-        _now: f64,
-    ) -> RouteStateResult<Option<ClassVector>> {
-        Ok(None)
-    }
 
     // ── Snapshot ────────────────────────────────────────────
     /// Build the ROUTE-STATE-ONLY runtime snapshot the scorer consumes: per-route

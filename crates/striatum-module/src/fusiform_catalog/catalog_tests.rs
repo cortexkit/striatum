@@ -967,18 +967,10 @@ fn fixture_plane(name: &str, model: &str) -> BillingPlane {
     }
 }
 
-fn vector() -> striatum_core::ClassVector {
-    striatum_core::ClassVector {
-        workload_class: "ephemeral".into(),
-        sample_count: 50,
-        trailing_window_days: 7.0,
-        statistic: "mean".into(),
-        is_overlay: false,
-        fresh_input: 0.0,
-        output_excluding_reasoning: 0.0,
-        reasoning: 0.0,
-        cached_read: 0.0,
+fn cache_write_tokens() -> striatum_core::task_profile::TokenVector {
+    striatum_core::task_profile::TokenVector {
         cache_write: 1000.0,
+        ..Default::default()
     }
 }
 
@@ -990,10 +982,8 @@ fn chatgpt_cache_writes_are_priced_at_input_via_billed_as() {
         "chatgpt luna — named, unfiltered",
         "openai/gpt-5.6-luna",
     ));
-    let price = fact.basket_price(&vector());
-    assert!(price.unpriced.is_empty());
-    let expected = 0.0002 / striatum_core::BASKET_REFERENCE_COST_PER_MESSAGE;
-    assert!((price.cost.unwrap() - expected).abs() < 1e-12);
+    let price = cache_write_tokens().list_cost(&fact).unwrap();
+    assert!((price - 0.0002).abs() < 1e-12);
 }
 
 #[test]
@@ -1009,8 +999,7 @@ fn anthropic_oauth_uses_quota_proxy_prices_not_the_api_fact() {
         fact.basket_rate(striatum_core::BasketDimension::CacheWrite),
         Some(3.75)
     );
-    let expected = 0.00375 / striatum_core::BASKET_REFERENCE_COST_PER_MESSAGE;
-    assert!((fact.basket_price(&vector()).cost.unwrap() - expected).abs() < 1e-12);
+    assert!((cache_write_tokens().list_cost(&fact).unwrap() - 0.00375).abs() < 1e-12);
 }
 
 fn fallback_catalog() -> PlaneCatalog {
@@ -1036,9 +1025,10 @@ fn subscription_no_coverage_refuses_unmarked_rates_and_ranks_as_max() {
         },
         false,
     ));
-    let mut vector = vector();
-    vector.cache_write = 0.0;
-    vector.fresh_input = 1000.0;
+    let tokens = striatum_core::task_profile::TokenVector {
+        fresh_input: 1000.0,
+        ..Default::default()
+    };
     assert_eq!(
         fact.basket_rate(striatum_core::BasketDimension::FreshInput),
         None
@@ -1047,16 +1037,11 @@ fn subscription_no_coverage_refuses_unmarked_rates_and_ranks_as_max() {
         fact.basket_rate(striatum_core::BasketDimension::OutputExcludingReasoning),
         Some(4.0)
     );
-    assert_eq!(
-        fact.basket_price(&vector).unpriced,
-        [striatum_core::BasketDimension::FreshInput]
-    );
-    fact.class_vector = Some(vector);
-    assert_eq!(striatum_core::selection_cost(&fact, true, true), 1.0);
+    assert_eq!(tokens.list_cost(&fact), None);
     fact.billing_plane.as_mut().unwrap().rates.clear();
     fact.cost_per_m_tok_out = None;
     fact.cost_tier = None;
-    assert_eq!(striatum_core::selection_cost(&fact, true, false), 1.0);
+    assert_eq!(striatum_core::selection_cost(&fact), 1.0);
 }
 
 #[test]
@@ -1334,7 +1319,6 @@ fn free_route_prices_at_zero_through_the_plane_price_facts_attaches() {
         fact.cache_read_rate = Some(0.0);
         fact.cache_write_rate = None;
         fact.reasoning_rate = None;
-        fact.class_vector = Some(vector());
     }
     facts[0].cost_per_m_tok_out = Some(0.0);
     facts[1].cost_per_m_tok_out = Some(0.5);
@@ -1346,19 +1330,12 @@ fn free_route_prices_at_zero_through_the_plane_price_facts_attaches() {
     assert_eq!(plane.kind, "no_coverage fallback");
     assert!(!plane.rates.contains_key("rate.cache_write"));
     assert_eq!(free.basket_rate(CacheWrite), Some(0.0));
-    assert_eq!(free.basket_price(&vector()).cost, Some(0.0));
-    assert_eq!(striatum_core::selection_cost(free, false, true), 0.0);
-    assert_eq!(striatum_core::selection_cost(free, false, false), 0.0);
+    assert_eq!(cache_write_tokens().list_cost(free), Some(0.0));
+    assert_eq!(striatum_core::selection_cost(free), 0.0);
 
     let paid = &facts[1];
     assert_eq!(paid.basket_rate(CacheWrite), Some(0.0));
-    let paid_price = paid.basket_price(&vector());
-    assert!(paid_price.cost.is_some());
-    assert!(paid_price.unpriced.is_empty());
-    assert_eq!(
-        striatum_core::selection_cost(paid, false, true),
-        paid_price.cost.unwrap()
-    );
+    assert_eq!(cache_write_tokens().list_cost(paid), Some(0.0));
 
     // A cache-write rate the plane explicitly marks unpriced is a statement,
     // not an absence: it stays unknown even on a free route.
@@ -1370,7 +1347,7 @@ fn free_route_prices_at_zero_through_the_plane_price_facts_attaches() {
         .rates
         .insert("rate.cache_write".into(), BillingRate::Unpriced);
     assert_eq!(refused.basket_rate(CacheWrite), None);
-    assert_eq!(refused.basket_price(&vector()).cost, None);
+    assert_eq!(cache_write_tokens().list_cost(&refused), None);
 }
 
 #[test]

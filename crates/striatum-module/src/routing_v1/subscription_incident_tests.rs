@@ -13,7 +13,7 @@ use serde_json::{json, Value};
 use striatum_core::{
     billing::{BillingPlane, BillingRate},
     subscription::SubscriptionPool,
-    ClassVector, ModelFact,
+    ModelFact,
 };
 use subc_protocol::FrameType;
 
@@ -38,26 +38,11 @@ fn head_reserve_fixture() -> Value {
 }
 
 fn model_fact(api: bool) -> ModelFact {
-    // The fixture's account readings are priced against this fixed task vector:
-    // 1,000 output and 1,000 cached-read tokens, with no fresh input or reasoning.
     let method = if api { "apikey" } else { "oauth" };
     let mut fact: ModelFact = serde_json::from_value(json!({
         "providerID":"anthropic", "modelID":"claude-opus-5-5", "confidence":"curated", "family":"claude",
         "scores":{"elo":1960.0,"eq":2200.0,"speed":0.0}, "costPerMTokOut":20.0
     })).unwrap();
-    fact.class_vector = Some(ClassVector {
-        workload_class: "ephemeral".into(),
-        sample_count: 50,
-        trailing_window_days: 7.0,
-        statistic: "mean".into(),
-        is_overlay: true,
-        fresh_input: 0.0,
-        output_excluding_reasoning: 1000.0,
-        reasoning: 0.0,
-        cached_read: 1000.0,
-        cache_write: 0.0,
-    });
-    fact.class_vector_is_overlay = true;
     fact.auth_methods = Some(vec![method.into()]);
     fact.login_methods_documented = true;
     fact.billing_plane = Some(BillingPlane {

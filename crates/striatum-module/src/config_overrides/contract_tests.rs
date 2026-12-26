@@ -572,7 +572,6 @@ fn every_key_loads_and_camel_case_spellings_are_refused() {
             section.subscription,
             ["ollama-cloud", "openai", "opencode-go", "-openai/metered"]
         );
-        assert!(active.operator_policy().score_alias.is_empty());
         let model = &section.models["openai/gpt-6/high"];
         assert_eq!(
             (model.elo, model.eq, model.output_tokens_per_second),

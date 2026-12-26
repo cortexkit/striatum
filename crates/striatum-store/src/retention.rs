@@ -495,8 +495,7 @@ impl SqliteRouteStateStore {
     /// Delete at most `limit` per-message usage rows observed before
     /// `observed_before` (Unix milliseconds), oldest first.
     pub fn prune_route_usage(&self, observed_before: i64, limit: usize) -> RouteStateResult<usize> {
-        let deleted = self
-            .store
+        self.store
             .with_conn(|conn: &Connection| {
                 conn.execute(
                     "DELETE FROM model_route_usage WHERE rowid IN ( \
@@ -505,13 +504,7 @@ impl SqliteRouteStateStore {
                     params![observed_before, limit_param(limit)],
                 )
             })
-            .map_err(err)?;
-        if deleted > 0 {
-            // Cached class vectors are keyed by their class generations;
-            // moving them makes every class recompute from the rows that remain.
-            self.invalidate_class_vectors(None);
-        }
-        Ok(deleted)
+            .map_err(err)
     }
 }
 
