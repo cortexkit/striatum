@@ -179,6 +179,32 @@ pub(crate) fn fresh_headroom_after_for_account(
     now_ms: i64,
     policy: &striatum_core::accounts::AllocatorPolicy,
 ) -> bool {
+    headroom_after(quota, account_id, None, fence_observed_ms, now_ms, policy)
+}
+
+/// The same for the windows that `model` draws on: every window except those
+/// that meter another model family, as a Claude plan's weekly Fable window does
+/// for an Opus model.
+pub(crate) fn fresh_headroom_after_for_model(
+    quota: &crate::account_quota::AccountQuotaState,
+    account_id: &str,
+    model: &str,
+    fence_observed_ms: i64,
+    now_ms: i64,
+    policy: &striatum_core::accounts::AllocatorPolicy,
+) -> bool {
+    let family = Some(policy.family_for_model(model));
+    headroom_after(quota, account_id, family, fence_observed_ms, now_ms, policy)
+}
+
+fn headroom_after(
+    quota: &crate::account_quota::AccountQuotaState,
+    account_id: &str,
+    family: Option<striatum_core::accounts::ModelFamily>,
+    fence_observed_ms: i64,
+    now_ms: i64,
+    policy: &striatum_core::accounts::AllocatorPolicy,
+) -> bool {
     let Some(entry) = latest_fresh_entry(quota, account_id, now_ms) else {
         return false;
     };
@@ -189,11 +215,26 @@ pub(crate) fn fresh_headroom_after_for_account(
     if fetched.is_none_or(|fetched| fetched <= fence_observed_ms) {
         return false;
     }
-    let Some(usage) = entry.usage.as_ref() else {
+    let Some(mut usage) = entry.usage else {
         return false;
     };
+    if let (Some(family), Some(extra)) = (family, &mut usage.extra_rate_windows) {
+        // A window whose family routing doesn't know stays in, because it can
+        // hold any model back.
+        extra.retain(|extra| {
+            let minutes = extra
+                .window
+                .as_ref()
+                .and_then(|window| window.window_minutes);
+            !policy.scope_ids.iter().any(|scope| {
+                extra.id.as_ref() == Some(&scope.scope_id)
+                    && minutes == Some(i64::from(scope.window_minutes))
+                    && scope.family != family
+            })
+        });
+    }
     let mut saw_window = false;
-    for (window, weekly) in hold_windows(usage) {
+    for (window, weekly) in hold_windows(&usage) {
         saw_window = true;
         if !window_has_headroom(window, weekly, policy) {
             return false;

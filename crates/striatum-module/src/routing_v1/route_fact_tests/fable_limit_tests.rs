@@ -77,12 +77,22 @@ fn readings(fetched_at: i64, a_fable_used: f64) {
 }
 
 fn publish_readings(fetched_at: i64, a_fable: f64, b_fable: f64, explicit_scope: bool) {
+    publish_windows(fetched_at, 10.0, a_fable, b_fable, explicit_scope);
+}
+
+fn publish_windows(
+    fetched_at: i64,
+    five_hour: f64,
+    a_fable: f64,
+    b_fable: f64,
+    explicit_scope: bool,
+) {
     let entries = [(A, 64.0, a_fable), (B, 25.0, b_fable)].map(|(account, weekly, fable)| {
         let mut reading = json!({
             "provider":"claude", "apiProvider":"anthropic", "account":account,
             "source":"vault", "fetchedAt":crate::account_selection::rfc3339(fetched_at),
             "usage": {
-                "primary":{"usedPercent":10.0,"windowMinutes":300},
+                "primary":{"usedPercent":five_hour,"windowMinutes":300},
                 "secondary":{"usedPercent":weekly,"windowMinutes":10080},
                 "extraRateWindows":[{"id":"Fable","title":"7 Day (Fable)","window":{
                     "usedPercent":fable,"windowKind":"weekly","windowMinutes":10080,
@@ -352,4 +362,73 @@ async fn header_named_fable_limits_retry_no_later_than_fifteen_minutes() {
     let reset = detail["reset_at_ms"].as_i64().expect("timed quota refusal");
     assert!((later..=later + 900_000).contains(&reset), "{}", refused.1);
     assert_eq!(detail["retry_after_s"], (reset - later + 999) / 1000);
+}
+
+/// A job on Opus hit account A's 5-hour limit while the week of Fable is spent.
+async fn opus_blocked_beside_spent_fable(name: &str, fable_block: bool) -> (Arc<Harness>, Route) {
+    let harness = Harness::new(name);
+    let runner = setup_runner(&harness, "broca").await;
+    publish_readings(AT, 45.0, 45.0, false);
+    if fable_block {
+        report_header_limit(&runner, (A, A_CREDENTIAL), "fable-limit").await;
+    }
+    publish_readings(AT + 1, 100.0, 45.0, false);
+    harness
+        .store()
+        .record_account_route_fence(&striatum_store::AccountRouteFence {
+            provider: "anthropic".into(),
+            credential_id: A_CREDENTIAL.into(),
+            model: OPUS.into(),
+            until_ms: AT + 5 * 3_600_000,
+            decision_id: "opus-limit".into(),
+            recorded_at: AT + 2,
+        })
+        .unwrap();
+    (harness, runner)
+}
+
+async fn admitted_on_a(runner: &Route, id: &str, model: &str) -> bool {
+    let (ty, answer) = admit(runner, id, id, model, true).await;
+    if ty == FrameType::Response {
+        assert_eq!(answer["result"]["account"]["account_id"], A);
+        return true;
+    }
+    assert_eq!(answer["code"], "account_pool_exhausted", "{id}: {answer}");
+    false
+}
+
+/// The spent week of Fable can last for days after Opus has room again.
+#[tokio::test]
+async fn a_spent_fable_week_doesnt_keep_opus_blocked_when_its_own_limit_ends() {
+    for fable_block in [false, true] {
+        let _clock = crate::InjectedClock::set(AT as u64);
+        let (_harness, runner) =
+            opus_blocked_beside_spent_fable("opus-beside-spent-fable", fable_block).await;
+
+        let later = AT + 60_000;
+        let _later = crate::InjectedClock::set(later as u64);
+        publish_windows(later, 100.0, 100.0, 45.0, false);
+        let full = admitted_on_a(&runner, "opus-still-full", OPUS).await;
+        assert!(!full, "fable_block={fable_block}");
+
+        let ended = AT + 5 * 3_600_000 + 60_000;
+        let _ended = crate::InjectedClock::set(ended as u64);
+        publish_windows(ended, 0.0, 100.0, 45.0, false);
+        let again = admitted_on_a(&runner, "opus-again", OPUS).await;
+        assert!(again, "fable_block={fable_block}");
+        let fable = admitted_on_a(&runner, "fable-still-full", FABLE).await;
+        assert!(!fable, "fable_block={fable_block}");
+    }
+}
+
+/// The reading from before the limit is the newest one, so only a test request
+/// can show that Opus works again.
+#[tokio::test]
+async fn a_spent_fable_week_doesnt_hold_back_the_recheck_of_opus() {
+    let _clock = crate::InjectedClock::set(AT as u64);
+    let (_harness, runner) = opus_blocked_beside_spent_fable("opus-recheck", false).await;
+    let _soon = crate::InjectedClock::set((AT + 60_000) as u64);
+    assert!(!admitted_on_a(&runner, "too-early", OPUS).await);
+    let _due = crate::InjectedClock::set((AT + 16 * 60_000) as u64);
+    assert!(admitted_on_a(&runner, "recheck", OPUS).await);
 }

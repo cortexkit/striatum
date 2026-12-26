@@ -2484,6 +2484,25 @@ impl ClassContext {
                     self.now_ms,
                 );
             }
+            // Nor does a spent window that meters another model family, when the
+            // model's own windows have room.
+            let policy = self.config.allocator_policy(&origin.provider);
+            if !crate::credential_fences::fresh_headroom_after_for_account(
+                &self.quota,
+                account,
+                i64::MIN,
+                self.now_ms,
+                &policy,
+            ) && crate::credential_fences::fresh_headroom_after_for_model(
+                &self.quota,
+                account,
+                model,
+                i64::MIN,
+                self.now_ms,
+                &policy,
+            ) {
+                return false;
+            }
         }
         // A block keyed to a named pool on a pooled reading is held back only
         // by its own pool being spent, as a pooled route fence is. Once the
