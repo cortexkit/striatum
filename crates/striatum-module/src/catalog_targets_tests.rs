@@ -86,7 +86,6 @@ async fn request(
         &BoundRoutes::for_test(channel, 7, principal),
         &Arc::new(Mutex::new(None)),
         Path::new("/nonexistent/catalog-targets-routing.jsonc"),
-        Path::new("/nonexistent/catalog-targets-operator.jsonc"),
         credentials,
         &Arc::new(Mutex::new(CatalogReachHealth::new(600_000))),
     )

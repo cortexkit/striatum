@@ -231,7 +231,7 @@ pub(super) async fn handle_set_decision_outcome(
     frame: Frame,
     writer: &mpsc::Sender<Frame>,
     store: &SharedStore,
-    _routing_config_path: &Path,
+    config: &config_overrides::LiveConfig,
     broca_credentials: &SharedBrocaCredentials,
 ) -> Result<(), ModuleError> {
     let (ver, channel, epoch, corr) = (
@@ -308,7 +308,6 @@ pub(super) async fn handle_set_decision_outcome(
     let quota = ACCOUNT_QUOTA
         .get()
         .and_then(|state| state.lock().ok().map(|state| state.clone()));
-    let fence_config = config_overrides::live_config(_routing_config_path);
     let account_exhausted = provider_outcome.as_ref().is_some_and(|provider| {
         provider.provider_code.as_deref() == Some("account_limit_exhausted")
     }) || params
@@ -340,7 +339,7 @@ pub(super) async fn handle_set_decision_outcome(
         credit_retry_at,
         observed_at_ms,
         quota.as_ref(),
-        Some(&fence_config),
+        Some(config),
     ) {
         return send_route_error(
             writer,
@@ -394,9 +393,7 @@ pub(super) async fn handle_set_decision_outcome(
                         }) {
                             let model = decision.selected_model_id.as_deref().unwrap_or("");
                             let scope = striatum_store::QuotaSuccessScope {
-                                family: fence_config
-                                    .allocator_policy(provider)
-                                    .family_for_model(model),
+                                family: config.allocator_policy(provider).family_for_model(model),
                                 pool: striatum_core::quota_extract::antigravity_pool_for_capacity(
                                     &format!("{provider}/{model}"),
                                 )
@@ -838,7 +835,7 @@ pub(super) async fn handle_record_cooldown(
     writer: &mpsc::Sender<Frame>,
     store: &SharedStore,
     credentials: &SharedBrocaCredentials,
-    config_path: &Path,
+    config: &config_overrides::LiveConfig,
 ) -> Result<(), ModuleError> {
     let (ver, channel, epoch, corr) = (
         frame.header.ver,
@@ -884,7 +881,6 @@ pub(super) async fn handle_record_cooldown(
         };
         let credential = params.credential_id.as_deref().unwrap();
         let now = now_ms() as i64;
-        let config = config_overrides::live_config(config_path);
         let contradicted = params.wall_class == Some(RouteWallClass::Billing)
             || ACCOUNT_QUOTA
                 .get()

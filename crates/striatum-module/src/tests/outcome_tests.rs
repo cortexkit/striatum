@@ -135,7 +135,7 @@ async fn provider_outcome_wire_records_terminal_outcomes_and_frozen_reset_fence(
             frame,
             &tx,
             &store,
-            Path::new("/nonexistent/provider-reset-wire.jsonc"),
+            &config_overrides::live_config(Path::new("/nonexistent/provider-reset-wire.jsonc")),
             &SharedBrocaCredentials::default(),
         )
         .await
@@ -303,7 +303,7 @@ async fn report_legacy_outcome_for_fence_test(store: &SharedStore, params: serde
         frame,
         &tx,
         store,
-        Path::new("/nonexistent/fence-outcome.jsonc"),
+        &config_overrides::live_config(Path::new("/nonexistent/fence-outcome.jsonc")),
         &SharedBrocaCredentials::default(),
     )
     .await
@@ -522,7 +522,7 @@ async fn legacy_credit_window_is_decoder_only_and_success_or_operator_clear_heal
             frame,
             &tx,
             store,
-            Path::new("/nonexistent/credit-outcome.jsonc"),
+            &config_overrides::live_config(Path::new("/nonexistent/credit-outcome.jsonc")),
             credentials,
         )
         .await
@@ -649,7 +649,6 @@ async fn clear_fences_as(
         store,
         &BoundRoutes::for_test(channel, 1, principal),
         &Arc::new(Mutex::new(None)),
-        &no_settings,
         &no_settings,
         &empty_broca_credentials(),
         &Arc::new(Mutex::new(CatalogReachHealth::new(600_000))),

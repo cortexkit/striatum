@@ -15,7 +15,6 @@
 //! shortening an existing block. An operator can clear it early with
 //! `route.clear_cooldown`.
 
-use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use cortexkit_role_routing::errors::{Refusal, RefusalCode};
@@ -25,6 +24,7 @@ use subc_protocol::{ErrorBody, Flags, Frame, FrameType, Priority};
 use tokio::sync::mpsc;
 
 use crate::account_selection::RequestDecision;
+use crate::request_settings::RequestSettings;
 use crate::route_binding::{AttributedAgent, BoundRoute, BoundRoutes};
 use crate::{
     account_selection, send, storage_answers, ModuleError, SharedBrocaCredentials,
@@ -250,9 +250,20 @@ pub(crate) fn claims_request(request: &Value) -> bool {
 pub(crate) struct Deps<'a> {
     pub quota_cache: &'a SharedQuotaCache,
     pub store: &'a SharedStore,
-    pub routing_config_path: &'a Path,
-    pub operator_config_path: &'a Path,
+    pub settings: RequestSettings,
     pub broca_credentials: &'a SharedBrocaCredentials,
+}
+
+impl<'a> Deps<'a> {
+    /// The same request started again under `settings`.
+    fn under(&self, settings: RequestSettings) -> Deps<'a> {
+        Deps {
+            quota_cache: self.quota_cache,
+            store: self.store,
+            settings,
+            broca_credentials: self.broca_credentials,
+        }
+    }
 }
 
 /// [`Deps`] for work that outlives the borrow, on a thread of its own.
@@ -260,8 +271,7 @@ pub(crate) struct Deps<'a> {
 pub(crate) struct OwnedDeps {
     quota_cache: SharedQuotaCache,
     store: SharedStore,
-    routing_config_path: PathBuf,
-    operator_config_path: PathBuf,
+    settings: RequestSettings,
     broca_credentials: SharedBrocaCredentials,
 }
 
@@ -270,8 +280,7 @@ impl From<&Deps<'_>> for OwnedDeps {
         Self {
             quota_cache: Arc::clone(deps.quota_cache),
             store: Arc::clone(deps.store),
-            routing_config_path: deps.routing_config_path.to_path_buf(),
-            operator_config_path: deps.operator_config_path.to_path_buf(),
+            settings: deps.settings.clone(),
             broca_credentials: Arc::clone(deps.broca_credentials),
         }
     }
@@ -282,8 +291,7 @@ impl OwnedDeps {
         Deps {
             quota_cache: &self.quota_cache,
             store: &self.store,
-            routing_config_path: &self.routing_config_path,
-            operator_config_path: &self.operator_config_path,
+            settings: self.settings.clone(),
             broca_credentials: &self.broca_credentials,
         }
     }
@@ -424,8 +432,8 @@ async fn scoped_settings(
         return Ok((crate::tier_settings::Layers::default(), None));
     };
     let view = match request_views {
-        Some(views) => views.get(deps.routing_config_path, project).await,
-        None => crate::managed_settings::project_view(deps.routing_config_path, project).await,
+        Some(views) => views.get(deps.settings.path(), project).await,
+        None => crate::managed_settings::project_view(deps.settings.path(), project).await,
     };
     let Some(view) = view else {
         return Ok((
@@ -993,9 +1001,9 @@ fn account_ctx<'a>(
     })
 }
 
-/// The routing configuration (`model_routing`) the v1 ops read.
-fn operator_config(deps: &Deps<'_>) -> std::sync::Arc<crate::config_overrides::LiveConfig> {
-    crate::config_overrides::live_config(deps.operator_config_path)
+/// The routing configuration this request runs under.
+fn operator_config(deps: &Deps<'_>) -> Arc<crate::config_overrides::LiveConfig> {
+    Arc::clone(deps.settings.config())
 }
 
 fn now_ms() -> u64 {

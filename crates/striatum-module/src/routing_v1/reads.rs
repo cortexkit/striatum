@@ -298,7 +298,7 @@ pub(super) fn account_status(
 ) -> Result<Value, Refusal> {
     refuse_unknown_members(params, &["provider", "account_id"])?;
     let request = cortexkit_role_routing::account_status::parse_account_status_request(params)?;
-    let config = crate::config_overrides::live_config(deps.routing_config_path);
+    let config = super::operator_config(deps);
     let policy = config.allocator_policy(&request.provider);
     let ctx = crate::account_selection::Ctx {
         store: deps.store,

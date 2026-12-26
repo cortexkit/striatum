@@ -43,6 +43,7 @@ use tokio::sync::mpsc;
 use crate::account_quota::{self, AccountQuotaState};
 use crate::broca_credentials::BrocaCredentials;
 use crate::fusiform_catalog::CatalogReachHealth;
+use crate::request_settings::RequestSettings;
 use crate::route_binding::BoundRoutes;
 use crate::{
     account_selection, QuotaCache, SharedBrocaCredentials, SharedQuotaCache, SharedStore,
@@ -290,6 +291,14 @@ impl Harness {
         *self.config_path.lock().unwrap() = path;
     }
 
+    /// Replace the settings that requests read, as a saved change does while
+    /// requests are running: later reads of the same path get the new ones.
+    pub(super) fn replace_settings(&self, edit: impl FnOnce(&mut Value)) {
+        let mut settings = self.config.lock().unwrap().clone();
+        edit(&mut settings);
+        crate::config_overrides::apply_managed(&self.config_path_for_test(), &settings).unwrap();
+    }
+
     /// Write `facts` to the catalog and make Broca's billing view serve them.
     pub(super) fn install_facts(&self, facts: &[ModelFact]) {
         self.install_facts_with(facts, |fact| {
@@ -510,7 +519,6 @@ impl Harness {
             &self.routes,
             &Arc::new(Mutex::new(None)),
             &config_path,
-            &config_path,
             &broca_credentials,
             &self.catalog_health,
         )
@@ -561,8 +569,7 @@ impl Harness {
             &super::Deps {
                 quota_cache: &self.quota_cache,
                 store: &self.store,
-                routing_config_path: &config_path,
-                operator_config_path: &config_path,
+                settings: RequestSettings::read(&config_path),
                 broca_credentials: &credentials,
             },
         )
@@ -599,8 +606,7 @@ impl Route {
             &super::Deps {
                 quota_cache: &self.harness.quota_cache,
                 store: &self.harness.store,
-                routing_config_path: &config_path,
-                operator_config_path: &config_path,
+                settings: RequestSettings::read(&config_path),
                 broca_credentials: &credentials,
             },
             lookup,
@@ -626,12 +632,11 @@ impl Route {
         let deps = super::Deps {
             quota_cache: &self.harness.quota_cache,
             store: &self.harness.store,
-            routing_config_path: &config_path,
-            operator_config_path: &config_path,
+            settings: RequestSettings::read(&config_path),
             broca_credentials: &credentials,
         };
-        let live = crate::config_overrides::live_config(&config_path);
         let operator = super::operator_config(&deps);
+        let live = Arc::clone(&operator);
         super::task_preview::preview(
             super::task_preview::TaskRequest {
                 consumer,
@@ -672,8 +677,7 @@ impl Route {
             &super::Deps {
                 quota_cache: &self.harness.quota_cache,
                 store: &self.harness.store,
-                routing_config_path: &config_path,
-                operator_config_path: &config_path,
+                settings: RequestSettings::read(&config_path),
                 broca_credentials: &credentials,
             },
             lookup,
@@ -695,8 +699,7 @@ impl Route {
             &super::Deps {
                 quota_cache: &self.harness.quota_cache,
                 store: &self.harness.store,
-                routing_config_path: &config_path,
-                operator_config_path: &config_path,
+                settings: RequestSettings::read(&config_path),
                 broca_credentials: &credentials,
             },
         )
@@ -717,8 +720,7 @@ impl Route {
             &super::Deps {
                 quota_cache: &self.harness.quota_cache,
                 store: &self.harness.store,
-                routing_config_path: &config_path,
-                operator_config_path: &config_path,
+                settings: RequestSettings::read(&config_path),
                 broca_credentials: &credentials,
             },
             decision,

@@ -11,8 +11,7 @@ pub(super) async fn handle_frame(
     store: &SharedStore,
     routes: &BoundRoutes,
     _min_band: &SharedMinBand,
-    routing_config_path: &Path,
-    operator_config_path: &Path,
+    config_path: &Path,
     broca_credentials: &SharedBrocaCredentials,
     catalog_health: &SharedCatalogHealth,
 ) -> Result<bool, ModuleError> {
@@ -34,7 +33,7 @@ pub(super) async fn handle_frame(
                 catalog_health,
                 broca_credentials,
                 quota_cache,
-                managed_settings::problem(routing_config_path)
+                managed_settings::problem(config_path)
                     .map(|problem| problem.while_serving())
                     .into_iter()
                     .chain(store.failed_write().map(storage_answers::while_serving))
@@ -61,8 +60,7 @@ pub(super) async fn handle_frame(
             let writer = writer.clone();
             let quota_cache = Arc::clone(quota_cache);
             let store = Arc::clone(store);
-            let routing_config_path = routing_config_path.to_path_buf();
-            let operator_config_path = operator_config_path.to_path_buf();
+            let config_path = config_path.to_path_buf();
             let broca_credentials = Arc::clone(broca_credentials);
             let (ver, channel, corr) = (frame.header.ver, frame.header.channel, frame.header.corr);
             let handler = async move {
@@ -104,8 +102,7 @@ pub(super) async fn handle_frame(
                         let deps = routing_v1::Deps {
                             quota_cache: &quota_cache,
                             store: &store,
-                            routing_config_path: &routing_config_path,
-                            operator_config_path: &operator_config_path,
+                            settings: request_settings::RequestSettings::read(&config_path),
                             broca_credentials: &broca_credentials,
                         };
                         if let Some(refusal) = route_access::refusal(op, parsed, &caller, &deps) {
@@ -199,11 +196,7 @@ pub(super) async fn handle_frame(
                             parsed,
                             &caller,
                             &reply,
-                            &quota_cache,
-                            &store,
-                            &routing_config_path,
-                            &operator_config_path,
-                            &broca_credentials,
+                            &deps,
                             &decision,
                         )
                         .await

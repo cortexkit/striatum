@@ -22,7 +22,8 @@ use super::accounts::AdmissionError;
 use super::Caller;
 use crate::account_selection::OpReply;
 use crate::fusiform_catalog::{PlaneCatalog, RouteTimeWindows};
-use crate::route_transport::AttributedAgent;
+use crate::request_settings::RequestSettings;
+use crate::route_binding::AttributedAgent;
 
 pub(crate) type Key = (String, String);
 type Flight = tokio::sync::Mutex<()>;
@@ -183,6 +184,77 @@ pub(crate) struct Estimate {
     pub(crate) nanos: Option<u64>,
 }
 
+/// The admission that needs a spending answer, and the settings it runs under.
+pub(crate) struct Question<'a> {
+    pub(crate) surface: Surface,
+    pub(crate) original: Key,
+    pub(crate) caller: &'a Caller,
+    /// Sent on a new verdict request as is. `Some(CardPolicy::Never)` asks the
+    /// Spending Tracker to refuse at the limit instead of opening an approval
+    /// card; every other request sends `None`, leaving its verdict body
+    /// unchanged.
+    pub(crate) card: Option<CardPolicy>,
+    pub(crate) settings: &'a RequestSettings,
+}
+
+pub(crate) enum Attempt<R> {
+    Answered(R),
+    /// The settings were replaced while the spending answer was awaited, so the
+    /// proposal it answers may no longer be what routing would choose. Nothing
+    /// was admitted. The request has to start again under `settings` and hand
+    /// `verdict` back to [`Budget::admit`].
+    SettingsChanged {
+        settings: RequestSettings,
+        verdict: Reached,
+    },
+}
+
+/// The spending answer to a proposal that is made again under new settings. It
+/// keeps the admission's turn, so that no repeat of the request gets between.
+pub(crate) struct Reached {
+    turn: tokio::sync::OwnedMutexGuard<()>,
+    allowed: Option<Box<Allowed>>,
+}
+
+/// An open hold, and the question it was placed for. The Spending Tracker
+/// matches a hold by its request id, also after the hold was released: a second
+/// question under the same id would get the released hold back, whatever it
+/// asks. So the hold stays open until the new proposal is known.
+struct Allowed {
+    endpoint: transport::Endpoint,
+    hold: BudgetHold,
+    /// Releasing it closes no hold that another admission needs.
+    releasable: bool,
+    proposal: Proposal,
+    asked: VerdictRequest,
+    asked_unpriced: bool,
+    unpriced: bool,
+    estimate: Estimate,
+}
+
+impl Allowed {
+    /// Why the hold doesn't cover the new proposal. The card policy makes no
+    /// difference to an answer that opened no card.
+    fn mismatch(
+        &self,
+        proposal: &Proposal,
+        request: &VerdictRequest,
+        unpriced: bool,
+    ) -> Option<Refusal> {
+        if self.proposal.credential_id != proposal.credential_id
+            || self.proposal.account_id != proposal.account_id
+        {
+            return Some(moved());
+        }
+        if self.proposal.chosen_tier != proposal.chosen_tier {
+            return Some(tier_moved());
+        }
+        let mut asked = self.asked.clone();
+        asked.card = request.card;
+        (asked != *request || self.asked_unpriced != unpriced).then(price_moved)
+    }
+}
+
 const CODE: &str = "spend_limit_reached";
 const MESSAGE: &str = "The configured spending limit was reached.";
 
@@ -201,6 +273,13 @@ fn tier_moved() -> Refusal {
     Refusal::new(
         RefusalCode::parse("account_selection_unavailable"),
         "The chosen service tier changed while routing was checking the spending limit. Retry the admission.",
+    )
+}
+
+fn price_moved() -> Refusal {
+    Refusal::new(
+        RefusalCode::parse("account_selection_unavailable"),
+        "The expected price changed while routing was checking the spending limit. Retry the admission.",
     )
 }
 
@@ -640,23 +719,53 @@ impl Budget {
         }
     }
 
-    /// `card` is sent on a new verdict request as is. `Some(CardPolicy::Never)`
-    /// asks the Spending Tracker to refuse at the limit instead of opening an
-    /// approval card; every other request sends `None`, leaving its verdict
-    /// body unchanged.
+    /// Forget the question of `original` and withdraw its cards.
+    async fn withdraw_question(&self, original: &Key) {
+        let cards = {
+            let mut state = self.0.lock().unwrap();
+            state.standing.remove(original);
+            state.pending_cards.remove(original)
+        };
+        self.withdraw_cards(cards.unwrap_or_default()).await;
+    }
+
+    /// Give back the hold of a request that starts again and doesn't ask.
+    pub(crate) async fn abandon(&self, reached: Reached) {
+        self.release_unused(reached.allowed).await;
+    }
+
+    async fn release_unused(&self, allowed: Option<Box<Allowed>>) {
+        if let Some(allowed) = allowed.filter(|allowed| allowed.releasable) {
+            self.1
+                .release(allowed.endpoint, &allowed.hold.hold_id)
+                .await;
+        }
+    }
+
+    /// `reached` is the answer from the attempt that the settings change ended.
+    /// A request starts again once: with it, this attempt always answers.
     pub(crate) async fn admit<R: AllocationReply>(
         &self,
-        surface: Surface,
-        original: Key,
-        caller: &Caller,
-        card: Option<CardPolicy>,
+        question: Question<'_>,
+        reached: Option<Reached>,
         allocate: impl Fn(Pass) -> R,
-    ) -> R {
+    ) -> Attempt<R> {
+        let Question {
+            surface,
+            original,
+            caller,
+            card,
+            settings,
+        } = question;
         let continuation = surface == Surface::Continuation;
-        let flight = self.flight(&original);
+        let restarted = reached.is_some();
+        let replaced_settings = || (!restarted).then(|| settings.replaced()).flatten();
         // Serialize budget work for one run, not the allocator. Other requests may
         // use the writer and the same budget owner while a verdict is pending.
-        let _attempt = flight.lock().await;
+        let (turn, allowed) = match reached {
+            Some(reached) => (reached.turn, reached.allowed),
+            None => (self.flight(&original).lock_owned().await, None),
+        };
         let now = crate::now_ms();
         let (previous, existing_hold) = {
             let mut state = self.0.lock().unwrap();
@@ -678,10 +787,14 @@ impl Budget {
         };
         let candidate = Arc::new(Mutex::new(None));
         let pass = Pass {
-            decision_id: previous.as_ref().map_or_else(
-                || crate::account_selection::new_id("acd"),
-                |prior| prior.proposal.decision_id.clone(),
-            ),
+            decision_id: previous
+                .as_ref()
+                .map(|prior| &prior.proposal)
+                .or(allowed.as_ref().map(|allowed| &allowed.proposal))
+                .map_or_else(
+                    || crate::account_selection::new_id("acd"),
+                    |proposal| proposal.decision_id.clone(),
+                ),
             phase: Phase::Propose {
                 output: candidate.clone(),
                 admission_body: Arc::new(OnceLock::new()),
@@ -695,13 +808,10 @@ impl Budget {
             },
         };
         let reply = allocate(pass);
-        let Some(mut proposal) = candidate
-            .lock()
-            .unwrap()
-            .take()
-            .filter(|_| reply.is_error())
-        else {
-            return reply;
+        let proposed = candidate.lock().unwrap().take();
+        let Some(mut proposal) = proposed.filter(|_| reply.is_error()) else {
+            self.release_unused(allowed).await;
+            return Attempt::Answered(reply);
         };
         let run_key = proposal
             .run
@@ -712,7 +822,8 @@ impl Budget {
             .and_then(|run| self.0.lock().unwrap().holds.get(run).cloned());
         let (request, mut unpriced, mut estimate) = if let Some(prior) = previous {
             if !continuation && prior.proposal.fingerprint != proposal.fingerprint {
-                return R::refused(admission_conflict());
+                self.release_unused(allowed).await;
+                return Attempt::Answered(R::refused(admission_conflict()));
             }
             // Ask the card's original question, even if a different login has
             // become the best placement since the card was opened.
@@ -727,7 +838,11 @@ impl Budget {
         } else {
             let estimate = match self.estimate(&proposal, now) {
                 Ok(estimate) => estimate,
-                Err(tier) => return R::refused(missing_quote(tier)),
+                Err(tier) => {
+                    let refusal = missing_quote(tier);
+                    self.release_unused(allowed).await;
+                    return Attempt::Answered(R::refused(refusal));
+                }
             };
             // Budget matches priced spend to the original run id. Under
             // budget/v1's repeat rule, a no-hold allow is checked again, but
@@ -752,10 +867,11 @@ impl Budget {
                 || request_id.len() > 128
                 || !request_id.bytes().all(|byte| (0x21..=0x7e).contains(&byte))
             {
-                return R::refused(Refusal::invalid_request(
+                self.release_unused(allowed).await;
+                return Attempt::Answered(R::refused(Refusal::invalid_request(
                     "admission_id",
                     "a spending admission id must be 1–128 printable ASCII bytes",
-                ));
+                )));
             }
             let nanos = estimate.nanos.unwrap_or(estimate::UNPRICED_MINIMUM_NANOS);
             let mut request = VerdictRequest::new(request_id, Kind::Model, nanos);
@@ -787,7 +903,24 @@ impl Budget {
             (request, estimate.nanos.is_none(), estimate)
         };
 
-        let (endpoint, verdict) = self.1.verdict(&request, &mut unpriced).await;
+        let asked_unpriced = unpriced;
+        let (endpoint, verdict) = match allowed {
+            Some(allowed) => {
+                if let Some(refusal) = allowed.mismatch(&proposal, &request, unpriced) {
+                    self.release_unused(Some(allowed)).await;
+                    return Attempt::Answered(R::refused(refusal));
+                }
+                let allowed = *allowed;
+                unpriced = allowed.unpriced;
+                estimate = allowed.estimate;
+                let hold = Verdict::Allow {
+                    hold_id: Some(allowed.hold.hold_id),
+                    hold_expires_at_ms: Some(allowed.hold.expires_at_ms),
+                };
+                (Some(allowed.endpoint), Some(hold))
+            }
+            None => self.1.verdict(&request, &mut unpriced).await,
+        };
         if estimate.nanos.is_none() && !unpriced {
             estimate = Estimate {
                 rule: "unpriced_minimum",
@@ -847,15 +980,26 @@ impl Budget {
                     state.continuation_pending.remove(&original);
                 }
                 drop(state);
-                return allocate(Pass {
+                return Attempt::Answered(allocate(Pass {
                     decision_id: proposal.decision_id,
                     phase: Phase::Hold(limit),
-                });
+                }));
             }
             // A run in progress stays on an account that charges credit, for its
             // prompt cache. Once paying is refused, a plan that can take over
             // is better than a stop.
             if proposal.on_credit {
+                if let Some(settings) = replaced_settings() {
+                    // An open card asks about a login that the old settings chose.
+                    self.withdraw_question(&original).await;
+                    return Attempt::SettingsChanged {
+                        settings,
+                        verdict: Reached {
+                            turn,
+                            allowed: None,
+                        },
+                    };
+                }
                 let reply = allocate(Pass {
                     decision_id: crate::account_selection::new_id("acd"),
                     phase: Phase::Propose {
@@ -868,13 +1012,8 @@ impl Budget {
                     },
                 });
                 if !reply.is_error() {
-                    let cards = {
-                        let mut state = self.0.lock().unwrap();
-                        state.standing.remove(&original);
-                        state.pending_cards.remove(&original)
-                    };
-                    self.withdraw_cards(cards.unwrap_or_default()).await;
-                    return reply;
+                    self.withdraw_question(&original).await;
+                    return Attempt::Answered(reply);
                 }
             }
             let answer = refusal(&limit);
@@ -893,7 +1032,7 @@ impl Budget {
             } else {
                 state.standing.remove(&original);
             }
-            return R::refused(answer);
+            return Attempt::Answered(R::refused(answer));
         }
         let hold = match verdict {
             Some(Verdict::Allow {
@@ -902,6 +1041,31 @@ impl Budget {
             }) => Some(BudgetHold::new(id, expires)),
             _ => None,
         };
+        // Releasing an extension of the still-running original hold would close
+        // that hold, not just undo this continuation. The same holds for a
+        // renewal that repeated the run's question.
+        let releasable = hold
+            .as_ref()
+            .is_some_and(|hold| request.hold_id.as_ref() != Some(&hold.hold_id))
+            && run_key.is_none();
+        if let Some(settings) = replaced_settings() {
+            let allowed = endpoint.zip(hold).map(|(endpoint, hold)| {
+                Box::new(Allowed {
+                    endpoint,
+                    hold,
+                    releasable,
+                    proposal,
+                    asked: request,
+                    asked_unpriced,
+                    unpriced,
+                    estimate,
+                })
+            });
+            return Attempt::SettingsChanged {
+                settings,
+                verdict: Reached { turn, allowed },
+            };
+        }
         let owner = endpoint
             .as_ref()
             .map(|endpoint| endpoint.module().to_owned());
@@ -922,17 +1086,13 @@ impl Budget {
             },
         });
         if !answer.placed(continuation) {
-            if let (Some(endpoint), Some(hold)) = (endpoint, &hold) {
-                // Releasing an extension of the still-running original hold
-                // would close that hold, not just undo this continuation. The
-                // same holds for a renewal that repeated the run's question.
-                if request.hold_id.as_ref() != Some(&hold.hold_id) && run_key.is_none() {
-                    self.1.release(endpoint, &hold.hold_id).await;
-                }
+            if let (Some(endpoint), Some(hold)) = (endpoint, hold.filter(|_| releasable)) {
+                self.1.release(endpoint, &hold.hold_id).await;
             }
             // A changed placement cannot reuse this verdict's request id safely:
             // the owner may replay the first placement's verdict after release.
-            return changed.lock().unwrap().take().map_or(answer, R::refused);
+            let changed = changed.lock().unwrap().take();
+            return Attempt::Answered(changed.map_or(answer, R::refused));
         }
         let mut state = self.0.lock().unwrap();
         if continuation {
@@ -973,6 +1133,6 @@ impl Budget {
                 run.paid_moves = run.paid_moves.saturating_add(1);
             }
         }
-        answer
+        Attempt::Answered(answer)
     }
 }

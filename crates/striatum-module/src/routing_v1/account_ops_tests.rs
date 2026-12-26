@@ -235,8 +235,7 @@ async fn session_authority_requires_a_current_head_scope_and_verified_host_capab
     let deps = super::Deps {
         quota_cache: &quota,
         store: harness.store(),
-        routing_config_path: path,
-        operator_config_path: path,
+        settings: crate::request_settings::RequestSettings::read(path),
         broca_credentials: &credentials,
     };
     assert_eq!(

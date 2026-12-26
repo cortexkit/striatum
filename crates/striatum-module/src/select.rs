@@ -517,61 +517,21 @@ pub(super) fn price_selection_inputs_for_sweep(
 
 /// Serve retained legacy panel/account and operator operations. The public
 /// frame dispatcher sends every route.select request to routing_v1 instead.
-#[cfg(test)]
-pub(super) async fn handle_select_request(
-    frame: Frame,
-    route_epoch: u32,
-    writer: &mpsc::Sender<Frame>,
-    quota_cache: &SharedQuotaCache,
-    store: &SharedStore,
-    _min_band: &SharedMinBand,
-    routing_config_path: &Path,
-    operator_config_path: &Path,
-    broca_credentials: &SharedBrocaCredentials,
-) -> Result<(), ModuleError> {
-    let caller = routing_v1::Caller::unverified("unattested");
-    let request = routing_v1::parse_route_body(&frame.body).unwrap_or_default();
-    let decision = account_selection::RequestDecision::of_request(
-        request["method"].as_str().unwrap_or_default(),
-        &request["params"],
-        store,
-    );
-    handle_legacy_request(
-        frame,
-        route_epoch,
-        &request,
-        &caller,
-        writer,
-        quota_cache,
-        store,
-        routing_config_path,
-        operator_config_path,
-        broca_credentials,
-        &decision,
-    )
-    .await
-}
-
-#[allow(clippy::too_many_arguments)]
 pub(super) async fn handle_legacy_request(
     mut frame: Frame,
     route_epoch: u32,
     request: &serde_json::Value,
     caller: &routing_v1::Caller,
     writer: &mpsc::Sender<Frame>,
-    quota_cache: &SharedQuotaCache,
-    store: &SharedStore,
-    routing_config_path: &Path,
-    operator_config_path: &Path,
-    broca_credentials: &SharedBrocaCredentials,
+    deps: &routing_v1::Deps<'_>,
     decision: &account_selection::RequestDecision,
 ) -> Result<(), ModuleError> {
+    let (store, broca_credentials) = (deps.store, deps.broca_credentials);
     let channel = frame.header.channel;
     frame.header.epoch = route_epoch;
     let epoch = route_epoch;
     let corr = frame.header.corr;
     let ver = frame.header.ver;
-    let live_config = config_overrides::live_config(routing_config_path);
 
     // Decode the method first: an unknown method must report `unknown_method` even
     // when params are absent/malformed (the params are method-specific).
@@ -611,96 +571,23 @@ pub(super) async fn handle_legacy_request(
             frame,
             writer,
             store,
-            operator_config_path,
+            deps.settings.config(),
             broca_credentials,
         )
         .await;
     }
 
     if account_selection::handles(&envelope.method) {
-        let principal = &caller.principal;
-        let call = (envelope.method == account_selection::ACCOUNT_FOR_OP).then(|| {
-            let credentials = broca_credentials.lock().ok();
-            account_selection::call_log::AccountCall::legacy(
-                &request["params"],
-                principal,
-                Some(&live_config),
-                credentials.as_deref(),
-                decision,
-            )
-            .with_attributed_agent(caller)
-        });
-        let params = &request["params"];
-        let limits = if envelope.method == account_selection::ACCOUNT_FOR_OP {
-            Some(
-                routing_v1::resolved_limits::CallerBearingLimits::new(
-                    live_config.clone(),
-                    routing_config_path,
-                    caller,
-                )
-                .await,
-            )
-        } else {
-            None
-        };
-        let answer = |pass| {
-            answer_legacy_account(
-                &envelope.method,
-                &frame.body,
-                params,
-                principal,
-                store,
-                broca_credentials,
-                operator_config_path,
-                &live_config,
-                call.clone(),
-                pass,
-                limits.as_ref(),
-                decision,
-            )
-        };
-        let reply = if envelope.method == account_selection::ACCOUNT_FOR_OP
-            && routing_v1::budget::asks_before_answering(params)
-        {
-            use routing_v1::budget::{Budget, Surface};
-            match (
-                Budget::for_connection(broca_credentials),
-                params["admission_id"].as_str(),
-            ) {
-                (Some(budget), Some(id)) => {
-                    let key = (principal.to_owned(), id.to_owned());
-                    budget
-                        .admit(Surface::CallerBearing, key, caller, None, |pass| {
-                            answer(Some(pass))
-                        })
-                        .await
-                }
-                _ => answer(None),
-            }
-        } else {
-            let mut reply = answer(None);
-            let deps = routing_v1::Deps {
-                quota_cache,
-                store,
-                routing_config_path,
-                operator_config_path,
-                broca_credentials,
-            };
-            routing_v1::accounts::cleanup_legacy_budget(
-                &envelope.method,
-                params,
-                caller,
-                &deps,
-                &mut reply,
-            )
-            .await;
-            reply
-        };
-        if let Some(call) = call {
-            call.finish();
-        }
+        let mut reply = answer_account_request(
+            &envelope.method,
+            &frame.body,
+            request,
+            caller,
+            deps,
+            decision,
+        )
+        .await;
         // A seat key stays inside routing; send the vault's own account id.
-        let mut reply = reply;
         if let Ok(credentials) = broca_credentials.lock() {
             match &mut reply {
                 account_selection::OpReply::Result(value)
@@ -711,7 +598,9 @@ pub(super) async fn handle_legacy_request(
                 _ => {}
             }
         }
-        if envelope.method == account_selection::ACCOUNT_FOR_OP && params.get("caller").is_some() {
+        if envelope.method == account_selection::ACCOUNT_FOR_OP
+            && request["params"].get("caller").is_some()
+        {
             if let account_selection::OpReply::Error {
                 code,
                 message,
@@ -742,7 +631,7 @@ pub(super) async fn handle_legacy_request(
             frame,
             writer,
             store,
-            routing_config_path,
+            deps.settings.config(),
             broca_credentials,
         )
         .await;
@@ -756,7 +645,7 @@ pub(super) async fn handle_legacy_request(
             writer,
             store,
             broca_credentials,
-            operator_config_path,
+            deps.settings.config(),
         )
         .await;
     }
@@ -767,7 +656,7 @@ pub(super) async fn handle_legacy_request(
         return handle_clear_credential_fences(frame, writer, store).await;
     }
     if envelope.method == ROUTE_EXPLAIN_OP {
-        return handle_route_explain(frame, writer, store, operator_config_path).await;
+        return handle_route_explain(frame, writer, store, deps.settings.path()).await;
     }
     if envelope.method == diagnostics_findings::OP {
         return diagnostics_findings::handle(
@@ -776,7 +665,7 @@ pub(super) async fn handle_legacy_request(
             caller,
             writer,
             store,
-            operator_config_path,
+            deps.settings.config(),
             broca_credentials,
         )
         .await;
@@ -791,6 +680,105 @@ pub(super) async fn handle_legacy_request(
         &format!("unknown method '{}'", envelope.method),
     )
     .await
+}
+
+/// Answer an account operation in its older shape. An admission starts again
+/// once when the settings are replaced while its spending answer is awaited.
+async fn answer_account_request(
+    method: &str,
+    body: &[u8],
+    request: &serde_json::Value,
+    caller: &routing_v1::Caller,
+    deps: &routing_v1::Deps<'_>,
+    decision: &account_selection::RequestDecision,
+) -> account_selection::OpReply {
+    use routing_v1::{
+        budget::{Attempt, Budget, Question, Surface},
+        resolved_limits::CallerBearingLimits,
+    };
+    let principal = &caller.principal;
+    let params = &request["params"];
+    if method != account_selection::ACCOUNT_FOR_OP {
+        let mut reply = answer_legacy_account(
+            method,
+            body,
+            params,
+            principal,
+            deps.store,
+            deps.broca_credentials,
+            deps.settings.config(),
+            None,
+            None,
+            None,
+            decision,
+        );
+        routing_v1::accounts::cleanup_legacy_budget(method, params, caller, deps, &mut reply).await;
+        return reply;
+    }
+    let budget = routing_v1::budget::asks_before_answering(params)
+        .then(|| Budget::for_connection(deps.broca_credentials))
+        .flatten()
+        .zip(params["admission_id"].as_str());
+    let mut settings = deps.settings.clone();
+    let mut reached = None;
+    loop {
+        let call = {
+            let credentials = deps.broca_credentials.lock().ok();
+            account_selection::call_log::AccountCall::legacy(
+                params,
+                principal,
+                Some(settings.config()),
+                credentials.as_deref(),
+                decision,
+            )
+            .with_attributed_agent(caller)
+        };
+        let limits =
+            CallerBearingLimits::new(Arc::clone(settings.config()), settings.path(), caller).await;
+        let answer = |pass| {
+            answer_legacy_account(
+                method,
+                body,
+                params,
+                principal,
+                deps.store,
+                deps.broca_credentials,
+                settings.config(),
+                Some(call.clone()),
+                pass,
+                Some(&limits),
+                decision,
+            )
+        };
+        let attempt = match &budget {
+            Some((budget, id)) => {
+                let question = Question {
+                    surface: Surface::CallerBearing,
+                    original: (principal.to_owned(), (*id).to_owned()),
+                    caller,
+                    card: None,
+                    settings: &settings,
+                };
+                budget
+                    .admit(question, reached.take(), |pass| answer(Some(pass)))
+                    .await
+            }
+            None => Attempt::Answered(answer(None)),
+        };
+        match attempt {
+            Attempt::Answered(reply) => {
+                call.finish();
+                return reply;
+            }
+            Attempt::SettingsChanged {
+                settings: replaced,
+                verdict,
+            } => {
+                settings = replaced;
+                reached = Some(verdict);
+            }
+        }
+    }
 }
 
 /// The Broca launch target for a selected route: the plain translation for an
@@ -1097,8 +1085,7 @@ pub(crate) fn answer_legacy_account(
     principal: &str,
     store: &SharedStore,
     broca_credentials: &SharedBrocaCredentials,
-    operator_config_path: &std::path::Path,
-    live_config: &config_overrides::LiveConfig,
+    config: &Arc<config_overrides::LiveConfig>,
     call: Option<account_selection::call_log::AccountCall>,
     budget: Option<routing_v1::budget::Pass>,
     limits: Option<&routing_v1::resolved_limits::CallerBearingLimits>,
@@ -1122,13 +1109,13 @@ pub(crate) fn answer_legacy_account(
         params,
         || {
             if method == account_selection::ACCOUNT_FOR_OP
-                && live_config.account_flags().enabled
+                && config.account_flags().enabled
                 && !crate::broca_credentials::wait_for_first_listing(broca_credentials)
             {
                 return crate::broca_credentials::listing_not_ready(params);
             }
             let policy = striatum_core::accounts::AllocatorPolicy {
-                model_pools: live_config.quota_model_pools_ref().to_vec(),
+                model_pools: config.quota_model_pools_ref().to_vec(),
                 ..Default::default()
             };
             // The contract has no `store_error` or `internal_error` for
@@ -1137,7 +1124,7 @@ pub(crate) fn answer_legacy_account(
             let classes = match account_selection::ClassContext::load(
                 store,
                 broca_credentials,
-                config_overrides::live_config(operator_config_path),
+                Arc::clone(config),
                 ACCOUNT_QUOTA.get(),
                 account_selection::now_ms(),
             ) {
@@ -1159,7 +1146,7 @@ pub(crate) fn answer_legacy_account(
             let ctx = account_selection::Ctx {
                 store: store.as_ref(),
                 accounts: ACCOUNT_QUOTA.get(),
-                flags: live_config.account_flags(),
+                flags: config.account_flags(),
                 policy: &policy,
                 now_ms: account_selection::now_ms(),
                 classes: Some(classes),

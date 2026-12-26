@@ -523,7 +523,7 @@ pub(super) async fn serve(
     frame: Frame,
     writer: &mpsc::Sender<Frame>,
     store: &SharedStore,
-    operator_config_path: &Path,
+    config: &config_overrides::LiveConfig,
     credentials: &SharedBrocaCredentials,
 ) -> Result<(), ModuleError> {
     let (ver, channel, epoch, corr) = (
@@ -550,7 +550,7 @@ pub(super) async fn serve(
         let guard = credentials.lock().map_err(|_| not_ready())?;
         choices_for_harness(
             store,
-            &config_overrides::live_config(operator_config_path),
+            config,
             &guard,
             &params.params.runner_module,
             params.params.harness.as_deref(),

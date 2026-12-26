@@ -808,8 +808,7 @@ async fn sharing_account_answers_changes_no_simulation() {
     let deps = super::Deps {
         quota_cache: harness.quota_cache_for_test(),
         store: harness.store(),
-        routing_config_path: &path,
-        operator_config_path: &path,
+        settings: crate::request_settings::RequestSettings::read(&path),
         broca_credentials: &credentials,
     };
     let caller = page.route.caller_for_test();

@@ -53,7 +53,7 @@ pub(super) fn read(deps: &Deps<'_>) -> Option<Jobs> {
 
 /// Counts on the calling thread, which the read can hold up for seconds.
 pub(super) fn read_at(deps: &Deps<'_>, now: u64) -> Option<Jobs> {
-    let kept = crate::retention::retention_windows(deps.operator_config_path);
+    let kept = crate::retention::retention_windows(deps.settings.path());
     let days = u32::try_from(kept.model_route_decisions_days)
         .unwrap_or(u32::MAX)
         .min(RECORDED_DEMAND_DAYS);

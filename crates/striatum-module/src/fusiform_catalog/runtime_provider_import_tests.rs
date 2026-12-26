@@ -210,8 +210,7 @@ impl ImportRig {
             &crate::routing_v1::Deps {
                 quota_cache: &Default::default(),
                 store: &self.store,
-                routing_config_path: &self.config_path,
-                operator_config_path: &self.config_path,
+                settings: crate::request_settings::RequestSettings::read(&self.config_path),
                 broca_credentials: &self.wire.credentials,
             },
         )

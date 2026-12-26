@@ -47,7 +47,7 @@ pub(super) fn read(body: &[u8], caller: &Caller, deps: &Deps<'_>) -> Result<Valu
         return Err(Refusal::invalid_request("method", "Expected a pool check."));
     }
     let input = parse_pool_block_request(envelope.params.get().as_bytes())?;
-    let config = crate::config_overrides::live_config(deps.routing_config_path);
+    let config = super::operator_config(deps);
     let flags = config.account_flags();
     let policy = config.allocator_policy(&input.provider.trim().to_ascii_lowercase());
     // Admission may repair stale evidence. Keep those repairs on the same

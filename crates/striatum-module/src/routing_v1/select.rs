@@ -721,8 +721,7 @@ fn record_pinned_refusal(
             "correlation_id": request.correlation_id,
         }).to_string()),
         model_chosen_by: Some(named_by),
-        anchor_version: crate::config_overrides::live_config(deps.routing_config_path)
-            .scoring_anchor_version(),
+        anchor_version: operator_config(deps).scoring_anchor_version(),
         ..Default::default()
     };
     if let Err(error) =
@@ -762,15 +761,7 @@ impl RequestInputs {
         if let Some(view) = evaluation {
             return Ok(view.inputs.clone());
         }
-        let live_config = evaluation.map_or_else(
-            || config_overrides::live_config(deps.routing_config_path),
-            |view| view.live_config.clone(),
-        );
-        let operator_config = evaluation.map_or_else(
-            || operator_config(deps),
-            |view| view.operator_config.clone(),
-        );
-        Self::read_with_config(deps, live_config, operator_config)
+        Self::read_with_config(deps, operator_config(deps), operator_config(deps))
     }
 
     pub(super) fn read_with_config(
@@ -1591,7 +1582,7 @@ async fn select_at_tier_attempt(
     let sources = SelectionPolicySources {
         live_config,
         operator_config,
-        operator_config_path: deps.operator_config_path,
+        operator_config_path: deps.settings.path(),
         catalog_targets,
     };
     let shares_attempt =

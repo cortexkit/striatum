@@ -56,7 +56,6 @@ async fn undecodable_control_request_is_refused_without_stopping_serving() {
                 &routes,
                 &min_band,
                 &rig.dir.join("routing.jsonc"),
-                &rig.dir.join("operator.jsonc"),
                 &broca_credentials,
                 &catalog_health,
             )
@@ -183,7 +182,6 @@ async fn sessions_with_the_same_channel_number_do_not_share_a_binding() {
             session,
             &min_band,
             &rig.dir,
-            &rig.dir,
             &credentials,
             &health,
         )
@@ -257,7 +255,6 @@ async fn a_queued_frame_keeps_its_attested_flow_after_goodbye() {
             &routes,
             &min_band,
             &rig.dir.join("routing.jsonc"),
-            &rig.dir.join("operator.jsonc"),
             &credentials,
             &health,
         )
@@ -368,7 +365,6 @@ mod select_wire_error_reporting {
             &routes,
             &Arc::new(Mutex::new(None)),
             &rig.dir.join("routing.jsonc"),
-            &rig.dir.join("operator.jsonc"),
             &empty_broca_credentials(),
             &Arc::new(Mutex::new(CatalogReachHealth::new(600_000))),
         )
@@ -654,7 +650,6 @@ mod route_handler_isolation {
             &routes,
             &Arc::new(Mutex::new(None)),
             &rig.dir.join("routing.jsonc"),
-            &rig.dir.join("operator.jsonc"),
             &empty_broca_credentials(),
             &Arc::new(Mutex::new(CatalogReachHealth::new(600_000))),
         )

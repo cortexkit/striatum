@@ -101,7 +101,7 @@ async fn page(mut params: Value, caller: Caller, deps: OwnedDeps) -> Result<Valu
     let base_required = change.is_some();
     let _turn = turn().await;
     let (draft, deps) = on_blocking_thread(move || {
-        let draft = open_draft(&params, &deps.routing_config_path, base_required)?;
+        let draft = open_draft(&params, deps.settings.path(), base_required)?;
         Ok((draft, deps))
     })
     .await?;

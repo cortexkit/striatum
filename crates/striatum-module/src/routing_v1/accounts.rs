@@ -23,13 +23,14 @@ use serde_json::{json, Value};
 use striatum_store::{V1Decision, V1Recorded};
 
 use super::{
-    account_ctx, now_ms, provider_refusal,
+    account_ctx,
+    budget::{Attempt, Question, Reached},
+    now_ms, provider_refusal,
     resolved_limits::{project_model_limits, recorded_limits, AccountLimits},
     Caller, Deps,
 };
 use crate::account_refusal_log::{because, checking};
 use crate::account_selection::{self, saved_reset, OpReply, RequestDecision};
-use crate::config_overrides;
 
 /// A store or serialization failure inside `route.account_for`. The contract
 /// has no `store_error` or `internal_error` for this op; a router that cannot
@@ -343,11 +344,7 @@ pub(super) fn account_for(
     let selection = authority
         .as_ref()
         .and_then(|authority| limits_selection(params, caller, authority, &decision));
-    let limits = AccountLimits::new(
-        config_overrides::live_config(deps.routing_config_path),
-        None,
-        caller,
-    );
+    let limits = AccountLimits::new(super::operator_config(deps), None, caller);
     account_for_pass(params, caller, deps, None, &limits, selection, &decision)
 }
 
@@ -357,6 +354,29 @@ pub(super) async fn account_for_with_budget(
     deps: &Deps<'_>,
     decision: &RequestDecision,
 ) -> Result<Value, Refusal> {
+    let mut current = deps.under(deps.settings.clone());
+    let mut reached = None;
+    loop {
+        let attempt = account_for_under(params, caller, &current, decision, reached.take()).await;
+        match attempt {
+            Attempt::Answered(answer) => return answer,
+            Attempt::SettingsChanged { settings, verdict } => {
+                current = deps.under(settings);
+                reached = Some(verdict);
+            }
+        }
+    }
+}
+
+/// One attempt under the settings of `deps`. `reached` is the spending answer
+/// of an attempt under settings that were replaced meanwhile.
+async fn account_for_under(
+    params: &Value,
+    caller: &Caller,
+    deps: &Deps<'_>,
+    decision: &RequestDecision,
+    reached: Option<Reached>,
+) -> Attempt<Result<Value, Refusal>> {
     let budget = super::budget::Budget::for_connection(deps.broca_credentials);
     let continuation = params["mode"] == "continue";
     let authority = account_caller(caller, deps).ok();
@@ -370,14 +390,10 @@ pub(super) async fn account_for_with_budget(
         .as_ref()
         .and(caller.stamped_project())
         .or_else(|| selection.and_then(|selection| selection.project_id.as_deref()));
-    let scoped = project_model_limits(deps.routing_config_path, project).await;
-    let limits = AccountLimits::new(
-        config_overrides::live_config(deps.routing_config_path),
-        scoped,
-        caller,
-    );
+    let scoped = project_model_limits(deps.settings.path(), project).await;
+    let limits = AccountLimits::new(super::operator_config(deps), scoped, caller);
     if let (Some(budget), Some(authority), Some(id)) =
-        (budget, authority, params["admission_id"].as_str())
+        (&budget, authority, params["admission_id"].as_str())
     {
         let selection_id = params["selection_id"].as_str().filter(|_| continuation);
         if (continuation && selection_id.is_some())
@@ -391,10 +407,14 @@ pub(super) async fn account_for_with_budget(
             };
             return budget
                 .admit(
-                    surface,
-                    original,
-                    caller,
-                    purchased_credit_card(deps, selection),
+                    Question {
+                        surface,
+                        original,
+                        caller,
+                        card: purchased_credit_card(deps, selection),
+                        settings: &deps.settings,
+                    },
+                    reached,
                     |pass| {
                         account_for_pass(
                             params,
@@ -410,7 +430,14 @@ pub(super) async fn account_for_with_budget(
                 .await;
         }
     }
-    account_for_pass(params, caller, deps, None, &limits, selection, decision)
+    if let (Some(budget), Some(reached)) = (&budget, reached) {
+        // The new settings refuse this caller before any spending question, so
+        // nothing uses the answer that it already has.
+        budget.abandon(reached).await;
+    }
+    Attempt::Answered(account_for_pass(
+        params, caller, deps, None, &limits, selection, decision,
+    ))
 }
 
 /// Leave out the keys whose bought credit the settings keep from this request.
@@ -728,9 +755,9 @@ fn account_for_inner(
         parsed.budget = budget.clone().filter(|_| !media_caller);
         parsed.opened = opened;
         parsed.decision = named.clone();
-        let flags = config_overrides::live_config(deps.routing_config_path).account_flags();
-        let policy = config_overrides::live_config(deps.routing_config_path)
-            .allocator_policy(&request.provider);
+        let config = super::operator_config(deps);
+        let flags = config.account_flags();
+        let policy = config.allocator_policy(&request.provider);
         // A store failure while building the shared context is reported by
         // `account_for` as transient unavailability, which callers retry,
         // rather than as a `store_error` refusal.
@@ -1079,8 +1106,9 @@ fn continue_account(
         request.selection_id = authority.admission_key(&request.selection_id);
         request.conversation_key = scope.reference.clone();
     }
-    let flags = config_overrides::live_config(deps.routing_config_path).account_flags();
-    let policy = config_overrides::live_config(deps.routing_config_path).allocator_policy("");
+    let config = super::operator_config(deps);
+    let flags = config.account_flags();
+    let policy = config.allocator_policy("");
     checking("account_context");
     let mut ctx = account_ctx(deps, flags, &policy).map_err(|r| account_unavailable(r.message))?;
     withhold_credit(
@@ -1728,7 +1756,8 @@ fn account_observe_inner(
                 )
             })?;
     }
-    let flags = config_overrides::live_config(deps.routing_config_path).account_flags();
+    let config = super::operator_config(deps);
+    let flags = config.account_flags();
     if request.kind == cortexkit_role_routing::observe::ObserveKind::ModelRetired {
         request.event_id = authority.admission_key(&request.event_id);
         request.admission_id = request.admission_id.map(|id| authority.admission_key(&id));
@@ -1754,7 +1783,7 @@ fn account_observe_inner(
             legacy["admission_id"] = json!(authority.admission_key(id));
         }
     }
-    let policy = config_overrides::live_config(deps.routing_config_path).allocator_policy("");
+    let policy = config.allocator_policy("");
     checking("account_context");
     let ctx = account_ctx(deps, flags, &policy)?;
     let reply = account_selection::observations::observe_authorized(

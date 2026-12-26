@@ -1186,7 +1186,7 @@ pub(crate) async fn handle(
     caller: &routing_v1::Caller,
     writer: &mpsc::Sender<Frame>,
     store: &SharedStore,
-    config_path: &std::path::Path,
+    config: &crate::config_overrides::LiveConfig,
     credentials: &crate::broca_credentials::SharedBrocaCredentials,
 ) -> Result<(), ModuleError> {
     let (ver, channel, epoch, corr) = (
@@ -1195,7 +1195,7 @@ pub(crate) async fn handle(
         frame.header.epoch,
         frame.header.corr,
     );
-    let reply = answer(request, caller, store, config_path, credentials);
+    let reply = answer(request, caller, store, config, credentials);
     let (ty, body) = match reply {
         Ok(result) => (
             FrameType::Response,
@@ -1228,7 +1228,7 @@ fn answer(
     request: &Value,
     caller: &routing_v1::Caller,
     store: &SharedStore,
-    config_path: &std::path::Path,
+    config: &crate::config_overrides::LiveConfig,
     credentials: &crate::broca_credentials::SharedBrocaCredentials,
 ) -> Result<Value, ErrorBody> {
     admit(caller).map_err(|message| ErrorBody::new("not_permitted", message))?;
@@ -1238,14 +1238,13 @@ fn answer(
         window_ms(&request).map_err(|message| ErrorBody::new("invalid_request", message))?;
     let now_ms = crate::now_ms() as i64;
     let mut evidence = Evidence::gather(store, now_ms, window_ms).map_err(store_error)?;
-    let config = crate::config_overrides::live_config(config_path);
     let presence = config
         .model_config_presence(store, Some(credentials))
         .map_err(store_error)?;
     evidence.dormant_model_keys = presence.dormant_keys;
     evidence.manual_upsert_model_keys = presence.manual_upsert_keys.into_iter().collect();
     evidence.unscored_reachable_models =
-        crate::unscored_reachable::findings(store, &config, credentials, &evidence.fences, now_ms)
+        crate::unscored_reachable::findings(store, config, credentials, &evidence.fences, now_ms)
             .map_err(store_error)?;
     Ok(report(&evidence, now_ms, window_ms))
 }

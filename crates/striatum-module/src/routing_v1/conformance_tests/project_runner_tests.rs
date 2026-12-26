@@ -882,3 +882,36 @@ async fn empty_project_child_preserves_user_runner_pin_and_exclusions() {
     let refused = route.call("route.select", &params).await;
     assert_eq!(refused.1["detail"]["reason"], "excluded", "{refused:?}");
 }
+
+/// A project's settings can take seconds to arrive. New settings that are saved
+/// meanwhile must not take over in the middle of the request.
+#[tokio::test]
+async fn a_request_keeps_its_settings_while_its_project_answers() {
+    let harness = fixture_with_runners(&HARNESSES);
+    harness.edit_config(|config| config["consumers"][MASON]["pin"] = json!({"model":MODEL}));
+    let daemon = harness.project_daemon().await;
+    daemon.no_overrides(ID);
+    // Replies come only after a delay from here on.
+    daemon.limit_project_gets(8);
+    let caller = harness.bind(reserved(fixture::CONSUMER), Some(ID)).await;
+    let mut params = request(MASON);
+    params.as_object_mut().unwrap().remove("pin");
+    let (reply, ()) = tokio::join!(caller.call("route.select", &params), async {
+        while daemon.gets(ID) == 0 {
+            tokio::task::yield_now().await;
+        }
+        harness.replace_settings(|config| {
+            config["consumers"][MASON]["pin"] = json!({"model":"anthropic/model-b"});
+        });
+    });
+    assert_eq!(
+        result(reply)["route"],
+        json!({"provider":"anthropic", "model":"model-a"}),
+        "the request began under the pin to model-a"
+    );
+    assert_eq!(
+        result(caller.call("route.select", &params).await)["route"],
+        json!({"provider":"anthropic", "model":"model-b"}),
+        "the next one runs under the new settings"
+    );
+}

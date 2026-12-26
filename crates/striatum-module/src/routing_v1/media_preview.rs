@@ -54,7 +54,6 @@ pub(super) fn what_if(params: &Value, caller: &Caller, deps: &Deps<'_>) -> Resul
             "consumer is not registered",
         ));
     }
-    let live = crate::config_overrides::live_config(deps.routing_config_path);
     let credentials = Arc::new(Mutex::new(
         deps.broca_credentials
             .lock()
@@ -87,7 +86,7 @@ pub(super) fn what_if(params: &Value, caller: &Caller, deps: &Deps<'_>) -> Resul
     );
     let concurrency = super::concurrency::Snapshot::from_snapshot(
         deps,
-        &live,
+        &config,
         accounts.initial.clone(),
         &inputs.catalog_snapshot.facts,
         engines::now(deps) as i64,
@@ -130,8 +129,7 @@ pub(super) fn what_if(params: &Value, caller: &Caller, deps: &Deps<'_>) -> Resul
         quota_cache: &quota,
         store: deps.store,
         broca_credentials: &credentials,
-        routing_config_path: deps.routing_config_path,
-        operator_config_path: deps.operator_config_path,
+        settings: deps.settings.clone(),
     };
     let snapshot_ms = started.elapsed().as_secs_f64() * 1000.0;
     let mut results = Vec::new();

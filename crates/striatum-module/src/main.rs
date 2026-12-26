@@ -67,6 +67,7 @@ mod quota_consumer;
 mod quota_events;
 mod registration_session;
 mod repeated_failures;
+mod request_settings;
 mod retention;
 mod route_access;
 mod route_binding;
@@ -133,7 +134,7 @@ use select::{
     SelectionPolicySources,
 };
 #[cfg(test)]
-use select::{handle_select_request, quota_signal_json, select_availability, QuotaSignalView};
+use select::{handle_legacy_request, quota_signal_json, select_availability, QuotaSignalView};
 
 use broca_credentials::{BrocaCredentials, SharedBrocaCredentials};
 use cortexkit_store_types::StorageDescriptor;
@@ -495,7 +496,6 @@ where
         mut loops,
         broca_credentials,
         override_path,
-        operator_config_path,
     } = started?;
     logging::startup_phase("background startup finished");
     let startup_wait::Ready {
@@ -559,7 +559,6 @@ where
             &routes,
             &min_band,
             &override_path,
-            &operator_config_path,
             &broca_credentials,
             &catalog_health,
         )

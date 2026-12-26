@@ -1383,7 +1383,6 @@ async fn clean_eof_and_goodbye_flush_the_last_published_cache() {
                 &Default::default(),
                 &Arc::new(Mutex::new(None)),
                 std::path::Path::new("unused-routing"),
-                std::path::Path::new("unused-operator"),
                 &Arc::new(Mutex::new(crate::BrocaCredentials::default())),
                 &Arc::new(Mutex::new(crate::CatalogReachHealth::new(60_000)))
             )
@@ -2127,8 +2126,7 @@ async fn fact_stream_advertised(live: &LiveQuota) -> bool {
     let deps = crate::routing_v1::Deps {
         quota_cache: &live.cache,
         store: &live.store,
-        routing_config_path: &handler.config_path,
-        operator_config_path: &handler.config_path,
+        settings: crate::request_settings::RequestSettings::read(&handler.config_path),
         broca_credentials: &handler.credentials,
     };
     crate::routing_v1::answer(

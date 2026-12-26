@@ -242,7 +242,7 @@ pub(super) async fn simulate(
     }
     let (request, draft, deps) = on_blocking_thread(move || {
         let request = Request::parse(&params)?;
-        let draft = open_draft(&params, &deps.routing_config_path, true)?;
+        let draft = open_draft(&params, deps.settings.path(), true)?;
         request.check_task(draft.config())?;
         Ok((request, draft, deps))
     })

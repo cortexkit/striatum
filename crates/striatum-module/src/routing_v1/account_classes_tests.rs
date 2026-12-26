@@ -49,8 +49,7 @@ fn assert_configured_runner_caller_without_writer(harness: &Harness, frame: &sub
             &super::Deps {
                 quota_cache: &quota_cache,
                 store: harness.store(),
-                routing_config_path: &path,
-                operator_config_path: &path,
+                settings: crate::request_settings::RequestSettings::read(&path),
                 broca_credentials: &credentials,
             }
         )
