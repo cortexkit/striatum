@@ -111,12 +111,10 @@ async fn verdict_estimate(at_ms: u64, linked: bool) -> u64 {
         answer["price"] = json!({"basis":"metered",
             "rates_per_mtok":{"input":INPUT_RATE,"output":0},
             "estimated_task_usd":LINKED_PRICE_USD});
-        crate::account_writer::v1_record_selection(
-            harness.store(),
-            &decision,
-            Some(&answer.to_string()),
-        )
-        .unwrap();
+        harness
+            .store()
+            .v1_record_older_selection_for_test(&decision, Some(&answer.to_string()))
+            .unwrap();
         params["decision_id"] = json!(decision.decision_id);
     }
     let (ty, admitted) = runner.call("route.account_for", &params).await;

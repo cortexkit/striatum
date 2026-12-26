@@ -64,8 +64,8 @@ impl Inputs {
         principal: &str,
         classes: Option<&ClassContext>,
         class: AllowedAccountClass,
-        selection: Option<&V1Decision>,
     ) -> Self {
+        let selection = params.decision.binding();
         let subscription = classes.and_then(|classes| {
             classes
                 .fact_for(&normalize(&params.provider), &params.model)
@@ -142,10 +142,15 @@ impl Inputs {
     }
 }
 
+/// What the run was admitted with. `bound` says that the run has a selection,
+/// which keeps what a move must respect. Without one only the admission's
+/// account decision has it, and that is history: once it was pruned, the run is
+/// unknown and its runner selects again.
 pub(super) fn original(
     request: &ContinueRequest,
     principal: &str,
     runner: &str,
+    bound: bool,
     ctx: &Ctx<'_>,
 ) -> Result<(Option<Value>, Option<Inputs>), Refusal> {
     let admitted = crate::account_state::open_preflight_admission(
@@ -161,6 +166,9 @@ pub(super) fn original(
         .transpose()
         .map_err(unavailable)?
         .flatten();
+    if decision.is_none() && !bound {
+        return Ok((None, None));
+    }
     let context = decision
         .and_then(|decision| decision.context_json)
         .map(|context| serde_json::from_str::<Value>(&context))

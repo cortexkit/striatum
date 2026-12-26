@@ -1,4 +1,3 @@
-use cortexkit_role_routing::select::SelectAnswer;
 use striatum_core::billing::BillingRate;
 use striatum_core::package_ceiling::{
     BROCA_UNKNOWN_OUTPUT_FALLBACK_TOKENS, PACKAGE_OUTPUT_RESERVE_TOKENS,
@@ -62,7 +61,6 @@ impl Budget {
     pub(super) fn estimate<'a>(
         &self,
         proposal: &'a Proposal,
-        store: &striatum_store::SqliteRouteStateStore,
         now_ms: u64,
     ) -> Result<Estimate, &'a str> {
         let multiplier = proposal
@@ -74,15 +72,7 @@ impl Budget {
             .as_deref()
             .filter(|tier| *tier != "standard");
         if tier.is_none() {
-            if let Some(price) = proposal
-                .select_id
-                .as_ref()
-                .and_then(|id| store.v1_selection_json(id).ok().flatten())
-                .and_then(|bytes| serde_json::from_str::<SelectAnswer>(&bytes).ok())
-                .and_then(|answer| answer.price)
-                .and_then(|price| price.estimated_task_usd)
-                .and_then(|cost| cost.as_f64())
-            {
+            if let Some(price) = proposal.select_task_usd {
                 return Ok(Estimate {
                     rule: "linked_select_price",
                     nanos: Some(nanos(price * multiplier)),

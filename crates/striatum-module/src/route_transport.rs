@@ -349,7 +349,15 @@ pub(super) async fn handle_frame(
                             .await
                             .map(|()| None);
                         }
-                        routing_v1::runners::refresh_admission_tiers(parsed, &caller, &deps).await;
+                        let decision = account_selection::RequestDecision::of_request(
+                            op,
+                            &parsed["params"],
+                            &store,
+                        );
+                        routing_v1::runners::refresh_admission_tiers(
+                            parsed, &caller, &deps, &decision,
+                        )
+                        .await;
                         if let Some(settings) = routing_v1::SettingsRequest::new(
                             &frame,
                             route_epoch,
@@ -367,6 +375,7 @@ pub(super) async fn handle_frame(
                                 caller,
                                 &reply,
                                 &deps,
+                                &decision,
                             )
                             .await
                             .map(|()| None);
@@ -382,6 +391,7 @@ pub(super) async fn handle_frame(
                             &routing_config_path,
                             &operator_config_path,
                             &broca_credentials,
+                            &decision,
                         )
                         .await
                         .map(|()| None)

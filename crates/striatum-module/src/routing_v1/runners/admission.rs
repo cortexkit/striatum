@@ -7,6 +7,7 @@ use cortexkit_claustrum_client::{CredentialResolver, ScopedCredentialListing};
 use serde_json::Value;
 use subc_client_rs::{CallOptions, ConsumerOptions, SubcConsumer};
 
+use crate::account_selection::RequestDecision;
 use crate::broca_credentials::BrocaCredentials;
 
 use super::super::{accounts, Caller, Deps};
@@ -77,18 +78,20 @@ pub(super) async fn fetch_describe_result(
 
 /// Poll unknown tier views before admission. A cold cache cannot establish
 /// either that a bound tier is unavailable or that a fresh request must step down.
-pub(crate) async fn refresh_admission_tiers(request: &Value, caller: &Caller, deps: &Deps<'_>) {
+pub(crate) async fn refresh_admission_tiers(
+    request: &Value,
+    caller: &Caller,
+    deps: &Deps<'_>,
+    decision: &RequestDecision,
+) {
     if request["method"] != "route.account_for" || request["params"]["mode"] == "continue" {
         return;
     }
     let params = &request["params"];
-    let bound = params["decision_id"]
-        .as_str()
-        .or_else(|| params["model_decision_id"].as_str())
-        .and_then(|id| deps.store.decision_service_tier(id).ok().flatten());
-    let tier = bound
-        .as_ref()
-        .map(|(tier, _)| tier.as_str())
+    let tier = decision
+        .if_read()
+        .and_then(|decision| decision.facts().service_tier.as_ref())
+        .map(|bound| bound.tier.as_str())
         .or_else(|| params["service_tier"].as_str());
     if !tier.is_some_and(|tier| tier != "standard") {
         return;

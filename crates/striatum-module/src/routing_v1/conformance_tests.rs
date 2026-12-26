@@ -681,6 +681,30 @@ impl Route {
         )
     }
 
+    /// The same through the budget check, with the decision that the request
+    /// names as an earlier step read it.
+    pub(super) async fn account_for_with_decision(
+        &self,
+        params: &Value,
+        decision: &crate::account_selection::RequestDecision,
+    ) -> Result<Value, cortexkit_role_routing::errors::Refusal> {
+        let config_path = self.harness.config_path.lock().unwrap().clone();
+        let credentials = Arc::clone(&self.harness.broca_credentials.lock().unwrap());
+        super::accounts::account_for_with_budget(
+            params,
+            &super::Caller::for_route(self.channel, self.epoch),
+            &super::Deps {
+                quota_cache: &self.harness.quota_cache,
+                store: &self.harness.store,
+                routing_config_path: &config_path,
+                operator_config_path: &config_path,
+                broca_credentials: &credentials,
+            },
+            decision,
+        )
+        .await
+    }
+
     pub(super) fn request_frame(&self, method: &str, params: &Value) -> Frame {
         self.request_frame_raw_params(method, &serde_json::to_vec(params).unwrap())
     }

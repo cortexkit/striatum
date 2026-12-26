@@ -89,7 +89,9 @@ fn engine_speed_window_is_bounded_and_replay_stays_deduplicated_after_eviction()
     let store = SqliteRouteStateStore::open(&descriptor).unwrap();
     for i in 0..25 {
         let id = format!("engine-decision-{i}");
-        store.v1_record_selection(&decision(&id), None).unwrap();
+        store
+            .v1_record_older_selection_for_test(&decision(&id), None)
+            .unwrap();
         store.record_engine_speed(&id, &sample(i)).unwrap();
         store.record_engine_speed(&id, &sample(999)).unwrap();
     }
@@ -106,7 +108,9 @@ fn engine_speed_window_is_bounded_and_replay_stays_deduplicated_after_eviction()
     let mut large = sample(u64::MAX);
     large.duration_ms = Some(u64::MAX);
     large.first_output_ms = Some(u64::MAX);
-    store.v1_record_selection(&decision("large"), None).unwrap();
+    store
+        .v1_record_older_selection_for_test(&decision("large"), None)
+        .unwrap();
     store.record_engine_speed("large", &large).unwrap();
     drop(store);
     let store = SqliteRouteStateStore::open(&descriptor).unwrap();
@@ -162,7 +166,8 @@ fn engine_measurement_migration_upgrades_existing_decisions_without_samples() {
     let scratch = cortexkit_test_support::ScratchDir::new("engine-measurement-migration");
     let descriptor = descriptor(&scratch);
     let old = SqliteRouteStateStore::open_at_version_for_test(&descriptor, 95).unwrap();
-    old.v1_record_selection(&decision("old"), None).unwrap();
+    old.v1_record_older_selection_for_test(&decision("old"), None)
+        .unwrap();
     drop(old);
     let store = SqliteRouteStateStore::open(&descriptor).unwrap();
     let (evals, samples) = store

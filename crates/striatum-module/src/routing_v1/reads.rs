@@ -139,7 +139,12 @@ pub(super) fn budget_quote(
 pub(super) fn explain(params: &Value, caller: &Caller, deps: &Deps<'_>) -> Result<Value, Refusal> {
     refuse_unknown_members(params, &["decision_id"])?;
     let request = explain::parse_explain_request(params)?;
-    if super::engines::is_decision(deps, &request.decision_id).map_err(store_refusal)? {
+    if deps
+        .store
+        .bound_decision(&request.decision_id)
+        .map_err(store_refusal)?
+        .is_some_and(|decision| decision.facts.is_engine())
+    {
         return Err(Refusal::unknown_decision());
     }
     let selection = retained(&request.decision_id, caller, deps)?;

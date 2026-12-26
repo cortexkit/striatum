@@ -32,9 +32,12 @@ use striatum_core::model_router::{
     SelectedModelRoute,
 };
 use striatum_core::provider_model_spec::{ExclusionSpecs, RequestEntry};
+use striatum_core::route_state_store::ChosenBy;
 use striatum_core::slot_saturation::{ConcurrencySlotState, ConcurrencySlots};
 use striatum_core::{fact_route_key, fact_route_keys, ModelFact, ModelRequirements, RoutingConfig};
-use striatum_store::V1Decision;
+use striatum_store::{
+    BoundServiceTier, DecisionFacts, DecisionKind, SelectionWrite, TaskAttribution, V1Decision,
+};
 
 use super::effort_preview;
 use super::{now_ms, operator_config, provider_refusal, store_refusal, Caller, Deps};
@@ -139,6 +142,18 @@ impl Basis {
             Basis::Affinity => "affinity with the previous decision",
             Basis::Preferred => "the request's preference among adequate routes",
             Basis::Automatic => "the lowest-cost route that meets the requirements",
+        }
+    }
+
+    /// Who named the model. A panel fixes a seat's model with an internal pin.
+    fn chosen_by(self, panel_seat: bool) -> ChosenBy {
+        match self {
+            Basis::RequestPin | Basis::ConsumerPin | Basis::ProjectPin if panel_seat => {
+                ChosenBy::Panel
+            }
+            Basis::RequestPin => ChosenBy::Request,
+            Basis::ConsumerPin | Basis::ProjectPin => ChosenBy::Settings,
+            Basis::Affinity | Basis::Preferred | Basis::Automatic => ChosenBy::Routing,
         }
     }
 }
@@ -468,7 +483,14 @@ async fn select_with_profile_lookup_kind(
         {
             // Record the final refusal, not unsuccessful probes of higher tiers.
             // Hard pins bypass scoring, which normally writes the refusal decision.
-            record_pinned_refusal(&effective_request, refusal, caller, deps);
+            let named_by = if panel_seat {
+                ChosenBy::Panel
+            } else if request.pin.is_some() || request.pin_slot.is_some() {
+                ChosenBy::Request
+            } else {
+                ChosenBy::Settings
+            };
+            record_pinned_refusal(&effective_request, refusal, named_by, caller, deps);
         }
     }
     result
@@ -520,12 +542,13 @@ async fn select_with_tier_fallback(
         .map_err(store_refusal)?
         .flatten()
     {
-        if let Some((tier, _)) = deps
+        if let Some(bound) = deps
             .store
-            .decision_service_tier(&previous.decision_id)
+            .bound_decision(&previous.decision_id)
             .map_err(store_refusal)?
+            .and_then(|decision| decision.facts.service_tier)
         {
-            if let Some(tier) = ServiceTier::parse(&tier)
+            if let Some(tier) = ServiceTier::parse(&bound.tier)
                 .filter(|tier| fallback(requested).any(|level| level == *tier))
             {
                 let credential = deps
@@ -672,6 +695,7 @@ fn classification_requirements(asked: &impl serde::Serialize, request: &SelectRe
 fn record_pinned_refusal(
     request: &SelectRequest,
     refusal: &Refusal,
+    named_by: ChosenBy,
     caller: &Caller,
     deps: &Deps<'_>,
 ) {
@@ -696,6 +720,7 @@ fn record_pinned_refusal(
             "pin": request.pin,
             "correlation_id": request.correlation_id,
         }).to_string()),
+        model_chosen_by: Some(named_by),
         anchor_version: crate::config_overrides::live_config(deps.routing_config_path)
             .scoring_anchor_version(),
         ..Default::default()
@@ -2131,6 +2156,8 @@ async fn select_at_tier_attempt(
         Some(&crate::policy_sources_line(&operator_policy)),
     );
     decision.consumer = Some(consumer.clone());
+    let chosen_by = basis.chosen_by(panel_seat);
+    decision.model_chosen_by = Some(chosen_by);
     // Selection chooses the route; account_for enforces its hold. Preserve the
     // effective wait cap so later policy edits cannot widen this decision.
     let max_hold_s = operator_config
@@ -2346,7 +2373,35 @@ async fn select_at_tier_attempt(
     if let Some(tier) = service_tier {
         answer = answer.with_service_tier_chosen(tier);
     }
-    if let Some(price) = required_price.or_else(|| quote(service_tier)) {
+    let price = required_price.or_else(|| quote(service_tier));
+    let facts = DecisionFacts {
+        kind: DecisionKind::Model,
+        chosen_by,
+        service_tier: service_tier.map(|tier| BoundServiceTier {
+            tier: tier.as_str().to_owned(),
+            logins: priced
+                .classes
+                .as_ref()
+                .map(|classes| {
+                    classes.service_tier_accounts(
+                        &selected.model.provider_id,
+                        &selected.model.model_id,
+                    )
+                })
+                .unwrap_or_default(),
+        }),
+        login_not_required: keyless,
+        hold_wait_max_s: Some(hold_cap),
+        estimated_task_usd: price
+            .as_ref()
+            .and_then(|price| price.estimated_task_usd.as_ref())
+            .and_then(|cost| cost.as_f64()),
+        task: request.task_ref.clone().map(|task_id| TaskAttribution {
+            task_id,
+            workload: consumer.clone(),
+        }),
+    };
+    if let Some(price) = price {
         answer = answer.with_price(price);
     }
     let mut detail = (request.detail == Some(true)).then(|| {
@@ -2377,47 +2432,36 @@ async fn select_at_tier_attempt(
     }
     let value = serde_json::to_value(answer)
         .map_err(|error| provider_refusal("internal_error", error.to_string()))?;
-    deps.store
-        .record_decision_with_task_ref_and_identity(
-            &decision,
-            Some(&runner.module),
-            None,
-            request.task_ref.as_deref(),
-            probe_identity.as_ref(),
-        )
-        .map_err(store_refusal)?;
-    if let Some(tier) = service_tier {
-        let accounts = priced
-            .classes
-            .as_ref()
-            .map(|classes| {
-                classes.service_tier_accounts(&selected.model.provider_id, &selected.model.model_id)
-            })
-            .unwrap_or_default();
-        deps.store
-            .record_service_tier(&binding.decision_id, tier.as_str(), &accounts)
-            .map_err(store_refusal)?;
-    }
-    if registry
+    let known_identity = if registry
         .get(runner)
         .is_some_and(|runner| runner.follows_account_choice)
     {
         // The decision stands without the serving identity: an outcome for
         // it is then recorded as for a route with several credentials.
-        if let Err(error) = crate::remember_provider_identity(
-            deps.store,
-            &binding.decision_id,
-            &selected,
-            deps.broca_credentials,
-        ) {
-            crate::warn_operator(format!(
-                "[striatum] WARN: v1 decision {} for {} has no remembered serving identity: {error}",
-                binding.decision_id, selected.route_key
-            ));
-        }
-    }
-    crate::account_writer::v1_record_selection(deps.store, &binding, Some(&value.to_string()))
-        .map_err(store_refusal)?;
+        crate::serving_identity(deps.store, &selected, deps.broca_credentials).unwrap_or_else(
+            |error| {
+                crate::warn_operator(format!(
+                    "[striatum] WARN: v1 decision {} for {} has no remembered serving identity: {error}",
+                    binding.decision_id, selected.route_key
+                ));
+                None
+            },
+        )
+    } else {
+        None
+    };
+    crate::account_writer::v1_record_selection(
+        deps.store,
+        &SelectionWrite {
+            ledger: &decision,
+            selected_harness: Some(&runner.module),
+            provider_identity: known_identity.as_ref().or(probe_identity.as_ref()),
+            binding: &binding,
+            facts: &facts,
+            answer_json: &value.to_string(),
+        },
+    )
+    .map_err(store_refusal)?;
     Ok(SelectionAttempt::Selected(value))
 }
 
@@ -3821,6 +3865,9 @@ impl<'a> Selection<'a> {
             None,
         );
         decision.consumer = Some(self.consumer.to_owned());
+        // A request that named its model records its refusal itself, see
+        // `record_pinned_refusal`. This one is routing's own.
+        decision.model_chosen_by = Some(ChosenBy::Routing);
         if self.asked.is_some() {
             decision.requirements_json =
                 classification_requirements(&self.asked_demand(), self.request);

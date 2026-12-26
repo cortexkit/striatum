@@ -53,9 +53,9 @@ pub(super) fn prepare_and_admit(
     finish: &mut Option<crate::routing_v1::accounts::AdmissionRecord>,
     limits: Option<&crate::routing_v1::resolved_limits::CallerBearingLimits>,
 ) -> Result<OpReply, OpReply> {
-    let (class, selection) = decision_class(&parsed, ctx)?;
+    let class = decision_class(&parsed)?;
     let priced = class == striatum_core::accounts::AllowedAccountClass::PricedPerTokenOnly;
-    let bound = BoundTier::read(&parsed, ctx, &provider, selection.as_ref())?;
+    let bound = BoundTier::prepare(&parsed, ctx, &provider)?;
     let tier = bound
         .as_ref()
         .map(|bound| bound.tier)
@@ -143,11 +143,10 @@ pub(super) fn prepare_and_admit(
         principal,
         ctx.classes.as_ref(),
         class,
-        selection.as_ref(),
     ));
     let mut command_ctx = ctx.command_context();
     command_ctx.reply_limits =
-        limits.and_then(|limits| limits.bind(selection.as_ref(), &provider, &parsed.model));
+        limits.and_then(|limits| limits.bind(parsed.decision.binding(), &provider, &parsed.model));
     let principal = principal.to_owned();
     let finish = finish.take();
     Ok(crate::account_writer::execute_with_error(

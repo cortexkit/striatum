@@ -59,20 +59,11 @@ impl AccountCall {
         principal: &str,
         config: Option<&crate::config_overrides::LiveConfig>,
         credentials: Option<&crate::broca_credentials::BrocaCredentials>,
-        store: &SqliteRouteStateStore,
+        decision: &RequestDecision,
     ) -> Self {
-        let decision_id = params["model_decision_id"]
-            .as_str()
-            .or_else(|| params["decision_id"].as_str());
-        let consumer = decision_id
-            .and_then(|id| store.v1_decision(id).ok().flatten())
-            .map(|decision| decision.consumer)
-            .or_else(|| {
-                // Legacy decisions store the consumer in target_agent.
-                decision_id
-                    .and_then(|id| store.get_decision_by_id(id).ok().flatten())
-                    .map(|decision| decision.target_agent)
-            });
+        let consumer = decision
+            .if_read()
+            .map(|decision| decision.consumer().to_owned());
         Self::record(
             "route.account_for",
             principal,

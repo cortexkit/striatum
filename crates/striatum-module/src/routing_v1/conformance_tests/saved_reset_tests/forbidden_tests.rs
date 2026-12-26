@@ -237,6 +237,79 @@ async fn only_a_fixed_model_and_wanted_work_ask() {
     refused(&rig.ask(&bound(&rig, "pinned", pinned, false)).await);
 }
 
+/// An explanation is text for people. Whether somebody named the model is kept
+/// with the decision, so neither the order of the lines nor a missing ledger
+/// row changes who waits. An older decision has only its first line for that.
+#[tokio::test]
+async fn whether_the_model_was_named_doesnt_hang_on_the_explanation() {
+    let _clock = crate::InjectedClock::set(NOW);
+    let swapped: fn(&striatum_store::SqliteRouteStateStore, &str) = |store, id| {
+        store
+            .with_writer_for_test(|conn| {
+                conn.execute(
+                    "UPDATE model_route_decisions
+                     SET explanation_json=json_insert(explanation_json,
+                         '$[#]', json_extract(explanation_json, '$[0]'), '$[0]', '')
+                     WHERE id=?1",
+                    [id],
+                )?;
+                conn.execute(
+                    "UPDATE model_route_decisions
+                     SET explanation_json=json_set(explanation_json, '$[0]', 'a warning')
+                     WHERE id=?1",
+                    [id],
+                )
+            })
+            .unwrap();
+    };
+    for (name, keep) in crate::routing_v1::kept_decision_tests::KEPT
+        .into_iter()
+        .chain([("with-its-lines-swapped", swapped)])
+    {
+        for moves in [false, true] {
+            let mut rig = Rig::new(&[FIRST]).await;
+            rig.harness.edit_config(|config| {
+                config["consumer_priorities"] = json!({fixture::SUMMARY:"worker"});
+            });
+            let selected = rig
+                .owner
+                .call(
+                    "route.select",
+                    &json!({"consumer":fixture::SUMMARY,"requirements":{"iq":50},
+                        "pin":format!("{PROVIDER}/{MODEL}")}),
+                )
+                .await;
+            assert_eq!(selected.0, FrameType::Response, "{selected:?}");
+            let decision = &selected.1["result"]["decision_id"];
+            keep(rig.harness.store(), decision.as_str().unwrap());
+            let mut request = rig.request("run");
+            request["decision_id"] = decision.clone();
+            if moves {
+                given(&rig.ask(&request).await, FIRST);
+                rig.start("run").await;
+                rig.read(Reading::new(FIRST, NOW - 1_000, 100.0));
+                let reply = rig
+                    .ask(
+                        &json!({"mode":"continue","run_id":"run","admission_id":"run",
+                        "conversation_key":"run","selection_id":"selection",
+                        "previous_decision_id":decision,
+                        "exhausted":{"credential_id":credential(FIRST),"account":FIRST,
+                            "limit_window":"seven_day","observed_at_ms":NOW,"resets_at_ms":RESET}}),
+                    )
+                    .await;
+                assert_eq!(
+                    reply.1["result"]["detail"]["waiting_for"], "saved_reset",
+                    "{name}: {reply:?}"
+                );
+            } else {
+                rig.use_up_all().await;
+                waits(&rig.ask(&request).await);
+            }
+            rig.question();
+        }
+    }
+}
+
 #[tokio::test]
 async fn a_head_turn_asks_whatever_its_decision_was() {
     let _clock = crate::InjectedClock::set(NOW);

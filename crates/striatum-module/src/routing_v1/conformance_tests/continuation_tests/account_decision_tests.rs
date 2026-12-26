@@ -280,6 +280,34 @@ async fn continuation_from_account_decision_chains_offered_account_decisions() {
     assert_ne!(second["account"], request["exhausted"]["account"]);
 }
 
+/// Without a selection only the admission's own account decision says what a
+/// move must respect. Once it was pruned, the run is as unknown as any other,
+/// and its runner selects again. That isn't a failure of the store.
+#[tokio::test]
+async fn a_run_without_its_admissions_account_decision_is_unknown() {
+    let (subject, runner, request, admitted) = paused_without_selection().await;
+    let first = result(runner.call("route.account_for", &request).await);
+    assert_account_offer(&subject, &request, &admitted, &first);
+    let conn = rusqlite::Connection::open(subject.harness().store_path()).unwrap();
+    assert_eq!(
+        conn.execute(
+            "DELETE FROM account_decision WHERE decision_id=?1",
+            [admitted["reason"]["decision_id"].as_str().unwrap()],
+        )
+        .unwrap(),
+        1
+    );
+    // The decision of the first move is still there and names this admission.
+    let mut next = request.clone();
+    next["selection_id"] = json!("second-head-wall");
+    next["previous_decision_id"] = first["decision_id"].clone();
+    next["exhausted"]["account"] = first["account"].clone();
+    next["exhausted"]["credential_id"] = first["credential_id"].clone();
+    let refused = result(runner.call("route.account_for", &next).await);
+    assert_eq!(refused["kind"], "refuse", "{refused}");
+    assert_eq!(refused["routing_code"], "unknown_decision", "{refused}");
+}
+
 #[tokio::test]
 async fn continuation_from_account_decision_refuses_another_admissions_decision() {
     let (subject, runner, request, admitted) = paused_without_selection().await;

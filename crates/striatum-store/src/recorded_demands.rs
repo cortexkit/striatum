@@ -21,8 +21,8 @@ const DAY_MS: i64 = 24 * 60 * 60 * 1_000;
 pub const RECORDED_DEMAND_DAYS: u32 = 14;
 
 /// The first line of the explanation a selection records when the request or
-/// the settings named its model. It is the only mark of a named model that the
-/// ledger keeps for a selection that succeeded.
+/// the settings named its model. Rows from before the ledger kept
+/// `model_chosen_by` have no other mark of a named model.
 pub const NAMED_MODEL_EXPLANATION: &str = "model pinned by head: ";
 
 /// Requests of one task for one difficulty, rounded to whole numbers.
@@ -55,8 +55,9 @@ pub(crate) struct DemandCounts {
 /// A row counts when routing chose the model for one request. Left out are
 /// panels and media engines (`decision_kind`), account switches that copy an
 /// earlier decision (`previous_decision_id`), and requests whose model was
-/// named: those record either [`NAMED_MODEL_EXPLANATION`] or, when refused, the
-/// whole `refusal`, which an automatic selection never records.
+/// named. Older rows don't say who chose the model; there a named one records
+/// either [`NAMED_MODEL_EXPLANATION`] or, when refused, the whole `refusal`,
+/// which an automatic selection never records.
 ///
 /// [`read_demands`] also leaves out classification requests whose recorded
 /// difficulty isn't the one asked for, see [`super::classification_demand`].
@@ -76,7 +77,8 @@ macro_rules! demand_rows {
             " FROM model_route_decisions ",
             $source,
             " AND decision_kind = 'single' AND previous_decision_id IS NULL \
-             AND CASE WHEN explanation_json IS NULL OR NOT json_valid(explanation_json) THEN 1 \
+             AND CASE WHEN model_chosen_by IS NOT NULL THEN model_chosen_by = 'routing' \
+                      WHEN explanation_json IS NULL OR NOT json_valid(explanation_json) THEN 1 \
                       WHEN json_type(explanation_json) = 'array' \
                       THEN instr(COALESCE(json_extract(explanation_json, '$[0]'), ''), ?3) != 1 \
                       ELSE json_type(explanation_json, '$.refusal') IS NULL END"

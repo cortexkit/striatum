@@ -216,6 +216,113 @@ fn decision_explain_row(row: &Row<'_>) -> rusqlite::Result<DecisionExplainRow> {
     })
 }
 
+/// One ledger row, ready to be inserted. Bounding the rejections and compressing
+/// the scores take a while, so they are done before the writer is taken.
+pub(super) struct LedgerRow {
+    id: String,
+    created_at: i64,
+    input: DecisionInput,
+    stored: decision_detail::StoredScoring,
+    rejected_json: String,
+    /// See `operator_quality::eligible_candidates`.
+    candidates: String,
+    harness: Option<String>,
+    workload: Option<String>,
+    task_ref: Option<String>,
+    service_tier: Option<BoundServiceTier>,
+    identity_json: Option<String>,
+}
+
+impl LedgerRow {
+    pub(super) fn prepare(
+        input: &DecisionInput,
+        harness: Option<&str>,
+        workload: Option<&str>,
+        task_ref: Option<&str>,
+        service_tier: Option<&BoundServiceTier>,
+        identity: Option<&striatum_core::route_state_store::ProviderOutcome>,
+    ) -> RouteStateResult<Self> {
+        Ok(Self {
+            identity_json: identity
+                .map(serde_json::to_string)
+                .transpose()
+                .map_err(err)?,
+            id: input.decision_id.clone().unwrap_or_else(new_decision_id),
+            created_at: now_ms(),
+            rejected_json: bound_rejected_json(&input.rejected_json),
+            stored: decision_detail::split_detail(decision_detail::FullScoring {
+                requirements_json: &input.requirements_json,
+                score_json: &input.score_json,
+                quota_signal_json: input.quota_signal_json.as_deref(),
+                selected_route_key: input.selected_route_key.as_deref(),
+                explanation_json: input.explanation_json.as_deref(),
+            }),
+            // The full score: the compact one lacks most candidates.
+            candidates: operator_quality::eligible_candidates(&input.score_json),
+            harness: harness.map(str::to_owned),
+            workload: workload.map(str::to_owned),
+            task_ref: task_ref.map(str::to_owned),
+            service_tier: service_tier.cloned(),
+            input: input.clone(),
+        })
+    }
+
+    pub(super) fn insert(&self, c: &Connection, catalog_fingerprint: &str) -> rusqlite::Result<()> {
+        let input = &self.input;
+        c.execute(
+            "INSERT INTO model_route_decisions (
+                 id, decision_kind, task_id, parent_session_id, harness, project_root, send_id,
+                 target_agent, requirements_json, selected_route_key, selected_provider_id,
+                 selected_model_id, selected_variant, score_json, rejected_json, explanation_json,
+                 quota_signal_json, policy_revision, anchor_version, catalog_fingerprint, created_at,
+                 selected_harness, selected_workload, consumer, allowed_providers_json,
+                 project_id, workdir, allowed_account_class, provider_identity_json, detail_z,
+                 model_chosen_by, service_tier_chosen, service_tier_accounts_json
+               ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25,?26,?27,?28,?29,?30,?31,?32,?33)",
+            params![
+                self.id,
+                if input.decision_kind.is_empty() { "single" } else { &input.decision_kind },
+                self.task_ref,
+                input.parent_session_id,
+                input.harness,
+                input.project_root,
+                input.send_id,
+                input.target_agent,
+                self.stored.requirements_json,
+                input.selected_route_key,
+                input.selected_provider_id,
+                input.selected_model_id,
+                input.selected_variant,
+                self.stored.score_json,
+                self.rejected_json,
+                input.explanation_json,
+                self.stored.quota_signal_json,
+                input.policy_revision,
+                input.anchor_version,
+                catalog_fingerprint,
+                self.created_at,
+                self.harness,
+                self.workload,
+                input.consumer,
+                input.allowed_providers_json,
+                input.project_id,
+                input.workdir,
+                input.allowed_account_class.as_str(),
+                self.identity_json,
+                self.stored.detail_z,
+                input
+                    .model_chosen_by
+                    .map(striatum_core::route_state_store::ChosenBy::as_str),
+                self.service_tier.as_ref().map(|bound| bound.tier.as_str()),
+                self.service_tier
+                    .as_ref()
+                    .map(|bound| serde_json::json!(bound.logins).to_string()),
+            ],
+        )?;
+        operator_quality::observe_candidates(c, &self.candidates, self.created_at)
+    }
+}
+
 /// Mint a decision ID before constructing the state that will retain it.
 pub fn new_decision_id() -> String {
     #[cfg(any(test, feature = "test-support"))]
@@ -308,6 +415,7 @@ impl SqliteRouteStateStore {
             .map_err(err)
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub fn set_decision_provider_identity(
         &self,
         decision_id: &str,
@@ -372,93 +480,21 @@ impl SqliteRouteStateStore {
         selected_workload: Option<&str>,
         task_ref: Option<&str>,
     ) -> RouteStateResult<String> {
-        self.record_decision_with_task_ref_and_identity(
+        let row = LedgerRow::prepare(
             input,
             selected_harness,
             selected_workload,
             task_ref,
             None,
-        )
-    }
-
-    /// Insert the audit row once admission succeeds, including the credential
-    /// that owns a previously bound quota probe, when there is one.
-    pub fn record_decision_with_task_ref_and_identity(
-        &self,
-        input: &DecisionInput,
-        selected_harness: Option<&str>,
-        selected_workload: Option<&str>,
-        task_ref: Option<&str>,
-        probe_identity: Option<&striatum_core::route_state_store::ProviderOutcome>,
-    ) -> RouteStateResult<String> {
-        let identity_json = probe_identity
-            .map(serde_json::to_string)
-            .transpose()
-            .map_err(err)?;
-        let id = input.decision_id.clone().unwrap_or_else(new_decision_id);
-        let id_ret = id.clone();
-        let created_at = now_ms();
-        let rejected_json = bound_rejected_json(&input.rejected_json);
-        let stored = decision_detail::split_detail(decision_detail::FullScoring {
-            requirements_json: &input.requirements_json,
-            score_json: &input.score_json,
-            quota_signal_json: input.quota_signal_json.as_deref(),
-            selected_route_key: input.selected_route_key.as_deref(),
-            explanation_json: input.explanation_json.as_deref(),
-        });
+            None,
+        )?;
         self.store
-            .with_conn(|c: &Connection| {
-                let catalog_fingerprint = self.current_catalog_fingerprint(c)?;
-                c.execute(
-                     "INSERT INTO model_route_decisions (
-                         id, decision_kind, task_id, parent_session_id, harness, project_root, send_id,
-                         target_agent, requirements_json, selected_route_key, selected_provider_id,
-                         selected_model_id, selected_variant, score_json, rejected_json, explanation_json,
-                         quota_signal_json, policy_revision, anchor_version, catalog_fingerprint, created_at,
-                         selected_harness, selected_workload, consumer, allowed_providers_json,
-                         project_id, workdir, allowed_account_class, provider_identity_json, detail_z
-                       ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25,?26,?27,?28,?29,?30)",
-                    params![
-                        id,
-                        if input.decision_kind.is_empty() { "single" } else { &input.decision_kind },
-                        task_ref,
-                        input.parent_session_id,
-                        input.harness,
-                        input.project_root,
-                        input.send_id,
-                        input.target_agent,
-                        stored.requirements_json,
-                        input.selected_route_key,
-                        input.selected_provider_id,
-                        input.selected_model_id,
-                        input.selected_variant,
-                        stored.score_json,
-                        rejected_json,
-                        input.explanation_json,
-                        stored.quota_signal_json,
-                        input.policy_revision,
-                        input.anchor_version,
-                        catalog_fingerprint,
-                        created_at,
-                        selected_harness,
-                        selected_workload,
-                        input.consumer,
-                        input.allowed_providers_json,
-                        input.project_id,
-                        input.workdir,
-                        input.allowed_account_class.as_str(),
-                        identity_json,
-                        stored.detail_z,
-                    ],
-                )?;
-                // The full score: the compact one lacks most candidates.
-                operator_quality::observe_decision(c, &input.score_json, created_at)?;
-                Ok(())
-            })
+            .with_conn(|c: &Connection| row.insert(c, &self.current_catalog_fingerprint(c)?))
             .map_err(err)?;
-        Ok(id_ret)
+        Ok(row.id)
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     /// Read the account-class authority frozen when this decision was selected.
     pub fn decision_account_class(
         &self,

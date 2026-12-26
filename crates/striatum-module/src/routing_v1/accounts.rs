@@ -28,7 +28,7 @@ use super::{
     Caller, Deps,
 };
 use crate::account_refusal_log::{because, checking};
-use crate::account_selection::{self, saved_reset, OpReply};
+use crate::account_selection::{self, saved_reset, OpReply, RequestDecision};
 use crate::config_overrides;
 
 /// A store or serialization failure inside `route.account_for`. The contract
@@ -338,40 +338,38 @@ pub(super) fn account_for(
     caller: &Caller,
     deps: &Deps<'_>,
 ) -> Result<Value, Refusal> {
+    let decision = RequestDecision::of_request("route.account_for", params, deps.store);
     let authority = account_caller(caller, deps).ok();
     let selection = authority
         .as_ref()
-        .and_then(|authority| limits_selection(params, caller, authority, deps));
+        .and_then(|authority| limits_selection(params, caller, authority, &decision));
     let limits = AccountLimits::new(
         config_overrides::live_config(deps.routing_config_path),
         None,
         caller,
     );
-    account_for_pass(params, caller, deps, None, &limits, selection.as_ref())
+    account_for_pass(params, caller, deps, None, &limits, selection, &decision)
 }
 
 pub(super) async fn account_for_with_budget(
     params: &Value,
     caller: &Caller,
     deps: &Deps<'_>,
+    decision: &RequestDecision,
 ) -> Result<Value, Refusal> {
     let budget = super::budget::Budget::for_connection(deps.broca_credentials);
     let continuation = params["mode"] == "continue";
     let authority = account_caller(caller, deps).ok();
     let selection = authority
         .as_ref()
-        .and_then(|authority| limits_selection(params, caller, authority, deps));
+        .and_then(|authority| limits_selection(params, caller, authority, decision));
     // The selection ledger keeps the project the daemon stamped on the select
     // call, never a project named in the request. An unscoped runner can
     // inherit that project's rules.
     let project = authority
         .as_ref()
         .and(caller.stamped_project())
-        .or_else(|| {
-            selection
-                .as_ref()
-                .and_then(|selection| selection.project_id.as_deref())
-        });
+        .or_else(|| selection.and_then(|selection| selection.project_id.as_deref()));
     let scoped = project_model_limits(deps.routing_config_path, project).await;
     let limits = AccountLimits::new(
         config_overrides::live_config(deps.routing_config_path),
@@ -396,8 +394,7 @@ pub(super) async fn account_for_with_budget(
                     surface,
                     original,
                     caller,
-                    deps.store,
-                    purchased_credit_card(deps, selection.as_ref()),
+                    purchased_credit_card(deps, selection),
                     |pass| {
                         account_for_pass(
                             params,
@@ -405,14 +402,15 @@ pub(super) async fn account_for_with_budget(
                             deps,
                             Some(pass),
                             &limits,
-                            selection.as_ref(),
+                            selection,
+                            decision,
                         )
                     },
                 )
                 .await;
         }
     }
-    account_for_pass(params, caller, deps, None, &limits, selection.as_ref())
+    account_for_pass(params, caller, deps, None, &limits, selection, decision)
 }
 
 /// Leave out the keys whose bought credit the settings keep from this request.
@@ -451,21 +449,17 @@ fn purchased_credit_card(
         .then_some(cortexkit_role_budget::CardPolicy::Never)
 }
 
-fn limits_selection(
+/// The selection whose limits hold for the request. A failed read leaves them
+/// out here and refuses the request at its binding check, which comes after the
+/// replay and the caller check.
+fn limits_selection<'a>(
     params: &Value,
     caller: &Caller,
     authority: &AccountCaller<'_>,
-    deps: &Deps<'_>,
-) -> Option<V1Decision> {
-    let continuation = params["mode"] == "continue";
-    let id = params[if continuation {
-        "previous_decision_id"
-    } else {
-        "decision_id"
-    }]
-    .as_str()?;
-    let selection = deps.store.v1_decision(id).ok().flatten()?;
-    if continuation {
+    decision: &'a RequestDecision,
+) -> Option<&'a V1Decision> {
+    let selection = decision.binding()?;
+    if params["mode"] == "continue" {
         // Continue has no model in the request. The allocator rechecks the
         // selection against the running admission before it can make an offer.
         (selection.runner_module == authority.module).then_some(selection)
@@ -488,6 +482,7 @@ fn account_for_pass(
     budget: Option<super::budget::Pass>,
     limits: &AccountLimits,
     selection: Option<&V1Decision>,
+    decision: &RequestDecision,
 ) -> Result<Value, Refusal> {
     let runner = account_caller(caller, deps)
         .ok()
@@ -523,13 +518,18 @@ fn account_for_pass(
         "route.account_for",
         &caller.principal,
         params,
-        || account_for_inner(params, caller, deps, &call, budget, limits, selection),
+        || {
+            account_for_inner(
+                params, caller, deps, &call, budget, limits, selection, decision,
+            )
+        },
         || !budget_trace.as_ref().is_some_and(|pass| pass.rolled_back()),
     );
     call.finish();
     reply
 }
 
+#[allow(clippy::too_many_arguments)]
 fn account_for_inner(
     params: &Value,
     caller: &Caller,
@@ -538,6 +538,7 @@ fn account_for_inner(
     budget: Option<super::budget::Pass>,
     limits: &AccountLimits,
     selection: Option<&V1Decision>,
+    named: &RequestDecision,
 ) -> Result<Value, Refusal> {
     let authority = account_caller(caller, deps)?;
     if params.get("fork_of").is_some_and(|fork| !fork.is_null())
@@ -571,7 +572,7 @@ fn account_for_inner(
             ));
         }
         return continue_account(
-            params, caller, &authority, deps, call, budget, limits, selection,
+            params, caller, &authority, deps, call, budget, limits, selection, named,
         );
     }
     checking("account_for_shape");
@@ -649,18 +650,16 @@ fn account_for_inner(
         let mut consumer = None;
         let mut bound_model = None;
         let mut engine_decision = false;
-        let mut model_pinned = false;
         if let Some(decision_id) = &request.decision_id {
             checking("decision_binding");
             // Honoured only from the runner the decision named, for the model it
             // named; anything else is refused as if the decision never existed.
-            let decision = deps
-                .store
-                .v1_decision(decision_id)
-                .map_err(store_unavailable)?;
-            engine_decision =
-                super::engines::is_decision(deps, decision_id).map_err(store_unavailable)?;
-            let Some(decision) = decision.filter(|decision| {
+            let decision = named
+                .get()
+                .map_err(store_unavailable)?
+                .and_then(|decision| Some((decision.binding()?, decision.facts())));
+            engine_decision = decision.is_some_and(|(_, facts)| facts.is_engine());
+            let Some((decision, facts)) = decision.filter(|(decision, _)| {
                 caller.attested_module() == Some(decision.runner_module.as_str())
                     && same_name(&decision.provider, &request.provider)
                     && same_name(&decision.model, &request.model)
@@ -669,13 +668,9 @@ fn account_for_inner(
             }) else {
                 return Err(because("unknown_decision", Refusal::unknown_decision()));
             };
-            consumer = Some(decision.consumer);
-            bound_model = Some(decision.model);
-            bound_tier = deps
-                .store
-                .decision_service_tier(decision_id)
-                .map_err(store_unavailable)?
-                .map(|(tier, _)| tier);
+            consumer = Some(decision.consumer.clone());
+            bound_model = Some(decision.model.clone());
+            bound_tier = facts.service_tier.as_ref().map(|bound| bound.tier.clone());
             if bound_tier.as_deref().is_some_and(|tier| {
                 !check_chosen(
                     request.service_tier.or_else(|| ServiceTier::parse(tier)),
@@ -703,22 +698,11 @@ fn account_for_inner(
                     }),
                 ));
             }
-            if let Some(decision) = deps
-                .store
-                .get_decision_by_id(decision_id)
-                .map_err(store_unavailable)?
-            {
-                let input: Value =
-                    serde_json::from_str(&decision.requirements_json).map_err(store_unavailable)?;
-                if input["login_not_required"] == true {
-                    return Err(login_not_required());
-                }
-                // Only where a refusal is examined, not for every request.
-                model_pinned = examine.is_some()
-                    && saved_reset::model_was_pinned(decision.explanation_json.as_deref());
-                if let Some(cap) = input["hold_wait_max_s"].as_u64() {
-                    hold_wait_max_s = hold_wait_max_s.min(cap);
-                }
+            if facts.login_not_required {
+                return Err(login_not_required());
+            }
+            if let Some(cap) = facts.hold_wait_max_s {
+                hold_wait_max_s = hold_wait_max_s.min(cap);
             }
         } else if !media_caller
             && super::runners::unbound_route_is_keyless(
@@ -743,7 +727,7 @@ fn account_for_inner(
         parsed.call = Some(call.clone());
         parsed.budget = budget.clone().filter(|_| !media_caller);
         parsed.opened = opened;
-        parsed.model_pinned = model_pinned;
+        parsed.decision = named.clone();
         let flags = config_overrides::live_config(deps.routing_config_path).account_flags();
         let policy = config_overrides::live_config(deps.routing_config_path)
             .allocator_policy(&request.provider);
@@ -1041,6 +1025,7 @@ impl AdmissionRecord {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn continue_account(
     params: &Value,
     caller: &Caller,
@@ -1050,6 +1035,7 @@ fn continue_account(
     budget: Option<super::budget::Pass>,
     limits: &AccountLimits,
     selection: Option<&V1Decision>,
+    decision: &RequestDecision,
 ) -> Result<Value, Refusal> {
     checking("continuation_parse");
     super::refuse_unknown_members(
@@ -1114,6 +1100,7 @@ fn continue_account(
         Some(call.clone()),
         budget,
         Some(limits),
+        decision,
     )
 }
 

@@ -57,18 +57,16 @@ pub(super) fn report_at(
     now: u64,
 ) -> Result<(Value, bool), Refusal> {
     let request = attempt::parse(params)?;
-    let decision = deps
+    let striatum_store::BoundDecision {
+        binding: decision,
+        facts,
+    } = deps
         .store
-        .v1_decision(&request.decision_id)
-        .map_err(store_refusal)?;
-    if decision
-        .as_ref()
-        .is_none_or(|decision| decision.principal != caller.principal)
-    {
-        return Err(Refusal::unknown_decision());
-    }
-    let decision = decision.unwrap();
-    if !super::engines::is_decision(deps, &request.decision_id).map_err(store_refusal)? {
+        .bound_decision(&request.decision_id)
+        .map_err(store_refusal)?
+        .filter(|decision| decision.binding.principal == caller.principal)
+        .ok_or_else(Refusal::unknown_decision)?;
+    if !facts.is_engine() {
         super::consumers::effective(&super::operator_config(deps))
             .admit(&decision.consumer, caller)?;
     }
@@ -111,15 +109,7 @@ pub(super) fn report_at(
         .and_then(|q| q.lock().ok().map(|q| q.clone()))
         .unwrap_or_default();
     let account_ids = credentials.quota_account_ids(&quota);
-    let search = deps
-        .store
-        .get_decision_by_id(&request.decision_id)
-        .map_err(store_refusal)?
-        .is_some_and(|decision| {
-            serde_json::from_str::<Value>(&decision.requirements_json)
-                .ok()
-                .is_some_and(|params| params["kind"] == "search")
-        });
+    let search = facts.engine_work() == Some("search");
     let mut effects = if search {
         attempt::search_effects(&effect_request, &decision, now)
     } else {

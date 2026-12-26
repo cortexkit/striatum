@@ -106,12 +106,10 @@ async fn discounted_selection(harness: &Arc<Harness>) -> String {
     // The linked task price reflects the discount, not the pre-report reserve.
     answer["price"] = json!({"basis":"metered",
         "rates_per_mtok":{"input":2,"output":4},"estimated_task_usd":0.002});
-    crate::account_writer::v1_record_selection(
-        harness.store(),
-        &decision,
-        Some(&answer.to_string()),
-    )
-    .unwrap();
+    harness
+        .store()
+        .v1_record_older_selection_for_test(&decision, Some(&answer.to_string()))
+        .unwrap();
     decision.decision_id
 }
 
@@ -121,6 +119,7 @@ async fn synthetic_admit(
     harness: &Harness,
     tier: &str,
     select_id: Option<&str>,
+    select_task_usd: Option<f64>,
 ) -> Result<Value, Refusal> {
     let shared = harness.credentials();
     let budget = Budget::for_connection(&shared).unwrap();
@@ -142,7 +141,6 @@ async fn synthetic_admit(
             Surface::RoutingV1,
             (caller.principal.clone(), tier.to_owned()),
             &caller,
-            harness.store(),
             None,
             |pass| {
                 let result = json!({
@@ -150,7 +148,7 @@ async fn synthetic_admit(
                     "account":{"account_id":"account-1","credential_id":"credential-1","method":"apikey"},
                     "service_tier_chosen":tier,
                 });
-                pass.check(&result, "same-input", select_id, |_| false, || {
+                pass.check(&result, "same-input", select_id, select_task_usd, |_| false, || {
                     (Some(fact.clone()), 1024, Default::default(), Some(&catalog))
                 })
                 .map_err(|_| Refusal::new(RefusalCode::parse("account_selection_unavailable"), "Fixture rolled back."))?;
@@ -190,7 +188,7 @@ async fn discounted_service_levels_hold_standard_even_with_a_linked_task_price()
     let selection = discounted_selection(&harness).await;
     let owner = Provider::register(&harness, running_owner(), vec![Some(allow()); 2]).await;
     for tier in ["flex", "spot"] {
-        let reply = synthetic_admit(&harness, tier, Some(&selection))
+        let reply = synthetic_admit(&harness, tier, Some(&selection), Some(0.002))
             .await
             .unwrap();
         assert_eq!(reply["budget_hold"]["hold_id"], HOLD);
@@ -218,7 +216,7 @@ async fn premium_service_levels_hold_the_chosen_published_rates() {
         params["service_tier"] = json!(tier);
         assert_admitted_at(&runner, &owner, &params, tier, nanos).await;
     }
-    let reply = synthetic_admit(&subject.harness(), "priority", None)
+    let reply = synthetic_admit(&subject.harness(), "priority", None, None)
         .await
         .unwrap();
     assert_eq!(reply["budget_hold"]["hold_id"], HOLD);
@@ -300,7 +298,9 @@ async fn partial_served_level_quote_cannot_borrow_ordinary_catalog_rates() {
     assert_admitted_at(&runner, &owner, &params, "standard", 4_608_000).await;
 
     // The budget keeps its own check for a level chosen without a full quote.
-    let refusal = synthetic_admit(&harness, "fast", None).await.unwrap_err();
+    let refusal = synthetic_admit(&harness, "fast", None, None)
+        .await
+        .unwrap_err();
     assert_eq!(refusal.code.as_str(), "account_selection_unavailable");
     assert_eq!(refusal.detail["service_tier"], "fast");
     assert_eq!(owner.calls.lock().unwrap().len(), 1);
@@ -313,7 +313,9 @@ async fn a_discounted_level_needs_a_complete_standard_reserve_quote() {
     let (subject, _) = tier_setup(served, Map::new(), false).await;
     let harness = subject.harness();
     let owner = Provider::register(&harness, running_owner(), vec![Some(allow())]).await;
-    let refusal = synthetic_admit(&harness, "spot", None).await.unwrap_err();
+    let refusal = synthetic_admit(&harness, "spot", None, None)
+        .await
+        .unwrap_err();
     assert_eq!(refusal.code.as_str(), "account_selection_unavailable");
     assert_eq!(refusal.detail["service_tier"], "standard");
     assert!(owner.calls.lock().unwrap().is_empty());
@@ -325,7 +327,9 @@ async fn a_chosen_level_without_its_own_quote_does_not_hold_standard() {
     let harness = subject.harness();
     let owner = Provider::register(&harness, running_owner(), vec![Some(allow())]).await;
     for tier in ["flex", "future-tier"] {
-        let refusal = synthetic_admit(&harness, tier, None).await.unwrap_err();
+        let refusal = synthetic_admit(&harness, tier, None, None)
+            .await
+            .unwrap_err();
         assert_eq!(refusal.code.as_str(), "account_selection_unavailable");
         assert_eq!(refusal.detail["service_tier"], tier);
     }

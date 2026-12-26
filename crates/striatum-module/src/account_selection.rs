@@ -384,13 +384,14 @@ fn decode_params(body: &[u8]) -> Result<Value, OpReply> {
 #[cfg(test)]
 pub fn handle(method: &str, body: &[u8], principal: &str, ctx: &Ctx<'_>) -> OpReply {
     let params = decode_params(body).unwrap_or(Value::Null);
+    let decision = RequestDecision::of_request(method, &params, ctx.store);
     let call = (method == ACCOUNT_FOR_OP).then(|| {
         call_log::AccountCall::legacy(
             &params,
             principal,
             ctx.classes.as_ref().map(|classes| classes.config.as_ref()),
             ctx.classes.as_ref().map(|classes| &classes.credentials),
-            ctx.store,
+            &decision,
         )
     });
     let reply = handle_with_call(method, body, principal, ctx, call.clone());
@@ -408,9 +409,12 @@ pub(crate) fn handle_with_call(
     ctx: &Ctx<'_>,
     call: Option<call_log::AccountCall>,
 ) -> OpReply {
-    handle_with_budget(method, body, principal, ctx, call, None, None)
+    let params = decode_params(body).unwrap_or(Value::Null);
+    let decision = RequestDecision::of_request(method, &params, ctx.store);
+    handle_with_budget(method, body, principal, ctx, call, None, None, &decision)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn handle_with_budget(
     method: &str,
     body: &[u8],
@@ -419,6 +423,7 @@ pub(crate) fn handle_with_budget(
     call: Option<call_log::AccountCall>,
     budget: Option<crate::routing_v1::budget::Pass>,
     limits: Option<&crate::routing_v1::resolved_limits::CallerBearingLimits>,
+    decision: &RequestDecision,
 ) -> OpReply {
     checking("account_selection_enabled");
     // This query bypasses the serving transactions and answers even while
@@ -442,7 +447,7 @@ pub(crate) fn handle_with_budget(
         Err(reply) => return reply,
     };
     match method {
-        ACCOUNT_FOR_OP => account_for(&params, principal, ctx, call, budget, limits),
+        ACCOUNT_FOR_OP => account_for(&params, principal, ctx, call, budget, limits, decision),
         ACCOUNT_OBSERVE_OP => observe(&params, principal, ctx),
         ACCOUNT_RELEASE_OP => release(&params, principal, ctx),
         other => OpReply::error("unknown_method", format!("unknown method '{other}'")),
@@ -458,6 +463,8 @@ pub(crate) use continuation::inject_continuation_preparation_failure;
 pub(crate) mod call_log;
 mod concurrency_gate;
 mod fork;
+mod named_decision;
+pub(crate) use named_decision::RequestDecision;
 mod renewal;
 
 pub fn now_ms() -> i64 {

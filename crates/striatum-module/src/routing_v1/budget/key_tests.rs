@@ -40,6 +40,7 @@ fn a_paid_subscription_probe_needs_a_spending_verdict() {
             &result,
             "fixture",
             None,
+            None,
             |_| true,
             || (None, 42, Default::default(), None)
         )
@@ -49,6 +50,7 @@ fn a_paid_subscription_probe_needs_a_spending_verdict() {
         pass.check(
             &result,
             "fixture",
+            None,
             None,
             |_| true,
             || (None, 42, Default::default(), None)
@@ -85,6 +87,7 @@ fn a_changed_chosen_tier_cannot_commit_the_original_verdict() {
             &result,
             "same-input",
             None,
+            None,
             |_| false,
             || (None, 42, Default::default(), None)
         ),
@@ -104,7 +107,14 @@ fn a_changed_chosen_tier_cannot_commit_the_original_verdict() {
         },
     };
     let check = |result: &serde_json::Value| {
-        commit.check(result, "same-input", None, |_| false, || unreachable!())
+        commit.check(
+            result,
+            "same-input",
+            None,
+            None,
+            |_| false,
+            || unreachable!(),
+        )
     };
     assert!(check(&result).is_ok());
     result["service_tier_chosen"] = json!("ultrafast");

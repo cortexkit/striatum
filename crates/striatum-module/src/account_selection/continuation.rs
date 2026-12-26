@@ -35,6 +35,8 @@ struct PreviousDecision {
     provider: String,
     model: String,
     selection: Option<V1Decision>,
+    /// Somebody named the model, so the run has no other one to go to.
+    model_was_named: bool,
 }
 
 fn refuse(code: &str, detail: &str) -> ContinueAnswer {
@@ -153,7 +155,10 @@ pub(crate) fn continue_account(
     project: Option<&str>,
     ctx: &Ctx<'_>,
 ) -> Result<Value, Refusal> {
-    continue_account_with_call(request, principal, runner, project, ctx, None, None, None)
+    let decision = RequestDecision::read(ctx.store, Some(&request.previous_decision_id));
+    continue_account_with_call(
+        request, principal, runner, project, ctx, None, None, None, &decision,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -166,6 +171,8 @@ pub(crate) fn continue_account_with_call(
     call: Option<call_log::AccountCall>,
     budget: Option<crate::routing_v1::budget::Pass>,
     limits: Option<&AccountLimits>,
+    // The one that `previous_decision_id` names.
+    decision: &RequestDecision,
 ) -> Result<Value, Refusal> {
     // Expired offers are released by the command below before it decides
     // (`AccountCommand::release_expired`); this read sends no command.
@@ -200,17 +207,18 @@ pub(crate) fn continue_account_with_call(
         }
         _ => request,
     };
-    let selection = ctx
-        .store
-        .v1_decision(&request.previous_decision_id)
-        .map_err(unavailable)?;
+    let selection = decision
+        .get()
+        .map_err(unavailable)?
+        .and_then(|decision| decision.binding());
     // Model-pinned runs have an account decision, but no selection ledger.
     // Account decisions are authority only within the admission that made them.
     let previous = match selection {
         Some(selection) => Some(PreviousDecision {
             provider: selection.provider.clone(),
             model: selection.model.clone(),
-            selection: Some(selection),
+            selection: Some(selection.clone()),
+            model_was_named: decision.model_was_named(),
         }),
         None => ctx
             .store
@@ -226,9 +234,13 @@ pub(crate) fn continue_account_with_call(
                 provider: decision.provider,
                 model: decision.model,
                 selection: None,
+                model_was_named: false,
             }),
     };
-    let (original, input) = inputs::original(request, principal, runner, ctx)?;
+    let bound = previous
+        .as_ref()
+        .is_some_and(|previous| previous.selection.is_some());
+    let (original, input) = inputs::original(request, principal, runner, bound, ctx)?;
     let parsed = match original
         .as_ref()
         .filter(|body| body.is_object())
@@ -250,6 +262,14 @@ pub(crate) fn continue_account_with_call(
                 params.call = call.clone();
                 params.budget = budget.clone();
                 params.continuation_input = input.clone();
+                // A run that moved before names its first selection here, and
+                // the request the copy that the last move made of it.
+                params.decision =
+                    if params.model_decision_id.as_ref() == Some(&request.previous_decision_id) {
+                        decision.clone()
+                    } else {
+                        RequestDecision::read(ctx.store, params.model_decision_id.as_deref())
+                    };
                 params.service_tier_chosen = params.service_tier;
                 params.use_catalog_spelling(ctx.classes.as_ref());
                 params
@@ -261,7 +281,7 @@ pub(crate) fn continue_account_with_call(
         Err(_) => None,
     };
     let prepared = parsed.as_ref().map(|params| {
-        let (mut roster, mut fenced, class, _, _) = prepare_roster(params, ctx, false)?;
+        let (mut roster, mut fenced, class, _) = prepare_roster(params, ctx, false)?;
         if let (Some(input), Some(classes), Some(roster)) = (&input, &ctx.classes, &mut roster.roster) {
             for account in &mut roster.accounts {
                 account.credentials.retain(|credential| input.compatible(classes, &credential.credential_id));
@@ -377,7 +397,7 @@ pub(crate) fn continue_account_with_call(
             };
             prepare_roster(params, &reset_ctx, false)
                 .ok()
-                .map(|(roster, _, _, _, _)| roster)
+                .map(|(roster, _, _, _)| roster)
         }
         _ => None,
     };
@@ -697,10 +717,8 @@ pub(crate) fn continue_account_with_call(
                     || params.call.as_ref().is_some_and(|call| call.declares_wanted_work(&classes.config));
                 let asker = saved_reset::Asker {
                     owner: Some(&request.admission_id),
-                    // Each switch copies the selection with its explanation.
-                    may_ask: wanted && (!bound || head || saved_reset::model_was_pinned(
-                        tx.selection_explanation(&request.previous_decision_id)?.as_deref(),
-                    )),
+                    // Each switch copies the selection with its facts.
+                    may_ask: wanted && (!bound || head || previous.model_was_named),
                     may_be_let_through: wanted,
                     refused_account: (still_exhausted
                         && saved_reset::is_usage_window(Some(&request.exhausted.limit_window), reported_pool.as_ref()))

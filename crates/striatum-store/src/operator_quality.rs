@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
 use striatum_core::{
     model_facts::CLASSIFIER_SERVING_KINDS, Confidence, ModelFact, ScoreProvenance,
@@ -200,55 +200,61 @@ impl SqliteRouteStateStore {
     }
 }
 
-pub(super) fn observe_decision(c: &Connection, score: &str, now_ms: i64) -> rusqlite::Result<()> {
-    // Remember admission while the grading table is empty too: enabling the
-    // finding later must not move the first time routing saw an ungraded model.
+/// The eligible candidates of a decision as one JSON array of pairs: the route
+/// key, and the model's own name for a route that the catalog doesn't list.
+/// Parsing the scores takes a while, so it is done before the writer is taken.
+pub(super) fn eligible_candidates(score: &str) -> String {
     let score: serde_json::Value = serde_json::from_str(score).unwrap_or_default();
-    for candidate in score["candidates"].as_array().into_iter().flatten() {
-        if candidate["eligible"].as_bool() != Some(true) {
-            continue;
-        }
-        let Some(route) = candidate["routeKey"].as_str() else {
-            continue;
-        };
-        let identity: Option<(String, String, Option<String>, Option<String>, Option<String>)> = c
-            .query_row(
-                "SELECT provider_id, model_id, canonical_id, model_type, model_kind FROM model_facts WHERE route_key = ?1",
-                [route],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
-            )
-            .optional()?;
-        let identity = identity.or_else(|| {
-            let (provider, model) = candidate["model"].as_str()?.split_once('/')?;
-            Some((provider.to_owned(), model.to_owned(), None, None, None))
-        });
-        let Some((provider, model, canonical, model_type, model_kind)) = identity else {
-            continue;
-        };
-        if [model_type.as_deref(), model_kind.as_deref()]
-            .into_iter()
-            .flatten()
-            .any(|kind| CLASSIFIER_SERVING_KINDS.contains(&kind))
-        {
-            continue;
-        }
-        let route = format!("{provider}/{model}");
-        let model = canonical
-            .filter(|id| !id.trim().is_empty())
-            .unwrap_or_else(|| format!("{provider}/{model}"));
-        let graded: bool = c.query_row(
-            "SELECT EXISTS(SELECT 1 FROM routing_operator_quality WHERE model = ?1 OR route_key = ?2)",
-            params![model, route], |r| r.get(0),
-        )?;
-        if !graded {
-            c.execute(
-                "INSERT INTO routing_unscored_admissible_models VALUES (?1, ?2, ?2)
-                 ON CONFLICT(model) DO UPDATE SET last_seen_ms = MAX(last_seen_ms, excluded.last_seen_ms)",
-                params![model, now_ms],
-            )?;
-        }
-    }
-    Ok(())
+    let pairs: Vec<_> = score["candidates"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|candidate| candidate["eligible"].as_bool() == Some(true))
+        .filter_map(|candidate| {
+            let model = candidate["model"]
+                .as_str()
+                .filter(|name| name.contains('/'));
+            Some((candidate["routeKey"].as_str()?, model))
+        })
+        .collect();
+    serde_json::json!(pairs).to_string()
+}
+
+/// Remember the models without a grade among [`eligible_candidates`].
+///
+/// This also happens while the grading table is empty. Once an operator grades
+/// models, diagnostics name the ungraded ones with the time that routing first
+/// saw them, and that time must not start only then.
+pub(super) fn observe_candidates(
+    c: &Connection,
+    candidates: &str,
+    now_ms: i64,
+) -> rusqlite::Result<()> {
+    c.execute(
+        "INSERT INTO routing_unscored_admissible_models
+         SELECT model, ?2, ?2
+         FROM (SELECT route,
+                      CASE WHEN trim(COALESCE(canonical_id, ''), char(9, 10, 11, 12, 13, 32)) = ''
+                           THEN route ELSE canonical_id END AS model
+               FROM (SELECT COALESCE(fact.provider_id || '/' || fact.model_id,
+                                     json_extract(candidate.value, '$[1]')) AS route,
+                            fact.canonical_id, fact.model_type, fact.model_kind
+                     FROM json_each(?1) AS candidate
+                     LEFT JOIN model_facts AS fact
+                       ON fact.route_key = json_extract(candidate.value, '$[0]'))
+               WHERE route IS NOT NULL
+                 AND COALESCE(model_type, '') NOT IN (SELECT value FROM json_each(?3))
+                 AND COALESCE(model_kind, '') NOT IN (SELECT value FROM json_each(?3))) AS seen
+         WHERE NOT EXISTS (SELECT 1 FROM routing_operator_quality AS grade
+                           WHERE grade.model = seen.model OR grade.route_key = seen.route)
+         ON CONFLICT(model) DO UPDATE SET last_seen_ms = MAX(last_seen_ms, excluded.last_seen_ms)",
+        params![
+            candidates,
+            now_ms,
+            serde_json::json!(CLASSIFIER_SERVING_KINDS).to_string()
+        ],
+    )
+    .map(|_| ())
 }
 
 #[cfg(test)]
@@ -383,7 +389,7 @@ mod tests {
         .to_string();
         store
             .store
-            .with_conn(|c| observe_decision(c, &score, 100))
+            .with_conn(|c| observe_candidates(c, &eligible_candidates(&score), 100))
             .unwrap();
         let rows: Vec<String> = store
             .store
@@ -396,6 +402,82 @@ mod tests {
             })
             .unwrap();
         assert_eq!(rows, ["synthetic/chat"]);
+    }
+
+    /// Every selection does this on the writer, so its cost there must not grow
+    /// by several statements with each candidate.
+    #[test]
+    fn one_statement_remembers_the_ungraded_models_of_any_number_of_candidates() {
+        use rusqlite::ffi;
+        use std::ffi::{c_int, c_uint, c_void};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        unsafe extern "C" fn count(
+            _: c_uint,
+            counter: *mut c_void,
+            _: *mut c_void,
+            _: *mut c_void,
+        ) -> c_int {
+            // SAFETY: `counter` is the AtomicUsize below. The trace is taken off
+            // before it is dropped.
+            unsafe { &*(counter as *const AtomicUsize) }.fetch_add(1, Ordering::Relaxed);
+            0
+        }
+        let store = classification_test_store("ungraded-one-statement");
+        store
+            .store
+            .with_conn(|c| {
+                c.execute_batch("UPDATE model_facts SET canonical_id = ' ' WHERE model_id = 'chat'")
+            })
+            .unwrap();
+        let candidate = |route: String, model: Option<&str>| json!({"routeKey": route, "model": model, "eligible": true});
+        let mut candidates: Vec<_> = (0..100)
+            .map(|at| {
+                let name = format!("elsewhere/unlisted-{at:03}");
+                candidate(format!("{name}:high"), Some(&name))
+            })
+            .collect();
+        candidates.extend([
+            candidate("synthetic/chat".into(), None),
+            candidate("synthetic/chat".into(), None),
+            candidate("synthetic/graded".into(), Some("synthetic/graded")),
+            candidate("synthetic/kind-decision".into(), None),
+            candidate("nameless".into(), Some("nameless")),
+            json!({"routeKey": "elsewhere/refused", "model": "elsewhere/refused", "eligible": false}),
+        ]);
+        let candidates = eligible_candidates(&json!({"candidates": candidates}).to_string());
+        let statements = AtomicUsize::new(0);
+        let models: Vec<String> = store
+            .store
+            .with_conn(|c| {
+                // SAFETY: the handle belongs to the live connection that this
+                // closure holds, and `statements` outlives the trace.
+                unsafe {
+                    ffi::sqlite3_trace_v2(
+                        c.handle(),
+                        ffi::SQLITE_TRACE_STMT as c_uint,
+                        Some(count),
+                        &statements as *const AtomicUsize as *mut c_void,
+                    );
+                }
+                let observed = observe_candidates(c, &candidates, 100);
+                // SAFETY: as above; without a callback this ends the trace.
+                unsafe {
+                    ffi::sqlite3_trace_v2(c.handle(), 0, None, std::ptr::null_mut());
+                }
+                observed?;
+                let mut stmt = c.prepare(
+                    "SELECT model FROM routing_unscored_admissible_models ORDER BY model",
+                )?;
+                let rows = stmt.query_map([], |row| row.get(0))?;
+                rows.collect()
+            })
+            .unwrap();
+        let mut expected: Vec<_> = (0..100)
+            .map(|at| format!("elsewhere/unlisted-{at:03}"))
+            .collect();
+        expected.push("synthetic/chat".into());
+        assert_eq!(models, expected);
+        assert_eq!(statements.load(Ordering::Relaxed), 1);
     }
 
     #[test]
@@ -472,7 +554,9 @@ mod tests {
         let observe = |store: &SqliteRouteStateStore, time| {
             store
                 .store
-                .with_conn(|c: &Connection| observe_decision(c, &score, time))
+                .with_conn(|c: &Connection| {
+                    observe_candidates(c, &eligible_candidates(&score), time)
+                })
                 .unwrap();
         };
         observe(&store, 100);

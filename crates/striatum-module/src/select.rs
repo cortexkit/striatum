@@ -531,6 +531,11 @@ pub(super) async fn handle_select_request(
 ) -> Result<(), ModuleError> {
     let caller = routing_v1::Caller::for_route(frame.header.channel, route_epoch);
     let request = routing_v1::parse_route_body(&frame.body).unwrap_or_default();
+    let decision = account_selection::RequestDecision::of_request(
+        request["method"].as_str().unwrap_or_default(),
+        &request["params"],
+        store,
+    );
     handle_legacy_request(
         frame,
         route_epoch,
@@ -542,10 +547,12 @@ pub(super) async fn handle_select_request(
         routing_config_path,
         operator_config_path,
         broca_credentials,
+        &decision,
     )
     .await
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn handle_legacy_request(
     mut frame: Frame,
     route_epoch: u32,
@@ -557,6 +564,7 @@ pub(super) async fn handle_legacy_request(
     routing_config_path: &Path,
     operator_config_path: &Path,
     broca_credentials: &SharedBrocaCredentials,
+    decision: &account_selection::RequestDecision,
 ) -> Result<(), ModuleError> {
     let channel = frame.header.channel;
     frame.header.epoch = route_epoch;
@@ -618,7 +626,7 @@ pub(super) async fn handle_legacy_request(
                 principal,
                 Some(&live_config),
                 credentials.as_deref(),
-                store,
+                decision,
             )
             .with_attributed_agent(caller)
         });
@@ -648,6 +656,7 @@ pub(super) async fn handle_legacy_request(
                 call.clone(),
                 pass,
                 limits.as_ref(),
+                decision,
             )
         };
         let reply = if envelope.method == account_selection::ACCOUNT_FOR_OP
@@ -661,7 +670,7 @@ pub(super) async fn handle_legacy_request(
                 (Some(budget), Some(id)) => {
                     let key = (principal.to_owned(), id.to_owned());
                     budget
-                        .admit(Surface::CallerBearing, key, caller, store, None, |pass| {
+                        .admit(Surface::CallerBearing, key, caller, None, |pass| {
                             answer(Some(pass))
                         })
                         .await
@@ -921,39 +930,35 @@ pub(super) fn select_availability(
     }
 }
 
-pub(super) fn remember_provider_identity(
+/// The login that will serve a selected route, when only one can.
+pub(super) fn serving_identity(
     store: &SharedStore,
-    decision_id: &str,
     selected: &SelectedModelRoute,
     credentials: &SharedBrocaCredentials,
-) -> Result<(), ModuleError> {
+) -> Result<Option<striatum_core::route_state_store::ProviderOutcome>, ModuleError> {
     let facts = store
         .get_facts()
         .map_err(|e| ModuleError::Message(e.to_string()))?;
-    if let Some(fact) = facts.iter().find(|f| {
+    let Some(fact) = facts.iter().find(|f| {
         f.provider_id == selected.model.provider_id && f.model_id == selected.model.model_id
-    }) {
-        let identities = credentials
-            .lock()
-            .ok()
-            .map(|c| c.serving_identities(fact))
-            .unwrap_or_default();
-        if let [(credential, account)] = identities.as_slice() {
-            store
-                .set_decision_provider_identity(
-                    decision_id,
-                    &striatum_core::route_state_store::ProviderOutcome {
-                        account_ref: account.clone().unwrap_or_else(|| credential.clone()),
-                        credential_id: Some(credential.clone()),
-                        resets_at_ms: None,
-                        credential_refusal: None,
-                        ..Default::default()
-                    },
-                )
-                .map_err(|e| ModuleError::Message(e.to_string()))?;
-        }
-    }
-    Ok(())
+    }) else {
+        return Ok(None);
+    };
+    let identities = credentials
+        .lock()
+        .ok()
+        .map(|c| c.serving_identities(fact))
+        .unwrap_or_default();
+    let [(credential, account)] = identities.as_slice() else {
+        return Ok(None);
+    };
+    Ok(Some(striatum_core::route_state_store::ProviderOutcome {
+        account_ref: account.clone().unwrap_or_else(|| credential.clone()),
+        credential_id: Some(credential.clone()),
+        resets_at_ms: None,
+        credential_refusal: None,
+        ..Default::default()
+    }))
 }
 
 /// Build the decision audit row from a selection or the refusal that prevented one.
@@ -1014,6 +1019,7 @@ pub(super) fn decision_input_for(
             ),
             quota_signal_json,
             policy_revision,
+            model_chosen_by: None,
             anchor_version,
         },
         None => {
@@ -1074,6 +1080,7 @@ pub(super) fn decision_input_for(
                 ),
                 quota_signal_json,
                 policy_revision,
+                model_chosen_by: None,
                 anchor_version,
             }
         }
@@ -1095,6 +1102,7 @@ pub(crate) fn answer_legacy_account(
     call: Option<account_selection::call_log::AccountCall>,
     budget: Option<routing_v1::budget::Pass>,
     limits: Option<&routing_v1::resolved_limits::CallerBearingLimits>,
+    decision: &account_selection::RequestDecision,
 ) -> account_selection::OpReply {
     if method == account_selection::ACCOUNT_OBSERVE_OP
         && params["caller"]["runner"].as_str().is_some_and(|runner| {
@@ -1157,7 +1165,7 @@ pub(crate) fn answer_legacy_account(
                 classes: Some(classes),
             };
             account_selection::handle_with_budget(
-                method, body, principal, &ctx, call, budget, limits,
+                method, body, principal, &ctx, call, budget, limits, decision,
             )
         },
         || !budget_trace.as_ref().is_some_and(|pass| pass.rolled_back()),

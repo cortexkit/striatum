@@ -8,8 +8,13 @@ use cortexkit_role_routing::{
     select_search::{self as search, SelectSearchRequest},
 };
 use serde_json::{json, Value};
-use striatum_core::{accounts::AllowedAccountClass, route_state_store::DecisionInput};
-use striatum_store::{EngineEvaluation, EngineSpeedSample, V1Decision};
+use striatum_core::{
+    accounts::AllowedAccountClass,
+    route_state_store::{ChosenBy, DecisionInput},
+};
+use striatum_store::{
+    DecisionFacts, DecisionKind, EngineEvaluation, EngineSpeedSample, SelectionWrite, V1Decision,
+};
 
 use super::{store_refusal, Caller, Deps};
 
@@ -57,19 +62,6 @@ impl Ord for FactNumber {
     fn cmp(&self, other: &Self) -> std::cmp::Ordering {
         self.0.total_cmp(&other.0)
     }
-}
-
-pub(super) fn is_decision(deps: &Deps<'_>, id: &str) -> Result<bool, String> {
-    deps.store
-        .v1_selection_json(id)
-        .map_err(|error| error.to_string())?
-        .map(|snapshot| {
-            serde_json::from_str::<Value>(&snapshot)
-                .map(|value| value["engine"].is_object())
-                .map_err(|error| error.to_string())
-        })
-        .transpose()
-        .map(|value| value.unwrap_or(false))
 }
 
 /// Refusals keep the message the failing check wrote: a `no_engine` answer
@@ -938,7 +930,16 @@ fn select_request(
         score["objective"] = serde_json::json!({"taskPricing": pricing.detail()});
     }
     let scope = caller.scope.as_ref();
+    let chosen_by = if media.is_some_and(|media| media.pin.is_some()) {
+        ChosenBy::Request
+    } else if pin.is_some() {
+        ChosenBy::Settings
+    } else {
+        ChosenBy::Routing
+    };
+    let id = striatum_store::new_decision_id();
     let decision = DecisionInput {
+        decision_id: Some(id.clone()),
         decision_kind: "engine".into(),
         consumer: Some(request.consumer.clone()),
         target_agent: request.consumer.clone(),
@@ -956,12 +957,9 @@ fn select_request(
         rejected_json: "[]".into(),
         allowed_account_class: AllowedAccountClass::PricedPerTokenOnly,
         quota_signal_json: Some(inputs.quota_signal_json.clone()),
+        model_chosen_by: Some(chosen_by),
         ..Default::default()
     };
-    let id = deps
-        .store
-        .record_decision_with_task_ref(&decision, winner.selected.module.as_deref(), None, None)
-        .map_err(store_refusal)?;
     let answer = SelectEngineAnswer::new(&id, now + wire::DECISION_TTL_MS, winner.selected.clone());
     let value = if let Some(request) = media {
         let mut answer = SelectMediaAnswer::new(&id, answer.expires_at_ms, winner.selected.clone());
@@ -980,21 +978,37 @@ fn select_request(
     .map_err(store_refusal)?;
     crate::account_writer::v1_record_selection(
         deps.store,
-        &V1Decision {
-            decision_id: id,
-            principal: caller.principal.clone(),
-            consumer: request.consumer,
-            allowed_account_class: decision.allowed_account_class,
-            project_id: decision.project_id,
-            provider: winner.engine.provider.clone(),
-            model: winner.engine.model.clone(),
-            variant: None,
-            runner_module: winner.selected.module.clone().unwrap_or_default(),
-            affinity: None,
-            created_at_ms: now as i64,
-            expires_at_ms: answer.expires_at_ms as i64,
+        &SelectionWrite {
+            ledger: &decision,
+            selected_harness: winner.selected.module.as_deref(),
+            provider_identity: None,
+            binding: &V1Decision {
+                decision_id: id,
+                principal: caller.principal.clone(),
+                consumer: request.consumer,
+                allowed_account_class: decision.allowed_account_class,
+                project_id: decision.project_id.clone(),
+                provider: winner.engine.provider.clone(),
+                model: winner.engine.model.clone(),
+                variant: None,
+                runner_module: winner.selected.module.clone().unwrap_or_default(),
+                affinity: None,
+                created_at_ms: now as i64,
+                expires_at_ms: answer.expires_at_ms as i64,
+            },
+            facts: &DecisionFacts {
+                kind: DecisionKind::Engine {
+                    work: params["kind"].as_str().map(str::to_owned),
+                },
+                chosen_by,
+                service_tier: None,
+                login_not_required: false,
+                hold_wait_max_s: None,
+                estimated_task_usd: None,
+                task: None,
+            },
+            answer_json: &value.to_string(),
         },
-        Some(&value.to_string()),
     )
     .map_err(store_refusal)?;
     Ok(value)
@@ -1060,23 +1074,15 @@ fn authorize(caller: &Caller, kind: &wire::Kind, engine: &EngineIdentity) -> Res
 pub(super) fn report(params: &Value, caller: &Caller, deps: &Deps<'_>) -> Result<Value, Refusal> {
     let report = measurements::parse_engine_report_request(params).map_err(measurement_refusal)?;
     authorize(caller, &report.kind, &report.engine)?;
-    let binding = deps
+    let decision = deps
         .store
-        .v1_decision(&report.decision_id)
+        .bound_decision(&report.decision_id)
         .map_err(measurement_store_refusal)?;
-    let ledger = deps
-        .store
-        .get_decision_by_id(&report.decision_id)
-        .map_err(measurement_store_refusal)?;
-    if !binding.is_some_and(|decision| {
-        caller.attested_module() == Some(decision.runner_module.as_str())
-            && decision.provider == report.engine.provider
-            && decision.model == report.engine.model
-    }) || !ledger.is_some_and(|decision| {
-        decision.decision_kind == "engine"
-            && serde_json::from_str::<Value>(&decision.requirements_json)
-                .ok()
-                .is_some_and(|request| request["kind"] == report.kind.as_str())
+    if !decision.is_some_and(|decision| {
+        caller.attested_module() == Some(decision.binding.runner_module.as_str())
+            && decision.binding.provider == report.engine.provider
+            && decision.binding.model == report.engine.model
+            && decision.facts.engine_work() == Some(report.kind.as_str())
     }) {
         return Err(measurement_refusal(Refusal::unknown_decision()));
     }

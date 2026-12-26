@@ -190,10 +190,6 @@ pub(super) const ADDITIONAL_READ_ONLY: &[(&str, &str)] = &[
         "collects credentials named by bound signed-out observations",
     ),
     (
-        "account_tx::account_selection::continuation::selection_explanation",
-        "selects the stored explanation of one selection",
-    ),
-    (
         "account_tx::fence_rechecks::credential_quota_classification",
         "selects an already classified credential's quota flag",
     ),
