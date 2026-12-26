@@ -323,16 +323,17 @@ async fn stages(harness: &Arc<Harness>, route: &Route) {
         last = Instant::now();
     };
     let draft = open_draft(&json!({}), &path, false).unwrap();
-    let state = page_catalog(&credentials).await.state;
+    let finding = page_finding(&credentials).await;
+    let state = page_catalog(&credentials, &finding).state;
     lap("draft and state");
     let accounts = crate::account_selection::Sweep::capture(deps.store)
         .unwrap()
         .sharing_answers();
     let shown = Arc::new(Shown::read(&draft, &accounts, &deps, state).unwrap());
     lap("accounts, catalog and prices");
-    let jobs = jobs::read(&deps).await;
+    let jobs = jobs::read(&deps).map(Arc::new);
     lap("recorded demands");
-    let answers = tasks::evaluate(&shown, jobs.as_ref(), &caller, &deps)
+    let answers = tasks::evaluate(&shown, jobs.clone(), &caller, &OwnedDeps::from(&deps))
         .await
         .unwrap();
     lap("tasks and panels, on threads");

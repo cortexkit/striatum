@@ -14,10 +14,13 @@ use cortexkit_role_routing::errors::Refusal;
 use serde::Serialize;
 use serde_json::{json, Value};
 
-use super::{provider_refusal, refuse_unknown_members, select, store_refusal, Caller, Deps};
+use super::{
+    on_blocking_thread, provider_refusal, refuse_unknown_members, select, store_refusal, Caller,
+    Deps, OwnedDeps, Unanswered,
+};
 #[cfg(test)]
 use crate::catalog_trust::page_catalog;
-use crate::catalog_trust::{PageCatalog, PageState};
+use crate::catalog_trust::{page_finding, Finding, PageCatalog, PageState};
 use crate::settings_page::{
     open_draft, Base, Change, Choice, Draft, Edit, Locked, PaidChoice, Setting, View,
 };
@@ -72,131 +75,227 @@ struct Mark {
 }
 
 pub(super) async fn serve(
-    params: &Value,
-    caller: &Caller,
-    deps: &Deps<'_>,
-) -> Result<Value, Refusal> {
+    params: Value,
+    caller: Caller,
+    deps: OwnedDeps,
+) -> Result<Value, Unanswered> {
     // Keep the page's large future out of the shared dispatcher's frame.
     Box::pin(page(params, caller, deps)).await
 }
 
-async fn page(params: &Value, caller: &Caller, deps: &Deps<'_>) -> Result<Value, Refusal> {
-    if !super::reads::local_settings_client(caller) {
+async fn page(mut params: Value, caller: Caller, deps: OwnedDeps) -> Result<Value, Unanswered> {
+    if !super::reads::local_settings_client(&caller) {
         return Err(provider_refusal(
             "not_permitted",
             "Only a local settings client can open the routing settings page.",
-        ));
+        )
+        .into());
     }
-    refuse_unknown_members(params, &["base", "edits", "change"])?;
-    let change = params.get("change").filter(|change| !change.is_null());
+    refuse_unknown_members(&params, &["base", "edits", "change"])?;
+    let change = params
+        .get_mut("change")
+        .map(Value::take)
+        .filter(|change| !change.is_null());
     // A change without its base could land on newer settings than the ones the
     // person was looking at.
+    let base_required = change.is_some();
     let _turn = turn().await;
-    let mut draft = open_draft(params, deps.routing_config_path, change.is_some())?;
-    let saved = draft.saved();
-    let current = capture::Current::read(deps).await?;
-    let open = change.is_none() && draft.edits().is_empty();
-    let reusable = (!open).then(|| current.kept(&saved)).flatten();
-    let (capture, before) = if let Some((capture, before)) = reusable {
-        (capture, Some(before))
-    } else {
-        (current.capture(&saved, deps).await?, None)
-    };
-    let deps = &capture.deps(deps);
-    let accounts = capture.accounts();
-    let mut shown = Arc::new(capture.shown(&draft, &accounts, deps)?);
-    let mut saved_shown = None;
-    if let Some(change) = change {
-        let change = Change::parse(change.clone())?;
-        let adjusted = match &change {
+    let (draft, deps) = on_blocking_thread(move || {
+        let draft = open_draft(&params, &deps.routing_config_path, base_required)?;
+        Ok((draft, deps))
+    })
+    .await?;
+    let finding = page_finding(&deps.broca_credentials).await;
+    let (mut work, quick_setup) = on_blocking_thread(move || {
+        let mut work = Work::open(draft, change.is_some(), &finding, &deps)?;
+        let Some(change) = change else {
+            return Ok((work, None));
+        };
+        match Change::parse(change)? {
             Change::QuickSetup(answers) if answers.needs_strongest() => {
-                let switched = draft.switch_plans(&shown.known.subjects, answers)?;
-                let switched_shown = if Arc::ptr_eq(draft.config(), switched.config()) {
-                    shown.clone()
-                } else {
-                    Arc::new(capture.shown(&switched, &accounts, deps)?)
-                };
-                let view = View::new(&switched, &switched_shown.known.subjects);
-                let strongest = tasks::strongest(&switched_shown, &view, caller, deps).await?;
-                switched.set_level_and_reserve(
-                    &switched_shown.known.subjects,
-                    answers,
-                    strongest,
-                )?
+                let switched = work
+                    .draft
+                    .switch_plans(&work.shown.known.subjects, &answers)?;
+                let shown = work.shown_with(&switched)?;
+                Ok((work, Some((answers, switched, shown))))
             }
-            _ => draft.change(&shown.known.subjects, &change)?,
-        };
-        if !Arc::ptr_eq(draft.config(), adjusted.config()) {
-            if before.is_none() && draft.edits().is_empty() {
-                saved_shown = Some(shown);
+            change => {
+                let adjusted = work.draft.change(&work.shown.known.subjects, &change)?;
+                work.adjust(adjusted)?;
+                Ok((work, None))
             }
-            shown = Arc::new(capture.shown(&adjusted, &accounts, deps)?);
         }
-        draft = adjusted;
+    })
+    .await?;
+    if let Some((answers, switched, shown)) = quick_setup {
+        let strongest = tasks::strongest(&shown, &switched, &caller, &work.deps).await?;
+        work = on_blocking_thread(move || {
+            let adjusted =
+                switched.set_level_and_reserve(&shown.known.subjects, &answers, strongest)?;
+            work.adjust(adjusted)?;
+            Ok(work)
+        })
+        .await?;
     }
-    let (answers, tasks, summary) = evaluated(&shown, &draft, &capture, caller, deps).await?;
-    let view = View::new(&draft, &shown.known.subjects);
-    let quality_scale = quality_scale(&shown, &view, &answers);
-    let quick_setup = shown
-        .ready()
-        .then(|| view.quick_setup(quality_scale.strongest_score))
-        .flatten();
-    let changes = if !draft.edits().is_empty() {
-        let before = match before {
-            Some(before) => before,
-            None => {
-                let saved_shown = match saved_shown {
-                    Some(shown) => shown,
-                    None => Arc::new(capture.shown(&saved, &accounts, deps)?),
-                };
-                let (_, _, summary) =
-                    evaluated(&saved_shown, &saved, &capture, caller, deps).await?;
-                Arc::new(summary)
-            }
-        };
-        Some(comparison::Comparison::between(
-            &before,
-            &summary,
-            draft.changes(&shown.known.subjects),
-        ))
-    } else {
-        None
-    };
-    let notices = summary.notices.clone();
-    let page = Page {
-        base: draft.base(),
-        edits: draft.edits(),
-        catalog: capture.catalog.clone(),
-        quality_scale,
-        paid_keys: view.paid_keys(),
-        tasks,
-        plans: plans::rows(&shown, &view, deps),
-        models: models::rows(&shown, &view, &answers),
-        notices,
-        quick_setup,
-        paid_choice: paid_choice(&shown, &view),
-        changes,
-    };
-    let reply = serde_json::to_value(page).map_err(store_refusal)?;
-    if open {
-        capture.keep(summary);
+    let jobs = work.capture.jobs.clone();
+    let answers = tasks::evaluate(&work.shown, jobs.clone(), &caller, &work.deps).await?;
+    let mut saved = None;
+    if work.before.is_none() && !work.draft.edits().is_empty() {
+        let (kept, shown) = on_blocking_thread(move || {
+            let shown = work.saved_shown()?;
+            Ok((work, shown))
+        })
+        .await?;
+        work = kept;
+        let answers = tasks::evaluate(&shown, jobs, &caller, &work.deps).await?;
+        saved = Some((shown, answers));
     }
-    Ok(reply)
+    on_blocking_thread(move || work.reply(&answers, saved)).await
 }
 
-async fn evaluated(
-    shown: &Arc<Shown>,
+/// One request between its steps. Each step runs on a blocking thread and hands
+/// this back, so that none is held while the picks are worked out.
+struct Work {
+    capture: Arc<capture::Capture>,
+    /// What the picks read: the capture in place of the live state.
+    deps: OwnedDeps,
+    accounts: crate::account_selection::Sweep,
+    /// Whether this is the page as saved, which later comparisons start from.
+    open: bool,
+    saved: Draft,
+    /// The answers for the saved settings, when an earlier page left them.
+    before: Option<Arc<comparison::Answers>>,
+    /// The page under the saved settings, when the request already needed it.
+    saved_shown: Option<Arc<Shown>>,
+    draft: Draft,
+    shown: Arc<Shown>,
+}
+
+impl Work {
+    fn open(
+        draft: Draft,
+        changing: bool,
+        finding: &Finding,
+        deps: &OwnedDeps,
+    ) -> Result<Self, Refusal> {
+        let saved = draft.saved();
+        let current = capture::Current::read(finding, &deps.borrow())?;
+        let open = !changing && draft.edits().is_empty();
+        let reusable = (!open).then(|| current.kept(&saved)).flatten();
+        let (capture, before) = if let Some((capture, before)) = reusable {
+            (capture, Some(before))
+        } else {
+            (current.capture(&saved, &deps.borrow())?, None)
+        };
+        let deps = capture.deps(deps);
+        let accounts = capture.accounts();
+        let shown = Arc::new(capture.shown(&draft, &accounts, &deps.borrow())?);
+        Ok(Self {
+            capture,
+            deps,
+            accounts,
+            open,
+            saved,
+            before,
+            saved_shown: None,
+            draft,
+            shown,
+        })
+    }
+
+    /// The page under `draft`. A draft with the same settings shares it.
+    fn shown_with(&self, draft: &Draft) -> Result<Arc<Shown>, Refusal> {
+        if Arc::ptr_eq(self.draft.config(), draft.config()) {
+            return Ok(Arc::clone(&self.shown));
+        }
+        self.capture
+            .shown(draft, &self.accounts, &self.deps.borrow())
+            .map(Arc::new)
+    }
+
+    /// Go on with `adjusted` in place of the draft.
+    fn adjust(&mut self, adjusted: Draft) -> Result<(), Refusal> {
+        let shown = self.shown_with(&adjusted)?;
+        if !Arc::ptr_eq(&shown, &self.shown) {
+            let previous = std::mem::replace(&mut self.shown, shown);
+            if self.before.is_none() && self.draft.edits().is_empty() {
+                self.saved_shown = Some(previous);
+            }
+        }
+        self.draft = adjusted;
+        Ok(())
+    }
+
+    fn saved_shown(&self) -> Result<Arc<Shown>, Refusal> {
+        match &self.saved_shown {
+            Some(shown) => Ok(Arc::clone(shown)),
+            None => self
+                .capture
+                .shown(&self.saved, &self.accounts, &self.deps.borrow())
+                .map(Arc::new),
+        }
+    }
+
+    /// The reply, once the picks are known. `saved` holds those under the saved
+    /// settings, unless an earlier page left them or nothing is compared.
+    fn reply(
+        self,
+        answers: &tasks::Answers,
+        saved: Option<(Arc<Shown>, tasks::Answers)>,
+    ) -> Result<Value, Refusal> {
+        let (draft, shown, capture) = (&self.draft, &self.shown, &self.capture);
+        let (tasks, summary) = summarized(shown, draft, capture, answers)?;
+        let view = View::new(draft, &shown.known.subjects);
+        let quality_scale = quality_scale(shown, &view, answers);
+        let quick_setup = shown
+            .ready()
+            .then(|| view.quick_setup(quality_scale.strongest_score))
+            .flatten();
+        let before = match saved {
+            Some((shown, answers)) => {
+                let (_, summary) = summarized(&shown, &self.saved, capture, &answers)?;
+                Some(Arc::new(summary))
+            }
+            None => self.before.clone(),
+        };
+        let changes = before.filter(|_| !draft.edits().is_empty()).map(|before| {
+            comparison::Comparison::between(&before, &summary, draft.changes(&shown.known.subjects))
+        });
+        let notices = summary.notices.clone();
+        let page = Page {
+            base: draft.base(),
+            edits: draft.edits(),
+            catalog: capture.catalog.clone(),
+            quality_scale,
+            paid_keys: view.paid_keys(),
+            tasks,
+            plans: plans::rows(shown, &view, &self.deps.borrow()),
+            models: models::rows(shown, &view, answers),
+            notices,
+            quick_setup,
+            paid_choice: paid_choice(shown, &view),
+            changes,
+        };
+        let reply = serde_json::to_value(page).map_err(store_refusal)?;
+        if self.open {
+            capture.keep(summary);
+        }
+        Ok(reply)
+    }
+}
+
+/// The task rows, and what a later comparison needs of these answers.
+fn summarized(
+    shown: &Shown,
     draft: &Draft,
     capture: &capture::Capture,
-    caller: &Caller,
-    deps: &Deps<'_>,
-) -> Result<(tasks::Answers, Vec<tasks::Row>, comparison::Answers), Refusal> {
-    let answers = tasks::evaluate(shown, capture.jobs.as_ref(), caller, deps).await?;
+    answers: &tasks::Answers,
+) -> Result<(Vec<tasks::Row>, comparison::Answers), Refusal> {
     let view = View::new(draft, &shown.known.subjects);
-    let mut summary = comparison::Answers::read(shown, &view, &answers, capture)?;
-    let rows = tasks::rows(shown, &view, &answers);
+    let mut summary = comparison::Answers::read(shown, &view, answers, capture)?;
+    let rows = tasks::rows(shown, &view, answers);
     summary.rows(&rows);
-    Ok((answers, rows, summary))
+    Ok((rows, summary))
 }
 
 /// Only one evaluation of many tasks runs at a time; the next one waits here.

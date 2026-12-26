@@ -19,6 +19,7 @@ const PAID: &str = "example-provider";
 const PLAN: &str = "example-subscription";
 
 mod account_states_tests;
+mod blocking_threads_tests;
 mod decision_task_tests;
 mod draft_effects_tests;
 mod live_page_tests;
@@ -1046,7 +1047,9 @@ async fn evaluated(
 ) -> Vec<String> {
     let shown = Shown::read(draft, accounts, deps, PageState::Ready).unwrap();
     let shown = Arc::new(shown);
-    let answers = tasks::evaluate(&shown, None, caller, deps).await.unwrap();
+    let answers = tasks::evaluate(&shown, None, caller, &OwnedDeps::from(deps))
+        .await
+        .unwrap();
     let view = View::new(draft, &shown.known.subjects);
     let mut found: Vec<_> = answers
         .iter()
