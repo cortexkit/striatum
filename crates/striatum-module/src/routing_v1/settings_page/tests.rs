@@ -1047,7 +1047,9 @@ async fn evaluated(
 ) -> Vec<String> {
     let shown = Shown::read(draft, accounts, deps, PageState::Ready).unwrap();
     let shown = Arc::new(shown);
-    let answers = tasks::evaluate(&shown, None, caller, deps).await.unwrap();
+    let answers = tasks::evaluate(&shown, None, caller, &OwnedDeps::from(deps))
+        .await
+        .unwrap();
     let view = View::new(draft, &shown.known.subjects);
     let mut found: Vec<_> = answers
         .iter()

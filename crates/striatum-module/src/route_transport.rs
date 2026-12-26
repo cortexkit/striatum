@@ -239,8 +239,9 @@ pub(super) async fn handle_frame(
             // Data-plane request on a route channel. Spawn so a slow selection
             // never head-of-line-blocks another route, and run the handler on
             // the blocking pool because it calls the SQLite store synchronously
-            // (see run_route_handler_off_async_workers). Reading frames and
-            // forwarding replies stay on this async task.
+            // (see run_route_handler_off_async_workers). Reading frames,
+            // forwarding replies and the waits of a settings request stay on
+            // this async task.
             let writer = writer.clone();
             let quota_cache = Arc::clone(quota_cache);
             let store = Arc::clone(store);
@@ -253,7 +254,11 @@ pub(super) async fn handle_frame(
             let caller = routing_v1::Caller::for_route(channel, route_epoch);
             let handler = async move {
                 answer_route_request(&writer, ver, channel, route_epoch, corr, |reply| {
-                    run_route_handler_off_async_workers(async move {
+                    // A settings request comes back from the checks it shares
+                    // with every other request. It is then answered from this
+                    // task, so that it holds no blocking thread while it waits.
+                    let settings_reply = reply.clone();
+                    let checked = run_route_handler_off_async_workers(async move {
                         let request = routing_v1::parse_route_body(&frame.body);
                         let parsed = request.as_ref().unwrap_or(&serde_json::Value::Null);
                         routing_v1::record_call(parsed, &caller, &store)?;
@@ -280,7 +285,8 @@ pub(super) async fn handle_frame(
                                 corr,
                                 refusal,
                             )
-                            .await;
+                            .await
+                            .map(|()| None);
                         }
                         let deps = routing_v1::Deps {
                             quota_cache: &quota_cache,
@@ -308,7 +314,8 @@ pub(super) async fn handle_frame(
                                 corr,
                                 refusal,
                             )
-                            .await;
+                            .await
+                            .map(|()| None);
                         }
                         // Both request surfaces choose from the same catalog, so
                         // its trust is checked once, before either handler and
@@ -339,9 +346,19 @@ pub(super) async fn handle_frame(
                                 corr,
                                 refusal,
                             )
-                            .await;
+                            .await
+                            .map(|()| None);
                         }
                         routing_v1::runners::refresh_admission_tiers(parsed, &caller, &deps).await;
+                        if let Some(settings) = routing_v1::SettingsRequest::new(
+                            &frame,
+                            route_epoch,
+                            parsed,
+                            &caller,
+                            &deps,
+                        ) {
+                            return Ok(Some(settings));
+                        }
                         if routing_v1::claims_request(parsed) {
                             return routing_v1::serve_request(
                                 frame,
@@ -351,7 +368,8 @@ pub(super) async fn handle_frame(
                                 &reply,
                                 &deps,
                             )
-                            .await;
+                            .await
+                            .map(|()| None);
                         }
                         select::handle_legacy_request(
                             frame,
@@ -366,7 +384,14 @@ pub(super) async fn handle_frame(
                             &broca_credentials,
                         )
                         .await
-                    })
+                        .map(|()| None)
+                    });
+                    async move {
+                        match checked.await? {
+                            Some(settings) => settings.serve(&settings_reply).await,
+                            None => Ok(()),
+                        }
+                    }
                 })
                 .await;
             };

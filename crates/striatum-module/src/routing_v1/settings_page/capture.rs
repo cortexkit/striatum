@@ -3,6 +3,7 @@
 use super::*;
 use crate::account_selection::Sweep;
 use crate::broca_credentials::{BrocaCredentials, SharedBrocaCredentials};
+use crate::catalog_trust::{page_catalog_with, Finding};
 use crate::routing_v1::consumers;
 use std::sync::Mutex;
 use std::time::Duration;
@@ -28,12 +29,9 @@ pub(super) struct Current {
 }
 
 impl Current {
-    pub async fn read(deps: &Deps<'_>) -> Result<Self, Refusal> {
-        let (catalog, credentials) = crate::catalog_trust::page_catalog_with(
-            deps.broca_credentials,
-            BrocaCredentials::snapshot,
-        )
-        .await;
+    pub fn read(finding: &Finding, deps: &Deps<'_>) -> Result<Self, Refusal> {
+        let (catalog, credentials) =
+            page_catalog_with(deps.broca_credentials, finding, BrocaCredentials::snapshot);
         if credentials.listing_version().is_none() {
             let mut refusal = provider_refusal(
                 "routing_not_ready",
@@ -66,7 +64,7 @@ impl Current {
         .then(|| (previous.clone(), kept.answers.clone()))
     }
 
-    pub async fn capture(self, saved: &Draft, deps: &Deps<'_>) -> Result<Arc<Capture>, Refusal> {
+    pub fn capture(self, saved: &Draft, deps: &Deps<'_>) -> Result<Arc<Capture>, Refusal> {
         let started = Instant::now();
         let now = super::super::now_ms();
         let profiles = crate::task_profile_refresh::cache().snapshot();
@@ -87,7 +85,7 @@ impl Current {
             .store
             .observed_catalog_facts(&self.facts, now as f64)
             .map_err(store_refusal)?;
-        let jobs = jobs::read_at(deps, now).await;
+        let jobs = jobs::read_at(deps, now).map(Arc::new);
         Ok(Arc::new(Capture {
             started,
             now,
@@ -119,7 +117,7 @@ pub(super) struct Capture {
     facts: Arc<CatalogFactsSnapshot>,
     observed: Vec<ModelFact>,
     profiles: Arc<crate::task_profile_refresh::ProfileSnapshot>,
-    pub jobs: Option<jobs::Jobs>,
+    pub jobs: Option<Arc<jobs::Jobs>>,
     accounts: Sweep,
     quota_cache: crate::SharedQuotaCache,
 }
@@ -133,13 +131,13 @@ impl Capture {
                 && captured.runner_declarations == current.runner_declarations)
     }
 
-    pub fn deps<'a>(&'a self, deps: &Deps<'a>) -> Deps<'a> {
-        Deps {
-            quota_cache: &self.quota_cache,
-            broca_credentials: &self.credentials,
-            store: deps.store,
-            routing_config_path: deps.routing_config_path,
-            operator_config_path: deps.operator_config_path,
+    /// `deps` with the captured quota readings and logins in place of the live
+    /// ones.
+    pub fn deps(&self, deps: &OwnedDeps) -> OwnedDeps {
+        OwnedDeps {
+            quota_cache: self.quota_cache.clone(),
+            broca_credentials: self.credentials.clone(),
+            ..deps.clone()
         }
     }
 

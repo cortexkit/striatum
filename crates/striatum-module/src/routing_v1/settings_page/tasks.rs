@@ -129,13 +129,36 @@ enum Done {
     Panel(&'static str, Seated),
 }
 
+/// Every part of one evaluation, with the demands its picks are asked for.
+type Parts = Vec<(Part, Vec<DemandPoint>)>;
+
+/// Ask routing about every task shown, for the difficulties the recorded `jobs`
+/// had.
 pub(super) async fn evaluate(
     shown: &Arc<Shown>,
-    jobs: Option<&Jobs>,
+    jobs: Option<Arc<Jobs>>,
     caller: &Caller,
-    deps: &Deps<'_>,
-) -> Result<Answers, Refusal> {
-    let mut answers: Vec<Answer> = shown
+    deps: &OwnedDeps,
+) -> Result<Answers, Unanswered> {
+    let asked = Arc::clone(shown);
+    let (mut answers, parts) =
+        on_blocking_thread(move || Ok(questions(&asked, jobs.as_deref()))).await?;
+    for (task, done) in run(shown, parts, caller, deps).await? {
+        match done {
+            Done::Picks(preview) => answers[task].preview = Some(preview),
+            Done::Panel(class, seated) => {
+                answers[task].panels.insert(class, seated);
+            }
+        }
+    }
+    let ids = shown.tasks.iter().map(|task| task.id.clone());
+    Ok(ids.zip(answers).collect())
+}
+
+/// The answers as far as the recorded `jobs` give them, one for each task, and
+/// the parts whose results complete them.
+fn questions(shown: &Shown, jobs: Option<&Jobs>) -> (Vec<Answer>, Parts) {
+    let answers: Vec<Answer> = shown
         .tasks
         .iter()
         .map(|task| {
@@ -153,8 +176,8 @@ pub(super) async fn evaluate(
             }
         })
         .collect();
+    let mut parts = Vec::new();
     if shown.ready() {
-        let mut parts = Vec::new();
         for (at, task) in shown.tasks.iter().enumerate() {
             let points = match task.kind {
                 Kind::Work | Kind::Decision => points(&answers[at]),
@@ -177,31 +200,35 @@ pub(super) async fn evaluate(
                 parts.push((Part::Panel { task: at, class }, Vec::new()));
             }
         }
-        for (task, done) in run(shown, parts, caller, deps).await? {
-            match done {
-                Done::Picks(preview) => answers[task].preview = Some(preview),
-                Done::Panel(class, seated) => {
-                    answers[task].panels.insert(class, seated);
-                }
-            }
-        }
     }
-    let ids = shown.tasks.iter().map(|task| task.id.clone());
-    Ok(ids.zip(answers).collect())
+    (answers, parts)
 }
 
 /// A quick setup level is a share of the strongest automatic score after any
 /// plans are switched. The prepared previews know the scores without replaying jobs.
 pub(super) async fn strongest(
     shown: &Arc<Shown>,
-    view: &View<'_>,
+    draft: &Draft,
     caller: &Caller,
-    deps: &Deps<'_>,
+    deps: &OwnedDeps,
 ) -> Result<Option<f64>, Refusal> {
     if !shown.ready() {
         return Ok(None);
     }
-    let parts = shown
+    let parts = automatic_picks(shown, &View::new(draft, &shown.known.subjects));
+    Ok(run(shown, parts, caller, deps)
+        .await?
+        .into_iter()
+        .filter_map(|(_, done)| match done {
+            Done::Picks(preview) => preview.quality.map(|quality| quality.strongest.elo),
+            Done::Panel(..) => None,
+        })
+        .filter(|score| *score > 0.0)
+        .max_by(f64::total_cmp))
+}
+
+fn automatic_picks(shown: &Shown, view: &View<'_>) -> Parts {
+    shown
         .tasks
         .iter()
         .enumerate()
@@ -215,16 +242,7 @@ pub(super) async fn strongest(
                 Vec::new(),
             )
         })
-        .collect();
-    Ok(run(shown, parts, caller, deps)
-        .await?
-        .into_iter()
-        .filter_map(|(_, done)| match done {
-            Done::Picks(preview) => preview.quality.map(|quality| quality.strongest.elo),
-            Done::Panel(..) => None,
-        })
-        .filter(|score| *score > 0.0)
-        .max_by(f64::total_cmp))
+        .collect()
 }
 
 fn points(answer: &Answer) -> Vec<DemandPoint> {
@@ -245,21 +263,22 @@ fn points(answer: &Answer) -> Vec<DemandPoint> {
 }
 
 /// Work through the parts on the blocking pool, where the scoring can't hold up
-/// a runtime worker. The caller waits on its own blocking thread.
+/// a runtime worker. The caller must not hold a thread of that pool: with
+/// every thread held by a caller, no part would ever start.
 async fn run(
     shown: &Arc<Shown>,
-    parts: Vec<(Part, Vec<DemandPoint>)>,
+    parts: Parts,
     caller: &Caller,
-    deps: &Deps<'_>,
+    deps: &OwnedDeps,
 ) -> Result<Vec<(usize, Done)>, Refusal> {
     let processors = std::thread::available_parallelism().map_or(1, usize::from);
-    let threads = MOST_THREADS.min(processors / 2).min(parts.len()).max(1);
+    let threads = MOST_THREADS.min(processors / 2).max(1).min(parts.len());
     let parts = Arc::new(parts);
     let next = Arc::new(AtomicUsize::new(0));
     let workers: Vec<_> = (0..threads)
         .map(|_| {
             let (shown, parts, next) = (Arc::clone(shown), Arc::clone(&parts), Arc::clone(&next));
-            let (caller, deps) = (caller.clone(), OwnedDeps::from(deps));
+            let (caller, deps) = (caller.clone(), deps.clone());
             tokio::spawn(crate::run_route_handler_off_async_workers(async move {
                 let deps = deps.borrow();
                 let mut done = Vec::new();

@@ -74,7 +74,7 @@ impl Trust {
 
 /// What is known about the catalog's trust at one moment.
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum Finding {
+pub(crate) enum Finding {
     Recorded(Trust),
     /// Model Catalog answered without a trust record: a version from before it
     /// kept one.
@@ -353,19 +353,29 @@ impl CatalogTrust {
         remember(&mut known, Instant::now(), finding);
     }
 
-    async fn current(self: &Arc<Self>, credentials: &SharedBrocaCredentials) -> Finding {
+    /// What is known without asking Model Catalog. This can read the file, so it
+    /// blocks like [`Self::read`].
+    fn on_record(&self) -> Option<Finding> {
         if let Some(finding) = self.recent() {
-            return finding;
+            return Some(finding);
         }
         if let Some(trust) = self.read() {
-            return Finding::Recorded(trust);
+            return Some(Finding::Recorded(trust));
         }
-        {
-            let known = self.known();
-            if known.older && !known.withdrawn {
-                return Finding::Older;
-            }
+        let known = self.known();
+        (known.older && !known.withdrawn).then_some(Finding::Older)
+    }
+
+    /// What is known, for a caller that may block. The file is read on the
+    /// calling thread.
+    async fn current(self: &Arc<Self>, credentials: &SharedBrocaCredentials) -> Finding {
+        match self.on_record() {
+            Some(finding) => finding,
+            None => self.asked(credentials).await,
         }
+    }
+
+    async fn asked(self: &Arc<Self>, credentials: &SharedBrocaCredentials) -> Finding {
         self.ask(credentials).await;
         self.recent().unwrap_or_else(|| {
             let mut known = self.known();
@@ -544,7 +554,7 @@ pub(crate) async fn check(
 }
 
 /// Whether the loaded catalog may be used, with the credentials it was judged
-/// with. This wakes the refresh loop when only the loop can change the answer.
+/// with.
 async fn judge(
     credentials: &SharedBrocaCredentials,
 ) -> (
@@ -553,11 +563,24 @@ async fn judge(
 ) {
     let trust = Arc::clone(&lock(credentials).catalog_trust);
     let finding = trust.current(credentials).await;
+    judged(credentials, &finding)
+}
+
+/// [`judge`] once the catalog's trust is known. This wakes the refresh loop when
+/// only the loop can change the answer.
+fn judged<'a>(
+    credentials: &'a SharedBrocaCredentials,
+    finding: &Finding,
+) -> (
+    Result<(), Refused>,
+    std::sync::MutexGuard<'a, BrocaCredentials>,
+) {
     let guard = lock(credentials);
+    let trust = &guard.catalog_trust;
     if std::mem::take(&mut trust.known().unannounced) {
         guard.catalog_rebind_wake.notify_one();
     }
-    let verdict = verdict(&finding, &guard.loaded_trust());
+    let verdict = verdict(finding, &guard.loaded_trust());
     if verdict == Err(Refused::Changed) && trust.should_wake() {
         guard.catalog_rebind_wake.notify_one();
     }
@@ -586,17 +609,28 @@ pub(crate) struct PageCatalog {
     pub version: Option<String>,
 }
 
-/// The catalog as the settings page's operations report it. It waits for Model
-/// Catalog no longer than [`check`] does.
-pub(crate) async fn page_catalog(credentials: &SharedBrocaCredentials) -> PageCatalog {
-    page_catalog_with(credentials, |_| ()).await.0
+/// What is known about the catalog's trust, for the settings page's operations.
+/// They ask from async code, so that nothing holds a blocking thread while it
+/// waits for Model Catalog. The wait is no longer than in [`check`].
+pub(crate) async fn page_finding(credentials: &SharedBrocaCredentials) -> Finding {
+    let trust = Arc::clone(&lock(credentials).catalog_trust);
+    match trust.blocking(CatalogTrust::on_record).await {
+        Some(finding) => finding,
+        None => trust.asked(credentials).await,
+    }
 }
 
-pub(crate) async fn page_catalog_with<T>(
+/// The catalog as the settings page's operations report it.
+pub(crate) fn page_catalog(credentials: &SharedBrocaCredentials, finding: &Finding) -> PageCatalog {
+    page_catalog_with(credentials, finding, |_| ()).0
+}
+
+pub(crate) fn page_catalog_with<T>(
     credentials: &SharedBrocaCredentials,
+    finding: &Finding,
     snapshot: impl FnOnce(&BrocaCredentials) -> T,
 ) -> (PageCatalog, T) {
-    let (verdict, guard) = judge(credentials).await;
+    let (verdict, guard) = judged(credentials, finding);
     let state = match verdict {
         Err(Refused::Withdrawn | Refused::Unknown) => PageState::Withdrawn,
         Err(Refused::Changed | Refused::Pending | Refused::Unchecked) => PageState::NotLoaded,

@@ -19,11 +19,14 @@ use super::task_preview::{
     preview, without_quota, Candidate, DemandPoint, Fit, PointOutcome, PreviewRefusal, Reach,
     Readiness, RouteChoice, TaskPreview, TaskRequest,
 };
-use super::{provider_refusal, refuse_unknown_members, select, store_refusal, Caller, Deps};
+use super::{
+    on_blocking_thread, provider_refusal, refuse_unknown_members, select, store_refusal, Caller,
+    Deps, OwnedDeps, Unanswered,
+};
 use crate::account_selection::Sweep;
-use crate::catalog_trust::{page_catalog, PageState};
+use crate::catalog_trust::{page_catalog, page_finding, Finding, PageState};
 use crate::config_overrides::LiveConfig;
-use crate::settings_page::{open_draft, panel_classes, HEAD};
+use crate::settings_page::{open_draft, panel_classes, Draft, HEAD};
 
 const MEMBERS: &[&str] = &["base", "edits", "task", "iq", "eq", "class", "out_of_quota"];
 
@@ -226,21 +229,41 @@ impl From<&RouteChoice> for Route {
 }
 
 pub(super) async fn simulate(
-    params: &Value,
-    caller: &Caller,
-    deps: &Deps<'_>,
-) -> Result<Value, Refusal> {
-    if !super::reads::local_settings_client(caller) {
+    params: Value,
+    caller: Caller,
+    deps: OwnedDeps,
+) -> Result<Value, Unanswered> {
+    if !super::reads::local_settings_client(&caller) {
         return Err(provider_refusal(
             "not_permitted",
             "Only the settings screen on this computer can simulate a job.",
-        ));
+        )
+        .into());
     }
-    let request = Request::parse(params)?;
-    let draft = open_draft(params, deps.routing_config_path, true)?;
-    request.check_task(draft.config())?;
+    let (request, draft, deps) = on_blocking_thread(move || {
+        let request = Request::parse(&params)?;
+        let draft = open_draft(&params, &deps.routing_config_path, true)?;
+        request.check_task(draft.config())?;
+        Ok((request, draft, deps))
+    })
+    .await?;
     let _turn = super::settings_page::turn().await;
-    let mut catalog = page_catalog(deps.broca_credentials).await;
+    let finding = page_finding(&deps.broca_credentials).await;
+    Ok(crate::run_route_handler_off_async_workers(async move {
+        Ok(reply(&request, &draft, &finding, &caller, &deps.borrow()).await)
+    })
+    .await??)
+}
+
+/// Work out the reply on one blocking thread.
+async fn reply(
+    request: &Request,
+    draft: &Draft,
+    finding: &Finding,
+    caller: &Caller,
+    deps: &Deps<'_>,
+) -> Result<Value, Refusal> {
+    let mut catalog = page_catalog(deps.broca_credentials, finding);
     let answer = if catalog.state == PageState::Ready {
         check_listing(deps)?;
         let mut accounts = Sweep::capture(deps.store).map_err(store_refusal)?;
@@ -249,8 +272,8 @@ pub(super) async fn simulate(
         if request.class.is_some() {
             accounts = accounts.sharing_answers();
         }
-        // Keep the preview's large future off the dispatcher's stack.
-        Box::pin(Simulation::new(&request, draft.config(), accounts, caller, deps)?.run()).await?
+        // Keep the preview's large future off this thread's stack.
+        Box::pin(Simulation::new(request, draft.config(), accounts, caller, deps)?.run()).await?
     } else {
         None
     };

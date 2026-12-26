@@ -667,6 +667,111 @@ fn reply_frame(
     .map_err(|error| ModuleError::Message(error.to_string()))
 }
 
+/// A request of the settings screen that passed the checks every request gets.
+///
+/// Its evaluation waits for its turn and for several threads. It therefore runs
+/// as async code that uses blocking threads only for single steps. Waiting on a
+/// blocking thread instead would leave none for the work waited for, once such
+/// requests hold them all.
+pub(crate) struct SettingsRequest {
+    ver: u8,
+    channel: u16,
+    corr: u64,
+    route_epoch: u32,
+    operation: &'static str,
+    params: Value,
+    caller: Caller,
+    deps: OwnedDeps,
+}
+
+impl SettingsRequest {
+    /// `None` for every request that isn't one of the settings screen's.
+    pub(crate) fn new(
+        frame: &Frame,
+        route_epoch: u32,
+        request: &Value,
+        caller: &Caller,
+        deps: &Deps<'_>,
+    ) -> Option<Self> {
+        let method = request.get("method").and_then(Value::as_str)?;
+        let operation = [
+            crate::ROUTE_SETTINGS_PAGE_OP,
+            crate::ROUTE_SETTINGS_SIMULATE_OP,
+        ]
+        .into_iter()
+        .find(|operation| *operation == method)?;
+        Some(Self {
+            ver: frame.header.ver,
+            channel: frame.header.channel,
+            corr: frame.header.corr,
+            route_epoch,
+            operation,
+            params: request.get("params").cloned().unwrap_or(Value::Null),
+            caller: caller.clone(),
+            deps: OwnedDeps::from(deps),
+        })
+    }
+
+    /// Answer on `writer`. This must not be driven by a blocking thread.
+    pub(crate) async fn serve(self, writer: &mpsc::Sender<Frame>) -> Result<(), ModuleError> {
+        let Self {
+            ver,
+            channel,
+            corr,
+            route_epoch,
+            operation,
+            params,
+            caller,
+            deps,
+        } = self;
+        let answer = if operation == crate::ROUTE_SETTINGS_PAGE_OP {
+            settings_page::serve(params, caller, deps).await
+        } else {
+            settings_simulate::simulate(params, caller, deps).await
+        };
+        let reply = match answer {
+            Ok(answer) => Ok(answer),
+            Err(Unanswered::Refused(refusal)) => Err(name_storage_fault(operation, refusal)),
+            Err(Unanswered::Stopped(error)) => return Err(error),
+        };
+        // The page of a large catalog is long enough to hold up a runtime worker.
+        let reply = crate::run_route_handler_off_async_workers(async move {
+            let (ty, body) = encoded(reply)?;
+            reply_frame(ver, ty, channel, route_epoch, corr, body)
+        })
+        .await?;
+        send(writer, reply).await
+    }
+}
+
+/// Why a settings request has no answer.
+#[derive(Debug)]
+enum Unanswered {
+    Refused(Refusal),
+    /// A thread working on it panicked or never ran.
+    Stopped(ModuleError),
+}
+
+impl From<Refusal> for Unanswered {
+    fn from(refusal: Refusal) -> Self {
+        Self::Refused(refusal)
+    }
+}
+
+impl From<ModuleError> for Unanswered {
+    fn from(error: ModuleError) -> Self {
+        Self::Stopped(error)
+    }
+}
+
+/// Run one step of a settings request on a blocking thread. The step must not
+/// wait for another thread.
+async fn on_blocking_thread<T: Send + 'static>(
+    step: impl FnOnce() -> Result<T, Refusal> + Send + 'static,
+) -> Result<T, Unanswered> {
+    Ok(crate::run_route_handler_off_async_workers(async move { Ok(step()) }).await??)
+}
+
 /// The name that calls to operations routing doesn't serve are counted under.
 /// The caller chooses the text it sends, so counting that text would let it add
 /// a stored row, of any length, with every call.
@@ -764,10 +869,6 @@ async fn answer_inner(
         ops::ROUTE_HEAD_CHOICES => reads::head_choices(params, deps),
         crate::ROUTE_ACCOUNT_CHOICES_OP => account_choices::list(params, caller, deps),
         crate::ROUTE_LADDER_CHOICES_OP => reads::ladder_choices(params, caller, deps),
-        crate::ROUTE_SETTINGS_PAGE_OP => settings_page::serve(params, caller, deps).await,
-        crate::ROUTE_SETTINGS_SIMULATE_OP => {
-            settings_simulate::simulate(params, caller, deps).await
-        }
         ops::ROUTE_CONSUMER_MODELS => reads::consumer_models(params, caller, deps),
         ops::ROUTE_MEDIA_CHOICES => media_choices::list(params, caller, deps),
         other => Err(Refusal::new(
