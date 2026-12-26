@@ -23,6 +23,10 @@ const AFFINITY_READ_SQL: &str = "SELECT decision_id FROM routing_v1_affinity
     WHERE principal=?1 AND consumer=?2 AND affinity=?3 AND ended_at_ms IS NULL";
 const ADMISSION_READ_SQL: &str = "SELECT body_json, answer_json FROM routing_v1_admission
     WHERE principal=?1 AND admission_id=?2";
+const SELECTION_ADMISSION_SQL: &str = "SELECT principal, admission_id, answer_json
+    FROM routing_v1_admission
+    WHERE json_valid(body_json) AND json_extract(body_json, '$.decision_id') = ?1
+    ORDER BY created_at_ms DESC, rowid DESC LIMIT 1";
 const BOUND_ACCOUNT_DECISION_SQL: &str = "SELECT d.decision_json
     FROM account_admission AS a
     LEFT JOIN account_decision AS d ON d.decision_id = a.decision_id
@@ -219,20 +223,14 @@ impl SqliteRouteStateStore {
         decision_id: &str,
     ) -> RouteStateResult<Option<V1SelectionAdmission>> {
         self.store
-            .with_conn(|c: &Connection| {
-                c.query_row(
-                    "SELECT principal, admission_id, answer_json FROM routing_v1_admission
-                 WHERE json_extract(body_json, '$.decision_id') = ?1
-                 ORDER BY created_at_ms DESC, rowid DESC LIMIT 1",
-                    params![decision_id],
-                    |row| {
-                        Ok(V1SelectionAdmission {
-                            principal: row.get(0)?,
-                            admission_id: row.get(1)?,
-                            answer_json: row.get(2)?,
-                        })
-                    },
-                )
+            .with_read(|c: &Connection| {
+                c.query_row(SELECTION_ADMISSION_SQL, params![decision_id], |row| {
+                    Ok(V1SelectionAdmission {
+                        principal: row.get(0)?,
+                        admission_id: row.get(1)?,
+                        answer_json: row.get(2)?,
+                    })
+                })
                 .optional()
             })
             .map_err(err)
@@ -568,6 +566,62 @@ mod tests {
                 })
                 .unwrap();
         }
+    }
+
+    #[test]
+    fn selection_admission_explanation_seeks_by_decision_in_latest_first_order() {
+        let store = store("selection-admission-plan");
+        let plan: Vec<String> = store
+            .store
+            .with_read(|c| {
+                let mut statement =
+                    c.prepare(&format!("EXPLAIN QUERY PLAN {SELECTION_ADMISSION_SQL}"))?;
+                let steps = statement.query_map(["selection"], |row| row.get(3))?;
+                steps.collect()
+            })
+            .unwrap();
+        assert_eq!(plan.len(), 1, "{plan:?}");
+        assert!(
+            plan[0].starts_with(
+                "SEARCH routing_v1_admission USING INDEX routing_v1_admission_by_decision_time"
+            ),
+            "{plan:?}"
+        );
+    }
+
+    #[test]
+    fn selection_admission_explanation_keeps_last_row_at_equal_times() {
+        let store = store("selection-admission-order");
+        let mut selection = decision("selection", None);
+        selection.created_at_ms = 100;
+        selection.expires_at_ms = 200;
+        store.v1_record_decision(&selection).unwrap();
+        let bound = r#"{"decision_id":"selection"}"#;
+        for (admission, body, at) in [
+            ("first", bound, 90),
+            ("last-tie", bound, 90),
+            ("older-time", bound, 80),
+            ("other-selection", r#"{"decision_id":"other"}"#, 110),
+            ("continued", r#"{"previous_decision_id":"selection"}"#, 120),
+            ("malformed", "not json", 130),
+        ] {
+            store
+                .v1_record_admission(
+                    "reserved:runner",
+                    admission,
+                    &V1Recorded {
+                        body_json: body.into(),
+                        answer_json: format!(r#"{{"admission":"{admission}"}}"#),
+                    },
+                    at,
+                )
+                .unwrap();
+        }
+        let found = store.v1_selection_admission("selection").unwrap().unwrap();
+        assert_eq!(found.admission_id, "last-tie");
+        assert_eq!(found.principal, "reserved:runner");
+        assert_eq!(found.answer_json, r#"{"admission":"last-tie"}"#);
+        assert!(store.v1_selection_admission("missing").unwrap().is_none());
     }
 
     #[test]
