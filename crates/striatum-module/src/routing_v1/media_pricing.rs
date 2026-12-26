@@ -25,6 +25,11 @@ pub(super) struct Estimate {
 }
 
 impl Estimate {
+    /// What the whole job costs, or nothing when only a price per unit is known.
+    pub fn job_cost(&self) -> Option<f64> {
+        self.is_job_cost.then_some(self.cost)
+    }
+
     pub fn detail(&self) -> Value {
         if self.is_job_cost {
             serde_json::json!({"basis": self.basis, "estimated_task_usd": self.cost})
