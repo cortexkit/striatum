@@ -30,10 +30,8 @@ pub(in crate::routing_v1) struct DemandPoint {
 
 pub(in crate::routing_v1) struct TaskRequest<'a> {
     pub consumer: &'a str,
-    /// Settings to evaluate under, which may be patched copies.
-    pub live: Arc<LiveConfig>,
-    pub operator: Arc<LiveConfig>,
     pub accounts: &'a Sweep,
+    /// Also holds the settings to evaluate under, which may be patched copies.
     pub inputs: &'a select::RequestInputs,
     /// Consider only this runner, as `route.what_if`'s `runner` does.
     pub runner: Option<&'a str>,
@@ -278,14 +276,12 @@ pub(in crate::routing_v1) async fn preview_with_reach(
     let accounts = without_quota(
         request.accounts,
         request.out_of_quota,
-        &request.operator,
+        &request.inputs.operator_config,
         request.inputs,
         deps,
     )?;
     let query = select::preview::TaskQuery::new(request.points, request.cost_at, typical_eq);
     let view = select::Evaluation {
-        live_config: request.live.clone(),
-        operator_config: request.operator.clone(),
         accounts: &accounts,
         inputs: request.inputs,
         iq: 0.0,

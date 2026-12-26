@@ -832,7 +832,7 @@ Who may spend the API credit you bought at a provider, as a map from provider ID
 - **An empty list**, `{"deepseek": []}`: no task spends it. A run that would need it is refused with the name of this setting.
 - **A list of tasks**: only these may spend it, and only when they name one of the provider's models. At your spending limit such a run is refused instead of asking you. All other tasks are refused as with an empty list.
 
-Names match exactly; a task's dotted subgroups are not included. Granted and subscription balances stay open to every task. If you marked the key as covered by a plan, its bought balance stays closed except for the tasks you list. A key whose balances are all empty is used up, whatever you set here. Quota limits, billing refusals from the provider and concurrency limits still apply. This setting only applies on this computer and is never shared with your other computers. Default: empty.
+Names match exactly; a task's dotted subgroups are not included. Granted and subscription balances stay open to every task. If you marked the key as covered by a plan, its bought balance stays closed except for the tasks you list. Once all balances of a key are empty, its provider refuses requests, whatever you set here. Quota limits, billing refusals from the provider and concurrency limits still apply. This setting only applies on this computer and is never shared with your other computers. Default: empty.
 
 ### `/quality_at_100`
 

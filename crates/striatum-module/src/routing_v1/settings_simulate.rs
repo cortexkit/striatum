@@ -376,8 +376,6 @@ impl<'a> Simulation<'a> {
         preview(
             TaskRequest {
                 consumer: &self.request.task,
-                live: Arc::clone(self.config),
-                operator: Arc::clone(self.config),
                 accounts: &self.accounts,
                 inputs: &self.inputs,
                 runner: None,
@@ -476,8 +474,6 @@ impl<'a> Simulation<'a> {
             self.caller,
             self.deps,
             &super::panels::DryRun {
-                live_config: Arc::clone(self.config),
-                operator_config: Arc::clone(self.config),
                 accounts: &accounts,
                 inputs: &self.inputs,
                 profile_lookup: &select::live_profile_lookup,

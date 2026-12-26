@@ -302,8 +302,6 @@ pub(super) async fn what_if_with_profile_lookup(
             request["runners"] = json!([runner]);
         }
         let view = select::Evaluation {
-            live_config: live.clone(),
-            operator_config: operator.clone(),
             accounts: &accounts,
             inputs: &inputs,
             iq,
@@ -389,8 +387,6 @@ pub(super) async fn what_if_with_profile_lookup(
     super::task_preview_tests::assert_agrees(
         super::task_preview::TaskRequest {
             consumer: &params.consumer,
-            live: live.clone(),
-            operator: operator.clone(),
             accounts: &captured,
             inputs: &inputs,
             runner: params.runner.as_deref(),
@@ -415,8 +411,6 @@ pub(super) async fn what_if_with_profile_lookup(
     }
     if !panels.is_empty() {
         let dry = super::panels::DryRun {
-            live_config: live.clone(),
-            operator_config: operator.clone(),
             accounts: &accounts,
             inputs: &inputs,
             profile_lookup,

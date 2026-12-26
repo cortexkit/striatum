@@ -26,10 +26,11 @@ use super::AccountCommand;
 /// Give the command a method that calls the one of the same name on its
 /// transaction.
 macro_rules! through_sql {
-    ($(fn $name:ident($($arg:ident: $type:ty),* $(,)?) -> $answer:ty;)*) => {
+    ($($(#[$attribute:meta])* fn $name:ident($($arg:ident: $type:ty),* $(,)?) -> $answer:ty;)*) => {
         #[allow(clippy::too_many_arguments)]
         impl AccountCommand<'_> {
             $(
+                $(#[$attribute])*
                 pub(crate) fn $name(&self, $($arg: $type),*) -> $answer {
                     self.sql.$name($($arg),*)
                 }
@@ -196,6 +197,7 @@ through_sql! {
         owner: Option<&str>,
         admission: &str,
     ) -> RouteStateResult<bool>;
+    #[cfg(test)]
     fn grant_fence_rechecks(
         origins: &[FenceRecheck],
         now: i64,

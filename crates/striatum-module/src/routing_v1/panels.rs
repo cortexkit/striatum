@@ -65,11 +65,8 @@ pub(super) async fn select_panel(
         // a live probe or recovery test.
         let accounts =
             crate::account_selection::Sweep::capture(deps.store).map_err(store_refusal)?;
-        let inputs =
-            super::select::RequestInputs::read_with_config(deps, config.clone(), config.clone())?;
+        let inputs = super::select::RequestInputs::read_with_config(deps, config.clone(), config)?;
         let dry = DryRun {
-            live_config: inputs.live_config.clone(),
-            operator_config: config,
             accounts: &accounts,
             inputs: &inputs,
             profile_lookup: &super::select::live_profile_lookup,
@@ -179,8 +176,6 @@ pub(super) fn request_policy(
 /// select's evaluation path, which returns before recording a decision, taking
 /// a hold or acquiring a pool key, and no panel row is written.
 pub(super) struct DryRun<'a> {
-    pub live_config: Arc<crate::config_overrides::LiveConfig>,
-    pub operator_config: Arc<crate::config_overrides::LiveConfig>,
     pub accounts: &'a crate::account_selection::Sweep,
     pub inputs: &'a super::select::RequestInputs,
     pub profile_lookup: &'a super::select::ProfileLookup,
@@ -684,8 +679,6 @@ async fn evaluate_seat(
     // The seat request's requirements are the inert `iq: 0`; the evaluation's
     // demand must match it, as the live seat check reads it from the request.
     let view = super::select::Evaluation {
-        live_config: dry.live_config.clone(),
-        operator_config: dry.operator_config.clone(),
         accounts: dry.accounts,
         inputs: dry.inputs,
         iq: 0.0,

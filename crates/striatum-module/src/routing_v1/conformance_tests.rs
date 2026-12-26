@@ -641,14 +641,8 @@ impl Route {
             super::task_preview::TaskRequest {
                 consumer,
                 accounts: &crate::account_selection::Sweep::capture(deps.store).unwrap(),
-                inputs: &super::select::RequestInputs::read_with_config(
-                    &deps,
-                    live.clone(),
-                    operator.clone(),
-                )
-                .unwrap(),
-                live,
-                operator,
+                inputs: &super::select::RequestInputs::read_with_config(&deps, live, operator)
+                    .unwrap(),
                 runner: None,
                 points,
                 out_of_quota: &out_of_quota.iter().map(|id| (*id).to_owned()).collect(),

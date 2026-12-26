@@ -30,7 +30,8 @@ impl<T: Ord> Additions<T> {
     }
 }
 
-type Login = (String, String, Option<String>);
+/// Provider, account, plan, and for a key the version stored in the vault.
+type Login = (String, String, Option<String>, Option<String>);
 
 pub(crate) struct Logins {
     entries: Additions<Login>,
@@ -58,20 +59,26 @@ impl Logins {
             .iter()
             .flat_map(|row| {
                 let identity = state.credential_identities.get(&row.id).filter(|identity| {
+                    // The vault can keep a login active that its provider
+                    // refuses. It serves again once that mark is gone.
                     identity.active
                         && row.state == "active"
+                        && row.condition.is_none()
                         && row.categories.iter().any(|category| {
                             matches!(category.as_str(), "llm-provider" | "llm-gateway")
                         })
                 });
                 identity.into_iter().flat_map(|identity| {
+                    let key_version = crate::broca_credentials::api_key_refusal_fingerprint_of(row);
                     crate::broca_credentials::credential_providers(row, &state.catalog_providers)
                         .into_iter()
-                        .map(|provider| {
+                        .map(move |provider| {
                             (
                                 provider,
                                 identity.account_id.clone(),
                                 identity.plan_tier.clone(),
+                                // Replacing a key ends the refusals of the old one.
+                                key_version.clone(),
                             )
                         })
                 })

@@ -292,8 +292,6 @@ pub(super) type ProfileLookup =
     dyn Fn(&str, f64, &[ModelFact]) -> crate::select::TaskProfileLookup + Sync;
 
 pub(super) struct Evaluation<'a> {
-    pub live_config: std::sync::Arc<config_overrides::LiveConfig>,
-    pub operator_config: std::sync::Arc<config_overrides::LiveConfig>,
     pub accounts: &'a crate::account_selection::Sweep,
     pub inputs: &'a RequestInputs,
     pub iq: f64,

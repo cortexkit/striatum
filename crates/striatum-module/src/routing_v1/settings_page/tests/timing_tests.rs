@@ -354,8 +354,6 @@ async fn stages(harness: &Arc<Harness>, route: &Route) {
             preview(
                 TaskRequest {
                     consumer: &work.id,
-                    live: shown.config.clone(),
-                    operator: shown.config.clone(),
                     accounts: &shown.accounts,
                     inputs: &shown.inputs,
                     runner: None,

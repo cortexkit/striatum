@@ -58,6 +58,10 @@ impl World {
         if let Some((state, tier)) = a {
             credentials.push(login(CRED_A, A, state, tier));
         }
+        self.rows(view, credentials).await;
+    }
+
+    async fn rows(&self, view: &str, credentials: Vec<ListedCredential>) {
         let listing = ScopedCredentialListing {
             view: view.into(),
             credentials,
@@ -125,6 +129,52 @@ async fn supply_reactivated_login_wakes_after_admission_can_pick_it() {
     world.list("reauth-done", Some(("active", "pro"))).await;
     world.hints.next("a reactivated login").await;
     admitted_on_a(&world.admit("after-reactivation"), "cold_scored");
+    world.hints.none().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn supply_login_that_serves_again_wakes_after_admission_can_pick_it() {
+    let mut world = World::new().await;
+    world.initial_usage(true).await;
+    world.hints.none().await;
+    let mut marked = login(CRED_A, A, "active", "pro");
+    marked.condition = Some(cortexkit_claustrum_client::ListedCredentialCondition {
+        reason: "provider_ineligible".into(),
+        since_ms: world.now as u64,
+    });
+    world
+        .rows("marked", vec![login(CRED_B, B, "active", "pro"), marked])
+        .await;
+    world.hints.none().await;
+    assert_eq!(world.admit("while-marked")["account"]["account_id"], B);
+
+    world.list("mark-gone", Some(("active", "pro"))).await;
+    world.hints.next("a login that serves again").await;
+    admitted_on_a(&world.admit("after-the-mark"), "cold_scored");
+    world.hints.none().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn supply_replaced_key_wakes_and_a_renewed_sign_in_does_not() {
+    let mut world = World::new().await;
+    let rows = |key_version, login_version| {
+        let mut key = login("apikey:anthropic:example", "", "active", "");
+        key.account_id = None;
+        key.plan_tier = None;
+        key.refresh_adapter = None;
+        key.credential_type = "apikey".into();
+        key.auth_method = Some("apikey".into());
+        key.record_version = key_version;
+        let mut signed_in = login(CRED_B, B, "active", "pro");
+        signed_in.record_version = login_version;
+        vec![signed_in, key]
+    };
+    world.rows("first", rows(1, 1)).await;
+    world.hints.none().await;
+    world.rows("sign-in renewed", rows(1, 2)).await;
+    world.hints.none().await;
+    world.rows("key replaced", rows(2, 2)).await;
+    world.hints.next("a replaced key").await;
     world.hints.none().await;
 }
 

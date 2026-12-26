@@ -1,6 +1,7 @@
 //! A live hint for callers whose request was refused: asking again may work now,
 //! because new routing preferences apply or something new can serve (a login, a
-//! plan, a runner entry, a model or a first usage reading; see `supply_changed`).
+//! replaced key, a plan, a runner entry, a model or a first usage reading; see
+//! `supply_changed`).
 
 use std::{future::Future, sync::Arc, time::Duration};
 

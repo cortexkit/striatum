@@ -334,8 +334,6 @@ async fn answer(
         Part::Picks { task, notice_eq } => {
             let request = TaskRequest {
                 consumer: &shown.tasks[task].id,
-                live: shown.config.clone(),
-                operator: shown.config.clone(),
                 accounts: &shown.accounts,
                 inputs: &shown.inputs,
                 runner: None,
@@ -392,8 +390,6 @@ async fn seated(
             &shown.config,
         )?;
         let dry = panels::DryRun {
-            live_config: shown.config.clone(),
-            operator_config: shown.config.clone(),
             accounts: &accounts,
             inputs: &shown.inputs,
             profile_lookup: profiles,

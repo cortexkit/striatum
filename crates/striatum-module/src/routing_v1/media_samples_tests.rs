@@ -1245,6 +1245,63 @@ async fn capture_unavailable(samples: &mut Samples) {
         .await;
 }
 
+/// A missing key would need a person. A list that routing hasn't read yet only
+/// needs a moment, so the app may ask again by itself.
+#[tokio::test(start_paused = true)]
+async fn serving_bytes_match_media_not_ready_vectors() {
+    let _clock = crate::InjectedClock::set(NOW as u64);
+    let mut samples = Samples::default();
+    for case in [
+        "no-list-yet",
+        "list-from-before-a-sleep",
+        "vault-unreachable",
+    ] {
+        let harness = fixture();
+        let mut credentials = crate::broca_credentials::BrocaCredentials::default();
+        credentials.catalog_snapshot = harness
+            .credentials()
+            .lock()
+            .unwrap()
+            .catalog_snapshot
+            .clone();
+        let rows = super::super::listing(vec![super::super::key("opaque-media")], true);
+        match case {
+            "no-list-yet" => {}
+            "list-from-before-a-sleep" => {
+                credentials.apply_listing(&rows, NOW as u64 - 8 * 60 * 60 * 1_000);
+            }
+            _ => {
+                credentials.apply_listing(&rows, NOW as u64);
+                credentials.note_failure("synthetic listing failure");
+            }
+        }
+        harness.set_credentials(credentials);
+        let phone = harness.bind(reserved("callosum"), None).await;
+        let retry_after_ms = if case == "vault-unreachable" {
+            5_000
+        } else {
+            1_000
+        };
+        samples
+            .capture_method(
+                case,
+                &harness,
+                &phone,
+                "route.select",
+                &voice_request(),
+                Some((
+                    "routing_not_ready",
+                    Some(json!({"retryable":true, "retry_after_ms":retry_after_ms})),
+                )),
+            )
+            .await;
+    }
+    samples.verify_set(
+        "route-select-media-not-ready-v1",
+        "UPDATE_ROUTE_SELECT_MEDIA_NOT_READY_VECTORS",
+    );
+}
+
 #[tokio::test]
 async fn production_phone_voice_offer_uses_equal_catalog_grade_without_price() {
     let _clock = crate::InjectedClock::set(NOW as u64);
