@@ -282,6 +282,50 @@ fn request(id: &str) -> Value {
         "conversation_key":id,"admission_id":id,"initial_input_bytes":4096})
 }
 
+/// A side question shares the parent's key, not its spending reservation.
+#[tokio::test]
+async fn a_paid_side_question_gets_its_own_hold_and_replays_it() {
+    let (subject, runner) = setup(true, true).await;
+    let owner = Provider::register(
+        &subject.harness(),
+        running_owner(),
+        vec![
+            Some(allow()),
+            Some(json!({
+                "decision":"allow", "hold_id":"example-child", "hold_expires_at_ms":EXPIRES
+            })),
+        ],
+    )
+    .await;
+    let (parent, _) = start_continuation(&runner, "fixture-parent").await;
+    assert_eq!(parent["budget_hold"]["hold_id"], HOLD);
+    let mut child = request("fixture-child");
+    child["fork_of"] = json!({"admission_id":"fixture-parent"});
+    child["hold_wait_max_s"] = json!(0);
+    let (ty, answer) = runner.call("route.account_for", &child).await;
+    assert_eq!(ty, FrameType::Response, "{answer}");
+    assert_eq!(
+        answer["result"]["account"]["credential_id"],
+        parent["account"]["credential_id"]
+    );
+    assert_eq!(
+        answer["result"]["budget_hold"],
+        json!({"hold_id":"example-child","expires_at_ms":EXPIRES})
+    );
+    assert_eq!(runner.call("route.account_for", &child).await.1, answer);
+    let calls = owner.calls.lock().unwrap();
+    assert_eq!(calls.len(), 2, "{calls:?}");
+    for (call, id) in calls.iter().zip(["fixture-parent", "fixture-child"]) {
+        assert_eq!(call["method"], "budget.verdict");
+        assert_eq!(call["params"]["request_id"], id);
+        assert_eq!(
+            call["params"]["credential_id"],
+            parent["account"]["credential_id"]
+        );
+        assert!(call["params"].get("hold_id").is_none());
+    }
+}
+
 #[tokio::test]
 async fn paid_admission_returns_budget_hold_and_replays() {
     let (subject, runner) = setup(true, true).await;
