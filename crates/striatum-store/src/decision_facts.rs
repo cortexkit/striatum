@@ -25,6 +25,7 @@ use super::{err, SqliteRouteStateStore, V1Decision, NAMED_MODEL_EXPLANATION};
 
 /// What requests after a selection act on. Written once, with the binding.
 /// Unknown members are ignored, so that an older version can read a newer row.
+/// That doesn't hold for a new value of a known member: see [`DecisionKind`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DecisionFacts {
     pub kind: DecisionKind,
@@ -47,6 +48,10 @@ pub struct DecisionFacts {
     pub task: Option<TaskAttribution>,
 }
 
+/// A version that doesn't know a value can't read the facts that have it, and
+/// refuses every request on that decision as a store failure. Whoever adds a
+/// value here therefore first ships a version that reads it and never writes it,
+/// and writes it only once no older version can open the store again.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DecisionKind {

@@ -20,7 +20,9 @@ pub const BACKUP_EXCLUDABLE_TABLES: &[(&str, &str)] = &[
     (
         "account_decision",
         "account-selection decision history. Pins, admissions and holds name a decision id \
-         without a foreign key; only diagnostics and retention read this table",
+         without a foreign key; diagnostics and retention read this table, and a run that was \
+         admitted without a selection needs its row to move to another login: without it, \
+         the runner is told unknown_decision and selects again",
     ),
     (
         "account_observation",
