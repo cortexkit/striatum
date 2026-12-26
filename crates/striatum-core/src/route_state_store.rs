@@ -302,6 +302,11 @@ pub struct CooldownState {
 }
 
 /// Who named the model a decision selected.
+///
+/// It is stored with the decision. A version that doesn't know a value can't read
+/// such a decision, and refuses every request on it as a store failure. Whoever
+/// adds a value here therefore first ships a version that reads it and never
+/// writes it, and writes it only once no older version can open the store again.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ChosenBy {

@@ -306,6 +306,11 @@ pub(super) fn snapshot(harness: &Harness) -> Value {
                     .unwrap();
                 assert!(!full.detail_unreadable, "{id}");
                 row["requirements_json"] = recorded(&full.requirements_json);
+                // The recordings predate this mark. The refusals and picks that
+                // write it have tests of their own.
+                if let Some(members) = row["requirements_json"].as_object_mut() {
+                    members.remove(striatum_store::MODEL_CHOSEN_BY);
+                }
                 row["score_json"] = recorded(&full.score_json);
                 row["quota_signal_json"] = full
                     .quota_signal_json
@@ -313,9 +318,6 @@ pub(super) fn snapshot(harness: &Harness) -> Value {
                     .map_or(Value::Null, recorded);
                 let row = row.as_object_mut().unwrap();
                 row.remove("detail_z").unwrap();
-                // The recordings predate this mark. The refusals and picks that
-                // write it have tests of their own.
-                row.remove("model_chosen_by").unwrap();
             }
         }
         // The same for what later requests need, which older versions left in

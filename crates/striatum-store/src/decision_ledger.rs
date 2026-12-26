@@ -2,6 +2,10 @@
 //! This keeps the durable explanation and its query projections together,
 //! separate from the route health changes a decision outcome can trigger.
 
+use std::borrow::Cow;
+
+use striatum_core::route_state_store::ChosenBy;
+
 use super::*;
 
 /// Stored rejection detail stays useful without growing with every catalog route.
@@ -18,6 +22,25 @@ pub const RECENT_PARENT_FAILURES_SQL: &str =
      WHERE parent_session_id = ?1
        AND outcome_at >= ?2
      ORDER BY outcome_at DESC, decision_id DESC";
+
+/// The member of `requirements_json` that says who named a decision's model, a
+/// [`ChosenBy`]. Rows from before it have only their explanation for that. It
+/// isn't a column of its own: a new one would lie behind the compressed scoring
+/// detail, and SQLite reads through that detail to reach anything behind it.
+pub const MODEL_CHOSEN_BY: &str = "model_chosen_by";
+
+fn with_chosen_by(requirements_json: &str, chosen_by: Option<ChosenBy>) -> Cow<'_, str> {
+    let Some(chosen_by) = chosen_by else {
+        return requirements_json.into();
+    };
+    let Ok(mut members) =
+        serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(requirements_json)
+    else {
+        return requirements_json.into();
+    };
+    members.insert(MODEL_CHOSEN_BY.into(), chosen_by.as_str().into());
+    serde_json::Value::Object(members).to_string().into()
+}
 
 /// Retain actionable rejection detail within the ledger's fixed-size bound,
 /// then append one reason-count summary for the omitted tail.
@@ -242,6 +265,7 @@ impl LedgerRow {
         service_tier: Option<&BoundServiceTier>,
         identity: Option<&striatum_core::route_state_store::ProviderOutcome>,
     ) -> RouteStateResult<Self> {
+        let requirements_json = with_chosen_by(&input.requirements_json, input.model_chosen_by);
         Ok(Self {
             identity_json: identity
                 .map(serde_json::to_string)
@@ -251,7 +275,7 @@ impl LedgerRow {
             created_at: now_ms(),
             rejected_json: bound_rejected_json(&input.rejected_json),
             stored: decision_detail::split_detail(decision_detail::FullScoring {
-                requirements_json: &input.requirements_json,
+                requirements_json: &requirements_json,
                 score_json: &input.score_json,
                 quota_signal_json: input.quota_signal_json.as_deref(),
                 selected_route_key: input.selected_route_key.as_deref(),
@@ -277,8 +301,8 @@ impl LedgerRow {
                  quota_signal_json, policy_revision, anchor_version, catalog_fingerprint, created_at,
                  selected_harness, selected_workload, consumer, allowed_providers_json,
                  project_id, workdir, allowed_account_class, provider_identity_json, detail_z,
-                 model_chosen_by, service_tier_chosen, service_tier_accounts_json
-               ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25,?26,?27,?28,?29,?30,?31,?32,?33)",
+                 service_tier_chosen, service_tier_accounts_json
+               ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25,?26,?27,?28,?29,?30,?31,?32)",
             params![
                 self.id,
                 if input.decision_kind.is_empty() { "single" } else { &input.decision_kind },
@@ -310,9 +334,6 @@ impl LedgerRow {
                 input.allowed_account_class.as_str(),
                 self.identity_json,
                 self.stored.detail_z,
-                input
-                    .model_chosen_by
-                    .map(striatum_core::route_state_store::ChosenBy::as_str),
                 self.service_tier.as_ref().map(|bound| bound.tier.as_str()),
                 self.service_tier
                     .as_ref()

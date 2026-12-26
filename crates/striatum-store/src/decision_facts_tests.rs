@@ -184,7 +184,8 @@ fn a_selection_leaves_all_of_its_rows_or_none() {
         .store
         .with_writer_for_test(|conn| {
             conn.query_row(
-                "SELECT model_chosen_by, service_tier_chosen, service_tier_accounts_json
+                "SELECT json_extract(requirements_json,'$.model_chosen_by'),
+                        service_tier_chosen, service_tier_accounts_json
                  FROM model_route_decisions",
                 [],
                 |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
@@ -271,6 +272,58 @@ fn an_older_binding_has_the_facts_of_its_ledger_row_and_answer() {
     assert_eq!(rig.store.unbound_decision("older").unwrap(), None);
 }
 
+/// The answer names the level but not the logins that may serve it.
+#[test]
+fn an_older_binding_without_a_ledger_row_keeps_the_level_of_its_answer() {
+    let rig = rig("decision-facts-older-level");
+    for tier in ["standard", "fast"] {
+        rig.store
+            .v1_record_older_selection_for_test(
+                &binding(tier),
+                Some(&json!({"service_tier_chosen": tier}).to_string()),
+            )
+            .unwrap();
+        assert_eq!(
+            rig.store.decision_service_tier(tier).unwrap(),
+            Some((tier.into(), Vec::new()))
+        );
+    }
+}
+
+/// A run can outlive the ledger row and the answer that an older binding's
+/// facts are read from. The copy that a move makes has to have them itself.
+#[test]
+fn a_move_writes_the_facts_of_an_older_binding_into_its_copy() {
+    let rig = rig("decision-facts-older-move");
+    let answer = json!({"price": {"estimated_task_usd": 0.25}}).to_string();
+    rig.store
+        .record_decision_with_task_ref(
+            &ledger_input("older"),
+            Some("runner-one"),
+            None,
+            Some("task-one"),
+        )
+        .unwrap();
+    rig.store
+        .v1_record_older_selection_for_test(&binding("older"), Some(&answer))
+        .unwrap();
+    let logins = facts().service_tier.unwrap().logins;
+    rig.store
+        .record_service_tier("older", "fast", &logins)
+        .unwrap();
+    let older = rig.store.bound_decision("older").unwrap().unwrap().facts;
+    rig.store
+        .account_transaction(|tx| tx.link_continued_decision("older", "moved", 50, 60, &older))
+        .unwrap();
+    for id in ["older", "moved"] {
+        rig.store.forget_ledger_row_for_test(id).unwrap();
+    }
+    assert_eq!(
+        rig.store.bound_decision("moved").unwrap().unwrap().facts,
+        facts()
+    );
+}
+
 /// Uses the real migration chain, not the test-only open that adds later
 /// columns early.
 #[test]
@@ -311,32 +364,23 @@ fn migration_113_keeps_older_bindings_and_can_be_taken_back() {
         })
         .unwrap();
     drop(store);
-    for ((table, old), added) in tables
-        .iter()
-        .zip(&old_columns)
-        .zip(["facts_json", "model_chosen_by"])
-    {
-        let mut expected = old.clone();
-        expected.push(added.into());
-        assert_eq!(columns(table), expected);
-    }
+    // The ledger gets no column of its own. One behind the compressed scoring
+    // detail would make every read of it walk through that detail.
+    let [mut bindings, ledger] = old_columns.clone();
+    bindings.push("facts_json".into());
+    assert_eq!(tables.map(columns), [bindings, ledger]);
 
-    // The way back: take the two columns and the migration's record away, and
-    // the version before opens the store with every binding in it.
+    // The way back: take the column and the records of this migration and of
+    // every later one away, and the version before opens the store with every
+    // binding in it. The later ones only add or drop indexes.
     let raw = rusqlite::Connection::open(scratch.path().join("store.db")).unwrap();
-    raw.execute_batch(
-        "ALTER TABLE routing_v1_decision DROP COLUMN facts_json;
-         ALTER TABLE model_route_decisions DROP COLUMN model_chosen_by;",
+    raw.execute_batch("ALTER TABLE routing_v1_decision DROP COLUMN facts_json")
+        .unwrap();
+    raw.execute(
+        "DELETE FROM cortexkit_schema_version WHERE namespace = ?1 AND version > 112",
+        [crate::ROUTE_STATE_NAMESPACE],
     )
     .unwrap();
-    assert_eq!(
-        raw.execute(
-            "DELETE FROM cortexkit_schema_version WHERE namespace = ?1 AND version = 113",
-            [crate::ROUTE_STATE_NAMESPACE],
-        )
-        .unwrap(),
-        1
-    );
     drop(raw);
     assert_eq!(tables.map(columns), old_columns);
     let back = SqliteRouteStateStore::open_with_migrations(&descriptor, &before).unwrap();

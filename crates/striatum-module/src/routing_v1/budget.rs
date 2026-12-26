@@ -140,6 +140,9 @@ enum Phase {
         /// the run that it is for.
         places_hold: bool,
         estimate: Estimate,
+        /// The run on the pin when this attempt began, and the one there now.
+        seen_run: Option<String>,
+        run: Arc<Mutex<Option<ServedRun>>>,
         changed: Arc<Mutex<Option<Refusal>>>,
     },
     Hold(SpendLimitReached),
@@ -225,6 +228,9 @@ struct Allowed {
     hold: BudgetHold,
     /// Releasing it closes no hold that another admission needs.
     releasable: bool,
+    /// The hold of the run that the question was about, as it was before.
+    run_hold: Option<RunHold>,
+    seen_run: Option<String>,
     proposal: Proposal,
     asked: VerdictRequest,
     asked_unpriced: bool,
@@ -238,6 +244,7 @@ impl Allowed {
     fn mismatch(
         &self,
         proposal: &Proposal,
+        seen_run: Option<&str>,
         request: &VerdictRequest,
         unpriced: bool,
     ) -> Option<Refusal> {
@@ -248,6 +255,9 @@ impl Allowed {
         }
         if self.proposal.chosen_tier != proposal.chosen_tier {
             return Some(tier_moved());
+        }
+        if self.seen_run.as_deref() != seen_run {
+            return Some(run_moved());
         }
         let mut asked = self.asked.clone();
         asked.card = request.card;
@@ -280,6 +290,13 @@ fn price_moved() -> Refusal {
     Refusal::new(
         RefusalCode::parse("account_selection_unavailable"),
         "The expected price changed while routing was checking the spending limit. Retry the admission.",
+    )
+}
+
+fn run_moved() -> Refusal {
+    Refusal::new(
+        RefusalCode::parse("account_selection_unavailable"),
+        "The run on the chosen login ended or changed while routing was checking the spending limit. Retry the admission.",
     )
 }
 
@@ -406,7 +423,7 @@ impl Pass {
     }
 
     pub(crate) fn note_run(&self, served: Option<ServedRun>) {
-        if let Phase::Propose { run, .. } = &self.phase {
+        if let Phase::Propose { run, .. } | Phase::Commit { run, .. } = &self.phase {
             *run.lock().unwrap() = served;
         }
     }
@@ -550,8 +567,13 @@ impl Pass {
                 Err(AdmissionError::Budget)
             }
             Phase::Commit {
-                proposal, changed, ..
+                proposal,
+                seen_run,
+                run,
+                changed,
+                ..
             } => {
+                let live = run.lock().unwrap().clone();
                 let refusal = if credential_id != proposal.credential_id
                     || account_id != proposal.account_id
                     || fingerprint != proposal.fingerprint
@@ -559,6 +581,10 @@ impl Pass {
                     Some(moved())
                 } else if chosen_tier != proposal.chosen_tier.as_deref() {
                     Some(tier_moved())
+                } else if live.map(|run| run.admission_id) != *seen_run {
+                    // The hold is the run's. Once it has ended, somebody else
+                    // gives that hold back, and this work would spend without one.
+                    Some(run_moved())
                 } else {
                     None
                 };
@@ -742,6 +768,18 @@ impl Budget {
         }
     }
 
+    /// Whether nobody else gives back the hold from an answer about a run that
+    /// ended meanwhile. The end of an unused run can give its hold back before
+    /// the question is answered. The answer then placed a new hold under the
+    /// ended run's id.
+    fn left_behind(&self, run_hold: Option<&RunHold>, hold: &BudgetHold) -> bool {
+        let state = self.0.lock().unwrap();
+        run_hold
+            .into_iter()
+            .chain(state.holds.values())
+            .all(|run| run.hold.hold_id != hold.hold_id)
+    }
+
     /// `reached` is the answer from the attempt that the settings change ended.
     /// A request starts again once: with it, this attempt always answers.
     pub(crate) async fn admit<R: AllocationReply>(
@@ -813,6 +851,24 @@ impl Budget {
             self.release_unused(allowed).await;
             return Attempt::Answered(reply);
         };
+        let seen_run = proposal.run.as_ref().map(|run| run.admission_id.clone());
+        if let Some(prior) = &previous {
+            if !continuation && prior.proposal.fingerprint != proposal.fingerprint {
+                self.release_unused(allowed).await;
+                return Attempt::Answered(R::refused(admission_conflict()));
+            }
+            // Ask the card's original question, even if a different login has
+            // become the best placement since the card was opened, or the run
+            // that it was about has been silent for too long to count as running.
+            let prior = prior.proposal.clone();
+            if continuation {
+                proposal.credential_id = prior.credential_id;
+                proposal.account_id = prior.account_id;
+                proposal.chosen_tier = prior.chosen_tier;
+            } else {
+                proposal = prior;
+            }
+        }
         let run_key = proposal
             .run
             .as_ref()
@@ -821,19 +877,6 @@ impl Budget {
             .as_ref()
             .and_then(|run| self.0.lock().unwrap().holds.get(run).cloned());
         let (request, mut unpriced, mut estimate) = if let Some(prior) = previous {
-            if !continuation && prior.proposal.fingerprint != proposal.fingerprint {
-                self.release_unused(allowed).await;
-                return Attempt::Answered(R::refused(admission_conflict()));
-            }
-            // Ask the card's original question, even if a different login has
-            // become the best placement since the card was opened.
-            if continuation {
-                proposal.credential_id = prior.proposal.credential_id;
-                proposal.account_id = prior.proposal.account_id;
-                proposal.chosen_tier = prior.proposal.chosen_tier;
-            } else {
-                proposal = prior.proposal;
-            }
             (prior.request, prior.unpriced, prior.estimate)
         } else {
             let estimate = match self.estimate(&proposal, now) {
@@ -905,8 +948,11 @@ impl Budget {
 
         let asked_unpriced = unpriced;
         let (endpoint, verdict) = match allowed {
-            Some(allowed) => {
-                if let Some(refusal) = allowed.mismatch(&proposal, &request, unpriced) {
+            Some(mut allowed) => {
+                let refusal = allowed.mismatch(&proposal, seen_run.as_deref(), &request, unpriced);
+                if let Some(refusal) = refusal {
+                    allowed.releasable |= allowed.seen_run != seen_run
+                        && self.left_behind(allowed.run_hold.as_ref(), &allowed.hold);
                     self.release_unused(Some(allowed)).await;
                     return Attempt::Answered(R::refused(refusal));
                 }
@@ -1054,6 +1100,8 @@ impl Budget {
                     endpoint,
                     hold,
                     releasable,
+                    run_hold,
+                    seen_run,
                     proposal,
                     asked: request,
                     asked_unpriced,
@@ -1070,6 +1118,7 @@ impl Budget {
             .as_ref()
             .map(|endpoint| endpoint.module().to_owned());
         let changed = Arc::new(Mutex::new(None));
+        let live_run: Arc<Mutex<Option<ServedRun>>> = Arc::default();
         let answer = allocate(Pass {
             decision_id: proposal.decision_id.clone(),
             phase: Phase::Commit {
@@ -1082,16 +1131,26 @@ impl Budget {
                     && request.hold_id.is_none()
                     && request.request_id == original.1,
                 estimate,
+                seen_run: seen_run.clone(),
+                run: live_run.clone(),
                 changed: changed.clone(),
             },
         });
         if !answer.placed(continuation) {
-            if let (Some(endpoint), Some(hold)) = (endpoint, hold.filter(|_| releasable)) {
-                self.1.release(endpoint, &hold.hold_id).await;
+            let changed = changed.lock().unwrap().take();
+            let live = live_run.lock().unwrap().take();
+            let run_changed = changed.is_some() && live.map(|run| run.admission_id) != seen_run;
+            if run_changed {
+                // A card for the other run's question answers no later one.
+                self.0.lock().unwrap().standing.remove(&original);
+            }
+            if let (Some(endpoint), Some(hold)) = (endpoint, &hold) {
+                if releasable || (run_changed && self.left_behind(run_hold.as_ref(), hold)) {
+                    self.1.release(endpoint, &hold.hold_id).await;
+                }
             }
             // A changed placement cannot reuse this verdict's request id safely:
             // the owner may replay the first placement's verdict after release.
-            let changed = changed.lock().unwrap().take();
             return Attempt::Answered(changed.map_or(answer, R::refused));
         }
         let mut state = self.0.lock().unwrap();

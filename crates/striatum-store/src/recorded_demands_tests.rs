@@ -120,10 +120,9 @@ fn the_mark_of_who_chose_the_model_counts_not_the_explanation() {
             ledger.record(
                 &id,
                 TODAY,
-                &json!({"iq": iq}).to_string(),
+                &json!({"iq": iq, "model_chosen_by": chosen_by}).to_string(),
                 &explanation.to_string(),
             );
-            ledger.set("model_chosen_by", &id, chosen_by);
         }
     }
     assert_eq!(ledger.counts(TODAY, 14), [(10, 0, 3)]);
@@ -260,6 +259,45 @@ fn warmup_skips_a_store_without_a_decision_ledger() {
     ledger.store.warm_recorded_demands(TODAY).unwrap();
     assert!(ledger.store.demand_counts().last_row.is_none());
     assert!(ledger.store.recorded_demands(TODAY, 14).is_err());
+}
+
+/// SQLite reads through a row's compressed scoring detail to reach a column
+/// behind it, which for every counted row would cost most of a cold read.
+#[test]
+fn no_read_reaches_behind_the_compressed_detail() {
+    let ledger = ledger("demand-columns");
+    let store = &ledger.store;
+    let detail: i64 = store
+        .with_reader_for_test(|conn| {
+            conn.query_row(
+                "SELECT cid FROM pragma_table_info('model_route_decisions') WHERE name='detail_z'",
+                [],
+                |row| row.get(0),
+            )
+        })
+        .unwrap();
+    for sql in [WINDOW_SQL, NEWER_SQL] {
+        let columns: Vec<i64> = store
+            .with_reader_for_test(|conn| {
+                let mut statement = conn.prepare(&format!("EXPLAIN {sql}"))?;
+                let slots = statement.parameter_count();
+                let rows = statement.query_map(
+                    rusqlite::params_from_iter(vec![rusqlite::types::Null; slots]),
+                    |row| Ok((row.get::<_, String>(1)?, row.get::<_, i64>(3)?)),
+                )?;
+                rows.filter_map(|row| match row {
+                    Ok((opcode, column)) => (opcode == "Column").then_some(Ok(column)),
+                    Err(error) => Some(Err(error)),
+                })
+                .collect()
+            })
+            .unwrap();
+        assert!(!columns.is_empty());
+        assert!(
+            columns.iter().all(|column| *column < detail),
+            "{columns:?} reach {detail}"
+        );
+    }
 }
 
 #[test]

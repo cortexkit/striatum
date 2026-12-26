@@ -87,9 +87,11 @@ impl World {
             })
             .unwrap();
         let decision = format!("continued-model-{nonce}-{}", self.sequence);
+        let selected = self.harness.store().bound_decision(&previous).unwrap();
+        let facts = selected.expect("the selection was bound").facts;
         let (old, new) = (previous.clone(), decision.clone());
         self.command("continuation/copy real selection provenance", move |tx| {
-            tx.link_continued_decision(&old, &new, now, now + 60_000)
+            tx.link_continued_decision(&old, &new, now, now + 60_000, &facts)
         });
         let (account_decision, admission) = (reserved.decision_id.clone(), original.clone());
         self.command("continuation/bind account-only history", move |tx| {

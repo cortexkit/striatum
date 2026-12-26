@@ -461,11 +461,11 @@ fn withhold_credit(ctx: &mut account_selection::Ctx<'_>, deps: &Deps<'_>, consum
 /// the limit instead of opening an approval card. Every other admission sends
 /// no card policy, so its verdict request is unchanged.
 ///
-/// The pin is not checked again here. route.select applies the allowance only
-/// to a listed consumer's request that pins this provider's route, and the
-/// stored selection doesn't record whether it was pinned. A verdict is asked
-/// only for a pay-per-use login (see `Pass::check`), so this covers exactly
-/// the listed consumer's paid runs on that provider.
+/// The pin is not checked again here, although the kept decision says who named
+/// its model: route.select applies the allowance only to a listed consumer's
+/// request that pins this provider's route. A verdict is asked only for a
+/// pay-per-use login (see `Pass::check`), so this covers exactly the listed
+/// consumer's paid runs on that provider.
 fn purchased_credit_card(
     deps: &Deps<'_>,
     selection: Option<&V1Decision>,

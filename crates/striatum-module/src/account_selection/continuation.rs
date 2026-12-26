@@ -6,7 +6,7 @@ use cortexkit_role_routing::account_continue::{
 };
 use cortexkit_role_routing::errors::{Refusal, RefusalCode as RoutingRefusalCode};
 use cortexkit_role_routing::refusals::{retry_class, RetryClass};
-use striatum_store::{V1Decision, V1Recorded};
+use striatum_store::{DecisionFacts, V1Decision, V1Recorded};
 
 mod inputs;
 pub(crate) use inputs::Inputs;
@@ -35,6 +35,8 @@ struct PreviousDecision {
     provider: String,
     model: String,
     selection: Option<V1Decision>,
+    /// Present with `selection`.
+    facts: Option<DecisionFacts>,
     /// Somebody named the model, so the run has no other one to go to.
     model_was_named: bool,
 }
@@ -210,14 +212,15 @@ pub(crate) fn continue_account_with_call(
     let selection = decision
         .get()
         .map_err(unavailable)?
-        .and_then(|decision| decision.binding());
+        .and_then(|decision| Some((decision.binding()?, decision.facts())));
     // Model-pinned runs have an account decision, but no selection ledger.
     // Account decisions are authority only within the admission that made them.
     let previous = match selection {
-        Some(selection) => Some(PreviousDecision {
+        Some((selection, facts)) => Some(PreviousDecision {
             provider: selection.provider.clone(),
             model: selection.model.clone(),
             selection: Some(selection.clone()),
+            facts: Some(facts.clone()),
             model_was_named: decision.model_was_named(),
         }),
         None => ctx
@@ -234,6 +237,7 @@ pub(crate) fn continue_account_with_call(
                 provider: decision.provider,
                 model: decision.model,
                 selection: None,
+                facts: None,
                 model_was_named: false,
             }),
     };
@@ -751,8 +755,8 @@ pub(crate) fn continue_account_with_call(
                 OpReply::Result(result) => {
                     let id = result["reason"]["decision_id"].as_str().unwrap();
                     let row = tx.admission(principal,&params.admission_id)?.unwrap();
-                    if previous.selection.is_some() {
-                        tx.link_continued_decision(&request.previous_decision_id,id,ctx.now_ms,row.admission_valid_until)?;
+                    if let Some(facts) = &previous.facts {
+                        tx.link_continued_decision(&request.previous_decision_id,id,ctx.now_ms,row.admission_valid_until,facts)?;
                         tx.bind_model_account(id,provider,&previous.model,&row.account_id,&row.credential_id)?;
                     } else {
                         // The reservation is new, but its account decision remains

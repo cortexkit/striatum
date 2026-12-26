@@ -5,6 +5,13 @@
 //! long as anything can name it. So everything that a later request acts on is
 //! in the binding row, and only explanations, diagnostics, job counts and
 //! outcomes read the ledger.
+//!
+//! One thing stays there: the login that served the decision. It changes after
+//! the selection, with every admission, so it isn't one of the facts that are
+//! written once. Without the ledger row that login isn't known: a selection
+//! that follows the decision judges its service level without it. And when the
+//! decision was let through a block to test whether the block is over, a report
+//! that names a login doesn't settle that test.
 
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
@@ -18,6 +25,7 @@ use super::{err, SqliteRouteStateStore, V1Decision, NAMED_MODEL_EXPLANATION};
 
 /// What requests after a selection act on. Written once, with the binding.
 /// Unknown members are ignored, so that an older version can read a newer row.
+/// That doesn't hold for a new value of a known member: see [`DecisionKind`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DecisionFacts {
     pub kind: DecisionKind,
@@ -40,6 +48,10 @@ pub struct DecisionFacts {
     pub task: Option<TaskAttribution>,
 }
 
+/// A version that doesn't know a value can't read the facts that have it, and
+/// refuses every request on that decision as a store failure. Whoever adds a
+/// value here therefore first ships a version that reads it and never writes it,
+/// and writes it only once no older version can open the store again.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DecisionKind {
@@ -54,6 +66,10 @@ pub enum DecisionKind {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BoundServiceTier {
     pub tier: String,
+    /// Empty when they aren't known, as for an older decision whose ledger row
+    /// is gone: its answer names the level only. No login can then be shown to
+    /// serve a level other than Standard, so such a request is refused and its
+    /// caller selects again.
     pub logins: Vec<String>,
 }
 
@@ -182,7 +198,12 @@ fn facts_of_older_decision(
                 DecisionKind::Model
             },
             chosen_by: ChosenBy::Routing,
-            service_tier: None,
+            service_tier: answer["service_tier_chosen"]
+                .as_str()
+                .map(|tier| BoundServiceTier {
+                    tier: tier.to_owned(),
+                    logins: Vec::new(),
+                }),
             login_not_required: false,
             hold_wait_max_s: None,
             estimated_task_usd: estimated_task_usd(&answer),
@@ -322,7 +343,7 @@ impl SqliteRouteStateStore {
     }
 
     /// Make a decision look as an older version left it: no facts beside the
-    /// binding and no mark in the ledger, which keeps its other columns.
+    /// binding and no mark in the ledger row, which is kept otherwise.
     pub fn forget_decision_facts_for_test(&self, decision_id: &str) -> RouteStateResult<()> {
         self.store
             .with_conn(|c: &Connection| {
@@ -331,7 +352,8 @@ impl SqliteRouteStateStore {
                     [decision_id],
                 )?;
                 c.execute(
-                    "UPDATE model_route_decisions SET model_chosen_by=NULL WHERE id=?1",
+                    "UPDATE model_route_decisions SET requirements_json=
+                       json_remove(requirements_json,'$.model_chosen_by') WHERE id=?1",
                     [decision_id],
                 )
                 .map(|_| ())

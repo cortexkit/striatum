@@ -93,6 +93,7 @@ async fn route_explain_by_send_id_returns_recorded_rejections_verbatim() {
             send_id: Some("send-explain".into()),
             target_agent: "mason".into(),
             requirements_json: r#"{"iq":80,"eq":20}"#.into(),
+            model_chosen_by: Some(striatum_core::route_state_store::ChosenBy::Routing),
             selected_route_key: Some("p/selected".into()),
             selected_provider_id: Some("p".into()),
             selected_model_id: Some("selected".into()),
@@ -129,6 +130,11 @@ async fn route_explain_by_send_id_returns_recorded_rejections_verbatim() {
     let body: serde_json::Value = serde_json::from_slice(&response.body).unwrap();
     assert_eq!(body["result"]["decisionID"], "dec-explain-send");
     assert_eq!(body["result"]["providerIdentity"], json!(identity));
+    // The ledger's own mark of who named the model isn't part of the answer.
+    assert_eq!(
+        body["result"]["why"]["requirements"],
+        json!({"iq": 80, "eq": 20})
+    );
     assert_eq!(body["result"]["why"]["rejections"], rejections);
     assert_eq!(body["result"]["why"]["score"], score);
     assert_eq!(body["result"]["provenance"]["sendID"], "send-explain");

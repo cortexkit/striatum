@@ -218,3 +218,39 @@ async fn the_end_of_a_run_withdraws_the_card_of_its_reassignment() {
         json!({"method":"budget.withdraw","params":{"request_id":"fixture-moved"}})
     );
 }
+
+/// A person may answer a card after an hour. The run that waits for it is silent
+/// meanwhile, and after half an hour it no longer counts as running.
+#[tokio::test]
+async fn a_card_that_is_approved_late_admits_the_move_and_the_renewal_it_was_for() {
+    let at = crate::now_ms();
+    for mode in ["reassign", "renew"] {
+        let (subject, runner) = setup(true, false).await;
+        let pending = json!({"decision":"pending","limit":limit(),"card_id":"fixture-card"});
+        let owner = Provider::register(
+            &subject.harness(),
+            running_owner(),
+            vec![Some(allow()), Some(pending), Some(allow())],
+        )
+        .await;
+        let first = started(&runner).await;
+        if mode == "reassign" {
+            key_refused(&runner, &first).await;
+        }
+        let asked = under_pin("fixture-later", mode, &first);
+        let (ty, paused) = runner.call("route.account_for", &asked).await;
+        assert_eq!(ty, FrameType::Error, "{mode}: {paused}");
+        assert_eq!(paused["detail"]["card_id"], "fixture-card", "{paused}");
+
+        let _clock = crate::InjectedClock::set(at + 45 * 60_000);
+        let (ty, granted) = runner.call("route.account_for", &asked).await;
+        assert_eq!(ty, FrameType::Response, "{mode}: {granted}");
+        assert_eq!(granted["result"]["budget_hold"], first["budget_hold"]);
+        let calls = owner.calls.lock().unwrap();
+        assert_eq!(calls.len(), 3, "{mode}: {calls:?}");
+        assert_eq!(
+            calls[2]["params"]["request_id"], calls[1]["params"]["request_id"],
+            "{mode}: the card's own question is asked again"
+        );
+    }
+}

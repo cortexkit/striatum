@@ -141,6 +141,46 @@ fn inconclusive_report_without_ledger_row_releases_its_probe_claim() {
     );
 }
 
+/// The login that served a decision is only in its ledger row. A report that
+/// names one is accepted without that row, and settles no claim, as when it
+/// names another login.
+#[test]
+fn a_report_that_names_a_login_is_accepted_without_a_ledger_row() {
+    let store = SqliteRouteStateStore::open(&descriptor()).unwrap();
+    seed(&store, "d", "p");
+    claim_decision_probe(&store, 1000);
+    drop_ledger_row(&store, "d");
+    store
+        .v1_commit_report(
+            "d",
+            "outcome",
+            "r",
+            &V1Recorded {
+                body_json: "{}".into(),
+                answer_json: "{}".into(),
+            },
+            RouteOutcome::Cancelled,
+            None,
+            false,
+            &V1ReportEffects {
+                reported_credential: Some("key".into()),
+                ..Default::default()
+            },
+            None,
+            |_| Ok(()),
+            1001,
+        )
+        .unwrap()
+        .unwrap();
+    let remaining = store.fence_rechecks().unwrap();
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(remaining[0].claim_owner.as_deref(), Some("d"));
+    assert!(
+        remaining[0].next_recheck_at > 1001,
+        "the claim still stands"
+    );
+}
+
 #[test]
 fn completed_reused_decision_without_admission_cannot_resurrect_interrupted_claim() {
     let store = SqliteRouteStateStore::open(&descriptor()).unwrap();

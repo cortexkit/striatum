@@ -336,7 +336,8 @@ pub(crate) fn select_with_availability(
     selected.score.raw_adequacy = adequacy.raw_adequacy;
     selected.score.metrics = adequacy.metrics;
     selected.below_floor = None;
-    // The settings page tells named requests from the others by this line.
+    // Ledger rows from before `striatum_store::MODEL_CHOSEN_BY` are known as
+    // named requests by this line only.
     selected.explanation = vec![format!(
         "{}{pin}; hard admission only",
         striatum_store::NAMED_MODEL_EXPLANATION

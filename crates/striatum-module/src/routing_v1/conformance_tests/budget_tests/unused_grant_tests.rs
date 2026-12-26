@@ -463,3 +463,151 @@ async fn renewals_of_a_run_without_a_start_report_share_one_hold() {
         assert!(call["params"].get("hold_id").is_none(), "{call}");
     }
 }
+
+/// Ends the run after the renewal's verdict, just before its turn in the writer.
+/// Only the second pass over the logins has the verdict.
+fn end_run_before_the_grant(subject: &KitSubject, renewal: &'static str, used: bool) {
+    use crate::account_selection::admission::after_roster_prepared;
+    let harness = subject.harness();
+    after_roster_prepared(renewal, move || {
+        after_roster_prepared(renewal, move || {
+            let now = crate::now_ms() as i64;
+            crate::account_writer::execute(
+                harness.store(),
+                striatum_store::AccountCommandKind::Repair,
+                move |tx| {
+                    let principal = format!("reserved:{}", fixture::RUNNER_ONE);
+                    let run = tx.admission(&principal, "fixture-run")?.unwrap();
+                    let reported = used.then_some("fixture-run");
+                    assert!(tx.finish_run(&principal, &run, reported, now)?.is_some());
+                    Ok(())
+                },
+            )
+            .unwrap();
+        });
+    });
+}
+
+/// The verdict was about the run, and so is the hold. Whoever ends the run gives
+/// that hold back, so a renewal that outlives the run has to ask for itself.
+#[tokio::test]
+async fn a_renewal_isnt_granted_on_the_hold_of_a_run_that_ended_meanwhile() {
+    for (caller_bearing, used) in [(false, false), (false, true), (true, false), (true, true)] {
+        let case = format!("caller={caller_bearing} used={used}");
+        let (subject, runner) = setup(true, true).await;
+        let later = json!({"decision":"allow","hold_id":LATER_HOLD,"hold_expires_at_ms":EXPIRES});
+        let owner = Provider::register(
+            &subject.harness(),
+            running_owner(),
+            vec![Some(allow()), Some(allow()), Some(later)],
+        )
+        .await;
+        let first = if used {
+            started(&runner).await
+        } else {
+            granted(&runner, &request("fixture-run")).await
+        };
+        end_run_before_the_grant(&subject, "fixture-renewed", used);
+        let renewal = on(
+            caller_bearing,
+            under_pin("fixture-renewed", "renew", &first),
+        );
+        let (ty, refused) = runner.call("route.account_for", &renewal).await;
+        assert_eq!(ty, FrameType::Error, "{case}: {refused}");
+        assert_eq!(refused["code"], "account_selection_unavailable", "{case}");
+        no_admission(&subject, "fixture-renewed");
+
+        let renewed = granted(&runner, &renewal).await;
+        assert_eq!(renewed["budget_hold"]["hold_id"], LATER_HOLD, "{case}");
+        let calls = owner.calls.lock().unwrap();
+        let asked: Vec<_> = calls
+            .iter()
+            .map(|call| call["params"]["request_id"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            asked,
+            ["fixture-run", "fixture-run", "fixture-renewed"],
+            "{case}"
+        );
+    }
+}
+
+/// The end of an unused run gives its hold back at once. The Spending Tracker
+/// can then answer the renewal's question with a new hold under the ended run's
+/// id, which no other end would release.
+#[tokio::test]
+async fn a_hold_placed_for_a_run_that_ended_meanwhile_is_given_back() {
+    const NEW_HOLD: &str = "fixture-hold-after-the-end";
+    let allowed =
+        |hold: &str| json!({"decision":"allow","hold_id":hold,"hold_expires_at_ms":EXPIRES});
+    // New settings that are saved meanwhile make the renewal start again with the
+    // answer that it has.
+    for (used, new_settings) in [(false, false), (true, false), (false, true), (true, true)] {
+        let case = format!("used={used} new_settings={new_settings}");
+        let (subject, runner) = setup(true, true).await;
+        let harness = subject.harness();
+        let running = || {
+            crate::account_state::snapshot(harness.store())
+                .unwrap()
+                .admissions
+                .open_admission(&format!("reserved:{}", fixture::RUNNER_ONE), "fixture-run")
+                .is_some()
+        };
+        let (verdict, waiting) = tokio::sync::oneshot::channel();
+        let mut answers = vec![Reply::Now(allow()), Reply::Wait(waiting)];
+        if !used {
+            answers.extend([
+                Reply::Now(json!({"released":true})),
+                Reply::Now(json!({"released":true})),
+            ]);
+        }
+        answers.push(Reply::Now(allowed(LATER_HOLD)));
+        let owner = Provider::script(&subject.harness(), running_owner(), answers).await;
+        let first = if used {
+            started(&runner).await
+        } else {
+            granted(&runner, &request("fixture-run")).await
+        };
+        owner.received.notified().await;
+        let renewal = under_pin("fixture-renewed", "renew", &first);
+        let ((ty, refused), (), ()) = tokio::join!(
+            runner.call("route.account_for", &renewal),
+            async {
+                owner.received.notified().await;
+                observe(&runner, false, "run_finished", "fixture-run", "end").await;
+            },
+            async {
+                while running() {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+                if new_settings {
+                    harness.replace_settings(|config| {
+                        config["model_limits"][fixture::HOLD_FIRST] =
+                            json!({"output_tokens":4_000});
+                    });
+                }
+                verdict
+                    .send(allowed(if used { HOLD } else { NEW_HOLD }))
+                    .unwrap();
+            }
+        );
+        assert_eq!(ty, FrameType::Error, "{case}: {refused}");
+        assert_eq!(refused["code"], "account_selection_unavailable", "{case}");
+        no_admission(&subject, "fixture-renewed");
+        let given_back = || {
+            // The two ends don't wait for each other.
+            let mut holds: Vec<_> = releases(&owner)
+                .iter()
+                .map(|call| call["params"]["hold_id"].as_str().unwrap().to_owned())
+                .collect();
+            holds.sort();
+            holds
+        };
+        let expected: &[&str] = if used { &[] } else { &[HOLD, NEW_HOLD] };
+        assert_eq!(given_back(), expected, "{case}");
+
+        let renewed = granted(&runner, &renewal).await;
+        assert_eq!(renewed["budget_hold"]["hold_id"], LATER_HOLD);
+        assert_eq!(given_back(), expected, "{case}");
+    }
+}

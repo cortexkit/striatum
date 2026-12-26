@@ -30,14 +30,16 @@ async fn a_selection_that_cannot_be_bound_leaves_nothing_behind() {
     let runner = harness.bind(reserved(RUNNER), None).await;
     let request = json!({"consumer":"mason","requirements":{"iq":30}});
     let sql = Connection::open(harness.store_path()).unwrap();
-    // A clock at 0 takes in every row, whenever it was written.
+    // The days count up to the time that is asked, so ask at the row's own.
     let counted = || -> (i64, u64) {
-        let rows = sql
-            .query_row("SELECT count(*) FROM model_route_decisions", [], |row| {
-                row.get(0)
-            })
+        let (rows, at) = sql
+            .query_row(
+                "SELECT count(*), COALESCE(max(created_at), 0) FROM model_route_decisions",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
             .unwrap();
-        let jobs = harness.store().recorded_demands(0, 14).unwrap();
+        let jobs = harness.store().recorded_demands(at, 14).unwrap();
         (rows, jobs.iter().map(|job| job.requests).sum())
     };
 
