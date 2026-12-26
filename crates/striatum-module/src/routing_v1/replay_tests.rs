@@ -1195,26 +1195,23 @@ fn install_client_catalog(harness: &Harness, client: &str) {
 
 #[test]
 fn replay_budget_limits() {
-    use striatum_core::package_ceiling::{route_output_limit, seat_package_ceiling};
+    use striatum_core::package_ceiling::seat_package_ceiling;
     let rows: Vec<_> = [
-        ("ordinary", Some(200_000), Some(32_000), 40_000),
-        ("zero-output", Some(200_000), Some(0), 40_000),
-        ("placeholder-output", Some(200_000), Some(200_000), 40_000),
-        ("missing-output", Some(200_000), None, 40_000),
-        ("missing-context", None, Some(32_000), 40_000),
-        ("prompt-fills-window", Some(200_000), Some(32_000), 200_000),
+        ("ordinary", Some(200_000), Some(32_000)),
+        ("zero-output", Some(200_000), Some(0)),
+        ("placeholder-output", Some(200_000), Some(200_000)),
+        ("missing-output", Some(200_000), None),
+        ("missing-context", None, Some(32_000)),
     ]
     .into_iter()
-    .map(|(name, context, output, prompt)| {
-        let limit = route_output_limit(output, context, prompt);
+    .map(|(name, context, output)| {
         json!({"name": name, "context_window": context, "max_output_tokens": output,
-            "prompt_tokens": prompt, "package": seat_package_ceiling(name, context, output),
-            "output_limit": format!("{limit:?}"), "output_tokens": limit.tokens()})
+            "package": seat_package_ceiling(name, context, output)})
     })
     .collect();
     assert_or_record(
         "budgets",
-        json!({"source":"prefrontal-routing-core::package_ceiling::{seat_package_ceiling,route_output_limit}", "rows": rows}),
+        json!({"source":"prefrontal-routing-core::package_ceiling::seat_package_ceiling", "rows": rows}),
     );
 }
 

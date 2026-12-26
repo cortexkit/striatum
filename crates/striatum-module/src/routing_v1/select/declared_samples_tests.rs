@@ -60,7 +60,8 @@ impl Drop for ClearProfileSnapshot {
 
 fn seed_completed_history(harness: &Harness) {
     use striatum_core::{DecisionInput, DecisionOutcomeUpdate, RouteOutcome, UsageObservation};
-    let observed_at = NOW as i64 - 2 * striatum_core::task_profile::TASK_CLOSE_MS as i64;
+    // A task counts once it wasn't used for a day.
+    let observed_at = NOW as i64 - 2 * 24 * 60 * 60 * 1_000;
     for index in 0..20 {
         let id = format!("summary-history-{index}");
         harness

@@ -11,7 +11,6 @@ pub const IQ_BUCKET_WIDTH: u8 = 10;
 pub const MIN_TASKS: usize = 20;
 pub const TRIM_PERCENT: usize = 5;
 pub const PROFILE_WINDOW_MS: i64 = 30 * 24 * 60 * 60 * 1_000;
-pub const TASK_CLOSE_MS: i64 = 24 * 60 * 60 * 1_000;
 pub const PROFILE_REFRESH_MS: i64 = 60 * 60 * 1_000;
 
 /// Levels tried in declaration order with at least `MIN_TASKS` tasks before
@@ -156,6 +155,9 @@ struct RatedTask<'a> {
     list_cost: f64,
 }
 
+/// The tasks at the list rates of the models that ran them. Invalid totals and
+/// unknown rates for observed dimensions can't be ranked, so such tasks are left
+/// out before anything counts support.
 fn rated<'a>(tasks: &'a [ClosedTask<'a>]) -> Vec<RatedTask<'a>> {
     tasks
         .iter()
@@ -168,7 +170,9 @@ fn rated<'a>(tasks: &'a [ClosedTask<'a>]) -> Vec<RatedTask<'a>> {
         .collect()
 }
 
-fn summarize_rated(mut tasks: Vec<&RatedTask<'_>>) -> Option<ProfileStats> {
+/// The mean of a population without its most costly `floor(0.05 * n)` tasks. An
+/// empty population has no estimate.
+fn summarize(mut tasks: Vec<&RatedTask<'_>>) -> Option<ProfileStats> {
     let task_count = tasks.len();
     if task_count == 0 {
         return None;
@@ -246,13 +250,14 @@ impl<'a> TaskProfileIndex<'a> {
         Self {
             stats: populations
                 .into_iter()
-                .filter_map(|(key, tasks)| summarize_rated(tasks).map(|stats| (key, stats)))
+                .filter_map(|(key, tasks)| summarize(tasks).map(|stats| (key, stats)))
                 .collect(),
         }
     }
 
-    /// Resolve the same fallback chain as `compute_profile`, using summaries
-    /// priced at the rates of the models that ran the tasks, not the candidate's rates.
+    /// Resolve the levels of [`ProfileLevel`] in their order, using summaries
+    /// priced at the rates of the models that ran the tasks, not the candidate's
+    /// rates. A family's population includes the candidate's own tasks.
     pub fn compute_profile(
         &self,
         candidate: &ModelFact,
@@ -318,18 +323,6 @@ impl<'a> TaskProfileIndex<'a> {
     }
 }
 
-/// Pool individual tasks, rank at their own rates, and trim the most costly
-/// `floor(0.05 * n)` tasks.
-/// Invalid totals or unknown rates for observed dimensions cannot be ranked and
-/// are excluded before counting support. An empty population has no estimate.
-pub fn summarize(tasks: &[ClosedTask<'_>]) -> Option<ProfileStats> {
-    summarize_rated(rated(tasks).iter().collect())
-}
-
-fn same_family(a: &ModelFact, b: &ModelFact) -> bool {
-    a.grand_family_id() == b.grand_family_id()
-}
-
 fn served(stats: ProfileStats, level: ProfileLevel, own: Option<ProfileStats>) -> TaskProfile {
     let own_task_count = own.map_or(0, |own| own.task_count);
     let own_weight = if level == ProfileLevel::OwnCell {
@@ -354,73 +347,6 @@ fn served(stats: ProfileStats, level: ProfileLevel, own: Option<ProfileStats>) -
     }
 }
 
-/// Resolve the ordered hierarchy from closed tasks, without a store or clock.
-/// Family pools include the candidate's own tasks as individual observations.
-/// Call during refresh and cache the returned profiles for selection.
-pub fn compute_profile(
-    tasks: &[ClosedTask<'_>],
-    candidate: &ModelFact,
-    workload: &str,
-    bucket: u8,
-) -> Option<TaskProfile> {
-    let tasks = rated(tasks);
-    let population = |predicate: &dyn Fn(&ClosedTask<'_>) -> bool| {
-        summarize_rated(
-            tasks
-                .iter()
-                .filter(|task| task.task.workload == workload && predicate(task.task))
-                .collect(),
-        )
-    };
-    let supported =
-        |stats: Option<ProfileStats>| stats.filter(|stats| stats.task_count >= MIN_TASKS);
-    let own = population(&|task| {
-        task.iq_bucket == bucket
-            && task.model.model_id == candidate.model_id
-            && task.model.variant == candidate.variant
-    });
-    if let Some(stats) = supported(own) {
-        return Some(served(stats, ProfileLevel::OwnCell, own));
-    }
-    let tier = model_tier(&candidate.model_id);
-    let family_bucket =
-        |task: &ClosedTask<'_>| task.iq_bucket == bucket && same_family(task.model, candidate);
-    if tier.is_some() {
-        if let Some(stats) = supported(population(&|task| {
-            family_bucket(task) && model_tier(&task.model.model_id) == tier
-        })) {
-            return Some(served(stats, ProfileLevel::SameFamilyTier, own));
-        }
-    }
-    if let Some(stats) = supported(population(&family_bucket)) {
-        return Some(served(stats, ProfileLevel::SameFamily, own));
-    }
-    let fleet_bucket = population(&|task| task.iq_bucket == bucket);
-    let fleet_workload = population(&|_| true);
-    if let (Some(family), Some(bucket), Some(all)) = (
-        supported(population(&|task| same_family(task.model, candidate))),
-        supported(fleet_bucket),
-        supported(fleet_workload),
-    ) {
-        let ratio = bucket.tokens.zip(
-            all.tokens,
-            |bucket, all| if all == 0.0 { 1.0 } else { bucket / all },
-        );
-        let tokens = family.tokens.zip(ratio, |family, ratio| family * ratio);
-        if tokens.is_valid() {
-            return Some(served(
-                ProfileStats { tokens, ..family },
-                ProfileLevel::ScaledFamily,
-                own,
-            ));
-        }
-    }
-    if let Some(stats) = supported(fleet_bucket) {
-        return Some(served(stats, ProfileLevel::FleetBucket, own));
-    }
-    supported(fleet_workload).map(|stats| served(stats, ProfileLevel::FleetWorkload, own))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -430,8 +356,20 @@ mod tests {
         assert_eq!(PROFILE_REFRESH_MS, 3_600_000);
     }
 
+    fn compute_profile(
+        tasks: &[ClosedTask<'_>],
+        candidate: &ModelFact,
+        workload: &str,
+        bucket: u8,
+    ) -> Option<TaskProfile> {
+        TaskProfileIndex::new(tasks).compute_profile(candidate, workload, bucket)
+    }
+
+    /// One index serves every workload, demand and candidate of a refresh. What
+    /// it answers for a workload must be what that workload's tasks give alone,
+    /// in whatever order they were read.
     #[test]
-    fn batched_refresh_matches_full_recompute_over_randomized_history_edits() {
+    fn a_profile_depends_only_on_the_tasks_of_its_workload_and_not_on_their_order() {
         let mut seed = 0x5eed_u64;
         let mut next = || {
             seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
@@ -503,22 +441,25 @@ mod tests {
                 .collect();
             let index = TaskProfileIndex::new(&tasks);
             for workload in workloads {
+                let alone: Vec<_> = tasks
+                    .iter()
+                    .rev()
+                    .filter(|task| task.workload == workload)
+                    .cloned()
+                    .collect();
+                let alone = TaskProfileIndex::new(&alone);
                 for bucket in 0..=10 {
                     for candidate in facts.iter().chain(&holdouts) {
-                        let full = compute_profile(&tasks, candidate, workload, bucket);
-                        let batched = index.compute_profile(candidate, workload, bucket);
+                        let expected = alone.compute_profile(candidate, workload, bucket);
+                        let profile = index.compute_profile(candidate, workload, bucket);
                         assert_eq!(
-                            batched, full,
+                            profile, expected,
                             "refresh={refresh} {workload}/{bucket} {}",
                             candidate.model_id
                         );
-                        if let Some(profile) = &batched {
+                        if let Some(profile) = profile {
                             levels_seen[profile.level as usize] = true;
                         }
-                        assert_eq!(
-                            batched.map(|p| p.tokens.list_cost(candidate)),
-                            full.map(|p| p.tokens.list_cost(candidate))
-                        );
                     }
                 }
             }
@@ -615,10 +556,11 @@ mod tests {
                 ..tokens(1.0)
             },
         ));
-        let stats = summarize(&tasks).unwrap();
-        assert_eq!(stats.task_count, 30);
+        let profile = compute_profile(&tasks, &candidate, "mason", 7).unwrap();
+        assert_eq!(profile.level, ProfileLevel::SameFamilyTier);
+        assert_eq!(profile.task_count, 30);
         vector_close(
-            stats.tokens,
+            profile.tokens,
             TokenVector {
                 fresh_input: 2504.0 / 29.0,
                 cached_read: 258.0 / 29.0,
@@ -627,10 +569,6 @@ mod tests {
                 reasoning: 1020.0 / 29.0,
             },
         );
-        let profile = compute_profile(&tasks, &candidate, "mason", 7).unwrap();
-        assert_eq!(profile.level, ProfileLevel::SameFamilyTier);
-        assert_eq!(profile.task_count, 30);
-        vector_close(profile.tokens, stats.tokens);
     }
 
     #[test]
@@ -762,7 +700,6 @@ mod tests {
     fn support_is_counted_before_trimming_and_missing_data_is_none() {
         let own = model("gpt-6-sol", Some("gpt"), 1.0);
         assert!(compute_profile(&[], &own, "mason", 7).is_none());
-        assert!(summarize(&[]).is_none());
         let mut tasks = samples(&own, 19, 7, tokens(10.0));
         assert!(compute_profile(&tasks, &own, "mason", 7).is_none());
         tasks.extend(samples(&own, 1, 7, tokens(1_000.0)));
@@ -793,6 +730,22 @@ mod tests {
         assert_eq!(iq_bucket(100.0), Some(10));
         assert_eq!(iq_bucket(f64::NAN), None);
         assert_eq!(iq_bucket(-1.0), None);
+    }
+
+    #[test]
+    fn an_own_cell_pools_a_models_providers_and_keeps_demands_apart() {
+        let own = model("gpt-6-sol", Some("gpt"), 1.0);
+        let elsewhere = ModelFact {
+            provider_id: "other-provider".into(),
+            ..own.clone()
+        };
+        let mut tasks = samples(&own, 10, 7, tokens(10.0));
+        tasks.extend(samples(&elsewhere, 10, 7, tokens(10.0)));
+        tasks.extend(samples(&own, 20, 4, tokens(90.0)));
+        let profile = compute_profile(&tasks, &own, "mason", 7).unwrap();
+        assert_eq!(profile.level, ProfileLevel::OwnCell);
+        assert_eq!(profile.task_count, 20);
+        vector_close(profile.tokens, tokens(10.0));
     }
 
     #[test]
@@ -836,8 +789,10 @@ mod tests {
                 },
             ));
         }
-        assert_eq!(summarize(&tasks).unwrap().task_count, 19);
         assert!(compute_profile(&tasks, &fact, "mason", 7).is_none());
+        tasks.extend(samples(&fact, 1, 7, tokens(10.0)));
+        let profile = compute_profile(&tasks, &fact, "mason", 7).unwrap();
+        assert_eq!(profile.task_count, 20);
         fact.cache_read_rate = None;
         let tasks = samples(&fact, 20, 7, tokens(10.0));
         assert!(compute_profile(&tasks, &fact, "mason", 7).is_none());
@@ -849,9 +804,10 @@ mod tests {
         let mut tasks: Vec<_> = (1..=40)
             .flat_map(|n| samples(&fact, 1, 7, tokens(n as f64)))
             .collect();
-        let forward = summarize(&tasks).unwrap();
+        let forward = compute_profile(&tasks, &fact, "mason", 7).unwrap();
+        assert_eq!(forward.level, ProfileLevel::OwnCell);
         tasks.reverse();
-        assert_eq!(summarize(&tasks).unwrap(), forward);
+        assert_eq!(compute_profile(&tasks, &fact, "mason", 7), Some(forward));
     }
 
     #[test]

@@ -1,8 +1,5 @@
 use super::*;
-use striatum_core::{
-    select_panel_with_policy_context, PanelPhase, PanelPins, PanelRunnerUp, PanelSelectionContext,
-    PanelSynthesizerPin, SelectedPanel,
-};
+use striatum_core::{PanelPhase, PanelPins, PanelRunnerUp, PanelSynthesizerPin};
 
 fn choose(
     facts: Vec<ModelFact>,
@@ -10,9 +7,16 @@ fn choose(
     policy: ClassPanelPolicy,
     context: &PanelSelectionContext,
 ) -> SelectedPanel {
-    let mut input = n_pick_input(facts, spec(1, 0.0, PanelDiversity::None));
+    let mut input = panel_input(facts);
     input.panel_spec.class = class;
-    select_panel_with_policy_context(input, &DEFAULT_ROUTING_CONFIG, &policy, context).unwrap()
+    select_panel_with_availability(
+        input,
+        &DEFAULT_ROUTING_CONFIG,
+        &policy,
+        context,
+        &HashMap::new(),
+    )
+    .unwrap()
 }
 
 fn random_policy(extra: usize) -> ClassPanelPolicy {
@@ -92,7 +96,7 @@ fn random_extra_golden_vectors_and_replay() {
         reversed.reverse();
         let replay = choose(reversed, PanelClass::Lab, random_policy(extra), &context);
         assert_eq!(panel, replay);
-        let record = serde_json::to_value(panel.policy.unwrap()).unwrap();
+        let record = serde_json::to_value(panel.policy).unwrap();
         assert_eq!(record["seed"], seed);
         assert_eq!(record["seats"][1]["reason"], "extra");
         assert_eq!(record["seats"][1]["rank"], serde_json::Value::Null);
@@ -133,7 +137,7 @@ fn ranks_count_family_skips_but_not_package_admission_removals() {
         fact.context_window = Some(1_000_000.0);
     }
     facts[2].context_window = Some(50_000.0);
-    let mut input = n_pick_input(facts, spec(8, 100.0, PanelDiversity::None));
+    let mut input = panel_input(facts);
     input.package_tokens = Some(227_000);
     input.panel_spec.class = PanelClass::Diagnose;
     input.panel_spec.temperature_spread = Some(vec![0.2, 0.8]);
@@ -141,13 +145,7 @@ fn ranks_count_family_skips_but_not_package_admission_removals() {
         top_k: 2,
         ..ClassPanelPolicy::default_for_class(PanelClass::Diagnose)
     };
-    let panel = select_panel_with_policy_context(
-        input,
-        &DEFAULT_ROUTING_CONFIG,
-        &policy,
-        &PanelSelectionContext::default(),
-    )
-    .unwrap();
+    let panel = select_panel_with_policy(input, &DEFAULT_ROUTING_CONFIG, &policy).unwrap();
     assert_eq!(
         panel
             .members
@@ -156,7 +154,7 @@ fn ranks_count_family_skips_but_not_package_admission_removals() {
             .collect::<Vec<_>>(),
         [("p/A", Some(0.2))]
     );
-    let record = serde_json::to_value(panel.policy.unwrap()).unwrap();
+    let record = serde_json::to_value(panel.policy).unwrap();
     assert_eq!(
         record["seats"],
         json!([
@@ -192,7 +190,7 @@ fn design_review_and_diagnose_policy_readback_fixtures() {
             policy,
             &context,
         );
-        let stored = serde_json::to_string(&panel.policy.unwrap()).unwrap();
+        let stored = serde_json::to_string(&panel.policy).unwrap();
         let readback: serde_json::Value = serde_json::from_str(&stored).unwrap();
         let mut expected = json!({
             "selection":"class_policy", "class":class_name, "topK":3, "by":by,
@@ -275,7 +273,7 @@ fn ranked_extras_and_phase_spares_use_their_own_total_orders() {
         assert_eq!(extras(&panel), [winner]);
         assert_eq!(spares(&panel, PanelPhase::TopK), top_spares);
         assert_eq!(spares(&panel, PanelPhase::Extra), extra_spares);
-        let record = serde_json::to_value(&panel.policy.unwrap()).unwrap();
+        let record = serde_json::to_value(&panel.policy).unwrap();
         assert_eq!(record["seed"], json!(null));
         assert_eq!(record["seats"][1]["rank"], 1);
         assert_eq!(record["pins"], json!({"synthesizer":null}));
@@ -308,7 +306,7 @@ fn extra_ranks_count_family_skips_and_omit_below_bar_candidates() {
     assert_eq!(extras(&panel), ["p/first", "p/third"]);
     assert_eq!(spares(&panel, PanelPhase::TopK), ["p/duplicate"]);
     assert_eq!(spares(&panel, PanelPhase::Extra), ["p/duplicate"]);
-    let record = serde_json::to_value(panel.policy.unwrap()).unwrap();
+    let record = serde_json::to_value(panel.policy).unwrap();
     assert_eq!(record["seats"][1]["rank"], 1);
     assert_eq!(record["seats"][2]["rank"], 3);
 }
@@ -334,7 +332,7 @@ fn retained_below_bar_pro_has_no_extra_seat_or_spare() {
     assert!(extras(&panel).is_empty());
     assert!(spares(&panel, PanelPhase::Extra).is_empty());
     assert!(spares(&panel, PanelPhase::TopK).is_empty());
-    let record = serde_json::to_value(panel.policy.unwrap()).unwrap();
+    let record = serde_json::to_value(panel.policy).unwrap();
     assert_eq!(record["seed"], json!(null), "no random seat was drawn");
 }
 

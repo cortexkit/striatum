@@ -642,10 +642,12 @@ pub(crate) async fn refresh_loop(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use striatum_core::task_profile::{ProfileLevel, TokenVector, TASK_CLOSE_MS};
+    use striatum_core::task_profile::{ProfileLevel, TokenVector};
     use striatum_core::{DecisionInput, FactSource, UsageObservation};
 
     const NOW: i64 = 100 * 24 * 60 * 60 * 1_000;
+    /// The store counts a task as closed when it wasn't used for this long.
+    const TASK_CLOSE_MS: i64 = 24 * 60 * 60 * 1_000;
 
     struct Rig {
         dir: PathBuf,
@@ -990,29 +992,30 @@ mod tests {
         let rows = rig.store.closed_task_usage(NOW).unwrap();
         eprintln!("profile input read: cpu_us={} tasks={} usage_rows=726486 decisions=181265 facts=838 workloads=3 active_routes=67", cpu_us()-read_cpu, rows.len());
         assert_eq!(rows.len(), 10_530);
-        let before = cpu_us();
         let tasks = closed_tasks(&rows, &facts);
+        let index = TaskProfileIndex::new(&tasks);
         let reference = build_cells(&tasks, &facts, |fact, workload, bucket| {
-            striatum_core::task_profile::compute_profile(&tasks, fact, workload, bucket)
+            index.compute_profile(fact, workload, bucket)
         });
-        let old_cpu = cpu_us() - before;
         let before = cpu_us();
-        let mut optimized = None;
+        let mut built = None;
         for _ in 0..10 {
-            optimized = Some(std::hint::black_box(build_snapshot(&rows, &facts)));
+            built = Some(std::hint::black_box(build_snapshot(&rows, &facts)));
         }
-        let new_cpu = (cpu_us() - before) / 10;
+        let build_cpu = (cpu_us() - before) / 10;
         assert!(!reference.cells.is_empty());
-        assert_eq!(reference.cells, optimized.unwrap().cells);
+        assert_eq!(reference.cells, built.unwrap().cells);
         let before = cpu_us();
         let refreshed = refresh(&rig.store, &rig.config, NOW, None).unwrap();
         let refresh_cpu = cpu_us() - before;
         assert_eq!(refreshed.cells, reference.cells);
         steps_tests::measure_passes(&rig);
-        eprintln!("profile aggregation: before_cpu_us={old_cpu} after_cpu_us={new_cpu}; optimized_end_to_end_refresh_cpu_us={refresh_cpu}");
+        eprintln!(
+            "profile aggregation: cpu_us={build_cpu}; end_to_end_refresh_cpu_us={refresh_cpu}"
+        );
         assert!(
-            new_cpu < 500_000,
-            "aggregation exceeded 0.5s CPU: {new_cpu} us"
+            build_cpu < 500_000,
+            "aggregation exceeded 0.5s CPU: {build_cpu} us"
         );
     }
 

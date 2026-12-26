@@ -37,7 +37,6 @@ pub mod route_state_store;
 pub mod routing_config;
 pub mod runner;
 pub mod score_alias;
-pub mod seat_routing;
 pub mod slot_saturation;
 pub mod subscription;
 pub mod task_profile;
@@ -74,13 +73,11 @@ pub use model_router::{
     REASON_EXCLUDED_BY_OPERATOR, REASON_NOT_AVAILABLE,
 };
 pub use panel::{
-    select_panel, select_panel_with_config, select_panel_with_policy,
-    select_panel_with_policy_context, validate_panel_spec, AvailabilitySubstrate, ClassPanelPolicy,
-    InvalidPanelRequest, PanelCause, PanelCauseReason, PanelClass, PanelDiversity, PanelExtraOrder,
-    PanelMember, PanelOrder, PanelPhase, PanelPins, PanelPolicy, PanelRosterEntry, PanelRunnerUp,
-    PanelSeat, PanelSelection, PanelSelectionContext, PanelShortfall, PanelShortfallCode,
-    PanelSpec, PanelSynthesizerPin, SeatedSiblingVariant, SeatedVariant, SelectPanelInput,
-    SelectedPanel, SiblingCollapse,
+    select_panel_with_availability, AvailabilitySubstrate, ClassPanelPolicy, InvalidPanelRequest,
+    PanelCause, PanelCauseReason, PanelClass, PanelExtraOrder, PanelMember, PanelOrder, PanelPhase,
+    PanelPins, PanelPolicy, PanelRunnerUp, PanelSeat, PanelSelectionContext, PanelShortfall,
+    PanelShortfallCode, PanelSpec, PanelSynthesizerPin, SeatedSiblingVariant, SeatedVariant,
+    SelectPanelInput, SelectedPanel, SiblingCollapse,
 };
 pub use provider_model_spec::{
     filter_excluded_keys, parse_spec, parse_spec_list, resolve_spec, ExclusionPolicy,
@@ -112,11 +109,6 @@ pub use routing_config::{
     DEFAULT_OVERQUALIFICATION, DEFAULT_ROUTING_CONFIG, MIN_BEST_EFFORT_ADEQUACY,
     OBJECTIVE_WEIGHT_QUOTA, RELATIVE_SHORTLIST_DELTA, UNKNOWN_FACT_CONFIDENCE_PENALTY,
     UNKNOWN_MODEL_SCORES,
-};
-pub use seat_routing::{
-    incumbent_grand_families, select_seat_route, select_seat_route_with_config,
-    SeatRecommendationMatch, SeatRecommendationTier, SeatRecommendations, SeatRouteError,
-    SeatRouteInput, SeatRouteSelection,
 };
 pub use slot_saturation::{
     ConcurrencySlotState, ConcurrencySlots, SkippedSaturatedRoute, SlotSaturation,

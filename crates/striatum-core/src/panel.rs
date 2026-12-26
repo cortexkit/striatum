@@ -1,7 +1,7 @@
 //! Panel selection over the shared route admission boundary.
 
 use std::cmp::Ordering;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -17,25 +17,8 @@ use crate::model_router::{
 };
 use crate::package_ceiling::seat_package_ceiling;
 use crate::provider_model_spec::{ExclusionPolicy, RequestEntry};
-use crate::routing_config::{
-    demand_bar, QualityScaleRecord, RoutingConfig, DEFAULT_ROUTING_CONFIG,
-};
+use crate::routing_config::{demand_bar, QualityScaleRecord, RoutingConfig};
 use crate::subscription::free_before_reset::FreeResetKey;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum PanelSelection {
-    #[default]
-    Roster,
-    NPick,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum PanelDiversity {
-    None,
-    Family,
-}
 
 /// Whose availability list a panel's seats were judged against.
 ///
@@ -149,20 +132,9 @@ impl ClassPanelPolicy {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PanelSpec {
-    pub size: usize,
-    pub iq_floor: f64,
-    pub diversity: PanelDiversity,
     pub class: PanelClass,
     #[serde(default)]
     pub temperature_spread: Option<Vec<f64>>,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct PanelRosterEntry {
-    pub model: String,
-    #[serde(default)]
-    pub prompt_params: Map<String, Value>,
 }
 
 pub struct SelectPanelInput<'a> {
@@ -170,13 +142,10 @@ pub struct SelectPanelInput<'a> {
     /// truncate evidence or enlarge a model's budget.
     pub package_tokens: Option<usize>,
     pub panel_spec: PanelSpec,
-    pub selection: PanelSelection,
-    pub roster: Vec<PanelRosterEntry>,
     pub facts: Vec<ModelFact>,
     pub runtime_snapshot: Option<ModelRouteStateSnapshot>,
     pub exclude_route_keys: Vec<RequestEntry>,
-    /// The operator's standing exclude list. Applied to automatic (n_pick)
-    /// admission only; an explicit roster is a pin and pins bypass exclusion.
+    /// The operator's standing exclude list.
     pub operator_exclude_keys: Vec<String>,
     pub required_capabilities: Option<RequiredCapabilities>,
     /// The routes the sending substrate can reach. Which substrate that is comes
@@ -261,7 +230,7 @@ pub struct PanelSelectionContext {
     pub seed: String,
     pub pins: PanelPins,
     /// Fusiform's canonical model id per route key. Routes with the same id
-    /// serve the same weights, so an automatic panel seats at most one of them
+    /// serve the same weights, so a panel seats at most one of them
     /// even when their `family` labels differ. Routes absent from the map have
     /// no stated identity and are governed by the family rule alone.
     pub canonical_ids: HashMap<String, String>,
@@ -271,7 +240,6 @@ pub struct PanelSelectionContext {
 #[serde(rename_all = "snake_case")]
 pub enum PanelCauseReason {
     PackageTooLarge,
-    PackageExceedsCeiling,
     /// Rejected by a caller-supplied exclusion for this panel request.
     Excluded,
     /// Rejected by the operator's standing exclude list. Separate from `Excluded`
@@ -284,7 +252,6 @@ pub enum PanelCauseReason {
     BackoffActive,
     Capability,
     BelowIqFloor,
-    MissingFact,
     FamilyUnlabeled,
     FamilyDuplicate,
     /// The upstream catalog marks the route deprecated: the provider no longer
@@ -320,8 +287,7 @@ pub struct PanelShortfall {
     pub code: PanelShortfallCode,
     pub detail: String,
     pub causes: Vec<PanelCause>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub funnel: Option<PanelCandidateFunnel>,
+    pub funnel: PanelCandidateFunnel,
 }
 
 /// Cumulative route counts at the actual admission gates, not estimates of lost
@@ -400,23 +366,11 @@ pub struct PanelPolicy {
     pub package_tokens: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub largest_package_ceiling: Option<usize>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub replacements: Vec<PackageSeatReplacement>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub funnel: Option<PanelCandidateFunnel>,
+    pub funnel: PanelCandidateFunnel,
     /// The scale the class floor was drawn on; recorded only when
     /// `quality_at_100` is set.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub quality_scale: Option<QualityScaleRecord>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct PackageSeatReplacement {
-    pub slot: usize,
-    pub replaced_route_key: String,
-    pub replacement_route_key: String,
-    pub reason: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -427,8 +381,7 @@ pub struct SelectedPanel {
     pub runner_up: Vec<PanelRunnerUp>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub shortfall: Option<PanelShortfall>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub policy: Option<PanelPolicy>,
+    pub policy: PanelPolicy,
     /// Route-local availability refusals survive even when every seat is filled.
     #[serde(skip)]
     pub availability_rejections: Vec<PanelCause>,
@@ -454,17 +407,7 @@ struct Candidate {
     metered_cost: f64,
 }
 
-pub fn validate_panel_spec(spec: &PanelSpec) -> Result<(), InvalidPanelRequest> {
-    if !(1..=8).contains(&spec.size) {
-        return Err(InvalidPanelRequest(
-            "panelSpec.size must be in 1..=8".into(),
-        ));
-    }
-    if !spec.iq_floor.is_finite() || !(0.0..=100.0).contains(&spec.iq_floor) {
-        return Err(InvalidPanelRequest(
-            "panelSpec.iqFloor must be a finite number in 0..=100".into(),
-        ));
-    }
+fn validate_panel_spec(spec: &PanelSpec) -> Result<(), InvalidPanelRequest> {
     if spec.temperature_spread.as_ref().is_some_and(|spread| {
         spread
             .iter()
@@ -477,40 +420,6 @@ pub fn validate_panel_spec(spec: &PanelSpec) -> Result<(), InvalidPanelRequest> 
     Ok(())
 }
 
-pub fn select_panel(input: SelectPanelInput<'_>) -> Result<SelectedPanel, InvalidPanelRequest> {
-    select_panel_with_config(input, &DEFAULT_ROUTING_CONFIG)
-}
-
-pub fn select_panel_with_config(
-    input: SelectPanelInput<'_>,
-    config: &RoutingConfig,
-) -> Result<SelectedPanel, InvalidPanelRequest> {
-    let policy = ClassPanelPolicy::default_for_class(input.panel_spec.class);
-    select_panel_with_policy(input, config, &policy)
-}
-
-pub fn select_panel_with_policy(
-    input: SelectPanelInput<'_>,
-    config: &RoutingConfig,
-    class_policy: &ClassPanelPolicy,
-) -> Result<SelectedPanel, InvalidPanelRequest> {
-    select_panel_with_policy_context(
-        input,
-        config,
-        class_policy,
-        &PanelSelectionContext::default(),
-    )
-}
-
-pub fn select_panel_with_policy_context(
-    input: SelectPanelInput<'_>,
-    config: &RoutingConfig,
-    class_policy: &ClassPanelPolicy,
-    context: &PanelSelectionContext,
-) -> Result<SelectedPanel, InvalidPanelRequest> {
-    select_panel_with_availability(input, config, class_policy, context, &HashMap::new())
-}
-
 /// Panels share route-local availability refusals with singular selections.
 pub fn select_panel_with_availability(
     input: SelectPanelInput<'_>,
@@ -520,179 +429,15 @@ pub fn select_panel_with_availability(
     availability_rejections: &HashMap<String, String>,
 ) -> Result<SelectedPanel, InvalidPanelRequest> {
     class_policy.validate()?;
-    if input.selection != PanelSelection::Roster || input.package_tokens.is_none() {
-        return select_panel_admitted(
-            &input,
-            config,
-            class_policy,
-            context,
-            availability_rejections,
-        );
-    }
-    let tokens = input.package_tokens.unwrap();
-    let mut panel = select_panel_admitted(
+    select_panel_admitted(
         &input,
         config,
         class_policy,
         context,
         availability_rejections,
-    )?;
-    let oversized = panel
-        .members
-        .iter()
-        .enumerate()
-        .filter_map(|(slot, member)| {
-            let ceiling = seat_package_ceiling(
-                &member.route_key,
-                member.context_window,
-                member.max_output_tokens,
-            );
-            (tokens > ceiling.tokens).then_some((slot, ceiling))
-        })
-        .collect::<Vec<_>>();
-    if oversized.is_empty() {
-        return Ok(panel);
-    }
-    let package_causes = oversized
-        .iter()
-        .map(|(slot, ceiling)| PanelCause {
-            model: panel.members[*slot].route_key.clone(),
-            reason: PanelCauseReason::PackageExceedsCeiling,
-            reset_at_ms: None,
-            detail: Some(package_cause_detail(
-                tokens,
-                ceiling,
-                panel.members[*slot].max_output_tokens,
-            )),
-        })
-        .collect::<Vec<_>>();
-    let package_limits = oversized
-        .iter()
-        .map(|(_, ceiling)| (ceiling.route_key.clone(), ceiling.tokens))
-        .collect::<Vec<_>>();
-    // Keep the fitting pins, but replacements are automatic choices: the same
-    // admission, adequacy, sibling ordering and lineage rules as n_pick apply.
-    let required_seats = input.panel_spec.size;
-    let automatic = SelectPanelInput {
-        selection: PanelSelection::NPick,
-        roster: Vec::new(),
-        is_subscription_route: input.is_subscription_route,
-        ..input
-    };
-    let spares = select_panel_admitted(
-        &automatic,
-        config,
-        class_policy,
-        context,
-        availability_rejections,
-    )?;
-    let mut policy = spares.policy.expect("automatic selection records policy");
-    // The spare search is not the admission funnel of the pinned roster.
-    policy.funnel = None;
-    let mut candidates = spares
-        .members
-        .into_iter()
-        .chain(spares.runner_up.into_iter().map(|spare| PanelMember {
-            route_key: spare.route_key,
-            prompt_params: spare.prompt_params,
-            family: spare.family,
-            temperature: None,
-            max_output_tokens: spare.max_output_tokens,
-            context_window: spare.context_window,
-        }))
-        .collect::<Vec<_>>();
-    let mut used = panel
-        .members
-        .iter()
-        .map(|member| member.route_key.clone())
-        .collect::<HashSet<_>>();
-    let mut families = panel
-        .members
-        .iter()
-        .enumerate()
-        .filter(|(slot, _)| !oversized.iter().any(|(small, _)| small == slot))
-        .filter_map(|(_, member)| member.family.clone())
-        .collect::<HashSet<_>>();
-    let mut unfilled = false;
-    for (slot, ceiling) in oversized {
-        let spare = candidates.iter().position(|candidate| {
-            !used.contains(&candidate.route_key)
-                && (automatic.panel_spec.diversity != PanelDiversity::Family
-                    || candidate
-                        .family
-                        .as_ref()
-                        .is_some_and(|family| !families.contains(family)))
-        });
-        let Some(index) = spare else {
-            unfilled = true;
-            continue;
-        };
-        let mut replacement = candidates.remove(index);
-        replacement.temperature = panel.members[slot].temperature;
-        policy.replacements.push(PackageSeatReplacement {
-            slot,
-            replaced_route_key: panel.members[slot].route_key.clone(),
-            replacement_route_key: replacement.route_key.clone(),
-            reason: format!(
-                "package {tokens} tokens exceeds {} ceiling {} tokens",
-                ceiling.route_key, ceiling.tokens
-            ),
-        });
-        used.insert(replacement.route_key.clone());
-        families.extend(replacement.family.clone());
-        panel.members[slot] = replacement;
-    }
-    panel.runner_up = candidates
-        .into_iter()
-        .filter(|candidate| !used.contains(&candidate.route_key))
-        .map(|candidate| PanelRunnerUp {
-            route_key: candidate.route_key,
-            prompt_params: candidate.prompt_params,
-            family: candidate.family,
-            max_output_tokens: candidate.max_output_tokens,
-            context_window: candidate.context_window,
-            phase: PanelPhase::TopK,
-        })
-        .collect();
-    if unfilled {
-        let mut causes = panel
-            .shortfall
-            .take()
-            .map(|shortfall| shortfall.causes)
-            .unwrap_or_default();
-        causes.extend(package_causes);
-        // No oversized pin is a sendable seat, even on a refused decision.
-        panel.members.retain(|member| {
-            seat_package_ceiling(
-                &member.route_key,
-                member.context_window,
-                member.max_output_tokens,
-            )
-            .tokens
-                >= tokens
-        });
-        panel.shortfall = Some(PanelShortfall {
-            code: PanelShortfallCode::PackageUnmeetable,
-            detail: package_refusal(tokens, panel.members.len(), required_seats, &package_limits),
-            causes,
-            funnel: None,
-        });
-    }
-    policy.seated_variants = panel
-        .members
-        .iter()
-        .enumerate()
-        .map(|(slot, member)| SeatedVariant {
-            slot,
-            route_key: member.route_key.clone(),
-            variant: sibling_variant(&member.route_key),
-            reasoning_variant: None,
-            reasoning_variant_source: None,
-            reasoning_variant_fallbacks: Vec::new(),
-        })
-        .collect();
-    panel.policy = Some(policy);
-    Ok(panel)
+        input.package_tokens,
+        true,
+    )
 }
 
 /// A large single-seat ceiling does not mean enough independent seats can fit.
@@ -766,71 +511,23 @@ fn select_panel_admitted(
     class_policy: &ClassPanelPolicy,
     context: &PanelSelectionContext,
     availability_rejections: &HashMap<String, String>,
-) -> Result<SelectedPanel, InvalidPanelRequest> {
-    select_panel_admitted_inner(
-        input,
-        config,
-        class_policy,
-        context,
-        availability_rejections,
-        input.package_tokens,
-        true,
-    )
-}
-
-fn select_panel_admitted_inner(
-    input: &SelectPanelInput<'_>,
-    config: &RoutingConfig,
-    class_policy: &ClassPanelPolicy,
-    context: &PanelSelectionContext,
-    availability_rejections: &HashMap<String, String>,
     package_tokens: Option<usize>,
     explain_shortfall: bool,
 ) -> Result<SelectedPanel, InvalidPanelRequest> {
-    // Class policy owns automatic panel width and quality, so panel_spec.size
-    // and panel_spec.iq_floor cannot invalidate it. The family rule below also
-    // comes from class policy, not panel_spec.diversity. Legacy rosters still
-    // validate and use their requested settings.
-    let mut validated_spec = input.panel_spec.clone();
-    let automatic = input.selection == PanelSelection::NPick;
-    if automatic {
-        validated_spec.size = class_policy.width();
-        validated_spec.iq_floor = 0.0;
-    }
-    validate_panel_spec(&validated_spec)?;
-    let width = validated_spec.size;
+    validate_panel_spec(&input.panel_spec)?;
+    let width = class_policy.width();
 
-    let mut prompt_params: HashMap<String, VecDeque<Map<String, Value>>> = HashMap::new();
     let mut causes = Vec::new();
-    let considered_facts = match input.selection {
-        PanelSelection::Roster => roster_facts(input, &mut prompt_params, &mut causes),
-        PanelSelection::NPick => input.facts.clone(),
-    };
-
-    // Explicit roster pins BYPASS BOTH exclusion lists by design: the operator's
-    // model_routing.exclude reserves scarce models (kimi, anthropic/fable) from
-    // automatic routing precisely SO they remain usable via deliberate roster
-    // pins. Applying the list here silently shrank pinned audit panels to the
-    // unexcluded seats. Availability, quota/cooldown, and capability gates
-    // still apply to pins: only the exclusion predicate is roster-exempt.
-    let effective_exclusions = match input.selection {
-        PanelSelection::Roster => ExclusionPolicy::none(),
-        PanelSelection::NPick => ExclusionPolicy {
-            operator: &input.operator_exclude_keys,
-            caller: &input.exclude_route_keys,
-        },
-    };
-    // A roster pin also names its model, so it may use a catalog-marked variant.
-    let config = &RoutingConfig {
-        admit_named_only: input.selection == PanelSelection::Roster,
-        ..*config
-    };
+    let considered_facts = &input.facts;
     // Panel selection has no adequacy fallback. The zero requirements are only an
     // unused scoring input to the shared hard-admission implementation.
     let admission = admit_routes_with_availability(
-        &considered_facts,
+        considered_facts,
         input.runtime_snapshot.as_ref(),
-        effective_exclusions,
+        ExclusionPolicy {
+            operator: &input.operator_exclude_keys,
+            caller: &input.exclude_route_keys,
+        },
         &[],
         input.required_capabilities,
         &input.available_models,
@@ -894,7 +591,7 @@ fn select_panel_admitted_inner(
             reset_facts
                 .get_or_init(|| {
                     let mut by_key = HashMap::new();
-                    for fact in &considered_facts {
+                    for fact in considered_facts {
                         let key = crate::model_facts::make_route_key(
                             &fact.provider_id,
                             &fact.model_id,
@@ -955,7 +652,7 @@ fn select_panel_admitted_inner(
 
     // Reserved subscription headroom is an admission wall, not an IQ failure.
     // Apply it before counting survivors so an entirely reserved panel reports
-    // each route's quota cause even when a pinned roster has no IQ bar.
+    // each route's quota cause even when its class has no IQ bar.
     let admitted = admission
         .admitted
         .into_iter()
@@ -986,14 +683,12 @@ fn select_panel_admitted_inner(
 
     let iq_bar = class_policy
         .floor
-        .filter(|_| automatic)
         .map(|floor| demand_bar(quality_scale.elo, f64::from(floor), config.demand_exponent));
     let mut candidates = Vec::new();
     let mut largest_package_ceiling = None;
     let mut package_limits = Vec::new();
     for (admitted, is_subscription) in admitted {
-        let model = admitted.route.capacity_key.clone();
-        if input.selection == PanelSelection::NPick && package_tokens.is_some() {
+        if let Some(tokens) = package_tokens {
             let ceiling = seat_package_ceiling(
                 &admitted.route.route_key,
                 context_window_tokens(&admitted.route.fact),
@@ -1004,18 +699,18 @@ fn select_panel_admitted_inner(
                     .unwrap_or(0usize)
                     .max(ceiling.tokens),
             );
-            if package_tokens.unwrap() > ceiling.tokens {
+            if tokens > ceiling.tokens {
                 // A larger context window cannot make a below-floor route a
                 // usable seat, so do not suggest it as a package-size remedy.
                 if iq_bar.is_none_or(|bar| admitted.route.fact.scores.elo >= bar) {
                     package_limits.push((ceiling.route_key.clone(), ceiling.tokens));
                 }
                 causes.push(PanelCause {
-                    model,
+                    model: admitted.route.capacity_key.clone(),
                     reason: PanelCauseReason::PackageTooLarge,
                     reset_at_ms: None,
                     detail: Some(package_cause_detail(
-                        package_tokens.unwrap(),
+                        tokens,
                         &ceiling,
                         admitted.route.fact.max_output_tokens,
                     )),
@@ -1023,13 +718,6 @@ fn select_panel_admitted_inner(
                 continue;
             }
         }
-        let params = match input.selection {
-            PanelSelection::Roster => prompt_params
-                .get_mut(&model)
-                .and_then(VecDeque::pop_front)
-                .unwrap_or_default(),
-            PanelSelection::NPick => fact_prompt_params(&admitted.route.fact),
-        };
         let paid = config.paid_after_plans
             && crate::model_router::route_is_paid(
                 &admitted.route,
@@ -1048,8 +736,8 @@ fn select_panel_admitted_inner(
             paid,
             price_unknown: objective.price_unknown,
             metered_cost: normalized_metered_cost(&admitted.route.fact),
+            prompt_params: fact_prompt_params(&admitted.route.fact),
             route: admitted.route,
-            prompt_params: params,
             selection_cost: objective.selection_cost,
             free_reset: objective
                 .subscription_pricing
@@ -1059,18 +747,13 @@ fn select_panel_admitted_inner(
         });
     }
     funnel.package_fit = candidates.len();
-    let (mut candidates, sibling_collapses) = if input.selection == PanelSelection::NPick {
-        collapse_siblings(
-            candidates,
-            &considered_facts,
-            input.panel_spec.class,
-            f64::from(class_policy.floor.unwrap_or(0)),
-        )
-    } else {
-        (candidates, Vec::new())
-    };
+    let (mut candidates, sibling_collapses) = collapse_siblings(
+        candidates,
+        considered_facts,
+        input.panel_spec.class,
+        f64::from(class_policy.floor.unwrap_or(0)),
+    );
 
-    let enforce_family_diversity = automatic;
     // A catalog without lineage still supplies one family for diversity: `other`.
     for candidate in &mut candidates {
         candidate
@@ -1080,14 +763,10 @@ fn select_panel_admitted_inner(
             .get_or_insert_with(|| "other".into());
     }
 
-    if automatic {
-        order_candidates(&mut candidates, class_policy.by);
-        // Plans fill the seats first. A stable sort keeps the class's order
-        // among them and among the paid routes that take the seats left over.
-        candidates.sort_by_key(|candidate| candidate.paid);
-    } else {
-        candidates.sort_by(iq_cost_order);
-    }
+    order_candidates(&mut candidates, class_policy.by);
+    // Plans fill the seats first. A stable sort keeps the class's order
+    // among them and among the paid routes that take the seats left over.
+    candidates.sort_by_key(|candidate| candidate.paid);
     let clears_bar =
         |candidate: &Candidate| iq_bar.is_none_or(|bar| candidate.route.fact.scores.elo >= bar);
     let mut selected = Vec::new();
@@ -1111,28 +790,24 @@ fn select_panel_admitted_inner(
         .iter()
         .enumerate()
         .filter_map(|(index, candidate)| {
-            if automatic && !clears_bar(candidate) {
+            if clears_bar(candidate) {
+                Some(index)
+            } else {
                 causes.push(below_bar_cause(candidate));
                 None
-            } else {
-                Some(index)
             }
         })
         .collect::<Vec<_>>();
     for (rank, &index) in top_k_candidates.iter().enumerate() {
-        if selected.len() == if automatic { class_policy.top_k } else { width } {
+        if selected.len() == class_policy.top_k {
             break;
         }
         let candidate = &candidates[index];
-        if enforce_family_diversity && model_seated(candidate, &selected_models) {
+        if model_seated(candidate, &selected_models) {
             continue;
         }
-        if !enforce_family_diversity
-            || selected_families.insert(candidate.route.fact.family.clone().unwrap())
-        {
-            if enforce_family_diversity {
-                selected_models.extend(canonical_of(candidate));
-            }
+        if selected_families.insert(candidate.route.fact.family.clone().unwrap()) {
+            selected_models.extend(canonical_of(candidate));
             seats.push(PanelSeat {
                 slot: selected.len(),
                 route_key: candidate.route.route_key.clone(),
@@ -1145,7 +820,7 @@ fn select_panel_admitted_inner(
 
     let mut extra_candidates = Vec::new();
     let mut random_drawn = false;
-    if automatic && class_policy.extra > 0 {
+    if class_policy.extra > 0 {
         let mut extras = (0..candidates.len())
             .filter(|index| {
                 !selected_families.contains(candidates[*index].route.fact.family.as_ref().unwrap())
@@ -1186,38 +861,34 @@ fn select_panel_admitted_inner(
         extra_candidates = extras;
     }
 
-    if enforce_family_diversity {
-        for (index, candidate) in candidates.iter().enumerate() {
-            if selected.contains(&index) {
-                continue;
-            }
-            if selected_families.contains(candidate.route.fact.family.as_ref().unwrap()) {
-                causes.push(PanelCause {
-                    model: candidate.route.capacity_key.clone(),
-                    reason: PanelCauseReason::FamilyDuplicate,
-                    reset_at_ms: None,
-                    detail: None,
-                });
-            } else if let Some(id) =
-                canonical_of(candidate).filter(|id| selected_models.contains(id))
-            {
-                causes.push(PanelCause {
-                    model: candidate.route.capacity_key.clone(),
-                    reason: PanelCauseReason::FamilyDuplicate,
-                    reset_at_ms: None,
-                    detail: Some(format!("same model as a seated route (canonical id {id})")),
-                });
-            } else if candidate.paid
-                && clears_bar(candidate)
-                && selected.iter().any(|&index| !candidates[index].paid)
-            {
-                causes.push(PanelCause {
-                    model: candidate.route.capacity_key.clone(),
-                    reason: PanelCauseReason::AfterPlans,
-                    reset_at_ms: None,
-                    detail: Some("plans filled the seats, and paid use comes after plans".into()),
-                });
-            }
+    for (index, candidate) in candidates.iter().enumerate() {
+        if selected.contains(&index) {
+            continue;
+        }
+        if selected_families.contains(candidate.route.fact.family.as_ref().unwrap()) {
+            causes.push(PanelCause {
+                model: candidate.route.capacity_key.clone(),
+                reason: PanelCauseReason::FamilyDuplicate,
+                reset_at_ms: None,
+                detail: None,
+            });
+        } else if let Some(id) = canonical_of(candidate).filter(|id| selected_models.contains(id)) {
+            causes.push(PanelCause {
+                model: candidate.route.capacity_key.clone(),
+                reason: PanelCauseReason::FamilyDuplicate,
+                reset_at_ms: None,
+                detail: Some(format!("same model as a seated route (canonical id {id})")),
+            });
+        } else if candidate.paid
+            && clears_bar(candidate)
+            && selected.iter().any(|&index| !candidates[index].paid)
+        {
+            causes.push(PanelCause {
+                model: candidate.route.capacity_key.clone(),
+                reason: PanelCauseReason::AfterPlans,
+                reset_at_ms: None,
+                detail: Some("plans filled the seats, and paid use comes after plans".into()),
+            });
         }
     }
 
@@ -1277,16 +948,6 @@ fn select_panel_admitted_inner(
         }
     }
 
-    let size_reduced = || {
-        (
-            PanelShortfallCode::SizeReduced,
-            format!(
-                "only {} of {} requested panel slots can be served",
-                members.len(),
-                width
-            ),
-        )
-    };
     // A rejected route is not necessarily a lost seat: it may share a seated
     // family or fail the class floor even with an unlimited package budget.
     // Probe the same selector without recursively probing diagnostics. Package
@@ -1299,7 +960,7 @@ fn select_panel_admitted_inner(
             .iter()
             .any(|cause| cause.reason == PanelCauseReason::PackageTooLarge)
         && (!explain_shortfall
-            || select_panel_admitted_inner(
+            || select_panel_admitted(
                 input,
                 config,
                 class_policy,
@@ -1315,7 +976,7 @@ fn select_panel_admitted_inner(
         && members.len() < width
         && iq_bar.is_some()
         && (!explain_shortfall
-            || select_panel_admitted_inner(
+            || select_panel_admitted(
                 input,
                 config,
                 &ClassPanelPolicy {
@@ -1341,7 +1002,13 @@ fn select_panel_admitted_inner(
             ),
         ))
     } else if admitted_count == 0 {
-        Some(size_reduced())
+        Some((
+            PanelShortfallCode::SizeReduced,
+            format!(
+                "only {} of {width} requested panel slots can be served",
+                members.len()
+            ),
+        ))
     } else if let Some(bar) = iq_bar.filter(|_| floor_blocked) {
         Some((
             PanelShortfallCode::IqFloorUnmeetable,
@@ -1350,7 +1017,7 @@ fn select_panel_admitted_inner(
                 members.len()
             ),
         ))
-    } else if enforce_family_diversity && members.len() < width {
+    } else if members.len() < width {
         Some((
             PanelShortfallCode::DiversityUnmeetable,
             format!(
@@ -1359,21 +1026,15 @@ fn select_panel_admitted_inner(
                 width
             ),
         ))
-    } else if members.len() < width {
-        Some(size_reduced())
     } else {
         None
     };
 
     funnel.initially_admitted = members.len();
     let shortfall = shortfall_kind.map(|(code, detail)| {
-        let missing_causes = if automatic {
-            width
-                .saturating_sub(members.len())
-                .saturating_sub(causes.len())
-        } else {
-            usize::from(causes.is_empty())
-        };
+        let missing_causes = width
+            .saturating_sub(members.len())
+            .saturating_sub(causes.len());
         for _ in 0..missing_causes {
             causes.push(PanelCause {
                 model: "<unfilled-slot>".into(),
@@ -1392,7 +1053,7 @@ fn select_panel_admitted_inner(
                 .filter(|cause| cause.reason != PanelCauseReason::Decommissioned)
                 .cloned()
                 .collect(),
-            funnel: automatic.then(|| funnel.clone()),
+            funnel: funnel.clone(),
         }
     });
 
@@ -1413,11 +1074,10 @@ fn select_panel_admitted_inner(
         );
     }
 
-    let policy = (input.selection == PanelSelection::NPick).then(|| PanelPolicy {
-        funnel: Some(funnel),
+    let policy = PanelPolicy {
+        funnel,
         package_tokens,
         largest_package_ceiling,
-        replacements: Vec::new(),
         selection: "class_policy".into(),
         class: match input.panel_spec.class {
             PanelClass::Audit => "audit",
@@ -1452,7 +1112,7 @@ fn select_panel_admitted_inner(
             .collect(),
         sibling_collapses,
         quality_scale: QualityScaleRecord::for_config(quality_scale, config),
-    });
+    };
 
     let eligible_keys: HashSet<_> = eligible
         .iter()
@@ -1539,17 +1199,12 @@ mod reset_tests {
             .or_default()
             .cooldown_until = Some(now + 1_000.0);
         FACT_TO_ROUTE_CALLS.with(|count| count.set(0));
-        let panel = select_panel(SelectPanelInput {
+        let input = SelectPanelInput {
             package_tokens: None,
             panel_spec: PanelSpec {
                 class: PanelClass::Audit,
-                size: 3,
-                iq_floor: 0.0,
-                diversity: PanelDiversity::Family,
                 temperature_spread: None,
             },
-            selection: PanelSelection::NPick,
-            roster: Vec::new(),
             available_models: facts
                 .iter()
                 .skip(900)
@@ -1563,7 +1218,14 @@ mod reset_tests {
             availability_substrate: AvailabilitySubstrate::Host,
             availability_label: "host".into(),
             is_subscription_route: None,
-        })
+        };
+        let panel = select_panel_with_availability(
+            input,
+            &crate::routing_config::DEFAULT_ROUTING_CONFIG,
+            &ClassPanelPolicy::default_for_class(PanelClass::Audit),
+            &PanelSelectionContext::default(),
+            &HashMap::new(),
+        )
         .unwrap();
         assert_eq!(panel.members.len(), 3);
         assert!(panel
@@ -1649,37 +1311,6 @@ fn context_window_tokens(fact: &ModelFact) -> Option<u64> {
         .map(|window| window as u64)
 }
 
-fn roster_facts(
-    input: &SelectPanelInput<'_>,
-    prompt_params: &mut HashMap<String, VecDeque<Map<String, Value>>>,
-    causes: &mut Vec<PanelCause>,
-) -> Vec<ModelFact> {
-    let facts_by_model: HashMap<String, &ModelFact> = input
-        .facts
-        .iter()
-        .map(|fact| (make_capacity_key(&fact.provider_id, &fact.model_id), fact))
-        .collect();
-    let mut matched_facts = Vec::new();
-    for entry in &input.roster {
-        match facts_by_model.get(&entry.model) {
-            Some(fact) => {
-                matched_facts.push((*fact).clone());
-                prompt_params
-                    .entry(entry.model.clone())
-                    .or_default()
-                    .push_back(entry.prompt_params.clone());
-            }
-            None => causes.push(PanelCause {
-                model: entry.model.clone(),
-                reason: PanelCauseReason::MissingFact,
-                reset_at_ms: None,
-                detail: None,
-            }),
-        }
-    }
-    matched_facts
-}
-
 fn fact_prompt_params(fact: &ModelFact) -> Map<String, Value> {
     fact.prompt_defaults
         .as_ref()
@@ -1749,18 +1380,6 @@ fn draw_extras(pool: Vec<usize>, candidates: &[Candidate], seed: &str) -> Vec<us
         }
     }
     draws
-}
-
-fn iq_cost_order(a: &Candidate, b: &Candidate) -> Ordering {
-    b.route
-        .fact
-        .scores
-        .elo
-        .total_cmp(&a.route.fact.scores.elo)
-        .then_with(|| price_order(a, b))
-        .then_with(|| b.speed_score.total_cmp(&a.speed_score))
-        .then_with(|| a.metered_cost.total_cmp(&b.metered_cost))
-        .then_with(|| a.route.route_key.cmp(&b.route.route_key))
 }
 
 fn iq_lineage_order(a: &Candidate, b: &Candidate) -> Ordering {

@@ -10,17 +10,13 @@ fn policy(top_k: usize, by: PanelOrder, floor: Option<u8>) -> ClassPanelPolicy {
     }
 }
 
-fn choose(
-    facts: Vec<ModelFact>,
-    class: PanelClass,
-    policy: ClassPanelPolicy,
-) -> striatum_core::SelectedPanel {
-    let mut input = n_pick_input(facts, spec(8, 100.0, PanelDiversity::None));
+fn choose(facts: Vec<ModelFact>, class: PanelClass, policy: ClassPanelPolicy) -> SelectedPanel {
+    let mut input = panel_input(facts);
     input.panel_spec.class = class;
     select_panel_with_policy(input, &DEFAULT_ROUTING_CONFIG, &policy).unwrap()
 }
 
-fn keys(panel: &striatum_core::SelectedPanel) -> Vec<&str> {
+fn keys(panel: &SelectedPanel) -> Vec<&str> {
     panel
         .members
         .iter()
@@ -36,7 +32,7 @@ fn panel_shortfall_reports_candidate_funnel_not_catalog_noise() {
         fact("third", 1870.0, Some("third")),
     ];
     let select = |facts: Vec<ModelFact>| {
-        let mut input = n_pick_input(facts, spec(3, 80.0, PanelDiversity::Family));
+        let mut input = panel_input(facts);
         input.available_models.remove("p/third");
         input.required_capabilities = Some(RequiredCapabilities {
             vision: Some(true),
@@ -118,7 +114,7 @@ fn small_window_route_is_package_rejected_not_unavailable() {
     let mut small = fact("small-window", 1900.0, Some("third"));
     small.context_window = Some(256_000.0);
     small.max_output_tokens = Some(64_000);
-    let mut input = n_pick_input(vec![small], spec(1, 80.0, PanelDiversity::Family));
+    let mut input = panel_input(vec![small]);
     input.package_tokens = Some(179_283);
     let panel = select_panel_with_policy(
         input,
@@ -170,16 +166,15 @@ fn builtin_defaults_and_lab_wire_class() {
                 floor
             }
         );
-        let mut input = n_pick_input(
+        let mut input = panel_input(
             (0..8)
                 .map(|i| fact(&format!("m{i}"), 1800.0, Some(&format!("f{i}"))))
                 .collect(),
-            spec(1, 0.0, PanelDiversity::None),
         );
         input.panel_spec.class = class;
         let panel = select_panel(input).unwrap();
         assert_eq!(panel.members.len(), top_k + extra, "{class:?}");
-        assert_eq!(panel.policy.unwrap().selection, "class_policy");
+        assert_eq!(panel.policy.selection, "class_policy");
     }
 }
 
@@ -198,7 +193,7 @@ fn audit_override_is_whole_and_seats_exactly_one() {
 #[test]
 fn explain_cost_seat_clears_inclusive_demand_bar() {
     let top = 2000.0;
-    let config = striatum_core::RoutingConfig {
+    let config = RoutingConfig {
         demand_exponent: 0.7,
         ..DEFAULT_ROUTING_CONFIG
     };
@@ -209,12 +204,10 @@ fn explain_cost_seat_clears_inclusive_demand_bar() {
     below.cost_per_m_tok_out = Some(0.01);
     let mut frontier = fact("frontier", top, Some("frontier"));
     frontier.cost_per_m_tok_out = Some(100.0);
-    let mut input = n_pick_input(
-        vec![below, at, frontier],
-        spec(8, 0.0, PanelDiversity::None),
-    );
+    let mut input = panel_input(vec![below, at, frontier]);
     input.panel_spec.class = PanelClass::Explain;
-    let panel = striatum_core::select_panel_with_config(input, &config).unwrap();
+    let policy = ClassPanelPolicy::default_for_class(PanelClass::Explain);
+    let panel = select_panel_with_policy(input, &config, &policy).unwrap();
     assert_eq!(keys(&panel), ["p/at"]);
     assert_eq!(
         panel
@@ -245,10 +238,7 @@ fn athena_defaults_gate_iq_before_ordering_by_eq_or_cost() {
         (PanelClass::Evaluate, vec!["p/frontier", "p/qualified"]),
         (PanelClass::Explain, vec!["p/qualified"]),
     ] {
-        let mut input = n_pick_input(
-            vec![below.clone(), frontier.clone(), qualified.clone()],
-            spec(8, 0.0, PanelDiversity::None),
-        );
+        let mut input = panel_input(vec![below.clone(), frontier.clone(), qualified.clone()]);
         input.panel_spec.class = class;
         let panel = select_panel(input).unwrap();
         assert_eq!(keys(&panel), expected, "{class:?}");
@@ -326,7 +316,7 @@ fn iq_topk_floor_rejects_a_below_bar_preferred_pro_sibling() {
             policy(2, PanelOrder::Iq, Some(80)),
         );
         assert_eq!(keys(&panel), ["p/frontier"]);
-        let funnel = panel.policy.as_ref().unwrap().funnel.as_ref().unwrap();
+        let funnel = &panel.policy.funnel;
         assert_eq!(funnel.adequacy_eligible, 1);
         assert_eq!(funnel.distinct_families, 1);
         assert_eq!(
@@ -369,7 +359,7 @@ fn walled_strong_family_leaves_a_top_seat_empty_instead_of_seating_a_weak_model(
                 row.context_window = Some(1_000_000.0);
             }
         }
-        let mut input = n_pick_input(facts, spec(2, 0.0, PanelDiversity::Family));
+        let mut input = panel_input(facts);
         match wall {
             "quota" => {
                 input.runtime_snapshot = Some(ModelRouteStateSnapshot {
@@ -465,7 +455,7 @@ fn package_ceiling_precedes_sibling_collapse() {
     base.context_window = Some(1_000_000.0);
     let mut pro = fact("base-pro", 1900.0, Some("a"));
     pro.context_window = Some(50_000.0);
-    let mut input = n_pick_input(vec![base, pro], spec(1, 0.0, PanelDiversity::None));
+    let mut input = panel_input(vec![base, pro]);
     input.package_tokens = Some(227_000);
     let panel = select_panel_with_policy(
         input,
@@ -474,7 +464,7 @@ fn package_ceiling_precedes_sibling_collapse() {
     )
     .unwrap();
     assert_eq!(keys(&panel), ["p/base"]);
-    assert!(panel.policy.unwrap().sibling_collapses.is_empty());
+    assert!(panel.policy.sibling_collapses.is_empty());
 }
 
 #[test]
@@ -504,20 +494,17 @@ fn extra_floor_applies_to_retained_pro_not_its_base() {
 }
 
 #[test]
-fn policy_width_ignores_classifier_fields_and_assigns_slot_temperatures() {
+fn policy_sets_the_width_and_each_slot_gets_its_temperature() {
     let mut p = policy(1, PanelOrder::Iq, None);
     p.extra = 1;
     p.extra_by = Some(PanelExtraOrder::Eq);
     let mut eq = fact("eq", 100.0, Some("b"));
     eq.scores.eq = 3000.0;
-    let mut input = n_pick_input(
-        vec![
-            fact("iq", 2000.0, Some("a")),
-            eq,
-            fact("other", 1900.0, Some("c")),
-        ],
-        spec(0, f64::NAN, PanelDiversity::None),
-    );
+    let mut input = panel_input(vec![
+        fact("iq", 2000.0, Some("a")),
+        eq,
+        fact("other", 1900.0, Some("c")),
+    ]);
     input.panel_spec.temperature_spread = Some(vec![0.1, 0.9]);
     let panel = select_panel_with_policy(input, &DEFAULT_ROUTING_CONFIG, &p).unwrap();
     assert_eq!(keys(&panel), ["p/iq", "p/eq"]);

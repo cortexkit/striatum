@@ -4,9 +4,9 @@
 use super::*;
 use crate::concurrency_availability::{AccountConcurrency, ConcurrencyAvailability};
 use crate::panel::{
-    select_panel_with_availability, ClassPanelPolicy, PanelCauseReason, PanelClass, PanelDiversity,
-    PanelExtraOrder, PanelOrder, PanelPhase, PanelSelection, PanelSelectionContext, PanelSpec,
-    SelectPanelInput, SelectedPanel,
+    select_panel_with_availability, ClassPanelPolicy, PanelCauseReason, PanelClass,
+    PanelExtraOrder, PanelOrder, PanelPhase, PanelSelectionContext, PanelSpec, SelectPanelInput,
+    SelectedPanel,
 };
 
 const PLAN: &str = "plan";
@@ -141,15 +141,10 @@ fn panel(
 ) -> SelectedPanel {
     let input = SelectPanelInput {
         package_tokens: None,
-        selection: PanelSelection::NPick,
-        roster: Vec::new(),
         available_models: facts.iter().map(|fact| fact_route_key(fact)).collect(),
         availability_substrate: crate::AvailabilitySubstrate::Host,
         availability_label: "host".into(),
         panel_spec: PanelSpec {
-            size: policy.top_k + policy.extra,
-            iq_floor: 0.0,
-            diversity: PanelDiversity::Family,
             class,
             temperature_spread: None,
         },

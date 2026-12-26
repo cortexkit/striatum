@@ -206,7 +206,7 @@ pub(super) struct PanelEvaluation {
     pub shortfall: Option<PanelShortfall>,
     /// Whether a model without a seat is only out of quota, paused or full.
     pub out_of_quota: bool,
-    pub funnel: Option<scoring::PanelCandidateFunnel>,
+    pub funnel: scoring::PanelCandidateFunnel,
     pub effort_diagnostics: Option<super::effort_preview::Diagnostics>,
 }
 
@@ -232,7 +232,7 @@ pub(super) async fn evaluate_panel(
             .collect(),
         shortfall: seated.shortfall,
         out_of_quota: seated.out_of_quota,
-        funnel: seated.panel.policy.and_then(|policy| policy.funnel),
+        funnel: seated.panel.policy.funnel,
         effort_diagnostics: Some(seated.diagnostics),
     })
 }
@@ -1389,13 +1389,8 @@ async fn candidates(
             package_tokens: request.package_tokens.map(|tokens| tokens as usize),
             panel_spec: scoring::PanelSpec {
                 class,
-                size: panel_policy.width(),
-                iq_floor: 0.0,
-                diversity: scoring::PanelDiversity::Family,
                 temperature_spread: request.temperatures.clone(),
             },
-            selection: scoring::PanelSelection::NPick,
-            roster: Vec::new(),
             facts,
             runtime_snapshot: Some(snapshot),
             exclude_route_keys: request
@@ -1473,11 +1468,7 @@ async fn candidates(
                 .get(&cause.model)
                 .and_then(|key| evidence.get(key))
         }) {
-            if matches!(
-                cause.reason,
-                scoring::PanelCauseReason::PackageTooLarge
-                    | scoring::PanelCauseReason::PackageExceedsCeiling
-            ) {
+            if cause.reason == scoring::PanelCauseReason::PackageTooLarge {
                 if let Some(fit) = fit {
                     candidate = candidate.with_typed_detail(fit.clone());
                 }

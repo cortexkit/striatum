@@ -655,10 +655,7 @@ async fn nonstandard_tier_uses_catalog_modes_not_quota_draw_and_omits_unknown_mo
 
 #[tokio::test]
 async fn real_history_lends_the_answered_routes_workload_and_iq_profile() {
-    use striatum_core::{
-        route_state_store::{DecisionInput, UsageObservation},
-        task_profile::TASK_CLOSE_MS,
-    };
+    use striatum_core::route_state_store::{DecisionInput, UsageObservation};
     let _clock = crate::InjectedClock::set(1_800_000_000_000);
     let (h, route) = configured().await;
     let mut input = SelectionFacts::new();
@@ -704,7 +701,8 @@ async fn real_history_lends_the_answered_routes_workload_and_iq_profile() {
                         output_tokens: output,
                         reasoning_tokens: Some(0.0),
                         account_key: None,
-                        observed_at: (1_800_000_000_000 - 2 * TASK_CLOSE_MS) as f64,
+                        // A task counts once it wasn't used for a day.
+                        observed_at: (1_800_000_000_000_i64 - 2 * 24 * 60 * 60 * 1_000) as f64,
                     },
                     &id,
                 )
