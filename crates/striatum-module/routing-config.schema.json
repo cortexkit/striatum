@@ -710,7 +710,7 @@
         },
         "order": {
           "default": [],
-          "description": "Preferred account order, listed by account ID.",
+          "description": "With Fixed order, a chat can change accounts at its next run.",
           "items": {
             "description": "One account ID in preference order.",
             "type": "string",
@@ -794,7 +794,7 @@
             },
             {
               "const": "ordered",
-              "description": "Always try accounts in the preferred order and never wait for a blocked account.",
+              "description": "Try accounts in order for every run, even in an existing chat, and skip blocked accounts.",
               "title": "Fixed order"
             }
           ],
@@ -1479,7 +1479,7 @@
           ]
         },
         "order": {
-          "description": "Preferred account order, listed by account ID. Leave unset to use the default account setting.",
+          "description": "With Fixed order, a chat can change accounts at its next run. Leave unset to use the default account setting.",
           "items": {
             "description": "One account ID in preference order.",
             "type": "string",
@@ -1563,7 +1563,7 @@
             },
             {
               "const": "ordered",
-              "description": "Always try accounts in the preferred order and never wait for a blocked account.",
+              "description": "Try accounts in order for every run, even in an existing chat, and skip blocked accounts.",
               "title": "Fixed order"
             }
           ],

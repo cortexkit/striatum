@@ -215,6 +215,19 @@ fn strategies_order_within_the_supplied_account_class() {
 }
 
 #[test]
+fn fixed_order_reconsiders_an_existing_chats_account_on_its_next_run() {
+    let mut state = state(&["a", "b"]);
+    state.affinity = Some(affinity());
+    state.policy.account_order = vec!["b".into(), "a".into()];
+    state.policy.strategy = AccountStrategy::Sticky;
+    assert_eq!(chosen(decide(&request(), &state, NOW)), "a");
+    state.policy.strategy = AccountStrategy::Ordered;
+    assert_eq!(chosen(decide(&request(), &state, NOW)), "b");
+    state.policy.fallback_first = true;
+    assert_eq!(chosen(decide(&request(), &state, NOW)), "a");
+}
+
+#[test]
 fn configured_account_order_keeps_unlisted_accounts_last() {
     let order = ["listed-b", "listed-c", "listed-a"];
     let main_first = ["listed-b", "listed-c", "listed-a", "extra-a", "extra-z"];
