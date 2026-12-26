@@ -3653,12 +3653,18 @@ fn complete_catalog_sync_stamps_missing_rows_and_prunes_unpicked_absence() {
 
 /// Read a route-state row's stored provider, model and variant.
 fn stored_route_identity(rig: &Rig, route_key: &str) -> (String, String, Option<String>) {
+    let (_, provider, model, variant) = stored_route_columns(rig, route_key);
+    (provider, model, variant)
+}
+
+fn stored_route_columns(rig: &Rig, route_key: &str) -> (String, String, String, Option<String>) {
     rusqlite::Connection::open(rig.db_path())
         .unwrap()
         .query_row(
-            "SELECT provider_id, model_id, variant FROM model_route_state WHERE route_key = ?1",
+            "SELECT capacity_key, provider_id, model_id, variant
+             FROM model_route_state WHERE route_key = ?1",
             [route_key],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
         )
         .unwrap()
 }
@@ -3695,6 +3701,31 @@ fn a_route_state_write_keeps_the_catalog_identity_of_a_slash_bearing_model() {
 }
 
 #[test]
+fn direct_cooldown_route_columns_keep_caller_capacity_even_when_catalog_disagrees() {
+    const ROUTE: &str = "p/team/small";
+    let rig = Rig::new("direct-cooldown-caller-capacity");
+    let store = rig.open();
+    store
+        .upsert_fact(&fact("p", "team/small"), FactSource::Override)
+        .unwrap();
+    store
+        .update_route_state(
+            ROUTE,
+            "p/team",
+            &RouteStateUpdate {
+                cooldown_until: Some(5_000.0),
+                observed_at_ms: Some(1_000),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        stored_route_columns(&rig, ROUTE),
+        ("p/team".into(), "p".into(), "team/small".into(), None)
+    );
+}
+
+#[test]
 fn a_decision_outcome_keeps_the_decision_identity_of_a_slash_bearing_model() {
     // No catalog fact: the decision's recorded provider and model decide the
     // identity, and the key adds no variant after them.
@@ -3712,6 +3743,98 @@ fn a_decision_outcome_keeps_the_decision_identity_of_a_slash_bearing_model() {
     assert_eq!(
         stored_route_identity(&rig, ROUTE),
         ("openrouter".into(), "anthropic/claude-y".into(), None)
+    );
+}
+
+fn stored_outcome_route_columns(
+    saved_fact: Option<(&str, Option<&str>)>,
+    selected_model: Option<&str>,
+) -> (String, String, String, Option<String>) {
+    const ROUTE: &str = "p/team/small";
+    let rig = Rig::new("decision-outcome-route-columns");
+    let store = rig.open();
+    if let Some((model, variant)) = saved_fact {
+        let mut saved = fact("p", model);
+        saved.variant = variant.map(str::to_owned);
+        store.upsert_fact(&saved, FactSource::Override).unwrap();
+    }
+    let id = store
+        .record_decision(&DecisionInput {
+            target_agent: "mason".into(),
+            requirements_json: "{}".into(),
+            selected_route_key: Some(ROUTE.into()),
+            selected_provider_id: selected_model.map(|_| "p".into()),
+            selected_model_id: selected_model.map(str::to_owned),
+            selected_variant: Some("different-effort".into()),
+            score_json: "{}".into(),
+            rejected_json: "[]".into(),
+            ..Default::default()
+        })
+        .unwrap();
+    set_outcome(
+        &store,
+        &id,
+        RouteOutcome::QuotaExhausted {
+            retry_after_secs: 30,
+        },
+        None,
+        1_000,
+    );
+    stored_route_columns(&rig, ROUTE)
+}
+
+#[test]
+fn outcome_route_columns_keep_decision_effort_over_colliding_catalog_model() {
+    assert_eq!(
+        stored_outcome_route_columns(Some(("team/small", None)), Some("team")),
+        (
+            "p/team".into(),
+            "p".into(),
+            "team".into(),
+            Some("small".into())
+        )
+    );
+}
+
+#[test]
+fn outcome_route_columns_keep_decision_model_over_colliding_catalog_effort() {
+    assert_eq!(
+        stored_outcome_route_columns(Some(("team", Some("small"))), Some("team/small")),
+        ("p/team/small".into(), "p".into(), "team/small".into(), None)
+    );
+}
+
+#[test]
+fn outcome_route_columns_keep_agreeing_catalog_identity() {
+    assert_eq!(
+        stored_outcome_route_columns(Some(("team", Some("small"))), Some("team")),
+        (
+            "p/team".into(),
+            "p".into(),
+            "team".into(),
+            Some("small".into())
+        )
+    );
+}
+
+#[test]
+fn outcome_route_columns_keep_catalog_identity_if_key_does_not_corroborate_decision() {
+    assert_eq!(
+        stored_outcome_route_columns(Some(("team/small", None)), Some("tea")),
+        ("p/team/small".into(), "p".into(), "team/small".into(), None)
+    );
+}
+
+#[test]
+fn outcome_route_columns_keep_legacy_guess_without_catalog_or_decision_identity() {
+    assert_eq!(
+        stored_outcome_route_columns(None, None),
+        (
+            "p/team".into(),
+            "p".into(),
+            "team".into(),
+            Some("small".into())
+        )
     );
 }
 
