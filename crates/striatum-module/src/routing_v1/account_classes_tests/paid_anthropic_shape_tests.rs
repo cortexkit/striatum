@@ -202,7 +202,7 @@ async fn broca_paid_anthropic_candidates_require_account_ids_with_pinned_decisio
         selected.1
     );
     assert_eq!(
-        selected.1["result"]["runner"]["model"]["provider"], "anthropic",
+        selected.1["result"]["runner"]["model"], selected.1["result"]["route"],
         "{}",
         selected.1
     );

@@ -2061,7 +2061,6 @@ async fn select_at_tier_attempt(
                         .is_some_and(|plane| plane.auth_method == "gateway")
                 })
             {
-                runner_ref.model.provider = catalog_targets[&route.provider].clone();
                 runner_ref = runner_ref.with_auth(RunnerAuth {
                     pool: Some(route.provider.clone()),
                     credential_id: None,
@@ -2242,6 +2241,10 @@ async fn select_at_tier_attempt(
         runner.module,
         basis.as_str()
     ));
+    // The runner knows the model under the route's own names: a route is only
+    // eligible when the runner lists that provider. That also holds for an API
+    // key whose provider borrows its models from another one, such as
+    // `openai-platform`; the other name would start the wrong provider.
     let mut runner_ref = RunnerRef::new(runner.module.clone(), route.clone());
     // Gateways borrow catalog rows too, but the runner uses the gateway
     // credential's endpoint directly; they are not API-key pools.
@@ -2263,11 +2266,10 @@ async fn select_at_tier_attempt(
             pool: Some(route.provider.clone()),
             credential_id: None,
         };
-        if runner_admits_keys {
-            // The account admission owns the lease. Select supplies only the
-            // pool hint, so selecting work never counts as a second active run.
-            runner_ref.model.provider = catalog_targets[&route.provider].clone();
-        } else {
+        // The account admission owns the lease of a runner that admits keys
+        // itself. Select then supplies only the pool hint, so selecting work
+        // never counts as a second active run.
+        if !runner_admits_keys {
             let session = format!(
                 "v1:{}:{}:{}",
                 caller.principal.len(),
@@ -2303,9 +2305,6 @@ async fn select_at_tier_attempt(
                 };
                 pool_select_refusal(refusal, pin, now as u64)
             })?;
-            runner_ref.model.provider = grant.runner.provider;
-            runner_ref.model.model = grant.runner.model;
-            runner_ref.model.variant = grant.runner.variant;
             auth.credential_id = Some(grant.credential_id);
         }
         runner_ref = runner_ref.with_auth(auth);
