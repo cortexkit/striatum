@@ -121,6 +121,7 @@ fn exhausted(provider: &str, blocked: &[PoolBlockedKey]) -> PoolRefusal {
 
 /// Lease a key of `provider` for the next run of `session` and build the launch
 /// target that pins it.
+#[cfg(test)]
 pub fn acquire(
     ctx: &PoolCtx<'_>,
     provider: &str,
