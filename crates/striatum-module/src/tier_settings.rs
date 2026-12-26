@@ -68,44 +68,48 @@ impl RunnerChoice {
         }
     }
 
-    /// The placement this entry gets, or `None` when the user's settings leave
+    /// The placements this entry gets; none when the user's settings leave
     /// nothing of it. A user list for the consumer replaces the global one, so
     /// an entry has to pass both: checked against the global list alone, it
-    /// would lift what the user allowed for this consumer only.
+    /// would lift what the user allowed for this consumer only. An entry
+    /// without a harness gets each harness that the user's list names.
     fn narrow(
         &self,
         enrolled: &[RunnerPolicy],
         user: Option<&[RunnerPolicy]>,
-    ) -> Option<RunnerPolicy> {
+    ) -> Vec<RunnerPolicy> {
         let choice = self.policy();
         let in_enrolled =
             |choice: &RunnerPolicy| enrolled.iter().find_map(|entry| within(choice, entry));
-        let mut policy = match user {
-            None => in_enrolled(&choice)?,
+        let mut policies: Vec<_> = match user {
+            None => in_enrolled(&choice).into_iter().collect(),
             Some(user) => user
                 .iter()
                 .filter_map(|entry| in_enrolled(&within(&choice, entry)?))
-                .find(|policy| {
+                .filter(|policy| {
                     policy
                         .routes
                         .as_ref()
                         .is_none_or(|routes| !routes.is_empty())
-                })?,
+                })
+                .collect(),
         };
         // A scoped list replaces the placement order, not user-only metadata
         // for the same runner. The user's bare module entry covers its harnesses.
-        for entry in user.unwrap_or_default().iter().filter(|entry| {
-            entry.module == policy.module
-                && (entry.harness.is_none() || entry.harness == policy.harness)
-        }) {
-            policy.via_vault |= entry.via_vault;
-            for tag in &entry.tool_capabilities {
-                if !policy.tool_capabilities.contains(tag) {
-                    policy.tool_capabilities.push(tag.clone());
+        for policy in &mut policies {
+            for entry in user.unwrap_or_default().iter().filter(|entry| {
+                entry.module == policy.module
+                    && (entry.harness.is_none() || entry.harness == policy.harness)
+            }) {
+                policy.via_vault |= entry.via_vault;
+                for tag in &entry.tool_capabilities {
+                    if !policy.tool_capabilities.contains(tag) {
+                        policy.tool_capabilities.push(tag.clone());
+                    }
                 }
             }
         }
-        Some(policy)
+        policies
     }
 }
 
@@ -274,10 +278,12 @@ impl Layers {
         Some(
             choices
                 .iter()
-                .map(|choice| {
-                    choice
-                        .narrow(enrolled, user_runners)
-                        .map_or_else(|| (choice.policy(), false), |policy| (policy, true))
+                .flat_map(|choice| {
+                    let policies = choice.narrow(enrolled, user_runners);
+                    if policies.is_empty() {
+                        return vec![(choice.policy(), false)];
+                    }
+                    policies.into_iter().map(|policy| (policy, true)).collect()
                 })
                 .collect(),
         )
@@ -316,12 +322,15 @@ mod tests {
         let enrolled: Vec<RunnerPolicy> = serde_json::from_value(json!([
             {"module":"chosen", "tool_capabilities":["enrolled/v1"]},
             {"module":"unmatched", "tool_capabilities":["unmatched/v1"]},
+            {"module":"bare"},
         ]))
         .unwrap();
         let operator = serde_json::from_value(json!({
             "prefrontal.sidekick": {"runners":[
                 {"module":"chosen", "via_vault":true, "tool_capabilities":["user/v1"]},
-                {"module":"unmatched", "harness":"other", "via_vault":true, "tool_capabilities":["other/v1"]}
+                {"module":"unmatched", "harness":"other", "via_vault":true, "tool_capabilities":["other/v1"]},
+                {"module":"bare", "harness":"first"},
+                {"module":"bare", "harness":"second", "routes":["example/model"]}
             ]},
             "prefrontal.sidekick.review": {"service_tier":"fast"}
         })).unwrap();
@@ -337,6 +346,7 @@ mod tests {
                     "prefrontal.sidekick.review": {"runners":[
                         {"module":"chosen", "harness":"requested"},
                         {"module":"unmatched", "harness":"requested"},
+                        {"module":"bare"},
                     ]},
                 }))
                 .unwrap(),
@@ -354,6 +364,8 @@ mod tests {
             serde_json::to_value(runners).unwrap(),
             json!([
                 {"module":"chosen", "harness":"requested", "via_vault":true, "tool_capabilities":["enrolled/v1", "user/v1"]},
+                {"module":"bare", "harness":"first", "via_vault":false, "tool_capabilities":[]},
+                {"module":"bare", "harness":"second", "routes":["example/model"], "via_vault":false, "tool_capabilities":[]},
             ])
         );
     }
