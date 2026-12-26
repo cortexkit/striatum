@@ -1,6 +1,6 @@
 //! Shell commands for routing's operator-only management operations.
 
-use std::{ffi::OsString, time::Duration};
+use std::{collections::HashSet, ffi::OsString, time::Duration};
 
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
@@ -122,10 +122,19 @@ fn parse_leaf(
     let mut runner = None;
     let mut model = None;
     let mut advanced = None;
+    let mut given = HashSet::new();
     while let Some(arg) = args.next() {
         let flag = arg
             .to_str()
             .ok_or_else(|| usage_error(usage, "arguments must be UTF-8"))?;
+        // Only the IQ levels are a list. For any other option, one of the two
+        // values would be dropped without a word.
+        if flag.starts_with('-') && flag != "--iq" && !given.insert(flag) {
+            return Err(usage_error(
+                usage,
+                format!("{flag} may only be specified once"),
+            ));
+        }
         let mut value = || {
             args.next()
                 .and_then(|arg| arg.to_str())
@@ -140,9 +149,6 @@ fn parse_leaf(
             "--eq" if operation == Operation::WhatIf => eq = Some(number(usage, flag, value()?)?),
             "--runner" if operation == Operation::WhatIf => runner = Some(value()?),
             "--params" if operation == Operation::WhatIf => {
-                if advanced.is_some() {
-                    return Err(usage_error(usage, "--params may only be specified once"));
-                }
                 advanced = Some(
                     serde_json::from_str::<Map<String, Value>>(value()?).map_err(|error| {
                         usage_error(usage, format!("--params requires a JSON object: {error}"))
