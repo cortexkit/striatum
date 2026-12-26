@@ -409,3 +409,122 @@ async fn metered_report_prices_the_reported_level_and_flex_spot_at_standard_unti
         }
     }
 }
+
+/// A provider prices each call by its own prompt size, and a report states only
+/// what all calls of a run add up to.
+#[tokio::test]
+async fn report_above_a_price_step_stays_an_estimate_at_the_short_prompt_price() {
+    let _clock = crate::InjectedClock::set(NOW);
+    let harness = fixture(Fixture {
+        rows: vec![key("apikey:openai:direct", "openai")],
+        permitted: &["openai"],
+        plan_marked: false,
+        omit: None,
+    });
+    let route = harness.bind(reserved("tier-owner"), None).await;
+    let publish = |steps: &[(&str, u64)]| {
+        let mut model = json!({});
+        for (key, dollars) in [
+            ("rate.input", 2),
+            ("rate.output", 10),
+            ("rate.cache_read", 1),
+            ("rate.input.mode.priority", 5),
+            ("rate.output.mode.priority", 30),
+        ]
+        .iter()
+        .chain(steps)
+        {
+            model[*key] = json!({"state":"priced","currency":"USD","units":dollars,"exponent":0});
+        }
+        let plane = serde_json::to_vec(&json!({
+            "plane":{"provider_id":"openai", "auth_method":"apikey", "kind":"upstream"},
+            "models":{(format!("openai/{MODEL}")):model},
+        }))
+        .unwrap();
+        let shared = harness.credentials();
+        let mut credentials = shared.lock().unwrap();
+        let billing = credentials
+            .billing_catalog
+            .clone()
+            .with_test_plane(&plane)
+            .with_wire_apis(&credentials.wire_apis);
+        credentials.publish_billing_catalog(billing);
+    };
+    let no_steps: &[(&str, u64)] = &[];
+    let steps: &[(&str, u64)] = &[
+        ("rate.input.above_context.200000", 4),
+        ("rate.input.above_context.400000", 8),
+        ("rate.input.above_context.200000.mode.priority", 10),
+    ];
+    // Each run also has a thousand output tokens.
+    for (steps, served, fresh, cached, cost, status) in [
+        // A model without a step has one price for every size.
+        (no_steps, "standard", 400_001, 0, 0.810_002, "confirmed"),
+        (steps, "standard", 200_000, 0, 0.41, "confirmed"),
+        (
+            steps,
+            "standard",
+            200_001,
+            0,
+            0.410_002,
+            "unconfirmed_estimate",
+        ),
+        // Cached input is part of the prompt too.
+        (
+            steps,
+            "standard",
+            150_000,
+            50_001,
+            0.360_001,
+            "unconfirmed_estimate",
+        ),
+        (
+            steps,
+            "standard",
+            400_001,
+            0,
+            0.810_002,
+            "unconfirmed_estimate",
+        ),
+        (steps, "priority", 200_000, 0, 1.03, "confirmed"),
+        (
+            steps,
+            "priority",
+            200_001,
+            0,
+            1.030_005,
+            "unconfirmed_estimate",
+        ),
+    ] {
+        publish(steps);
+        let (kind, decision) = route
+            .call("route.select", &pinned("openai", Some("priority")))
+            .await;
+        assert_eq!(kind, FrameType::Response, "{decision}");
+        let id = decision["result"]["decision_id"].as_str().unwrap();
+        let (kind, report) = route
+            .call(
+                "route.report",
+                &json!({"decision_id":id, "outcome":"completed", "usage":{
+                    "input_tokens":fresh, "output_tokens":1_000, "reasoning_tokens":0,
+                    "cached_input_tokens":cached, "cache_write_tokens":0,
+                    "service_tier_applied":"priority", "service_tier_served":served,
+                }}),
+            )
+            .await;
+        assert_eq!(kind, FrameType::Response, "{report}");
+        let connection = rusqlite::Connection::open(harness.store_path()).unwrap();
+        let (stored_status, stored_cost): (String, f64) = connection
+            .query_row(
+                "SELECT service_tier_price_status, service_tier_cost_usd FROM model_route_usage WHERE id=?1",
+                [format!("routing-v1-report:{id}")],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(stored_status, status, "{served} {fresh}+{cached}");
+        assert!(
+            (stored_cost - cost).abs() < 1e-9,
+            "{served} {fresh}+{cached}: {stored_cost}"
+        );
+    }
+}

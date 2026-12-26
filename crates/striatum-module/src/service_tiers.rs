@@ -6,6 +6,7 @@ use cortexkit_claustrum_client::ListedCredential;
 use cortexkit_role_routing::service_tier::ServiceTier;
 use serde_json::Value;
 use striatum_core::billing::BillingPlane;
+use striatum_core::price_rates::has_long_prompt_rates;
 use striatum_core::{BillingRate, ModelFact};
 
 use crate::broca_credentials::BrocaCredentials;
@@ -446,6 +447,7 @@ pub(crate) fn price_fact(
     }
 }
 
+/// What a run cost at the rates of a short prompt.
 pub(crate) fn usage_cost(
     fact: &ModelFact,
     usage: &cortexkit_role_routing::report::Usage,
@@ -470,4 +472,25 @@ pub(crate) fn usage_cost(
         }
     }
     total.is_finite().then_some(total)
+}
+
+/// Whether [`usage_cost`] is certain. A provider charges a higher rate for each
+/// call whose prompt is above a size, but a report states only the totals of the
+/// run. Once the total input is above the first such size, one long call and
+/// several short ones can't be told apart.
+pub(crate) fn usage_cost_is_certain(
+    fact: &ModelFact,
+    usage: &cortexkit_role_routing::report::Usage,
+) -> bool {
+    let input = [
+        usage.input_tokens,
+        usage.cached_input_tokens,
+        usage.cache_write_tokens,
+    ]
+    .into_iter()
+    .flatten()
+    .fold(0, u64::saturating_add);
+    fact.billing_plane
+        .as_ref()
+        .is_none_or(|plane| !has_long_prompt_rates(plane, input as f64))
 }

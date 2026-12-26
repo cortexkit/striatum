@@ -35,6 +35,10 @@ pub struct V1ReportUsage {
     pub tier_applied: Option<String>,
     pub tier_served: Option<String>,
     pub cost: Option<f64>,
+    /// Whether the token totals settle `cost`. They don't when some calls of the
+    /// run may have cost more than others; such a cost stays an estimate even for
+    /// a service level that the provider reported.
+    pub cost_is_certain: bool,
 }
 
 /// The committed answer and whether the delivery already existed. The
@@ -926,9 +930,9 @@ fn insert_usage(
     )?;
     let price_status = if usage.tier_served.is_some() && usage.cost.is_none() {
         Some("served_unpriced")
-    } else if usage.tier_served.is_some() {
+    } else if usage.tier_served.is_some() && usage.cost_is_certain {
         Some("confirmed")
-    } else if usage.tier_applied.is_some() {
+    } else if usage.tier_served.is_some() || usage.tier_applied.is_some() {
         Some("unconfirmed_estimate")
     } else {
         None
