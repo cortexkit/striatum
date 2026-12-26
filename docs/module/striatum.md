@@ -941,7 +941,7 @@ The version and integrity checks, and the check that both files belong together,
 
 Routing can begin again with an empty store, and you don't need a backup for it:
 
-1. Run `ck module stop striatum`.
+1. Run `ck module stop striatum`, and `ck doctor --full` to make sure that it is damaged. While routing runs, the check skips the file.
 2. In routing's data folder, move `store.db` to another place, and with it `store.db-wal`, `store.db-shm` and `store.db-journal` if they are there. They belong to the old database. Left behind, they can damage the new one.
 3. If you have a backup of `store.db`, copy it into the data folder. Backup and Restore in the Alfonso Desktop app gives you `store.db` from a day you choose, but puts it into a folder of its own, so this copy is yours to make.
 4. Run `ck module start striatum`. Without a backup, routing creates an empty `store.db`.

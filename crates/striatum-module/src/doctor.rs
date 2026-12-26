@@ -181,14 +181,31 @@ fn not_read_findings(
         shared.push((told, summary, vec![path]));
     }
     for (told, summary, paths) in shared {
-        findings.push(finding(
-            told.id().as_str(),
-            told.severity(),
-            &summary,
-            paths,
-        ));
+        let unread = finding(told.id().as_str(), told.severity(), &summary, paths);
+        findings.push(if told.id().as_str() == "store.in_use" {
+            check_while_stopped(unread)
+        } else {
+            unread
+        });
     }
     Ok(())
+}
+
+/// Routing's health sends a person here when the store is damaged. Then routing
+/// usually still runs, and the store can't be checked before it is stopped.
+fn check_while_stopped(finding: Finding) -> Finding {
+    finding
+        .with_detail(
+            "That is normal while AI Model Routing runs. If you think that the file is damaged, stop routing with the first command, check again with the second, and start it with the third. No Fonso can begin new work while routing is stopped.",
+        )
+        .and_then(|finding| {
+            finding.with_commands(vec![
+                "ck module stop striatum".into(),
+                "ck doctor --full".into(),
+                "ck module start striatum".into(),
+            ])
+        })
+        .expect("valid doctor steps")
 }
 
 /// What the next start will say about the two files together. Skips a file

@@ -396,6 +396,14 @@ fn a_running_routing_has_both_databases_in_use_until_it_is_killed() {
         let findings = homes.check(mode);
         let finding = single(&findings, "store.in_use", Severity::Info);
         assert_eq!(finding.evidence(), unread(&homes, &["store", "history"]));
+        assert_eq!(
+            finding.commands(),
+            [
+                "ck module stop striatum",
+                "ck doctor --full",
+                "ck module start striatum"
+            ]
+        );
         assert!(
             finding.summary().starts_with("AI Model Routing's store "),
             "{}",
