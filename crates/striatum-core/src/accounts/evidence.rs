@@ -1,9 +1,8 @@
 //! Exhaustion evidence: header normalization, the three confirmation sources,
 //! the hold rule's reset check and the Retry-After jitter.
 //!
-//! Design reference: `docs/designs/account-selection.md`, "Exhaustion is
-//! evidence, not a status-word shortcut". The rounding, reset-bound and jitter
-//! functions port anthropic-auth at b504bc84
+//! A provider's status word alone never confirms exhaustion. The rounding,
+//! reset-bound and jitter functions port anthropic-auth at b504bc84
 //! (`packages/core/src/quota-headers.ts:40`,
 //! `packages/core/src/sticky-routing.ts:369-413,422-428`); the golden vectors
 //! in `tests/fixtures/antauth-routing-vectors-b504bc84-20260929.json` pin

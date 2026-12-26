@@ -27,9 +27,9 @@ pub struct RateWindow {
     /// intervals require this source value; effective utilization is not a substitute.
     #[serde(default)]
     pub raw_used_percent: Option<f64>,
-    /// ISO 8601 / RFC 3339 timestamp when the window resets. Optional: QTA's
-    /// `docs/consumer-contract.md` says the producer never fabricates a recovery
-    /// time, so `None` means recovery was not reported, not that the window is idle.
+    /// ISO 8601 / RFC 3339 timestamp when the window resets. Optional: the
+    /// producer never fabricates a recovery time, so `None` means recovery was
+    /// not reported, not that the window is idle.
     #[serde(default)]
     pub resets_at: Option<String>,
     /// Window length in minutes. Omitted when the provider does not report one.

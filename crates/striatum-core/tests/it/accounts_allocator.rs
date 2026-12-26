@@ -1,7 +1,6 @@
-//! One test per allocator rule in `docs/designs/account-selection.md`,
-//! "New-session rule: sticky-balanced first" (steps 1-7 and the precedence
-//! table), plus the operator's reply-code ruling for pools emptied by model
-//! reach or runner-candidate narrowing.
+//! One test per rule by which `striatum_core::accounts::decide` places a
+//! conversation, plus the reply codes for pools emptied by model reach or
+//! runner-candidate narrowing.
 
 #[path = "../accounts_support/mod.rs"]
 mod accounts_support;
@@ -130,7 +129,7 @@ fn operator_override_admits_unknown_or_below_reserve_quota() {
 }
 
 /// The override fails visibly with the code its hard filter implies and never
-/// picks another account (operator ruling on the design's reply codes).
+/// picks another account.
 #[test]
 fn operator_override_failing_a_hard_filter_refuses_with_that_filters_code() {
     let base = || {

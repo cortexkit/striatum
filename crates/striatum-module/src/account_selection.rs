@@ -3,8 +3,8 @@
 //! `route.account_status` reads quota headroom for cache warming without
 //! admissions, decisions, store access or polling.
 //!
-//! Specification: `docs/designs/account-selection.md` ("Proposed protocol",
-//! "Affinity, persistence and freeze semantics", "Operator pins and rollout").
+//! Specification: `docs/specs/model-routing.md` ("State" and "routing/v1:
+//! placement, pins, preference and reports").
 //! The allocator is the pure `striatum_core::accounts::decide`;
 //! this module builds its inputs (the roster joined from the vault listing and
 //! Insula readings, and the stored affinity, fences, exclusions and demand),
@@ -85,7 +85,7 @@ const PREFLIGHT_PRINCIPAL: &str = "routing:preflight";
 /// What an account operation answers: a result, or a typed refusal whose
 /// `detail` object repeats the refusal `code` and carries `retry_after_s`,
 /// `decision_id`, the per-account `exclusions` and any fields specific to
-/// that code (the error shape in the design's "Proposed protocol").
+/// that code.
 #[derive(Debug, Clone, PartialEq)]
 pub enum OpReply {
     Result(Value),

@@ -10,8 +10,7 @@
 //! vault identity. Nothing selects an account from these views yet, and model
 //! selection does not read them.
 //!
-//! Rules this module keeps, from `docs/designs/account-selection.md` ("Insula
-//! input and conservative degraded behavior"):
+//! Rules this module keeps:
 //! * A poll never clears readings it did not mention. An account a partial reply
 //!   omits keeps its reading and keeps aging on its producer date. Only a reply
 //!   that lists the provider in `completeProviders` may tombstone an absent

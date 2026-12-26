@@ -1,6 +1,7 @@
-//! `decide`: the pure account allocator, implementing the design's "New-session
-//! rule: sticky-balanced first" steps 1-7 and its precedence table
-//! (`docs/designs/account-selection.md`). It performs no I/O: the caller loads
+//! `decide`: the pure account allocator. By default, a conversation stays on its
+//! account while that account can serve it, and a new one goes to the account
+//! with the most headroom. `docs/specs/model-routing.md` ("State") says what is
+//! remembered between requests. It performs no I/O: the caller loads
 //! [`AllocatorState`] inside its selection transaction and commits the result.
 
 use std::collections::BTreeMap;
@@ -147,7 +148,7 @@ fn refuse(explanation: Explanation, code: RefusalCode, retry_after_s: Option<u64
 /// the same while it has no listing yet.
 const ROSTER_RETRY_S: u64 = 3;
 
-/// Hard-filter result for one account (the precedence table's first row).
+/// Hard-filter result for one account. Nothing else outweighs these filters.
 struct Hard {
     reasons: Vec<ExclusionReason>,
     /// The record this admission binds, when one survives.
@@ -229,9 +230,9 @@ struct Allocator<'a> {
 }
 
 impl<'a> Allocator<'a> {
-    // Precedence (design, "New-session rule"): hard filters always win; then
-    // the operator override; then existing affinity; then a one-time import;
-    // then `requested_account`; then scoring.
+    // Precedence: hard filters always win; then the operator override; then
+    // existing affinity; then a one-time import; then `requested_account`;
+    // then scoring.
     fn run(mut self) -> Decision {
         // Only accounts this request could use if they had free quota decide
         // whether paid credits are needed. An account the runner didn't
@@ -1548,8 +1549,7 @@ impl<'a> Allocator<'a> {
                 || (unmeasured && eval.last_resort().is_some())
         };
 
-        // Score every admissible account (cold placement steps 5-7 in the
-        // prefrontal repository's docs/designs/account-selection.md).
+        // Score every admissible account.
         let direct_opus = self.explanation.direct_opus;
         for eval in evals.iter_mut().filter(|eval| admissible(eval)) {
             let quota = eval.quota.as_ref().expect("admissible has quota");
@@ -1590,11 +1590,8 @@ impl<'a> Allocator<'a> {
         // nothing. When the runner's `candidates` list names none of the
         // accounts routing would pick, routing's roster and the runner's
         // listing disagree, and a re-list or roster refresh resolves it, so the
-        // reply is the retryable `account_selection_unavailable`. The design's
-        // step 6 "No candidate" list (docs/designs/account-selection.md lines
-        // 514-522 at f9a0e5d3a) classifies neither case; the operator ruled
-        // these codes when this allocator was written. Step 6's precedence
-        // then applies only to the accounts that survived reach and candidacy.
+        // reply is the retryable `account_selection_unavailable`. The codes
+        // below apply only to the accounts that survived reach and candidacy.
         if evals.iter().all(|eval| !eval.hard.reaches) {
             return refuse(
                 self.explanation,

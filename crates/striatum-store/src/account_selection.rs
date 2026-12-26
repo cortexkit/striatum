@@ -2,8 +2,7 @@
 //! conversation affinity, pin generations, admissions and the demand they
 //! charge, short holds, runner observations, confirmed-exhaustion fences and
 //! per-admission refusal exclusions. Specification:
-//! `docs/designs/account-selection.md` ("Proposed protocol", "Affinity,
-//! persistence and freeze semantics"); the schema is migration 44.
+//! `docs/specs/model-routing.md` ("State"); the schema is migration 44.
 //!
 //! The routing module runs one whole admission (read demand, affinity and
 //! fences, decide, write the result) inside [`SqliteRouteStateStore::account_transaction`],

@@ -1,7 +1,7 @@
 //! Golden fixtures for the account allocator: ANTAUTH's evaluated vectors
 //! (anthropic-auth b504bc84, fixed clock 2026-09-29T12:00:00Z), the raw
-//! confirmation rule, and the three 0.995 laundering paths from
-//! `docs/designs/account-selection.md` ("Golden fixtures").
+//! confirmation rule, and the three paths on which a rounded-up 0.995 could be
+//! taken for a used-up window.
 
 #[path = "../accounts_support/mod.rs"]
 mod accounts_support;
@@ -22,7 +22,7 @@ use striatum_core::accounts::{
 };
 
 const VECTORS: &str = include_str!("../fixtures/antauth-routing-vectors-b504bc84-20260929.json");
-/// The digest `docs/designs/account-selection.md` records for the vectors (ref N).
+/// Pins the vectors' bytes: they are a copy of what the reference evaluated.
 const VECTORS_SHA256: &str = "82cfd614d8d7de8f1a533debe2a78f2a3639c90d0e14e4eca0ca3919e38478ff";
 
 #[test]
@@ -456,9 +456,9 @@ fn source_two_causality_uses_the_original_observation_time() {
     );
 }
 
-/// The design's raw-429 row: an unconfirmed upstream 429 keeps its real
-/// Retry-After for the transient retry, and that hint never becomes the reset
-/// of a fence confirmed from a post-429 reading.
+/// An unconfirmed upstream 429 keeps its real Retry-After for the transient
+/// retry, and that hint never becomes the reset of a fence confirmed from a
+/// post-429 reading.
 #[test]
 fn transient_raw_429_keeps_its_real_retry_after_separately() {
     let observation = |used_percent| ExhaustionObservation {

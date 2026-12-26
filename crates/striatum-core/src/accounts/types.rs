@@ -2,9 +2,8 @@
 //! views, conversation affinity, confirmed-exhaustion fences, per-principal
 //! refusal exclusions, admission demand, the operator override and policy.
 //!
-//! Field names follow `docs/designs/account-selection.md` ("Proposed protocol",
-//! "New-session rule", "Exhaustion is evidence", "Insula input"). Times are
-//! epoch milliseconds on routing's clock unless a name says otherwise.
+//! Times are epoch milliseconds on routing's clock unless a name says
+//! otherwise.
 
 use serde::{Deserialize, Serialize};
 
@@ -315,7 +314,7 @@ impl FenceScope {
     }
 }
 
-/// Which confirmation source created a fence ("Exhaustion is evidence").
+/// Which confirmation source created a fence.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ConfirmationSource {
@@ -502,8 +501,7 @@ pub struct ScopeIdMapping {
 pub(super) const PRODUCER_SCOPE_IDS: &[(&str, u32, ModelFamily)] =
     &[("Fable", 10_080, ModelFamily::Fable)];
 
-/// Routing policy for account selection. `Default` carries the design's
-/// initial values.
+/// Routing policy for account selection. `Default` carries the built-in values.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AllocatorPolicy {
     #[serde(default)]
