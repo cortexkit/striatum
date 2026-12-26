@@ -567,6 +567,14 @@ impl Registry {
             .map(String::as_str)
     }
 
+    /// Whether a job of `consumer` can run on an engine of `module`. Whoever asks
+    /// for a module's task hands the job to that module. So when it runs engines
+    /// itself, a pick from another module would be a model that it doesn't have.
+    pub(super) fn runs_on(&self, consumer: &str, module: &str) -> bool {
+        self.owner(consumer)
+            .is_none_or(|owner| owner == module || !is_media_provider(owner))
+    }
+
     /// The title `consumer` itself declared, if any. Exact names only: a
     /// dotted child or a name only settings list has no title of its own, and
     /// titles never pass from a parent to its children.

@@ -521,14 +521,19 @@ async fn media_preview_excluded_contains_only_removed_route_identities() {
             {"module_id":"colliculus","nonce_verified":true,"role_declarations":{"media-provider/v1":{"engines":[wrong_format, engine("local", true)]}}},
             {"module_id":"other","nonce_verified":true,"role_declarations":{"media-provider/v1":{"engines":[engine("shared", false)]}}}
         ]));
+        // A task of a module that runs no engines itself may use both modules' ones.
+        h.edit_config(|config| {
+            config["consumers"]["meeting-notes"] = json!({"owner":"meeting-notes","pay_per_token":true});
+        });
         catalog(&h, &[("shared", "transcription", Some(80.0), Some(1))]);
         fence(&h, "local");
         let op = operator(&h).await;
         let mut params = job(); params["requirements"]["format"] = json!("audio/wav");
+        params["consumer"] = json!("meeting-notes");
         let row = preview(&op, &params).await["results"][0].clone();
         assert_eq!(routes(&row), ["media-vendor/shared", "media-vendor/local"]);
         assert_eq!(row["excluded"], json!([]));
-        let live = h.bind(reserved("colliculus"), None).await;
+        let live = h.bind(reserved("meeting-notes"), None).await;
         assert_eq!(select(&live, &params).await["engine"]["model"], "shared");
     }).await;
 }

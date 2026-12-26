@@ -89,6 +89,9 @@ pub(super) fn list(params: &Value, caller: &Caller, deps: &Deps<'_>) -> Result<V
     let empty = JsonObject::new(&Default::default());
     let mut choices = BTreeMap::new();
     for route in routes {
+        if !consumers.runs_on(&request.consumer, &route.module) {
+            continue;
+        }
         let engine = &route.engine;
         let provider = engine.provider.as_str();
         let model = engine.model.as_str();

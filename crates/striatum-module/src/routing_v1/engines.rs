@@ -352,6 +352,7 @@ fn select_request(
             .get(request.kind.as_str())
             .into_iter()
             .flat_map(|kind| &kind.routes)
+            .filter(|route| consumers.runs_on(&request.consumer, &route.module))
         {
             candidates.push(EngineCandidate::new(
                 route.module.clone(),
@@ -359,7 +360,10 @@ fn select_request(
             ));
         }
     } else {
-        for (module, slot) in super::consumers::engine_declarations() {
+        for (module, slot) in super::consumers::engine_declarations()
+            .into_iter()
+            .filter(|(module, _)| consumers.runs_on(&request.consumer, module))
+        {
             candidates.extend(
                 slot.engines
                     .into_iter()

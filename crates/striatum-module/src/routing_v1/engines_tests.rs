@@ -65,6 +65,46 @@ async fn media_account_continue_is_a_permanent_invalid_mode() {
     );
 }
 
+/// The app hands a voice message to the module that owns the task, whatever
+/// module the pick names.
+#[tokio::test]
+async fn a_task_of_a_module_with_engines_never_gets_another_modules_engine() {
+    let harness = setup(vec![engine("hosted", false)]);
+    harness.edit_config(|config| {
+        config["consumers"]["meeting-notes"] = json!({"owner":"meeting-notes"});
+    });
+    super::consumers::replace_catalog(&json!([
+        {"module_id":"colliculus","nonce_verified":true,"role_declarations":{
+            "media-provider/v1":{"engines":[engine("hosted", false)]},
+            "routing/v1":{"consumers":[{"name":"colliculus.voice_message","selectors":["callosum"]}]}
+        }},
+        {"module_id":"example-local-ai","nonce_verified":true,"role_declarations":{
+            "media-provider/v1":{"engines":[engine("on-device", true)]}
+        }}
+    ]));
+    // Without a key for the hosted engine, only the local one could run.
+    harness.set_credentials(media_credentials(vec![]));
+
+    let app = harness.bind(reserved("callosum"), None).await;
+    let notes = harness.bind(reserved("meeting-notes"), None).await;
+    for operation in ["route.select", "route.select_engine"] {
+        let mut params = request();
+        params["consumer"] = json!("colliculus.voice_message");
+        let refused = app.call(operation, &params).await;
+        assert_eq!(refused.0, FrameType::Error, "{operation}: {}", refused.1);
+        assert_eq!(refused.1["code"], "no_route", "{operation}: {}", refused.1);
+
+        params["consumer"] = json!("meeting-notes");
+        let picked = notes.call(operation, &params).await;
+        assert_eq!(picked.0, FrameType::Response, "{operation}: {}", picked.1);
+        assert_eq!(
+            picked.1["result"]["engine"]["module"], "example-local-ai",
+            "{operation}: {}",
+            picked.1
+        );
+    }
+}
+
 #[tokio::test]
 async fn decommissioned_media_engine_is_skipped_even_when_it_is_local() {
     for local in [false, true] {
