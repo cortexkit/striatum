@@ -35,19 +35,33 @@ pub(super) fn consumer_models(
     );
     let subscriptions: std::collections::HashSet<_> =
         resolved.subscription_keys.into_iter().collect();
-    let key_plan_covered = {
+    let (key_plan_covered, alias_subscriptions, keyless) = {
         let credentials = deps.broca_credentials.lock().map_err(store_refusal)?;
-        crate::plan_coverage::key_plan_covered_routes(&credentials, &facts, &aliases)
+        (
+            crate::plan_coverage::key_plan_covered_routes(&credentials, &facts, &aliases, None),
+            if aliases.is_empty() {
+                Default::default()
+            } else {
+                crate::plan_coverage::key_plan_covered_routes(
+                    &credentials,
+                    &facts,
+                    &aliases,
+                    Some(&config.compiled_routing_policy().subscription),
+                )
+            },
+            super::select::keyless::chat_routes(&config, &credentials, &facts, crate::now_ms()),
+        )
     };
-    let keyless = {
-        let credentials = deps.broca_credentials.lock().map_err(store_refusal)?;
-        super::select::keyless::chat_routes(&config, &credentials, &facts, crate::now_ms())
-    };
+    let alias_plan = |route: &str| !keyless.contains(route) && alias_subscriptions.contains(route);
     let free = crate::plan_coverage::free_routes(&facts, &keyless, |fact| {
         let route = striatum_core::fact_route_key(fact);
         striatum_core::billing::plan_pays(
             fact.billing_plane.as_ref(),
-            subscriptions.contains(&route) || key_plan_covered.contains(&route),
+            if aliases.contains_key(&fact.provider_id) {
+                alias_plan(&route)
+            } else {
+                subscriptions.contains(&route) || key_plan_covered.contains(&route)
+            },
         )
     });
     // Inventory is model-level, like the available-models list: sibling variants
@@ -67,7 +81,9 @@ pub(super) fn consumer_models(
     for ((provider, model), fact) in models {
         let model_key = format!("{provider}/{model}");
         let route = striatum_core::fact_route_key(fact);
-        let key_covered = key_plan_covered.contains(&route);
+        let borrowed = aliases.contains_key(&provider);
+        let key_covered =
+            key_plan_covered.contains(&route) && !(borrowed && keyless.contains(&route));
         let mut entry = ConsumerModel::new(
             &provider,
             &model,
@@ -83,17 +99,21 @@ pub(super) fn consumer_models(
         entry.elo = fact.scores.elo.is_finite().then_some(fact.scores.elo);
         entry.eq = fact.scores.eq.is_finite().then_some(fact.scores.eq);
         // This read describes standing subscription coverage, not whether an
-        // account has quota right now. The settings decide first; an API key's
+        // account has quota right now. The settings decide first; a credential's
         // own cost setting covers a model the settings don't mark.
-        let covered = subscriptions.contains(&model_key)
-            || (key_covered
-                && crate::plan_coverage::route_plan_covered(
-                    config
-                        .compiled_routing_policy()
-                        .subscription
-                        .override_for(&model_key),
-                    true,
-                ));
+        let covered = if borrowed {
+            alias_plan(&route)
+        } else {
+            subscriptions.contains(&model_key)
+                || (key_covered
+                    && crate::plan_coverage::route_plan_covered(
+                        config
+                            .compiled_routing_policy()
+                            .subscription
+                            .override_for(&model_key),
+                        true,
+                    ))
+        };
         entry.billing = Some(if covered {
             consumer_models::Billing::Subscription
         } else {

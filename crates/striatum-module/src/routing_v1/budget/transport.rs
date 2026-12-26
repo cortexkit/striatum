@@ -4,9 +4,9 @@ use std::time::Duration;
 
 use cortexkit_role_budget::{
     decode_verdict_reply_with_approval, decode_withdraw_reply, ReleaseRequest, ReplyDecodeError,
-    UnpricedVerdictRequest, Verdict, VerdictReply, VerdictRequest, WithdrawReply, WithdrawRequest,
-    BUDGET_RUN_ESTIMATE_CAPABILITY, BUDGET_UNPRICED_CAPABILITY, BUDGET_UNPRICED_EXTEND_CAPABILITY,
-    CONTRACT, MALFORMED,
+    UnpricedVerdictRequest, Verdict, VerdictAsk, VerdictReply, VerdictRequest, WithdrawReply,
+    WithdrawRequest, BUDGET_RUN_ESTIMATE_CAPABILITY, BUDGET_STRICT_PLACEMENT_CAPABILITY,
+    BUDGET_UNPRICED_CAPABILITY, BUDGET_UNPRICED_EXTEND_CAPABILITY, CONTRACT, MALFORMED,
 };
 use serde_json::{json, Value};
 use subc_client_rs::{CallError, CallOptions, NotSentCause, OutcomeUnknownCause, SubcConsumer};
@@ -14,6 +14,8 @@ use subc_protocol::{BindIdentity, RouteTarget};
 use tokio::time::{timeout, timeout_at, Instant};
 
 const DEADLINE: Duration = Duration::from_millis(300);
+/// The reason when the owner turns down the strict form of a placement.
+const CANNOT_READ_STRICT: &str = "owner_cannot_read_strict_placement";
 const WARM_DEADLINE: Duration = Duration::from_secs(2);
 
 /// How long a request that starts asking now may wait for its answers.
@@ -49,6 +51,8 @@ struct Owner {
     /// It also accepts such a request for a hold that is already open.
     unpriced_extend: bool,
     run_estimate: bool,
+    /// It compares a repeated placement with the earlier one when asked to.
+    strict_placement: bool,
 }
 
 impl State {
@@ -92,6 +96,9 @@ impl Refused {
     }
 
     fn by_owner(code: String, detail: Option<&Value>) -> Self {
+        if code == MALFORMED && detail.is_some_and(|detail| detail["field"] == "strict_placement") {
+            return Self::new(CANNOT_READ_STRICT);
+        }
         Self {
             estimate: code == MALFORMED
                 && detail.is_some_and(|detail| detail["field"] == "est_cost_nanos"),
@@ -109,7 +116,17 @@ fn without_estimate(request: &VerdictRequest) -> UnpricedVerdictRequest {
     unpriced.decision_id.clone_from(&request.decision_id);
     unpriced.hold_id.clone_from(&request.hold_id);
     unpriced.card = request.card;
+    unpriced.strict_placement = request.strict_placement;
     unpriced
+}
+
+/// `request` in the form in which it is sent.
+pub(super) fn as_sent(request: &VerdictRequest, unpriced: bool) -> VerdictAsk {
+    if unpriced {
+        VerdictAsk::Unpriced(without_estimate(request))
+    } else {
+        VerdictAsk::Priced(request.clone())
+    }
 }
 
 impl Endpoint {
@@ -121,6 +138,18 @@ impl Endpoint {
     /// id alone, so a search for the hold can't change what the id stands for.
     pub(super) fn accepts_run_estimate(&self) -> bool {
         self.owner.run_estimate
+    }
+
+    pub(super) fn accepts_strict_placement(&self) -> bool {
+        self.owner.strict_placement
+    }
+
+    /// Whether this Spending Tracker can read an earlier question exactly as it
+    /// was sent. `unpriced` says that it went out without its estimate.
+    pub(super) fn accepts_unchanged(&self, request: &VerdictRequest, unpriced: bool) -> bool {
+        (request.strict_placement.is_none() || self.accepts_strict_placement())
+            && (request.est_covers.is_none() || self.accepts_run_estimate())
+            && (!unpriced || self.accepts_without_estimate(request))
     }
 
     async fn call(
@@ -164,14 +193,14 @@ impl Endpoint {
         request: &VerdictRequest,
         unpriced: &mut bool,
         deadline: Instant,
-        replay_extension: bool,
+        unchanged: bool,
     ) -> Result<VerdictReply, Cow<'static, str>> {
         if request.est_covers.is_some() && !self.accepts_run_estimate() {
             return Err("owner_cannot_read_run_estimate".into());
         }
-        if replay_extension {
-            // An open extension card answers the exact body that opened it,
-            // including whether the estimate was omitted.
+        if unchanged {
+            // The card of an extension or a strict placement answers the exact
+            // body that opened it, including whether the estimate was omitted.
             return self
                 .ask(request, *unpriced, deadline)
                 .await
@@ -253,6 +282,7 @@ fn catalog_owner(modules: &Value) -> Option<Owner> {
             unpriced: provides(BUDGET_UNPRICED_CAPABILITY),
             unpriced_extend: provides(BUDGET_UNPRICED_EXTEND_CAPABILITY),
             run_estimate: provides(BUDGET_RUN_ESTIMATE_CAPABILITY),
+            strict_placement: provides(BUDGET_STRICT_PLACEMENT_CAPABILITY),
         })
     })
 }
@@ -329,13 +359,14 @@ impl Transport {
     /// the Spending Tracker was asked that way; without the capability, or
     /// without a Spending Tracker, it wasn't. `deadline` comes from
     /// [`verdict_deadline`], once for all questions that one request asks.
+    /// `unchanged` repeats an earlier question exactly as it was sent.
     pub(super) async fn verdict(
         &self,
         endpoint: Result<Endpoint, &'static str>,
         request: &VerdictRequest,
         unpriced: &mut bool,
         deadline: Instant,
-        replay_extension: bool,
+        unchanged: bool,
     ) -> (Option<Endpoint>, Option<VerdictReply>) {
         // Use the same catalog entry that chose the estimate. A replacement
         // can declare different capabilities even under the same module id.
@@ -343,7 +374,7 @@ impl Transport {
             Ok(_) if deadline <= Instant::now() => Err("timed_out".into()),
             Ok(endpoint) => timeout_at(
                 deadline,
-                endpoint.verdict(request, unpriced, deadline, replay_extension),
+                endpoint.verdict(request, unpriced, deadline, unchanged),
             )
             .await
             .unwrap_or_else(|_| Err("timed_out".into())),
@@ -384,6 +415,12 @@ impl Transport {
                     .as_ref()
                     .is_ok_and(|endpoint| state.still_routes_to(endpoint))
                 {
+                    if reason == CANNOT_READ_STRICT {
+                        // An older version runs than the module list says.
+                        if let Some(owner) = &mut state.owner {
+                            owner.strict_placement = false;
+                        }
+                    }
                     self.queue_warm_up(&mut state);
                 }
                 (

@@ -6,6 +6,7 @@ use subc_transport::{authenticate_server, write_frame};
 use tokio::net::{TcpListener, TcpStream};
 
 mod account_change_tests;
+mod arrival_order_tests;
 mod budget_request_vectors_tests;
 mod caller_bearing_tests;
 mod card_policy_tests;
@@ -31,8 +32,8 @@ const BUDGET_MODULE: &str = "fixture-spending-owner";
 const HOLD: &str = "fixture-budget-hold";
 const EXPIRES: u64 = 1_900_000_000_000;
 
-struct Provider {
-    calls: Arc<Mutex<Vec<Value>>>,
+pub(super) struct Provider {
+    pub(super) calls: Arc<Mutex<Vec<Value>>>,
     received: Arc<tokio::sync::Notify>,
     warm_ups: Arc<Mutex<Vec<Value>>>,
     warm_received: Arc<tokio::sync::Notify>,
@@ -68,7 +69,11 @@ async fn send_reply_bytes(stream: &mut TcpStream, request: &Frame, ty: FrameType
 }
 
 impl Provider {
-    async fn register(harness: &Harness, modules: Value, answers: Vec<Option<Value>>) -> Self {
+    pub(super) async fn register(
+        harness: &Harness,
+        modules: Value,
+        answers: Vec<Option<Value>>,
+    ) -> Self {
         Self::script(
             harness,
             modules,
@@ -252,13 +257,42 @@ enum Reply {
     RefuseWire(&'static [u8]),
 }
 
-fn running_owner() -> Value {
+pub(super) fn running_owner() -> Value {
     json!([{"module_id":BUDGET_MODULE,"state":"running","capabilities":{"provides":["budget/v1"]},"roles":[],"control_ops":[]}])
 }
 
 /// A Spending Tracker that can look for the hold of a run that moves.
 fn searching_owner() -> Value {
     unpriced_tests::owner_with(&[cortexkit_role_budget::BUDGET_RUN_ESTIMATE_CAPABILITY])
+}
+
+/// A Spending Tracker that also compares a placement with an earlier one.
+fn strict_owner() -> Value {
+    unpriced_tests::owner_with(&[
+        cortexkit_role_budget::BUDGET_RUN_ESTIMATE_CAPABILITY,
+        cortexkit_role_budget::BUDGET_STRICT_PLACEMENT_CAPABILITY,
+    ])
+}
+
+const FINAL_ON_RESUME: &str = "account-final-on-resume/v1";
+
+/// A route of `module` whose program says what it can read when it opens it.
+async fn bind_reader(harness: &Arc<Harness>, module: &str, capabilities: &[&str]) -> Route {
+    let channel = harness.reserve_channel();
+    let bind = json!({
+        "op":"route.bind", "route_channel":channel, "epoch":1,
+        "target":{"kind":"management_surface","module_id":DEFAULT_MODULE_ID},
+        "identity":{"project_root":cortexkit_test_support::scratch_root(),
+            "harness":"strict-spending","session":format!("session-{channel}")},
+        "principal":reserved(module),
+        "consumer_capabilities":capabilities,
+    });
+    harness.bind_frame(bind, channel, 1).await
+}
+
+/// The runner of [`setup`] on a route that can carry a strict placement.
+async fn strict_runner(subject: &KitSubject) -> Route {
+    bind_reader(&subject.harness(), fixture::RUNNER_ONE, &[FINAL_ON_RESUME]).await
 }
 
 async fn setup(paid: bool, one: bool) -> (KitSubject, Route) {
@@ -388,7 +422,7 @@ fn limit() -> Value {
     json!({"scope":"overall","period":"day","limit_nanos":1_000_000,"spent_nanos":1_000_000,"resets_at_ms":EXPIRES})
 }
 
-fn allow() -> Value {
+pub(super) fn allow() -> Value {
     json!({"decision":"allow","hold_id":HOLD,"hold_expires_at_ms":EXPIRES})
 }
 
@@ -683,11 +717,12 @@ async fn carded_continuation_does_not_change_the_original_admission_replay() {
 
 #[tokio::test]
 async fn fresh_continuation_selection_rechecks_the_existing_card_under_the_run_id() {
-    let (subject, runner) = setup(true, false).await;
+    let (subject, _) = setup(true, false).await;
+    let runner = strict_runner(&subject).await;
     let card = json!({"decision":"pending","limit":limit(),"card_id":"fixture-card"});
     let owner = Provider::register(
         &subject.harness(),
-        searching_owner(),
+        strict_owner(),
         vec![
             Some(json!({"decision":"allow"})),
             // Nothing is held for the run yet.

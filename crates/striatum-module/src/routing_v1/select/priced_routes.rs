@@ -9,7 +9,7 @@ use striatum_core::billing::{plan_pays, RouteBilling};
 pub(in crate::routing_v1) struct PricedRoute {
     pub fact: ModelFact,
     pub billing: RouteBilling,
-    /// An API key that serves it is covered by a plan (see
+    /// A key or gateway that serves it is covered by a plan (see
     /// [`crate::plan_coverage`]).
     pub key_plan_covered: bool,
     /// A runner that starts chat work can use it with a sign-in or key here, or
@@ -95,6 +95,7 @@ impl RequestInputs {
             credentials,
             &facts,
             &self.catalog_targets,
+            None,
         );
         let free = crate::plan_coverage::free_routes(&facts, &keyless, |fact| {
             plan_pays(
@@ -124,7 +125,8 @@ impl RequestInputs {
                 }
                 PricedRoute {
                     billing,
-                    key_plan_covered: covered.contains(key),
+                    key_plan_covered: covered.contains(key)
+                        && !(keyless && self.catalog_targets.contains_key(&fact.provider_id)),
                     served: keyless || (signed_in && served(&chat, &runners[0], key, model)),
                     served_for_decisions: served(&decisions, &runners[1], key, model),
                     keyless,

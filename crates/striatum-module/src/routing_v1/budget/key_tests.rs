@@ -107,7 +107,8 @@ fn a_paid_subscription_probe_needs_a_spending_verdict() {
             run: Arc::default(),
             inheritance: None,
             plans_only: false,
-            replay_extension: false,
+            probe: false,
+            needs_live_terms: false,
         },
     };
     let result = json!({
@@ -162,7 +163,8 @@ fn a_paid_extra_price_recheck_uses_the_proposals_call_time() {
             run: Arc::default(),
             inheritance: None,
             plans_only: false,
-            replay_extension: false,
+            probe: false,
+            needs_live_terms: false,
         },
     };
     let result = json!({
@@ -220,7 +222,8 @@ fn a_changed_chosen_tier_cannot_commit_the_original_verdict() {
             run: Arc::default(),
             inheritance: None,
             plans_only: false,
-            replay_extension: false,
+            probe: false,
+            needs_live_terms: false,
         },
     };
     let mut result = json!({

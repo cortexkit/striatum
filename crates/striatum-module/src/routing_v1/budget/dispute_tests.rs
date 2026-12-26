@@ -1,0 +1,90 @@
+use super::disputes::MAX_DISPUTES;
+use super::*;
+
+const NOW: u64 = 1_800_000_000_000;
+const WEEK_MS: u64 = 7 * 24 * 60 * 60 * 1000;
+
+fn key(id: &str) -> Key {
+    ("reserved:runner-one".into(), id.into())
+}
+
+/// One more dispute than fits, all of them later than the ones in `state`.
+fn overfill(state: &mut State, now: u64) {
+    for other in 0..MAX_DISPUTES {
+        state.dispute(key(&format!("fixture-other-{other}")), None, false, now);
+    }
+}
+
+fn hold(id: &str) -> RunHold {
+    RunHold {
+        hold: BudgetHold::new(id, NOW + 1_000),
+        placed_by: Some("fixture-owner".into()),
+        unannounced: true,
+    }
+}
+
+#[test]
+fn a_settled_dispute_makes_room_but_a_live_runs_doesnt() {
+    let mut state = State::default();
+    state.dispute(key("fixture-refused"), None, false, NOW);
+    state.dispute(key("fixture-run"), None, true, NOW);
+    overfill(&mut state, NOW);
+    assert_eq!(state.disputes.len(), MAX_DISPUTES);
+    assert!(!state.disputes.contains(&key("fixture-refused")));
+    assert!(state.disputes.contains(&key("fixture-run")));
+    // The run is the oldest one by now, so it's next once it ended.
+    state.disputes.run_ended(&key("fixture-run"));
+    state.dispute(key("fixture-newest"), None, false, NOW);
+    assert!(!state.disputes.contains(&key("fixture-run")));
+    assert!(state.disputes.contains(&key("fixture-newest")));
+    assert_eq!(state.disputes.len(), MAX_DISPUTES);
+}
+
+#[test]
+fn a_run_whose_end_nobody_reported_isnt_kept_forever() {
+    let mut state = State::default();
+    for run in ["fixture-silent", "fixture-heard"] {
+        state.dispute(key(run), None, true, NOW);
+    }
+    state
+        .disputes
+        .run_is_live(&key("fixture-heard"), NOW + WEEK_MS - 1);
+    overfill(&mut state, NOW + WEEK_MS);
+    assert!(!state.disputes.contains(&key("fixture-silent")));
+    assert!(state.disputes.contains(&key("fixture-heard")));
+}
+
+#[test]
+fn a_dispute_stays_while_its_hold_or_a_card_under_its_id_does() {
+    let mut state = State::default();
+    let [held, carded] = ["fixture-held", "fixture-carded"].map(key);
+    let sibling = key("fixture-sibling");
+    state.dispute(held.clone(), None, false, NOW);
+    state.dispute(carded.clone(), None, false, NOW);
+    // Another admission goes on with the disputed hold, and one has a card.
+    state.disputes.allowed(&held, Some("fixture-hold"), false);
+    state.holds.insert(sibling.clone(), hold("fixture-hold"));
+    state.pending_cards.insert(
+        sibling.clone(),
+        carded.1.clone(),
+        PendingCard {
+            card_id: "fixture-card".into(),
+            owner: "fixture-owner".into(),
+            hold_id: None,
+            run: None,
+            expires_at_ms: None,
+        },
+    );
+    overfill(&mut state, NOW);
+    assert!(state.disputes.covers_hold("fixture-hold"));
+    assert!(state.disputes.contains(&carded));
+
+    state.holds.remove(&sibling);
+    state.pending_cards.take(&sibling);
+    for other in ["fixture-a", "fixture-b", "fixture-c"] {
+        state.dispute(key(other), None, false, NOW);
+    }
+    assert!(!state.disputes.contains(&held));
+    assert!(!state.disputes.contains(&carded));
+    assert_eq!(state.disputes.len(), MAX_DISPUTES);
+}
