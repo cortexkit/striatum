@@ -88,37 +88,11 @@ async fn tier_setup(
     (subject, runner)
 }
 
-async fn discounted_selection(harness: &Arc<Harness>) -> String {
-    let caller = harness.bind(reserved(fixture::CONSUMER), None).await;
-    let (frame, reply) = caller
-        .call(
-            "route.select",
-            &json!({"consumer":fixture::SUMMARY,"requirements":{"iq":50},
-                "task_ref":"discounted", "pin":fixture::HOLD_FIRST}),
-        )
-        .await;
-    assert_eq!(frame, FrameType::Response, "{reply}");
-    let original = reply["result"]["decision_id"].as_str().unwrap();
-    let mut decision = harness.store().v1_decision(original).unwrap().unwrap();
-    decision.decision_id = format!("priced-{original}");
-    let mut answer = reply["result"].clone();
-    answer["decision_id"] = json!(decision.decision_id);
-    // The linked task price reflects the discount, not the pre-report reserve.
-    answer["price"] = json!({"basis":"metered",
-        "rates_per_mtok":{"input":2,"output":4},"estimated_task_usd":0.002});
-    harness
-        .store()
-        .v1_record_older_selection_for_test(&decision, Some(&answer.to_string()))
-        .unwrap();
-    decision.decision_id
-}
-
 // Test reserved prices directly through budget admission for levels that the
 // current routing contract cannot put on a public account request yet.
 async fn synthetic_admit(
     harness: &Harness,
     tier: &str,
-    select_id: Option<&str>,
     select_task_usd: Option<f64>,
 ) -> Result<Value, Refusal> {
     let shared = harness.credentials();
@@ -148,7 +122,7 @@ async fn synthetic_admit(
                     "account":{"account_id":"account-1","credential_id":"credential-1","method":"apikey"},
                     "service_tier_chosen":tier,
                 });
-                pass.check(&result, "same-input", select_id, select_task_usd, |_| false, || {
+                pass.check(&result, "same-input", None, select_task_usd, |_| false, || {
                     (Some(fact.clone()), 1024, Default::default(), Some(&catalog))
                 })
                 .map_err(|_| Refusal::new(RefusalCode::parse("account_selection_unavailable"), "Fixture rolled back."))?;
@@ -185,12 +159,10 @@ async fn discounted_service_levels_hold_standard_even_with_a_linked_task_price()
     served.extend(rates("spot", 2, 4));
     let (subject, _) = tier_setup(served, Map::new(), false).await;
     let harness = subject.harness();
-    let selection = discounted_selection(&harness).await;
     let owner = Provider::register(&harness, running_owner(), vec![Some(allow()); 2]).await;
     for tier in ["flex", "spot"] {
-        let reply = synthetic_admit(&harness, tier, Some(&selection), Some(0.002))
-            .await
-            .unwrap();
+        // The linked task price reflects the discount, not the pre-report reserve.
+        let reply = synthetic_admit(&harness, tier, Some(0.002)).await.unwrap();
         assert_eq!(reply["budget_hold"]["hold_id"], HOLD);
         // 1,024 input tokens at $4/M + 64 output tokens at $8/M.
         assert_eq!(
@@ -200,6 +172,56 @@ async fn discounted_service_levels_hold_standard_even_with_a_linked_task_price()
         );
     }
     assert_eq!(owner.calls.lock().unwrap().len(), 2);
+}
+
+/// A selection keeps the price of one task that it answered, and the spending
+/// question about its run names that amount instead of the request's own size.
+#[tokio::test]
+async fn an_admission_asks_for_the_price_that_its_selection_answered() {
+    use striatum_core::task_profile::{ProfileLevel, TaskProfile, TokenVector};
+    let (subject, runner) = tier_setup(rates("standard", 4, 8), Map::new(), false).await;
+    let harness = subject.harness();
+    let owner = Provider::register(&harness, running_owner(), vec![Some(allow())]).await;
+    // Finished tasks used 500 input tokens, at $4/M.
+    let profiles = |_: &str, _: f64, facts: &[ModelFact]| crate::select::TaskProfileLookup {
+        profiles: facts
+            .iter()
+            .map(|fact| {
+                (
+                    striatum_core::fact_to_route(fact).route_key,
+                    TaskProfile {
+                        tokens: TokenVector {
+                            fresh_input: 500.0,
+                            ..Default::default()
+                        },
+                        level: ProfileLevel::OwnCell,
+                        task_count: 20,
+                        own_task_count: 20,
+                        own_weight: 1.0,
+                        keeps_tokenizer: true,
+                    },
+                )
+            })
+            .collect(),
+        providers_without_cache_write_reports: Default::default(),
+    };
+    let caller = harness.bind(reserved(fixture::CONSUMER), None).await;
+    let selected = caller
+        .select_with_profiles(
+            &json!({"consumer":fixture::SUMMARY,"requirements":{"iq":50},"pin":fixture::HOLD_FIRST}),
+            &profiles,
+        )
+        .await
+        .unwrap();
+    assert_eq!(selected["price"]["estimated_task_usd"], json!(0.002));
+
+    let mut params = request("priced-selection");
+    params["decision_id"] = selected["decision_id"].clone();
+    let (frame, reply) = runner.call("route.account_for", &params).await;
+    assert_eq!(frame, FrameType::Response, "{reply}");
+    let calls = owner.calls.lock().unwrap();
+    assert_eq!(calls.len(), 1, "{calls:?}");
+    assert_eq!(calls[0]["params"]["est_cost_nanos"], 2_000_000);
 }
 
 #[tokio::test]
@@ -216,7 +238,7 @@ async fn premium_service_levels_hold_the_chosen_published_rates() {
         params["service_tier"] = json!(tier);
         assert_admitted_at(&runner, &owner, &params, tier, nanos).await;
     }
-    let reply = synthetic_admit(&subject.harness(), "priority", None, None)
+    let reply = synthetic_admit(&subject.harness(), "priority", None)
         .await
         .unwrap();
     assert_eq!(reply["budget_hold"]["hold_id"], HOLD);
@@ -298,9 +320,7 @@ async fn partial_served_level_quote_cannot_borrow_ordinary_catalog_rates() {
     assert_admitted_at(&runner, &owner, &params, "standard", 4_608_000).await;
 
     // The budget keeps its own check for a level chosen without a full quote.
-    let refusal = synthetic_admit(&harness, "fast", None, None)
-        .await
-        .unwrap_err();
+    let refusal = synthetic_admit(&harness, "fast", None).await.unwrap_err();
     assert_eq!(refusal.code.as_str(), "account_selection_unavailable");
     assert_eq!(refusal.detail["service_tier"], "fast");
     assert_eq!(owner.calls.lock().unwrap().len(), 1);
@@ -313,9 +333,7 @@ async fn a_discounted_level_needs_a_complete_standard_reserve_quote() {
     let (subject, _) = tier_setup(served, Map::new(), false).await;
     let harness = subject.harness();
     let owner = Provider::register(&harness, running_owner(), vec![Some(allow())]).await;
-    let refusal = synthetic_admit(&harness, "spot", None, None)
-        .await
-        .unwrap_err();
+    let refusal = synthetic_admit(&harness, "spot", None).await.unwrap_err();
     assert_eq!(refusal.code.as_str(), "account_selection_unavailable");
     assert_eq!(refusal.detail["service_tier"], "standard");
     assert!(owner.calls.lock().unwrap().is_empty());
@@ -327,9 +345,7 @@ async fn a_chosen_level_without_its_own_quote_does_not_hold_standard() {
     let harness = subject.harness();
     let owner = Provider::register(&harness, running_owner(), vec![Some(allow())]).await;
     for tier in ["flex", "future-tier"] {
-        let refusal = synthetic_admit(&harness, tier, None, None)
-            .await
-            .unwrap_err();
+        let refusal = synthetic_admit(&harness, tier, None).await.unwrap_err();
         assert_eq!(refusal.code.as_str(), "account_selection_unavailable");
         assert_eq!(refusal.detail["service_tier"], tier);
     }
