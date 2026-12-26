@@ -14,7 +14,9 @@ use cortexkit_role_routing::errors::Refusal;
 use serde::Serialize;
 use serde_json::{json, Value};
 
-use super::{provider_refusal, refuse_unknown_members, select, store_refusal, Caller, Deps};
+use super::{
+    provider_refusal, refuse_unknown_members, select, store_refusal, Caller, Deps, OwnedDeps,
+};
 #[cfg(test)]
 use crate::catalog_trust::page_catalog;
 use crate::catalog_trust::{PageCatalog, PageState};

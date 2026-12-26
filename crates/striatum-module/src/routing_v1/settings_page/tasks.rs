@@ -300,39 +300,6 @@ fn stopped(error: impl std::fmt::Display) -> Refusal {
     )
 }
 
-/// [`Deps`] for a thread of its own.
-struct OwnedDeps {
-    quota_cache: crate::SharedQuotaCache,
-    store: crate::SharedStore,
-    routing_config_path: std::path::PathBuf,
-    operator_config_path: std::path::PathBuf,
-    broca_credentials: crate::SharedBrocaCredentials,
-}
-
-impl From<&Deps<'_>> for OwnedDeps {
-    fn from(deps: &Deps<'_>) -> Self {
-        Self {
-            quota_cache: Arc::clone(deps.quota_cache),
-            store: Arc::clone(deps.store),
-            routing_config_path: deps.routing_config_path.to_path_buf(),
-            operator_config_path: deps.operator_config_path.to_path_buf(),
-            broca_credentials: Arc::clone(deps.broca_credentials),
-        }
-    }
-}
-
-impl OwnedDeps {
-    fn borrow(&self) -> Deps<'_> {
-        Deps {
-            quota_cache: &self.quota_cache,
-            store: &self.store,
-            routing_config_path: &self.routing_config_path,
-            operator_config_path: &self.operator_config_path,
-            broca_credentials: &self.broca_credentials,
-        }
-    }
-}
-
 async fn answer(
     part: Part,
     points: &[DemandPoint],

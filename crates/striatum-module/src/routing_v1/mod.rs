@@ -15,7 +15,8 @@
 //! shortening an existing block. An operator can clear it early with
 //! `route.clear_cooldown`.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use cortexkit_role_routing::errors::{Refusal, RefusalCode};
 use cortexkit_role_routing::ops;
@@ -248,6 +249,40 @@ pub(crate) struct Deps<'a> {
     pub routing_config_path: &'a Path,
     pub operator_config_path: &'a Path,
     pub broca_credentials: &'a SharedBrocaCredentials,
+}
+
+/// [`Deps`] for work that outlives the borrow, on a thread of its own.
+#[derive(Clone)]
+pub(crate) struct OwnedDeps {
+    quota_cache: SharedQuotaCache,
+    store: SharedStore,
+    routing_config_path: PathBuf,
+    operator_config_path: PathBuf,
+    broca_credentials: SharedBrocaCredentials,
+}
+
+impl From<&Deps<'_>> for OwnedDeps {
+    fn from(deps: &Deps<'_>) -> Self {
+        Self {
+            quota_cache: Arc::clone(deps.quota_cache),
+            store: Arc::clone(deps.store),
+            routing_config_path: deps.routing_config_path.to_path_buf(),
+            operator_config_path: deps.operator_config_path.to_path_buf(),
+            broca_credentials: Arc::clone(deps.broca_credentials),
+        }
+    }
+}
+
+impl OwnedDeps {
+    fn borrow(&self) -> Deps<'_> {
+        Deps {
+            quota_cache: &self.quota_cache,
+            store: &self.store,
+            routing_config_path: &self.routing_config_path,
+            operator_config_path: &self.operator_config_path,
+            broca_credentials: &self.broca_credentials,
+        }
+    }
 }
 
 /// The caller of one request, read from its route.
@@ -558,21 +593,7 @@ pub(crate) async fn serve_request(
         (None, None)
     };
     let serialization = std::time::Instant::now();
-    let (ty, body) = match reply {
-        Ok(answer) => (
-            FrameType::Response,
-            cortexkit_role_routing::wire::reply_body(&answer).map_err(ModuleError::Json)?,
-        ),
-        Err(refusal) => (
-            FrameType::Error,
-            serde_json::to_vec(&ErrorBody {
-                code: refusal.code.as_str().to_owned(),
-                message: refusal.message,
-                detail: Some(Value::Object(refusal.detail)),
-            })
-            .map_err(ModuleError::Json)?,
-        ),
-    };
+    let (ty, body) = encoded(reply)?;
     let serialization = crate::stage_timing::record_serialization(serialization);
     let total = timing.elapsed();
     if matches!(
@@ -603,7 +624,38 @@ pub(crate) async fn serve_request(
     } else if operation == ops::ROUTE_SELECT {
         crate::stage_timing::emit_select(total, serialization, call_stages);
     }
-    let reply = Frame::build_with_version(
+    let reply = reply_frame(ver, ty, channel, route_epoch, corr, body)?;
+    send(writer, reply).await
+}
+
+/// The type and body of the frame that carries `reply`.
+fn encoded(reply: Result<Value, Refusal>) -> Result<(FrameType, Vec<u8>), ModuleError> {
+    Ok(match reply {
+        Ok(answer) => (
+            FrameType::Response,
+            cortexkit_role_routing::wire::reply_body(&answer).map_err(ModuleError::Json)?,
+        ),
+        Err(refusal) => (
+            FrameType::Error,
+            serde_json::to_vec(&ErrorBody {
+                code: refusal.code.as_str().to_owned(),
+                message: refusal.message,
+                detail: Some(Value::Object(refusal.detail)),
+            })
+            .map_err(ModuleError::Json)?,
+        ),
+    })
+}
+
+fn reply_frame(
+    ver: u8,
+    ty: FrameType,
+    channel: u16,
+    route_epoch: u32,
+    corr: u64,
+    body: Vec<u8>,
+) -> Result<Frame, ModuleError> {
+    Frame::build_with_version(
         ver,
         ty,
         Flags::new(false, Priority::Interactive, false),
@@ -612,8 +664,7 @@ pub(crate) async fn serve_request(
         corr,
         body,
     )
-    .map_err(|error| ModuleError::Message(error.to_string()))?;
-    send(writer, reply).await
+    .map_err(|error| ModuleError::Message(error.to_string()))
 }
 
 /// The name that calls to operations routing doesn't serve are counted under.
