@@ -104,6 +104,7 @@ fn a_changed_chosen_tier_cannot_commit_the_original_verdict() {
                 rule: "fixture",
                 nanos: Some(1),
             },
+            seen_run: None,
             run: Arc::default(),
             changed: Arc::default(),
         },
