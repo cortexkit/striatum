@@ -707,9 +707,6 @@ async fn key_pool_public_cases_keep_route_auth_pin_and_admission_contracts() {
             &harness,
         ));
     }
-    // The archived key-pool-public golden interleaves retired targetAgent
-    // selections with v1 calls, so it is no longer compared byte-for-byte after
-    // removing those calls. Keep the v1 route, auth and admission assertions here.
     assert_eq!(cases.len(), 6);
     for case in cases {
         let mut ids = std::collections::BTreeSet::new();
