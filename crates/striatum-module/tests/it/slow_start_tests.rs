@@ -87,7 +87,43 @@ async fn receive(peer: &mut TcpStream, child: &RoutingChild) -> Frame {
 
 #[tokio::test]
 async fn binds_pings_and_health_are_answered_while_the_database_is_blocked() {
-    let rig = Rig::new();
+    check_blocked_start(&Rig::new()).await;
+}
+
+#[tokio::test]
+async fn a_binding_made_before_the_first_public_schema_upgrade_survives_it() {
+    use striatum_store::{dev_descriptor, SqliteRouteStateStore};
+
+    let scratch = ScratchDir::new("routing-upgrade-start");
+    let store = scratch.join("store.db");
+    let descriptor = dev_descriptor("striatum", store.to_str().unwrap());
+    drop(SqliteRouteStateStore::open_at_version_for_test(&descriptor, 112).unwrap());
+    // The test opener adds this column for callers that write new decisions
+    // into an old store. The first public version has no such column.
+    Connection::open(&store)
+        .unwrap()
+        .execute_batch("ALTER TABLE routing_v1_decision DROP COLUMN facts_json")
+        .unwrap();
+    let rig = Rig { scratch, store };
+    let version = |path: &Path| {
+        Connection::open(path)
+            .unwrap()
+            .query_row(
+                "SELECT max(version) FROM cortexkit_schema_version WHERE namespace='route_state'",
+                [],
+                |row| row.get::<_, u32>(0),
+            )
+            .unwrap()
+    };
+    assert_eq!(version(&rig.store), 112);
+    check_blocked_start(&rig).await;
+    assert_eq!(
+        version(&rig.store),
+        SqliteRouteStateStore::latest_migration_version_for_test()
+    );
+}
+
+async fn check_blocked_start(rig: &Rig) {
     let blocked = BlockedStore::new(&rig.store);
     let (child, mut peer, ver) = rig.launch().await;
 

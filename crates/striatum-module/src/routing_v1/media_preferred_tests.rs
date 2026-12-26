@@ -190,7 +190,7 @@ async fn an_engine_without_a_word_list_stands_in_only_when_none_with_one_is_left
         let mut pinned = words.clone();
         pinned["pin"] = json!(format!("media-vendor/{SMALL}"));
 
-        let h = computer(Value::Null);
+        let h = computer(json!([]));
         let route = h.bind(reserved("colliculus"), None).await;
         assert_eq!(pick(&route, &words).await, ONLINE);
         assert_eq!(pick(&route, &pinned).await, SMALL);
@@ -218,26 +218,72 @@ async fn an_engine_without_a_word_list_stands_in_only_when_none_with_one_is_left
 }
 
 #[tokio::test]
+async fn only_a_module_that_accepts_unused_words_can_take_the_local_fallback() {
+    advertised_media(async {
+        let h = computer(Value::Null);
+        let route = h.bind(reserved("colliculus"), None).await;
+        let mut private = job();
+        private["privacy"] = json!("local_only");
+        private["requirements"]["bias"] = json!(true);
+        let mut pinned = private.clone();
+        pinned["pin"] = json!(format!("media-vendor/{SMALL}"));
+        let mut app = private.clone();
+        app["caller_local"] = json!([engine("app", true)]);
+        for preferred in [Value::Null, json!([]), Value::Null, json!("all")] {
+            // Only the declaration changes, not the engines or the model list.
+            declare(&[("colliculus", engines(), preferred.clone())]);
+            if preferred.is_null() {
+                refuse(&route, &private, "no_route", None).await;
+                refuse(&route, &pinned, "pin_unavailable", None).await;
+                assert_eq!(pick(&route, &app).await, "app");
+            } else {
+                assert_eq!(pick(&route, &pinned).await, SMALL);
+                assert!(pick(&route, &private).await.starts_with("local-"));
+            }
+        }
+        // Even a malformed list announces support. JSON null is a present
+        // member; the fixture helper above uses it to mean omission instead.
+        consumers::replace_catalog(&json!([{
+            "module_id":"colliculus", "nonce_verified":true, "role_declarations":{
+                "media-provider/v1":{"engines":engines(), "preferred":null},
+                "routing/v1":{"consumers":[{"name":"colliculus.voice_message"}]}
+            }
+        }]));
+        assert_eq!(pick(&route, &pinned).await, SMALL);
+        assert_eq!(consumers::health()["issues"].as_array().unwrap().len(), 1);
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn a_wrong_entry_costs_only_itself() {
     advertised_media(async {
         let h = computer(Value::Null);
         let route = h.bind(reserved("colliculus"), None).await;
-        for (list, wrong) in [
-            (json!("all"), 1),
+        for (list, wrong, notes) in [
+            (json!("all"), 1, 0),
             (
                 json!([{"kind":"transcribe"}, 7, entry(ONLINE), entry("gone")]),
-                4,
+                3,
+                1,
             ),
         ] {
             declare(&[("colliculus", engines(), list)]);
-            let issues = consumers::health()["issues"].clone();
+            let health = consumers::health();
+            let issues = &health["issues"];
             assert_eq!(issues.as_array().unwrap().len(), wrong, "{issues}");
+            assert_eq!(health["notes"].as_array().map_or(0, Vec::len), notes);
             assert!(issues[0].as_str().unwrap().contains("colliculus"));
             assert_eq!(pick(&route, &job()).await, ONLINE);
         }
         let list = json!([entry("gone"), entry(LOCAL), entry(LOCAL)]);
         declare(&[("colliculus", engines(), list)]);
-        assert_eq!(consumers::health()["issues"].as_array().unwrap().len(), 2);
+        let health = consumers::health();
+        assert_eq!(health["issues"], json!([]));
+        let notes = health["notes"].as_array().unwrap();
+        assert_eq!(notes.len(), 2);
+        assert!(notes[0].as_str().unwrap().contains("not_declared"));
+        assert!(notes[1].as_str().unwrap().contains("repeated"));
         assert_eq!(pick(&route, &job()).await, LOCAL);
     })
     .await;

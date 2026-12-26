@@ -739,14 +739,17 @@ fn select_request(
             })
         })?;
         if words {
-            // The shared matching refuses every engine without a word list. One on
-            // this computer can still take the job in some cases (`ranking::rank`),
-            // so only the others leave here.
+            // A pin can bypass ranking, but not a module's refusal to take
+            // unused words. Even an empty preferred list says it can drop them.
             request.requirements.bias = None;
             candidates.retain(|candidate| {
                 let stays = candidate.engine.kind != request.kind
-                    || candidate.engine.local
-                    || candidate.engine.bias_limit.is_some();
+                    || candidate.engine.bias_limit.is_some()
+                    || (candidate.engine.local
+                        && (candidate.selected.caller_local
+                            || candidate.selected.module.as_ref().is_some_and(|module| {
+                                joined.takes_words_locally.contains(module)
+                            })));
                 if !stays && evaluation.is_some() {
                     excluded.insert(
                         format!("{}/{}", candidate.engine.provider, candidate.engine.model),

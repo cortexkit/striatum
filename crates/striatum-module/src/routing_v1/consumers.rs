@@ -27,12 +27,10 @@ pub(crate) struct Catalog {
     titles: BTreeMap<String, BTreeMap<String, String>>,
     descriptions: BTreeMap<String, BTreeMap<String, String>>,
     engines: BTreeMap<String, cortexkit_role_routing::EngineDeclarations>,
-    // The engines on this computer that a module wants used before online ones,
-    // best first.
-    preferred: BTreeMap<String, Vec<PreferredEngine>>,
     search: BTreeMap<String, cortexkit_role_routing::SearchDeclarations>,
     agent_hosts: BTreeSet<String>,
     issues: Vec<String>,
+    notes: Vec<String>,
     ignored_members: Vec<IgnoredMembers>,
     media: Arc<Mutex<Option<MediaJoin>>>,
     // The registry for the last settings snapshot this catalog served. A
@@ -53,12 +51,6 @@ pub(super) struct MediaRoute {
     pub engine: cortexkit_role_routing::select_engine::Engine,
 }
 
-#[derive(Clone, PartialEq)]
-struct PreferredEngine {
-    kind: String,
-    route: String,
-}
-
 #[derive(Default)]
 pub(super) struct MediaKind {
     pub routes: Vec<MediaRoute>,
@@ -71,6 +63,8 @@ pub(super) struct MediaKind {
 pub(super) struct MediaRoutes {
     pub by_kind: BTreeMap<String, MediaKind>,
     pub issues: Vec<String>,
+    /// Modules that accept a word list even when the local engine cannot use it.
+    pub takes_words_locally: BTreeSet<String>,
     catalog_targets: BTreeMap<String, String>,
 }
 
@@ -117,10 +111,7 @@ pub(crate) fn replace_catalog(modules: &Value) {
     let mut current = CATALOG.get_or_init(Default::default).write().unwrap();
     // Catalog refreshes also carry unrelated module metadata. Keep the join
     // when the engine declarations have not changed.
-    if current.engines == snapshot.engines
-        && current.preferred == snapshot.preferred
-        && current.search == snapshot.search
-    {
+    if current.engines == snapshot.engines && current.search == snapshot.search {
         snapshot.media = current.media.clone();
     }
     *current = snapshot;
@@ -158,6 +149,9 @@ pub(super) fn media_routes(
         ..Default::default()
     };
     for (module, slot) in &catalog.engines {
+        if slot.takes_words_locally() {
+            routes.takes_words_locally.insert(module.clone());
+        }
         for engine in &slot.engines {
             let kind = engine.kind.as_str();
             let route = format!("{}/{}", engine.provider, engine.model);
@@ -174,17 +168,18 @@ pub(super) fn media_routes(
                 engine: engine.clone(),
             });
         }
-    }
-    // The map's order puts the smaller module id first, so that two modules with
-    // lists of their own always give the same answer.
-    for (module, engines) in &catalog.preferred {
-        for engine in engines {
+        // The map puts the smaller module id first and the list preserves
+        // the order within that module.
+        for engine in &slot.preferred {
             routes
                 .by_kind
-                .entry(engine.kind.clone())
+                .entry(engine.kind.as_str().to_owned())
                 .or_default()
                 .preferred
-                .push((module.clone(), engine.route.clone()));
+                .push((
+                    module.clone(),
+                    format!("{}/{}", engine.provider, engine.model),
+                ));
         }
     }
     for (module, slot) in &catalog.search {
@@ -268,46 +263,6 @@ pub(crate) fn media_pair(module: &str, provider: &str, model: &str) -> bool {
     })
 }
 
-/// The `preferred` list of a media provider. A wrong entry costs only itself,
-/// never the module's engines.
-fn preferred_engines(
-    module: &str,
-    slot: &Value,
-    declared: &cortexkit_role_routing::EngineDeclarations,
-    issues: &mut Vec<String>,
-) -> Vec<PreferredEngine> {
-    let Some(list) = slot.get("preferred") else {
-        return Vec::new();
-    };
-    let Some(entries) = list.as_array() else {
-        issues.push(format!(
-            "Module {module} names the engines to use first in a form routing can't read, so routing ignores the list: preferred"
-        ));
-        return Vec::new();
-    };
-    let mut preferred: Vec<PreferredEngine> = Vec::new();
-    for (index, entry) in entries.iter().enumerate() {
-        let text = |member: &str| entry.get(member).and_then(Value::as_str);
-        let engine = declared.engines.iter().find(|engine| {
-            engine.local
-                && text("kind") == Some(engine.kind.as_str())
-                && text("provider") == Some(engine.provider.as_str())
-                && text("model") == Some(engine.model.as_str())
-        });
-        let engine = engine.map(|engine| PreferredEngine {
-            kind: engine.kind.as_str().to_owned(),
-            route: format!("{}/{}", engine.provider, engine.model),
-        });
-        match engine {
-            Some(engine) if !preferred.contains(&engine) => preferred.push(engine),
-            _ => issues.push(format!(
-                "Module {module} wants an engine used first that it doesn't declare as running on this computer, or names it twice, so routing ignores that entry: preferred[{index}]"
-            )),
-        }
-    }
-    preferred
-}
-
 pub(crate) struct Registry {
     owners: BTreeMap<String, BTreeSet<String>>,
     pub policies: BTreeMap<String, ConsumerPolicy>,
@@ -354,10 +309,13 @@ impl Catalog {
             {
                 match cortexkit_role_routing::parse_engine_declarations(slot) {
                     Ok(declarations) => {
-                        let preferred =
-                            preferred_engines(module, slot, &declarations, &mut catalog.issues);
-                        if !preferred.is_empty() {
-                            catalog.preferred.insert(module.to_owned(), preferred);
+                        for ignored in &declarations.ignored_preferred {
+                            let message = format!("Module {module}: {ignored}");
+                            if ignored.reason.is_expected() {
+                                catalog.notes.push(message);
+                            } else {
+                                catalog.issues.push(message);
+                            }
                         }
                         catalog.engines.insert(module.to_owned(), declarations);
                     }
@@ -881,5 +839,9 @@ pub(crate) fn health() -> Value {
     if let Some(join) = catalog.media.lock().unwrap().as_ref() {
         issues.extend(join.routes.issues.iter().cloned());
     }
-    serde_json::json!({"issues": issues, "conflicts": claims.into_iter().filter(|(_, owners)| owners.len() > 1).collect::<BTreeMap<_, _>>()})
+    let mut health = serde_json::json!({"issues": issues, "conflicts": claims.into_iter().filter(|(_, owners)| owners.len() > 1).collect::<BTreeMap<_, _>>()});
+    if !catalog.notes.is_empty() {
+        health["notes"] = serde_json::json!(catalog.notes);
+    }
+    health
 }

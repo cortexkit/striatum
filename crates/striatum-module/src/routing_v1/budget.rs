@@ -1104,7 +1104,9 @@ impl Budget {
                 // Recheck the same scope when settings changed during the call.
                 |prior| prior.asked.est_covers.is_some(),
             );
-            let quote = quote_run.then(|| proposal.whole_run_estimate(now)).flatten();
+            let quote = quote_run
+                .then(|| proposal.whole_run_estimate(now))
+                .flatten();
             let (estimate, whole_run) = match quote {
                 Some(estimate) => (estimate, true),
                 None => match self.step_estimate(&proposal, now) {

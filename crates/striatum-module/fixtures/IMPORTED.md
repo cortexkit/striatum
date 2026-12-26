@@ -1,5 +1,15 @@
 # Imported consumer fixtures
 
+## Why a chat program has no models
+
+`thalamus-program-lists/` contains the model lists that Third-Party Harnesses
+(`thalamus-harness`) sends to routing in `role.describe`. The five recordings
+in `routing-runner-serves-v4` vary the availability of the Pi chat program.
+The three `serves-*.json`
+files in `thalamus-harness-not-installed-v1.2` show Claude Code missing, broken
+and installed. The reader test checks each file against the `SHA256SUMS` that
+Third-Party Harnesses supplied with those recordings on 26 December 2026.
+
 ## Local transcription declarations
 
 `colliculus-local-speech-v1/` contains the three declarations from Voice and Media's

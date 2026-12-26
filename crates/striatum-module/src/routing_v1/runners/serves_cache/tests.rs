@@ -1,3 +1,5 @@
+mod thalamus_program_lists_tests;
+
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
