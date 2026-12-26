@@ -381,21 +381,27 @@ impl Selection<'_> {
         provenance: Option<&DecisionProvenance>,
     ) -> Result<Decided, Undecided> {
         let operator_config = self.sources.operator_config;
-        self.marks_lifted.set(false);
+        self.marks_lifted.set(MarksLifted::None);
+        self.without_paid.set(false);
         let mut choice = self
             .choose_with_room(provenance)
             .map_err(Undecided::Refused)?;
         if matches!(&choice.0, Err(select_policy::OrderFailure::Score(error)) if self.lifts_marks(error))
         {
-            self.marks_lifted.set(true);
-            self.effort_diagnostics
-                .lock()
-                .unwrap()
-                .rejected
-                .retain(|_, reason| !reason.can_be_lifted());
+            self.lift_marks(MarksLifted::All);
             choice = self
                 .choose_with_room(provenance)
                 .map_err(Undecided::Refused)?;
+        }
+        if self.picks_paid(&choice) || self.waits_for_paid(&choice) {
+            if let Some(of_plans) = self
+                .choose_without_paid(provenance)
+                .map_err(Undecided::Refused)?
+            {
+                choice = of_plans;
+            }
+        }
+        if self.marks_lifted.get() != MarksLifted::None {
             if let Ok((selected, _)) = &mut choice.0 {
                 selected.explanation.push(MARKS_LIFTED_EXPLANATION.into());
             }
@@ -493,6 +499,82 @@ impl Selection<'_> {
             pin_outcome,
             respects_keep_free,
         })
+    }
+
+    fn lift_marks(&self, marks: MarksLifted) {
+        self.marks_lifted.set(marks);
+        self.effort_diagnostics
+            .lock()
+            .unwrap()
+            .rejected
+            .retain(|_, reason| !reason.can_be_lifted());
+    }
+
+    /// Whether routing itself picked a pay-per-use route, although plans come
+    /// first and a plan has models that this request may use.
+    fn picks_paid(&self, (ordered, .., preferred): &Choice) -> bool {
+        let Ok((selected, select_policy::OrderBasis::Mode)) = ordered else {
+            return false;
+        };
+        self.plans_come_first()
+            && !preferred
+            && !selected.score.objective.subscription_covered
+            && !self.keyless_routes.contains(&selected.route_key)
+            && !self
+                .facts
+                .iter()
+                .any(|fact| fact.states_free_rates() && fact_route_key(fact) == selected.route_key)
+            && self.has_plan_route()
+    }
+
+    /// Whether the request would wait for a paused model, which can be one of a
+    /// pay-per-use key, while a plan may have a marked model that is free now.
+    fn waits_for_paid(&self, (ordered, ..): &Choice) -> bool {
+        matches!(ordered, Err(select_policy::OrderFailure::Score(error))
+            if error.reason != RouteFailureReason::ConcurrencyFull)
+            && self.marks_lifted.get() == MarksLifted::None
+            && self.plans_come_first()
+            && self.has_plan_route()
+            && !self.requested_harness_emptied_routes()
+            && self.model_returns_soon()
+    }
+
+    /// What the plans alone answer to a request that a pay-per-use key would
+    /// take now or in a moment: a model that the catalog keeps from this kind of
+    /// work, or a refusal while one of their models is about to return. `None`
+    /// leaves the request to the key.
+    fn choose_without_paid(
+        &self,
+        provenance: Option<&DecisionProvenance>,
+    ) -> Result<Option<Choice>, Refusal> {
+        let marks = self.marks_lifted.get();
+        let excluded = self.effort_diagnostics.lock().unwrap().rejected.clone();
+        self.without_paid.set(true);
+        let mut wait = self.model_returns_soon();
+        if !wait && marks == MarksLifted::None && self.has_marked_model() {
+            self.lift_marks(MarksLifted::OfPlans);
+            // A plan whose accounts are all busy counts as unable to take the
+            // job, as in the scorer's `hold_back_paid`. So a full account must
+            // not be tried after all, and a queue is no answer.
+            let choice = self.choose()?;
+            if let Ok((selected, _)) = &choice.0 {
+                let queues = selected
+                    .slot_saturation
+                    .as_ref()
+                    .is_some_and(|saturation| saturation.queued_on.is_some());
+                if selected.score.objective.subscription_covered && !queues {
+                    return Ok(Some(choice));
+                }
+            }
+            wait = self.model_returns_soon();
+        }
+        if wait {
+            return self.choose_with_room(provenance).map(Some);
+        }
+        self.without_paid.set(false);
+        self.marks_lifted.set(marks);
+        self.effort_diagnostics.lock().unwrap().rejected = excluded;
+        Ok(None)
     }
 
     fn refusal_cause(&self, no_route: &NoRouteError) -> ScoreRefusal {

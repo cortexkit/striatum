@@ -117,6 +117,48 @@ fn a_cheaper_paid_route_waits_only_for_a_plan_that_can_do_the_job() {
     assert_eq!(pick(&weak, on(true), None, None).route_key, "paid/cheap");
 }
 
+/// The module asks once more without the paid routes when one was picked. What
+/// is good enough must not depend on whether they take part.
+#[test]
+fn paid_routes_that_are_left_out_still_set_the_bar() {
+    let without = |plan: f64| {
+        let facts = [
+            model(PLAN, "covered", plan, 20.0),
+            model("paid", "cheap", 1900.0, 1.0),
+        ];
+        let config = RoutingConfig {
+            without_paid: true,
+            allow_best_effort: false,
+            ..on(true)
+        };
+        let input = SelectModelRouteInput {
+            target_agent: "worker".into(),
+            target_is_head: false,
+            requirements: ModelRequirements { iq: 90.0, eq: 0.0 },
+            available_models: facts.iter().map(|fact| fact_route_key(fact)).collect(),
+            facts: facts.to_vec(),
+            runtime_snapshot: None,
+            exclude_route_keys: Vec::new(),
+            operator_exclude_keys: Vec::new(),
+            required_capabilities: None,
+            is_subscription_route: Some(Box::new(|route| route.fact.provider_id == PLAN)),
+            min_best_effort_adequacy: None,
+            prefer_prompt_cache: false,
+            providers_without_prompt_cache: HashSet::new(),
+            providers_without_cache_write_reports: HashSet::new(),
+        };
+        select_model_route_with_config(input, &config)
+    };
+    assert_eq!(without(1900.0).unwrap().route_key, "plan/covered");
+    let refused = without(1000.0).unwrap_err();
+    assert_eq!(refused.reason, RouteFailureReason::NoAdequateRoute);
+    let paid = refused
+        .rejected
+        .iter()
+        .find(|row| row.route_key == "paid/cheap");
+    assert_eq!(paid.unwrap().reason, REASON_AFTER_PLANS);
+}
+
 #[test]
 fn a_free_route_is_no_paid_route() {
     let facts = [

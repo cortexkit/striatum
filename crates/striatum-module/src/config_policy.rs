@@ -431,7 +431,7 @@ pub enum BankedResets {
 #[derive(Debug, Clone, Default, Deserialize, Serialize, JsonSchema)]
 #[serde(default, deny_unknown_fields)]
 pub struct ProviderAccountsPolicy {
-    /// Allow this provider to use a pay-per-token account when its subscription accounts are unavailable.
+    /// Allow this provider to use a pay-per-token account when its subscription accounts are unavailable, also when they only pause for a moment.
     #[schemars(title = "Allow pay-per-token fallback")]
     pub metered_fallback: bool,
     #[serde(flatten)]

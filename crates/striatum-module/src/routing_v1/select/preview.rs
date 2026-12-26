@@ -70,8 +70,16 @@ pub(super) struct Prepared {
     /// The routes an automatic pick may use whose accounts are out of quota,
     /// with the scores they would run at.
     out_of_quota: OnceCell<Vec<ModelFact>>,
-    /// The same state with the catalog's own workload marks lifted.
+    /// The models without a workload mark whose logins are only paused.
+    paused: OnceCell<AloneCandidates>,
+    has_marked_model: OnceCell<bool>,
+    has_plan_route: OnceCell<bool>,
+    /// The same state with the catalog's own workload marks lifted, for every
+    /// model and for those of plans.
     lifted: OnceCell<Box<Prepared>>,
+    lifted_of_plans: OnceCell<Box<Prepared>>,
+    /// The same state without the pay-per-use routes.
+    without_paid: OnceCell<Box<Prepared>>,
 }
 
 impl Prepared {
@@ -367,7 +375,7 @@ impl<'a> TaskQuery<'a> {
             .zip(self.cost_at)
             .map(|(decisions, asked)| decisions.routes.at(asked.iq.round()));
         let mut routes = RouteChoices::default();
-        let mut marks_lifted = false;
+        let mut marks_lifted = MarksLifted::None;
         for point in self.points {
             let demand = demand_for(point.iq, point.eq);
             let key = if pinned {
@@ -394,7 +402,7 @@ impl<'a> TaskQuery<'a> {
                 }
                 let follow = followed.is_some() && order == followed;
                 let outcome = selection.outcome(&mut routes, decisions.as_ref(), follow);
-                marks_lifted |= selection.marks_lifted.get();
+                marks_lifted = marks_lifted.max(selection.marks_lifted.get());
                 let known = answer.outcomes.iter().position(|known| *known == outcome);
                 let at = known.unwrap_or_else(|| {
                     answer.outcomes.push(outcome);
@@ -408,6 +416,7 @@ impl<'a> TaskQuery<'a> {
         // Describe the candidates as the answers saw them: once a mark is lifted
         // for one demand, it no longer keeps the model from the task.
         selection.marks_lifted.set(marks_lifted);
+        selection.without_paid.set(false);
         if let Some(decisions) = &decisions {
             // Only the simulation shows them. The page compares models by their
             // chat scores, and a grade for decisions is on another scale.
@@ -492,15 +501,69 @@ fn fit(
 struct RouteChoices(HashMap<(String, Option<String>), Option<RouteChoice>>);
 
 impl<'a> Selection<'a> {
-    /// What a preview prepared for the marks in force.
+    /// What a preview prepared for the marks in force, with or without the
+    /// pay-per-use routes.
     pub(super) fn prepared(&self) -> Option<&'a Prepared> {
-        self.preview.map(|prepared| {
-            if self.marks_lifted.get() {
-                &**prepared.lifted.get_or_init(Default::default)
-            } else {
-                prepared
+        self.preview.map(|mut prepared| {
+            if self.without_paid.get() {
+                prepared = prepared.without_paid.get_or_init(Default::default);
+            }
+            match self.marks_lifted.get() {
+                MarksLifted::None => prepared,
+                MarksLifted::OfPlans => prepared.lifted_of_plans.get_or_init(Default::default),
+                MarksLifted::All => prepared.lifted.get_or_init(Default::default),
             }
         })
+    }
+
+    /// Whether a plan pays for this model, whether or not its accounts can
+    /// serve it now.
+    pub(super) fn plan_covers(&self, fact: &ModelFact) -> bool {
+        let route = fact_route_keys(fact);
+        striatum_core::billing::plan_pays(
+            fact.billing_plane.as_ref(),
+            select_policy::subscription_covered(
+                self.priced_per_token,
+                self.subscription_keys,
+                &route.route_key,
+                &route.capacity_key,
+            ),
+        )
+    }
+
+    /// Whether any plan has a model that this request could use, now or later.
+    /// Without one there is no point in asking the plans alone.
+    pub(super) fn has_plan_route(&self) -> bool {
+        let find = || {
+            self.facts.iter().any(|fact| {
+                self.plan_covers(fact) && self.available.contains(&fact_route_key(fact))
+            })
+        };
+        match self.prepared() {
+            Some(prepared) => *prepared.has_plan_route.get_or_init(find),
+            None => find(),
+        }
+    }
+
+    /// Whether the marks of the catalog's publisher keep back a model that this
+    /// request may use otherwise. Without the pay-per-use routes, only the
+    /// models of plans count.
+    pub(super) fn has_marked_model(&self) -> bool {
+        let find = || {
+            self.facts.iter().any(|fact| {
+                let key = fact_route_key(fact);
+                self.effort(fact, false, None)
+                    .is_err_and(|reason| reason.can_be_lifted())
+                    && self.available.contains(&key)
+                    && self.ladder_names(&key)
+                    && self.refused_by(fact, &key).is_none()
+                    && (!self.without_paid.get() || self.plan_covers(fact))
+            })
+        };
+        match self.prepared() {
+            Some(prepared) => *prepared.has_marked_model.get_or_init(find),
+            None => find(),
+        }
     }
 
     /// Whether the marks that the catalog's publisher set are lifted for this
@@ -511,22 +574,16 @@ impl<'a> Selection<'a> {
             no_route.reason,
             RouteFailureReason::ConcurrencyFull | RouteFailureReason::InvalidRequirements
         ) && !self.efforts.marks_lifted
-            && self.facts.iter().any(|fact| {
-                let key = fact_route_key(fact);
-                self.effort(fact, false, None)
-                    .is_err_and(|reason| reason.can_be_lifted())
-                    && self.available.contains(&key)
-                    && self.ladder_names(&key)
-                    && self.refused_by(fact, &key).is_none()
-            })
+            && self.has_marked_model()
             && !self.requested_harness_emptied_routes()
-            && !self.unmarked_model_returns_soon()
+            && !self.model_returns_soon()
     }
 
     /// Whether a model that could do the job is only paused after a rate limit
     /// or a failure, or being tested. One that is out of quota can be gone for
-    /// days, so it isn't waited for.
-    fn unmarked_model_returns_soon(&self) -> bool {
+    /// days, so it isn't waited for. Models that a mark in force keeps back
+    /// don't count, and without the pay-per-use routes only those of plans do.
+    pub(super) fn model_returns_soon(&self) -> bool {
         let local;
         let prepared = match self.prepared() {
             Some(prepared) => prepared,
@@ -539,23 +596,32 @@ impl<'a> Selection<'a> {
         routes.rejected().iter().any(|row| {
             matches!(row.reason.as_str(), "cooldown_active" | "backoff_active")
                 && self.ladder_names(&row.route_key)
+                && (!self.without_paid.get()
+                    || self.facts.iter().any(|fact| {
+                        fact_route_key(fact) == row.route_key && self.plan_covers(fact)
+                    }))
                 && routes.could_serve(&row.route_key, &self.demand)
         }) || {
-            let paused: Vec<_> = self
-                .facts
-                .iter()
-                .filter_map(|fact| {
-                    let key = fact_route_key(fact);
-                    let block = self.account_blocks.get(&key)?;
-                    let pauses = self
-                        .classes?
-                        .pauses_briefly(fact, block, self.priced_per_token);
-                    (pauses && self.available.contains(&key) && self.ladder_names(&key))
+            let paused = prepared.paused.get_or_init(|| {
+                let paused: Vec<_> = self
+                    .facts
+                    .iter()
+                    .filter_map(|fact| {
+                        let key = fact_route_key(fact);
+                        let block = self.account_blocks.get(&key)?;
+                        let pauses =
+                            self.classes?
+                                .pauses_briefly(fact, block, self.priced_per_token);
+                        (pauses
+                            && self.available.contains(&key)
+                            && self.ladder_names(&key)
+                            && (!self.without_paid.get() || self.plan_covers(fact)))
                         .then_some(key)
-                })
-                .collect();
-            let paused = routes.alone(paused.iter().map(String::as_str), self.concurrency);
-            routes.any_alone_serves(&paused, &self.demand, false)
+                    })
+                    .collect();
+                routes.alone(paused.iter().map(String::as_str), self.concurrency)
+            });
+            routes.any_alone_serves(paused, &self.demand, false)
         }
     }
 
