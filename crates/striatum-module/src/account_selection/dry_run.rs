@@ -144,13 +144,12 @@ impl Sweep {
             credentials,
             config.clone(),
             crate::ACCOUNT_QUOTA.get(),
-            catalog.facts.to_vec(),
             catalog,
             now,
             Some(self),
         )?;
         let mut accounts = BTreeSet::new();
-        for fact in context.facts.iter() {
+        for fact in context.facts() {
             if !providers.contains(&fact.provider_id) {
                 continue;
             }

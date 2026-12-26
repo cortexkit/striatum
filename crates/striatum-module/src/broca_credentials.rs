@@ -285,7 +285,7 @@ impl std::fmt::Debug for ServingRevision {
 struct ServingInputs {
     generation: u64,
     view: Option<String>,
-    listed: Vec<ListedCredential>,
+    listed: Shared<Vec<ListedCredential>>,
     declarations: BTreeMap<String, crate::routing_v1::runners::RunnerDeclaration>,
     declarations_seen: BTreeSet<String>,
     retained_declarations: BTreeSet<String>,
@@ -300,7 +300,7 @@ struct ServingInputs {
 struct ServingRefreshInputs {
     catalog: striatum_store::CatalogFingerprintKey,
     view: Option<String>,
-    listed: Vec<ListedCredential>,
+    listed: Shared<Vec<ListedCredential>>,
     declarations: BTreeMap<String, crate::routing_v1::runners::RunnerDeclaration>,
     billing: crate::fusiform_catalog::PlaneCatalog,
     wire_apis: Shared<BTreeMap<String, String>>,
@@ -383,7 +383,7 @@ pub struct CredentialData {
     last_error: Option<String>,
     /// Listed sign-ins, each split workspace's sign-ins carrying their seat
     /// keys as `account_id` (see `crate::seat_accounts`).
-    listed: Vec<ListedCredential>,
+    listed: Shared<Vec<ListedCredential>>,
     /// How those seat keys relate to the vault's own account ids.
     pub(crate) seat_accounts: Arc<crate::seat_accounts::SeatAccounts>,
     media_list_granted: bool,
@@ -797,6 +797,12 @@ impl CredentialData {
         &self.listed
     }
 
+    /// The same rows as one shared value. Every change of them makes a new one,
+    /// so whoever holds this value can tell whether a snapshot still has it.
+    pub(crate) fn listing(&self) -> &Shared<Vec<ListedCredential>> {
+        &self.listed
+    }
+
     /// The routing providers one listed credential belongs to, by the same
     /// mapping the listing join and route admission use.
     pub(crate) fn listed_providers(&self, row: &ListedCredential) -> Vec<String> {
@@ -1171,7 +1177,7 @@ impl CredentialData {
         self.seat_accounts = Arc::new(seats);
         self.watch_confirmed = false;
         self.view = Some(listing.view.clone());
-        self.listed = listing.credentials.clone();
+        self.listed = listing.credentials.clone().into();
         self.serving.clear();
         self.providers.clear();
         self.active = 0;
@@ -1324,7 +1330,7 @@ impl CredentialData {
         }
         let mut methods_by_provider: std::collections::HashMap<_, BTreeSet<_>> =
             std::collections::HashMap::new();
-        for row in &self.listed {
+        for row in self.listed.iter() {
             if row.state != "active"
                 || !row
                     .categories
@@ -1540,7 +1546,7 @@ impl CredentialData {
         // Selecting a subscription account can resolve a method that is
         // ambiguous across a model's listed credentials. Request those planes
         // even when another method already serves a model on the same provider.
-        for row in &self.listed {
+        for row in self.listed.iter() {
             if row.state == "active"
                 && row
                     .categories
@@ -1972,7 +1978,7 @@ mod tests {
     fn serving_refresh_credential_listing_change_rebuilds() {
         serving_refresh_case(
             |_, credentials, _| {
-                let mut rows = credentials.listed.clone();
+                let mut rows = credentials.listed.to_vec();
                 rows[0].state = "disabled".into();
                 credentials.apply_listing(
                     &ScopedCredentialListing {
@@ -1991,7 +1997,7 @@ mod tests {
     fn serving_refresh_equal_listing_with_new_view_rebuilds() {
         serving_refresh_case(
             |_, credentials, _| {
-                let rows = credentials.listed.clone();
+                let rows = credentials.listed.to_vec();
                 credentials.apply_listing(
                     &ScopedCredentialListing {
                         view: "new-view".into(),

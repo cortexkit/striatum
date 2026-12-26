@@ -59,7 +59,6 @@ pub(crate) struct ClassContext {
     pub(super) account_ids: crate::broca_credentials::CredentialAccounts,
     pub credentials: crate::broca_credentials::BrocaCredentials,
     pub config: std::sync::Arc<crate::config_overrides::LiveConfig>,
-    pub facts: std::sync::Arc<Vec<striatum_core::ModelFact>>,
     pub refusals: Vec<striatum_core::route_state_store::CredentialEntitlementFence>,
     pub quota: std::sync::Arc<AccountQuotaState>,
     pub(super) quota_module_absent: bool,
@@ -73,8 +72,9 @@ pub(crate) struct ClassContext {
     /// Keys whose last credit the settings keep from this request. Only an
     /// account request fills it, because selection reads the same from its walls.
     pub(super) withheld_credit: BTreeSet<String>,
-    pub(super) catalog: crate::broca_credentials::AuthCatalog,
-    pub(super) targets: BTreeMap<String, String>,
+    pub(super) catalog: std::sync::Arc<AccountCatalog>,
+    /// The neutral row of the engine that a media request names.
+    pub(super) engine_fact: Option<std::sync::Arc<striatum_core::ModelFact>>,
     pub(super) vendorless_quota: quota_route::VendorlessQuota,
     pub(super) tier_accounts: Option<BTreeMap<String, Vec<String>>>,
     pub(super) continuation_credential: Option<String>,
@@ -173,9 +173,6 @@ pub(super) struct RequestIndexes {
     blocks: std::sync::OnceLock<std::sync::Arc<BlockIndex>>,
     readings: std::sync::OnceLock<std::sync::Arc<ReadingIndex>>,
     rechecks: std::sync::OnceLock<RecheckIndex>,
-    pub(super) facts: std::sync::OnceLock<std::sync::Arc<fact_index::FactIndex>>,
-    /// Built only for a request that names a model the catalog spells otherwise.
-    pub(super) spellings: std::sync::OnceLock<std::sync::Arc<fact_index::SpellingIndex>>,
     probe_holds: std::sync::Mutex<std::collections::HashMap<ProbeHoldKey, i64>>,
     /// The shared answers of contexts equal to this one. A clone looks them up
     /// again, because it can be changed.
@@ -220,8 +217,6 @@ impl RequestIndexes {
         Self {
             blocks: self.blocks.clone(),
             readings: self.readings.clone(),
-            facts: self.facts.clone(),
-            spellings: self.spellings.clone(),
             answers: self.answers.clone(),
             ..self.clone()
         }
@@ -264,7 +259,6 @@ impl ClassContext {
     pub(crate) fn index_for_equal_contexts(&self) {
         self.block_index();
         self.reading_index();
-        self.fact_for("", "");
         self.group();
     }
 
@@ -406,6 +400,7 @@ impl ClassContext {
                 record.reading.routing_provider().is_some_and(|provider| {
                     provider == provider_id
                         || self
+                            .catalog
                             .targets
                             .get(provider_id)
                             .is_some_and(|target| target == provider)
@@ -962,11 +957,7 @@ impl ClassContext {
             "scores": {"elo": 0, "eq": 0, "speed": 0}, "confidence": "unknown"
         }))
         .map_err(|error| error.to_string())?;
-        let facts = std::sync::Arc::make_mut(&mut self.facts);
-        facts.retain(|fact| fact.provider_id != provider || fact.model_id != model);
-        facts.push(fact);
-        self.indexes.facts.take();
-        self.indexes.spellings.take();
+        self.engine_fact = Some(std::sync::Arc::new(fact));
         self.media_route = true;
         Ok(())
     }
@@ -1065,12 +1056,7 @@ impl ClassContext {
         runner: &str,
         priced: bool,
     ) -> BTreeSet<String> {
-        let registry = crate::routing_v1::runners::Registry::build(
-            self.config.as_ref(),
-            &self.credentials,
-            &self.facts,
-            self.now_ms.max(0) as u64,
-        );
+        let registry = self.runner_registry();
         let Some(runner) = registry.get(runner) else {
             return BTreeSet::new();
         };
@@ -1305,7 +1291,11 @@ impl ClassContext {
         method: &str,
     ) -> (Option<u64>, Option<u64>) {
         let fact = self.fact_for(provider, model);
-        let provider = self.targets.get(provider).map_or(provider, String::as_str);
+        let provider = self
+            .catalog
+            .targets
+            .get(provider)
+            .map_or(provider, String::as_str);
         let plane = self.credentials.billing_catalog.token_limits(
             &(provider.into(), method.into()),
             &format!("{provider}/{model}"),
@@ -1330,58 +1320,14 @@ impl ClassContext {
         now_ms: i64,
     ) -> Result<Self, String> {
         let snapshot = store
-            .get_facts_with_generation()
+            .get_selection_catalog()
             .map_err(|error| error.to_string())?;
-        Self::read_with_catalog(
-            store,
-            credentials,
-            config,
-            accounts,
-            snapshot.facts.clone(),
-            &snapshot,
-            now_ms,
-        )
-    }
-
-    #[cfg(test)]
-    pub(crate) fn read(
-        store: &SqliteRouteStateStore,
-        credentials: &crate::broca_credentials::SharedBrocaCredentials,
-        config: std::sync::Arc<crate::config_overrides::LiveConfig>,
-        accounts: Option<&SharedAccountQuota>,
-        facts: Vec<striatum_core::ModelFact>,
-        now_ms: i64,
-    ) -> Result<Self, String> {
-        let snapshot = store
-            .get_facts_with_generation()
-            .map_err(|error| error.to_string())?;
-        Self::read_with_catalog(
-            store,
-            credentials,
-            config,
-            accounts,
-            facts,
-            &snapshot,
-            now_ms,
-        )
-    }
-
-    pub(crate) fn read_with_catalog(
-        store: &SqliteRouteStateStore,
-        credentials: &crate::broca_credentials::SharedBrocaCredentials,
-        config: std::sync::Arc<crate::config_overrides::LiveConfig>,
-        accounts: Option<&SharedAccountQuota>,
-        facts: Vec<striatum_core::ModelFact>,
-        catalog_snapshot: &striatum_store::CatalogFactsSnapshot,
-        now_ms: i64,
-    ) -> Result<Self, String> {
         Self::read_for_sweep(
             store,
             credentials,
             config,
             accounts,
-            facts,
-            catalog_snapshot,
+            &snapshot,
             now_ms,
             None,
         )
@@ -1392,21 +1338,20 @@ impl ClassContext {
         credentials: &crate::broca_credentials::SharedBrocaCredentials,
         config: std::sync::Arc<crate::config_overrides::LiveConfig>,
         accounts: Option<&SharedAccountQuota>,
-        mut facts: Vec<striatum_core::ModelFact>,
         catalog_snapshot: &striatum_store::CatalogFactsSnapshot,
         now_ms: i64,
         sweep: Option<&dry_run::Sweep>,
     ) -> Result<Self, String> {
         #[cfg(test)]
         if let Some(oracle) = sweep.and_then(|sweep| sweep.oracle.as_ref()) {
-            return Self::read_with_catalog(
+            return Self::read_for_sweep(
                 oracle,
                 credentials,
                 config,
                 accounts,
-                facts,
                 catalog_snapshot,
                 now_ms,
+                None,
             );
         }
         let shared_answers = sweep.and_then(|sweep| sweep.shared.clone());
@@ -1437,16 +1382,7 @@ impl ClassContext {
         let mut size_refusals = dry_run::published(store, sweep, now_ms)
             .and_then(|blocks| blocks.account_size_refusals(now_ms))
             .map_err(|error| error.to_string())?;
-        let mut catalog: crate::broca_credentials::AuthCatalog =
-            catalog_snapshot.facts.iter().collect();
-        catalog.providers = catalog_snapshot.providers.clone();
-        let identity_facts: Vec<_> = facts
-            .iter()
-            .filter(|fact| catalog.contains(&fact.provider_id))
-            .cloned()
-            .collect();
-        let targets = credentials.catalog_targets(&identity_facts);
-        catalog.inherit_aliases(&targets);
+        let catalog = AccountCatalog::prepared(catalog_snapshot, &credentials);
         let media_providers: BTreeSet<_> = credentials
             .listed_credentials()
             .iter()
@@ -1458,7 +1394,8 @@ impl ClassContext {
             })
             .collect();
         let mut pool_walls = BTreeSet::new();
-        for provider in targets
+        for provider in catalog
+            .targets
             .keys()
             .chain(media_providers.iter())
             .collect::<BTreeSet<_>>()
@@ -1483,7 +1420,6 @@ impl ClassContext {
                 }
             }
         }
-        striatum_core::score_alias::append_alias_rows(&mut facts, &targets);
         let read_quota = || {
             accounts
                 .and_then(|accounts| accounts.lock().ok().map(|state| state.clone()))
@@ -1634,13 +1570,12 @@ impl ClassContext {
             )?
         };
         let blocks = dry_run::published(store, sweep, now_ms).map_err(|error| error.to_string())?;
-        let fences = facts
-            .iter()
-            .map(|fact| fact.provider_id.clone())
-            .chain(media_providers.iter().cloned())
+        let fences = catalog
+            .providers_with_rows()
+            .chain(media_providers.iter().map(String::as_str))
             .collect::<BTreeSet<_>>()
             .into_iter()
-            .map(|provider| Ok((provider.clone(), load_fences(&blocks, &provider)?)))
+            .map(|provider| Ok((provider.to_owned(), load_fences(&blocks, provider)?)))
             .collect::<RouteStateResult<_>>()
             .map_err(|error| error.to_string())?;
         let rechecks = blocks.fence_rechecks().map_err(|error| error.to_string())?;
@@ -1661,7 +1596,6 @@ impl ClassContext {
             account_ids,
             credentials,
             config,
-            facts: facts.into(),
             refusals,
             quota,
             quota_module_absent,
@@ -1675,7 +1609,7 @@ impl ClassContext {
             pool_walls,
             withheld_credit: BTreeSet::new(),
             catalog,
-            targets,
+            engine_fact: None,
             tier_accounts: None,
             continuation_credential: None,
             media_route: false,
@@ -1801,7 +1735,7 @@ impl ClassContext {
     ) -> Result<(), String> {
         let mut probes = Vec::new();
         for row in self.credentials.listed_credentials() {
-            for fact in self.facts.iter() {
+            for fact in self.facts() {
                 if consider(fact) && self.probe_eligible(&fact.provider_id, &fact.model_id, &row.id)
                 {
                     probes.push((fact.provider_id.clone(), row.id.clone()));
@@ -2021,8 +1955,8 @@ impl ClassContext {
             &self.config,
             &self.credentials,
             fact,
-            &self.catalog,
-            &self.targets,
+            &self.catalog.auth,
+            &self.catalog.targets,
         );
         let continuation = self
             .continuation_credential
@@ -2146,8 +2080,8 @@ impl ClassContext {
                 &self.config,
                 &self.credentials,
                 fact,
-                &self.catalog,
-                &self.targets,
+                &self.catalog.auth,
+                &self.catalog.targets,
             )
             .selection
             .iter()
@@ -2174,8 +2108,8 @@ impl ClassContext {
                 &self.config,
                 &self.credentials,
                 fact,
-                &self.catalog,
-                &self.targets,
+                &self.catalog.auth,
+                &self.catalog.targets,
             )
             .selection
             .iter()
@@ -2804,7 +2738,7 @@ impl ClassContext {
         let specs = &self.config.compiled_routing_policy().subscription;
         let key = format!("{}/{}", fact.provider_id, fact.model_id);
         let covered = |row: &cortexkit_claustrum_client::ListedCredential| {
-            !self.targets.contains_key(&fact.provider_id)
+            !self.catalog.targets.contains_key(&fact.provider_id)
                 && crate::plan_coverage::row_plan_covered(specs, &key, row)
         };
         let rows = self
@@ -2818,7 +2752,7 @@ impl ClassContext {
                     && crate::broca_credentials::credential_serves_fact(
                         other,
                         fact,
-                        &self.catalog,
+                        &self.catalog.auth,
                         &self.credentials,
                     )
             })
@@ -3461,7 +3395,7 @@ impl ClassContext {
             crate::broca_credentials::credential_serves_fact(
                 row,
                 fact,
-                &self.catalog,
+                &self.catalog.auth,
                 &self.credentials,
             )
         }) {
@@ -3526,7 +3460,7 @@ impl ClassContext {
                     }
                 }
             }
-            if defer_pool_pin && self.targets.contains_key(&fact.provider_id) {
+            if defer_pool_pin && self.catalog.targets.contains_key(&fact.provider_id) {
                 continue;
             }
             let mark = self.shared_mark(fact, priced, || self.refusal_mark(fact, priced));
@@ -3552,7 +3486,7 @@ impl ClassContext {
         defer_pool_pin: bool,
     ) {
         for fact in facts {
-            if defer_pool_pin && self.targets.contains_key(&fact.provider_id) {
+            if defer_pool_pin && self.catalog.targets.contains_key(&fact.provider_id) {
                 continue;
             }
             if let Some(reset) = self
@@ -3909,8 +3843,8 @@ impl ClassContext {
                 &self.config,
                 &self.credentials,
                 fact,
-                &self.catalog,
-                &self.targets,
+                &self.catalog.auth,
+                &self.catalog.targets,
             );
             for row in serving
                 .selection

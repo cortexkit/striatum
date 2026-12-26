@@ -275,7 +275,7 @@ fn every_input_keeps_different_contexts_apart() {
         documented.model_id = "documented".into();
         documented.auth_methods = Some(vec!["oauth".into()]);
         documented.login_methods_documented = true;
-        context.catalog = [&documented].into_iter().collect();
+        Arc::make_mut(&mut context.catalog).auth = [&documented].into_iter().collect();
     });
     fixture.case("continuation_credential", true, none, |context| {
         context.continuation_credential = Some("missing".into());
@@ -341,7 +341,8 @@ fn every_input_keeps_different_contexts_apart() {
     // The rows of this fixture name their provider, so neither an alias nor a
     // reading without a provider changes who serves them.
     fixture.case("targets", false, none, |context| {
-        context.targets.insert("alias".into(), PROVIDER.into());
+        let catalog = Arc::make_mut(&mut context.catalog);
+        catalog.targets.insert("alias".into(), PROVIDER.into());
     });
     fixture.case("vendorless_quota", false, none, |context| {
         context

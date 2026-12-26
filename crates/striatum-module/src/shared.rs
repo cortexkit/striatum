@@ -9,6 +9,13 @@ use std::sync::Arc;
 #[derive(Default)]
 pub(crate) struct Shared<T>(Arc<T>);
 
+impl<T> Shared<T> {
+    /// Whether both are copies of one value that neither has changed since.
+    pub(crate) fn is_same(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
 impl<T> Clone for Shared<T> {
     fn clone(&self) -> Self {
         Self(Arc::clone(&self.0))

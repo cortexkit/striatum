@@ -52,10 +52,10 @@ fn reference<'a>(
     resolve_class(
         context.credentials.listed_credentials(),
         &restricted,
-        &context.catalog,
+        &context.catalog.auth,
         &context.credentials,
         &specs,
-        context.targets.contains_key(&fact.provider_id),
+        context.catalog.targets.contains_key(&fact.provider_id),
         priced,
         context.config.metered_fallback(&fact.provider_id),
         |row| context.usable(row, &restricted),
@@ -100,7 +100,7 @@ fn compiled_class_equals_old_class_for_every_fact_and_payment_on_both_s0_fixture
         )
         .unwrap();
         assert!(std::sync::Arc::ptr_eq(&config, &context.config));
-        for fact in context.facts.iter() {
+        for fact in context.facts() {
             assert_reference(&context, fact);
             assert_reference(&context, fact);
             let memo = context.class_memo.lock().unwrap();
@@ -128,8 +128,7 @@ fn class_memo_revalidates_mutable_restrictions_and_clone_inputs() {
     )
     .unwrap();
     let mut fact = context
-        .facts
-        .iter()
+        .facts()
         .find(|fact| fact.provider_id == "cpu-provider-0")
         .unwrap()
         .clone();

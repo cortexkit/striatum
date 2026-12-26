@@ -288,7 +288,7 @@ impl RequestInputs {
             &mut facts,
             quota_signal_json,
             &sources,
-            Some(&catalog_snapshot),
+            &catalog_snapshot,
             deps.store,
             deps.broca_credentials,
             true,

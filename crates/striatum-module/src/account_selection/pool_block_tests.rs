@@ -148,7 +148,6 @@ impl Fixture {
             &self.credentials,
             self.config.clone(),
             Some(&self.accounts),
-            catalog.facts.clone(),
             &catalog,
             now,
             Some(&sweep),
@@ -272,8 +271,7 @@ fn alias_membership_is_exact_and_request_case_is_ignored_only_without_ambiguity(
         .classes
         .as_ref()
         .unwrap()
-        .facts
-        .iter()
+        .facts()
         .any(|fact| fact.provider_id == ALIAS));
     assert_eq!(
         blocked_until(&ctx, " FIXTURE-PROVIDER ", "Fixture-ChAt"),
@@ -284,7 +282,8 @@ fn alias_membership_is_exact_and_request_case_is_ignored_only_without_ambiguity(
     let mut collision = fixture.fact.clone();
     collision.model_id = "Fixture-Chat".into();
     let classes = ctx.classes.as_mut().unwrap();
-    std::sync::Arc::make_mut(&mut classes.facts).push(collision);
+    let facts = classes.facts().cloned().chain([collision]).collect();
+    classes.catalog = classes.catalog.with_facts(facts);
     // A changed catalog comes with a context of its own.
     ctx.classes = Some(classes.clone());
     assert_eq!(blocked_until(&ctx, PROVIDER, MODEL), Some(RESET));

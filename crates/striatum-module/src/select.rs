@@ -378,7 +378,7 @@ impl PricedSelection {
     }
 }
 
-/// Test shorthand for [`price_selection_inputs_with_catalog`]: reads a fresh
+/// Test shorthand for [`price_selection_inputs_for_sweep`]: reads a fresh
 /// catalog snapshot and reserves probes, as a live selection does.
 #[cfg(test)]
 pub(super) fn price_selection_inputs(
@@ -390,16 +390,20 @@ pub(super) fn price_selection_inputs(
     credentialed: bool,
     priced_per_token: bool,
 ) -> Result<PricedSelection, ModuleError> {
-    price_selection_inputs_with_catalog(
+    let catalog_snapshot = store
+        .get_selection_catalog()
+        .map_err(|e| ModuleError::Message(e.to_string()))?;
+    price_selection_inputs_for_sweep(
         facts,
         quota_signal_json,
         sources,
-        None,
+        &catalog_snapshot,
         store,
         broca_credentials,
         credentialed,
         priced_per_token,
         true,
+        None,
     )
 }
 
@@ -411,42 +415,16 @@ pub(super) fn price_selection_inputs(
 /// route fenced for one caller's selection is fenced for every other.
 ///
 /// `catalog_snapshot` is the catalog view the facts were read from, so the
-/// account indexes are keyed to that same view; `None` reads a fresh one.
+/// accounts are judged by that same view. The facts differ from its rows only in
+/// speed, class and price, which no account question reads.
 /// Evaluations pass private sweep accounts and `reserve_probes: false`:
 /// they never claim a credential's next retry after a provider refusal.
-#[allow(clippy::too_many_arguments)]
-#[cfg(test)]
-pub(super) fn price_selection_inputs_with_catalog(
-    facts: &mut Vec<ModelFact>,
-    quota_signal_json: String,
-    sources: &SelectionPolicySources<'_>,
-    catalog_snapshot: Option<&striatum_store::CatalogFactsSnapshot>,
-    store: &SharedStore,
-    broca_credentials: &SharedBrocaCredentials,
-    credentialed: bool,
-    priced_per_token: bool,
-    reserve_probes: bool,
-) -> Result<PricedSelection, ModuleError> {
-    price_selection_inputs_for_sweep(
-        facts,
-        quota_signal_json,
-        sources,
-        catalog_snapshot,
-        store,
-        broca_credentials,
-        credentialed,
-        priced_per_token,
-        reserve_probes,
-        None,
-    )
-}
-
 #[allow(clippy::too_many_arguments)]
 pub(super) fn price_selection_inputs_for_sweep(
     facts: &mut Vec<ModelFact>,
     quota_signal_json: String,
     sources: &SelectionPolicySources<'_>,
-    catalog_snapshot: Option<&striatum_store::CatalogFactsSnapshot>,
+    catalog_snapshot: &striatum_store::CatalogFactsSnapshot,
     store: &SharedStore,
     broca_credentials: &SharedBrocaCredentials,
     credentialed: bool,
@@ -455,22 +433,12 @@ pub(super) fn price_selection_inputs_for_sweep(
     sweep: Option<&account_selection::Sweep>,
 ) -> Result<PricedSelection, ModuleError> {
     let mut classes = if credentialed {
-        let snapshot;
-        let catalog_snapshot = if let Some(snapshot) = catalog_snapshot {
-            snapshot
-        } else {
-            snapshot = store
-                .get_facts_with_generation()
-                .map_err(|e| ModuleError::Message(e.to_string()))?;
-            &snapshot
-        };
         Some(
             account_selection::ClassContext::read_for_sweep(
                 store,
                 broca_credentials,
                 Arc::clone(sources.operator_config),
                 ACCOUNT_QUOTA.get(),
-                facts.clone(),
                 catalog_snapshot,
                 now_ms() as i64,
                 sweep,

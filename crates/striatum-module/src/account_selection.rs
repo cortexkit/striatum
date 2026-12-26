@@ -234,6 +234,8 @@ impl CommandContext {
 #[path = "account_selection/block_parity_tests.rs"]
 mod block_parity_tests;
 
+mod account_catalog;
+use account_catalog::AccountCatalog;
 mod fact_index;
 pub(crate) use fact_index::{catalog_spelling, SpellingIndex};
 mod limit_blocks;

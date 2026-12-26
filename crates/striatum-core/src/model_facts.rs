@@ -82,11 +82,32 @@ impl RoutePricing {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
+#[derive(Debug, Copy, PartialEq, Default, Serialize, Deserialize)]
+#[cfg_attr(not(feature = "test-support"), derive(Clone))]
 pub struct ModelScores {
     pub elo: f64,
     pub eq: f64,
     pub speed: f64,
+}
+
+/// Every clone of a fact clones its scores, so this counts cloned facts, whoever
+/// clones them.
+#[cfg(feature = "test-support")]
+static FACTS_CLONED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+#[cfg(feature = "test-support")]
+#[allow(clippy::non_canonical_clone_impl)]
+impl Clone for ModelScores {
+    fn clone(&self) -> Self {
+        FACTS_CLONED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        *self
+    }
+}
+
+/// How many facts were cloned since the last call.
+#[cfg(feature = "test-support")]
+pub fn take_facts_cloned() -> u64 {
+    FACTS_CLONED.swap(0, std::sync::atomic::Ordering::Relaxed)
 }
 
 impl ModelScores {

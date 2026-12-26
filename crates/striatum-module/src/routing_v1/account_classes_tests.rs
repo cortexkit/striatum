@@ -1494,12 +1494,11 @@ async fn assert_account_unavailability_keeps_frontier(block: &str) {
         _ => unreachable!(),
     }
     if matches!(block, "reserve" | "exhausted") {
-        let classes = crate::account_selection::ClassContext::read(
+        let classes = crate::account_selection::ClassContext::load(
             harness.store(),
             &Arc::new(std::sync::Mutex::new(credentials.clone())),
             harness.operator_config(),
             crate::ACCOUNT_QUOTA.get(),
-            vec![top],
             NOW as i64,
         )
         .unwrap();
@@ -5774,7 +5773,7 @@ async fn s4b_replay(legacy: bool) -> Vec<S4bReplayStep> {
             .reserve_selection_probes(harness.store(), &harness.credentials())
             .unwrap();
         let context = json!({
-            "facts": *context.facts, "refusals": format!("{:?}", context.refusals), "fences": context.fences,
+            "facts": context.facts().collect::<Vec<_>>(), "refusals": format!("{:?}", context.refusals), "fences": context.fences,
             "subscription": context.probe("synthetic", "model", false, false, None, "fixed-conversation"),
             "priced": context.probe("synthetic", "model", true, false, None, "fixed-conversation"),
         });

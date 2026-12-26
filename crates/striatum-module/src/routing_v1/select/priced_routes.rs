@@ -50,7 +50,7 @@ impl RequestInputs {
                 operator_config_path: deps.operator_config_path,
                 catalog_targets: &self.catalog_targets,
             },
-            Some(&catalog_snapshot),
+            &catalog_snapshot,
             deps.store,
             deps.broca_credentials,
             true,
