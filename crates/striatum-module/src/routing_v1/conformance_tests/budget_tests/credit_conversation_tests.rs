@@ -79,6 +79,128 @@ async fn on_credit(answers: Vec<Option<Value>>) -> (KitSubject, Route, Provider)
 }
 
 #[tokio::test]
+async fn paid_extras_use_the_list_price_not_the_free_plan_or_linked_task() {
+    use crate::fusiform_catalog::{decode_catalog_get, PlaneCatalog};
+    use cortexkit_role_budget::BUDGET_RUN_ESTIMATE_CAPABILITY;
+
+    const NOW: u64 = 1_798_790_400_000;
+    let _clock = crate::InjectedClock::set(NOW);
+    let (subject, runner) = setup(false, false).await;
+    let harness = subject.harness();
+    let fixture = fixture::continue_catalog();
+    let (rank, model) = fixture
+        .models
+        .iter()
+        .enumerate()
+        .find(|(_, model)| model.route_key() == fixture::HOLD_FIRST)
+        .unwrap();
+    let mut fact = catalog_fact(model, rank);
+    fact.input_rate = Some(0.0);
+    fact.cost_per_m_tok_out = Some(0.0);
+    fact.max_output_tokens = Some(64);
+    harness
+        .store()
+        .upsert_fact(&fact, FactSource::Override)
+        .unwrap();
+
+    let price = |units: u64| json!({"state":"priced","currency":"USD","units":units,"exponent":0});
+    let mut list = json!({"catalog_version":1,"resolved_at_ms":1,"models":{
+        (fixture::HOLD_FIRST):{"existence":"present","rate.input":price(4),"rate.output":price(8)}
+    },"time_windows":[{"provider":fact.provider_id,"window":"peak","timezone":"UTC",
+        "established_at_ms":NOW + 1,"multiplier":{"numerator":2,"denominator":1},
+        "spans":[{"weekdays":[1,2,3,4,5,6,7],"start_minute":0,"end_minute":1440}]
+    }]});
+    let plan = json!({"plane":{"provider_id":fact.provider_id,"auth_method":"oauth","kind":"quota_proxy"},
+        "models":{(fixture::HOLD_FIRST):{"existence":"present","rate.input":price(0),"rate.output":price(0)}}
+    });
+    let plan_prices = json!({"prices":[{"provider_id":fact.provider_id}],"credit_billing":[{
+        "provider_id":fact.provider_id,"auth_method":"oauth","basis":"list_price",
+        "established_at_ms":1,"source":{"ref":"fixture","quote":"Uses list prices."}
+    }]});
+    {
+        let shared = harness.credentials();
+        let mut credentials = shared.lock().unwrap();
+        let list = serde_json::to_vec(&list).unwrap();
+        let plane = PlaneCatalog::ordinary_test_catalog(std::slice::from_ref(&fact))
+            .with_test_plane(&serde_json::to_vec(&plan).unwrap())
+            .with_test_catalog(&list)
+            .with_wire_apis(&credentials.wire_apis);
+        credentials.publish_billing_catalog(plane);
+        credentials.price_for_method(&mut fact, "oauth", &Default::default());
+        let plane = fact.billing_plane.unwrap();
+        assert_eq!(plane.rate("rate.input"), Some(0.0));
+        assert_eq!(plane.rate("rate.output"), Some(0.0));
+        credentials.catalog_snapshot = Some(decode_catalog_get(&list).unwrap());
+        credentials.publish_plan_prices(&plan_prices);
+    }
+
+    let caller = harness.bind(reserved(fixture::CONSUMER), None).await;
+    let (ty, selected) = caller
+        .call(
+            "route.select",
+            &json!({"consumer":fixture::SUMMARY,
+        "requirements":{"iq":50},"pin":fixture::HOLD_FIRST}),
+        )
+        .await;
+    assert_eq!(ty, FrameType::Response, "{selected}");
+    let mut answer = selected["result"].clone();
+    let mut decision = harness
+        .store()
+        .v1_decision(answer["decision_id"].as_str().unwrap())
+        .unwrap()
+        .unwrap();
+    // The admission names a model selection with a task estimate from before
+    // the subscription ran out of included usage.
+    decision.decision_id = format!("priced-{}", decision.decision_id);
+    answer["decision_id"] = json!(decision.decision_id);
+    answer["price"] = json!({"basis":"subscription","estimated_task_usd":0.002});
+    harness
+        .store()
+        .v1_record_older_selection_for_test(&decision, Some(&answer.to_string()))
+        .unwrap();
+
+    let owner = Provider::register(
+        &harness,
+        super::unpriced_tests::owner_with(&[BUDGET_RUN_ESTIMATE_CAPABILITY, "budget-unpriced/v1"]),
+        vec![Some(allow()); 3],
+    )
+    .await;
+    readings(100.0);
+    for (id, at_ms, expected) in [
+        ("priced-extra", NOW, Some(4_608_000)),
+        ("peak-extra", NOW + 1, Some(9_216_000)),
+        ("unpriced-extra", NOW + 1, None),
+    ] {
+        let _clock = crate::InjectedClock::set(at_ms);
+        if expected.is_none() {
+            list["models"][fixture::HOLD_FIRST]
+                .as_object_mut()
+                .unwrap()
+                .remove("rate.output");
+            harness.credentials().lock().unwrap().catalog_snapshot =
+                Some(decode_catalog_get(&serde_json::to_vec(&list).unwrap()).unwrap());
+        }
+        let mut params = request(id);
+        params["decision_id"] = json!(decision.decision_id);
+        let (ty, reply) = runner.call("route.account_for", &params).await;
+        assert_eq!(ty, FrameType::Response, "{reply}");
+        assert_eq!(
+            reply["result"]["account"]["account_id"], CREDIT_ACCOUNT,
+            "{reply}"
+        );
+        let calls = owner.calls.lock().unwrap();
+        let ask = calls
+            .last()
+            .unwrap_or_else(|| panic!("expected a spending verdict: {reply}"));
+        assert_eq!(ask["method"], "budget.verdict");
+        assert_eq!(ask["params"]["request_id"], id);
+        assert_eq!(ask["params"]["est_cost_nanos"].as_u64(), expected, "{ask}");
+        assert!(ask["params"].get("est_covers").is_none(), "{ask}");
+    }
+    assert_eq!(owner.calls.lock().unwrap().len(), 3);
+}
+
+#[tokio::test]
 async fn every_request_of_a_running_conversation_on_credit_is_checked() {
     let (_subject, runner, owner) = on_credit(vec![Some(allow()), Some(allow())]).await;
     readings(10.0);

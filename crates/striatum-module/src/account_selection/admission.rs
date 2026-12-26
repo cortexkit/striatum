@@ -1521,10 +1521,13 @@ pub(super) fn budget_checked(
         let fact = classes.fact_for(&normalize(&params.provider), &params.model)?;
         Some((classes, fact))
     });
-    let fact = || {
+    let fact = |ordinary_price: bool| {
         let (classes, fact) = (*route)?;
         let mut fact = fact.clone();
-        if let Some(method) = result["account"]["method"].as_str() {
+        if let Some(method) = result["account"]["method"]
+            .as_str()
+            .filter(|_| ordinary_price)
+        {
             classes
                 .credentials
                 .price_for_method(&mut fact, method, classes.config.pricing());
@@ -1546,17 +1549,37 @@ pub(super) fn budget_checked(
                     && !classes.spends_bought_credit(credential, fact)
             })
         },
-        || {
-            (
-                fact(),
-                params
-                    .request_input_tokens
-                    .unwrap_or_else(|| params.initial_input_bytes.div_ceil(4)),
-                (*route)
+        |credit_at_ms| {
+            let input_tokens = params
+                .request_input_tokens
+                .unwrap_or_else(|| params.initial_input_bytes.div_ceil(4));
+            let credit_rates = credit_at_ms.and_then(|at_ms| {
+                let (classes, fact) = (*route)?;
+                let credential = result["account"]["credential_id"].as_str()?;
+                let method = classes.method(credential);
+                if method.is_empty() || method == "unknown" {
+                    return None;
+                }
+                let credentials = &classes.credentials;
+                crate::fusiform_catalog::credit_billing::step_rates(
+                    &credentials.credit_billing,
+                    credentials.catalog_snapshot.as_deref()?,
+                    &credentials.catalog_route_key(fact),
+                    method,
+                    result["service_tier_chosen"].as_str(),
+                    input_tokens,
+                    i64::try_from(at_ms).ok()?,
+                )
+            });
+            crate::routing_v1::budget::PriceInputs {
+                fact: fact(credit_at_ms.is_none()),
+                input_tokens,
+                time_windows: (*route)
                     .map(|(classes, fact)| classes.credentials.time_windows_for(fact))
                     .unwrap_or_default(),
-                (*route).map(|(classes, _)| &classes.credentials.billing_catalog),
-            )
+                catalog: (*route).map(|(classes, _)| &classes.credentials.billing_catalog),
+                credit_rates,
+            }
         },
     )?;
     Ok(reply)

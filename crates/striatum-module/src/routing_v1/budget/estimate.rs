@@ -40,6 +40,12 @@ fn nanos(dollars: f64) -> u64 {
 /// when no price is known.
 pub(super) const UNPRICED_MINIMUM_NANOS: u64 = 1;
 
+#[derive(Clone, Copy, Debug)]
+pub(super) struct CreditStep {
+    pub(super) at_ms: u64,
+    pub(super) rates: Option<(f64, f64)>,
+}
+
 impl Proposal {
     fn price_multiplier(&self, now_ms: u64) -> f64 {
         self.time_windows
@@ -49,7 +55,9 @@ impl Proposal {
 
     /// The selection quotes a task, not the next model call's token counts.
     pub(super) fn whole_run_estimate(&self, now_ms: u64) -> Option<Estimate> {
-        if !matches!(self.chosen_tier.as_deref(), None | Some("standard")) {
+        if self.credit_step.is_some()
+            || !matches!(self.chosen_tier.as_deref(), None | Some("standard"))
+        {
             return None;
         }
         Some(Estimate {
@@ -69,6 +77,23 @@ impl Proposal {
         now_ms: u64,
         warn_unpriced_rates: impl FnOnce(),
     ) -> Result<Estimate, &str> {
+        if let Some(step) = self.credit_step {
+            let Some((input_rate, output_rate)) = step.rates else {
+                warn_unpriced_rates();
+                return Ok(Estimate {
+                    rule: "unpriced",
+                    nanos: None,
+                });
+            };
+            let (output, _) = self.output_reserve();
+            let cost = input_rate * self.input_tokens as f64 + output_rate * output;
+            return Ok(Estimate {
+                rule: "credit_list_rate",
+                nanos: Some(nanos(
+                    cost * self.price_multiplier(step.at_ms) / 1_000_000.0,
+                )),
+            });
+        }
         let multiplier = self.price_multiplier(now_ms);
         let tier = self
             .chosen_tier
@@ -101,27 +126,7 @@ impl Proposal {
             }
             None => None,
         };
-        let (output, rule) = match fact.and_then(|fact| {
-            crate::task_profile_refresh::cache()
-                .snapshot()
-                .typical_output(fact)
-        }) {
-            Some(output) => (output, "catalog_rate_with_task_profile"),
-            None => {
-                let maximum = fact.and_then(|fact| {
-                    fact.max_output_tokens.filter(|maximum| {
-                        *maximum != 0
-                            && !fact
-                                .context_window
-                                .is_some_and(|window| *maximum >= window as u64)
-                    })
-                });
-                let reserve = maximum
-                    .unwrap_or(BROCA_UNKNOWN_OUTPUT_FALLBACK_TOKENS)
-                    .min(PACKAGE_OUTPUT_RESERVE_TOKENS);
-                (reserve as f64, "catalog_rate_with_output_reserve")
-            }
-        };
+        let (output, rule) = self.output_reserve();
         if let Some(rates) = rates {
             let cost = rates.input * self.input_tokens as f64 + rates.output * output;
             return Ok(Estimate {
@@ -162,6 +167,29 @@ impl Proposal {
             rule,
             nanos: Some(nanos(cost * multiplier / 1_000_000.0)),
         })
+    }
+
+    fn output_reserve(&self) -> (f64, &'static str) {
+        let fact = self.fact.as_ref();
+        if let Some(output) = fact.and_then(|fact| {
+            crate::task_profile_refresh::cache()
+                .snapshot()
+                .typical_output(fact)
+        }) {
+            return (output, "catalog_rate_with_task_profile");
+        }
+        let maximum = fact.and_then(|fact| {
+            fact.max_output_tokens.filter(|maximum| {
+                *maximum != 0
+                    && !fact
+                        .context_window
+                        .is_some_and(|window| *maximum >= window as u64)
+            })
+        });
+        let reserve = maximum
+            .unwrap_or(BROCA_UNKNOWN_OUTPUT_FALLBACK_TOKENS)
+            .min(PACKAGE_OUTPUT_RESERVE_TOKENS);
+        (reserve as f64, "catalog_rate_with_output_reserve")
     }
 }
 

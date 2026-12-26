@@ -1,5 +1,5 @@
 use super::moves::{extension_id, Move};
-use super::{AdmissionError, Estimate, Pass, Phase};
+use super::{AdmissionError, Estimate, ExtensionCheck, Pass, Phase, PriceInputs};
 use cortexkit_role_budget::{Kind, VerdictRequest};
 use serde_json::json;
 use std::sync::Arc;
@@ -103,6 +103,7 @@ fn a_paid_subscription_probe_needs_a_spending_verdict() {
             admission_body: Arc::default(),
             standing: None,
             paid_credits: Arc::default(),
+            credit_at_ms: 0,
             run: Arc::default(),
             inheritance: None,
             plans_only: false,
@@ -120,7 +121,10 @@ fn a_paid_subscription_probe_needs_a_spending_verdict() {
             None,
             None,
             |_| true,
-            || (None, 42, Default::default(), None)
+            |_| PriceInputs {
+                input_tokens: 42,
+                ..Default::default()
+            }
         )
         .is_ok());
     pass.note_paid_credits(true);
@@ -131,7 +135,10 @@ fn a_paid_subscription_probe_needs_a_spending_verdict() {
             None,
             None,
             |_| true,
-            || (None, 42, Default::default(), None)
+            |_| PriceInputs {
+                input_tokens: 42,
+                ..Default::default()
+            }
         ),
         Err(AdmissionError::Budget)
     ));
@@ -139,6 +146,64 @@ fn a_paid_subscription_probe_needs_a_spending_verdict() {
         output.lock().unwrap().as_ref().unwrap().credential_id,
         "fixture-credential"
     );
+}
+
+#[test]
+fn a_paid_extra_price_recheck_uses_the_proposals_call_time() {
+    let output = Arc::default();
+    let pass = Pass {
+        decision_id: "fixture-decision".into(),
+        phase: Phase::Propose {
+            output: Arc::clone(&output),
+            admission_body: Arc::default(),
+            standing: None,
+            paid_credits: Arc::default(),
+            credit_at_ms: 99,
+            run: Arc::default(),
+            inheritance: None,
+            plans_only: false,
+            replay_extension: false,
+        },
+    };
+    let result = json!({
+        "account":{"account_id":"fixture-account","credential_id":"fixture-credential","method":"oauth"},
+        "reason":{"decision_id":"fixture-decision"}
+    });
+    // At 100 no credit price is available. Rechecking an earlier
+    // proposal should still ask for the price at 99.
+    let prices = |at_ms| PriceInputs {
+        input_tokens: 1,
+        credit_rates: (at_ms == Some(99)).then_some((2.0, 0.0)),
+        ..Default::default()
+    };
+    pass.note_paid_credits(true);
+    assert!(matches!(
+        pass.check(&result, "same-input", None, None, |_| true, prices),
+        Err(AdmissionError::Budget)
+    ));
+    let proposal = output.lock().unwrap().take().unwrap();
+    let estimate = proposal.step_estimate(99, || unreachable!()).unwrap();
+    assert_eq!(estimate.nanos, Some(2_000));
+    let commit = Pass {
+        decision_id: pass.decision_id,
+        phase: Phase::Commit {
+            proposal,
+            hold: None,
+            places_hold: false,
+            estimate,
+            extension_check: Some(ExtensionCheck {
+                now: 100,
+                nanos: estimate.nanos,
+                paid_credits: Arc::default(),
+            }),
+            run: Arc::default(),
+            changed: Arc::default(),
+        },
+    };
+    commit.note_paid_credits(true);
+    assert!(commit
+        .check(&result, "same-input", None, None, |_| true, prices)
+        .is_ok());
 }
 
 #[test]
@@ -151,6 +216,7 @@ fn a_changed_chosen_tier_cannot_commit_the_original_verdict() {
             admission_body: Arc::default(),
             standing: None,
             paid_credits: Arc::default(),
+            credit_at_ms: 0,
             run: Arc::default(),
             inheritance: None,
             plans_only: false,
@@ -169,7 +235,10 @@ fn a_changed_chosen_tier_cannot_commit_the_original_verdict() {
             None,
             None,
             |_| false,
-            || (None, 42, Default::default(), None)
+            |_| PriceInputs {
+                input_tokens: 42,
+                ..Default::default()
+            }
         ),
         Err(AdmissionError::Budget)
     ));
@@ -196,7 +265,7 @@ fn a_changed_chosen_tier_cannot_commit_the_original_verdict() {
             None,
             None,
             |_| false,
-            || unreachable!(),
+            |_| unreachable!(),
         )
     };
     assert!(check(&result).is_ok());

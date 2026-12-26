@@ -190,6 +190,7 @@ enum Phase {
         admission_body: Arc<OnceLock<String>>,
         standing: Option<Proposal>,
         paid_credits: Arc<AtomicBool>,
+        credit_at_ms: u64,
         run: Arc<Mutex<Option<ServedRun>>>,
         inheritance: Option<InheritanceProbe>,
         plans_only: bool,
@@ -230,6 +231,16 @@ struct Proposal {
     /// A subscription pays this request from bought credit.
     on_credit: bool,
     uses_paid_credits: bool,
+    credit_step: Option<estimate::CreditStep>,
+}
+
+#[derive(Default)]
+pub(crate) struct PriceInputs<'a> {
+    pub(crate) fact: Option<ModelFact>,
+    pub(crate) input_tokens: u64,
+    pub(crate) time_windows: RouteTimeWindows,
+    pub(crate) catalog: Option<&'a PlaneCatalog>,
+    pub(crate) credit_rates: Option<(f64, f64)>,
 }
 
 #[derive(Clone, Debug)]
@@ -702,6 +713,8 @@ impl Pass {
         }
     }
 
+    /// Ask for credit rates only when the allocator uses a subscription's
+    /// bought credit. Rechecks use the same pricing instant as the proposal.
     pub(crate) fn check<'a>(
         &self,
         result: &Value,
@@ -709,12 +722,7 @@ impl Pass {
         select_id: Option<&str>,
         select_task_usd: Option<f64>,
         subscription_covers: impl FnOnce(&str) -> bool,
-        price_inputs: impl FnOnce() -> (
-            Option<ModelFact>,
-            u64,
-            RouteTimeWindows,
-            Option<&'a PlaneCatalog>,
-        ),
+        price_inputs: impl FnOnce(Option<u64>) -> PriceInputs<'a>,
     ) -> Result<(), AdmissionError> {
         // A replay didn't run the allocator, and its standing answer needs
         // neither another verdict nor a new ledger entry.
@@ -737,6 +745,7 @@ impl Pass {
                 output,
                 admission_body,
                 paid_credits,
+                credit_at_ms,
                 run,
                 inheritance,
                 replay_extension,
@@ -746,14 +755,29 @@ impl Pass {
                 if !replay_extension && !pays_for_use(uses_paid_credits) {
                     return Ok(());
                 }
-                let (mut fact, input_tokens, time_windows, catalog) = price_inputs();
-                if !replay_extension
+                // Known API keys keep their ordinary metered price, including
+                // when they pay from bought API balance. A missing login
+                // method cannot identify an extra rate.
+                let credit_at_ms = (uses_paid_credits
+                    && !method.is_some_and(striatum_core::billing::is_api_metered_auth_method))
+                .then_some(*credit_at_ms);
+                let PriceInputs {
+                    mut fact,
+                    input_tokens,
+                    time_windows,
+                    catalog,
+                    credit_rates,
+                } = price_inputs(credit_at_ms);
+                if credit_at_ms.is_none()
+                    && !replay_extension
                     && normalized_tier(chosen_tier) == "standard"
                     && fact.as_ref().is_some_and(estimate::is_explicitly_free)
                 {
                     return Ok(());
                 }
-                if let (Some(tier), Some(fact), Some(catalog)) = (chosen_tier, &mut fact, catalog) {
+                if let (None, Some(tier), Some(fact), Some(catalog)) =
+                    (credit_at_ms, chosen_tier, &mut fact, catalog)
+                {
                     estimate::attach_mode_rates(fact, catalog, tier);
                 }
                 *output.lock().unwrap() = Some(Proposal {
@@ -774,6 +798,10 @@ impl Pass {
                         .and_then(|probe| probe.found.lock().unwrap().take()),
                     on_credit: !metered,
                     uses_paid_credits,
+                    credit_step: credit_at_ms.map(|at_ms| estimate::CreditStep {
+                        at_ms,
+                        rates: credit_rates,
+                    }),
                 });
                 Err(AdmissionError::Budget)
             }
@@ -809,19 +837,31 @@ impl Pass {
                     {
                         Some(price_moved())
                     } else {
-                        let (mut fact, input_tokens, time_windows, catalog) = price_inputs();
-                        if let (Some(tier), Some(fact), Some(catalog)) =
-                            (chosen_tier, &mut fact, catalog)
+                        let credit_at_ms = proposal.credit_step.map(|step| step.at_ms);
+                        let PriceInputs {
+                            mut fact,
+                            input_tokens,
+                            time_windows,
+                            catalog,
+                            credit_rates,
+                        } = price_inputs(credit_at_ms);
+                        if let (None, Some(tier), Some(fact), Some(catalog)) =
+                            (credit_at_ms, chosen_tier, &mut fact, catalog)
                         {
                             estimate::attach_mode_rates(fact, catalog, tier);
                         }
-                        let free = normalized_tier(chosen_tier) == "standard"
+                        let free = credit_at_ms.is_none()
+                            && normalized_tier(chosen_tier) == "standard"
                             && fact.as_ref().is_some_and(estimate::is_explicitly_free);
                         let live = Proposal {
                             fact,
                             input_tokens,
                             time_windows,
                             chosen_tier: chosen_tier.map(str::to_owned),
+                            credit_step: credit_at_ms.map(|at_ms| estimate::CreditStep {
+                                at_ms,
+                                rates: credit_rates,
+                            }),
                             ..proposal.clone()
                         };
                         (free
@@ -1216,6 +1256,10 @@ impl Budget {
                     .filter(|_| !continuation)
                     .map(|prior| prior.proposal.clone()),
                 paid_credits: Arc::default(),
+                credit_at_ms: allowed
+                    .as_ref()
+                    .and_then(|prior| prior.proposal.credit_step)
+                    .map_or(now, |step| step.at_ms),
                 run: Arc::default(),
                 inheritance: (continuation || reassign).then(|| InheritanceProbe {
                     original: original.clone(),
@@ -1737,6 +1781,7 @@ impl Budget {
                         admission_body: Arc::new(OnceLock::new()),
                         standing: None,
                         paid_credits: Arc::default(),
+                        credit_at_ms: now,
                         run: Arc::default(),
                         inheritance: None,
                         plans_only: true,
