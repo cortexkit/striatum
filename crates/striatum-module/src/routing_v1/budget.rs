@@ -4,7 +4,6 @@ mod estimate;
 #[cfg(test)]
 mod key_tests;
 mod pending_cards;
-mod placement_estimates;
 mod transport;
 
 use std::collections::{HashMap, HashSet};
@@ -23,7 +22,6 @@ use sha2::{Digest, Sha256};
 use striatum_core::ModelFact;
 
 use self::pending_cards::{PendingCard, PendingCards};
-use self::placement_estimates::{Placements, Reserve};
 use super::accounts::AdmissionError;
 use super::Caller;
 use crate::account_selection::OpReply;
@@ -96,7 +94,6 @@ struct State {
     continuation_pending: HashMap<Key, Standing>,
     refused: HashMap<Key, LastRefusal>,
     pending_cards: PendingCards,
-    placements: Placements,
     unpriced: HashSet<(String, String)>,
 }
 
@@ -760,7 +757,6 @@ impl Budget {
                 }
             }
             state.continuation_pending.remove(&original);
-            state.placements.forget(&original);
             state.refused.retain(|admission, refused| {
                 *admission != original && refused.run.as_ref() != Some(&original)
             });
@@ -1093,37 +1089,24 @@ impl Budget {
                     .filter(|_| proposal.run.as_ref().is_some_and(|run| !run.stays))
             }
             .map(|run| run.hold.hold_id.clone());
-            let known = if hold_id.is_none() {
-                let id = (original.0.clone(), request_id.clone());
-                self.0.lock().unwrap().placements.get(&id)
-            } else {
-                None
-            };
-            let whole_run = match (&allowed, known) {
-                (Some(allowed), _) => allowed.asked.est_covers.is_some(),
-                (None, Some(reserve)) => reserve.whole_run,
-                (None, None) => {
+            // Only the tracker knows whether this id still has a hold. It
+            // returns that hold unchanged or checks the current proposal.
+            // Asking with zero first could itself reserve the wrong amount.
+            let quote_run = allowed.as_ref().map_or_else(
+                || {
                     !continuation
                         && proposal.run.is_none()
                         && hold_id.is_none()
                         && endpoint
                             .as_ref()
                             .is_ok_and(|owner| owner.accepts_run_estimate())
-                }
-            };
-            // If settings changed after the owner placed a hold, price the new
-            // proposal to check that the hold still fits. Other repeats keep
-            // the amount we asked for.
-            let remembered = known
-                .filter(|_| allowed.is_none())
-                .and_then(|reserve| reserve.priced);
-            let estimate = remembered.or_else(|| {
-                whole_run
-                    .then(|| proposal.whole_run_estimate(now))
-                    .flatten()
-            });
-            let (estimate, whole_run) = match estimate {
-                Some(estimate) => (estimate, whole_run),
+                },
+                // Recheck the same scope when settings changed during the call.
+                |prior| prior.asked.est_covers.is_some(),
+            );
+            let quote = quote_run.then(|| proposal.whole_run_estimate(now)).flatten();
+            let (estimate, whole_run) = match quote {
+                Some(estimate) => (estimate, true),
                 None => match self.step_estimate(&proposal, now) {
                     Ok(estimate) => (estimate, false),
                     Err(tier) => {
@@ -1178,23 +1161,7 @@ impl Budget {
                 };
                 (Some(allowed.endpoint), Some(VerdictReply::new(hold)))
             }
-            None => {
-                if request.hold_id.is_none()
-                    && endpoint.as_ref().is_ok_and(|owner| {
-                        request.est_covers.is_none() || owner.accepts_run_estimate()
-                    })
-                {
-                    let id = (original.0.clone(), request.request_id.clone());
-                    self.0.lock().unwrap().placements.remember(
-                        id,
-                        Reserve {
-                            priced: estimate.nanos.map(|_| estimate),
-                            whole_run: request.est_covers.is_some(),
-                        },
-                    );
-                }
-                self.1.verdict(endpoint, &request, &mut unpriced).await
-            }
+            None => self.1.verdict(endpoint, &request, &mut unpriced).await,
         };
         if estimate.nanos.is_none() && !unpriced {
             estimate = Estimate {
@@ -1207,13 +1174,6 @@ impl Budget {
         });
         if let (Some(endpoint), Some(verdict)) = (&endpoint, &verdict) {
             let mut state = self.0.lock().unwrap();
-            // Neither a refusal nor an allowance without a hold fixes a price.
-            // The next check may use a different key or fall in a peak period.
-            if request.hold_id.is_none()
-                && matches!(verdict, Verdict::Refuse { .. } | Verdict::Allow { hold_id: None, .. })
-            {
-                state.placements.forget(&(original.0.clone(), request.request_id.clone()));
-            }
             if matches!(verdict, Verdict::Allow { .. }) {
                 state.refused.remove(&original);
             }

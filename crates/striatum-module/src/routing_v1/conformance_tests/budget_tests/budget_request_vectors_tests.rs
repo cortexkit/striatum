@@ -947,7 +947,7 @@ async fn no_hold_renewal_prices_the_current_step_even_after_an_owner_upgrade() {
 }
 
 #[tokio::test]
-async fn timed_out_whole_run_ask_is_repeated_on_renewal() {
+async fn renewal_after_a_lost_whole_run_reply_sends_the_current_step_under_the_run_id() {
     let _guards = install_deterministic_clocks();
     let (subject, runner) = setup(true, true).await;
     let harness = subject.harness();
@@ -973,11 +973,15 @@ async fn timed_out_whole_run_ask_is_repeated_on_renewal() {
     assert_eq!(answer["result"]["budget_hold"]["hold_id"], HOLD);
     let calls = owner.calls.lock().unwrap();
     assert_eq!(calls.len(), 2, "{calls:?}");
+    // If the original question reached the tracker it returns that hold.
+    // Otherwise this is the first reservation, for the step now being sent.
+    assert_eq!(calls[0]["params"]["est_cost_nanos"], RUN_PRICE_NANOS);
+    assert_eq!(calls[0]["params"]["est_covers"], "run");
+    assert_eq!(calls[1]["params"]["est_cost_nanos"], STEP_PRICE_NANOS);
+    assert!(calls[1]["params"].get("est_covers").is_none());
     for call in &*calls {
         let ask = &call["params"];
         assert_eq!(ask["request_id"], id);
-        assert_eq!(ask["est_cost_nanos"], RUN_PRICE_NANOS);
-        assert_eq!(ask["est_covers"], "run");
         assert!(ask.get("hold_id").is_none(), "{ask}");
     }
 }
