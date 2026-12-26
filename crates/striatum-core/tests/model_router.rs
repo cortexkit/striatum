@@ -5109,6 +5109,8 @@ fn no_route_refusal_groups_fences_and_attributes_xai_wall() {
 
 #[path = "model_router/blocking_causes.rs"]
 mod blocking_causes;
+#[path = "model_router/candidate_scores.rs"]
+mod candidate_scores;
 
 /// A plan whose serving credential Fusiform publishes no rates for (`no_coverage`)
 /// has no price unless the operator configured a subscription multiplier for its
