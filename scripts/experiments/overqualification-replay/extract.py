@@ -263,7 +263,6 @@ def main():
         rec["eq"] = float(req.get("eq") or 0.0)
         if isinstance(explanation, list):
             rec["best_effort"] = any(isinstance(l, str) and l.startswith("best-effort") for l in explanation)
-            rec["break_glass"] = any(isinstance(l, str) and l.startswith("break-glass") for l in explanation)
             rec["basket"] = any(isinstance(l, str) and "basket pricing" in l for l in explanation)
             policy = [POLICY_RE.match(l) for l in explanation if isinstance(l, str)]
             policy = [m.group(1) for m in policy if m]
