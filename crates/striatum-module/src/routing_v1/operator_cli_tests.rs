@@ -246,7 +246,7 @@ async fn call(route: &Route, command: &Command) -> (FrameType, Vec<u8>) {
 }
 
 #[tokio::test]
-async fn fences_formats_real_lifted_and_empty_replies() {
+async fn fences_formats_real_cleared_and_empty_replies() {
     let (harness, _) = configured().await;
     let direct = operator(&harness).await;
     for provider in ["example-one", "example-two"] {
@@ -262,13 +262,30 @@ async fn fences_formats_real_lifted_and_empty_replies() {
         )
         .unwrap();
     }
+    let now = crate::now_ms() as i64;
+    harness
+        .store()
+        .record_transient_account_route_fence(&striatum_store::AccountRouteFence {
+            provider: "example-one".into(),
+            credential_id: "apikey:test".into(),
+            model: "model-a".into(),
+            until_ms: now + 60_000,
+            decision_id: String::new(),
+            recorded_at: now,
+        })
+        .unwrap();
     let clear = command(&["fences", "clear", "apikey:test"]);
     let (ty, lifted) = call(&direct, &clear).await;
     assert_eq!(ty, FrameType::Response);
     let output = clear.render_reply(&lifted).unwrap();
     assert_eq!(
         output,
-        "lifted: example-one apikey:test\nlifted: example-two apikey:test"
+        "The vault lists no login named apikey:test.\n\
+         These blocks on apikey:test were cleared:\n\
+         - example-one: The provider refused this login.\n\
+         - example-one/model-a: Requests for this model failed on this login, so it's paused for \
+         a while.\n\
+         - example-two: The provider refused this login."
     );
     println!("{output}");
 
@@ -277,9 +294,18 @@ async fn fences_formats_real_lifted_and_empty_replies() {
         serde_json::from_str::<Value>(&json_clear.render_reply(&lifted).unwrap()).unwrap(),
         json!({
             "credentialId": "apikey:test",
+            "listed": false,
             "lifted": [
                 {"providerId": "example-one", "code": "billing_exhausted"},
                 {"providerId": "example-two", "code": "billing_exhausted"},
+            ],
+            "cleared": [
+                {"providerId": "example-one", "model": null, "kind": "credential",
+                    "reason": "The provider refused this login."},
+                {"providerId": "example-one", "model": "model-a", "kind": "transient_route",
+                    "reason": "Requests for this model failed on this login, so it's paused for a while."},
+                {"providerId": "example-two", "model": null, "kind": "credential",
+                    "reason": "The provider refused this login."},
             ],
         })
     );
@@ -287,7 +313,10 @@ async fn fences_formats_real_lifted_and_empty_replies() {
     let (ty, empty) = call(&direct, &clear).await;
     assert_eq!(ty, FrameType::Response);
     let output = clear.render_reply(&empty).unwrap();
-    assert_eq!(output, "nothing to lift");
+    assert_eq!(
+        output,
+        "The vault lists no login named apikey:test.\nNothing was blocked on apikey:test."
+    );
     println!("{output}");
 }
 

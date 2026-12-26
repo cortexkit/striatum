@@ -13,7 +13,7 @@ use crate::{
 };
 
 const FENCES_USAGE: &str = "Usage: ck-striatum fences <command>\n\
-    \nCommands:\n  clear: lift the fences on a credential or a model.\n\
+    \nCommands:\n  clear: have routing use a blocked login or model again.\n\
     \nUse ck-striatum fences clear --help for options.\n";
 
 const CLEAR_USAGE: &str = "Usage: ck-striatum fences clear <credential-id> [options]\n\
@@ -312,7 +312,7 @@ impl Command {
             return serde_json::to_string(result).map_err(ModuleError::Json);
         }
         match &self.request {
-            Request::ClearFences(_) => render_lifted_fences(result),
+            Request::ClearFences(_) => render_cleared_login(result),
             Request::ClearModel(_) => render_cleared_model(result),
             Request::WhatIf(params) if params.contains_key("kind") => render_media(result),
             Request::WhatIf(_) => render_sweep(result),
@@ -334,30 +334,39 @@ pub(super) fn format_call_error(error: CallError) -> ModuleError {
     }
 }
 
-fn render_lifted_fences(result: &Value) -> Result<String, ModuleError> {
+fn render_cleared_login(result: &Value) -> Result<String, ModuleError> {
     #[derive(Deserialize)]
     #[serde(rename_all = "camelCase")]
-    struct Lifted {
+    struct Block {
         provider_id: String,
+        model: Option<String>,
+        reason: String,
     }
 
     #[derive(Deserialize)]
     #[serde(rename_all = "camelCase")]
-    struct FenceResult {
+    struct Login {
         credential_id: String,
-        lifted: Vec<Lifted>,
+        listed: Option<bool>,
+        cleared: Vec<Block>,
     }
 
-    let reply = FenceResult::deserialize(result).map_err(ModuleError::Json)?;
-    if reply.lifted.is_empty() {
-        return Ok("nothing to lift".into());
+    let login = Login::deserialize(result).map_err(ModuleError::Json)?;
+    let name = &login.credential_id;
+    let mut lines = Vec::new();
+    if login.listed == Some(false) {
+        lines.push(format!("The vault lists no login named {name}."));
     }
-    Ok(reply
-        .lifted
-        .iter()
-        .map(|fence| format!("lifted: {} {}", fence.provider_id, reply.credential_id))
-        .collect::<Vec<_>>()
-        .join("\n"))
+    lines.push(if login.cleared.is_empty() {
+        format!("Nothing was blocked on {name}.")
+    } else {
+        format!("These blocks on {name} were cleared:")
+    });
+    lines.extend(login.cleared.iter().map(|block| match &block.model {
+        Some(model) => format!("- {}/{model}: {}", block.provider_id, block.reason),
+        None => format!("- {}: {}", block.provider_id, block.reason),
+    }));
+    Ok(lines.join("\n"))
 }
 
 /// The reply doesn't say whether anything was blocked, only that nothing is

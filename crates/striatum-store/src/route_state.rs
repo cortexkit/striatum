@@ -5,11 +5,22 @@
 use super::*;
 use crate::block_storage::keyed_updates;
 use crate::catalog::row_to_fact;
+use striatum_core::blocks::Kind;
 
 pub struct ClearedRouteCooldowns {
     pub route_key: String,
     pub routes: Vec<(String, CooldownState)>,
     pub account_fences: Vec<AccountRouteFence>,
+}
+
+/// A block that a person's clear of a login ended.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ClearedBlock {
+    pub kind: Kind,
+    pub provider: String,
+    pub model: Option<String>,
+    /// The code of a refused login.
+    pub code: Option<String>,
 }
 
 pub(super) fn row_wall_class(
@@ -28,6 +39,9 @@ pub(super) fn row_wall_class(
         })
         .transpose()
 }
+
+/// The reason stored with a block that a person cleared.
+const OPERATOR_LIFT: &str = "operator_lift";
 
 #[derive(Default)]
 struct ExistingProviderState {
@@ -221,17 +235,17 @@ impl SqliteRouteStateStore {
         })
     }
 
-    /// End every fence naming `credential_id`, on every provider it is fenced
-    /// for, as an operator does right after topping the credential up; returns
-    /// the fences that were lifted, ordered by provider, so the reply can name
-    /// what the lift removed.
-    pub fn clear_credential_entitlement_fences_for_credential(
+    /// See [`crate::AccountTx::clear_blocks_for_login`].
+    pub fn clear_blocks_for_login(
         &self,
         credential_id: &str,
-    ) -> RouteStateResult<Vec<striatum_core::route_state_store::CredentialEntitlementFence>> {
+        accounts: &[(String, String)],
+        now_ms: i64,
+    ) -> RouteStateResult<Vec<ClearedBlock>> {
         let credential_id = credential_id.to_owned();
+        let accounts = accounts.to_vec();
         self.account_command(crate::AccountCommandKind::Maintenance, move |tx| {
-            tx.clear_credential_entitlement_fences_for_credential(&credential_id)
+            tx.clear_blocks_for_login(&credential_id, &accounts, now_ms)
         })
     }
 
@@ -743,8 +757,7 @@ impl crate::AccountTx<'_> {
             // billing wall, allowing an early retry as the operator requested.
             tx.execute("UPDATE block SET source_present=0,cleared_at=?2,cleared_by='removed',claim_owner=NULL
                 WHERE kind='pool_billing' AND is_origin=1 AND source_present=1 AND provider=?1",params![provider,at])?;
-            tx.execute("UPDATE block SET source_present=0,cleared_at=?2,cleared_by='removed',claim_owner=NULL
-                WHERE kind='credential' AND is_origin=1 AND source_present=1 AND provider=?1 AND code='credential_refused'",params![provider,at])?;
+            tx.execute(&keyed_updates::operator_refused_logins_sql(),params![provider,at])?;
 
             Ok(Some(ClearedRouteCooldowns {route_key, routes, account_fences}))
         }).map_err(err)
@@ -824,18 +837,91 @@ impl crate::AccountTx<'_> {
         .map_err(err)
     }
 
-    pub fn clear_credential_entitlement_fences_for_credential(
+    /// End every block of a login that a person may clear, on every provider:
+    /// those that name the login, and those of its `accounts`, each given as a
+    /// provider and the login's account there. A limit is written again by the
+    /// next refusal if it's real. Returns what ended, ordered by provider.
+    pub fn clear_blocks_for_login(
         &self,
         credential_id: &str,
-    ) -> RouteStateResult<Vec<striatum_core::route_state_store::CredentialEntitlementFence>> {
+        accounts: &[(String, String)],
+        now_ms: i64,
+    ) -> RouteStateResult<Vec<ClearedBlock>> {
         #[cfg(any(test, feature = "test-support"))]
-        let _writer_entry = crate::writer_entry_trace::enter(
-            "account_tx::route_state::clear_credential_entitlement_fences_for_credential",
-        );
-        self.command_sql(|c: &Connection| {
-            keyed_updates::clear_credential_for_id(self, c, credential_id)
-        })
-        .map_err(err)
+        let _writer_entry =
+            crate::writer_entry_trace::enter("account_tx::route_state::clear_blocks_for_login");
+        let mut standing: Vec<(Kind, block_storage::StoredBlock)> = self
+            .current_blocks()?
+            .block_rows()
+            .filter_map(|row| {
+                let kind = Kind::parse(&row.block.kind)
+                    .filter(|kind| kind.meaning().cleared_with_login)?;
+                let scope = &row.block.scope;
+                let named = match (&scope.credential_id, &scope.account_id) {
+                    (Some(credential), _) => credential == credential_id,
+                    (None, Some(account)) => {
+                        accounts
+                            .iter()
+                            .any(|(provider, id)| *provider == scope.provider && id == account)
+                            || row.holds_quota_of(credential_id)
+                    }
+                    (None, None) => false,
+                };
+                // A pause of an account outlives its report, until it's cleared.
+                let stands = row.source_present || row.cleared_at.is_none();
+                (named && stands).then(|| (kind, row.clone()))
+            })
+            .collect();
+        standing.sort_by(|(_, a), (_, b)| {
+            let key = |row: &block_storage::StoredBlock| {
+                (
+                    row.block.scope.provider.clone(),
+                    row.block.kind.clone(),
+                    row.block.origin_key.clone(),
+                )
+            };
+            key(a).cmp(&key(b))
+        });
+        for (kind, row) in &standing {
+            let block = &row.block;
+            let ended = match kind {
+                Kind::Observation => {
+                    self.retire_observation_origin(
+                        &fence_rechecks::FenceRecheck::from(block),
+                        now_ms,
+                    )?;
+                    1
+                }
+                Kind::Account => {
+                    let id = row.fence_id().unwrap_or_default();
+                    usize::from(self.clear_fence(&id, now_ms, OPERATOR_LIFT)?)
+                }
+                _ => block_storage::remove_source(
+                    self.conn,
+                    &block.kind,
+                    &block.origin_key,
+                    now_ms,
+                    OPERATOR_LIFT,
+                )
+                .map_err(err)?,
+            };
+            crate::block_state::expect_changes(
+                ended,
+                1,
+                format_args!("clear of {} {}", block.kind, block.origin_key),
+            )
+            .map_err(err)?;
+        }
+        Ok(standing
+            .into_iter()
+            .filter(|(_, row)| row.is_origin())
+            .map(|(kind, row)| ClearedBlock {
+                kind,
+                provider: row.block.scope.provider,
+                model: row.block.scope.model,
+                code: row.code,
+            })
+            .collect())
     }
 
     pub fn clear_credential_entitlement_fences(

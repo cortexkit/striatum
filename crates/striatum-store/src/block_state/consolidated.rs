@@ -1697,9 +1697,19 @@ impl StoredBlock {
         Some(row)
     }
 
-    fn fence_id(&self) -> Option<String> {
+    pub(crate) fn fence_id(&self) -> Option<String> {
         let key: Vec<String> = serde_json::from_str(&self.block.origin_key).ok()?;
         key.into_iter().next()
+    }
+
+    /// Whether this is an account's quota hold that a refusal of the login
+    /// wrote. It ends with that refusal, whatever account the login has now.
+    pub(crate) fn holds_quota_of(&self, credential_id: &str) -> bool {
+        let refused = serde_json::json!([self.block.scope.provider, credential_id]).to_string();
+        self.block.kind == "account"
+            && self
+                .fence_id()
+                .is_some_and(|id| quota_hold_credential_key(&id) == Some(refused.as_str()))
     }
 
     fn account_fence(&self) -> Option<crate::AccountFenceRow> {

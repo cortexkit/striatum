@@ -241,7 +241,7 @@ fn set_decision_outcome_waits_for_the_writer() {
 }
 
 #[test]
-fn clear_all_account_route_fences_waits_for_the_writer() {
+fn a_persons_clear_of_a_login_waits_for_the_writer() {
     let (scratch, store) = test_store("clear-account-fences-contention");
     store
         .record_account_route_fence(&AccountRouteFence {
@@ -255,7 +255,9 @@ fn clear_all_account_route_fences_waits_for_the_writer() {
         .unwrap();
     let store = assert_writer_waits(store, &scratch.path().join("store.db"), |store| {
         assert_eq!(
-            store.clear_all_account_route_fences_for_credential("credential")?,
+            store
+                .clear_blocks_for_login("credential", &[], now_ms())?
+                .len(),
             1
         );
         Ok(())

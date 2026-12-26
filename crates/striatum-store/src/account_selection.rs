@@ -1189,18 +1189,6 @@ impl SqliteRouteStateStore {
             tx.clear_account_route_fences_before(&provider, &credential, reading_at)
         })
     }
-
-    /// An explicit operator clear lifts quota, billing and transient route
-    /// evidence. Quota-reading reconciliation must remain quota-only.
-    pub fn clear_all_account_route_fences_for_credential(
-        &self,
-        credential_id: &str,
-    ) -> RouteStateResult<usize> {
-        let credential_id = credential_id.to_owned();
-        self.account_command(crate::AccountCommandKind::Maintenance, move |tx| {
-            tx.clear_all_account_route_fences_for_credential(&credential_id)
-        })
-    }
 }
 
 // Upgrade fixtures issue admissions on the old schema before reopening it with
@@ -3252,30 +3240,6 @@ impl crate::AccountTx<'_> {
         crate::block_storage::write_source(self.conn, &row)
             .map(|_| ())
             .map_err(err)
-    }
-
-    pub fn clear_all_account_route_fences_for_credential(
-        &self,
-        credential_id: &str,
-    ) -> RouteStateResult<usize> {
-        #[cfg(any(test, feature = "test-support"))]
-        let _writer_entry = crate::writer_entry_trace::enter(
-            "account_tx::account_selection::clear_all_account_route_fences_for_credential",
-        );
-        let cleared = self
-            .conn
-            .execute(
-                &crate::block_storage::keyed_updates::clear_credential_routes_sql(),
-                params![credential_id, crate::now_ms()],
-            )
-            .map_err(err)?;
-        self.conn
-            .execute(
-                &crate::block_storage::keyed_updates::drop_credential_route_clocks_sql(),
-                [credential_id],
-            )
-            .map_err(err)?;
-        Ok(cleared)
     }
 }
 

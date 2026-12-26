@@ -529,7 +529,11 @@ impl AccountTx<'_> {
         self.clear_held_clock(origin, now)
     }
 
-    fn retire_observation_origin(&self, origin: &FenceRecheck, now: i64) -> RouteStateResult<()> {
+    pub(crate) fn retire_observation_origin(
+        &self,
+        origin: &FenceRecheck,
+        now: i64,
+    ) -> RouteStateResult<()> {
         // Retain the receipt time so replayed effects cannot restore this
         // backoff or an older one. The database trigger on tombstone insertion
         // clears the block, while observations and the frozen audit copy remain.

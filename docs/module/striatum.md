@@ -927,7 +927,7 @@ If a computer sets any part of one of these settings locally, its own value wins
 
 Two commands work on the running module. Both are for you alone, so run them from your own shell:
 
-- `ck striatum fences clear <credential-id>` lifts routing's blocks on one login at once, for example right after you topped up its balance. `ck striatum fences clear --model <provider/model>` does the same for one model: it also undoes a report that the model is retired, which otherwise has no time limit.
+- `ck striatum fences clear <credential-id>` clears routing's blocks on one login at once, for example right after you topped up its balance: refusals of the login or API key, limits of its account, and models or request sizes that are blocked on it. It names each block and its reason, and says when the vault lists no such login. If a limit is still real, the provider's next refusal blocks the login again. `ck striatum fences clear --model <provider/model>` does the same for one model: it also undoes a report that the model is retired, which otherwise has no time limit.
 - `ck striatum what-if <consumer>` shows which models routing would choose, without starting anything.
 
 Routing's program, `ck-striatum`, is in CortexKit's program folder rather than on your `PATH`, and has these one-off modes for checking it by hand:

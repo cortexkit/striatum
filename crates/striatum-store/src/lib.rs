@@ -187,7 +187,7 @@ pub use decision_ledger::{
 };
 #[cfg(any(test, feature = "test-support"))]
 pub use decision_ledger::{DecisionListFilter, DecisionListRow};
-pub use route_state::ClearedRouteCooldowns;
+pub use route_state::{ClearedBlock, ClearedRouteCooldowns};
 pub use routing_checkpoints::{
     PersistedAccountReading, PersistedProviderCompleteness, PersistedQuotaSnapshot,
     PersistedVaultRoster,

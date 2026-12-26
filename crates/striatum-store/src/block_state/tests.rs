@@ -3017,10 +3017,8 @@ fn every_production_block_writer_writes_inside_an_account_command() {
     rig.store
         .record_credential_entitlement_fence(&refusal, None, now)
         .unwrap();
-    rig.store
-        .clear_credential_entitlement_fences_for_credential("c0")
-        .unwrap();
-    step("clear_credential_entitlement_fences_for_credential", &rig);
+    rig.store.clear_blocks_for_login("c0", &[], now).unwrap();
+    step("clear_blocks_for_login", &rig);
     // Source removal now drops the credential clock in the same write, so it
     // leaves no orphan for Tick. Real route/provider writers instead leave a
     // route clock whose identical provider wall hides its origin from sync's

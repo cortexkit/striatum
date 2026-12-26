@@ -220,12 +220,14 @@ struct ClearCredentialFencesParams {
     pub(super) credential_id: String,
 }
 
-/// Lift every credential entitlement fence on one named vault credential at
-/// once, for use right after topping it up; the reply names what was lifted.
+/// End every block on one named login at once, for use right after topping it
+/// up; the reply names what ended. `lifted` has only the refused logins, and
+/// `cleared` has every block.
 pub(super) async fn handle_clear_credential_fences(
     frame: Frame,
     writer: &mpsc::Sender<Frame>,
     store: &SharedStore,
+    credentials: &SharedBrocaCredentials,
 ) -> Result<(), ModuleError> {
     let (ver, channel, epoch, corr) = (
         frame.header.ver,
@@ -261,8 +263,17 @@ pub(super) async fn handle_clear_credential_fences(
         )
         .await;
     }
-    let lifted = match credential_fences::lift_for_operator(store, &params.credential_id) {
-        Ok(lifted) => lifted,
+    let quota = ACCOUNT_QUOTA
+        .get()
+        .and_then(|quota| quota.lock().ok().map(|quota| quota.clone()))
+        .unwrap_or_default();
+    let cleared = match credential_fences::lift_for_operator(
+        store,
+        credentials,
+        &quota,
+        &params.credential_id,
+    ) {
+        Ok(cleared) => cleared,
         Err(error) => {
             return send_route_error_body(
                 writer,
@@ -279,9 +290,16 @@ pub(super) async fn handle_clear_credential_fences(
     };
     let body = serde_json::to_vec(&json!({ "result": {
         "credentialId": params.credential_id,
-        "lifted": lifted.iter().map(|fence| json!({
-            "providerId": fence.provider_id,
-            "code": fence.code,
+        "listed": cleared.listed,
+        "lifted": cleared.blocks.iter()
+            .filter(|block| block.kind == striatum_core::blocks::Kind::Credential)
+            .map(|block| json!({"providerId": block.provider, "code": block.code}))
+            .collect::<Vec<_>>(),
+        "cleared": cleared.blocks.iter().map(|block| json!({
+            "providerId": block.provider,
+            "model": block.model,
+            "kind": block.kind.name(),
+            "reason": block.kind.meaning().reason,
         })).collect::<Vec<_>>(),
     } }))
     .map_err(ModuleError::Json)?;

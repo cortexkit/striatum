@@ -595,7 +595,9 @@ async fn legacy_credit_window_is_decoder_only_and_success_or_operator_clear_heal
             .all(|clock| !clock.quota));
 
         if member == "limit_window" {
-            credential_fences::lift_for_operator(&store, "oauth:xai").unwrap();
+            let quota = quota.lock().unwrap().clone();
+            credential_fences::lift_for_operator(&store, &credentials, &quota, "oauth:xai")
+                .unwrap();
             assert!(store
                 .non_quota_account_route_fences(receipt)
                 .unwrap()

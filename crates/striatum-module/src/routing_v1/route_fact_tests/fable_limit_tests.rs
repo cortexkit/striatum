@@ -499,3 +499,39 @@ async fn a_spent_fable_week_doesnt_keep_a_size_of_opus_blocked() {
     assert_eq!(standing.len(), 1);
     assert_eq!(standing[0].model, FABLE);
 }
+
+/// A person who asks for a new try means the whole login. If a limit is real,
+/// the next refusal writes its block again.
+#[tokio::test]
+async fn a_persons_clear_of_a_login_ends_the_limits_of_its_account() {
+    let _clock = crate::InjectedClock::set(AT as u64);
+    let (harness, runner) = opus_blocked_beside_spent_fable("clear-login", true).await;
+    assert!(!header_fences(&harness).is_empty());
+    let person = harness.bind(json!({"kind":"direct"}), None).await;
+    let cleared = result(
+        person
+            .call(
+                "route.clear_credential_fences",
+                &json!({"credentialId":A_CREDENTIAL}),
+            )
+            .await,
+    );
+    assert_eq!(cleared["listed"], true, "{cleared}");
+    assert_eq!(cleared["lifted"], json!([]), "{cleared}");
+    let blocks = cleared["cleared"].as_array().unwrap();
+    assert!(
+        blocks.iter().any(|block| block["kind"] == "account"
+            && block["model"].is_null()
+            && block["reason"] == "The account's usage limit was reached."),
+        "{cleared}"
+    );
+    assert!(
+        blocks
+            .iter()
+            .any(|block| block["kind"] == "account_route" && block["model"] == OPUS),
+        "{cleared}"
+    );
+    assert!(header_fences(&harness).is_empty());
+    let _soon = crate::InjectedClock::set((AT + 1_000) as u64);
+    assert!(admitted_on_a(&runner, "new-try", OPUS).await);
+}

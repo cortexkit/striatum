@@ -1299,6 +1299,27 @@ impl CredentialData {
             .collect()
     }
 
+    /// The providers that a listed login serves, each with the login's account
+    /// there.
+    pub(crate) fn login_accounts(
+        &self,
+        credential_id: &str,
+        quota: &crate::account_quota::AccountQuotaState,
+    ) -> Vec<(String, String)> {
+        let Some(row) = self.listed.iter().find(|row| row.id == credential_id) else {
+            return Vec::new();
+        };
+        let account = crate::credential_fences::credential_account_id(
+            &self.quota_account_ids(quota),
+            credential_id,
+        )
+        .unwrap_or_else(|| credential_id.to_owned());
+        credential_providers(row, &self.catalog_providers)
+            .into_iter()
+            .map(|provider| (provider, account.clone()))
+            .collect()
+    }
+
     pub(crate) fn credential_keyed_api_key_providers(
         &self,
     ) -> impl Iterator<Item = (&str, Vec<String>)> {

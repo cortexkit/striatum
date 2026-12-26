@@ -202,15 +202,16 @@ pub(crate) fn record_credential_entitlement_fence(
     store.record_credential_entitlement_fence(refusal, listing_fingerprint, observed_at_ms)
 }
 
-pub(crate) fn clear_credential_entitlement_fences_for_credential(
+pub(crate) fn clear_blocks_for_login(
     store: &SqliteRouteStateStore,
     credential_id: &str,
-) -> RouteStateResult<Vec<striatum_core::route_state_store::CredentialEntitlementFence>> {
+    accounts: &[(String, String)],
+    now_ms: i64,
+) -> RouteStateResult<Vec<ClearedBlock>> {
     #[cfg(test)]
-    let _writer_entry = striatum_store::writer_entry_trace::enter(
-        "module_adapter::clear_credential_entitlement_fences_for_credential",
-    );
-    store.clear_credential_entitlement_fences_for_credential(credential_id)
+    let _writer_entry =
+        striatum_store::writer_entry_trace::enter("module_adapter::clear_blocks_for_login");
+    store.clear_blocks_for_login(credential_id, accounts, now_ms)
 }
 
 pub(crate) fn record_provider_cooldown(
@@ -294,17 +295,6 @@ pub(crate) fn reconcile_account_route_fence(
     let _writer_entry =
         striatum_store::writer_entry_trace::enter("module_adapter::reconcile_account_route_fence");
     store.reconcile_account_route_fence(fence, until_ms, last_reported_at)
-}
-
-pub(crate) fn clear_all_account_route_fences_for_credential(
-    store: &SqliteRouteStateStore,
-    credential_id: &str,
-) -> RouteStateResult<usize> {
-    #[cfg(test)]
-    let _writer_entry = striatum_store::writer_entry_trace::enter(
-        "module_adapter::clear_all_account_route_fences_for_credential",
-    );
-    store.clear_all_account_route_fences_for_credential(credential_id)
 }
 
 pub(crate) fn pool_acquire_for_route(
