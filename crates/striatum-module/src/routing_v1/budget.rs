@@ -274,6 +274,15 @@ impl Allowed {
 const CODE: &str = "spend_limit_reached";
 const MESSAGE: &str = "The configured spending limit was reached.";
 
+/// Whether work on a login of this kind can cost money for each use. The kind is
+/// `unknown` for a login that has just left the vault's list, and that can have
+/// been a key, so the spending limit is asked about it as well.
+fn may_pay_by_use(method: Option<&str>) -> bool {
+    method.is_none_or(|method| {
+        method == "unknown" || striatum_core::billing::is_api_metered_auth_method(method)
+    })
+}
+
 fn refusal(detail: &SpendLimitReached) -> Refusal {
     Refusal::with(RefusalCode::parse(CODE), MESSAGE, detail)
 }
@@ -544,8 +553,7 @@ impl Pass {
                 ..
             } => {
                 let method = account["method"].as_str();
-                let metered =
-                    method.is_some_and(striatum_core::billing::is_api_metered_auth_method);
+                let metered = may_pay_by_use(method);
                 // An API key can draw included quota instead of paying per token.
                 // Once the allocator draws paid credits, the sign-in is no exemption.
                 if !paid_credits.load(Ordering::Relaxed)

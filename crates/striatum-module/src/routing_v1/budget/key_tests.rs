@@ -123,3 +123,18 @@ fn a_changed_chosen_tier_cannot_commit_the_original_verdict() {
     assert!(matches!(check(&result), Err(AdmissionError::Budget)));
     assert!(commit.rolled_back());
 }
+
+#[test]
+fn a_login_of_unknown_kind_counts_as_a_key_that_is_paid_by_use() {
+    for (method, paid) in [
+        (Some("apikey"), true),
+        (Some("gateway"), true),
+        (Some("unknown"), true),
+        (None, true),
+        (Some("oauth"), false),
+        (Some("chatgpt"), false),
+        (Some("antigravity"), false),
+    ] {
+        assert_eq!(super::may_pay_by_use(method), paid, "{method:?}");
+    }
+}
