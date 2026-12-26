@@ -672,6 +672,139 @@ async fn harness_choices_keep_routes_only_if_a_serving_harness_allows_them() {
     );
 }
 
+fn program_picker_fixture() -> Arc<Harness> {
+    let (harness, mut credentials) = fixture();
+    credentials.runner_declarations.insert(
+        RUNNER.into(),
+        super::runners::parse_declaration(&json!({"runner": {
+            "follows_account_choice":true,
+            "harnesses":["alpha","beta","attach"],
+            "harness_limits":{"attach":{"starts_sessions":false}}
+        }}))
+        .unwrap()
+        .unwrap(),
+    );
+    harness.set_credentials(credentials);
+    harness
+}
+
+#[tokio::test]
+async fn program_absence_takes_precedence_and_collapses_only_when_all_starters_are_absent() {
+    let harness = program_picker_fixture();
+    assert!(harness.credentials().lock().unwrap().apply_listing(
+        &ScopedCredentialListing {
+            view: "program-picker-no-logins".into(),
+            grant_tuples: crate::broca_credentials::every_permission(),
+            ..Default::default()
+        },
+        crate::now_ms(),
+    ));
+
+    let missing = Some("program_not_installed");
+    let off = Some("program_switched_off");
+    let no_login = Some("no_login_fits");
+    for (generation, (absent, expected)) in [
+        (
+            json!({"alpha":"not_installed","beta":"switched_off"}),
+            [missing, missing, off],
+        ),
+        (
+            json!({"alpha":"switched_off","beta":"not_installed"}),
+            [missing, off, missing],
+        ),
+        (
+            json!({"alpha":"switched_off","beta":"switched_off"}),
+            [off, off, off],
+        ),
+        (
+            json!({"alpha":"not_installed"}),
+            [no_login, missing, no_login],
+        ),
+        (
+            json!({"alpha":"broken","beta":"switched_off"}),
+            [None, None, off],
+        ),
+        (Value::Null, [no_login, no_login, no_login]),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut snapshot = json!({
+            "generation": generation.to_string(),
+            "harnesses": {"alpha":[],"beta":[],"attach":[]}
+        });
+        if !absent.is_null() {
+            snapshot["absent"] = absent;
+        }
+        harness.publish_runner_serves(RUNNER, &snapshot);
+        for (selected, reason) in [None, Some("alpha"), Some("beta")]
+            .into_iter()
+            .zip(expected)
+        {
+            let reply = query_harness(&harness, RUNNER, selected).await;
+            assert_eq!(reply["models"], json!([]), "{selected:?}: {reply}");
+            assert_eq!(
+                reply.get("empty").cloned(),
+                reason.map(|reason| json!({"reason":reason})),
+                "{snapshot}, {selected:?}: {reply}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn program_absence_does_not_hide_a_working_sibling_or_a_recovered_program() {
+    let harness = program_picker_fixture();
+    let wake = harness
+        .credentials()
+        .lock()
+        .unwrap()
+        .runner_logins_wake
+        .clone();
+    let woken = || async {
+        tokio::time::timeout(std::time::Duration::ZERO, wake.notified())
+            .await
+            .is_ok()
+    };
+    harness.publish_runner_serves(
+        RUNNER,
+        &json!({
+            "generation":"missing",
+            "harnesses":{"alpha":[],"beta":[{"provider":"openai","models":["pinned"]}]},
+            "absent":{"alpha":"not_installed"}
+        }),
+    );
+    let _ = woken().await;
+
+    let alpha = query_harness(&harness, RUNNER, Some("alpha")).await;
+    assert_eq!(alpha["models"], json!([]));
+    assert_eq!(alpha["empty"], json!({"reason":"program_not_installed"}));
+    assert!(woken().await, "an absent program may have come back");
+    for selected in [None, Some("beta")] {
+        let reply = query_harness(&harness, RUNNER, selected).await;
+        assert_eq!(ids(&reply), ["openai/pinned"], "{reply}");
+        assert!(reply.get("empty").is_none(), "{reply}");
+    }
+
+    harness.publish_runner_serves(
+        RUNNER,
+        &json!({
+            "generation":"installed",
+            "harnesses":{
+                "alpha":[{"provider":"openai","models":["a-head"]}],
+                "beta":[{"provider":"openai","models":["pinned"]}]
+            },
+            "absent":{}
+        }),
+    );
+    let alpha = query_harness(&harness, RUNNER, Some("alpha")).await;
+    assert_eq!(ids(&alpha), ["openai/a-head"], "{alpha}");
+    assert!(alpha.get("empty").is_none(), "{alpha}");
+    let union = query(&harness, RUNNER).await;
+    assert_eq!(ids(&union), ["openai/a-head", "openai/pinned"], "{union}");
+    assert!(union.get("empty").is_none(), "{union}");
+}
+
 #[tokio::test]
 async fn harness_choices_use_only_the_requested_harness_list() {
     let (harness, mut credentials) = fixture();
