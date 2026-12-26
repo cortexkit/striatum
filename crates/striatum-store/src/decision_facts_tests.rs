@@ -184,7 +184,8 @@ fn a_selection_leaves_all_of_its_rows_or_none() {
         .store
         .with_writer_for_test(|conn| {
             conn.query_row(
-                "SELECT model_chosen_by, service_tier_chosen, service_tier_accounts_json
+                "SELECT json_extract(requirements_json,'$.model_chosen_by'),
+                        service_tier_chosen, service_tier_accounts_json
                  FROM model_route_decisions",
                 [],
                 |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
@@ -311,32 +312,23 @@ fn migration_113_keeps_older_bindings_and_can_be_taken_back() {
         })
         .unwrap();
     drop(store);
-    for ((table, old), added) in tables
-        .iter()
-        .zip(&old_columns)
-        .zip(["facts_json", "model_chosen_by"])
-    {
-        let mut expected = old.clone();
-        expected.push(added.into());
-        assert_eq!(columns(table), expected);
-    }
+    // The ledger gets no column of its own. One behind the compressed scoring
+    // detail would make every read of it walk through that detail.
+    let [mut bindings, ledger] = old_columns.clone();
+    bindings.push("facts_json".into());
+    assert_eq!(tables.map(columns), [bindings, ledger]);
 
-    // The way back: take the two columns and the migration's record away, and
-    // the version before opens the store with every binding in it.
+    // The way back: take the column and the records of this migration and of
+    // every later one away, and the version before opens the store with every
+    // binding in it. The later ones only add or drop indexes.
     let raw = rusqlite::Connection::open(scratch.path().join("store.db")).unwrap();
-    raw.execute_batch(
-        "ALTER TABLE routing_v1_decision DROP COLUMN facts_json;
-         ALTER TABLE model_route_decisions DROP COLUMN model_chosen_by;",
+    raw.execute_batch("ALTER TABLE routing_v1_decision DROP COLUMN facts_json")
+        .unwrap();
+    raw.execute(
+        "DELETE FROM cortexkit_schema_version WHERE namespace = ?1 AND version > 112",
+        [crate::ROUTE_STATE_NAMESPACE],
     )
     .unwrap();
-    assert_eq!(
-        raw.execute(
-            "DELETE FROM cortexkit_schema_version WHERE namespace = ?1 AND version = 113",
-            [crate::ROUTE_STATE_NAMESPACE],
-        )
-        .unwrap(),
-        1
-    );
     drop(raw);
     assert_eq!(tables.map(columns), old_columns);
     let back = SqliteRouteStateStore::open_with_migrations(&descriptor, &before).unwrap();

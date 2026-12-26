@@ -322,7 +322,7 @@ impl SqliteRouteStateStore {
     }
 
     /// Make a decision look as an older version left it: no facts beside the
-    /// binding and no mark in the ledger, which keeps its other columns.
+    /// binding and no mark in the ledger row, which is kept otherwise.
     pub fn forget_decision_facts_for_test(&self, decision_id: &str) -> RouteStateResult<()> {
         self.store
             .with_conn(|c: &Connection| {
@@ -331,7 +331,8 @@ impl SqliteRouteStateStore {
                     [decision_id],
                 )?;
                 c.execute(
-                    "UPDATE model_route_decisions SET model_chosen_by=NULL WHERE id=?1",
+                    "UPDATE model_route_decisions SET requirements_json=
+                       json_remove(requirements_json,'$.model_chosen_by') WHERE id=?1",
                     [decision_id],
                 )
                 .map(|_| ())

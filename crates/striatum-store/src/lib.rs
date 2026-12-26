@@ -182,7 +182,8 @@ use connection_store::{err, now_ms};
 #[cfg(test)]
 use decision_ledger::short_id;
 pub use decision_ledger::{
-    new_decision_id, DecisionExplainRow, ParentFailedDecision, RECENT_PARENT_FAILURES_SQL,
+    new_decision_id, DecisionExplainRow, ParentFailedDecision, MODEL_CHOSEN_BY,
+    RECENT_PARENT_FAILURES_SQL,
 };
 #[cfg(any(test, feature = "test-support"))]
 pub use decision_ledger::{DecisionListFilter, DecisionListRow};

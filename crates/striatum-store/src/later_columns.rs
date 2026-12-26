@@ -17,7 +17,7 @@ struct Column {
     kind: &'static str,
 }
 
-const COLUMNS: [Column; 6] = [
+const COLUMNS: [Column; 5] = [
     Column {
         added_by: 109,
         table: "model_facts",
@@ -46,12 +46,6 @@ const COLUMNS: [Column; 6] = [
         added_by: 113,
         table: "routing_v1_decision",
         name: "facts_json",
-        kind: "TEXT",
-    },
-    Column {
-        added_by: 113,
-        table: "model_route_decisions",
-        name: "model_chosen_by",
         kind: "TEXT",
     },
 ];

@@ -277,7 +277,7 @@ impl SqliteRouteStateStore {
                     "WITH windowed AS (
                          SELECT id, created_at, consumer, target_agent, selected_route_key,
                                 selected_provider_id, selected_model_id, requirements_json,
-                                score_json, explanation_json, rejected_json, model_chosen_by
+                                score_json, explanation_json, rejected_json
                          FROM model_route_decisions
                          WHERE created_at >= ?1 AND created_at <= ?2
                            AND decision_kind = 'single'
@@ -297,10 +297,13 @@ impl SqliteRouteStateStore {
                             -- already chose) narrows the candidates on purpose.
                             -- Older rows say so only in their explanation.
                             CASE WHEN selected_route_key IS NULL THEN 0
-                                 WHEN model_chosen_by IS NOT NULL THEN model_chosen_by <> 'routing'
-                                 WHEN explanation_json LIKE '%model pinned by head%'
-                                      OR explanation_json LIKE '%admission-only pin:%'
-                                 THEN 1 ELSE 0 END,
+                                 ELSE COALESCE(
+                                     CASE WHEN json_valid(requirements_json)
+                                          THEN json_extract(requirements_json, '$.model_chosen_by')
+                                               <> 'routing' END,
+                                     explanation_json LIKE '%model pinned by head%'
+                                          OR explanation_json LIKE '%admission-only pin:%',
+                                     0) END,
                             CASE WHEN selected_route_key IS NULL THEN COALESCE(
                                 (SELECT json_extract(rejection.value, '$.reason') AS reason
                                  FROM json_each(CASE WHEN json_valid(rejected_json)

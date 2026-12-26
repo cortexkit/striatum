@@ -156,6 +156,12 @@ pub(super) async fn handle_route_explain(
     let provider_identity = store
         .decision_provider_identity(&decision.id)
         .map_err(|error| ModuleError::Message(error.to_string()))?;
+    let mut requirements = recorded_json(&decision.requirements_json);
+    if let Some(members) = requirements.as_object_mut() {
+        // Recorded for routing's own counts. The explanation already tells a
+        // caller when somebody named the model.
+        members.remove(striatum_store::MODEL_CHOSEN_BY);
+    }
     let result = json!({
         "decisionID": decision.id,
         "providerIdentity": provider_identity,
@@ -170,7 +176,7 @@ pub(super) async fn handle_route_explain(
             "workload": decision.selected_workload,
         },
         "why": {
-            "requirements": recorded_json(&decision.requirements_json),
+            "requirements": requirements,
             "allowed_providers": recorded_optional_json(decision.allowed_providers_json.as_deref()),
             "score": recorded_json(&decision.score_json),
             "explanation": recorded_optional_json(decision.explanation_json.as_deref()),

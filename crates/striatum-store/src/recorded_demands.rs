@@ -21,8 +21,8 @@ const DAY_MS: i64 = 24 * 60 * 60 * 1_000;
 pub const RECORDED_DEMAND_DAYS: u32 = 14;
 
 /// The first line of the explanation a selection records when the request or
-/// the settings named its model. Rows from before the ledger kept
-/// `model_chosen_by` have no other mark of a named model.
+/// the settings named its model. Rows from before [`crate::MODEL_CHOSEN_BY`] have
+/// no other mark of a named model.
 pub const NAMED_MODEL_EXPLANATION: &str = "model pinned by head: ";
 
 /// Requests of one task for one difficulty, rounded to whole numbers.
@@ -77,11 +77,13 @@ macro_rules! demand_rows {
             " FROM model_route_decisions ",
             $source,
             " AND decision_kind = 'single' AND previous_decision_id IS NULL \
-             AND CASE WHEN model_chosen_by IS NOT NULL THEN model_chosen_by = 'routing' \
-                      WHEN explanation_json IS NULL OR NOT json_valid(explanation_json) THEN 1 \
+             AND COALESCE( \
+                 CASE WHEN json_valid(requirements_json) \
+                      THEN json_extract(requirements_json, '$.model_chosen_by') = 'routing' END, \
+                 CASE WHEN explanation_json IS NULL OR NOT json_valid(explanation_json) THEN 1 \
                       WHEN json_type(explanation_json) = 'array' \
                       THEN instr(COALESCE(json_extract(explanation_json, '$[0]'), ''), ?3) != 1 \
-                      ELSE json_type(explanation_json, '$.refusal') IS NULL END"
+                      ELSE json_type(explanation_json, '$.refusal') IS NULL END)"
         )
     };
 }
