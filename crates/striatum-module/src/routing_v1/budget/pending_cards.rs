@@ -1,0 +1,106 @@
+use std::collections::{BTreeSet, HashMap, HashSet};
+
+use super::Key;
+
+#[derive(Debug)]
+pub(super) struct PendingCard {
+    pub(super) card_id: String,
+    pub(super) owner: String,
+    pub(super) hold_id: Option<String>,
+    /// The run that a renewal or reassignment asked for. The card has no use
+    /// once that run ends, even if its own admission is never released.
+    pub(super) run: Option<Key>,
+    pub(super) expires_at_ms: Option<u64>,
+}
+
+#[derive(Debug, Default)]
+pub(super) struct PendingCards {
+    by_admission: HashMap<Key, HashMap<String, PendingCard>>,
+    by_deadline: BTreeSet<(u64, Key, String)>,
+    by_run: HashMap<Key, HashSet<(Key, String)>>,
+}
+
+impl PendingCards {
+    pub(super) fn deadline(&self, admission: &Key, request: &str, card_id: &str) -> Option<u64> {
+        let prior = self.by_admission.get(admission)?.get(request)?;
+        (prior.card_id == card_id)
+            .then_some(prior.expires_at_ms)
+            .flatten()
+    }
+
+    pub(super) fn insert(&mut self, admission: Key, request: String, card: PendingCard) {
+        self.remove(&admission, &request);
+        if let Some(deadline) = card.expires_at_ms {
+            self.by_deadline
+                .insert((deadline, admission.clone(), request.clone()));
+        }
+        if let Some(run) = &card.run {
+            self.by_run
+                .entry(run.clone())
+                .or_default()
+                .insert((admission.clone(), request.clone()));
+        }
+        self.by_admission
+            .entry(admission)
+            .or_default()
+            .insert(request, card);
+    }
+
+    pub(super) fn remove(&mut self, admission: &Key, request: &str) {
+        let Some(cards) = self.by_admission.get_mut(admission) else {
+            return;
+        };
+        let removed = cards.remove_entry(request);
+        if cards.is_empty() {
+            self.by_admission.remove(admission);
+        }
+        if let Some((request, card)) = removed {
+            self.unindex(admission, &request, &card);
+        }
+    }
+
+    pub(super) fn take(&mut self, admission: &Key) -> HashMap<String, PendingCard> {
+        let cards = self.by_admission.remove(admission).unwrap_or_default();
+        for (request, card) in &cards {
+            self.unindex(admission, request, card);
+        }
+        cards
+    }
+
+    fn unindex(&mut self, admission: &Key, request: &str, card: &PendingCard) {
+        if let Some(deadline) = card.expires_at_ms {
+            self.by_deadline
+                .remove(&(deadline, admission.clone(), request.to_owned()));
+        }
+        if let Some(run) = &card.run {
+            if let Some(cards) = self.by_run.get_mut(run) {
+                cards.remove(&(admission.clone(), request.to_owned()));
+                if cards.is_empty() {
+                    self.by_run.remove(run);
+                }
+            }
+        }
+    }
+
+    pub(super) fn admissions_asking_for(&self, run: &Key) -> HashSet<Key> {
+        self.by_run
+            .get(run)
+            .into_iter()
+            .flatten()
+            .map(|(admission, _)| admission.clone())
+            .collect()
+    }
+
+    /// Expiry ends the usefulness of a withdrawal, not the owner's authority
+    /// to answer a repeat. The original question and last limit live separately.
+    pub(super) fn forget_expired(&mut self, now: u64) {
+        while let Some((_, admission, request)) = self
+            .by_deadline
+            .first()
+            .filter(|(at, ..)| *at <= now)
+            .cloned()
+        {
+            self.remove(&admission, &request);
+        }
+    }
+}

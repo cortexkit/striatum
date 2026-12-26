@@ -3,8 +3,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use cortexkit_role_budget::{
-    decode_verdict_reply, decode_withdraw_reply, ReleaseRequest, ReplyDecodeError,
-    UnpricedVerdictRequest, Verdict, VerdictRequest, WithdrawReply, WithdrawRequest,
+    decode_verdict_reply_with_approval, decode_withdraw_reply, ReleaseRequest, ReplyDecodeError,
+    UnpricedVerdictRequest, Verdict, VerdictReply, VerdictRequest, WithdrawReply, WithdrawRequest,
     BUDGET_RUN_ESTIMATE_CAPABILITY, BUDGET_UNPRICED_CAPABILITY, BUDGET_UNPRICED_EXTEND_CAPABILITY,
     CONTRACT, MALFORMED,
 };
@@ -156,7 +156,7 @@ impl Endpoint {
         &self,
         request: &VerdictRequest,
         unpriced: &mut bool,
-    ) -> Result<Verdict, Cow<'static, str>> {
+    ) -> Result<VerdictReply, Cow<'static, str>> {
         if request.est_covers.is_some() && !self.accepts_run_estimate() {
             return Err("owner_cannot_read_run_estimate".into());
         }
@@ -173,7 +173,7 @@ impl Endpoint {
         answer.map_err(|refused| refused.reason)
     }
 
-    async fn ask(&self, request: &VerdictRequest, unpriced: bool) -> Result<Verdict, Refused> {
+    async fn ask(&self, request: &VerdictRequest, unpriced: bool) -> Result<VerdictReply, Refused> {
         let reply = if unpriced {
             self.call("budget.verdict", without_estimate(request), DEADLINE)
                 .await
@@ -184,7 +184,7 @@ impl Endpoint {
             CallError::Module(body) => Refused::by_owner(body.code, body.detail.as_ref()),
             error => Refused::new(call_failure_reason(&error)),
         })?;
-        decode_verdict_reply(&reply).map_err(|error| match error {
+        decode_verdict_reply_with_approval(&reply).map_err(|error| match error {
             ReplyDecodeError::Refused { code, detail, .. } => {
                 Refused::by_owner(code, detail.as_ref())
             }
@@ -310,7 +310,7 @@ impl Transport {
         endpoint: Result<Endpoint, &'static str>,
         request: &VerdictRequest,
         unpriced: &mut bool,
-    ) -> (Option<Endpoint>, Option<Verdict>) {
+    ) -> (Option<Endpoint>, Option<VerdictReply>) {
         // Use the same catalog entry that chose the estimate. A replacement
         // can declare different capabilities even under the same module id.
         let answered = match &endpoint {
@@ -324,8 +324,16 @@ impl Transport {
         };
         // A media approval reply is unexpected for a model request; track Ask only to close its card.
         let (answered, unexpected_card) = match answered {
-            Ok(ask @ Verdict::Ask { .. }) => (Err("unreadable_answer".into()), Some(ask)),
-            Ok(Verdict::Declined { .. }) => (Err("unreadable_answer".into()), None),
+            Ok(
+                ask @ VerdictReply {
+                    verdict: Verdict::Ask { .. },
+                    ..
+                },
+            ) => (Err("unreadable_answer".into()), Some(ask)),
+            Ok(VerdictReply {
+                verdict: Verdict::Declined { .. },
+                ..
+            }) => (Err("unreadable_answer".into()), None),
             answer => (answer, None),
         };
         let mut state = self.0.lock().unwrap();
@@ -378,10 +386,18 @@ impl Transport {
             .filter(|endpoint| module.is_none_or(|module| endpoint.module() == module))
     }
 
-    pub(super) async fn withdraw(&self, owner: &str, request_id: String) -> Option<WithdrawReply> {
+    pub(super) async fn withdraw(
+        &self,
+        owner: &str,
+        request_id: String,
+        expires_at_ms: Option<u64>,
+    ) -> Option<WithdrawReply> {
         let request = WithdrawRequest::new(request_id);
         // Try once more after a transport failure; the owner's card expiry is the backstop.
         for _ in 0..2 {
+            if expires_at_ms.is_some_and(|at| at <= crate::now_ms()) {
+                return None;
+            }
             let Some(endpoint) = self.endpoint_for(Some(owner)) else {
                 continue;
             };
