@@ -329,12 +329,15 @@ impl AccountTx<'_> {
 
     /// Copy a selection's binding with what later requests act on, and its
     /// ledger row while there is one; only identity and lifecycle are new.
+    /// `facts` are those of `previous`. An older binding has none of its own, and
+    /// the ledger row and the answer they were read from may not outlive the run.
     pub fn link_continued_decision(
         &self,
         previous: &str,
         decision: &str,
         now: i64,
         until: i64,
+        facts: &crate::DecisionFacts,
     ) -> RouteStateResult<()> {
         #[cfg(any(test, feature = "test-support"))]
         let _writer_entry = crate::writer_entry_trace::enter(
@@ -369,8 +372,8 @@ impl AccountTx<'_> {
         // The row is history. When it was pruned, the move goes on without one.
         self.conn.execute(&format!("INSERT INTO model_route_decisions ({names}) SELECT {} FROM model_route_decisions WHERE id=?1",values.join(",")),params![previous,decision,now]).map_err(err)?;
         self.conn.execute(
-            "INSERT INTO routing_v1_decision (decision_id,principal,consumer,project_id,provider,model,variant,runner_module,affinity,created_at_ms,expires_at_ms,allowed_account_class,facts_json) SELECT ?2,principal,consumer,project_id,provider,model,variant,runner_module,affinity,?3,?4,allowed_account_class,facts_json FROM routing_v1_decision WHERE decision_id=?1",
-            params![previous,decision,now,until],
+            "INSERT INTO routing_v1_decision (decision_id,principal,consumer,project_id,provider,model,variant,runner_module,affinity,created_at_ms,expires_at_ms,allowed_account_class,facts_json) SELECT ?2,principal,consumer,project_id,provider,model,variant,runner_module,affinity,?3,?4,allowed_account_class,COALESCE(facts_json,?5) FROM routing_v1_decision WHERE decision_id=?1",
+            params![previous,decision,now,until,serde_json::to_string(facts).map_err(err)?],
         ).map(|_|()).map_err(err)
     }
 }

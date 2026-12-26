@@ -431,6 +431,47 @@ async fn a_kept_decision_keeps_its_service_tier() {
     }
 }
 
+/// The answer of an older decision names its level but not its logins. Once the
+/// ledger row is gone, it can no longer be shown who may serve a level other than
+/// Standard, and its caller selects again.
+#[tokio::test]
+async fn an_older_decision_without_its_ledger_row_still_has_its_service_tier() {
+    let _clock = crate::InjectedClock::set(NOW);
+    let (harness, _) = setup(&["pro_200"], true, true);
+    let owner = harness.bind(reserved("tier-owner"), None).await;
+    let runner = harness.bind(reserved(RUNNER), None).await;
+    let mut older = Vec::new();
+    for tier in ["fast", "standard"] {
+        let selected = owner.call("route.select", &select_sol(tier)).await;
+        assert_eq!(selected.0, FrameType::Response, "{}", selected.1);
+        assert_eq!(selected.1["result"]["service_tier_chosen"], tier);
+        let decision = selected.1["result"]["decision_id"].clone();
+        let id = decision.as_str().unwrap();
+        harness.store().forget_decision_facts_for_test(id).unwrap();
+        harness.store().forget_ledger_row_for_test(id).unwrap();
+        let mut request = account_request(tier, None);
+        request["decision_id"] = decision;
+        older.push(request);
+    }
+    let [mut fast, standard] = <[Value; 2]>::try_from(older).unwrap();
+
+    let refused = runner.call("route.account_for", &fast).await;
+    assert_eq!(refused.0, FrameType::Error, "{}", refused.1);
+    assert_eq!(refused.1["code"], "account_unservable", "{}", refused.1);
+    assert_eq!(
+        refused.1["detail"],
+        json!({"reason":"bound_tier_unavailable"})
+    );
+    fast["service_tier"] = json!("standard");
+    let changed = runner.call("route.account_for", &fast).await;
+    assert_eq!(changed.0, FrameType::Error, "{}", changed.1);
+    assert_eq!(changed.1["code"], "invalid_request", "{}", changed.1);
+    assert_eq!(changed.1["detail"]["bound_service_tier"], "fast");
+
+    let admitted = runner.call("route.account_for", &standard).await;
+    assert_eq!(admitted.0, FrameType::Response, "{}", admitted.1);
+}
+
 #[tokio::test]
 async fn account_service_tier_fast_prefers_eligible_plan_and_records_tier() {
     let _clock = crate::InjectedClock::set(NOW);

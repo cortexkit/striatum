@@ -272,6 +272,58 @@ fn an_older_binding_has_the_facts_of_its_ledger_row_and_answer() {
     assert_eq!(rig.store.unbound_decision("older").unwrap(), None);
 }
 
+/// The answer names the level but not the logins that may serve it.
+#[test]
+fn an_older_binding_without_a_ledger_row_keeps_the_level_of_its_answer() {
+    let rig = rig("decision-facts-older-level");
+    for tier in ["standard", "fast"] {
+        rig.store
+            .v1_record_older_selection_for_test(
+                &binding(tier),
+                Some(&json!({"service_tier_chosen": tier}).to_string()),
+            )
+            .unwrap();
+        assert_eq!(
+            rig.store.decision_service_tier(tier).unwrap(),
+            Some((tier.into(), Vec::new()))
+        );
+    }
+}
+
+/// A run can outlive the ledger row and the answer that an older binding's
+/// facts are read from. The copy that a move makes has to have them itself.
+#[test]
+fn a_move_writes_the_facts_of_an_older_binding_into_its_copy() {
+    let rig = rig("decision-facts-older-move");
+    let answer = json!({"price": {"estimated_task_usd": 0.25}}).to_string();
+    rig.store
+        .record_decision_with_task_ref(
+            &ledger_input("older"),
+            Some("runner-one"),
+            None,
+            Some("task-one"),
+        )
+        .unwrap();
+    rig.store
+        .v1_record_older_selection_for_test(&binding("older"), Some(&answer))
+        .unwrap();
+    let logins = facts().service_tier.unwrap().logins;
+    rig.store
+        .record_service_tier("older", "fast", &logins)
+        .unwrap();
+    let older = rig.store.bound_decision("older").unwrap().unwrap().facts;
+    rig.store
+        .account_transaction(|tx| tx.link_continued_decision("older", "moved", 50, 60, &older))
+        .unwrap();
+    for id in ["older", "moved"] {
+        rig.store.forget_ledger_row_for_test(id).unwrap();
+    }
+    assert_eq!(
+        rig.store.bound_decision("moved").unwrap().unwrap().facts,
+        facts()
+    );
+}
+
 /// Uses the real migration chain, not the test-only open that adds later
 /// columns early.
 #[test]

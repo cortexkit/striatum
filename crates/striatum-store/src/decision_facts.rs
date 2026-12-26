@@ -54,6 +54,10 @@ pub enum DecisionKind {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BoundServiceTier {
     pub tier: String,
+    /// Empty when they aren't known, as for an older decision whose ledger row
+    /// is gone: its answer names the level only. No login can then be shown to
+    /// serve a level other than Standard, so such a request is refused and its
+    /// caller selects again.
     pub logins: Vec<String>,
 }
 
@@ -182,7 +186,12 @@ fn facts_of_older_decision(
                 DecisionKind::Model
             },
             chosen_by: ChosenBy::Routing,
-            service_tier: None,
+            service_tier: answer["service_tier_chosen"]
+                .as_str()
+                .map(|tier| BoundServiceTier {
+                    tier: tier.to_owned(),
+                    logins: Vec::new(),
+                }),
             login_not_required: false,
             hold_wait_max_s: None,
             estimated_task_usd: estimated_task_usd(&answer),

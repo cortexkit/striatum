@@ -30,6 +30,11 @@ impl BoundTier {
                 vec![],
             )
         })?;
+        // An empty list means that the logins aren't known. Every login serves
+        // Standard, so that level then leaves out none.
+        if tier.is_standard() && bound.logins.is_empty() {
+            return Ok(None);
+        }
         let checks = ctx
             .classes
             .as_ref()

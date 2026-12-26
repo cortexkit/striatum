@@ -310,12 +310,9 @@ async fn a_kept_decision_moves_with_everything_later_requests_need() {
         let offer = result(runner.call("route.account_for", &request).await);
         assert_eq!(offer["kind"], "offer", "{name}: {offer}");
         let moved = offer["decision_id"].as_str().unwrap();
-        // The copy has no answer, and an older decision's price is only there.
-        // Spending questions name the run's first selection, which has it.
-        let facts = |id: &str| striatum_store::DecisionFacts {
-            estimated_task_usd: None,
-            ..store.bound_decision(id).unwrap().unwrap().facts
-        };
+        // An older decision's price is only in its answer. The copy has no answer,
+        // so the move writes that price into its facts.
+        let facts = |id: &str| store.bound_decision(id).unwrap().unwrap().facts;
         assert_eq!(facts(moved), facts(previous), "{name}");
         assert_eq!(
             store.get_decision_by_id(moved).unwrap().is_some(),

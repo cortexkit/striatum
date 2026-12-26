@@ -420,9 +420,18 @@ fn a_continued_decision_carries_the_detail_and_its_retention_stamp() {
     let rig = rig("decision-detail-continued");
     let input = decision("dec-original");
     rig.store.record_decision(&input).unwrap();
+    let facts = rig
+        .store
+        .unbound_decision("dec-original")
+        .unwrap()
+        .unwrap()
+        .facts;
     let link = |previous: &'static str, next: &'static str| {
+        let facts = facts.clone();
         rig.store
-            .account_transaction(move |tx| tx.link_continued_decision(previous, next, 50, 60))
+            .account_transaction(move |tx| {
+                tx.link_continued_decision(previous, next, 50, 60, &facts)
+            })
             .unwrap();
     };
     link("dec-original", "dec-continued");
