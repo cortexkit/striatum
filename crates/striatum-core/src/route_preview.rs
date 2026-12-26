@@ -18,13 +18,13 @@ use crate::model_facts::{
 };
 use crate::model_router::{
     admit_without_demand, all_zero, classify_empty_admission, cost_basis, hold_back_paid,
-    merged_runtime_state, normalized_metered_cost, overqualification, price_route, prompt_params,
-    quality_gate, rank_shortlist, requirements_are_valid, reserve_rejection, route_is_paid,
-    route_is_uncached, selected_model, shortlist_has_task_profiles, subscription_route_covered,
-    surplus_term, wall_rejection, HardAdmission, NoRouteError, ObjectiveBreakdown, PricingMode,
-    QualityGate, RankCandidate, RecoveryCandidates, RejectedRoute, RouteFailureReason,
-    RouteRuntimeState, RouteTaskProfiles, SelectModelRouteInput, SelectedModelRoute,
-    SelectedRouteScore,
+    merged_runtime_state, normalized_metered_cost, overqualification, paid_rejection, price_route,
+    prompt_params, quality_gate, rank_shortlist, requirements_are_valid, reserve_rejection,
+    route_is_paid, route_is_uncached, selected_model, shortlist_has_task_profiles,
+    subscription_route_covered, surplus_term, wall_rejection, HardAdmission, NoRouteError,
+    ObjectiveBreakdown, PricingMode, QualityGate, RankCandidate, RecoveryCandidates, RejectedRoute,
+    RouteFailureReason, RouteRuntimeState, RouteTaskProfiles, SelectModelRouteInput,
+    SelectedModelRoute, SelectedRouteScore,
 };
 use crate::provider_model_spec::ExclusionPolicy;
 use crate::route_scoring::{DemandBars, Fit};
@@ -211,7 +211,9 @@ impl<'a> RoutePreview<'a> {
         let mut grades = Vec::new();
         let mut kept = Vec::new();
         for (route, runtime) in admitted {
-            if let Some(held_back) = reserve_rejection(&route, &runtime, &input) {
+            let held_back = reserve_rejection(&route, &runtime, &input)
+                .or_else(|| paid_rejection(&route, &input, &config));
+            if let Some(held_back) = held_back {
                 rejected.push(held_back);
                 continue;
             }
@@ -521,7 +523,10 @@ impl<'a> RoutePreview<'a> {
             let routes: Vec<_> = admission
                 .admitted
                 .into_iter()
-                .filter(|(route, runtime)| reserve_rejection(route, runtime, &self.input).is_none())
+                .filter(|(route, runtime)| {
+                    reserve_rejection(route, runtime, &self.input).is_none()
+                        && paid_rejection(route, &self.input, &self.config).is_none()
+                })
                 .map(|(route, _)| {
                     (
                         grade_index(&mut grades, &route.fact),

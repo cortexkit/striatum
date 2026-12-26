@@ -1893,6 +1893,7 @@ async fn select_at_tier_attempt(
         effort_diagnostics: evaluation
             .map_or(&live_effort_diagnostics, |view| &view.effort_diagnostics),
         marks_lifted: Default::default(),
+        without_paid: Default::default(),
         panel_seat,
         opened: (evaluation.is_none()
             && !panel_seat
@@ -1990,7 +1991,10 @@ async fn select_at_tier_attempt(
         // The refusal of the last service level is recorded already.
         (evaluation.is_none() && !inputs.judges_used_up).then_some(&priced.provenance),
     );
-    if let Some(view) = evaluation.filter(|_| !panel_seat && selection.marks_lifted.get()) {
+    if let Some(view) = evaluation.filter(|_| {
+        !panel_seat
+            && (selection.marks_lifted.get() != MarksLifted::None || selection.without_paid.get())
+    }) {
         // Show the candidates that this answer was chosen from.
         record_evidence(view);
     }
@@ -2493,6 +2497,19 @@ fn concurrency_rejected_routes(refusal: &Refusal) -> Vec<String> {
 /// Whether a runner can run a route, by its route and capacity keys.
 type RunsRoute<'a> = dyn Fn(&RunnerPolicy, &str, &str) -> bool + 'a;
 
+/// The models whose workload marks are lifted, among those that the catalog's
+/// publisher marked. See [`Selection::decide`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+enum MarksLifted {
+    #[default]
+    None,
+    /// A pay-per-use key could take the job. Its own marks stay, so that its
+    /// strongest models don't raise the quality bar for the plans' models.
+    OfPlans,
+    /// The request would end without a model.
+    All,
+}
+
 /// Everything one select's automatic and pinned attempts share.
 struct Selection<'a> {
     request: &'a SelectRequest,
@@ -2523,9 +2540,10 @@ struct Selection<'a> {
     efforts: &'a efforts::Efforts,
     workload: Option<efforts::Workload>,
     effort_diagnostics: &'a std::sync::Mutex<efforts::Diagnostics>,
-    /// Whether the demand being decided found no model until the catalog's own
-    /// workload marks were lifted. See [`Selection::decide`].
-    marks_lifted: std::cell::Cell<bool>,
+    marks_lifted: std::cell::Cell<MarksLifted>,
+    /// Whether the demand being decided leaves out the pay-per-use routes,
+    /// because the plans can answer it. See [`Selection::decide`].
+    without_paid: std::cell::Cell<bool>,
     panel_seat: bool,
     /// Accounts opened beyond their readings, `None` where a refusal must not
     /// lead to a saved reset: in previews, for a panel's seat, and while other
@@ -2791,7 +2809,13 @@ impl<'a> Selection<'a> {
 
     fn scoring_snapshot(&self, pinned: bool) -> ModelRouteStateSnapshot {
         let mut snapshot = clone_scoring_snapshot(self.snapshot);
-        for key in self.runtime_unavailable {
+        // Pay-per-use routes that an attempt leaves out still set the bar, or a
+        // plan's model could pass for good enough only because they are gone.
+        let left_out = self
+            .available
+            .iter()
+            .filter(|key| self.without_paid.get() && !self.rejections.contains_key(*key));
+        for key in self.runtime_unavailable.iter().chain(left_out) {
             // Account availability cannot lower the maximum model scores used to
             // interpret IQ. Operator exclusions still can, including not_for rules.
             if self
@@ -3262,7 +3286,12 @@ impl<'a> Selection<'a> {
             self.workload,
             pinned,
             explicit,
-            self.efforts.marks_lifted || self.marks_lifted.get(),
+            self.efforts.marks_lifted
+                || match self.marks_lifted.get() {
+                    MarksLifted::None => false,
+                    MarksLifted::OfPlans => self.plan_covers(fact),
+                    MarksLifted::All => true,
+                },
         )
     }
 
@@ -3348,16 +3377,23 @@ impl<'a> Selection<'a> {
     }
 
     fn attempt_config(&self, pinned: bool, route: Option<&str>) -> RoutingConfig {
+        let config = self.pass().routing_config();
+        let without_paid = self.without_paid.get() && !pinned;
         RoutingConfig {
             admit_named_only: self.names_model(pinned, route),
-            // A pin or an order already says which model comes first, and
-            // decision tasks may use a paid key like any other.
-            paid_after_plans: self.routing_config.paid_after_plans
-                && !pinned
-                && !self.laddered()
-                && self.classifier_order.is_none(),
-            ..self.pass().routing_config()
+            paid_after_plans: self.plans_come_first() && !pinned,
+            without_paid,
+            // A plan's model that isn't good enough keeps no key from the job.
+            allow_best_effort: config.allow_best_effort && !without_paid,
+            ..config
         }
+    }
+
+    /// Whether a pay-per-use key waits until no plan can do the job. An order
+    /// already says which model comes first, and decision tasks may use a paid
+    /// key like any other.
+    fn plans_come_first(&self) -> bool {
+        self.routing_config.paid_after_plans && !self.laddered() && self.classifier_order.is_none()
     }
 
     /// The input for scoring one attempt. When the attempt names a model, the

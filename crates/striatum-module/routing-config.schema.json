@@ -1469,7 +1469,7 @@
         },
         "metered_fallback": {
           "default": false,
-          "description": "Allow this provider to use a pay-per-token account when its subscription accounts are unavailable.",
+          "description": "Allow this provider to use a pay-per-token account when its subscription accounts are unavailable, also when they only pause for a moment.",
           "title": "Allow pay-per-token fallback",
           "type": "boolean",
           "x-ck-apply": "live",
@@ -2288,7 +2288,7 @@
     },
     "paid_keys": {
       "default": "after_plans",
-      "description": "Whether routing uses a pay-per-use key by itself only when no plan can do the job (`after_plans`), or whenever it is cheaper (`by_price`).",
+      "description": "Whether routing uses a pay-per-use key by itself only when no plan can do the job (`after_plans`), or whenever it is cheaper (`by_price`). A plan that pauses for a moment is waited for, and a plan's larger model comes before a pay-per-use key.",
       "enum": [
         "after_plans",
         "by_price"

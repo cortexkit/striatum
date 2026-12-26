@@ -2,7 +2,7 @@
 //!
 //! The people who build routing have long settings files, which hide what the
 //! built-in defaults do. Each customer here has at most one credential, and the
-//! same jobs are asked for through the real handlers. The last two customers
+//! same jobs are asked for through the real handlers. The last three customers
 //! have a second one, a pay-per-use key that they allowed. [`EXPECTED`] holds every
 //! answer, so changing a default shows up as changed lines.
 //!
@@ -37,13 +37,13 @@ const PANEL: &str = "prefrontal.athena";
 pub(super) struct Customer {
     pub(super) name: &'static str,
     /// Provider, login method and the providers whose models the login serves.
-    login: Option<(&'static str, &'static str, &'static str)>,
-    basis: (ChargeBasis, ChargeBasisSource),
+    pub(super) login: Option<(&'static str, &'static str, &'static str)>,
+    pub(super) basis: (ChargeBasis, ChargeBasisSource),
     /// Whether the catalog has a price page for the login.
-    priced: bool,
+    pub(super) priced: bool,
     /// Settings of a customer who allowed a pay-per-use OpenAI key and has it
     /// beside the login. Empty for a customer without a settings file.
-    allows_paid_key: &'static str,
+    pub(super) allows_paid_key: &'static str,
 }
 
 const UNKNOWN: (ChargeBasis, ChargeBasisSource) =
@@ -74,7 +74,7 @@ const PLAN_BY_PERSON: (ChargeBasis, ChargeBasisSource) = (
 pub(super) const METERED: (ChargeBasis, ChargeBasisSource) =
     (ChargeBasis::MeteredApi, ChargeBasisSource::Method);
 
-pub(super) const CUSTOMERS: [Customer; 13] = [
+pub(super) const CUSTOMERS: [Customer; 14] = [
     customer("ChatGPT sign-in", "openai", "chatgpt", "openai", UNKNOWN),
     customer("Claude sign-in", "anthropic", "oauth", "anthropic", UNKNOWN),
     customer(
@@ -155,6 +155,16 @@ pub(super) const CUSTOMERS: [Customer; 13] = [
             "apikey",
             "kimi-code-plan-global",
             PLAN_BY_METHOD,
+        )
+    },
+    Customer {
+        allows_paid_key: r#"{"providers": {"openai": {"pin_only": false}}}"#,
+        ..customer(
+            "Google plan and an allowed OpenAI key",
+            "google",
+            "antigravity",
+            "google",
+            UNKNOWN,
         )
     },
 ];

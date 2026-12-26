@@ -128,6 +128,9 @@ pub struct RoutingConfig {
     /// covers can do the job right now. Off in this library, so that a caller
     /// without settings compares routes by price alone; the module turns it on.
     pub paid_after_plans: bool,
+    /// Whether this attempt leaves pay-per-use routes out, to find out what the
+    /// plans can do without them. They still count for the quality bar.
+    pub without_paid: bool,
 }
 
 impl Default for RoutingConfig {
@@ -143,6 +146,7 @@ pub const DEFAULT_ROUTING_CONFIG: RoutingConfig = RoutingConfig {
     allow_best_effort: true,
     admit_named_only: false,
     paid_after_plans: false,
+    without_paid: false,
 };
 
 /// The default configuration with the over-qualification term switched off, for
@@ -157,6 +161,7 @@ pub(crate) const ROUTING_CONFIG_WITHOUT_OVERQUALIFICATION: RoutingConfig = Routi
     allow_best_effort: true,
     admit_named_only: false,
     paid_after_plans: false,
+    without_paid: false,
     overqualification: OverqualificationConfig {
         mode: OverqualificationMode::Additive,
         threshold: DEFAULT_OVERQUALIFICATION_THRESHOLD,

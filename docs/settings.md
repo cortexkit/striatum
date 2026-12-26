@@ -142,7 +142,7 @@ How far the model's reasoning score may exceed the target before adding a penalt
 
 ## paid_keys
 
-Whether routing uses a pay-per-use key by itself only when no plan can do the job (`after_plans`), or whenever it is cheaper than a plan (`by_price`).
+Whether routing uses a pay-per-use key by itself only when no plan can do the job (`after_plans`), or whenever it is cheaper than a plan (`by_price`). A plan that pauses for a moment is waited for, and a plan's larger model comes before a pay-per-use key.
 
 ## panels
 
@@ -326,7 +326,7 @@ Routing and account settings by provider ID.
 
 ## providers.*.accounts.metered_fallback
 
-Allow this provider to use a pay-per-token account when its subscription accounts are unavailable. Set this only per provider; there is no global setting. Default: `false`.
+Allow this provider to use a pay-per-token account when its subscription accounts are unavailable, also when they only pause for a moment. Set this only per provider; there is no global setting. Default: `false`.
 
 ## providers.*.accounts.weekly_reserve_percent
 

@@ -410,7 +410,7 @@ Tools the chosen runner must provide, as a list of capability tags. Default: non
 
 ### `/consumers/workload`
 
-Name of the kind of work this consumer does, used with the Model Catalog's per-workload advice (for example which reasoning level to use). The catalog can also mark a model as unsuitable for a kind of work, for example a large model for lookups. Routing then picks it only when no other model can do the job and none is about to be available again. A mark that you set yourself in the Model Catalog always holds. Omit it when the consumer declares no workload. An unknown name is treated as none.
+Name of the kind of work this consumer does, used with the Model Catalog's per-workload advice (for example which reasoning level to use). The catalog can also mark a model as unsuitable for a kind of work, for example a large model for lookups. Routing then picks it only when no other model can do the job, or only a pay-per-use key could and plans come first (`/paid_keys`), and no other model that could do it is about to be available again. A mark that you set yourself in the Model Catalog always holds. Omit it when the consumer declares no workload. An unknown name is treated as none.
 
 ### `/demand_exponent`
 
@@ -534,7 +534,7 @@ How far a model's reasoning score may exceed the target before the penalty start
 
 ### `/paid_keys`
 
-When routing uses a pay-per-use key by itself, if you allowed that at all. `after_plans` uses it only when no plan can do the job at that moment: none has a model that is good enough, or every one is out of quota, held back by its keep-free share, blocked or full. `by_price` compares pay-per-use keys with plans and takes the cheaper one. Panels fill their seats from plans first and use pay-per-use keys for the seats left over. A caller that names a model and an order in `/consumers/ladder` aren't affected. Default: `after_plans`.
+When routing uses a pay-per-use key by itself, if you allowed that at all. `after_plans` uses it only when no plan can do the job at that moment: none has a model that is good enough, or every one is out of quota, held back by its keep-free share, blocked or full. When a plan's model that could do the job only pauses for a moment, after a rate limit or a failure, the caller is told when to ask again. When a plan has only models that the Model Catalog keeps from this kind of work, such as a large model for lookups, one of those takes the job. `by_price` compares pay-per-use keys with plans and takes the cheaper one. Panels fill their seats from plans first and use pay-per-use keys for the seats left over. A caller that names a model and an order in `/consumers/ladder` aren't affected. Default: `after_plans`.
 
 ### `/panels`
 
@@ -750,7 +750,7 @@ Longest time a request may wait for one of this provider's accounts, written lik
 
 ### `/providers/accounts/metered_fallback`
 
-Allow this provider to use a pay-per-token account when its subscription accounts are unavailable. Set this only per provider; there is no global setting. `true` or `false`. Default: `false`.
+Allow this provider to use a pay-per-token account when its subscription accounts are unavailable, also when they only pause for a moment. Set this only per provider; there is no global setting. `true` or `false`. Default: `false`.
 
 ### `/providers/accounts/order`
 

@@ -2089,7 +2089,7 @@ struct ModelRoutingSection {
     #[schemars(transform = positive_number)]
     #[schemars(title = "Quality score for difficulty 100")]
     quality_at_100: Option<f64>,
-    /// Whether routing uses a pay-per-use key by itself only when no plan can do the job (`after_plans`), or whenever it is cheaper (`by_price`).
+    /// Whether routing uses a pay-per-use key by itself only when no plan can do the job (`after_plans`), or whenever it is cheaper (`by_price`). A plan that pauses for a moment is waited for, and a plan's larger model comes before a pay-per-use key.
     #[serde(default)]
     #[schemars(title = "When to use pay-per-use keys")]
     paid_keys: PaidKeys,

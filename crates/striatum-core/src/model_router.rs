@@ -638,6 +638,7 @@ impl NoRouteError {
                     "excluded" => "excluded for this item/caller",
                     "cooldown_active" => "cooldown active",
                     "backoff_active" => "backoff active",
+                    REASON_AFTER_PLANS => "paid, used only when no plan can do the job",
                     other => other,
                 };
                 [
@@ -1288,6 +1289,18 @@ pub(crate) fn reserve_rejection(
             credential_ids: Vec::new(),
         }
     })
+}
+
+/// The rejection of a pay-per-use route, when this attempt leaves such routes
+/// out.
+pub(crate) fn paid_rejection(
+    route: &ModelRoute,
+    input: &SelectModelRouteInput<'_>,
+    config: &RoutingConfig,
+) -> Option<RejectedRoute> {
+    let covered = subscription_route_covered(route, input.is_subscription_route.as_deref());
+    (config.without_paid && route_is_paid(route, covered, input.runtime_snapshot.as_ref()))
+        .then(|| after_plans(route.route_key.clone()))
 }
 
 /// Normalized speed 0..1 over the fixed tie-break range.
@@ -1945,6 +1958,15 @@ pub(crate) fn quality_gate(
 /// needed, because a plan covers it.
 pub const REASON_AFTER_PLANS: &str = "after_plans";
 
+fn after_plans(route_key: String) -> RejectedRoute {
+    RejectedRoute {
+        route_key,
+        reason: REASON_AFTER_PLANS.into(),
+        detail: Some("a plan covers this job, and paid use comes after plans".into()),
+        credential_ids: Vec::new(),
+    }
+}
+
 /// Whether each request to the route costs money. A route without a login, or
 /// one whose prices are stated as zero, costs nothing.
 pub(crate) fn route_is_paid(
@@ -2157,7 +2179,8 @@ fn admit_and_price_shortlist(
     }
 
     admissible.retain(|a| {
-        let held_back = reserve_rejection(&a.route, &a.runtime, input);
+        let held_back = reserve_rejection(&a.route, &a.runtime, input)
+            .or_else(|| paid_rejection(&a.route, input, config));
         let permitted = held_back.is_none();
         rejected.extend(held_back);
         permitted
@@ -2271,8 +2294,13 @@ fn admit_and_price_shortlist(
         );
         let message = if refuse_below_bar {
             let mut message = format!(
-                "no route clears the adequacy floor ({ADEQUACY_FLOOR:.2}); best candidate {} has adequacy {max_adequacy:.2}; best effort disabled by consumer policy.",
+                "no route clears the adequacy floor ({ADEQUACY_FLOOR:.2}); best candidate {} has adequacy {max_adequacy:.2}; {}.",
                 best_rejected.as_ref().map_or("unknown", |route| route.route_key.as_str()),
+                if config.without_paid {
+                    "a plan's better model returns soon"
+                } else {
+                    "best effort disabled by consumer policy"
+                },
             );
             append_below_bar_blockers(&mut message, &rejected, &adequate_blockers);
             message
@@ -2360,15 +2388,7 @@ fn admit_and_price_shortlist(
         })
         .collect();
 
-    let after_plans: Vec<RejectedRoute> = held_back
-        .into_iter()
-        .map(|route_key| RejectedRoute {
-            route_key,
-            reason: REASON_AFTER_PLANS.into(),
-            detail: Some("a plan covers this job, and paid use comes after plans".into()),
-            credential_ids: Vec::new(),
-        })
-        .collect();
+    let after_plans: Vec<RejectedRoute> = held_back.into_iter().map(after_plans).collect();
     if let Some(view) = evaluation {
         view.excluded.extend(after_plans.iter().cloned());
         view.adequate = scored
@@ -2841,7 +2861,10 @@ pub(crate) fn prompt_params(fact: &ModelFact) -> PromptParams {
 /// Whether settings or the request itself left the route out. Such a block
 /// stays until somebody changes it.
 fn excluded_on_purpose(reason: &str) -> bool {
-    matches!(reason, REASON_EXCLUDED_BY_OPERATOR | "excluded")
+    matches!(
+        reason,
+        REASON_EXCLUDED_BY_OPERATOR | "excluded" | REASON_AFTER_PLANS
+    )
 }
 
 fn append_below_bar_blockers(
@@ -3077,6 +3100,7 @@ pub fn recovery_candidates(
             !subscription_route_covered(route, input.is_subscription_route.as_deref())
                 || subscription_budget_available(runtime, input.target_is_head)
         })
+        .filter(|(route, _)| paid_rejection(route, input, config).is_none())
         .filter_map(|(route, _)| deadlines.get(&route.route_key).map(|reset| (*reset, route)))
         .collect();
     Some(RecoveryCandidates {
