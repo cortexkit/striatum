@@ -457,7 +457,7 @@ pub struct DefaultAccountsPolicy {
     /// Minimum remaining quota for individual quota pools.
     #[schemars(title = "Minimum quotas by pool")]
     pub floors: Option<Vec<AccountPoolFloor>>,
-    /// Share of each weekly quota that new conversations leave free, 0 to 100 percent.
+    /// Share of each weekly quota that new conversations leave free.
     #[schemars(
         title = "Weekly quota kept from new conversations (%)",
         range(min = 0, max = 100)

@@ -821,7 +821,7 @@
         },
         "weekly_reserve_percent": {
           "default": 1.0,
-          "description": "Share of each weekly quota that new conversations leave free, 0 to 100 percent.",
+          "description": "Share of each weekly quota that new conversations leave free.",
           "maximum": 100,
           "minimum": 0,
           "title": "Weekly quota kept from new conversations (%)",
@@ -1590,7 +1590,7 @@
           "x-ck-required": false
         },
         "weekly_reserve_percent": {
-          "description": "Share of each weekly quota that new conversations leave free, 0 to 100 percent. Leave unset to use the default account setting.",
+          "description": "Share of each weekly quota that new conversations leave free. Leave unset to use the default account setting.",
           "maximum": 100,
           "minimum": 0,
           "title": "Weekly quota kept from new conversations (%)",
