@@ -9,18 +9,18 @@ use super::*;
 const MARKS_LIFTED_EXPLANATION: &str =
     "the catalog keeps this model from this kind of work, but no other model could do it";
 
-type Choice = (
-    Result<
+struct Choice {
+    ordered: Result<
         (SelectedModelRoute, select_policy::OrderBasis),
         select_policy::OrderFailure<Refusal, NoRouteError>,
     >,
-    Option<String>,
-    Option<String>,
-    Option<PinOutcome>,
-    Option<String>,
-    bool,
-    bool,
-);
+    request_pin: Option<String>,
+    pin_reason: Option<String>,
+    pin_outcome: Option<PinOutcome>,
+    ladder_variant: Option<String>,
+    preferred: bool,
+    respects_keep_free: bool,
+}
 
 /// The route a selection settled on, before its effort and runner are resolved.
 pub(super) struct Decided {
@@ -307,7 +307,7 @@ impl Selection<'_> {
         let respects_keep_free = !(keep_free_exempt
             || self.priced_per_token
             || self.sources.operator_config.is_head_agent(self.consumer));
-        Ok((
+        Ok(Choice {
             ordered,
             request_pin,
             pin_reason,
@@ -315,7 +315,7 @@ impl Selection<'_> {
             ladder_variant,
             preferred,
             respects_keep_free,
-        ))
+        })
     }
 
     /// [`Self::choose`] with the accounts that have room for another request,
@@ -325,7 +325,7 @@ impl Selection<'_> {
         self.use_concurrency
             .set(!self.concurrency.full_routes.is_empty());
         let mut choice = self.choose()?;
-        let concurrency_failure = match &choice.0 {
+        let concurrency_failure = match &choice.ordered {
             Err(select_policy::OrderFailure::Score(error)) => {
                 error.reason == RouteFailureReason::ConcurrencyFull
             }
@@ -346,7 +346,7 @@ impl Selection<'_> {
                 && provenance.is_some()
                 && !crate::select_concurrency::head(operator_config, self.consumer)
             {
-                if let Err(select_policy::OrderFailure::Score(error)) = &choice.0 {
+                if let Err(select_policy::OrderFailure::Score(error)) = &choice.ordered {
                     crate::select_concurrency::record(
                         "routing/v1",
                         self.consumer,
@@ -354,7 +354,7 @@ impl Selection<'_> {
                         error,
                     );
                 } else {
-                    let routes = match &choice.0 {
+                    let routes = match &choice.ordered {
                         Err(select_policy::OrderFailure::Pin(refusal)) => {
                             concurrency_rejected_routes(refusal)
                         }
@@ -386,7 +386,7 @@ impl Selection<'_> {
         let mut choice = self
             .choose_with_room(provenance)
             .map_err(Undecided::Refused)?;
-        if matches!(&choice.0, Err(select_policy::OrderFailure::Score(error)) if self.lifts_marks(error))
+        if matches!(&choice.ordered, Err(select_policy::OrderFailure::Score(error)) if self.lifts_marks(error))
         {
             self.lift_marks(MarksLifted::All);
             choice = self
@@ -402,17 +402,17 @@ impl Selection<'_> {
             }
         }
         if self.marks_lifted.get() != MarksLifted::None {
-            if let Ok((selected, _)) = &mut choice.0 {
+            if let Ok((selected, _)) = &mut choice.ordered {
                 selected.explanation.push(MARKS_LIFTED_EXPLANATION.into());
             }
         }
-        if let Err(failure) = &choice.0 {
+        if let Err(failure) = &choice.ordered {
             // Before anything records the refusal: this one may not be answered.
             if let Some(instead) = self.instead_of_refusing(failure) {
                 return Err(Undecided::Instead(instead));
             }
         }
-        let (
+        let Choice {
             ordered,
             request_pin,
             pin_reason,
@@ -420,7 +420,7 @@ impl Selection<'_> {
             ladder_variant,
             preferred,
             respects_keep_free,
-        ) = choice;
+        } = choice;
         let (selected, basis, explicit_variant) = match ordered {
             Ok((selected, order)) => {
                 let explicit = match order {
@@ -512,12 +512,12 @@ impl Selection<'_> {
 
     /// Whether routing itself picked a pay-per-use route, although plans come
     /// first and a plan has models that this request may use.
-    fn picks_paid(&self, (ordered, .., preferred): &Choice) -> bool {
-        let Ok((selected, select_policy::OrderBasis::Mode)) = ordered else {
+    fn picks_paid(&self, choice: &Choice) -> bool {
+        let Ok((selected, select_policy::OrderBasis::Mode)) = &choice.ordered else {
             return false;
         };
         self.plans_come_first()
-            && !preferred
+            && !choice.preferred
             && !selected.score.objective.subscription_covered
             && !self.keyless_routes.contains(&selected.route_key)
             && !self
@@ -529,8 +529,8 @@ impl Selection<'_> {
 
     /// Whether the request would wait for a paused model, which can be one of a
     /// pay-per-use key, while a plan may have a marked model that is free now.
-    fn waits_for_paid(&self, (ordered, ..): &Choice) -> bool {
-        matches!(ordered, Err(select_policy::OrderFailure::Score(error))
+    fn waits_for_paid(&self, choice: &Choice) -> bool {
+        matches!(&choice.ordered, Err(select_policy::OrderFailure::Score(error))
             if error.reason != RouteFailureReason::ConcurrencyFull)
             && self.marks_lifted.get() == MarksLifted::None
             && self.plans_come_first()
@@ -557,7 +557,7 @@ impl Selection<'_> {
             // job, as in the scorer's `hold_back_paid`. So a full account must
             // not be tried after all, and a queue is no answer.
             let choice = self.choose()?;
-            if let Ok((selected, _)) = &choice.0 {
+            if let Ok((selected, _)) = &choice.ordered {
                 let queues = selected
                     .slot_saturation
                     .as_ref()
