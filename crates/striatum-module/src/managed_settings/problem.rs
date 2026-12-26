@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
 use super::WAITING;
+use crate::health_report::{Area, Concern};
 
 /// Asking again sooner can't help: a person has to change something first.
 pub(crate) const RETRY_AFTER_S: u64 = 5;
@@ -74,27 +75,47 @@ impl Problem {
     }
 
     /// For health while routing waits for its first settings.
-    pub(crate) fn while_starting(&self) -> String {
-        match self {
-            Self::Rejected { reason, file } => format!(
-                "routing can't use its settings: {reason}. It starts by itself once they are corrected in {file}"
+    pub(crate) fn while_starting(&self) -> Concern {
+        let (note, summary) = match self {
+            Self::Rejected { reason, file } => (
+                format!(
+                    "routing can't use its settings: {reason}. It starts by itself once they are corrected in {file}"
+                ),
+                "AI Model Routing can't use its settings and starts by itself once they're corrected; to see what to correct, run `ck config status`.",
             ),
             // Whoever watches for the plain waiting text still finds it.
-            Self::Withheld { reason } => {
-                format!("{WAITING}: {reason}. `ck config status` shows more")
-            }
+            Self::Withheld { reason } => (
+                format!("{WAITING}: {reason}. `ck config status` shows more"),
+                "AI Model Routing can't start yet because the CortexKit service doesn't give it its settings; to see why, run `ck config status`.",
+            ),
+        };
+        Concern {
+            area: Area::Settings,
+            note,
+            summary,
         }
     }
 
     /// For health while routing works with older settings.
-    pub(crate) fn while_serving(&self) -> String {
-        match self {
-            Self::Rejected { reason, file } => format!(
-                "routing can't use the changed settings and keeps the last good ones: {reason}. Correct them in {file}"
+    pub(crate) fn while_serving(&self) -> Concern {
+        let (note, summary) = match self {
+            Self::Rejected { reason, file } => (
+                format!(
+                    "routing can't use the changed settings and keeps the last good ones: {reason}. Correct them in {file}"
+                ),
+                "AI Model Routing can't use your changed settings and keeps working with the last good ones; to see what to correct, run `ck config status`.",
             ),
-            Self::Withheld { reason } => format!(
-                "routing keeps its last settings, because the CortexKit service doesn't deliver newer ones: {reason}. `ck config status` shows more"
+            Self::Withheld { reason } => (
+                format!(
+                    "routing keeps its last settings, because the CortexKit service doesn't deliver newer ones: {reason}. `ck config status` shows more"
+                ),
+                "AI Model Routing keeps working with the settings it has because the CortexKit service doesn't give it newer ones; to see why, run `ck config status`.",
             ),
+        };
+        Concern {
+            area: Area::Settings,
+            note,
+            summary,
         }
     }
 

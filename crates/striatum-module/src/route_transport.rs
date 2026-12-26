@@ -1,6 +1,7 @@
 //! Frame dispatch and response framing.
 //! Keep the wire and runtime handoff separate from the operations it dispatches.
 
+use super::health_report::{Area, Concern};
 use super::*;
 
 /// Returns `Ok(false)` to stop the loop (graceful goodbye / EOF).
@@ -342,7 +343,7 @@ pub(super) async fn handle_control_request(
     catalog_health: &SharedCatalogHealth,
     broca_credentials: &SharedBrocaCredentials,
     quota_cache: &SharedQuotaCache,
-    problems: Vec<String>,
+    problems: Vec<Concern>,
 ) -> Result<(), ModuleError> {
     handle_control_request_with_readiness(
         frame,
@@ -364,9 +365,9 @@ pub(super) async fn handle_control_request_with_readiness(
     catalog_health: &SharedCatalogHealth,
     broca_credentials: &SharedBrocaCredentials,
     quota_cache: &SharedQuotaCache,
-    not_ready: Option<String>,
+    not_ready: Option<Concern>,
     // Faults to report in health even while routing can handle requests.
-    problems: Vec<String>,
+    problems: Vec<Concern>,
 ) -> Result<(), ModuleError> {
     let request = match serde_json::from_slice::<ModuleControlRequest>(&frame.body) {
         Ok(request) => request,
@@ -442,11 +443,11 @@ pub(super) async fn handle_control_request_with_readiness(
         ModuleControlRequest::HealthCheck {} => {
             // Unknown Broca reachability and stale quota snapshots can coexist.
             // Unmapped credential IDs remain in metrics without affecting status.
-            let (mut report, pricing_ready, trust) = broca_credentials
+            let ((mut health, broca_metrics), pricing_ready, trust) = broca_credentials
                 .lock()
                 .map(|credentials| {
                     (
-                        credentials.health_report(now_ms()),
+                        credentials.health(now_ms()),
                         credentials.billing_catalog.is_loaded(),
                         Some((
                             Arc::clone(&credentials.catalog_trust),
@@ -454,57 +455,36 @@ pub(super) async fn handle_control_request_with_readiness(
                         )),
                     )
                 })
-                .unwrap_or_else(|_| {
-                    (
-                        BrocaCredentials::default().health_report(now_ms()),
-                        false,
-                        None,
-                    )
+                .unwrap_or_else(|_| (broca_credentials::lost_health(), false, None));
+            if !pricing_ready {
+                health.add(Concern {
+                    area: Area::Prices,
+                    note: "routing pricing not ready: awaiting first billing-plane load".into(),
+                    summary: "AI Model Routing has no prices from the Model Catalog yet; new requests have to wait until they arrive, and it keeps asking by itself.",
                 });
-            let (trust, trust_detail) = match trust {
+            }
+            let (trust, distrust) = match trust {
                 Some((trust, loaded)) => trust.blocking(move |trust| trust.health(&loaded)).await,
                 None => (json!({ "state": "unchecked" }), None),
             };
-            let broca_metrics = report.metrics.take();
-            let (quota_degraded, quota_detail, quota_metrics) = match quota_cache.lock() {
+            if let Some(concern) = distrust {
+                health.add(concern);
+            }
+            let (usage, quota_metrics) = match quota_cache.lock() {
                 Ok(cache) => {
-                    let (detail, metrics) = quota_health(&cache, now_ms());
                     if cache.quota_module_absent() {
-                        (false, Some("no quota module".to_owned()), metrics)
-                    } else {
-                        (detail.is_some(), detail, metrics)
+                        health.note("no quota module");
                     }
+                    quota_health(&cache, now_ms())
                 }
                 Err(_) => (
-                    true,
-                    Some("quota cache lock poisoned".to_string()),
+                    Some(quota_cache::lost_quota()),
                     json!({ "lastError": "cache poisoned" }),
                 ),
             };
             let serving = not_ready.is_none();
-            let problems = problems.into_iter().map(|problem| (true, Some(problem)));
-            for (degrades, detail) in [
-                (
-                    true,
-                    (!pricing_ready).then(|| {
-                        "routing pricing not ready: awaiting first billing-plane load".to_string()
-                    }),
-                ),
-                (true, trust_detail.map(str::to_owned)),
-                (quota_degraded, quota_detail),
-            ]
-            .into_iter()
-            .chain(problems)
-            .chain([(true, not_ready)])
-            {
-                let Some(detail) = detail else { continue };
-                if degrades {
-                    report.status = HealthStatus::Degraded;
-                }
-                report.detail = Some(match report.detail.take() {
-                    Some(existing) => format!("{existing}; {detail}"),
-                    None => detail,
-                });
+            for concern in usage.into_iter().chain(problems).chain(not_ready) {
+                health.add(concern);
             }
             let mut catalog = catalog_health
                 .lock()
@@ -513,7 +493,7 @@ pub(super) async fn handle_control_request_with_readiness(
                     |_| json!({ "reach": "never-reached", "lastError": "health lock poisoned" }),
                 );
             catalog["trust"] = trust;
-            report.metrics = Some(json!({
+            let report = health.report(json!({
                 // False while routing still starts: requests are held, not handled.
                 "serving": serving,
                 "pricingReady": pricing_ready,

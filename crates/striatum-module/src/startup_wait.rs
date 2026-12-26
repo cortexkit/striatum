@@ -21,6 +21,7 @@ use tokio::{io::AsyncRead, sync::mpsc, time::Instant};
 
 use crate::{
     background::{closed_without_goodbye, read_next_frame},
+    health_report::{Area, Concern},
     managed_settings::{is_settings_frame, problem, Problem, Session, RETRY_AFTER_S, WAITING},
     registration_session::ClaimSession,
     repeated_failures::RepeatedFailures,
@@ -61,7 +62,7 @@ impl Trouble {
         }
     }
 
-    fn health_detail(&self) -> String {
+    fn concern(&self) -> Concern {
         match self {
             Self::Storage(fault) => storage_answers::while_starting(*fault),
             Self::Settings(problem) => problem.while_starting(),
@@ -91,11 +92,22 @@ impl WaitingFor {
         }
     }
 
-    fn health_detail(&self) -> String {
-        match (self, self.trouble()) {
-            (_, Some(trouble)) => trouble.health_detail(),
-            (Self::State(_), None) => "loading routing's saved state".into(),
-            (Self::Settings(_), None) => WAITING.into(),
+    fn concern(&self) -> Concern {
+        let (note, summary) = match (self, self.trouble()) {
+            (_, Some(trouble)) => return trouble.concern(),
+            (Self::State(_), None) => (
+                "loading routing's saved state",
+                "AI Model Routing is still starting and loads its saved data; new requests have to wait a moment, and this ends by itself.",
+            ),
+            (Self::Settings(_), None) => (
+                WAITING,
+                "AI Model Routing is still starting and waits for its settings from the CortexKit service; it goes on by itself as soon as they arrive.",
+            ),
+        };
+        Concern {
+            area: Area::Start,
+            note: note.into(),
+            summary,
         }
     }
 }
@@ -342,7 +354,7 @@ impl<'c, 'r, R: AsyncRead + Unpin + Send + 'r> StartupWait<'c, 'r, R> {
                     self.catalog_health,
                     &self.credentials,
                     self.quota_cache,
-                    Some(self.waiting_for.health_detail()),
+                    Some(self.waiting_for.concern()),
                     Vec::new(),
                 )
                 .await?;
@@ -384,7 +396,7 @@ async fn refuse_unready_request(
     let request = crate::routing_v1::parse_route_body(&frame.body).unwrap_or(Value::Null);
     let body = if request["method"] == crate::account_selection::ACCOUNT_FOR_OP {
         let (cause, message, reason) = match (waiting_for, &trouble) {
-            (_, Some(trouble)) => (trouble.cause(), trouble.refusal(), trouble.health_detail()),
+            (_, Some(trouble)) => (trouble.cause(), trouble.refusal(), trouble.concern().note),
             (WaitingFor::State(_), None) => (
                 "state_not_loaded",
                 "Routing is loading its saved state; retry shortly.".into(),
@@ -436,7 +448,7 @@ async fn refuse_unready_request(
         }
         ErrorBody {
             code: "routing_not_ready".into(),
-            message: format!("{}; retry shortly", waiting_for.health_detail()),
+            message: format!("{}; retry shortly", waiting_for.concern().note),
             detail: Some(detail),
         }
     };

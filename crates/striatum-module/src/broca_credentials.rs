@@ -15,8 +15,8 @@ use cortexkit_claustrum_client::{ListedCredential, ScopedCredentialListing};
 #[cfg(test)]
 use striatum_core::make_route_key;
 use striatum_core::ModelFact;
-use subc_protocol::session::{HealthReport, HealthStatus};
 
+use crate::health_report::{Area, Concern, Health};
 use crate::shared::Shared;
 
 /// The same maximum age as the quota snapshot: a failed poll may keep the last
@@ -497,6 +497,30 @@ pub struct CredentialData {
 pub(crate) struct ServingMethod {
     pub auth_method: Option<String>,
     pub reason: String,
+}
+
+const NOT_LISTED: &str = "credential listing unavailable";
+
+fn unknown_reach(reason: &str, summary: &'static str) -> Concern {
+    // Answers in the older request format say from this listing whether the
+    // Broca runner can be reached, so the note names that runner.
+    let runner = crate::legacy_wire::BROCA;
+    Concern {
+        area: Area::Logins,
+        note: format!("{runner} reachability unknown: {reason}"),
+        summary,
+    }
+}
+
+/// For health when a panic left the credentials locked: only a new process can
+/// use them.
+pub(crate) fn lost_health() -> (Health, serde_json::Value) {
+    let mut health = Health::default();
+    health.add(unknown_reach(
+        NOT_LISTED,
+        "After an internal error, AI Model Routing can't read the list of your logins, so new requests can fail; to repair this, run `ck module restart striatum`.",
+    ));
+    (health, CredentialData::default().health_metrics())
 }
 
 /// Explicit provider mappings win. Without them, infer membership only when
@@ -1821,50 +1845,55 @@ impl CredentialData {
         self.list_reads.send_replace(());
     }
 
-    fn fallback_reason(&self, now_ms: u64) -> Option<String> {
-        // The legacy shapes judge reach for the Broca runner from this listing.
-        let runner = crate::legacy_wire::BROCA;
-        if self.reached_at_ms.is_none() {
-            return Some(format!(
-                "{runner} reachability unknown: credential listing unavailable"
-            ));
-        }
-        if !self.listing_is_fresh(now_ms) {
-            return Some(format!(
-                "{runner} reachability unknown: credential listing stale (over 15 minutes)"
-            ));
-        }
-        if self.providers.is_empty() {
-            return Some(format!(
-                "{runner} reachability unknown: no credentials map to catalog providers"
-            ));
-        }
-        None
+    /// Why the listing doesn't tell which providers have a login.
+    fn fallback_reason(&self, now_ms: u64) -> Option<Concern> {
+        let (reason, summary) = if self.reached_at_ms.is_none() {
+            (
+                NOT_LISTED,
+                "AI Model Routing hasn't received the list of your logins from the Credential Vault yet; it keeps asking by itself and until then uses the last list it knows, if there is one.",
+            )
+        } else if !self.listing_is_fresh(now_ms) {
+            (
+                "credential listing stale (over 15 minutes)",
+                "AI Model Routing has had no answer from the Credential Vault about your logins for over 15 minutes; it uses the last list for up to a day and keeps asking by itself.",
+            )
+        } else if self.providers.is_empty() {
+            (
+                "no credentials map to catalog providers",
+                "AI Model Routing finds no login for an AI provider in the Credential Vault that it can use; if this stays, sign in with `ck auth login`.",
+            )
+        } else {
+            return None;
+        };
+        Some(unknown_reach(reason, summary))
     }
 
-    pub fn health_report(&self, now_ms: u64) -> HealthReport {
-        let mut report = HealthReport::ok();
+    pub(crate) fn health(&self, now_ms: u64) -> (Health, serde_json::Value) {
+        let mut health = Health::default();
         // A fresh computer has no sign-ins yet: the vault answered and listed
         // nothing. That is the normal first start, not a fault, so it stays
         // ok and only says why nothing is routable yet. Logins that exist but
         // map to no catalog provider still degrade health below.
         if self.listing_is_fresh(now_ms) && self.listed.is_empty() && self.unreadable == 0 {
-            report.detail = Some("no model sign-ins in the vault yet".into());
-        } else {
-            report.detail = self.fallback_reason(now_ms).or_else(|| {
-                (self.unreadable > 0).then(|| {
-                    format!(
-                        "{} reachability: {} unreadable credential rows skipped",
-                        crate::legacy_wire::BROCA,
-                        self.unreadable
-                    )
-                })
+            health.note("no model sign-ins in the vault yet");
+        } else if let Some(concern) = self.fallback_reason(now_ms) {
+            health.add(concern);
+        } else if self.unreadable > 0 {
+            health.add(Concern {
+                area: Area::Logins,
+                note: format!(
+                    "{} reachability: {} unreadable credential rows skipped",
+                    crate::legacy_wire::BROCA,
+                    self.unreadable
+                ),
+                summary: "AI Model Routing couldn't read some entries of the Credential Vault and leaves them out; it works with your other logins.",
             });
-            if report.detail.is_some() {
-                report.status = HealthStatus::Degraded;
-            }
         }
-        report.metrics = Some(serde_json::json!({
+        (health, self.health_metrics())
+    }
+
+    fn health_metrics(&self) -> serde_json::Value {
+        serde_json::json!({
             "activeCredentials": self.active,
             "unmappedCredentials": self.unmapped,
             "unmappedCredentialIds": self.unmapped_ids,
@@ -1872,8 +1901,13 @@ impl CredentialData {
             "lastReachedAtMs": self.reached_at_ms,
             "lastError": self.last_error,
             "view": self.view,
-        }));
-        report
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn health_report(&self, now_ms: u64) -> subc_protocol::session::HealthReport {
+        let (health, metrics) = self.health(now_ms);
+        health.report(metrics)
     }
 
     #[cfg(test)]
@@ -1912,7 +1946,7 @@ impl CredentialData {
             })
             .map(|fact| make_route_key(&fact.provider_id, &fact.model_id, fact.variant.as_deref()))
             .collect();
-        (routes, fallback)
+        (routes, fallback.map(|concern| concern.note))
     }
 }
 
@@ -2371,6 +2405,7 @@ mod tests {
         CredentialResolverError, CredentialResolverFuture, ListedCredential,
     };
     use serde_json::{json, Value};
+    use subc_protocol::session::HealthStatus;
 
     #[test]
     fn serving_method_prefers_roster_and_marks_mixed_rosters_ambiguous() {

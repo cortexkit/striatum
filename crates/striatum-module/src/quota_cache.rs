@@ -1,6 +1,7 @@
 //! Provider quota snapshots and their persistence.
 //! Refresh, stale-read rules, and health reporting use the same view of retained evidence.
 
+use super::health_report::{Area, Concern};
 use super::*;
 
 /// Age past which the cached quota snapshot no longer steers selection. The
@@ -126,7 +127,10 @@ pub(super) fn stale_quota_note(age_ms: u64, last_error: Option<&str>) -> String 
 
 /// A stale snapshot or a failed refresh of a known running module degrades health.
 /// Keep snapshot metrics even when the optional quota module is absent.
-pub(super) fn quota_health(cache: &QuotaCache, now_ms: u64) -> (Option<String>, serde_json::Value) {
+pub(super) fn quota_health(
+    cache: &QuotaCache,
+    now_ms: u64,
+) -> (Option<Concern>, serde_json::Value) {
     let age_ms = (cache.refreshed_at_ms > 0).then(|| now_ms.saturating_sub(cache.refreshed_at_ms));
     let stale_age = stale_quota_age_ms(cache.refreshed_at_ms, now_ms);
     let metrics = json!({
@@ -141,22 +145,38 @@ pub(super) fn quota_health(cache: &QuotaCache, now_ms: u64) -> (Option<String>, 
     if cache.quota_module_absent() {
         return (None, metrics);
     }
-    let detail = stale_age.map(|age_ms| {
-        let mut detail = format!(
+    let concern = stale_age.map(|age_ms| {
+        let mut note = format!(
             "quota snapshot stale: last successful refresh {} ago (bound {}); selection treats quota as unknown",
             render_age(age_ms),
             render_age(QUOTA_STALE_AFTER_MS)
         );
         if let Some(error) = &cache.last_error {
-            detail.push_str(&format!("; last refresh error: {error}"));
+            note.push_str(&format!("; last refresh error: {error}"));
         }
-        detail
+        Concern {
+            area: Area::Usage,
+            note,
+            summary: "AI Model Routing has had no new readings from Usage Limits for over 15 minutes; it still chooses models but may not know how much of your limits is left, and keeps trying by itself.",
+        }
     }).or_else(|| {
-        (cache.source.in_catalog() == Some(true) && !cache.available)
-            .then(|| cache.last_error.as_ref().map(|error| format!("quota refresh failed: {error}")))
-            .flatten()
+        let error = cache.last_error.as_ref()?;
+        (cache.source.in_catalog() == Some(true) && !cache.available).then(|| Concern {
+            area: Area::Usage,
+            note: format!("quota refresh failed: {error}"),
+            summary: "The last try to get readings from Usage Limits failed; AI Model Routing still chooses models but may not know how much of your limits is left, and tries again by itself.",
+        })
     });
-    (detail, metrics)
+    (concern, metrics)
+}
+
+/// For health when a panic left the cache locked: only a new process can use it.
+pub(super) fn lost_quota() -> Concern {
+    Concern {
+        area: Area::Usage,
+        note: "quota cache lock poisoned".into(),
+        summary: "After an internal error, AI Model Routing still chooses models but may not know how much of your limits is left; to repair this, run `ck module restart striatum`.",
+    }
 }
 
 /// The per-account quota state, set once when the store opens. It is a process

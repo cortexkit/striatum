@@ -255,6 +255,35 @@ async fn the_service_is_answered_during_the_load_and_requests_wait_for_its_end()
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_person_hears_what_the_start_waits_for() {
+    async fn assert_says(service: &mut Service, expected: &str) {
+        let health = service.health().await;
+        let summary = health["summary"].as_str().unwrap();
+        crate::health_report::tests::assert_for_a_person(summary);
+        assert!(summary.contains(expected), "{summary}");
+    }
+    let mut service = Service::new(true);
+    assert_says(&mut service, "loads its saved data").await;
+    service.finish_load();
+    let declare = service.request("config.declare").await;
+    assert_says(&mut service, "waits for its settings").await;
+    service
+        .reply(&declare, json!({"op":"config.declare"}))
+        .await;
+    service.request("config.get").await;
+    let settings = service.scratch.join("routing.jsonc");
+    let withheld = Problem::Withheld {
+        reason: "not approved yet".into(),
+    };
+    crate::managed_settings::set_problem(&settings, Some(withheld));
+    assert_says(&mut service, "doesn't give it its settings").await;
+    crate::managed_settings::set_problem(&settings, None);
+
+    let full = WaitingFor::State(Some(StorageFault::DiskFull)).concern();
+    assert!(full.summary.starts_with("The disk is full"), "{full:?}");
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_request_keeps_its_deadline_through_every_step_of_the_start() {
     let mut service = Service::new(true);
     service.bind(CHANNEL, 1).await;

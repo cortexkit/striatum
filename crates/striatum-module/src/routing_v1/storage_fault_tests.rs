@@ -213,9 +213,13 @@ async fn health_names_the_last_failed_write_until_one_succeeds() {
         detail.contains("routing can't save its data, because the disk is full"),
         "{detail}"
     );
+    let summary = full["summary"].as_str().unwrap();
+    assert!(summary.starts_with("The disk is full"), "{summary}");
     free_disk(&harness);
     ok(&consumer, "route.select", &select()).await;
-    assert_eq!(health(&harness).await["detail"], healthy["detail"]);
+    let freed = health(&harness).await;
+    assert_eq!(freed["detail"], healthy["detail"]);
+    assert_eq!(freed["summary"], healthy["summary"]);
 
     // The account writer commits on its own thread.
     let other = lock(&harness);

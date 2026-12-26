@@ -28,8 +28,8 @@ fn a_reason_names_the_setting_and_nothing_a_person_cannot_find() {
             }
         );
         for text in [
-            problem.while_starting(),
-            problem.while_serving(),
+            problem.while_starting().note,
+            problem.while_serving().note,
             problem.refusal(),
         ] {
             assert!(
