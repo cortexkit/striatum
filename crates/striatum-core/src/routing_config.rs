@@ -411,4 +411,10 @@ mod tests {
         assert_eq!(demand_bar(1_838.0, 0.0, DEFAULT_DEMAND_EXPONENT), 0.0);
         assert_eq!(fit_ratio(15.0, 0.0), 1.0);
     }
+
+    #[test]
+    fn fit_ratio_is_capped_at_one() {
+        assert_eq!(fit_ratio(50.0, 100.0), 0.5);
+        assert_eq!(fit_ratio(200.0, 100.0), 1.0);
+    }
 }
