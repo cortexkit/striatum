@@ -248,7 +248,18 @@ async fn an_end_that_overtakes_the_grant_gives_its_hold_back() {
         .await;
         let id = "fixture-overtaken";
         let params = on(caller_bearing, request(id));
+        let budget = subject
+            .harness()
+            .credentials()
+            .lock()
+            .unwrap()
+            .spending_tracker
+            .clone();
+        let key = (format!("reserved:{}", fixture::RUNNER_ONE), id.to_owned());
         let end = async {
+            // The handler runs on a separate thread. Starting the futures in
+            // order doesn't prove that the spending question reached the owner.
+            owner.received.notified().await;
             if release {
                 let (ty, answer) = runner
                     .call("route.account_release", &json!({"admission_id":id}))
@@ -263,9 +274,13 @@ async fn an_end_that_overtakes_the_grant_gives_its_hold_back() {
         };
         let ((ty, answer), (), ()) =
             tokio::join!(runner.call("route.account_for", &params), end, async {
-                owner.received.notified().await;
-                // Let the report reach the writer before the grant does.
-                tokio::time::sleep(Duration::from_millis(100)).await;
+                while !budget.has_waiter_for_test(&key) {
+                    assert!(
+                        !verdict.is_closed(),
+                        "the spending check ended before cancellation reached it"
+                    );
+                    tokio::task::yield_now().await;
+                }
                 verdict.send(allow()).unwrap();
             });
         assert_eq!(ty, FrameType::Response, "{answer}");
@@ -276,6 +291,32 @@ async fn an_end_that_overtakes_the_grant_gives_its_hold_back() {
             "caller={caller_bearing} release={release}"
         );
     }
+}
+
+/// A release before the question must not poison a later admission with the
+/// same id. A runner that gave up repeats the release after its own timeout.
+#[tokio::test]
+async fn a_release_before_the_question_can_be_repeated_after_the_grant() {
+    let (subject, runner) = setup(true, true).await;
+    let owner = Provider::register(
+        &subject.harness(),
+        running_owner(),
+        vec![Some(allow()), Some(json!({"released":true}))],
+    )
+    .await;
+    let id = "fixture-early-release";
+    let release = json!({"admission_id":id});
+    let (ty, first) = runner.call("route.account_release", &release).await;
+    assert_eq!(ty, FrameType::Response, "{first}");
+    assert_eq!(first["result"]["release"]["released"], false);
+    assert_eq!(first["result"]["release"]["state"], Value::Null);
+    assert!(owner.calls.lock().unwrap().is_empty());
+    let answer = granted(&runner, &request(id)).await;
+    assert_eq!(answer["budget_hold"]["hold_id"], HOLD);
+    let (ty, second) = runner.call("route.account_release", &release).await;
+    assert_eq!(ty, FrameType::Response, "{second}");
+    assert_eq!(second["result"]["release"]["released"], true);
+    assert_eq!(releases(&owner), [released(HOLD)]);
 }
 
 /// Holds are remembered in memory only. The stored answer names them, too.

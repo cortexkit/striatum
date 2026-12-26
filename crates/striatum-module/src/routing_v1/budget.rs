@@ -871,6 +871,18 @@ impl Budget {
     }
 
     #[cfg(test)]
+    pub(super) fn has_waiter_for_test(&self, key: &Key) -> bool {
+        // The admission holds one reference. Its end takes a second one
+        // before waiting for the verdict, even when no grant exists yet.
+        self.0
+            .lock()
+            .unwrap()
+            .flights
+            .get(key)
+            .is_some_and(|flight| flight.strong_count() > 1)
+    }
+
+    #[cfg(test)]
     pub(super) fn owner_for_test(&self) -> Option<String> {
         self.1.owner_for_test()
     }
