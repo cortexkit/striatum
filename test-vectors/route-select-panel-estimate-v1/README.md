@@ -17,6 +17,8 @@ UPDATE_ROUTE_SELECT_PANEL_ESTIMATE_VECTORS=1 cargo nextest run --locked \
   -E 'test(panel_estimate_serving_bytes_match_vectors)'
 ```
 
-Run the same command without the environment variable to verify exact byte
-identity, SHA256SUMS, and the directory inventory. The generator does not rewrite
-existing routing goldens or replay recordings.
+Run the same command without the environment variable to verify byte identity,
+SHA256SUMS, and the directory inventory. One text differs on purpose: the message
+in `shortfall.json` names a setting that has been replaced since, and the live
+answer names the new one. The published bytes stay, so don't regenerate them. The
+generator does not rewrite existing routing goldens or replay recordings.
