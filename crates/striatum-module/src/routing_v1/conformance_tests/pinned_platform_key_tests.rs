@@ -1,11 +1,213 @@
-use cortexkit_claustrum_client::{ListedCredential, ScopedCredentialListing};
+use cortexkit_claustrum_client::{
+    ChargeBasis, ChargeBasisSource, ListedCredential, ScopedCredentialListing,
+};
 
+use super::budget_tests::{allow, running_owner, Provider};
 use super::*;
 use crate::routing_v1::{consumers, runners::DescribeCache};
 
 const MODEL: &str = "gpt-6-luna";
 const PLATFORM: &str = "openai-platform";
 const KEY: &str = "apikey:openai";
+
+#[tokio::test]
+async fn covered_platform_key_is_automatic_and_admitted_without_a_spending_ask() {
+    let harness = bench_fixture_with_keys("covered-platform-key", vec![covered_key()]);
+    assert!(harness.store().get_facts().unwrap().is_empty());
+    publish_openai_plane(&harness, &catalog());
+    load_catalog(&harness, &catalog());
+
+    let tracker = Provider::register(&harness, running_owner(), vec![Some(allow())]).await;
+    let broca = harness.bind(reserved("broca"), None).await;
+    let mason = harness.bind(reserved("prefrontal"), None).await;
+    let user = harness.bind(json!({"kind":"direct"}), None).await;
+    let request = json!({"consumer":"prefrontal.mason", "requirements":{"iq":0}, "detail":true});
+    let (frame, selected) = mason.call("route.select", &request).await;
+    assert_eq!(
+        frame,
+        FrameType::Response,
+        "automatic covered alias: {selected}"
+    );
+    assert_eq!(
+        selected["result"]["route"]["provider"], PLATFORM,
+        "{selected}"
+    );
+    assert_eq!(selected["result"]["route"]["model"], MODEL, "{selected}");
+    let (frame, admitted) = broca
+        .call(
+            "route.account_for",
+            &json!({
+                "provider":PLATFORM, "model":MODEL, "conversation_key":"plan-conversation",
+                "admission_id":"plan-admission", "initial_input_bytes":4096,
+                "decision_id":selected["result"]["decision_id"],
+            }),
+        )
+        .await;
+    assert_eq!(frame, FrameType::Response, "{admitted}");
+    assert_eq!(
+        admitted["result"]["account"]["credential_id"], KEY,
+        "{admitted}"
+    );
+    assert!(tracker.calls.lock().unwrap().is_empty());
+
+    let (frame, picker) = user
+        .call("route.head_choices", &json!({"runner_module":"broca"}))
+        .await;
+    assert_eq!(frame, FrameType::Response, "{picker}");
+    let models = picker["result"]["models"].as_array().unwrap();
+    assert_eq!(models.len(), 1, "{picker}");
+    assert_eq!(models[0]["provider"], PLATFORM, "{picker}");
+    assert_eq!(models[0]["billing"], "subscription", "{picker}");
+    assert_eq!(models[0]["pin_only"], false, "{picker}");
+    for consumer in [
+        "prefrontal.mason",
+        "prefrontal.sidekick",
+        "magic-context.summary",
+    ] {
+        let (frame, preview) = user
+            .call("route.what_if", &json!({"consumer":consumer,"iqs":[0]}))
+            .await;
+        assert_eq!(frame, FrameType::Response, "{consumer}: {preview}");
+        let pick = &preview["result"]["results"][0]["pick"];
+        assert_eq!(
+            pick["route"],
+            format!("{PLATFORM}/{MODEL}"),
+            "{consumer}: {preview}"
+        );
+        assert_eq!(pick["billing"], "subscription", "{consumer}: {preview}");
+    }
+    let (frame, page) = user.call("route.settings_page", &json!({})).await;
+    assert_eq!(frame, FrameType::Response, "{page}");
+    let plan = page["result"]["plans"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|plan| plan["id"] == PLATFORM)
+        .unwrap();
+    assert_eq!(plan["billing"], "subscription", "{plan}");
+    assert!(plan["paid_automatic"].is_null(), "{plan}");
+    assert!(!harness.config_path_for_test().exists());
+
+    harness.edit_config(|config| config["providers"][PLATFORM] = json!({"subscription":false}));
+    let (frame, refused) = mason.call("route.select", &request).await;
+    assert_eq!(
+        frame,
+        FrameType::Error,
+        "subscription=false must restore pin-only: {refused}"
+    );
+    let (frame, preview) = user
+        .call(
+            "route.what_if",
+            &json!({"consumer":"prefrontal.mason","iqs":[0]}),
+        )
+        .await;
+    assert_eq!(frame, FrameType::Response, "{preview}");
+    let point = &preview["result"]["results"][0];
+    assert!(point["pick"].is_null(), "{preview}");
+    assert!(
+        point["excluded"].as_array().unwrap().iter().any(|entry| {
+            entry["route"] == format!("{PLATFORM}/{MODEL}") && entry["setting"] == "built_in"
+        }),
+        "{preview}"
+    );
+    let (frame, admitted) = broca
+        .call(
+            "route.account_for",
+            &json!({
+                "provider":PLATFORM, "model":MODEL, "conversation_key":"paid-conversation",
+                "admission_id":"paid-admission", "initial_input_bytes":4096,
+            }),
+        )
+        .await;
+    assert_eq!(frame, FrameType::Response, "{admitted}");
+    let calls = tracker.calls.lock().unwrap();
+    assert_eq!(calls.len(), 1, "{calls:?}");
+    assert_eq!(calls[0]["method"], "budget.verdict");
+}
+
+#[tokio::test]
+async fn mixed_platform_keys_admit_only_the_covered_key_for_automatic_work() {
+    let metered = ListedCredential {
+        id: "apikey:openai:metered-sibling".into(),
+        charge_basis: ChargeBasis::MeteredApi,
+        ..platform_key()
+    };
+    let harness = bench_fixture_with_keys("mixed-platform-keys", vec![metered, covered_key()]);
+    publish_openai_plane(&harness, &catalog());
+    load_catalog(&harness, &catalog());
+
+    let tracker = Provider::register(&harness, running_owner(), vec![]).await;
+    let mason = harness.bind(reserved("prefrontal"), None).await;
+    let broca = harness.bind(reserved("broca"), None).await;
+    let (frame, selected) = mason
+        .call(
+            "route.select",
+            &json!({
+                "consumer":"prefrontal.mason", "requirements":{"iq":0},
+            }),
+        )
+        .await;
+    assert_eq!(frame, FrameType::Response, "{selected}");
+    assert_eq!(
+        selected["result"]["route"]["provider"], PLATFORM,
+        "{selected}"
+    );
+    assert!(
+        selected["result"]["runner"]["auth"]["credential_id"].is_null(),
+        "{selected}"
+    );
+    let (frame, admitted) = broca
+        .call(
+            "route.account_for",
+            &json!({
+                "provider":PLATFORM, "model":MODEL, "conversation_key":"fixture-mixed",
+                "admission_id":"fixture-mixed", "initial_input_bytes":4096,
+                "decision_id":selected["result"]["decision_id"],
+            }),
+        )
+        .await;
+    assert_eq!(frame, FrameType::Response, "{admitted}");
+    assert_eq!(
+        admitted["result"]["account"]["credential_id"], KEY,
+        "{admitted}"
+    );
+    assert!(tracker.calls.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_gateway_borrowing_platform_models_stays_metered() {
+    let gateway = ListedCredential {
+        id: "gateway:example".into(),
+        auth_method: Some("gateway".into()),
+        categories: vec!["llm-gateway".into()],
+        ..covered_key()
+    };
+    let harness = bench_fixture_with_keys("gateway-platform-models", vec![gateway]);
+    let mut snapshot = catalog();
+    snapshot["login_methods"][0]["auth_methods"] = json!(["gateway"]);
+    publish_plane(&harness, &snapshot, "gateway");
+    load_catalog(&harness, &snapshot);
+    let mason = harness.bind(reserved("prefrontal"), None).await;
+    let (frame, refused) = mason
+        .call(
+            "route.select",
+            &json!({
+                "consumer":"prefrontal.mason", "requirements":{"iq":0}, "detail":true,
+            }),
+        )
+        .await;
+    assert_eq!(frame, FrameType::Error, "{refused}");
+    let user = harness.bind(json!({"kind":"direct"}), None).await;
+    let (frame, picker) = user
+        .call("route.head_choices", &json!({"runner_module":"broca"}))
+        .await;
+    assert_eq!(frame, FrameType::Response, "{picker}");
+    let models = picker["result"]["models"].as_array().unwrap();
+    assert_eq!(models.len(), 1, "{picker}");
+    assert_eq!(models[0]["provider"], PLATFORM, "{picker}");
+    assert_eq!(models[0]["billing"], "per_token", "{picker}");
+    assert_eq!(models[0]["pin_only"], true, "{picker}");
+}
 
 #[tokio::test]
 async fn absent_settings_selects_and_admits_pinned_openai_platform_key() {
@@ -212,6 +414,31 @@ fn select_pin() -> Value {
 }
 
 fn bench_fixture(label: &str) -> Arc<Harness> {
+    bench_fixture_with_keys(label, vec![platform_key()])
+}
+
+fn platform_key() -> ListedCredential {
+    ListedCredential {
+        id: KEY.into(),
+        credential_type: "apikey".into(),
+        auth_method: Some("apikey".into()),
+        categories: vec!["llm-provider".into(), "media-provider".into()],
+        provider_ids: vec![PLATFORM.into()],
+        serves: vec!["openai".into()],
+        state: "active".into(),
+        ..Default::default()
+    }
+}
+
+fn covered_key() -> ListedCredential {
+    ListedCredential {
+        charge_basis: ChargeBasis::SubscriptionIncluded,
+        charge_basis_source: ChargeBasisSource::Override,
+        ..platform_key()
+    }
+}
+
+fn bench_fixture_with_keys(label: &str, keys: Vec<ListedCredential>) -> Arc<Harness> {
     let harness = Harness::without_settings(label);
     assert!(!harness.config_path_for_test().exists());
     let config = harness.operator_config();
@@ -219,16 +446,7 @@ fn bench_fixture(label: &str) -> Arc<Harness> {
     assert!(config.v1_consumers().is_empty());
     let listing = ScopedCredentialListing {
         view: "bench-vault".into(),
-        credentials: vec![ListedCredential {
-            id: KEY.into(),
-            credential_type: "apikey".into(),
-            auth_method: Some("apikey".into()),
-            categories: vec!["llm-provider".into(), "media-provider".into()],
-            provider_ids: vec![PLATFORM.into()],
-            serves: vec!["openai".into()],
-            state: "active".into(),
-            ..Default::default()
-        }],
+        credentials: keys,
         ..Default::default()
     };
     let now = crate::now_ms();
@@ -276,9 +494,13 @@ fn load_catalog(harness: &Harness, catalog: &Value) {
 }
 
 fn publish_openai_plane(harness: &Harness, catalog: &Value) {
+    publish_plane(harness, catalog, "apikey");
+}
+
+fn publish_plane(harness: &Harness, catalog: &Value, method: &str) {
     let model_key = format!("openai/{MODEL}");
     let plane = json!({
-        "plane":{"provider_id":"openai", "auth_method":"apikey", "kind":"upstream"},
+        "plane":{"provider_id":"openai", "auth_method":method, "kind":"upstream"},
         "models":{(&model_key):catalog["models"][&model_key]},
     });
     let shared = harness.credentials();
@@ -299,7 +521,13 @@ fn install_broca(credentials: &mut BrocaCredentials, now: u64) {
         {"module_id":"broca", "nonce_verified":true, "incarnation":"daemon-a", "spawn":7,
             "role_declarations":{"routing/v1":hello}},
         {"module_id":"ck-bench", "nonce_verified":true,
-            "role_declarations":{"routing/v1":{"consumers":[{"name":"ck-bench"}]}}}
+            "role_declarations":{"routing/v1":{"consumers":[{"name":"ck-bench"}]}}},
+        {"module_id":"prefrontal", "nonce_verified":true,
+            "role_declarations":{"routing/v1":{"consumers":[
+                {"name":"prefrontal.mason"}, {"name":"prefrontal.sidekick"}
+            ]}}},
+        {"module_id":"magic-context", "nonce_verified":true,
+            "role_declarations":{"routing/v1":{"consumers":[{"name":"magic-context.summary"}]}}}
     ]);
     consumers::replace_catalog(&modules);
     let mut cache = DescribeCache::default();

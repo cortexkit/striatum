@@ -8,6 +8,8 @@
 //! subscription includes its usage; a key the vault records as metered, or
 //! whose cost setting is unknown, is pay-per-use. A gateway is never
 //! plan-covered by its cost setting: it bills the upstream API's metered rates.
+//! Borrowing a catalog supplies model facts, not coverage. Only direct API keys
+//! keep their own coverage rule when their route borrows model facts.
 //!
 //! Every place that classes an account reads the class through this module, so
 //! account selection, the head picker's billing label, the built-in pin-only
@@ -16,31 +18,35 @@
 use std::collections::{BTreeMap, HashSet};
 
 use cortexkit_claustrum_client::{ChargeBasis, ListedCredential};
-use striatum_core::provider_model_spec::SpecResolver;
+use striatum_core::provider_model_spec::{CompiledSpecs, SpecResolver};
 use striatum_core::ModelFact;
 
 use crate::broca_credentials::{credential_serves_fact, AuthCatalog, CredentialData};
 
 /// An API key whose vault cost setting says a subscription includes its usage.
 pub(crate) fn key_plan_covered(row: &ListedCredential) -> bool {
-    row.auth_method.as_deref() == Some("apikey")
-        && row.charge_basis == ChargeBasis::SubscriptionIncluded
+    is_direct_key(row) && row.charge_basis == ChargeBasis::SubscriptionIncluded
 }
 
-/// The class a credential has when no routing setting names its route.
-fn default_plan_covered(row: &ListedCredential) -> bool {
-    row.credential_type == "oauth" || key_plan_covered(row)
+fn is_direct_key(row: &ListedCredential) -> bool {
+    row.auth_method.as_deref() == Some("apikey")
 }
 
 /// Whether `row` is plan-covered on the route or capacity `key`. `specs` holds
 /// the routing settings' subscription marks; an explicit mark wins over the
-/// credential's own class.
+/// credential's own class. A borrowed route uses its own key, not the target's
+/// coverage. Other login methods on borrowed routes remain pay-per-use.
 pub(crate) fn row_plan_covered(
     specs: &(impl SpecResolver + ?Sized),
     key: &str,
     row: &ListedCredential,
+    borrowed: bool,
 ) -> bool {
-    specs.resolve(key, default_plan_covered(row))
+    if is_direct_key(row) {
+        specs.resolve(key, key_plan_covered(row))
+    } else {
+        !borrowed && specs.resolve(key, row.credential_type == "oauth")
+    }
 }
 
 /// The same rule for a route as a whole, for the built-in pin-only rule:
@@ -68,18 +74,23 @@ pub(crate) fn extend_subscription_keys(
     );
 }
 
-/// The route keys in `facts` that an active API key serves whose cost setting
-/// says a subscription includes it. A provider that borrows another
-/// provider's catalog rows (a key in `targets`) is left out: its keys bill
-/// their own metered rates, as the account class treats them.
+/// Route keys served by an active, plan-covered API key. With no `specs`, this
+/// records the key's own cost setting for callers that apply settings later.
 pub(crate) fn key_plan_covered_routes(
     credentials: &CredentialData,
     facts: &[ModelFact],
     targets: &BTreeMap<String, String>,
+    specs: Option<&CompiledSpecs>,
 ) -> HashSet<String> {
-    let rows = credentials.listed_credentials();
-    // Most listings have no such key; skip the per-route matching then.
-    if !rows.iter().any(key_plan_covered) {
+    let rows: Vec<_> = credentials
+        .listed_credentials()
+        .iter()
+        .filter(|row| match specs {
+            Some(_) => is_direct_key(row),
+            None => key_plan_covered(row),
+        })
+        .collect();
+    if rows.is_empty() {
         return HashSet::new();
     }
     let mut catalog: AuthCatalog = facts.iter().collect();
@@ -88,13 +99,21 @@ pub(crate) fn key_plan_covered_routes(
         .retain(|provider| !targets.contains_key(provider));
     facts
         .iter()
-        .filter(|fact| !targets.contains_key(&fact.provider_id))
-        .filter(|fact| {
-            rows.iter().any(|row| {
-                key_plan_covered(row) && credential_serves_fact(row, fact, &catalog, credentials)
-            })
+        .filter_map(|fact| {
+            let route = striatum_core::fact_route_keys(fact);
+            rows.iter()
+                .any(|row| {
+                    specs.is_none_or(|specs| {
+                        row_plan_covered(
+                            specs,
+                            &route.capacity_key,
+                            row,
+                            targets.contains_key(&fact.provider_id),
+                        )
+                    }) && credential_serves_fact(row, fact, &catalog, credentials)
+                })
+                .then_some(route.route_key)
         })
-        .map(|fact| striatum_core::fact_route_key(fact))
         .collect()
 }
 

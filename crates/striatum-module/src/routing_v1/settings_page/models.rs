@@ -412,11 +412,10 @@ fn plan_class(
         return (model.billing, model.billing());
     }
     let specs = &config.compiled_routing_policy().subscription;
-    let covered = !borrows_models
-        && logins
-            .values()
-            .flatten()
-            .any(|row| crate::plan_coverage::row_plan_covered(specs, provider, row));
+    let covered = logins
+        .values()
+        .flatten()
+        .any(|row| crate::plan_coverage::row_plan_covered(specs, provider, row, borrows_models));
     let billing = if covered {
         RouteBilling::Subscription
     } else {

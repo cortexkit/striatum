@@ -587,15 +587,21 @@ async fn api_key_alias_needs_a_runner_serves_entry() {
 }
 
 #[tokio::test]
-async fn borrowed_api_key_alias_marked_as_subscription_stays_hidden() {
+async fn borrowed_api_key_alias_marked_as_subscription_stays_separate() {
     let alias = "example-coding-plan";
     let harness = api_key_alias_fixture(alias, true);
     harness.edit_config(|config| {
         config["providers"][alias] = json!({"subscription":true});
     });
     let reply = query(&harness, "broca").await;
-    assert_eq!(ids(&reply), ["openai/a-head"], "{reply}");
-    assert_eq!(reply["models"][0]["billing"], "subscription");
+    assert_eq!(
+        ids(&reply),
+        ["example-coding-plan/a-head", "openai/a-head"],
+        "{reply}"
+    );
+    for model in reply["models"].as_array().unwrap() {
+        assert_eq!(model["billing"], "subscription");
+    }
 }
 
 #[tokio::test]

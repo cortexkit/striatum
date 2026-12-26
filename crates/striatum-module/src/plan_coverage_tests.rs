@@ -37,7 +37,7 @@ fn an_unmarked_api_key_takes_its_class_from_its_cost_setting() {
         (ChargeBasis::Unknown, false),
     ] {
         assert_eq!(
-            row_plan_covered(&none, key, &row("key", "apikey", basis)),
+            row_plan_covered(&none, key, &row("key", "apikey", basis), false),
             covered,
             "{basis:?}"
         );
@@ -47,12 +47,14 @@ fn an_unmarked_api_key_takes_its_class_from_its_cost_setting() {
     assert!(!row_plan_covered(
         &none,
         key,
-        &row("gateway", "gateway", ChargeBasis::SubscriptionIncluded)
+        &row("gateway", "gateway", ChargeBasis::SubscriptionIncluded),
+        false,
     ));
     assert!(row_plan_covered(
         &none,
         key,
-        &row("login", "oauth", ChargeBasis::MeteredApi)
+        &row("login", "oauth", ChargeBasis::MeteredApi),
+        false,
     ));
 }
 
@@ -64,27 +66,58 @@ fn a_subscription_mark_overrides_the_keys_cost_setting() {
     assert!(!row_plan_covered(
         &specs(&["-fixture-provider"]),
         key,
-        &included
+        &included,
+        false,
     ));
     assert!(!row_plan_covered(
         &specs(&["-fixture-provider/model"]),
         key,
-        &included
+        &included,
+        false,
     ));
     assert!(row_plan_covered(
         &specs(&["fixture-provider"]),
         key,
-        &metered
+        &metered,
+        false,
     ));
     assert!(row_plan_covered(
         &specs(&["-fixture-provider", "fixture-provider/model"]),
         key,
-        &metered
+        &metered,
+        false,
     ));
     assert!(route_plan_covered(None, true));
     assert!(!route_plan_covered(None, false));
     assert!(!route_plan_covered(Some(false), true));
     assert!(route_plan_covered(Some(true), false));
+}
+
+#[test]
+fn a_borrowed_route_uses_its_own_marks_and_only_direct_keys_are_covered() {
+    let key = "fixture-alias/model";
+    let included = row("key", "apikey", ChargeBasis::SubscriptionIncluded);
+    let metered = row("sibling", "apikey", ChargeBasis::MeteredApi);
+    let upstream_only = specs(&["fixture-provider"]);
+    assert!(row_plan_covered(&upstream_only, key, &included, true));
+    assert!(!row_plan_covered(&upstream_only, key, &metered, true));
+
+    let marked = specs(&["fixture-alias"]);
+    assert!(row_plan_covered(&marked, key, &metered, true));
+    assert!(!row_plan_covered(
+        &specs(&["fixture-alias", "-fixture-alias/model"]),
+        key,
+        &included,
+        true,
+    ));
+    for method in ["gateway", "oauth", "unknown"] {
+        assert!(!row_plan_covered(
+            &marked,
+            key,
+            &row("other", method, ChargeBasis::SubscriptionIncluded),
+            true,
+        ));
+    }
 }
 
 #[test]
@@ -106,15 +139,18 @@ fn whole_route_coverage_follows_the_serving_keys_and_the_marks() {
         crate::now_ms(),
     );
     let targets = BTreeMap::from([("fixture-alias".to_string(), "fixture-provider".to_string())]);
-    let covered = key_plan_covered_routes(&credentials, &[fact, borrowed], &targets);
+    let covered = key_plan_covered_routes(&credentials, &[fact, borrowed], &targets, None);
     assert_eq!(
         covered,
-        HashSet::from(["fixture-provider/model".to_string()])
+        HashSet::from([
+            "fixture-provider/model".to_string(),
+            "fixture-alias/model".to_string()
+        ])
     );
 
     let mut keys = HashSet::new();
     extend_subscription_keys(&mut keys, &specs(&["-fixture-provider"]), &covered);
-    assert!(keys.is_empty());
+    assert_eq!(keys, HashSet::from(["fixture-alias/model".to_string()]));
     extend_subscription_keys(&mut keys, &specs(&[]), &covered);
     assert_eq!(keys, covered);
 }

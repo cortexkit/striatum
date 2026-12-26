@@ -31,8 +31,8 @@ const BUDGET_MODULE: &str = "fixture-spending-owner";
 const HOLD: &str = "fixture-budget-hold";
 const EXPIRES: u64 = 1_900_000_000_000;
 
-struct Provider {
-    calls: Arc<Mutex<Vec<Value>>>,
+pub(super) struct Provider {
+    pub(super) calls: Arc<Mutex<Vec<Value>>>,
     received: Arc<tokio::sync::Notify>,
     warm_ups: Arc<Mutex<Vec<Value>>>,
     warm_received: Arc<tokio::sync::Notify>,
@@ -68,7 +68,11 @@ async fn send_reply_bytes(stream: &mut TcpStream, request: &Frame, ty: FrameType
 }
 
 impl Provider {
-    async fn register(harness: &Harness, modules: Value, answers: Vec<Option<Value>>) -> Self {
+    pub(super) async fn register(
+        harness: &Harness,
+        modules: Value,
+        answers: Vec<Option<Value>>,
+    ) -> Self {
         Self::script(
             harness,
             modules,
@@ -252,7 +256,7 @@ enum Reply {
     RefuseWire(&'static [u8]),
 }
 
-fn running_owner() -> Value {
+pub(super) fn running_owner() -> Value {
     json!([{"module_id":BUDGET_MODULE,"state":"running","capabilities":{"provides":["budget/v1"]},"roles":[],"control_ops":[]}])
 }
 
@@ -388,7 +392,7 @@ fn limit() -> Value {
     json!({"scope":"overall","period":"day","limit_nanos":1_000_000,"spent_nanos":1_000_000,"resets_at_ms":EXPIRES})
 }
 
-fn allow() -> Value {
+pub(super) fn allow() -> Value {
     json!({"decision":"allow","hold_id":HOLD,"hold_expires_at_ms":EXPIRES})
 }
 
