@@ -146,7 +146,10 @@ async fn an_unused_renewal_or_reassignment_leaves_the_runs_hold_open() {
     observe(&runner, false, "run_finished", "fixture-moved", "end-2").await;
     let calls = owner.calls.lock().unwrap();
     assert_eq!(calls.len(), 3, "{calls:?}");
-    assert_eq!(calls[2]["params"]["request_id"], "fixture-moved");
+    assert_eq!(
+        calls[2]["params"]["request_id"],
+        super::account_change_tests::reassignment_extension(&calls[2]["params"])
+    );
     assert_eq!(calls[2]["params"]["hold_id"], HOLD);
 }
 

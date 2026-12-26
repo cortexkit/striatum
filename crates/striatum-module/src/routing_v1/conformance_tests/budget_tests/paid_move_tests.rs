@@ -1,0 +1,732 @@
+//! A run moves to another key that is paid by use while routing doesn't know the
+//! run's hold: routing was restarted, or an answer of the Spending Tracker got
+//! lost. The tracker answers a repeated request id with the hold it has, whatever
+//! login the question names, so only a question of its own checks the new key.
+
+use super::account_change_tests::{key_refused, started, under_pin};
+use super::*;
+use sha2::{Digest, Sha256};
+
+const RUN: &str = "fixture-run";
+const SILENT: Reply = Reply::Refuse("internal");
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Form {
+    Continue,
+    Reassign,
+    /// A reassignment that names its caller goes to another handler.
+    CallerBearing,
+}
+use Form::*;
+
+const FORMS: [Form; 3] = [Continue, Reassign, CallerBearing];
+
+fn no_hold() -> Value {
+    json!({"decision":"allow"})
+}
+
+fn refuse() -> Value {
+    json!({"decision":"refuse","limit":limit()})
+}
+
+fn card() -> Value {
+    json!({"decision":"pending","limit":limit(),"card_id":"fixture-card"})
+}
+
+fn has_released() -> Value {
+    json!({"released":true})
+}
+
+fn principal() -> String {
+    format!("reserved:{}", fixture::RUNNER_ONE)
+}
+
+/// The documented form of the id under which a move extends the run's hold,
+/// written out here so that a change of it fails.
+pub(super) fn extension_id(run: &str, kind: &str, step: &str, credential: &str) -> String {
+    let mut hash = Sha256::new();
+    for part in [
+        "striatum/budget-move/v1",
+        &principal(),
+        run,
+        kind,
+        step,
+        credential,
+    ] {
+        hash.update((part.len() as u64).to_le_bytes());
+        hash.update(part);
+    }
+    format!("move-{:x}", hash.finalize())
+}
+
+async fn three_keys() -> (KitSubject, Route) {
+    let (subject, _) = setup(true, false).await;
+    let mut catalog = fixture::continue_catalog();
+    catalog
+        .models
+        .iter_mut()
+        .find(|model| model.route_key() == fixture::HOLD_FIRST)
+        .unwrap()
+        .priced_per_token = true;
+    for account in &mut catalog.accounts {
+        account.method = "apikey".into();
+    }
+    let mut third = catalog.accounts[0].clone();
+    third.account_id = "account-3".into();
+    third.credential_id = "credential-3".into();
+    catalog.accounts.push(third);
+    subject.configure_catalog(&catalog).await.unwrap();
+    let runner = subject
+        .harness()
+        .bind(reserved(fixture::RUNNER_ONE), None)
+        .await;
+    (subject, runner)
+}
+
+async fn tracker(subject: &KitSubject, answers: Vec<Reply>) -> Provider {
+    Provider::script(&subject.harness(), running_owner(), answers).await
+}
+
+/// Nothing that the spending checks keep in memory outlives a restart.
+fn restart(subject: &KitSubject, owner: &Provider) {
+    let shared = subject.harness().credentials();
+    let mut credentials = shared.lock().unwrap();
+    credentials.spending_tracker = Default::default();
+    credentials
+        .spending_tracker
+        .replace_catalog(&running_owner(), &owner.consumer);
+}
+
+/// Start the run on its first key, and return the request that moves it away.
+async fn start(runner: &Route, form: Form) -> (Value, Value) {
+    if form == Continue {
+        return start_continuation(runner, RUN).await;
+    }
+    let first = started(runner).await;
+    key_refused(runner, &first).await;
+    let mut moved = under_pin("fixture-moved", "reassign", &first);
+    if form == CallerBearing {
+        moved["caller"] = json!({"runner":fixture::RUNNER_ONE});
+    }
+    (first, moved)
+}
+
+/// The next attempt at the move. A continuation that got an answer is asked
+/// again under a new selection; a refused reassignment keeps its admission id.
+fn again(form: Form, params: &Value, attempt: usize) -> Value {
+    let mut params = params.clone();
+    if form == Continue {
+        params["selection_id"] = json!(format!("fixture-move-{attempt}"));
+    }
+    params
+}
+
+fn extension(form: Form, params: &Value, credential: &Value) -> String {
+    let (kind, step) = match form {
+        Continue => ("continuation", &params["selection_id"]),
+        _ => ("reassignment", &params["admission_id"]),
+    };
+    extension_id(
+        RUN,
+        kind,
+        step.as_str().unwrap(),
+        credential.as_str().unwrap(),
+    )
+}
+
+async fn refused(runner: &Route, form: Form, params: &Value) -> Value {
+    let (ty, answer) = runner.call("route.account_for", params).await;
+    if form == Continue {
+        assert_eq!(ty, FrameType::Response, "{form:?}: {answer}");
+        assert_eq!(answer["result"]["kind"], "hold", "{form:?}: {answer}");
+        assert_eq!(
+            answer["result"]["routing_code"], "spend_limit_reached",
+            "{answer}"
+        );
+        return answer["result"]["detail"].clone();
+    }
+    assert_eq!(ty, FrameType::Error, "{form:?}: {answer}");
+    assert_eq!(answer["code"], "spend_limit_reached", "{form:?}: {answer}");
+    answer["detail"].clone()
+}
+
+async fn granted(runner: &Route, form: Form, params: &Value) -> Value {
+    let (ty, answer) = runner.call("route.account_for", params).await;
+    assert_eq!(ty, FrameType::Response, "{form:?}: {answer}");
+    if form == Continue {
+        assert_eq!(answer["result"]["kind"], "offer", "{answer}");
+    }
+    answer["result"].clone()
+}
+
+fn login_changed((ty, answer): &(FrameType, Value)) {
+    assert_eq!(*ty, FrameType::Error, "{answer}");
+    assert_eq!(answer["code"], "account_selection_unavailable", "{answer}");
+}
+
+fn calls(owner: &Provider) -> Vec<Value> {
+    owner.calls.lock().unwrap().clone()
+}
+
+fn releases(owner: &Provider) -> usize {
+    let released = json!({"method":"budget.release","params":{"hold_id":HOLD}});
+    let calls = calls(owner);
+    let of_any = calls
+        .iter()
+        .filter(|call| call["method"] == "budget.release");
+    assert!(of_any.clone().all(|call| *call == released), "{calls:?}");
+    of_any.count()
+}
+
+async fn finish(runner: &Route, id: &str, event: &str) {
+    let (ty, answer) = runner
+        .call(
+            "route.account_observe",
+            &json!({"kind":"run_finished","event_id":event,"admission_id":id}),
+        )
+        .await;
+    assert_eq!(ty, FrameType::Response, "{answer}");
+}
+
+/// The question that looks for the run's hold names nothing that the tracker
+/// could check or reserve for a key.
+fn looks_for_hold(call: &Value) {
+    assert_eq!(call["method"], "budget.verdict", "{call}");
+    let ask = &call["params"];
+    assert_eq!(ask["request_id"], RUN, "{ask}");
+    assert_eq!(ask["kind"], "model", "{ask}");
+    assert_eq!(ask["est_cost_nanos"], 0, "{ask}");
+    assert_eq!(ask["card"], "never", "{ask}");
+    for left_out in [
+        "credential_id",
+        "hold_id",
+        "max_cost_nanos",
+        "media",
+        "est_covers",
+    ] {
+        assert!(ask.get(left_out).is_none(), "{left_out}: {ask}");
+    }
+}
+
+fn checks_new_key(call: &Value, first: &Value) {
+    let ask = &call["params"];
+    assert!(ask["credential_id"].is_string(), "{ask}");
+    assert_ne!(
+        ask["credential_id"], first["account"]["credential_id"],
+        "{ask}"
+    );
+    assert!(ask["est_cost_nanos"].as_u64().unwrap() > 0, "{ask}");
+    assert!(ask.get("card").is_none(), "its own card policy: {ask}");
+}
+
+/// The tracker returns the old key's hold for the run's id. That is no answer
+/// about the new key, whose limit refuses the move.
+#[tokio::test]
+async fn a_hold_found_after_a_restart_doesnt_hide_the_new_keys_limit() {
+    for form in FORMS {
+        let (subject, runner) = setup(true, false).await;
+        let owner = tracker(
+            &subject,
+            vec![
+                Reply::Now(allow()),
+                Reply::Now(allow()),
+                Reply::Now(refuse()),
+                Reply::Now(allow()),
+            ],
+        )
+        .await;
+        let (first, params) = start(&runner, form).await;
+        restart(&subject, &owner);
+        let detail = refused(&runner, form, &params).await;
+        assert_eq!(detail, json!({"limit":limit()}), "{form:?}");
+        if form != Continue {
+            no_admission(&subject, "fixture-moved");
+        }
+        let asked = calls(&owner);
+        assert_eq!(asked.len(), 3, "{form:?}: {asked:?}");
+        looks_for_hold(&asked[1]);
+        checks_new_key(&asked[2], &first);
+        let ask = &asked[2]["params"];
+        assert_eq!(ask["hold_id"], HOLD);
+        assert_eq!(
+            ask["request_id"],
+            extension(form, &params, &ask["credential_id"])
+        );
+
+        // The hold is known again, so the next attempt only asks about the key.
+        let params = again(form, &params, 2);
+        let answer = granted(&runner, form, &params).await;
+        let asked = calls(&owner);
+        assert_eq!(asked.len(), 4, "{form:?}: {asked:?}");
+        assert_eq!(asked[3]["params"]["hold_id"], HOLD);
+        if form == Continue {
+            assert_eq!(answer["credential_id"], asked[3]["params"]["credential_id"]);
+        } else {
+            assert_eq!(answer["budget_hold"], first["budget_hold"]);
+            assert_eq!(
+                asked[3]["params"]["request_id"], asked[2]["params"]["request_id"],
+                "the same move onto the same key"
+            );
+        }
+    }
+}
+
+/// A limit can stand on the new key alone. Without a hold to extend, that key
+/// is asked about under the run's id, where the run's cost is matched.
+#[tokio::test]
+async fn a_move_without_a_hold_asks_about_the_new_key_under_the_runs_id() {
+    for form in FORMS {
+        for limited in [false, true] {
+            let (subject, runner) = setup(true, false).await;
+            let owner = tracker(
+                &subject,
+                vec![
+                    Reply::Now(no_hold()),
+                    Reply::Now(no_hold()),
+                    Reply::Now(if limited { refuse() } else { allow() }),
+                ],
+            )
+            .await;
+            let (first, params) = start(&runner, form).await;
+            if limited {
+                refused(&runner, form, &params).await;
+            } else {
+                let answer = granted(&runner, form, &params).await;
+                if form != Continue {
+                    assert_eq!(answer["budget_hold"]["hold_id"], HOLD);
+                }
+            }
+            let asked = calls(&owner);
+            assert_eq!(asked.len(), 3, "{form:?}: {asked:?}");
+            looks_for_hold(&asked[1]);
+            checks_new_key(&asked[2], &first);
+            assert_eq!(asked[2]["params"]["request_id"], RUN);
+            assert!(asked[2]["params"].get("hold_id").is_none());
+        }
+    }
+}
+
+fn list(subject: &KitSubject, view: &str, rows: Vec<cortexkit_claustrum_client::ListedCredential>) {
+    let shared = subject.harness().credentials();
+    shared.lock().unwrap().apply_listing(
+        &ScopedCredentialListing {
+            view: view.into(),
+            credentials: rows,
+            ..Default::default()
+        },
+        crate::now_ms(),
+    );
+}
+
+/// Routing got the tracker's answer but couldn't record the move, so the runner
+/// repeats it. Whoever repeats it for the same key must reserve nothing twice, and
+/// for another key must not get the first one's answer.
+#[tokio::test]
+async fn a_repeated_move_keeps_its_id_for_the_same_key_only() {
+    for form in FORMS {
+        for same_key in [true, false] {
+            let (subject, runner) = three_keys().await;
+            let (verdict, waiting) = tokio::sync::oneshot::channel();
+            let owner = tracker(
+                &subject,
+                vec![
+                    Reply::Now(allow()),
+                    Reply::Now(allow()),
+                    Reply::Wait(waiting),
+                    Reply::Now(allow()),
+                    Reply::Now(if same_key { allow() } else { refuse() }),
+                ],
+            )
+            .await;
+            let (_, params) = start(&runner, form).await;
+            restart(&subject, &owner);
+            let rows = {
+                let shared = subject.harness().credentials();
+                let credentials = shared.lock().unwrap();
+                credentials.listed_credentials().to_vec()
+            };
+            let (answer, ()) = tokio::join!(runner.call("route.account_for", &params), async {
+                while owner.calls.lock().unwrap().len() < 3 {
+                    owner.received.notified().await;
+                }
+                let chosen = calls(&owner)[2]["params"]["credential_id"].clone();
+                withdraw_credential(&subject, chosen.as_str().unwrap());
+                verdict.send(allow()).unwrap();
+            });
+            login_changed(&answer);
+            assert_eq!(releases(&owner), 0, "{form:?}: the run still needs it");
+
+            restart(&subject, &owner);
+            if same_key {
+                list(&subject, "fixture-key-is-back", rows);
+                granted(&runner, form, &params).await;
+            } else {
+                refused(&runner, form, &params).await;
+            }
+            let asked = calls(&owner);
+            assert_eq!(asked.len(), 5, "{form:?}: {asked:?}");
+            looks_for_hold(&asked[3]);
+            let ids = [2, 4].map(|call: usize| {
+                let ask = &asked[call]["params"];
+                assert_eq!(ask["hold_id"], HOLD);
+                let id = extension(form, &params, &ask["credential_id"]);
+                assert_eq!(ask["request_id"], json!(id), "{form:?}");
+                id
+            });
+            assert_eq!(ids[0] == ids[1], same_key, "{form:?}: {asked:?}");
+        }
+    }
+}
+
+/// A card can be open for the run, or a limit reached, when routing looks for the
+/// hold. The tracker refuses the search then and leaves the card alone. Routing
+/// asks nothing more, so it neither takes that card for its own nor closes it.
+#[tokio::test]
+async fn a_refused_search_ends_the_move_and_leaves_an_open_card_alone() {
+    for form in FORMS {
+        let (subject, runner) = setup(true, false).await;
+        let owner = tracker(
+            &subject,
+            vec![
+                Reply::Now(no_hold()),
+                Reply::Now(refuse()),
+                Reply::Now(refuse()),
+            ],
+        )
+        .await;
+        let (_, params) = start(&runner, form).await;
+        restart(&subject, &owner);
+        for attempt in [1, 2] {
+            let detail = refused(&runner, form, &again(form, &params, attempt)).await;
+            assert_eq!(detail, json!({"limit":limit()}), "{form:?}");
+            let asked = calls(&owner);
+            assert_eq!(asked.len(), 1 + attempt, "{form:?}: {asked:?}");
+            looks_for_hold(&asked[attempt]);
+        }
+        finish(&runner, RUN, "end").await;
+        assert_eq!(calls(&owner).len(), 3, "{form:?}: nothing to take back");
+    }
+}
+
+/// The card was open before this move asked, for whatever key the run's id named
+/// first. Its approval finds the hold and doesn't check the key of this move.
+#[tokio::test]
+async fn an_older_card_of_the_run_doesnt_approve_the_new_key() {
+    for form in FORMS {
+        // Only a card that the tracker has filed before has these members.
+        for filed in [
+            json!({"approval":{"elicitation_id":"el_1"}}),
+            json!({"card_expires_at_ms":EXPIRES}),
+        ] {
+            let mut older = card();
+            older
+                .as_object_mut()
+                .unwrap()
+                .extend(filed.as_object().unwrap().clone());
+            let (subject, runner) = setup(true, false).await;
+            let owner = tracker(
+                &subject,
+                vec![
+                    Reply::Now(no_hold()),
+                    Reply::Now(no_hold()),
+                    Reply::Now(older.clone()),
+                    Reply::Now(older),
+                    Reply::Now(allow()),
+                    Reply::Now(refuse()),
+                ],
+            )
+            .await;
+            let (first, params) = start(&runner, form).await;
+            restart(&subject, &owner);
+            for attempt in [1, 2] {
+                let detail = refused(&runner, form, &again(form, &params, attempt)).await;
+                assert_eq!(detail["card_id"], "fixture-card", "{form:?}");
+            }
+            let params = again(form, &params, 3);
+            let detail = refused(&runner, form, &params).await;
+            assert_eq!(detail, json!({"limit":limit()}), "{form:?}");
+            let asked = calls(&owner);
+            assert_eq!(asked.len(), 6, "{form:?}: {asked:?}");
+            looks_for_hold(&asked[1]);
+            checks_new_key(&asked[2], &first);
+            assert_eq!(asked[2]["params"]["request_id"], RUN);
+            assert_eq!(asked[3], asked[2], "the open card's own question");
+            assert_eq!(asked[4], asked[2], "the open card's own question");
+            checks_new_key(&asked[5], &first);
+            let ask = &asked[5]["params"];
+            assert_eq!(ask["hold_id"], HOLD);
+            assert_eq!(
+                ask["request_id"],
+                extension(form, &params, &ask["credential_id"])
+            );
+        }
+    }
+}
+
+/// A second reassignment of the run gets the card that the first one opened for
+/// another key, because both ask under the run's id.
+#[tokio::test]
+async fn a_card_of_one_reassignment_doesnt_approve_the_key_of_the_next() {
+    let (subject, runner) = three_keys().await;
+    let owner = tracker(
+        &subject,
+        [
+            no_hold(),
+            no_hold(),
+            card(),
+            no_hold(),
+            card(),
+            allow(),
+            refuse(),
+        ]
+        .map(Reply::Now)
+        .into(),
+    )
+    .await;
+    let (first, params) = start(&runner, Reassign).await;
+    refused(&runner, Reassign, &params).await;
+    let carded = calls(&owner)[2]["params"]["credential_id"].clone();
+    withdraw_credential(&subject, carded.as_str().unwrap());
+
+    let next = under_pin("fixture-moved-again", "reassign", &first);
+    for _ in 0..2 {
+        refused(&runner, Reassign, &next).await;
+    }
+    let asked = calls(&owner);
+    assert_eq!(asked.len(), 7, "{asked:?}");
+    assert_eq!(asked[5], asked[4], "the open card's own question");
+    let ask = &asked[6]["params"];
+    assert_ne!(ask["credential_id"], carded, "{asked:?}");
+    assert_eq!(ask["hold_id"], HOLD);
+    assert_eq!(
+        ask["request_id"],
+        extension(Reassign, &next, &ask["credential_id"])
+    );
+}
+
+/// The person approved a key that is gone by now. The next key has its own limit.
+#[tokio::test]
+async fn an_approval_for_one_key_isnt_used_for_another() {
+    for form in FORMS {
+        for held in [false, true] {
+            let (subject, runner) = three_keys().await;
+            let mut answers = if held {
+                vec![Reply::Now(allow())]
+            } else {
+                vec![Reply::Now(no_hold()), Reply::Now(no_hold())]
+            };
+            answers.extend([card(), allow(), refuse()].map(Reply::Now));
+            let card_call = answers.len() - 3;
+            let owner = tracker(&subject, answers).await;
+            let (_, params) = start(&runner, form).await;
+            refused(&runner, form, &again(form, &params, 1)).await;
+            let approved = calls(&owner)[card_call]["params"]["credential_id"].clone();
+            withdraw_credential(&subject, approved.as_str().unwrap());
+
+            let params = again(form, &params, 2);
+            login_changed(&runner.call("route.account_for", &params).await);
+            refused(&runner, form, &params).await;
+            let asked = calls(&owner);
+            assert_eq!(asked.len(), card_call + 3, "{form:?}: {asked:?}");
+            assert_eq!(asked[card_call + 1], asked[card_call], "{form:?}");
+            let ask = &asked[card_call + 2]["params"];
+            assert_ne!(ask["credential_id"], approved, "{form:?}: {asked:?}");
+            assert_eq!(ask["hold_id"], HOLD, "{form:?}: {asked:?}");
+            assert_eq!(
+                ask["request_id"],
+                extension(form, &params, &ask["credential_id"])
+            );
+        }
+    }
+}
+
+/// An open hold counts as spent when it expires. A runner whose answer named the
+/// hold gives it back itself; one that never heard of it can't.
+#[tokio::test]
+async fn the_end_of_a_run_gives_back_a_found_hold_only_if_no_answer_named_it() {
+    for form in FORMS {
+        for named in [false, true] {
+            let (subject, runner) = setup(true, false).await;
+            let owner = tracker(
+                &subject,
+                vec![
+                    if named { Reply::Now(allow()) } else { SILENT },
+                    Reply::Now(allow()),
+                    Reply::Now(refuse()),
+                    Reply::Now(has_released()),
+                ],
+            )
+            .await;
+            let (first, params) = start(&runner, form).await;
+            assert_eq!(first.get("budget_hold").is_some(), named);
+            restart(&subject, &owner);
+            refused(&runner, form, &params).await;
+            assert_eq!(releases(&owner), 0, "{form:?}: the run goes on");
+            finish(&runner, RUN, "end-1").await;
+            finish(&runner, RUN, "end-2").await;
+            assert_eq!(releases(&owner), usize::from(!named), "{form:?}");
+        }
+    }
+}
+
+/// Without an answer about the new key the move goes on, as with any first
+/// question. Nobody was told of the hold, so routing gives it back at the end of
+/// the last admission that uses it.
+#[tokio::test]
+async fn a_found_hold_outlives_a_silent_extension_until_the_moved_run_ends() {
+    for form in FORMS {
+        let (subject, runner) = setup(true, false).await;
+        let owner = tracker(
+            &subject,
+            vec![
+                SILENT,
+                Reply::Now(allow()),
+                SILENT,
+                Reply::Now(has_released()),
+            ],
+        )
+        .await;
+        let (_, params) = start(&runner, form).await;
+        let answer = granted(&runner, form, &params).await;
+        assert!(answer.get("budget_hold").is_none(), "{form:?}: {answer}");
+        finish(&runner, RUN, "end-1").await;
+        if form != Continue {
+            assert_eq!(releases(&owner), 0, "{form:?}: the moved run needs it");
+            finish(&runner, "fixture-moved", "end-2").await;
+        }
+        assert_eq!(releases(&owner), 1, "{form:?}");
+    }
+}
+
+/// A tracker that can't be asked for the hold is like one that isn't there.
+#[tokio::test]
+async fn a_move_goes_on_when_the_tracker_doesnt_answer_the_search() {
+    for form in FORMS {
+        let (subject, runner) = setup(true, false).await;
+        let owner = tracker(&subject, vec![Reply::Now(allow()), SILENT]).await;
+        let (_, params) = start(&runner, form).await;
+        restart(&subject, &owner);
+        granted(&runner, form, &params).await;
+        let asked = calls(&owner);
+        assert_eq!(asked.len(), 2, "{form:?}: {asked:?}");
+        looks_for_hold(&asked[1]);
+    }
+}
+
+/// The reassignment waits under its own admission id, so the end of the run
+/// doesn't wait for it. The hold that arrives afterwards has no run any more.
+#[tokio::test]
+async fn a_run_that_ends_during_the_search_leaves_no_hold_behind() {
+    for form in [Reassign, CallerBearing] {
+        for named in [false, true] {
+            let (subject, runner) = setup(true, false).await;
+            let (verdict, waiting) = tokio::sync::oneshot::channel();
+            let owner = tracker(
+                &subject,
+                vec![
+                    if named { Reply::Now(allow()) } else { SILENT },
+                    Reply::Wait(waiting),
+                    Reply::Now(has_released()),
+                ],
+            )
+            .await;
+            let (_, params) = start(&runner, form).await;
+            restart(&subject, &owner);
+            let (answer, ()) = tokio::join!(runner.call("route.account_for", &params), async {
+                while owner.calls.lock().unwrap().len() < 2 {
+                    owner.received.notified().await;
+                }
+                finish(&runner, RUN, "end").await;
+                verdict.send(allow()).unwrap();
+            });
+            login_changed(&answer);
+            no_admission(&subject, "fixture-moved");
+            assert_eq!(calls(&owner).len(), 2 + usize::from(!named), "{form:?}");
+            assert_eq!(releases(&owner), usize::from(!named), "{form:?}");
+        }
+    }
+}
+
+/// Settings that change during the second question don't lead to a second search
+/// or a second reservation.
+#[tokio::test]
+async fn a_settings_change_keeps_the_answer_about_an_unchanged_move() {
+    let output_limit = |config: &mut Value, tokens: u64| {
+        config["model_limits"][fixture::HOLD_FIRST] = json!({"output_tokens":tokens});
+    };
+    for form in FORMS {
+        for held in [false, true] {
+            let (subject, runner) = setup(true, false).await;
+            subject
+                .harness()
+                .edit_config(|config| output_limit(config, 8_000));
+            let (verdict, waiting) = tokio::sync::oneshot::channel();
+            let found = || Reply::Now(if held { allow() } else { no_hold() });
+            let owner = tracker(&subject, vec![found(), found(), Reply::Wait(waiting)]).await;
+            let (_, params) = start(&runner, form).await;
+            restart(&subject, &owner);
+            let (answer, ()) = tokio::join!(granted(&runner, form, &params), async {
+                while owner.calls.lock().unwrap().len() < 3 {
+                    owner.received.notified().await;
+                }
+                subject
+                    .harness()
+                    .replace_settings(|config| output_limit(config, 4_000));
+                verdict.send(allow()).unwrap();
+            });
+            assert_eq!(
+                answer["limits"]["output_tokens"], 4_000,
+                "{form:?}: {answer}"
+            );
+            assert_eq!(calls(&owner).len(), 3, "{form:?} held={held}");
+        }
+    }
+}
+
+/// Both questions share the 300 ms that a request may wait. The clock stands
+/// still except where the test moves it, so a second full wait would never end.
+#[tokio::test]
+async fn both_questions_of_a_move_share_one_wait() {
+    let (subject, runner) = setup(true, false).await;
+    let (found, waiting) = tokio::sync::oneshot::channel();
+    let owner = tracker(
+        &subject,
+        vec![Reply::Now(allow()), Reply::Wait(waiting), Reply::Never],
+    )
+    .await;
+    let (_, params) = start(&runner, Continue).await;
+    restart(&subject, &owner);
+    // A blocking task that is still at work keeps Tokio from moving the clock
+    // by itself. It ends after a real while, so a hanging request fails here.
+    let (done, wait) = std::sync::mpsc::channel::<()>();
+    let watchdog =
+        tokio::task::spawn_blocking(move || wait.recv_timeout(Duration::from_secs(20)).is_ok());
+    let asked = |count: usize| {
+        let owner = &owner;
+        async move {
+            while owner.calls.lock().unwrap().len() < count {
+                owner.received.notified().await;
+            }
+        }
+    };
+    tokio::time::pause();
+    let answer = async {
+        let answer = granted(&runner, Continue, &params).await;
+        done.send(()).unwrap();
+        answer
+    };
+    let ((), _, in_time) = tokio::join!(
+        async {
+            asked(2).await;
+            tokio::time::advance(Duration::from_millis(200)).await;
+            found.send(allow()).unwrap();
+            asked(3).await;
+            tokio::time::advance(Duration::from_millis(101)).await;
+        },
+        answer,
+        watchdog,
+    );
+    tokio::time::resume();
+    assert!(in_time.unwrap(), "the second question waited longer");
+    assert_eq!(calls(&owner).len(), 3);
+}

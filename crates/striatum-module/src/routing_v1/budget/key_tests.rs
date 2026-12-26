@@ -1,18 +1,31 @@
-use super::{continuation_budget_key, AdmissionError, Estimate, Pass, Phase};
+use super::moves::{extension_id, Move};
+use super::{AdmissionError, Estimate, Pass, Phase};
 use serde_json::json;
 use std::sync::Arc;
 
 #[test]
-fn a_long_admission_id_gets_a_bounded_stable_extension_key() {
+fn an_extension_id_is_bounded_and_belongs_to_one_move_onto_one_key() {
+    let id = |principal: &str, run: &str, step, key| {
+        extension_id(&(principal.into(), run.into()), step, key)
+    };
+    let continuation = |selection| Move::Continuation { selection };
     let run = "a".repeat(128);
-    let first = continuation_budget_key(&run, 0);
-    assert_eq!(
-        continuation_budget_key("fixture-run", 0),
-        "fixture-run:continue-1"
-    );
-    assert_eq!(first, continuation_budget_key(&run, 0));
-    assert_ne!(first, continuation_budget_key(&run, 1));
-    assert!(first.starts_with("continue-"));
+    let first = id("runner", &run, continuation("move"), "key-b");
+    assert_eq!(first, id("runner", &run, continuation("move"), "key-b"));
+    let reassignment = Move::Reassignment { admission: "move" };
+    for other in [
+        id("runner", &run, continuation("move"), "key-c"),
+        id("runner", &run, continuation("next"), "key-b"),
+        id("runner", &run, reassignment, "key-b"),
+        id("runner", "other", continuation("move"), "key-b"),
+        id("other", &run, continuation("move"), "key-b"),
+        // The same bytes, divided differently.
+        id("runner", &run, continuation("movek"), "ey-b"),
+    ] {
+        assert_ne!(first, other);
+    }
+    assert!(!first.contains("key-b"), "the login stays out of the id");
+    assert!(first.starts_with("move-"));
     assert!(first.len() <= 128);
     assert!(first.bytes().all(|byte| (0x21..=0x7e).contains(&byte)));
 }

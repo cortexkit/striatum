@@ -459,6 +459,7 @@ async fn account_for_under(
                     Question {
                         surface,
                         original,
+                        selection: selection_id,
                         caller,
                         card: requested_card(params)
                             .or_else(|| purchased_credit_card(deps, selection)),

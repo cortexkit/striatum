@@ -3,14 +3,16 @@
 //! The Spending Tracker replays the exact `budget.verdict`, `budget.release`,
 //! and `budget.withdraw` bodies routing sends. This test captures those bodies
 //! from real routing handlers and compares them byte for byte with
-//! `test-vectors/route-budget-requests-v1/`. The fake owner answers with
+//! `test-vectors/route-budget-requests-v1.1/`. The fake owner answers with
 //! synthetic holds and cards; the request bytes come from the transport,
-//! not a re-encoded copy.
+//! not a re-encoded copy. The first set, `test-vectors/route-budget-requests-v1/`,
+//! stays as published. Its questions about runs that move to another key are out
+//! of date; every other file in it is the same.
 
 use super::*;
 use cortexkit_role_budget::BUDGET_RUN_ESTIMATE_CAPABILITY;
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use sha2::{Digest, Sha256};
 use std::collections::VecDeque;
@@ -168,6 +170,7 @@ const NOW: u64 = 1_800_000_000_000;
 const SAMPLE_HOLD_ALLOW: &str = "sample-hold-allow";
 const SAMPLE_HOLD_PENDING: &str = "sample-hold-pending";
 const SAMPLE_HOLD_EXTEND: &str = "sample-hold-extend";
+const SAMPLE_HOLD_FOUND: &str = "sample-hold-found";
 const SAMPLE_HOLD_MOVED: &str = "sample-hold-moved";
 const SAMPLE_CARD_PENDING: &str = "sample-card-pending";
 const SAMPLE_CARD_FRESH: &str = "sample-card-fresh";
@@ -421,8 +424,10 @@ async fn capture_continuation_extend(samples: &mut BTreeMap<String, Vec<u8>>) {
     assert_eq!(proposed["method"], Value::Null);
     assert_eq!(calls[1]["method"], "budget.verdict");
     assert_eq!(proposed["hold_id"], SAMPLE_HOLD_EXTEND);
-    assert_eq!(proposed["request_id"], format!("{id}:continue-1"));
-    assert_stamped(proposed, &format!("{id}:continue-1"));
+    assert_stamped(
+        proposed,
+        &move_id(id, "continuation", "sample-move-extend", proposed),
+    );
     samples.insert(
         "05-continuation-extend.request.json".into(),
         requests[1].clone(),
@@ -431,6 +436,104 @@ async fn capture_continuation_extend(samples: &mut BTreeMap<String, Vec<u8>>) {
         "05-continuation-extend.reply.json".into(),
         reply_bytes(&refused),
     );
+}
+
+fn move_id(run: &str, kind: &str, step: &str, ask: &Value) -> String {
+    let credential = ask["credential_id"].as_str().unwrap();
+    super::paid_move_tests::extension_id(run, kind, step, credential)
+}
+
+/// The question that looks for the hold of a run that moves.
+fn assert_looks_for_hold(call: &Value, run: &str) {
+    assert_eq!(call["method"], "budget.verdict");
+    let ask = &call["params"];
+    assert!(ask["decision_id"].as_str().is_some_and(|id| !id.is_empty()));
+    assert_eq!(
+        *ask,
+        json!({"request_id":run,"kind":"model","est_cost_nanos":0,"card":"never",
+            "agent_id":"fixture-head-agent","project_id":"fixture-project",
+            "decision_id":ask["decision_id"]})
+    );
+}
+
+/// Routing forgot the run's hold, so it looks for it before it asks about the
+/// key that the run moves to, whose limit refuses.
+async fn capture_found_hold(samples: &mut BTreeMap<String, Vec<u8>>, reassign: bool) {
+    let _guards = install_deterministic_clocks();
+    let (subject, _) = setup(true, false).await;
+    let runner = bind_sample_head(&subject.harness()).await;
+    let found = sample_allow(SAMPLE_HOLD_FOUND);
+    let refused = sample_refuse();
+    let owner = RawOwner::register(
+        &subject.harness(),
+        running_owner(),
+        vec![
+            Some(found.clone()),
+            Some(found.clone()),
+            Some(refused.clone()),
+        ],
+    )
+    .await;
+    let (id, kind, step, names) = if reassign {
+        (
+            "sample-run-reassigned",
+            "reassignment",
+            "sample-reassignment",
+            ["10-reassignment-find-hold", "11-reassignment-extend"],
+        )
+    } else {
+        (
+            "sample-run-restarted",
+            "continuation",
+            "sample-move-restarted",
+            [
+                "08-continuation-find-hold",
+                "09-continuation-extend-found-hold",
+            ],
+        )
+    };
+    let (original, mut moved) = start_sample_continuation(&runner, id, step).await;
+    if reassign {
+        let refused_key = json!({"kind":"credential_refused","event_id":"sample-key-refused",
+            "admission_id":id,"provider_code":"billing_exhausted",
+            "credential_id":original["account"]["credential_id"]});
+        let (ty, answer) = runner.call("route.account_observe", &refused_key).await;
+        assert_eq!(ty, FrameType::Response, "{answer}");
+        moved = request(step);
+        moved["conversation_key"] = json!(id);
+        moved["mode"] = json!("reassign");
+        moved["expected_pin"] = json!({"id":original["pin"]["id"],
+            "generation":original["pin"]["generation"]});
+    }
+    subject
+        .harness()
+        .credentials()
+        .lock()
+        .unwrap()
+        .spending_tracker
+        .forget_holds_for_test();
+    let (_, answer) = runner.call("route.account_for", &moved).await;
+    let code = if reassign {
+        &answer["code"]
+    } else {
+        &answer["result"]["routing_code"]
+    };
+    assert_eq!(code, "spend_limit_reached", "{answer}");
+    let requests = owner.requests.lock().unwrap().clone();
+    let calls = parsed(&requests);
+    assert_eq!(calls.len(), 3, "{calls:?}");
+    assert_looks_for_hold(&calls[1], id);
+    let ask = &calls[2]["params"];
+    assert_eq!(ask["hold_id"], SAMPLE_HOLD_FOUND);
+    assert_stamped(ask, &move_id(id, kind, step, ask));
+    assert_ne!(ask["credential_id"], original["account"]["credential_id"]);
+    for (name, request, reply) in [
+        (names[0], &requests[1], &found),
+        (names[1], &requests[2], &refused),
+    ] {
+        samples.insert(format!("{name}.request.json"), request.clone());
+        samples.insert(format!("{name}.reply.json"), reply_bytes(reply));
+    }
 }
 
 async fn capture_continuation_fresh(samples: &mut BTreeMap<String, Vec<u8>>) {
@@ -442,7 +545,7 @@ async fn capture_continuation_fresh(samples: &mut BTreeMap<String, Vec<u8>>) {
     let owner = RawOwner::register(
         &subject.harness(),
         running_owner(),
-        vec![Some(open), Some(card.clone())],
+        vec![Some(open.clone()), Some(open.clone()), Some(card.clone())],
     )
     .await;
     let id = "sample-run-fresh";
@@ -453,18 +556,27 @@ async fn capture_continuation_fresh(samples: &mut BTreeMap<String, Vec<u8>>) {
     assert_eq!(held["result"]["detail"]["card_id"], SAMPLE_CARD_FRESH);
     let requests = owner.requests.lock().unwrap().clone();
     let calls = parsed(&requests);
-    assert_eq!(calls.len(), 2, "{calls:?}");
-    let proposed = &calls[1]["params"];
-    assert_eq!(calls[1]["method"], "budget.verdict");
+    assert_eq!(calls.len(), 3, "{calls:?}");
+    assert_looks_for_hold(&calls[1], id);
+    let proposed = &calls[2]["params"];
+    assert_eq!(calls[2]["method"], "budget.verdict");
     assert_eq!(proposed["request_id"], id);
     assert!(proposed.get("hold_id").is_none());
     assert_stamped(proposed, id);
     samples.insert(
-        "06-continuation-fresh.request.json".into(),
+        "06-continuation-find-no-hold.request.json".into(),
         requests[1].clone(),
     );
     samples.insert(
-        "06-continuation-fresh.reply.json".into(),
+        "06-continuation-find-no-hold.reply.json".into(),
+        reply_bytes(&open),
+    );
+    samples.insert(
+        "07-continuation-fresh.request.json".into(),
+        requests[2].clone(),
+    );
+    samples.insert(
+        "07-continuation-fresh.reply.json".into(),
         reply_bytes(&card),
     );
 }
@@ -526,11 +638,11 @@ async fn capture_release_moved_login(samples: &mut BTreeMap<String, Vec<u8>>) {
     );
     let released = json!({"released": true});
     samples.insert(
-        "07-release-moved-login.request.json".into(),
+        "12-release-moved-login.request.json".into(),
         requests[1].clone(),
     );
     samples.insert(
-        "07-release-moved-login.reply.json".into(),
+        "12-release-moved-login.reply.json".into(),
         reply_bytes(&released),
     );
 }
@@ -566,11 +678,11 @@ async fn capture_withdraw_pending_admission(samples: &mut BTreeMap<String, Vec<u
         json!({"method":"budget.withdraw","params":{"request_id":id}})
     );
     samples.insert(
-        "08-withdraw-pending-admission.request.json".into(),
+        "13-withdraw-pending-admission.request.json".into(),
         requests[1].clone(),
     );
     samples.insert(
-        "08-withdraw-pending-admission.reply.json".into(),
+        "13-withdraw-pending-admission.reply.json".into(),
         reply_bytes(&withdrawn),
     );
 }
@@ -582,15 +694,21 @@ async fn capture_all() -> BTreeMap<String, Vec<u8>> {
     capture_pending_recheck(&mut samples).await;
     capture_continuation_extend(&mut samples).await;
     capture_continuation_fresh(&mut samples).await;
+    capture_found_hold(&mut samples, false).await;
+    capture_found_hold(&mut samples, true).await;
     capture_release_moved_login(&mut samples).await;
     capture_withdraw_pending_admission(&mut samples).await;
     samples
 }
 
-fn verify(samples: BTreeMap<String, Vec<u8>>, vector_set: &str, update_var: &str) {
-    let directory = Path::new(env!("CARGO_MANIFEST_DIR"))
+fn vector_set(name: &str) -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../test-vectors")
-        .join(vector_set);
+        .join(name)
+}
+
+fn verify(samples: BTreeMap<String, Vec<u8>>, set: &str, update_var: &str) {
+    let directory = vector_set(set);
     let update = std::env::var_os(update_var).is_some();
     let mut expected: BTreeSet<_> = samples.keys().cloned().collect();
     expected.extend(["README.md".into(), "SHA256SUMS".into()]);
@@ -629,12 +747,63 @@ fn verify(samples: BTreeMap<String, Vec<u8>>, vector_set: &str, update_var: &str
 #[tokio::test]
 async fn serving_bytes_match_tagged_vectors() {
     let samples = capture_all().await;
-    assert_eq!(samples.len(), 16);
+    assert_eq!(samples.len(), 26);
+    // Whatever isn't about a move is still what the first set published.
+    let published = vector_set("route-budget-requests-v1");
+    for (then, now) in [
+        ("01-admission-allow", "01-admission-allow"),
+        ("02-admission-refuse", "02-admission-refuse"),
+        ("03-admission-pending", "03-admission-pending"),
+        (
+            "04-admission-pending-recheck",
+            "04-admission-pending-recheck",
+        ),
+        ("07-release-moved-login", "12-release-moved-login"),
+        (
+            "08-withdraw-pending-admission",
+            "13-withdraw-pending-admission",
+        ),
+    ] {
+        for part in ["request", "reply"] {
+            assert_eq!(
+                std::fs::read(published.join(format!("{then}.{part}.json"))).unwrap(),
+                samples[&format!("{now}.{part}.json")],
+                "{then}.{part}"
+            );
+        }
+    }
     verify(
         samples,
-        "route-budget-requests-v1",
+        "route-budget-requests-v1.1",
         "UPDATE_ROUTE_BUDGET_REQUESTS_VECTORS",
     );
+}
+
+/// The Spending Tracker's tests replay `route-budget-requests-v1`, so its files
+/// stay what they were.
+#[test]
+fn the_published_first_set_is_unchanged() {
+    let directory = vector_set("route-budget-requests-v1");
+    let sums = std::fs::read_to_string(directory.join("SHA256SUMS")).unwrap();
+    assert_eq!(
+        format!("{:x}", Sha256::digest(&sums)),
+        "6fa9f285d4d920c01292f20f307e1227787bd08c31cdf11b90f6915b89932bff"
+    );
+    let listed: BTreeSet<_> = sums
+        .lines()
+        .map(|line| {
+            let (sum, name) = line.split_once("  ").unwrap();
+            let bytes = std::fs::read(directory.join(name)).unwrap();
+            assert_eq!(format!("{:x}", Sha256::digest(bytes)), sum, "{name}");
+            name.to_owned()
+        })
+        .collect();
+    let present: BTreeSet<_> = std::fs::read_dir(&directory)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .filter(|name| name != "SHA256SUMS")
+        .collect();
+    assert_eq!(listed, present);
 }
 
 async fn capture_decision_admission(

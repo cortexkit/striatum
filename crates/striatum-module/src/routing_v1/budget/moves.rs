@@ -1,0 +1,177 @@
+//! What is special about moving a run to another key that is paid by use.
+//!
+//! The Spending Tracker answers a repeated request id with the hold or the card
+//! that this id already has, without a look at the login. So a run's own id can
+//! find the run's hold, but it can't check the limit of the key that the run
+//! moves to. That takes a question that extends the hold under an id of its own.
+
+use std::sync::{Arc, OnceLock, Weak};
+
+use cortexkit_role_budget::{CardPolicy, Kind, VerdictReply, VerdictRequest};
+use cortexkit_role_routing::account::BudgetHold;
+use sha2::{Digest, Sha256};
+
+use super::{Budget, Key, RunHold, Standing, State};
+
+/// How a run moves, with the id that the runner gave this move.
+#[derive(Clone, Copy)]
+pub(super) enum Move<'a> {
+    Continuation { selection: &'a str },
+    Reassignment { admission: &'a str },
+}
+
+/// The request id under which a move extends the hold of its run. A repeat of
+/// the same move gets the same id, also from a routing that was restarted, so it
+/// reserves nothing twice. The id changes with the key, because an answer about
+/// one key says nothing about the limit of another.
+pub(super) fn extension_id(run: &Key, step: Move<'_>, credential_id: &str) -> String {
+    let (kind, id) = match step {
+        Move::Continuation { selection } => ("continuation", selection),
+        Move::Reassignment { admission } => ("reassignment", admission),
+    };
+    let mut hash = Sha256::new();
+    for part in [
+        "striatum/budget-move/v1",
+        &run.0,
+        &run.1,
+        kind,
+        id,
+        credential_id,
+    ] {
+        hash.update((part.len() as u64).to_le_bytes());
+        hash.update(part);
+    }
+    format!("move-{:x}", hash.finalize())
+}
+
+/// The question that finds the run's hold when routing doesn't know it. It
+/// names no login and no cost, so it neither checks nor reserves anything for
+/// the key that the run moves to, and it opens no card: a person could only
+/// approve nothing with it. `proposed` is the question about that key.
+pub(super) fn recovery_question(run: &str, proposed: &VerdictRequest) -> VerdictRequest {
+    let mut request = VerdictRequest::new(run, Kind::Model, 0);
+    request.agent_id.clone_from(&proposed.agent_id);
+    request.project_id.clone_from(&proposed.project_id);
+    request.decision_id.clone_from(&proposed.decision_id);
+    request.card = Some(CardPolicy::Never);
+    request
+}
+
+/// Filled when a run ends while a move of it still waits for the Spending
+/// Tracker, with the hold that the run's own answer named. A reassignment waits
+/// under its own admission id, so the end of the run doesn't wait for it.
+pub(super) type EndWatch = Arc<OnceLock<Option<BudgetHold>>>;
+pub(super) type EndWatches = std::collections::HashMap<Key, Weak<OnceLock<Option<BudgetHold>>>>;
+
+/// The run ended before its hold could be kept for it.
+pub(super) struct RunEnded {
+    /// Nobody else knows this hold, so routing has to give it back.
+    pub(super) left_behind: bool,
+}
+
+impl State {
+    pub(super) fn watch_end(&mut self, run: &Key) -> EndWatch {
+        self.moving.retain(|_, watch| watch.strong_count() != 0);
+        if let Some(watch) = self.moving.get(run).and_then(Weak::upgrade) {
+            return watch;
+        }
+        let watch = EndWatch::default();
+        self.moving.insert(run.clone(), Arc::downgrade(&watch));
+        watch
+    }
+
+    /// Whether the open card in `reply` was there before `request` asked for the
+    /// first time about a key under the run's own id. Such a card is about
+    /// whatever key that id named first. The owner's first answer about a card
+    /// never names its Approvals card or its end, because it files it only then.
+    pub(super) fn is_older_card(
+        &self,
+        admission: &Key,
+        request: &VerdictRequest,
+        reply: &VerdictReply,
+    ) -> bool {
+        let asks_about_another_key = |(other, prior): (&Key, &Standing)| {
+            other != admission
+                && other.0 == admission.0
+                && prior.request.request_id == request.request_id
+                && prior.request.credential_id != request.credential_id
+        };
+        reply.approval.is_some()
+            || reply.card_expires_at_ms.is_some()
+            || self
+                .standing
+                .iter()
+                .chain(&self.continuation_pending)
+                .any(asks_about_another_key)
+    }
+
+    /// Tell the moves of `run` that it ended.
+    pub(super) fn note_end(&mut self, run: &Key, named: Option<&BudgetHold>) {
+        if let Some(watch) = self.moving.remove(run).and_then(|watch| watch.upgrade()) {
+            let _ = watch.set(named.cloned());
+        }
+    }
+
+    /// The hold of a run that is over, if routing found it and no answer told
+    /// the runner about it. Nobody else would give it back.
+    pub(super) fn take_unannounced(
+        &mut self,
+        run: &Key,
+        named: Option<&BudgetHold>,
+    ) -> Option<RunHold> {
+        let known = self.holds.get(run)?;
+        if !known.unannounced || named.is_some_and(|named| named.hold_id == known.hold.hold_id) {
+            return None;
+        }
+        let ended = self.holds.remove(run)?;
+        // A reassignment that was admitted on this hold still needs it, and
+        // then gives it back.
+        let heir = self
+            .holds
+            .values_mut()
+            .find(|other| other.hold.hold_id == ended.hold.hold_id);
+        if let Some(heir) = heir {
+            heir.placed_by = heir.placed_by.take().or(ended.placed_by);
+            return None;
+        }
+        Some(ended)
+    }
+}
+
+impl Budget {
+    /// Remember a hold that the Spending Tracker returned for the id of `run`.
+    /// The move that asked may still be refused, but the hold stays the run's.
+    pub(super) fn keep_for_run(
+        &self,
+        run: &Key,
+        hold: &BudgetHold,
+        owner: &str,
+        watch: Option<&EndWatch>,
+    ) -> Result<RunHold, RunEnded> {
+        let mut state = self.0.lock().unwrap();
+        if let Some(named) = watch.and_then(|watch| watch.get()) {
+            let known = named
+                .iter()
+                .map(|named| &named.hold_id)
+                .chain(state.holds.values().map(|other| &other.hold.hold_id))
+                .any(|id| *id == hold.hold_id);
+            return Err(RunEnded {
+                left_behind: !known,
+            });
+        }
+        let kept = state
+            .holds
+            .entry(run.clone())
+            .and_modify(|kept| {
+                if kept.hold.hold_id == hold.hold_id {
+                    kept.hold = hold.clone();
+                }
+            })
+            .or_insert_with(|| RunHold {
+                hold: hold.clone(),
+                placed_by: Some(owner.to_owned()),
+                unannounced: true,
+            });
+        Ok(kept.clone())
+    }
+}

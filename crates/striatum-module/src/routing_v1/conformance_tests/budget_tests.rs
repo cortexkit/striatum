@@ -13,6 +13,7 @@ mod catalog_trust_tests;
 mod charge_basis_tests;
 mod credit_conversation_tests;
 mod owner_reply_fixtures_tests;
+mod paid_move_tests;
 mod prepaid_key_tests;
 mod pricing_tests;
 mod purchased_credit_tests;
@@ -483,6 +484,12 @@ async fn pending_card_rechecks_the_exact_same_budget_request() {
     assert_eq!(calls[0], calls[1]);
 }
 
+/// The id under which the move of [`start_continuation`] extends the run's hold.
+fn continuation_extension(run: &str, ask: &Value) -> String {
+    let credential = ask["credential_id"].as_str().unwrap();
+    paid_move_tests::extension_id(run, "continuation", "fixture-move", credential)
+}
+
 async fn start_continuation(runner: &Route, id: &str) -> (Value, Value) {
     let (ty, offered) = runner.call("route.account_for", &request(id)).await;
     assert_eq!(ty, FrameType::Response, "{offered}");
@@ -528,7 +535,7 @@ async fn paid_continuation_extends_original_hold_and_caches_a_refused_move() {
         original["account"]["credential_id"]
     );
     assert_ne!(proposed["decision_id"], original["reason"]["decision_id"]);
-    assert_eq!(proposed["request_id"], format!("{id}:continue-1"));
+    assert_eq!(proposed["request_id"], continuation_extension(id, proposed));
     let principal = format!("reserved:{}", fixture::RUNNER_ONE);
     no_admission(
         &subject,
@@ -563,7 +570,8 @@ async fn carded_continuation_does_not_change_the_original_admission_replay() {
         2,
         "the replay asked for another verdict: {calls:?}"
     );
-    assert_eq!(calls[1]["params"]["request_id"], format!("{id}:continue-1"));
+    let ask = &calls[1]["params"];
+    assert_eq!(ask["request_id"], continuation_extension(id, ask));
 }
 
 #[tokio::test]
@@ -573,7 +581,13 @@ async fn fresh_continuation_selection_rechecks_the_existing_card_under_the_run_i
     let owner = Provider::register(
         &subject.harness(),
         running_owner(),
-        vec![Some(json!({"decision":"allow"})), Some(card), Some(allow())],
+        vec![
+            Some(json!({"decision":"allow"})),
+            // Nothing is held for the run yet.
+            Some(json!({"decision":"allow"})),
+            Some(card),
+            Some(allow()),
+        ],
     )
     .await;
     let id = "fixture-awaiting-move";
@@ -591,17 +605,17 @@ async fn fresh_continuation_selection_rechecks_the_existing_card_under_the_run_i
     assert_eq!(runner.call("route.account_for", &first).await.1, held);
     assert_eq!(runner.call("route.account_for", &second).await.1, offered);
     let calls = owner.calls.lock().unwrap();
-    assert_eq!(calls.len(), 3, "{calls:?}");
+    assert_eq!(calls.len(), 4, "{calls:?}");
     assert_eq!(
-        calls[1], calls[2],
+        calls[2], calls[3],
         "recheck asks the existing card's exact question"
     );
-    assert_eq!(calls[2]["params"]["request_id"], id);
+    assert_eq!(calls[3]["params"]["request_id"], id);
     assert_eq!(
-        calls[2]["params"]["decision_id"],
+        calls[3]["params"]["decision_id"],
         offered["result"]["decision_id"]
     );
-    assert!(calls[2]["params"].get("hold_id").is_none());
+    assert!(calls[3]["params"].get("hold_id").is_none());
 }
 
 #[tokio::test]
