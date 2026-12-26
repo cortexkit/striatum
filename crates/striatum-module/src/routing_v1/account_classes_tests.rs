@@ -3853,7 +3853,7 @@ async fn entitlement_finding_with_quota_reading_names_the_probe_and_hand_lift() 
         let hint = finding["hint"].as_str().unwrap();
         assert!(hint.contains("every 1h"), "{hint}");
         assert!(
-            hint.contains("route.clear_credential_fences {\"credentialId\":\"oauth:test\"}"),
+            hint.contains("`ck striatum fences clear oauth:test`"),
             "{hint}"
         );
         assert!(!hint.contains("No timed probe"), "{hint}");

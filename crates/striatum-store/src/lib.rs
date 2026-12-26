@@ -134,7 +134,7 @@ pub mod replay;
 
 pub use diagnostics::{
     DiagnosticAccountBlock, DiagnosticAccountHold, DiagnosticDecision, DiagnosticKeyWall,
-    DiagnosticRouteWall,
+    DiagnosticLoginBlock, DiagnosticRouteWall,
 };
 pub use engine_measurements::{EngineEvaluation, EngineSpeedSample, ENGINE_SPEED_SAMPLE_LIMIT};
 pub use key_pool::{

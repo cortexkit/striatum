@@ -14,9 +14,9 @@
 //! - `credential_fences`: every billing or entitlement fence on a vault
 //!   credential. An error once its last confirmation is over an hour old.
 //! - `route_blocks`: routes walled now (cooldown, exhausted quota, failure
-//!   backoff), account holds, standing account pool blocks and walled
-//!   key-pool credentials. An error when a whole route's block spans more
-//!   than ten minutes.
+//!   backoff), account holds, standing account pool blocks, walled key-pool
+//!   credentials and models blocked on one login. An error when a whole
+//!   route's block spans more than ten minutes.
 //! - `refusal_rate`: consumers whose decisions in the window were mostly
 //!   refusals, with counts by refusal code, read from the decision ledger.
 //! - `empty_candidate_sets`: consumers and iq bands whose selections in the
@@ -40,7 +40,7 @@ use striatum_core::route_state_store::CredentialEntitlementFence;
 use striatum_core::{RouteStateStore, RouteWallClass};
 use striatum_store::{
     DiagnosticAccountBlock, DiagnosticAccountHold, DiagnosticDecision, DiagnosticKeyWall,
-    DiagnosticRouteWall, SqliteRouteStateStore,
+    DiagnosticLoginBlock, DiagnosticRouteWall, SqliteRouteStateStore,
 };
 use subc_protocol::{ErrorBody, Flags, Frame, FrameType, Priority};
 use tokio::sync::mpsc;
@@ -125,6 +125,7 @@ pub(crate) struct Evidence {
     pub holds: Vec<DiagnosticAccountHold>,
     pub account_blocks: Vec<DiagnosticAccountBlock>,
     pub key_walls: Vec<DiagnosticKeyWall>,
+    pub login_blocks: Vec<DiagnosticLoginBlock>,
     pub decisions: Vec<DiagnosticDecision>,
     /// The window held more decisions than were read.
     pub decisions_truncated: bool,
@@ -171,6 +172,7 @@ impl Evidence {
             holds: store.diagnostic_account_holds(now_ms)?,
             account_blocks: store.diagnostic_account_blocks()?,
             key_walls: store.diagnostic_key_walls(now_ms)?,
+            login_blocks: store.diagnostic_login_blocks(now_ms)?,
             decisions,
             decisions_truncated,
             catalog_models: store
@@ -339,6 +341,13 @@ fn clip(text: &str, limit: usize) -> String {
     clipped
 }
 
+/// What a person does to have a blocked login used again at once.
+fn clear_hint(credential: &str) -> String {
+    format!(
+        "To have routing try the login again at once, run `ck striatum fences clear {credential}`."
+    )
+}
+
 fn age(now_ms: i64, then_ms: i64) -> String {
     render_age(u64::try_from(now_ms.saturating_sub(then_ms)).unwrap_or(0))
 }
@@ -423,7 +432,7 @@ fn credential_fences(
                     };
                 }
                 let summary = format!(
-                    "{} is fenced on credential {} ({kind}: {}), last confirmed {} ago; routing will not use {} through that credential and admits no probe (subscription quota signal present)",
+                    "{} is fenced on credential {} ({kind}: {}), last confirmed {} ago; routing will not use {} through that credential (subscription quota signal present)",
                     fence.provider_id,
                     fence.credential_id,
                     fence.code,
@@ -431,8 +440,8 @@ fn credential_fences(
                     fence.provider_id,
                 );
                 let hint = format!(
-                    "This subscription credential has a quota reading, so routing never probes it on a timer. Check the account's plan and its Insula quota reading; lift by hand with route.clear_credential_fences {{\"credentialId\":\"{}\"}} when the plan changes.",
-                    fence.credential_id
+                    "Check the account's plan and its quota reading. A reading with room ends the block, and without a fresh reading routing lets one request test the login every 15m. {}",
+                    clear_hint(&fence.credential_id)
                 );
                 return Finding {
                     check: CHECK_CREDENTIAL_FENCES,
@@ -461,13 +470,14 @@ fn credential_fences(
                 "Sign in to this account again. A usable new vault listing clears the sign-in fence immediately. If the vault never marks it unusable, routing allows one recovery probe after at most 1h; a vault listing that still needs sign-in cannot be probed.".into()
             } else if billing {
                 format!(
-                    "Top up the credential's paid balance, then lift the fence with route.clear_credential_fences {{\"credentialId\":\"{}\"}}. Non-quota refusals permit one probe after at most 1h; quota holds recheck every 15m without a fresh reading.",
-                    fence.credential_id
+                    "Top up the credential's paid balance. {} Non-quota refusals permit one probe after at most 1h; quota holds recheck every 15m without a fresh reading.",
+                    clear_hint(&fence.credential_id)
                 )
             } else {
                 format!(
-                    "The provider refused this credential ({}). Check the account's entitlement and client requirements, or lift the fence by hand with route.clear_credential_fences {{\"credentialId\":\"{}\"}}. Routing also admits one probe request on it every 1h.",
-                    fence.code, fence.credential_id
+                    "The provider refused this credential ({}). Check the account's entitlement and client requirements. {} Routing also admits one probe request on it every 1h.",
+                    fence.code,
+                    clear_hint(&fence.credential_id)
                 )
             };
             Finding {
@@ -565,6 +575,7 @@ fn route_blocks(evidence: &Evidence, now_ms: i64) -> Vec<Finding> {
     findings.extend(account_holds(&evidence.holds, now_ms));
     findings.extend(account_pool_blocks(&evidence.account_blocks, now_ms));
     findings.extend(key_walls(&evidence.key_walls, now_ms));
+    findings.extend(login_blocks(&evidence.login_blocks, now_ms));
     findings
 }
 
@@ -825,7 +836,63 @@ fn key_walls(walls: &[DiagnosticKeyWall], now_ms: i64) -> Vec<Finding> {
                     "retry_after_ms": expires_ms.saturating_sub(now_ms),
                     "expires_at_ms": expires_ms,
                 })],
-                hint: "A billing wall holds until its re-probe time; top the key up. A rate-limit cooldown ends at the provider's retry-after.".to_owned(),
+                hint: format!("A billing wall holds until its re-probe time; top the key up. A rate-limit cooldown ends at the provider's retry-after. {}", clear_hint(&wall.credential_id)),
+            }
+        })
+        .collect()
+}
+
+/// One finding per model that is blocked on one login.
+fn login_blocks(blocks: &[DiagnosticLoginBlock], now_ms: i64) -> Vec<Finding> {
+    blocks
+        .iter()
+        .map(|block| {
+            let next_test = if block.next_test_at > now_ms {
+                format!(
+                    "one request may test it in {} (at {})",
+                    age(block.next_test_at, now_ms),
+                    crate::account_selection::rfc3339(block.next_test_at)
+                )
+            } else {
+                "one request may test it now, unless a fresh quota reading shows no room".to_owned()
+            };
+            Finding {
+                check: CHECK_ROUTE_BLOCKS,
+                key: format!(
+                    "login_block:{}/{}/{}/{}",
+                    block.provider,
+                    block.credential_id,
+                    block.model,
+                    block.kind.name()
+                ),
+                severity: Severity::Warning,
+                count: 1,
+                first_seen_ms: block.since,
+                last_seen_ms: now_ms,
+                summary: clip(
+                    &format!(
+                        "{}/{} is blocked on login {} since {} ({} so far); {next_test}. {}",
+                        block.provider,
+                        block.model,
+                        block.credential_id,
+                        crate::account_selection::rfc3339(block.since),
+                        age(now_ms, block.since),
+                        block.kind.meaning().reason,
+                    ),
+                    MAX_SUMMARY_CHARS,
+                ),
+                samples: vec![json!({
+                    "provider": block.provider,
+                    "credential_id": block.credential_id,
+                    "model": block.model,
+                    "reason": block.kind.name(),
+                    "since_ms": block.since,
+                    "next_test_at_ms": block.next_test_at,
+                })],
+                hint: format!(
+                    "Other logins that serve the model stay in use. {}",
+                    clear_hint(&block.credential_id)
+                ),
             }
         })
         .collect()
@@ -1296,6 +1363,7 @@ mod tests {
             holds: Vec::new(),
             account_blocks: Vec::new(),
             key_walls: Vec::new(),
+            login_blocks: Vec::new(),
             decisions: Vec::new(),
             decisions_truncated: false,
             catalog_models: BTreeSet::new(),
@@ -1436,7 +1504,7 @@ mod tests {
         assert!(found[0]["hint"]
             .as_str()
             .unwrap()
-            .contains("route.clear_credential_fences"));
+            .contains("ck striatum fences clear apikey:inception:main"));
         assert_eq!(found[1]["key"], "xai/apikey:xai:work");
         assert_eq!(found[1]["severity"], "warning");
         assert_eq!(found[1]["samples"][0]["kind"], "entitlement");
