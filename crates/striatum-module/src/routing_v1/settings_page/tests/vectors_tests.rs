@@ -261,6 +261,19 @@ async fn unread_plan_samples() -> BTreeMap<String, Value> {
         json!([{"code": "keep_free_left_out", "plan": ONLY_PLAN.provider,
             "reason": "no_quota_reading"}])
     );
+    settings(&harness, |config| {
+        config["providers"][ONLY_PLAN.provider]["service_tier"] = json!("fast");
+    });
+    let text = std::fs::read_to_string(&path).unwrap();
+    hold_sample(&path, 32, &text, None);
+    let name = "speed-of-a-plan";
+    let page = sample(&mut cases, name, &person, OP, json!({}), None).await;
+    let speed = &task(&page, MASON)["speed"];
+    assert_eq!(speed["value"], "standard");
+    assert_eq!(
+        speed["exceptions"],
+        json!([{"target": {"plan": ONLY_PLAN.provider}, "value": "fast"}])
+    );
     cases
 }
 

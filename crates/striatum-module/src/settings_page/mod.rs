@@ -29,7 +29,7 @@ pub(crate) use paid_choice::{waits_for_answer, PaidChoice, Pickable};
 pub(crate) use request::open_draft;
 pub(crate) use rules::{Cell, CellState, Target};
 pub(crate) use saved::{held, hold, hold_nothing};
-pub(crate) use settings::{panel_classes, Choice, Locked, Setting, Source, View};
+pub(crate) use settings::{panel_classes, Choice, Locked, Setting, Source, SpeedException, View};
 pub(crate) use {
     effects::{Changes, Warning},
     quick_setup::Answers,

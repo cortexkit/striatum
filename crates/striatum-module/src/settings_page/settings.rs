@@ -2,11 +2,13 @@
 
 use std::collections::BTreeMap;
 
+use cortexkit_role_routing::service_tier::ServiceTier;
 use serde::{Deserialize, Serialize};
 use striatum_core::accounts::AccountStrategy;
 use striatum_core::panel::{ClassPanelPolicy, PanelClass};
 
 use super::draft::Draft;
+use super::rules::Target;
 use super::{Subjects, HEAD};
 use crate::config_overrides::PaidKeys;
 use crate::config_policy::{
@@ -99,6 +101,13 @@ pub(crate) enum Choice {
     Order,
     Panel,
     Chat,
+}
+
+/// One plan or model that a task uses at another speed than the task's own.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub(crate) struct SpeedException {
+    pub target: Target,
+    pub value: ServiceTier,
 }
 
 /// The panel classes with their settings keys.
@@ -311,6 +320,39 @@ impl<'a> View<'a> {
         )
         .options([Tier::Standard, Tier::Fast, Tier::Ultrafast])
         .locked(self.fleet_lock("consumers"))
+    }
+
+    /// The plans, and models of them, that `task` uses at another speed than
+    /// [`Self::speed`] says: a speed set for a plan or a model applies where the
+    /// task has none, and a task can set one for a single plan or model. A model
+    /// is named only when it differs from its plan.
+    pub(crate) fn speed_exceptions(&self, task: &str) -> Vec<SpeedException> {
+        let config = self.draft.config();
+        let resolver = config.tier_resolver(task, None);
+        let speed = |provider: &str, model: &str| {
+            resolver
+                .resolve(provider, model)
+                .unwrap_or(ServiceTier::Standard)
+        };
+        let of_task = self.speed(task).value.value();
+        config
+            .keys_with_service_tier(task)
+            .into_iter()
+            .filter_map(|key| {
+                let (provider, model) = key.split_once('/').unwrap_or((&key, ""));
+                if !self.subjects.plans.contains_key(provider) {
+                    return None;
+                }
+                let value = speed(provider, model);
+                let (target, otherwise) = if model.is_empty() {
+                    (Target::Plan(key), of_task)
+                } else {
+                    let of_plan = speed(provider, "");
+                    (Target::Model(key), of_plan)
+                };
+                (value != otherwise).then_some(SpeedException { target, value })
+            })
+            .collect()
     }
 
     pub(crate) fn keep_free(&self, plan: &str) -> Setting<f64> {

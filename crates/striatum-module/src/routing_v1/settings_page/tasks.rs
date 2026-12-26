@@ -446,6 +446,15 @@ fn panels(
 }
 
 #[derive(Serialize)]
+struct Speed {
+    #[serde(flatten)]
+    setting: Setting<crate::tier_settings::Tier>,
+    /// Left out when every plan and model runs at the task's speed.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    exceptions: Vec<crate::settings_page::SpeedException>,
+}
+
+#[derive(Serialize)]
 pub(super) struct Row {
     pub id: String,
     title: Option<String>,
@@ -460,7 +469,7 @@ pub(super) struct Row {
     demand: Option<Vec<Step>>,
     order: Order,
     below_bar: Option<Setting<crate::config_policy::BelowBarPolicy>>,
-    speed: Option<Setting<crate::tier_settings::Tier>>,
+    speed: Option<Speed>,
     panels: Option<Vec<Panel>>,
     pub children: Vec<Row>,
 }
@@ -639,7 +648,10 @@ fn row(task: &Task, answer: &Answer, shown: &Shown, view: &View<'_>) -> Row {
         // Both belong to a request routing answers; in a chat the person picks
         // the model and its speed.
         below_bar: (!chat).then(|| view.below_bar(&task.id)),
-        speed: (!chat).then(|| view.speed(&task.id)),
+        speed: (!chat).then(|| Speed {
+            setting: view.speed(&task.id),
+            exceptions: view.speed_exceptions(&task.id),
+        }),
         panels: panels(task, &answer.panels, shown, view),
         children: Vec::new(),
     }

@@ -488,6 +488,40 @@ fn below_the_bar_and_speed_are_written_only_when_they_differ() {
 }
 
 #[test]
+fn a_task_names_the_plans_and_models_that_run_at_another_speed() {
+    let settings = r#"{
+        "consumers": {
+            "tasks": {"service_tiers": {"tolled": "ultrafast", "tolled/one": "ultrafast"}},
+            "tasks.build": {"service_tier": "fast"}
+        },
+        "providers": {"acme": {"service_tier": "fast"}, "nobody": {"service_tier": "fast"}},
+        "models": {"acme/small": {"service_tier": "standard"}, "acme/large": {"service_tier": "fast"}}
+    }"#;
+    let subjects = subjects();
+    let draft = after(settings, &[]);
+    let view = View::new(&draft, &subjects);
+    let exceptions = |task: &str| json!(view.speed_exceptions(task));
+    // The speed of a plan or a model holds where the task has none.
+    assert_eq!(view.speed("solo").value, Tier::Standard);
+    let of_the_plan = json!([
+        {"target": {"plan": "acme"}, "value": "fast"},
+        {"target": {"model": "acme/small"}, "value": "standard"},
+    ]);
+    assert_eq!(exceptions("solo"), of_the_plan);
+    let tolled = json!({"target": {"plan": "tolled"}, "value": "ultrafast"});
+    let mut with_tolled = of_the_plan.as_array().unwrap().clone();
+    with_tolled.push(tolled.clone());
+    assert_eq!(exceptions("tasks.review"), json!(with_tolled));
+    // A task's own speed comes before those rules, but not before one that a
+    // broader task sets for a single plan.
+    assert_eq!(view.speed("tasks.build").value, Tier::Fast);
+    assert_eq!(exceptions("tasks.build"), json!([tolled]));
+    let plain = after(FIXTURE, &[]);
+    let view = View::new(&plain, &subjects);
+    assert_eq!(view.speed_exceptions("solo"), []);
+}
+
+#[test]
 fn plan_settings_fall_back_to_the_general_or_built_in_value() {
     let subjects = subjects();
     let keep =

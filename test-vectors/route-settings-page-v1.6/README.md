@@ -36,11 +36,19 @@ follows the strongest model, also one that arrives later. It writes a number onl
 where a lower one is set for all computers. `balanced` and `save_quota` still
 write the number of that day, and it stays when a stronger model arrives.
 
+A task's `speed` has the new member `exceptions` when a plan, or a model of it,
+runs at another speed than `value` for this task: a speed set for a plan or a
+model holds where the task has none of its own, and a task can have one for a
+single plan or model. Each entry has `target` (`{"plan": id}` or `{"model": id}`)
+and `value`. A model is listed only when it differs from its plan. Without
+exceptions the member is missing.
+
 | File | Case | Scenario |
 | --- | --- | --- |
 | `page.json` | `classification-jobs` | `broca.classifier.mail` has jobs of three difficulties, and each goes to another model. `broca.classifier` has none. `reach` stays null in the cells of both tasks. |
 | `simulate.json` | `classification-job` | A job of middle difficulty. `reach` comes from the models' grades for decisions, and EQ never matters. |
 | `simulate.json` | `classification-without-one-plan` | An easy job when the plan of the cheapest model has no quota left. |
+| `page.json` | `speed-of-a-plan` | No task has a speed, and the only plan is set to `fast`. |
 | `page.json` | `keep-free-without-reading` | The computer's only plan has no quota reading, and quick setup should keep 20 percent free. |
 
 Regenerate the samples and their checksums with:

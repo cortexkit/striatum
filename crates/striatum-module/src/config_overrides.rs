@@ -3,7 +3,7 @@
 //! never rewrite the catalog, nor swap out an in-flight request's configuration.
 
 use std::collections::HashSet;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
@@ -342,6 +342,33 @@ impl LiveConfig {
                 user: None,
             });
         crate::tier_settings::TierResolver::new(self, user.chain(project_only).collect())
+    }
+
+    /// Every provider and `provider/model` that a speed is set for, by the rules
+    /// of `consumer` or by its own.
+    pub(crate) fn keys_with_service_tier(&self, consumer: &str) -> BTreeSet<String> {
+        let of_tasks = self
+            .config
+            .consumers
+            .iter()
+            .filter(|(id, _)| crate::config_policy::consumer_matches(id, consumer))
+            .filter_map(|(_, policy)| policy.service_tiers.as_ref())
+            .flat_map(BTreeMap::keys);
+        let providers = self.config.providers.iter();
+        let models = self.config.model_routing.models.iter();
+        of_tasks
+            .chain(
+                providers
+                    .filter(|(_, policy)| policy.rules.service_tier.is_some())
+                    .map(|(id, _)| id),
+            )
+            .chain(
+                models
+                    .filter(|(_, policy)| policy.rules.service_tier.is_some())
+                    .map(|(id, _)| id),
+            )
+            .cloned()
+            .collect()
     }
 
     /// The service tier a model rule, or else its provider's rule, sets.
