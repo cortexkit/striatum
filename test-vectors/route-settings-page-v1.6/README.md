@@ -1,9 +1,20 @@
 # AI Model Routing settings page samples 1.6
 
 These samples extend [`route-settings-page-v1.5`](../route-settings-page-v1.5)
-and the sets before it, whose files stay as published. `page.json` contains a
-request and the corresponding reply from the real `route.settings_page` frame
-handler. The clock, catalog and login identities are invented fixture data.
+and the sets before it, whose files stay as published. `page.json` and
+`simulate.json` contain requests and the corresponding replies from the real
+`route.settings_page` and `route.settings_simulate` frame handlers. The clock,
+catalog and login identities are invented fixture data.
+
+**Set 1.5 is out of date in one point.** The tasks that small decision models
+answer (`broca.classifier` and the ones below it) follow the same rule as every
+other task now: a model that is paid by use, or costs nothing, is used only after
+the person has allowed it. Until then its cell says `named`, with the source
+`built_in`, and a job is refused with `no_model_allowed`. The three
+classification cases of set 1.5 are here again, on a computer whose person has
+allowed the two providers for `broca.classifier`. No member is new. The page
+still asks its question about a paid key (`paid_choice`) only because of other
+tasks; a refused classification job names the key itself.
 
 New in this version is the warning `keep_free_left_out` in `changes.warnings`,
 with the members `plan` and `reason`. The person asked quick setup to keep a
@@ -27,6 +38,9 @@ write the number of that day, and it stays when a stronger model arrives.
 
 | File | Case | Scenario |
 | --- | --- | --- |
+| `page.json` | `classification-jobs` | `broca.classifier.mail` has jobs of three difficulties, and each goes to another model. `broca.classifier` has none. `reach` stays null in the cells of both tasks. |
+| `simulate.json` | `classification-job` | A job of middle difficulty. `reach` comes from the models' grades for decisions, and EQ never matters. |
+| `simulate.json` | `classification-without-one-plan` | An easy job when the plan of the cheapest model has no quota left. |
 | `page.json` | `keep-free-without-reading` | The computer's only plan has no quota reading, and quick setup should keep 20 percent free. |
 
 Regenerate the samples and their checksums with:

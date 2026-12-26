@@ -19,7 +19,8 @@ const SCALES: &str = "example-scales";
 const CHAT: &str = "example-chat/atlas";
 
 /// A computer with a chat model and three decision models, each paid by use,
-/// whose person lets classification use the decision models by itself. Returns the person's route and that of the module that classifies.
+/// whose person lets classification use the decision models by itself. Returns
+/// the person's route and that of the module that classifies.
 pub(super) async fn decision_computer() -> (Arc<Harness>, Route, Route) {
     let harness = Harness::new("settings-decision-tasks");
     let fact = |id: &str| {

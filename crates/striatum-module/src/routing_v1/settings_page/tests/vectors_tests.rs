@@ -544,11 +544,11 @@ async fn settings_page_frames_match_the_desktop_samples() {
         "route-settings-page-v1.4",
         [("page.json", new_computer_samples().await)],
     );
-    record_set("route-settings-page-v1.5", classification_samples().await);
-    record_set(
-        "route-settings-page-v1.6",
-        [("page.json", unread_plan_samples().await)],
-    );
+    // Set 1.5 stays as published, but nothing compares it any more: in it,
+    // classification uses a paid model that nobody has allowed.
+    let [(page, mut pages), simulations] = classification_samples().await;
+    pages.extend(unread_plan_samples().await);
+    record_set("route-settings-page-v1.6", [(page, pages), simulations]);
 }
 
 fn record_set<const N: usize>(set: &str, files: [(&str, BTreeMap<String, Value>); N]) {
