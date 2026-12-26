@@ -44,7 +44,8 @@ use super::*;
 ///
 /// Model names are hashed in small letters although they are compared exactly
 /// everywhere else: stored fingerprints were made that way, and a repeated
-/// request must still match its own.
+/// request must still match its own. `is_same_request` tells models apart that
+/// differ in nothing but that.
 pub(super) fn fingerprint(params: &AccountForParams) -> String {
     let hashed_name = |name: &str| name.trim().to_ascii_lowercase();
     #[derive(Serialize)]
@@ -1002,6 +1003,7 @@ pub(crate) fn account_for_parsed(
     checking("admission_replay");
     let admission_id = parsed.admission_id.clone();
     let decision_id = parsed.decision_id.clone();
+    let model = parsed.model.clone();
     // An admission the published state holds open replays at once. Any other
     // id goes on: the writer command checks it against SQL by key before
     // allocating, and a refusal before the writer checks it here, so a closed
@@ -1017,6 +1019,7 @@ pub(crate) fn account_for_parsed(
                 ctx,
                 principal,
                 row,
+                &model,
                 request_fingerprint,
                 finish,
                 decision_id,
@@ -1042,6 +1045,7 @@ pub(crate) fn account_for_parsed(
                     ctx,
                     principal,
                     row,
+                    &model,
                     request_fingerprint,
                     finish,
                     decision_id,
@@ -1060,12 +1064,14 @@ fn replay_command(
     ctx: &Ctx<'_>,
     principal: &str,
     row: AccountAdmissionRow,
+    model: &str,
     request_fingerprint: String,
     finish: Option<crate::routing_v1::accounts::AdmissionRecord>,
     decision_id: Option<String>,
 ) -> OpReply {
     let principal = principal.to_owned();
     let now = ctx.now_ms;
+    let same_request = is_same_request(&row, &request_fingerprint, model, ctx.classes.as_ref());
     let classes = finish.as_ref().and_then(|_| ctx.classes.clone());
     crate::account_writer::execute_with_error(
         ctx.store,
@@ -1077,7 +1083,7 @@ fn replay_command(
                 tx.admission(&principal, &row.admission_id)?
                     .ok_or_else(|| RouteStateStoreError("admission disappeared; retry".into()))?
             };
-            let (reply, replayed_move) = replay(tx, &principal, row, &request_fingerprint, now)?;
+            let (reply, replayed_move) = replay(tx, &principal, row, same_request, now)?;
             let reply = finish_reply(tx, reply, finish.as_ref(), now, classes.as_ref())?;
             Ok(echo_requested_decision(
                 reply,
@@ -2053,7 +2059,13 @@ pub(super) fn serve_with_details(
         tx.admission(principal, &params.admission_id)?
     };
     if let Some(existing) = existing {
-        let (reply, replayed_move) = replay(tx, principal, existing, request_fingerprint, now)?;
+        let same_request = is_same_request(
+            &existing,
+            request_fingerprint,
+            &params.model,
+            ctx.classes.as_ref(),
+        );
+        let (reply, replayed_move) = replay(tx, principal, existing, same_request, now)?;
         details.replayed_move = replayed_move;
         return Ok(reply);
     }
@@ -3087,6 +3099,23 @@ pub(super) fn serve_with_details(
     }
 }
 
+/// Whether a request with the id of `existing` asks the same as it did. A
+/// fingerprint has model names in small letters, so it takes two models that
+/// differ in nothing else for one. The catalog tells them apart, and it still
+/// takes another spelling of one model for that model. `model` is in the
+/// catalog's spelling.
+fn is_same_request(
+    existing: &AccountAdmissionRow,
+    request_fingerprint: &str,
+    model: &str,
+    classes: Option<&ClassContext>,
+) -> bool {
+    existing.request_fingerprint == request_fingerprint
+        && !classes.is_some_and(|classes| {
+            classes.are_distinct_models(&existing.provider, &existing.model, model)
+        })
+}
+
 /// A duplicate admission id with the same identity replays without charging;
 /// different identity fields are a conflict. The flag marks a replay of a
 /// used continuation rather than of the original admission.
@@ -3094,10 +3123,10 @@ pub(super) fn replay(
     tx: &mut crate::account_state::AccountCommand<'_>,
     principal: &str,
     existing: AccountAdmissionRow,
-    request_fingerprint: &str,
+    same_request: bool,
     now: i64,
 ) -> RouteStateResult<(OpReply, bool)> {
-    if existing.request_fingerprint != request_fingerprint {
+    if !same_request {
         checking("admission_fingerprint");
         return Ok((
             OpReply::typed(
