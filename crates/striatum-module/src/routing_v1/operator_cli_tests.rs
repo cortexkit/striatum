@@ -69,6 +69,52 @@ fn what_if_sends_the_ordered_iq_sweep_and_advanced_params() {
     );
 }
 
+/// The options come from each command's help, so one that is added later is
+/// checked as well.
+#[test]
+fn an_option_given_twice_is_refused_unless_it_is_a_list() {
+    const ONCE: &str = "may only be specified once";
+    for (command, argument) in [
+        (&["fences", "clear"][..], "apikey:test"),
+        (&["what-if"][..], "summary"),
+    ] {
+        let parse = |options: &[&str]| {
+            let args = [command, &[argument], options].concat();
+            parse_startup_mode(args.into_iter().map(OsString::from))
+        };
+        let refusal = |options: &[&str]| {
+            parse(options)
+                .err()
+                .map_or_else(String::new, |error| error.to_string())
+        };
+        let Ok(StartupMode::RoutingHelp(usage)) = parse(&["--help"]) else {
+            panic!("{command:?} prints its help");
+        };
+        let options: Vec<_> = usage
+            .lines()
+            .map(str::trim)
+            .filter(|line| line.starts_with("--"))
+            .collect();
+        assert!(options.len() > 2, "{command:?}: {options:?}");
+        for option in options {
+            let mut words = option.split_whitespace();
+            let name = words.next().unwrap();
+            let mut given = vec![name];
+            if words.next().is_some_and(|word| word.starts_with('<')) {
+                given.push(if name == "--params" { "{}" } else { "1" });
+            }
+            let refused = refusal(&given);
+            assert!(!refused.contains(ONCE), "{command:?}: {refused}");
+            let refused = refusal(&given.repeat(2));
+            assert_eq!(
+                refused.contains(&format!("{name} {ONCE}")),
+                name != "--iq",
+                "{command:?} {name}: {refused}"
+            );
+        }
+    }
+}
+
 #[test]
 fn what_if_rejects_conflicting_or_malformed_advanced_params() {
     for (args, expected) in [

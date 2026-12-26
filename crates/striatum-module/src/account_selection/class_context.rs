@@ -1387,7 +1387,8 @@ impl ClassContext {
                     .cloned()
             })
             .collect();
-        // Only the keys of these providers are taken from a pool.
+        // Only for these providers do the walls and cooldowns of pool keys count.
+        // No pool lends the media keys among them.
         let pools: BTreeSet<&str> = catalog
             .targets
             .keys()

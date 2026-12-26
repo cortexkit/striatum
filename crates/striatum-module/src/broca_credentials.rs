@@ -830,8 +830,10 @@ impl CredentialData {
         &self.listed
     }
 
-    /// The same rows as one shared value. Every change of them makes a new one,
-    /// so whoever holds this value can tell whether a snapshot still has it.
+    /// The same rows as one shared value. While somebody else holds a copy of it,
+    /// a change of the rows makes a new value, so the holder can tell whether a
+    /// snapshot still has the same rows. Without another holder, the rows change
+    /// in place.
     pub(crate) fn listing(&self) -> &Shared<Vec<ListedCredential>> {
         &self.listed
     }

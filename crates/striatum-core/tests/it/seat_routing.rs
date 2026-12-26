@@ -317,6 +317,24 @@ fn known_but_logged_out_pin_fails_as_unavailable() {
 }
 
 #[test]
+fn a_refused_pin_gives_its_own_reason_and_not_that_of_a_longer_model_id() {
+    let mut below = fact("pinned", "target/small", Some("claude"), 50.0, 5.0);
+    below.decommissioned = true;
+    let facts = vec![below, fact("pinned", "target", Some("claude"), 50.0, 5.0)];
+    let error = select_seat_route(
+        InputBuilder::new(facts)
+            .pin("pinned/target")
+            .available(HashSet::new())
+            .build(),
+    )
+    .expect_err("the pin has no login");
+    let SeatRouteError::ModelPinUnavailable { detail, .. } = &error else {
+        panic!("{error}");
+    };
+    assert_eq!(detail, "rejected at admission: not_available");
+}
+
+#[test]
 fn quota_exhausted_pin_fails_as_unavailable() {
     let facts = vec![
         fact("pinned", "target", Some("claude"), 50.0, 5.0),

@@ -263,7 +263,7 @@ struct Rejected {
     /// The model is only full, paused after a rate limit or a failure, or being
     /// tested.
     returns_soon: bool,
-    /// The model would sit if its accounts had quota left or a free place.
+    /// The model would sit if it weren't only out of quota, paused or full.
     out_of_quota: bool,
 }
 

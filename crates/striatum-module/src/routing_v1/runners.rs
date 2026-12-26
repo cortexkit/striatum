@@ -405,6 +405,13 @@ impl<'a> Reach<'a> {
         facts: &'a [ModelFact],
         now_ms: u64,
     ) -> Self {
+        #[cfg(test)]
+        crate::test_thread_state::lifecycle_probe(|probe| {
+            if let Some(logins) = &probe.reach_logins {
+                let free = logins.try_lock().is_ok();
+                probe.reach_lock_free.lock().unwrap().push(free);
+            }
+        });
         Self {
             config: source.config,
             sign_in_required: source.sign_in_required,

@@ -37,6 +37,9 @@ use crate::slot_saturation::{
 use crate::subscription::free_before_reset::{FreeResetKey, ResetProjection};
 use crate::task_profile::{TaskProfile, TokenVector};
 
+mod admitted_keys;
+use admitted_keys::AdmittedKeys;
+
 /// Profiles resolved for one select's workload and intelligence-demand bucket,
 /// keyed by exact route key. The caller supplies a single in-memory refresh snapshot; selection
 /// never loads or recomputes task statistics.
@@ -416,24 +419,22 @@ impl CandidateQualityScore {
 }
 
 /// The scores of every route that isn't decommissioned, ordered by route key.
-/// `admitted` is a set because a broad selection looks up hundreds of routes
-/// among as many admitted ones.
 fn candidate_quality_scores(
     facts: &[ModelFact],
-    admitted: &HashSet<&str>,
+    admitted: &AdmittedKeys<'_>,
 ) -> Vec<CandidateQualityScore> {
     let mut candidates = facts
         .iter()
         .filter(|fact| !fact.decommissioned)
         .map(|fact| {
-            CandidateQualityScore::from_fact(fact, admitted.contains(fact_route_key(fact).as_str()))
+            CandidateQualityScore::from_fact(fact, admitted.contains(&fact_route_key(fact)))
         })
         .collect::<Vec<_>>();
     candidates.sort_by(|a, b| a.route_key.cmp(&b.route_key));
     candidates
 }
 
-fn admitted_keys(admitted: &[AdmittedRoute]) -> HashSet<&str> {
+fn admitted_keys(admitted: &[AdmittedRoute]) -> AdmittedKeys<'_> {
     admitted
         .iter()
         .map(|entry| entry.route.route_key.as_str())
@@ -2046,7 +2047,7 @@ fn admit_and_price_shortlist(
         || config.demand_exponent <= 0.0
     {
         return Err(NoRouteError {
-            candidates: candidate_quality_scores(&input.facts, &HashSet::new()),
+            candidates: candidate_quality_scores(&input.facts, &AdmittedKeys::default()),
             reason: RouteFailureReason::InvalidRequirements,
             message: "model_requirements must be numbers in 0..100".to_string(),
             rejected: Vec::new(),
@@ -2065,7 +2066,7 @@ fn admit_and_price_shortlist(
         .unwrap_or(false);
     if capability_only && !has_required_cap {
         return Err(NoRouteError {
-            candidates: candidate_quality_scores(&input.facts, &HashSet::new()),
+            candidates: candidate_quality_scores(&input.facts, &AdmittedKeys::default()),
             reason: RouteFailureReason::InvalidRequirements,
             message: "all-zero model_requirements require a required capability (e.g. vision)"
                 .to_string(),
@@ -2186,7 +2187,7 @@ fn admit_and_price_shortlist(
     let held_back = hold_back_paid(&mut gate, config, |idx| {
         let route = &admissible[idx].route;
         let covered = covered(route);
-        let full = concurrency.is_some_and(|c| c.accounts(&route.route_key).is_some())
+        let full = concurrency.is_some_and(|c| c.is_full(&route.capacity_key))
             || slots.is_some_and(|slots| slots.saturated(&route.capacity_key).is_some());
         (
             covered && !full,
@@ -2606,19 +2607,14 @@ pub fn evaluate_model_route_with_concurrency(
         .collect();
 
     if let Some(concurrency) = concurrency {
+        let full = |s: &Scored| concurrency.is_full(&admissible[s.idx].route.capacity_key);
         let removed: Vec<String> = scored
             .iter()
-            .filter_map(|s| {
-                let key = &admissible[s.idx].route.route_key;
-                concurrency.accounts(key).is_some().then(|| key.clone())
-            })
+            .filter(|s| full(s))
+            .map(|s| admissible[s.idx].route.route_key.clone())
             .collect();
         let mut refusal = concurrency.refusal(&removed);
-        scored.retain(|s| {
-            concurrency
-                .accounts(&admissible[s.idx].route.route_key)
-                .is_none()
-        });
+        scored.retain(|s| !full(s));
         if scored.is_empty() {
             refusal.candidates =
                 candidate_quality_scores(&input.facts, &admitted_keys(&admissible));

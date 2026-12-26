@@ -142,7 +142,7 @@ impl Selection<'_> {
             let (route, capacity) = work_model_pin::route_keys(&parsed, self.facts);
             self.valid_variant(&parsed.provider, &parsed.model, parsed.variant.as_deref())?;
             return Some(vec![Step {
-                routes: select_policy::routes_matching(self.available, &route),
+                routes: select_policy::routes_matching(self.available, self.facts, &route),
                 named: true,
                 pin: true,
                 variant: parsed.variant,
@@ -157,7 +157,7 @@ impl Selection<'_> {
                         routes: if exact {
                             self.available.get(route).into_iter().cloned().collect()
                         } else {
-                            select_policy::routes_matching(self.available, route)
+                            select_policy::routes_matching(self.available, self.facts, route)
                         },
                         named: false,
                         pin: false,

@@ -9,7 +9,8 @@ use striatum_core::RouteStateStore;
 use subc_protocol::FrameType;
 
 use super::conformance_tests::{
-    install_catalog, install_panel_families, reserved, upgrade_harness, Harness, Route,
+    install_catalog, install_head_snapshot, install_panel_families, reserved, upgrade_harness,
+    Harness, Route,
 };
 
 #[path = "panels_tests/tests.rs"]
@@ -55,6 +56,35 @@ async fn panel(route: &Route, request: &Value) -> SelectPanelAnswer {
         parse_select_panel_request_serving(request, super::describe::CAPABILITIES).unwrap();
     check_panel_answer(&request, &answer).unwrap();
     answer
+}
+
+/// It takes a while to work out which models each runner can serve with the
+/// logins of this computer. Requests do it from a snapshot of the logins, so that
+/// nobody waits for their lock meanwhile.
+#[tokio::test]
+async fn the_logins_stay_free_while_a_request_works_out_the_runners_reach() {
+    use crate::test_thread_state::{LifecycleProbe, LIFECYCLE_PROBE};
+    let (harness, route, panel) = configured().await;
+    install_head_snapshot(&harness);
+    let select = json!({"consumer":fixture::SUMMARY, "requirements":{"iq":30}});
+    let picker = json!({"runner_module":fixture::RUNNER_ONE});
+    for (method, params) in [
+        ("route.select", select),
+        ("route.select_panel", panel),
+        ("route.head_choices", picker),
+        ("role.describe", json!({})),
+    ] {
+        let probe = Arc::new(LifecycleProbe {
+            reach_logins: Some(harness.credentials()),
+            ..Default::default()
+        });
+        LIFECYCLE_PROBE.with(|slot| slot.replace(Some(probe.clone())));
+        let reply = route.call(method, &params).await;
+        assert_eq!(reply.0, FrameType::Response, "{method}: {}", reply.1);
+        let free = probe.reach_lock_free.lock().unwrap();
+        assert!(!free.is_empty(), "{method} works out the reach");
+        assert!(free.iter().all(|free| *free), "{method}: {free:?}");
+    }
 }
 
 #[tokio::test]

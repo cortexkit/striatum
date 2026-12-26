@@ -102,6 +102,8 @@ impl AccountCatalog {
     }
 }
 
+/// One count for the whole process, because a request handler runs on another
+/// thread than the test that sends the request.
 #[cfg(test)]
 static CATALOG_BUILDS: AtomicU64 = AtomicU64::new(0);
 

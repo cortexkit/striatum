@@ -23,7 +23,7 @@
 
 use std::collections::{BTreeSet, HashSet};
 
-use crate::model_facts::{ModelFact, ModelRequirements, ModelRoute};
+use crate::model_facts::{fact_route_keys, ModelFact, ModelRequirements, ModelRoute};
 use crate::model_router::{
     admit_routes, compute_objective, normalized_metered_cost, AdmittedRoute, CostBasis,
     ModelRouteStateSnapshot, ObjectiveBreakdown, RequiredCapabilities, SelectedModel,
@@ -395,11 +395,16 @@ fn select_pinned(
                 floor: ADEQUACY_FLOOR,
             });
         }
+        let pinned: Vec<String> = input
+            .facts
+            .iter()
+            .map(fact_route_keys)
+            .filter(|route| route.capacity_key == pin_key)
+            .map(|route| route.route_key)
+            .collect();
         let detail = rejected
             .iter()
-            .find(|route| {
-                route.route_key == pin_key || route.route_key.starts_with(&format!("{pin_key}/"))
-            })
+            .find(|route| pinned.contains(&route.route_key))
             .map(|route| format!("rejected at admission: {}", route.reason))
             .unwrap_or_else(|| "no available route matches the pin".to_string());
         return Err(SeatRouteError::ModelPinUnavailable {
