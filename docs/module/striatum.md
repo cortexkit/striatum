@@ -265,7 +265,7 @@ Maximum simultaneous requests on this account: a whole number of at least 1, or 
 
 ### `/concurrency/accounts/scope`
 
-How to count requests for this limit: `account` counts all requests on the account together; `account_model` counts each model on the account separately. Omit it to inherit the less specific setting.
+How to count requests for this limit: `account` counts all requests on the account together; `account_model` counts each model on the account separately. Omit it to count as the Model Catalog says, or per account when it says nothing.
 
 ### `/concurrency/enforcement_enabled`
 
@@ -289,7 +289,7 @@ Maximum simultaneous requests on each account with this plan: a whole number of 
 
 ### `/concurrency/plans/scope`
 
-`account` or `account_model`, as for `/concurrency/accounts/scope`. Omit it to inherit the less specific setting.
+`account` or `account_model`, as for `/concurrency/accounts/scope`. Omit it to count as the Model Catalog says, or per account when it says nothing.
 
 ### `/concurrency/providers`
 
@@ -301,7 +301,7 @@ Maximum simultaneous requests on each of this provider's accounts: a whole numbe
 
 ### `/concurrency/providers/scope`
 
-`account` or `account_model`, as for `/concurrency/accounts/scope`. Omit it to inherit the less specific setting.
+`account` or `account_model`, as for `/concurrency/accounts/scope`. Omit it to count as the Model Catalog says, or per account when it says nothing.
 
 ### `/consecutive_terminal_failure_threshold`
 
