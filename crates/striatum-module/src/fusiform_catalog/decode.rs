@@ -3,6 +3,7 @@
 
 use super::*;
 use serde::de::{IgnoredAny, SeqAccess, Visitor};
+use std::collections::btree_map::Entry;
 
 // RawValue borrows the payload from the wire buffer; it never copies the body or
 // constructs a JSON tree just to remove the tool response's {"result": ...} envelope.
@@ -48,6 +49,35 @@ fn optional<T: serde::de::DeserializeOwned + Default>(
     }
 }
 
+/// One list beside the models. A row that can't be read is left out and named
+/// in `bad`, because one row must not cost the whole catalog.
+fn rows<T: serde::de::DeserializeOwned>(
+    fields: &Fields<'_>,
+    list: &'static str,
+    model_member: &str,
+    bad: &mut Vec<BadRow>,
+) -> Result<Vec<T>, FusiformCatalogError> {
+    let Some(raw) = fields.get(list) else {
+        return Ok(Vec::new());
+    };
+    let entries: Vec<&serde_json::value::RawValue> =
+        serde_json::from_str(raw.get()).map_err(FusiformCatalogError::Json)?;
+    let mut rows = Vec::with_capacity(entries.len());
+    for entry in entries {
+        match serde_json::from_str(entry.get()) {
+            Ok(row) => rows.push(row),
+            Err(error) => bad.push(BadRow {
+                list,
+                model: serde_json::from_str::<Value>(entry.get())
+                    .ok()
+                    .and_then(|row| Some(row.get(model_member)?.as_str()?.to_owned())),
+                reason: error.to_string(),
+            }),
+        }
+    }
+    Ok(rows)
+}
+
 pub(super) fn refusal(bytes: &[u8], error_frame: bool) -> Option<(String, String)> {
     let (_, fields) = payload(bytes).ok()?;
     let nested;
@@ -87,8 +117,18 @@ pub(super) struct CatalogPage {
     login_methods: Vec<CatalogCuratedModel>,
     quality_scores: Option<QualityScores>,
     overrides: Vec<LocalOverride>,
+    bad_rows: Vec<BadRow>,
     /// Time-of-day price schedules served beside the models, decoded per page.
     time_windows: Vec<striatum_core::time_windows::TimeWindowSchedule>,
+}
+
+/// A row of `curated`, `login_methods` or `overrides` that can't be read, with
+/// the model it names, if it names one.
+#[derive(Debug)]
+struct BadRow {
+    list: &'static str,
+    model: Option<String>,
+    reason: String,
 }
 
 /// A judgment set on this computer in place of the published one. Model Catalog
@@ -311,10 +351,11 @@ impl CatalogPage {
         let catalog_version = field(&fields, "catalog_version")?;
         let resolved_at_ms = field(&fields, "resolved_at_ms")?;
         let trust_id = optional(&fields, "trust_id")?;
-        let curated = optional(&fields, "curated")?;
-        let login_methods = optional(&fields, "login_methods")?;
+        let mut bad_rows = Vec::new();
+        let curated = rows(&fields, "curated", "model", &mut bad_rows)?;
+        let login_methods = rows(&fields, "login_methods", "model", &mut bad_rows)?;
         let quality_scores = optional(&fields, "quality_scores")?;
-        let overrides = optional(&fields, "overrides")?;
+        let overrides = rows(&fields, "overrides", "key", &mut bad_rows)?;
         // A malformed schedule is dropped on its own; it never fails the read.
         let time_windows = striatum_core::time_windows::decode_time_windows(
             fields
@@ -334,6 +375,7 @@ impl CatalogPage {
             login_methods,
             quality_scores,
             overrides,
+            bad_rows,
             time_windows,
         })
     }
@@ -366,6 +408,7 @@ impl CatalogPage {
         self.curated.append(&mut page.curated);
         self.login_methods.append(&mut page.login_methods);
         self.overrides.append(&mut page.overrides);
+        self.bad_rows.append(&mut page.bad_rows);
         // Pages may repeat the same schedules; keep one copy of each.
         for schedule in page.time_windows {
             if !self.time_windows.contains(&schedule) {
@@ -377,21 +420,47 @@ impl CatalogPage {
     }
 
     pub(super) fn finish(self) -> Result<Arc<CatalogSnapshot>, FusiformCatalogError> {
-        let documented: BTreeSet<_> = self
-            .login_methods
-            .iter()
-            .map(|row| row.model.clone())
-            .collect();
+        // A model without a list of login methods is open to every kind of login,
+        // also to a key that is paid per use. A model whose list can't be read is
+        // therefore treated like an unreadable model, which keeps its stored row.
+        let mut unread_methods = BTreeMap::new();
+        let mut left_out = Vec::new();
+        for BadRow {
+            list,
+            model,
+            reason,
+        } in self.bad_rows
+        {
+            match model {
+                Some(model) if list != "overrides" => {
+                    unread_methods.insert(model, format!("its row in {list}: {reason}"));
+                }
+                Some(model) => left_out.push((format!("{model} in {list}"), reason)),
+                None => left_out.push((format!("a row in {list}"), reason)),
+            }
+        }
+        let mut documented = BTreeSet::new();
         let mut auth_methods = BTreeMap::new();
-        for row in self.curated.into_iter().chain(self.login_methods) {
-            let mut methods = row.auth_methods;
-            methods.sort();
-            methods.dedup();
-            if auth_methods.insert(row.model.clone(), methods).is_some() {
-                return Err(error(format!(
-                    "duplicate Fusiform auth-method model: {}",
-                    row.model
-                )));
+        for (list, rows) in [
+            ("curated", self.curated),
+            ("login_methods", self.login_methods),
+        ] {
+            for row in rows {
+                let mut methods = row.auth_methods;
+                methods.sort();
+                methods.dedup();
+                match auth_methods.entry(row.model) {
+                    Entry::Vacant(entry) => {
+                        if list == "login_methods" {
+                            documented.insert(entry.key().clone());
+                        }
+                        entry.insert(methods);
+                    }
+                    Entry::Occupied(entry) => left_out.push((
+                        format!("{} in {list}", entry.key()),
+                        "the model is listed twice".to_owned(),
+                    )),
+                }
             }
         }
         let mut snapshot = CatalogSnapshot {
@@ -431,6 +500,9 @@ impl CatalogPage {
             let mut row = *row;
             // Each page shared its own lists; share them across pages too.
             token_rates.share(&mut row.media_rates);
+            if let Some(reason) = unread_methods.remove(&key) {
+                row.decoded = row.decoded.and(Err(reason));
+            }
             if let Some(model) = row.decommissioned {
                 snapshot.decommissioned.insert(key.clone(), model);
             }
@@ -507,6 +579,9 @@ impl CatalogPage {
             }
         }
         report_unreadable_entries_once(self.catalog_version, &unreadable);
+        // These name no model of this catalog.
+        left_out.extend(unread_methods);
+        report_left_out_rows_once(self.catalog_version, &left_out);
         super::speed_twins::validate_bases(&mut snapshot.facts);
         note_user_exclusions(&mut snapshot.facts, &self.overrides);
         snapshot.pack();

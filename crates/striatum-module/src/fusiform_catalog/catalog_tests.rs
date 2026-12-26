@@ -2292,6 +2292,56 @@ fn each_unreadable_catalog_entry_is_skipped_without_rejecting_the_others() {
     );
 }
 
+#[test]
+fn an_unusable_row_beside_the_models_is_left_out_without_rejecting_the_catalog() {
+    let mut reply = json!({
+        "catalog_version": 3, "resolved_at_ms": 3_000,
+        "models": {
+            "test/fine": readable_entry(1), "test/marked": readable_entry(1),
+            "test/twice": readable_entry(1), "test/unclear-methods": readable_entry(1),
+        },
+        "curated": [
+            {"model": "test/unclear-methods", "auth_methods": "oauth"},
+            {"model": "test/fine", "auth_methods": ["oauth"]},
+            7,
+        ],
+        "login_methods": [
+            {"auth_methods": ["apikey"]},
+            {"model": "test/twice", "auth_methods": ["oauth"]},
+            {"model": "test/twice", "auth_methods": ["apikey"]},
+            {"model": "test/fine", "auth_methods": ["apikey"]},
+        ],
+        "overrides": [
+            {"key": "test/fine"},
+            {"key": "test/marked", "fact": "workload.lookup.excluded", "local": true},
+        ],
+    });
+    reply["models"]["test/marked"]["workload.lookup.excluded"] = json!(true);
+    let snapshot = decode_catalog_get(&serde_json::to_vec(&reply).unwrap()).unwrap();
+    let methods: Vec<_> = snapshot
+        .facts
+        .iter()
+        .map(|fact| (fact.model_id.as_str(), fact.auth_methods.clone()))
+        .collect();
+    assert_eq!(
+        methods,
+        [
+            ("fine", Some(vec!["oauth".to_string()])),
+            ("marked", None),
+            ("twice", Some(vec!["oauth".to_string()])),
+        ],
+        "the first of two rows for a model counts"
+    );
+    assert_eq!(
+        snapshot.retained,
+        BTreeSet::from([("test".to_string(), "unclear-methods".to_string())]),
+        "a model that may be limited to a subscription keeps its stored row"
+    );
+    let marked = snapshot.model("test/marked").unwrap();
+    let lookup = &marked.catalog_efforts.as_ref().unwrap().workloads["lookup"];
+    assert!(lookup.excluded_by_user, "the readable mark still counts");
+}
+
 #[tokio::test]
 async fn unreadable_entry_keeps_its_stored_row_while_an_omitted_route_is_withdrawn() {
     use striatum_core::{FactSource, RouteStateStore as _};
