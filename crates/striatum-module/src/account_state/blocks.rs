@@ -8,11 +8,9 @@
 //! A private SQL projection holds no state, and a store opened without the
 //! block schema holds none either: both read SQL.
 //!
-//! [`BlockReads`] lets one helper serve the writer, the published state and
-//! the SQL oracle. `AccountCommand` and [`Published`] also carry each read as
-//! an inherent method, so a call on them reaches the state even where the
-//! trait is not imported, rather than falling through `Deref` to the
-//! `AccountTx` method of the same name, which reads SQL.
+//! [`BlockReads`] lets one helper serve the writer, the published state and a
+//! preview's private copy. `AccountCommand` and [`Published`] also carry each
+//! read as an inherent method, so a caller needn't import the trait.
 
 use std::borrow::Cow;
 use std::collections::BTreeMap;
@@ -56,20 +54,16 @@ pub(crate) trait BlockReads {
         principal: &str,
         admission_id: &str,
     ) -> RouteStateResult<Vec<AccountExclusionRow>>;
-    /// The writer transaction, for a helper that writes what it decided.
-    /// `None` outside a command.
-    fn writer(&self) -> Option<&AccountTx<'_>>;
+    /// The command, for a helper that writes what it decided. `None` outside
+    /// the writer.
+    fn writer(&self) -> Option<&AccountCommand<'_>>;
 
     fn repair(&self, repair: striatum_store::DryRunRepair, now: i64) -> RouteStateResult<bool> {
-        crate::account_writer::apply_block_repair(writer(self)?, repair, now)
+        let command = self
+            .writer()
+            .ok_or_else(|| RouteStateStoreError("block write outside an account command".into()))?;
+        crate::account_writer::apply_block_repair(command, repair, now)
     }
-}
-
-/// The writer transaction of a helper that only writes inside a command.
-pub(crate) fn writer<R: BlockReads + ?Sized>(reads: &R) -> RouteStateResult<&AccountTx<'_>> {
-    reads
-        .writer()
-        .ok_or_else(|| RouteStateStoreError("block write outside an account command".into()))
 }
 
 /// Implements [`BlockReads`] by calling the type's method of the same name.
@@ -109,7 +103,7 @@ macro_rules! block_reads_by {
             ) -> RouteStateResult<Vec<AccountExclusionRow>> {
                 <$type>::admission_exclusions(self, principal, admission_id)
             }
-            fn writer(&self) -> Option<&AccountTx<'_>> {
+            fn writer(&self) -> Option<&AccountCommand<'_>> {
                 let $this = self;
                 $writer
             }
@@ -117,9 +111,7 @@ macro_rules! block_reads_by {
     };
 }
 
-// `AccountTx` reads SQL, the store's own readers; the other two read state.
-block_reads_by!(AccountTx<'_>, |tx| Some(tx));
-block_reads_by!(AccountCommand<'_>, |command| Some(command.sql));
+block_reads_by!(AccountCommand<'_>, |command| Some(command));
 block_reads_by!(Published<'_>, |published| {
     let _ = published;
     None

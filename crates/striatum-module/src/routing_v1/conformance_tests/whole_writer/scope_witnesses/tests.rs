@@ -45,7 +45,7 @@ impl World {
             .collect();
         for fact in facts {
             self.command("size witness/real quota refusal", move |tx| {
-                tx.record_account_size_refusal(&fact)
+                tx.sql_for_test().record_account_size_refusal(&fact)
             });
         }
         if reload {

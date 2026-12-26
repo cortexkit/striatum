@@ -36,7 +36,7 @@ impl World {
         };
         let row = non_quota.clone();
         self.command("shared size/record non-quota origin", move |tx| {
-            tx.record_non_quota_size_refusal(&row, at)
+            tx.sql_for_test().record_non_quota_size_refusal(&row, at)
         });
         self.advance(1);
         let quota = AccountSizeRefusal {
@@ -46,7 +46,7 @@ impl World {
         let row = quota.clone();
         self.command(
             "shared size/record quota origin on the same tuple",
-            move |tx| tx.record_account_size_refusal(&row),
+            move |tx| tx.sql_for_test().record_account_size_refusal(&row),
         );
         if reload {
             self.reload();
@@ -92,11 +92,12 @@ impl World {
         self.advance(1);
         let row = quota.clone();
         self.command("shared size/delayed quota source", move |tx| {
-            tx.record_account_size_refusal(&row)
+            tx.sql_for_test().record_account_size_refusal(&row)
         });
         let now = self.now as i64;
         self.command("shared size/delayed non-quota source", move |tx| {
-            tx.record_non_quota_size_refusal(&non_quota, now)
+            tx.sql_for_test()
+                .record_non_quota_size_refusal(&non_quota, now)
         });
         self.assert_size_kinds(&account.credential_id, true, true);
         self.assert_shared_key_blocked("delayed-size-origins", 169_000)
@@ -164,7 +165,7 @@ impl World {
         self.command(
             "shared size/clear quota without clearing non-quota",
             move |tx| {
-                tx.clear_account_size_refusal(
+                tx.sql_for_test().clear_account_size_refusal(
                     fixture::SUBSCRIPTION_PROVIDER,
                     &credential,
                     "model-c",

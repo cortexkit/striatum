@@ -32,14 +32,14 @@ impl World {
         binding.expires_at_ms = now + 120_000;
         let history_id = binding.decision_id.clone();
         self.command("history/v1 binding", move |tx| {
-            tx.v1_record_decision(&binding)
+            tx.sql_for_test().v1_record_decision(&binding)
         });
         let record = V1Recorded {
             body_json: json!({"report_id":format!("native-report-{nonce}")}).to_string(),
             answer_json: json!({"recorded":true}).to_string(),
         };
         let returned = self.command("history/v1 report", move |tx| {
-            tx.v1_record_report(
+            tx.sql_for_test().v1_record_report(
                 &history_id,
                 &format!("native-report-{nonce}"),
                 &record,

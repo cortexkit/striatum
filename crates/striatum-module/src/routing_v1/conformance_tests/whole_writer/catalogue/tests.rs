@@ -48,7 +48,7 @@ impl World {
         let one = update.clone();
         let version = i64::try_from(self.sequence).unwrap() + 1;
         self.command("catalogue/incremental", move |tx| {
-            tx.apply_fusiform_catalog(
+            tx.sql_for_test().apply_fusiform_catalog(
                 &[one.clone()],
                 FusiformCatalogCursor {
                     catalog_version: version,
@@ -61,7 +61,7 @@ impl World {
         let mapped = HashSet::from([fact.provider_id.clone()]);
         let providers = mapped.clone();
         self.command("catalogue/provider incremental", move |tx| {
-            tx.apply_fusiform_catalog_for_providers(
+            tx.sql_for_test().apply_fusiform_catalog_for_providers(
                 &[one.clone()],
                 FusiformCatalogCursor {
                     catalog_version: version + 1,

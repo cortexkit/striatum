@@ -145,7 +145,8 @@ async fn native_failed_probe_spends_its_proof_once_without_healing_the_source() 
         let before = world.native_block_rows();
         let held_owner = owner.clone();
         world.command("healing/fail actual authorized probe", move |tx| {
-            tx.fail_authorized_probe(&held_owner, now, false)
+            tx.sql_for_test()
+                .fail_authorized_probe(&held_owner, now, false)
         });
         assert_ne!(
             world.native_block_rows(),
@@ -158,7 +159,7 @@ async fn native_failed_probe_spends_its_proof_once_without_healing_the_source() 
         }
         let before = world.native_block_rows();
         world.command("healing/repeated failed probe", move |tx| {
-            tx.fail_authorized_probe(&owner, now, false)
+            tx.sql_for_test().fail_authorized_probe(&owner, now, false)
         });
         assert_eq!(
             world.native_block_rows(),

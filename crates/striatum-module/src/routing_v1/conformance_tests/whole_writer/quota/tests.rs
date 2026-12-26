@@ -46,7 +46,9 @@ impl World {
         let now = i64::try_from(self.now).unwrap();
         let fence_id = format!("headroom-{nonce}-{}", self.sequence);
         let row = self.quota_fence(fence_id.clone(), now);
-        self.command("quota/refusal evidence", move |tx| tx.insert_fence(&row));
+        self.command("quota/refusal evidence", move |tx| {
+            tx.sql_for_test().insert_fence(&row)
+        });
         let id = fence_id.clone();
         self.command("quota/standing evidence is present", move |tx| {
             assert!(tx

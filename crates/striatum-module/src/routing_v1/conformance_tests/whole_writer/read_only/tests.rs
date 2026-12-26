@@ -251,20 +251,27 @@ async fn reviewed_fork_selectors_remain_non_writing_on_real_rows() {
     // detected by the trace rather than prevented by a read-only connection.
     let entries = world.command("fork/read parent and consumed reservation", move |tx| {
         let trace_start = trace.entries().len();
-        let (row, moved) = striatum_store::AccountTx::fork_parent_by_key(tx, &principal, &parent)?
-            .expect("the real parent is persisted");
+        let (row, moved) =
+            striatum_store::AccountTx::fork_parent_by_key(tx.sql_for_test(), &principal, &parent)?
+                .expect("the real parent is persisted");
         assert_eq!(row.admission_id, parent);
         assert!(moved, "the real parent has a consumed successor");
-        let used = striatum_store::AccountTx::fork_used_binding_by_key(tx, &principal, &parent)?
-            .expect("the real used reservation is persisted");
+        let used = striatum_store::AccountTx::fork_used_binding_by_key(
+            tx.sql_for_test(),
+            &principal,
+            &parent,
+        )?
+        .expect("the real used reservation is persisted");
         assert_eq!(used.admission_id, reservation);
         assert_eq!(used.account_id, account);
-        assert!(
-            striatum_store::AccountTx::fork_parent_by_key(tx, &principal, "absent-parent")?
-                .is_none()
-        );
+        assert!(striatum_store::AccountTx::fork_parent_by_key(
+            tx.sql_for_test(),
+            &principal,
+            "absent-parent"
+        )?
+        .is_none());
         assert!(striatum_store::AccountTx::fork_used_binding_by_key(
-            tx,
+            tx.sql_for_test(),
             &principal,
             "absent-parent"
         )?

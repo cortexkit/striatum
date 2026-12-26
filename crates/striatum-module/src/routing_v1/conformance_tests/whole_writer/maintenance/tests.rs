@@ -65,9 +65,9 @@ impl World {
         // admission index. Replay them after the module's Tick and with an
         // old retention cutoff, so deletions use the indexed module paths above.
         self.command("retention/non-returning forms", move |tx| {
-            striatum_store::AccountTx::tick(tx, now)?;
-            striatum_store::AccountTx::release_expired_admission_probes(tx, now)?;
-            striatum_store::AccountTx::prune_account_continuations(tx, before, 10)?;
+            striatum_store::AccountTx::tick(tx.sql_for_test(), now)?;
+            striatum_store::AccountTx::release_expired_admission_probes(tx.sql_for_test(), now)?;
+            striatum_store::AccountTx::prune_account_continuations(tx.sql_for_test(), before, 10)?;
             // Continuation retention runs its writer command only when the
             // reader plans a due row, so call that command
             // (delete_account_continuations) directly as well.
@@ -120,7 +120,11 @@ impl World {
             self.command_with_kind(
                 "retention/delete the remaining pin through the native producer",
                 striatum_store::AccountCommandKind::HistoryMaintenance,
-                move |tx| striatum_store::AccountTx::prune_account_pins(tx, before, 10)
+                move |tx| striatum_store::AccountTx::prune_account_pins(
+                    tx.sql_for_test(),
+                    before,
+                    10
+                )
             ),
             1
         );

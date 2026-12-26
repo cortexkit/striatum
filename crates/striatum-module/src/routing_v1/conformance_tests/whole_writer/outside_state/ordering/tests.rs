@@ -25,7 +25,7 @@ impl World {
             self.advance(1);
             let now = self.now as i64;
             self.command("ordered wall/real serving heal", move |tx| {
-                tx.heal_serving_fences(
+                tx.sql_for_test().heal_serving_fences(
                     fixture::SUBSCRIPTION_PROVIDER,
                     "whole-writer-serving-account",
                     "whole-writer-serving-credential",
@@ -175,7 +175,7 @@ impl World {
             failure_backoff: Default::default(),
         };
         self.command("ordering witness/native model-health report", move |tx| {
-            tx.set_decision_outcome(&decision, &update)
+            tx.sql_for_test().set_decision_outcome(&decision, &update)
         });
     }
 }

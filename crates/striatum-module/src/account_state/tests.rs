@@ -740,7 +740,6 @@ fn state_blind_source_offenders(
     path: &std::path::Path,
     text: &str,
     forbidden: &[&str],
-    command_only: &[&str],
 ) -> Vec<String> {
     // Only this exact first-line inner gate excludes the whole file from a
     // production build. Mixed, feature-only and outer gates still get scanned.
@@ -753,20 +752,14 @@ fn state_blind_source_offenders(
             offenders.push(format!("{}: {name}", path.display()));
         }
     }
-    for &name in command_only {
-        if text.contains(name) && !tests && !path.ends_with("src/account_state.rs") {
-            offenders.push(format!("{}: {name}", path.display()));
-        }
-    }
     offenders
 }
 
 #[test]
 fn state_blind_source_scan_honors_only_the_exact_whole_file_test_gate() {
     let path = std::path::Path::new("src/production_plant.rs");
-    let calls = "tx.v1_commit_report(); tx.set_admission_lifecycle(); tx.admission_in_states();";
+    let calls = "store.v1_commit_report();";
     let forbidden = [".v1_commit_report("];
-    let command_only = [".set_admission_lifecycle(", ".admission_in_states("];
     for prefix in [
         "",
         "#![cfg(any(test, feature = \"x\"))]\n",
@@ -775,18 +768,15 @@ fn state_blind_source_scan_honors_only_the_exact_whole_file_test_gate() {
     ] {
         let source = format!("{prefix}{calls}");
         assert_eq!(
-            state_blind_source_offenders(path, &source, &forbidden, &command_only).len(),
-            3,
+            state_blind_source_offenders(path, &source, &forbidden).len(),
+            1,
             "runtime-capable or ungated source is still scanned: {prefix:?}"
         );
     }
-    assert!(state_blind_source_offenders(
-        path,
-        &format!("#![cfg(test)]\n{calls}"),
-        &forbidden,
-        &command_only,
-    )
-    .is_empty());
+    assert!(
+        state_blind_source_offenders(path, &format!("#![cfg(test)]\n{calls}"), &forbidden)
+            .is_empty()
+    );
 }
 
 /// Once the module's state is installed, the store-level writers that change
@@ -817,22 +807,14 @@ fn state_blind_admission_writers_refuse_once_state_is_installed() {
         )
         .is_err());
 
-    // Source check: no module code reaches them by name. The raw SQL writers
-    // that persist the state's own decisions are called only from the module
-    // command type in account_state.rs, which keeps the state in step.
+    // Source check: no module code reaches them by name. The writers on a
+    // command's transaction need no such check, because a command keeps its
+    // transaction private.
     let forbidden = [
         "store.prune_account_admissions(",
         "store.prune_account_affinities(",
         "store.prune_account_continuations(",
         ".v1_commit_report(",
-    ];
-    let command_only = [
-        ".release_admission_probes(",
-        ".set_admission_lifecycle(",
-        ".set_affinity_lease_end(",
-        ".admission_in_states(",
-        ".settle_continuation_offer(",
-        "_returning(",
     ];
     let mut pending = vec![std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src")];
     let mut offenders = Vec::new();
@@ -843,12 +825,7 @@ fn state_blind_admission_writers_refuse_once_state_is_installed() {
                 pending.push(path);
             } else if path.extension().is_some_and(|ext| ext == "rs") {
                 let text = std::fs::read_to_string(&path).unwrap();
-                offenders.extend(state_blind_source_offenders(
-                    &path,
-                    &text,
-                    &forbidden,
-                    &command_only,
-                ));
+                offenders.extend(state_blind_source_offenders(&path, &text, &forbidden));
             }
         }
     }

@@ -16,6 +16,7 @@ mod blocks;
 mod compact_rows;
 mod conversation_hash;
 mod inflight;
+mod operations;
 mod pin_members;
 mod reconcile;
 mod shared_text;
@@ -538,6 +539,9 @@ pub(crate) fn assert_fresh_load_for_test(store: &SqliteRouteStateStore, now: i64
 
 /// A module command computes on typed working state, then persists its effects
 /// through the store transaction. Only private SQL projections omit the state.
+///
+/// The transaction stays private: a caller that could reach it would write
+/// tables that the working state mirrors without changing the state.
 pub(crate) struct AccountCommand<'a> {
     sql: &'a AccountTx<'a>,
     state: Option<&'a mut AccountState>,
@@ -567,6 +571,12 @@ impl<'a> AccountCommand<'a> {
             }),
         }
     }
+    /// The transaction itself, for a test that runs a store operation which
+    /// no command offers.
+    #[cfg(test)]
+    pub(crate) fn sql_for_test(&self) -> &AccountTx<'_> {
+        self.sql
+    }
     #[cfg(test)]
     pub(crate) fn existing_salt(&self) -> RouteStateResult<Option<String>> {
         match &self.state {
@@ -594,9 +604,8 @@ impl<'a> AccountCommand<'a> {
     }
 }
 
-// Reads of the admission group. These shadow the `AccountTx` methods of the
-// same name reached through `Deref`, so a command answers them from its
-// working state, which already holds every earlier change of its batch.
+// Reads of the admission group. A command answers them from its working state,
+// which already holds every earlier change of its batch.
 // Without a state (private SQL projections) they are the SQL reads.
 impl AccountCommand<'_> {
     /// Counts only holds assigned to the requested model's effective count.
@@ -1129,9 +1138,8 @@ impl AccountCommand<'_> {
 }
 
 // Each admission, affinity and continuation writer runs its SQL and then the
-// same change on the working state, inside one writer command. These methods
-// shadow the `AccountTx` methods of the same name reached through `Deref`, so a
-// module command cannot write those tables without maintaining the state.
+// same change on the working state, inside one writer command. A command offers
+// no other way to write those tables.
 // The continuation transitions are the reverse: the state decides them and its
 // decided writes are persisted by key. Without a state (private SQL
 // projections) they are the SQL writers alone.
@@ -1992,13 +2000,6 @@ impl Drop for AccountCommand<'_> {
                 state.inflight.touch(provider, account, self.now_ms);
             }
         }
-    }
-}
-
-impl<'a> std::ops::Deref for AccountCommand<'a> {
-    type Target = AccountTx<'a>;
-    fn deref(&self) -> &Self::Target {
-        self.sql
     }
 }
 

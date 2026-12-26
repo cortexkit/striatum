@@ -649,7 +649,7 @@ pub(super) fn route_fence_recoveries(
 /// Clear what `route_fence_recoveries` found recovered, in the writer command
 /// that re-read it.
 fn clear_recovered_route(
-    tx: &AccountTx<'_>,
+    tx: &AccountCommand<'_>,
     provider: &str,
     credential: &str,
     model: Option<&str>,

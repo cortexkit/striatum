@@ -40,8 +40,9 @@ impl World {
         });
         self.command("ledger/selection salt replay", move |tx| {
             let held = tx.existing_salt()?;
-            let replayed =
-                striatum_store::AccountTx::salt(tx, now, || "unexpected-new-salt".into())?;
+            let replayed = striatum_store::AccountTx::salt(tx.sql_for_test(), now, || {
+                "unexpected-new-salt".into()
+            })?;
             assert_eq!(held.as_deref(), Some(replayed.as_str()));
             Ok(())
         });
@@ -50,9 +51,11 @@ impl World {
             .command("ledger/read observed row", move |tx| tx.admission(&p, &a))
             .unwrap();
         assert!(self.command("ledger/keyed lifecycle replay", move |tx| {
-            striatum_store::AccountTx::observe_admission(tx, &current, now)?;
-            assert!(tx.set_admission_lifecycle(&current, &current.state)?);
-            tx.admission_in_states(
+            striatum_store::AccountTx::observe_admission(tx.sql_for_test(), &current, now)?;
+            assert!(tx
+                .sql_for_test()
+                .set_admission_lifecycle(&current, &current.state)?);
+            tx.sql_for_test().admission_in_states(
                 &current.principal,
                 &current.admission_id,
                 &[current.state.clone()],
@@ -74,7 +77,7 @@ impl World {
         };
         let first = exclusion.clone();
         self.command("ledger/principal exclusion", move |tx| {
-            tx.insert_exclusion(&first)
+            tx.sql_for_test().insert_exclusion(&first)
         });
         self.command("ledger/exclusion recheck", move |tx| {
             tx.insert_exclusion_with_recheck(&exclusion, 60_000)

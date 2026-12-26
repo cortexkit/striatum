@@ -147,7 +147,7 @@ pub(super) fn invalid_pool(pool: Option<&str>) -> Option<OpReply> {
 /// accounts.
 #[cfg(test)]
 pub(super) fn load_demand(
-    tx: &AccountTx<'_>,
+    tx: &striatum_store::AccountTx<'_>,
     provider: &str,
     roster: Option<&Roster>,
     policy: &AllocatorPolicy,
@@ -1529,7 +1529,7 @@ pub(super) fn budget_checked(
 }
 
 pub(super) fn finish_reply(
-    tx: &AccountTx<'_>,
+    tx: &AccountCommand<'_>,
     reply: OpReply,
     finish: Option<&crate::routing_v1::accounts::AdmissionRecord>,
     now: i64,

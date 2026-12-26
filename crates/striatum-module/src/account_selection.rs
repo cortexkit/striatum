@@ -39,7 +39,7 @@ use striatum_core::{RouteStateResult, RouteStateStoreError};
 use striatum_store::{
     AccountAdmissionRow, AccountAffinityRow, AccountDecisionRecord, AccountExclusionRow,
     AccountFenceRow, AccountHoldRow, AccountObservationRow, AccountPinRow, AccountPoolFenceRow,
-    AccountTx, SqliteRouteStateStore, DECISION_MODE_SERVE,
+    SqliteRouteStateStore, DECISION_MODE_SERVE,
 };
 
 use crate::account_quota::{self, AccountEntry, AccountQuotaState, SharedAccountQuota};

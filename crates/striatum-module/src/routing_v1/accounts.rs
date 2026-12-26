@@ -946,7 +946,7 @@ impl striatum_store::AccountCommandError for AdmissionError {
 impl AdmissionRecord {
     pub(crate) fn finish(
         &self,
-        tx: &striatum_store::AccountTx<'_>,
+        tx: &crate::account_state::AccountCommand<'_>,
         reply: OpReply,
         now: i64,
         classes: Option<&account_selection::ClassContext>,

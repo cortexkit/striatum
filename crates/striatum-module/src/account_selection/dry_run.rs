@@ -426,7 +426,7 @@ impl BlockReads for Sweep {
     ) -> RouteStateResult<Vec<striatum_store::AccountExclusionRow>> {
         self.published().admission_exclusions(principal, admission)
     }
-    fn writer(&self) -> Option<&AccountTx<'_>> {
+    fn writer(&self) -> Option<&AccountCommand<'_>> {
         None
     }
     fn repair(&self, repair: DryRunRepair, now: i64) -> RouteStateResult<bool> {

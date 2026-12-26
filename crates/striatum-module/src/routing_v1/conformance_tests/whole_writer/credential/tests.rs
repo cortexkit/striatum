@@ -30,7 +30,12 @@ impl World {
         });
         let (p, c) = (provider.clone(), credential.clone());
         self.command("credential/read existing classification", move |tx| {
-            striatum_store::AccountTx::credential_quota_classification(tx, &p, &c, nonce % 2 == 0)
+            striatum_store::AccountTx::credential_quota_classification(
+                tx.sql_for_test(),
+                &p,
+                &c,
+                nonce % 2 == 0,
+            )
         });
         let (p, c) = (provider.clone(), credential.clone());
         self.command("credential/classify", move |tx| {
@@ -42,7 +47,8 @@ impl World {
         });
         let (p, c) = (provider.clone(), credential.clone());
         self.command("credential/touch", move |tx| {
-            tx.touch_credential_entitlement_fence(&p, &c, now - 900_000)
+            tx.sql_for_test()
+                .touch_credential_entitlement_fence(&p, &c, now - 900_000)
         });
         let c = credential.clone();
         self.command("credential/fingerprint", move |tx| {
@@ -75,7 +81,8 @@ impl World {
         });
         let (p, c) = (provider.clone(), credential.clone());
         self.command("credential/counted clear", move |tx| {
-            tx.clear_credential_entitlement_fence_count(&p, &c)
+            tx.sql_for_test()
+                .clear_credential_entitlement_fence_count(&p, &c)
         });
         self.advance(2);
         let at = i64::try_from(self.now).unwrap();
