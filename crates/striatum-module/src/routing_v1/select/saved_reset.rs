@@ -226,17 +226,18 @@ impl Selection<'_> {
         seen: &mut HashSet<String>,
     ) -> Result<Vec<Route<'c>>, OtherReason> {
         let (named, variant, key) = (step.named, step.variant.as_deref(), step.key.as_deref());
+        let permitted = self.names_model(named, key);
         let allowed: HashSet<String> = step
             .routes
             .iter()
             .filter(|route| {
                 self.sources
                     .operator_config
-                    .route_allowed(self.consumer, route, named)
+                    .route_allowed(self.consumer, route, permitted)
             })
             .cloned()
             .collect();
-        let mut snapshot = self.scoring_snapshot(named);
+        let mut snapshot = self.scoring_snapshot(permitted);
         lift_quota_walls(
             &mut snapshot,
             false,

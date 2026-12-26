@@ -25,7 +25,6 @@ pub(crate) struct SelectionPass<'a> {
     /// Routes that cost nothing.
     pub free_routes: &'a std::collections::HashSet<String>,
     pub priced_per_token: bool,
-    pub classifier: bool,
     pub config: &'a RoutingConfig,
     pub min_band: Option<f64>,
     pub prefer_prompt_cache: bool,
@@ -77,16 +76,14 @@ impl SelectionPass<'_> {
         } else {
             self.operator_exclude.to_vec()
         };
-        if !self.classifier {
-            operator_exclude_keys.extend(self.policy_memo.exclusions(
-                self.operator_config,
-                self.consumer,
-                self.facts,
-                pinned,
-                self.key_plan_covered,
-                self.free_routes,
-            ));
-        }
+        operator_exclude_keys.extend(self.policy_memo.exclusions(
+            self.operator_config,
+            self.consumer,
+            self.facts,
+            pinned,
+            self.key_plan_covered,
+            self.free_routes,
+        ));
         SelectModelRouteInput {
             target_agent: self.target_agent.to_owned(),
             target_is_head: self.operator_config.is_head_agent(self.target_agent),

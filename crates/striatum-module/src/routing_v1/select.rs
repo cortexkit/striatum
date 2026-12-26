@@ -1728,71 +1728,46 @@ async fn select_at_tier_attempt(
             queued: u32::try_from(slot.queued.unwrap_or(0)).unwrap_or(u32::MAX),
         }))
     });
-    let classifier_exclusions = || {
-        ExclusionSpecs::parse(striatum_core::provider_model_spec::ExclusionPolicy {
-            operator: operator_exclude,
-            caller: &exclude,
-        })
-        .with_operator_group(&consumer_exclude)
+    let caller_exclusions = || {
+        ExclusionSpecs::parse(
+            striatum_core::provider_model_spec::ExclusionPolicy::caller_only(&exclude),
+        )
     };
     // Whether the settings, the request and the catalog let the task use a
     // decision model. A route or account that is blocked for now still counts.
     let classifier_usable = |exclusions: &ExclusionSpecs, fact: &ModelFact| {
-        let RouteKeys {
-            route_key: key,
-            capacity_key,
-        } = fact_route_keys(fact);
+        let route = fact_route_keys(fact);
+        let key = &route.route_key;
         !fact.decommissioned
             && !fact.is_deprecated_upstream()
             && fact.mode_of.is_none()
-            && exclusions.source_for(&key, &capacity_key).is_none()
-            && !rejections.contains_key(&key)
-            && operator_config.route_allowed(&consumer, &key, false)
+            && exclusions.source_for(key, &route.capacity_key).is_none()
+            && !rejections.contains_key(key)
+            && operator_config.route_allowed_on_plane(
+                &consumer,
+                key,
+                consumer_policy.operator_order_names(&route),
+                RouteCost::of(fact, free_routes.contains(key)),
+                key_plan_covered.contains(key),
+            )
             && !snapshot
                 .by_route
-                .get(&key)
+                .get(key)
                 .is_some_and(|state| state.statically_routable == Some(false))
     };
     let classifier_routes = classifier.then(|| {
-        // A paid decision model needs no permission, but one that costs nothing
-        // follows the same rule as other free models: only a person's settings
-        // let it run without being named.
-        let not_allowed = |key: &str| {
-            free_routes.contains(key)
-                && !operator_config.route_allowed_on_plane(
-                    &consumer,
-                    key,
-                    false,
-                    RouteCost::Free,
-                    false,
-                )
-        };
-        let eligible: Vec<_> = facts
+        // A model that the settings don't allow stays in the order: the scorer
+        // refuses it, and a refused request names it with its reason.
+        let reachable: Vec<_> = facts
             .iter()
-            .filter(|fact| {
-                let key = fact_route_key(fact);
-                available.contains(&key) && !not_allowed(&key)
-            })
+            .filter(|fact| available.contains(&fact_route_key(fact)))
             .collect();
-        let named = consumer_policy.operator_ladder();
-        let ladder = consumer_policy
-            .ladder
-            .iter()
-            .flatten()
-            .filter(|entry| {
-                named
-                    || !facts.iter().any(|fact| {
-                        let key = fact_route_key(fact);
-                        key == **entry && not_allowed(&key)
-                    })
-            })
-            .cloned()
-            .collect();
+        let ladder = consumer_policy.ladder.clone().unwrap_or_default();
         // Only policy- and requirement-eligible grades set the threshold.
         // A temporary route or key block must not lower the required grade.
-        let exclusions = classifier_exclusions();
+        let exclusions = caller_exclusions();
         let credentials = deps.broca_credentials.lock().ok();
-        super::classifier::OrderableRoutes::new(credentials.as_deref(), eligible, ladder, |fact| {
+        super::classifier::OrderableRoutes::new(credentials.as_deref(), reachable, ladder, |fact| {
             !fact.named_only && classifier_usable(&exclusions, fact)
         })
     });
@@ -1950,7 +1925,7 @@ async fn select_at_tier_attempt(
     if let Some(query) = evaluation.and_then(|view| view.task) {
         // Every demand reuses the state prepared above. Only what a demand
         // changes is set again before each choice.
-        let exclusions = classifier_exclusions();
+        let exclusions = caller_exclusions();
         let classifier_recoverable = |order: &_| recoverable(Some(order));
         let usable = |fact: &ModelFact| classifier_usable(&exclusions, fact);
         let decisions = classifier_routes
@@ -2911,16 +2886,17 @@ impl<'a> Selection<'a> {
         explicit_variant: Option<&str>,
         recovery_key: Option<&str>,
     ) -> (striatum_core::SelectModelRouteInput<'static>, bool) {
+        let named = self.names_model(pinned, recovery_key);
         let allowed = available
             .iter()
             .filter(|route| {
                 self.sources
                     .operator_config
-                    .route_allowed(self.consumer, route, pinned)
+                    .route_allowed(self.consumer, route, named)
             })
             .cloned()
             .collect();
-        let mut snapshot = self.scoring_snapshot(pinned);
+        let mut snapshot = self.scoring_snapshot(named);
         let keep_free_exempt =
             pinned && recovery_key.is_some_and(|key| exempt_pinned_keep_free(&mut snapshot, key));
         let mut input = self.attempt_input(&allowed, snapshot, pinned, recovery_key);
@@ -2940,6 +2916,7 @@ impl<'a> Selection<'a> {
         // refusal, and only when a route needs it.
         let recovery_view = std::cell::OnceCell::new();
         let head = self.sources.operator_config.is_head_agent(self.consumer);
+        let named = self.names_model(pinned, recovery_key);
         self.facts
             .iter()
             .filter_map(|fact| {
@@ -2953,7 +2930,7 @@ impl<'a> Selection<'a> {
                     || !self
                         .sources
                         .operator_config
-                        .route_allowed(self.consumer, key, pinned)
+                        .route_allowed(self.consumer, key, named)
                 {
                     return None;
                 }
@@ -3041,23 +3018,24 @@ impl<'a> Selection<'a> {
             .iter()
             .filter_map(|(key, block)| block.retry_at_ms().map(|reset| (key.clone(), reset as f64)))
             .collect();
-        let named = recovery_key
+        let of_entry = recovery_key
             .map(|only| select_policy::routes_matching(&self.recovery_available, self.facts, only));
-        let mut recovery_available: HashSet<_> = named
+        let named = self.names_model(pinned, recovery_key);
+        let mut recovery_available: HashSet<_> = of_entry
             .as_ref()
             .unwrap_or(&self.recovery_available)
             .iter()
             .filter(|key| {
                 self.sources
                     .operator_config
-                    .route_allowed(self.consumer, key, pinned)
+                    .route_allowed(self.consumer, key, named)
                     && (!self.account_blocks.contains_key(*key)
                         || account_resets.contains_key(*key))
             })
             .cloned()
             .collect();
         recovery_available.extend(account_resets.keys().cloned());
-        let mut recovery_snapshot = self.scoring_snapshot(pinned);
+        let mut recovery_snapshot = self.scoring_snapshot(named);
         for fact in self.facts {
             let route = fact_route_keys(fact);
             if recoveries.get(&route.route_key).is_some_and(|block| {
@@ -3316,7 +3294,6 @@ impl<'a> Selection<'a> {
 
     fn pass(&self) -> select_policy::SelectionPass<'_> {
         select_policy::SelectionPass {
-            classifier: self.classifier_order.is_some(),
             consumer: self.consumer,
             target_agent: self.consumer,
             requirements: self.demand,
@@ -3353,7 +3330,7 @@ impl<'a> Selection<'a> {
         RoutingConfig {
             admit_named_only: self.names_model(pinned, route),
             // A pin or an order already says which model comes first, and
-            // decision tasks may use a paid key like any other.
+            // decision models are tried one by one in an order of their own.
             paid_after_plans: self.routing_config.paid_after_plans
                 && !pinned
                 && !self.laddered()
@@ -3372,13 +3349,14 @@ impl<'a> Selection<'a> {
         pinned: bool,
         route: Option<&str>,
     ) -> striatum_core::SelectModelRouteInput<'static> {
-        let mut input = self.pass().input_with_policy(available, snapshot, pinned);
-        if self.names_model(pinned, route) {
+        let named = self.names_model(pinned, route);
+        let mut input = self.pass().input_with_policy(available, snapshot, named);
+        if named {
             input.facts.retain(|fact| {
                 !fact.named_only
-                    || route.is_none_or(|named| {
+                    || route.is_none_or(|wanted| {
                         let route = fact_route_keys(fact);
-                        route.capacity_key == named || route.route_key == named
+                        route.capacity_key == wanted || route.route_key == wanted
                     })
             });
         }

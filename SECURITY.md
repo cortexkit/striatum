@@ -21,11 +21,10 @@ keys from logs and examples.
   usage readings and refusals, readable by your user account like the rest of
   CortexKit's data.
 - **It decides what may cost money.** A language model with a price per use is
-  chosen only when somebody names it or your settings allow it. Speech engines and
-  short classification requests are exceptions, as the
-  [documentation](docs/module/striatum.md) says. While the Spending Tracker runs,
-  its limits are checked before such a run starts; if it doesn't answer, the run
-  starts anyway.
+  chosen only when somebody names it or your settings allow it. Speech engines are
+  an exception, as the [documentation](docs/module/striatum.md) says. While the
+  Spending Tracker runs, its limits are checked before such a run starts; if it
+  doesn't answer, the run starts anyway.
 - **Callers are identified by the CortexKit service.** Routing takes a caller's
   name, project and rights from what the service attests, not from the request.
 - **A project's settings file can change little.** It may choose among the runners

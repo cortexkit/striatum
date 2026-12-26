@@ -638,6 +638,17 @@ impl ConsumerPolicy {
         self.mode == Some(ConsumerMode::Ladder)
             && self.ladder_source == Some(ConsumerLadderSource::OperatorSettings)
     }
+
+    /// Whether the order that a person wrote in the settings names this route.
+    pub(crate) fn operator_order_names(
+        &self,
+        route: &striatum_core::model_facts::RouteKeys,
+    ) -> bool {
+        self.operator_ladder()
+            && self.ladder.iter().flatten().any(|entry| {
+                crate::select_policy::names_route(entry, &route.route_key, &route.capacity_key)
+            })
+    }
 }
 
 /// Resolve each key independently, exhausting operator ancestors before looking

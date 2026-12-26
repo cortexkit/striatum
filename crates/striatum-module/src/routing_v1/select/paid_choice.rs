@@ -63,8 +63,8 @@ impl Selection<'_> {
 
     /// The pay-per-use plans nobody has decided about that have a model for
     /// this request. Empty for a request that names its model, and when the
-    /// rules allow a subscription: that one does the work, and it is only empty
-    /// or paused now.
+    /// rules allow a subscription that can do such work: that one does it, and
+    /// it is only empty or paused now.
     fn undecided_paid_plans(&self) -> BTreeSet<&str> {
         let named = self.request.pin.is_some()
             || self.request.pin_slot.is_some()
@@ -86,12 +86,16 @@ impl Selection<'_> {
                     classes.class(fact, false).subscription,
                 )
         };
+        let classifier = self.classifier_order.is_some();
         let subscription_allowed = self.facts.iter().any(|fact| {
             let key = fact_route_key(fact);
             !fact.named_only
+                // Most subscriptions serve only chat models. For a decision they
+                // count only with a model that could take this very request.
+                && (!classifier || self.statically_available.contains(&key))
                 && !fact.decommissioned
                 && !fact.is_deprecated_upstream()
-                && striatum_core::model_facts::llm_classification_rejection(fact, false).is_none()
+                && striatum_core::model_facts::llm_classification_rejection(fact, classifier).is_none()
                 && config.route_allowed_on_plane(
                     self.consumer,
                     &key,
@@ -125,9 +129,12 @@ impl Selection<'_> {
     /// The plans with a route that a runner and a key can serve, that meets the
     /// request, and that only the missing answer keeps back.
     fn waiting_for_answer(&self) -> BTreeSet<&str> {
-        // A task that follows an order gets nothing beside it. An order from
-        // the settings names its models, so no answer is needed for those.
-        let ordered = self.laddered().then(|| {
+        // A task that follows an order gets nothing beside it, except for
+        // decision models: those that the order leaves out come after it. An
+        // order from the settings names its models, so no answer is needed for
+        // those.
+        let classifier = self.classifier_order.is_some();
+        let ordered = (self.laddered() && !classifier).then(|| {
             self.consumer_policy
                 .ladder
                 .iter()
@@ -153,6 +160,9 @@ impl Selection<'_> {
                     || ordered
                         .as_ref()
                         .is_some_and(|routes| !routes.contains(&key))
+                    || self
+                        .consumer_policy
+                        .operator_order_names(&fact_route_keys(fact))
                 {
                     return None;
                 }
@@ -191,7 +201,7 @@ impl Selection<'_> {
             &input.requirements,
             &self.pass().routing_config(),
             &rejections,
-            false,
+            classifier,
         );
         let admitted: HashSet<&str> = admission
             .admitted
