@@ -135,17 +135,9 @@ pub(super) async fn handle_route_explain(
             .await;
         }
         Err(error) => {
-            return send_route_error_body(
-                writer,
-                ver,
-                channel,
-                epoch,
-                corr,
-                StoreFailure::from(error)
-                    .within(format_args!("route.explain {key_name} lookup"))
-                    .body(),
-            )
-            .await;
+            let failure =
+                StoreFailure::from(error).within(format_args!("route.explain {key_name} lookup"));
+            return send_route_error_body(writer, ver, channel, epoch, corr, failure.body()).await;
         }
     };
     let outcome = decision.outcome.as_ref().map(|state| {
