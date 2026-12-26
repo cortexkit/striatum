@@ -406,18 +406,6 @@ impl SqliteRouteStateStore {
         self.read_first_key_states(provider, now_ms, after_read)
     }
 
-    /// Always synchronize recheck clocks in a write transaction before reading
-    /// key rows. Tests compare rows and routing answers against
-    /// [`Self::pool_key_states_from`], which checks whether synchronization is needed.
-    #[cfg(feature = "test-support")]
-    pub fn pre_read_first_pool_key_states_for_test(
-        &self,
-        provider: &str,
-        now_ms: i64,
-    ) -> RouteStateResult<BTreeMap<String, PoolKeyState>> {
-        self.account_transaction(|tx| tx.key_states_on(provider, now_ms, None).map_err(err))
-    }
-
     /// Key states for a request outside the writer, from `published`, the
     /// account state's block tables, with the live leases from a pooled
     /// reader. A command synchronizes the clocks first only when the state

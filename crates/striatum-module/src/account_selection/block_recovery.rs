@@ -716,10 +716,6 @@ pub(crate) fn repair_route_fences(
     now_ms: i64,
     after_read: impl FnOnce(),
 ) -> Result<(), String> {
-    #[cfg(test)]
-    if LEGACY_CONTEXT_REPAIRS.load(Ordering::SeqCst) {
-        return legacy_route_fence_repair(store, account_ids, quota, config, now_ms);
-    }
     let recoveries = crate::account_state::published(store, now_ms)
         .and_then(|blocks| route_fence_recoveries(&blocks, account_ids, quota, config, now_ms))
         .map_err(|error| error.to_string())?;
@@ -746,69 +742,6 @@ pub(crate) fn repair_route_fences(
         Ok(())
     })
     .map_err(|error| error.to_string())
-}
-
-// Independent pre-read-first recovery path used only by the differential test.
-#[cfg(test)]
-fn legacy_route_fence_repair(
-    store: &SqliteRouteStateStore,
-    account_ids: &crate::broca_credentials::CredentialAccounts,
-    quota: &AccountQuotaState,
-    config: &crate::config_overrides::LiveConfig,
-    now_ms: i64,
-) -> Result<(), String> {
-    let routes = store
-        .account_route_fences(now_ms)
-        .map_err(|e| e.to_string())?;
-    if routes.is_empty() {
-        return Ok(());
-    }
-    let reports = store
-        .account_route_fence_latest_reports()
-        .map_err(|e| e.to_string())?;
-    store
-        .account_transaction(|tx| {
-            for fence in &routes {
-                let Some(account) = crate::credential_fences::credential_account_id(
-                    account_ids,
-                    &fence.credential_id,
-                ) else {
-                    continue;
-                };
-                let Some(report) = reports.get(&fence.credential_id).copied() else {
-                    continue;
-                };
-                let Some(latest) =
-                    crate::credential_fences::latest_reading_for_account(quota, &account)
-                else {
-                    continue;
-                };
-                let blocks: Vec<_> = tx
-                    .active_pool_fences(&fence.provider)?
-                    .into_iter()
-                    .filter(|block| block.evidence.account_id == account)
-                    .collect();
-                let recovery = route_fence_recovery(
-                    fence, &account, report, latest, &blocks, quota, config, now_ms,
-                );
-                let Some(at) = (recovery != RouteRecovery::Unproven)
-                    .then(|| {
-                        latest
-                            .entry
-                            .get("fetchedAt")
-                            .and_then(Value::as_str)
-                            .and_then(account_quota::parse_rfc3339_ms)
-                    })
-                    .flatten()
-                else {
-                    continue;
-                };
-                let model = (recovery == RouteRecovery::Route).then_some(fence.model.as_str());
-                clear_recovered_route(tx, &fence.provider, &fence.credential_id, model, at)?;
-            }
-            Ok(())
-        })
-        .map_err(|e| e.to_string())
 }
 
 /// Reconcile both newly reported and persisted credential refusals. Once an

@@ -689,12 +689,6 @@ fn run_hook(
     }
 }
 
-// Replay tests compare old and new context repairs, including endpoint work
-// dispatched to blocking threads, so the test switch must be shared.
-#[cfg(test)]
-pub(crate) static LEGACY_CONTEXT_REPAIRS: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
-
 #[cfg(test)]
 thread_local! {
     pub(crate) static CONTEXT_LOADS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
@@ -1466,14 +1460,6 @@ impl ClassContext {
             let read_states = || match sweep {
                 Some(sweep) => sweep.pool_states(provider, now_ms),
                 None => crate::account_writer::pool_key_states(store, provider, now_ms),
-            };
-            #[cfg(test)]
-            let read_states = || {
-                if LEGACY_CONTEXT_REPAIRS.load(Ordering::SeqCst) {
-                    store.pre_read_first_pool_key_states_for_test(provider, now_ms)
-                } else {
-                    read_states()
-                }
             };
             for (credential, state) in read_states().map_err(|error| error.to_string())? {
                 if state.walled_until_ms.is_some_and(|until| until > now_ms)
