@@ -3544,34 +3544,41 @@ impl ClassContext {
     /// allocator preflight. V1 must keep these walls at account preflight: a
     /// capacity wall would hide an adequate route and lose `accounts_blocked`
     /// and the reset that lets the caller wait.
+    ///
+    /// Every wall reads as a used-up quota in the snapshot. Returned are the
+    /// capacity keys of the models that are only away for a moment, as
+    /// [`Self::pauses_briefly`] says.
     pub(crate) fn apply_legacy_route_fences<'a>(
         &self,
         snapshot: &mut striatum_core::ModelRouteStateSnapshot,
         facts: impl IntoIterator<Item = &'a striatum_core::ModelFact>,
         priced: bool,
         defer_pool_pin: bool,
-    ) {
+    ) -> std::collections::HashSet<String> {
+        let mut pausing = std::collections::HashSet::new();
         for fact in facts {
             if defer_pool_pin && self.targets.contains_key(&fact.provider_id) {
                 continue;
             }
-            if let Some(reset) = self
-                .blocked_reset(&fact.provider_id, &fact.model_id, priced)
-                .flatten()
+            let capacity = striatum_core::make_capacity_key(&fact.provider_id, &fact.model_id);
+            let block = self.blocked_account(&fact.provider_id, &fact.model_id, priced);
+            if block
+                .as_ref()
+                .is_some_and(|block| self.pauses_briefly(fact, block, priced))
+            {
+                pausing.insert(capacity.clone());
+            }
+            if let Some(reset) = block
+                .and_then(|block| block.reset_at_ms)
                 .or_else(|| self.route_fence_reset(&fact.provider_id, &fact.model_id, priced))
             {
-                let state = snapshot
-                    .by_capacity
-                    .entry(striatum_core::make_capacity_key(
-                        &fact.provider_id,
-                        &fact.model_id,
-                    ))
-                    .or_default();
+                let state = snapshot.by_capacity.entry(capacity).or_default();
                 state.quota_exhausted_until =
                     Some(state.quota_exhausted_until.unwrap_or(0.0).max(reset as f64));
                 state.quota_pressure = Some(1.0);
             }
         }
+        pausing
     }
 
     #[cfg(test)]

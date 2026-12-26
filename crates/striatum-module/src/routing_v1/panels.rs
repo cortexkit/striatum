@@ -3,7 +3,8 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, LazyLock, Mutex, Weak};
 
-use cortexkit_role_routing::{errors::Refusal, panel::*, select::SelectAnswer};
+use cortexkit_role_routing::errors::{NoRouteDetail, NoRouteReason, Refusal, RefusalCode};
+use cortexkit_role_routing::{panel::*, select::SelectAnswer};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use striatum_core::{fact_route_key, fact_route_keys, make_capacity_key, panel as scoring};
@@ -97,12 +98,13 @@ pub(super) async fn select_panel(
         answer.shortfall = evaluated.shortfall;
         return serde_json::to_value(answer).map_err(store_refusal);
     }
-    let (_, seats, shortfall, _) = seat_panel(&request, policy, caller, deps, None)
+    let seated = seat_panel(&request, policy, caller, deps, None)
         .await
         .map_err(|refusal| not_ready_instead(&refusal, deps).unwrap_or(refusal))?;
-    refuse_empty_before_ready(seats.is_empty(), deps)?;
+    refuse_empty_before_ready(seated.seats.is_empty(), deps)?;
     // A live pass admits every seat through `route.select`, so each is `Live`.
-    let seats = seats
+    let seats = seated
+        .seats
         .into_iter()
         .filter_map(|seat| match seat {
             Seat::Live(seat) => Some(seat),
@@ -114,7 +116,7 @@ pub(super) async fn select_panel(
         answer_policy(&request, policy),
         seats,
     );
-    answer.shortfall = shortfall;
+    answer.shortfall = seated.shortfall;
     let state = StoredPanel {
         request,
         history: answer
@@ -205,6 +207,8 @@ pub(super) struct EvaluatedSeat {
 pub(super) struct PanelEvaluation {
     pub seats: Vec<EvaluatedSeat>,
     pub shortfall: Option<PanelShortfall>,
+    /// Whether a model without a seat is only out of quota, paused or full.
+    pub out_of_quota: bool,
     pub funnel: Option<scoring::PanelCandidateFunnel>,
     pub effort_diagnostics: Option<super::effort_preview::Diagnostics>,
 }
@@ -218,20 +222,21 @@ pub(super) async fn evaluate_panel(
     deps: &Deps<'_>,
     dry: &DryRun<'_>,
 ) -> Result<PanelEvaluation, Refusal> {
-    let (panel, seats, shortfall, effort_diagnostics) =
-        seat_panel(request, policy, caller, deps, Some(dry)).await?;
+    let seated = seat_panel(request, policy, caller, deps, Some(dry)).await?;
     Ok(PanelEvaluation {
         // A dry pass checks every seat through select's evaluation path.
-        seats: seats
+        seats: seated
+            .seats
             .into_iter()
             .filter_map(|seat| match seat {
                 Seat::Evaluated(seat) => Some(seat),
                 Seat::Live(_) => None,
             })
             .collect(),
-        shortfall,
-        funnel: panel.policy.and_then(|policy| policy.funnel),
-        effort_diagnostics,
+        shortfall: seated.shortfall,
+        out_of_quota: seated.out_of_quota,
+        funnel: seated.panel.policy.and_then(|policy| policy.funnel),
+        effort_diagnostics: Some(seated.diagnostics),
     })
 }
 
@@ -249,6 +254,58 @@ impl Seat {
     }
 }
 
+/// A candidate without a seat, and what the panel does about it.
+///
+/// The cause is for the answer. What the panel does next is settled where the
+/// candidate is turned down, so that wording an answer differently can't change
+/// who sits.
+struct Rejected {
+    cause: PanelRejectedCandidate,
+    /// Every login of the model is busy, so another model may take the seat.
+    refillable: bool,
+    /// The model is only full, paused after a rate limit or a failure, or being
+    /// tested.
+    returns_soon: bool,
+    /// The model would sit if its accounts had quota left or a free place.
+    out_of_quota: bool,
+}
+
+impl Rejected {
+    /// A candidate that waiting doesn't bring back.
+    fn for_good(cause: PanelRejectedCandidate) -> Self {
+        Self {
+            cause,
+            refillable: false,
+            returns_soon: false,
+            out_of_quota: false,
+        }
+    }
+}
+
+/// Whether the marks that the catalog's publisher set to keep models from a kind
+/// of work give way for a seat that would stay empty: only if one of them can,
+/// and no model without such a mark returns in a moment.
+fn marks_give_way(diagnostics: &super::effort_preview::Diagnostics, rejected: &[Rejected]) -> bool {
+    diagnostics.any_can_be_lifted() && !rejected.iter().any(|candidate| candidate.returns_soon)
+}
+
+/// What one pass over the candidates found.
+struct Pass {
+    panel: scoring::SelectedPanel,
+    seats: Vec<Seat>,
+    rejected: Vec<Rejected>,
+    diagnostics: super::effort_preview::Diagnostics,
+}
+
+struct SeatedPanel {
+    panel: scoring::SelectedPanel,
+    seats: Vec<Seat>,
+    /// Present when fewer seats than the policy's width were filled.
+    shortfall: Option<PanelShortfall>,
+    out_of_quota: bool,
+    diagnostics: super::effort_preview::Diagnostics,
+}
+
 /// Seat a panel. One that would stay empty is seated once more without the marks
 /// that the catalog's publisher set to keep models from its kind of work, unless
 /// a model without such a mark returns in a moment.
@@ -262,95 +319,31 @@ async fn seat_panel(
     let mut shared = panel_inputs(deps, dry)?;
     shared.refuse_variants("exclude", request.exclude.as_deref())?;
     shared.refuse_variants("available_routes", request.available_routes.as_deref())?;
-    let seated = seat_panel_once(request, policy, caller, deps, dry, &shared).await?;
-    let (_, seats, shortfall, diagnostics) = &seated;
-    let rejected: Vec<PanelRejectedCandidate> = shortfall
-        .as_ref()
-        .and_then(|shortfall| shortfall.detail.as_ref()?.get("causes"))
-        .and_then(|causes| Vec::deserialize(causes).ok())
-        .unwrap_or_default();
-    let marked = diagnostics.as_ref();
-    if !seats.is_empty()
-        || !marked.is_some_and(super::effort_preview::Diagnostics::any_can_be_lifted)
-        || unmarked_model_returns_soon(request, &rejected, deps, dry, &shared)?
-    {
-        return Ok(seated);
+    let mut pass = seat_panel_once(request, policy, caller, deps, dry, &shared).await?;
+    if pass.seats.is_empty() && marks_give_way(&pass.diagnostics, &pass.rejected) {
+        shared.efforts.marks_lifted = true;
+        pass = seat_panel_once(request, policy, caller, deps, dry, &shared).await?;
     }
-    shared.efforts.marks_lifted = true;
-    seat_panel_once(request, policy, caller, deps, dry, &shared).await
+    let out_of_quota = pass.rejected.iter().any(|candidate| candidate.out_of_quota);
+    let shortfall = (pass.seats.len() < policy.width()).then(|| {
+        panel_shortfall(
+            pass.panel.shortfall.as_ref(),
+            pass.seats.len(),
+            policy.width(),
+            request.package_tokens,
+            causes(pass.rejected),
+        )
+    });
+    Ok(SeatedPanel {
+        panel: pass.panel,
+        seats: pass.seats,
+        shortfall,
+        out_of_quota,
+        diagnostics: pass.diagnostics,
+    })
 }
 
-/// Whether a model without a mark is only full, paused after a rate limit or a
-/// failure, or being tested.
-fn unmarked_model_returns_soon(
-    request: &SelectPanelRequest,
-    rejected: &[PanelRejectedCandidate],
-    deps: &Deps<'_>,
-    dry: Option<&DryRun<'_>>,
-    shared: &super::select::RequestInputs,
-) -> Result<bool, Refusal> {
-    if rejected
-        .iter()
-        .any(|cause| cause.reason == "backoff_active" || concurrency_rejection(cause))
-    {
-        return Ok(true);
-    }
-    // A panel's candidates carry every account pause as used-up quota, so ask
-    // the accounts themselves which of the two it is.
-    let walled: HashSet<&str> = rejected
-        .iter()
-        .filter(|cause| cause.reason == "quota_exhausted")
-        .map(|cause| cause.model.as_str())
-        .collect();
-    if walled.is_empty() {
-        return Ok(false);
-    }
-    let policy = shared.operator_config.consumer_policy(
-        &request.consumer,
-        &Default::default(),
-        &shared.consumers().policies,
-    );
-    let metered = crate::select_policy::priced_per_token(
-        &policy,
-        crate::select_policy::Consumer::from_id(&request.consumer),
-    );
-    let prepared = shared.priced(deps, dry.map(|dry| dry.accounts), metered, None)?;
-    Ok(prepared.facts.iter().any(|fact| {
-        let route = fact_route_keys(fact);
-        if !walled.contains(route.route_key.as_str())
-            && !walled.contains(route.capacity_key.as_str())
-        {
-            return false;
-        }
-        let cooling = [
-            prepared.snapshot.by_route.get(&route.route_key),
-            prepared.snapshot.by_capacity.get(&route.capacity_key),
-        ]
-        .into_iter()
-        .flatten()
-        .any(|state| {
-            state
-                .cooldown_until
-                .is_some_and(|until| until > prepared.now)
-        });
-        cooling
-            || prepared.priced.classes.as_ref().is_some_and(|classes| {
-                classes
-                    .blocked_account(&fact.provider_id, &fact.model_id, metered)
-                    .is_some_and(|block| classes.pauses_briefly(fact, &block, metered))
-            })
-    }))
-}
-
-type SeatedPanel = (
-    scoring::SelectedPanel,
-    Vec<Seat>,
-    Option<PanelShortfall>,
-    Option<super::effort_preview::Diagnostics>,
-);
-
-/// Rank, dedupe by family and admit every scored member, in slot order. A
-/// shortfall is returned when fewer seats than the policy's width were filled.
+/// Rank, dedupe by family and admit every scored member, in slot order.
 async fn seat_panel_once(
     request: &SelectPanelRequest,
     policy: scoring::ClassPanelPolicy,
@@ -358,7 +351,7 @@ async fn seat_panel_once(
     deps: &Deps<'_>,
     dry: Option<&DryRun<'_>>,
     shared: &super::select::RequestInputs,
-) -> Result<SeatedPanel, Refusal> {
+) -> Result<Pass, Refusal> {
     let (panel, _, mut rejected, canonical_ids, catalog) = candidates(
         request,
         &[],
@@ -383,7 +376,7 @@ async fn seat_panel_once(
             cause.detail = Some(json!(format!(
                 "a seated route already represents family {family}"
             )));
-            rejected.push(cause);
+            rejected.push(Rejected::for_good(cause));
             continue;
         }
         let scored = panel
@@ -426,11 +419,11 @@ async fn seat_panel_once(
                 );
                 seats.push(seat);
             }
-            SeatAdmission::Rejected(cause) => {
-                if concurrency_rejection(&cause) {
+            SeatAdmission::Rejected(candidate) => {
+                if candidate.refillable {
                     vacancies.push(slot);
                 }
-                rejected.push(cause);
+                rejected.push(candidate);
             }
         }
     }
@@ -504,27 +497,25 @@ async fn seat_panel_once(
                     seats.push(seat);
                     break;
                 }
-                SeatAdmission::Rejected(cause) => rejected.push(cause),
+                SeatAdmission::Rejected(candidate) => rejected.push(candidate),
             }
         }
     }
     seats.sort_by_key(Seat::slot);
-    let shortfall = (seats.len() < policy.width()).then(|| {
-        panel_shortfall(
-            panel.shortfall.as_ref(),
-            seats.len(),
-            policy.width(),
-            request.package_tokens,
-            rejected,
-        )
-    });
-    Ok((panel, seats, shortfall, Some(catalog.diagnostics)))
+    Ok(Pass {
+        panel,
+        seats,
+        rejected,
+        diagnostics: catalog.diagnostics,
+    })
 }
 
-fn concurrency_rejection(cause: &PanelRejectedCandidate) -> bool {
-    cause.detail.as_ref().is_some_and(|detail| {
-        detail["code"] == "no_route" && detail["detail"]["reason"] == "concurrency_full"
-    })
+/// What an answer says about the candidates without a seat.
+fn causes(rejected: Vec<Rejected>) -> Vec<PanelRejectedCandidate> {
+    rejected
+        .into_iter()
+        .map(|candidate| candidate.cause)
+        .collect()
 }
 
 fn panel_shortfall(
@@ -554,10 +545,7 @@ fn panel_shortfall(
         };
     let mut detail = PanelShortfallDetail::new(message);
     detail.package_tokens = package_tokens;
-    detail.causes = rejected
-        .into_iter()
-        .filter(|cause| cause.reason.as_str() != "decommissioned")
-        .collect();
+    detail.causes = rejected;
     PanelShortfall::new(code).with_typed_detail(detail)
 }
 
@@ -572,14 +560,14 @@ fn family(value: Option<&str>) -> String {
 
 enum SeatAdmission<S = PanelSeat> {
     Seated(S),
-    Rejected(PanelRejectedCandidate),
+    Rejected(Rejected),
 }
 
 impl<S> SeatAdmission<S> {
     fn map<T>(self, seat: impl FnOnce(S) -> T) -> SeatAdmission<T> {
         match self {
             SeatAdmission::Seated(seated) => SeatAdmission::Seated(seat(seated)),
-            SeatAdmission::Rejected(cause) => SeatAdmission::Rejected(cause),
+            SeatAdmission::Rejected(candidate) => SeatAdmission::Rejected(candidate),
         }
     }
 }
@@ -616,20 +604,31 @@ fn seat_select(
 fn seat_rejection(
     route: &cortexkit_role_routing::select::RouteRef,
     refusal: &Refusal,
-) -> Option<PanelRejectedCandidate> {
+) -> Option<Rejected> {
     if !matches!(
         refusal.code,
-        cortexkit_role_routing::errors::RefusalCode::NoRoute
-            | cortexkit_role_routing::errors::RefusalCode::PinUnavailable
-            | cortexkit_role_routing::errors::RefusalCode::AccountHold
-            | cortexkit_role_routing::errors::RefusalCode::AuthRequired
+        RefusalCode::NoRoute
+            | RefusalCode::PinUnavailable
+            | RefusalCode::AccountHold
+            | RefusalCode::AuthRequired
     ) {
         return None;
     }
     let mut cause = PanelRejectedCandidate::new(route.pin(), refusal.code.as_str());
     cause.reset_at_ms = refusal.detail.get("reset_at_ms").and_then(Value::as_u64);
     cause.detail = Some(json!(refusal));
-    Some(cause)
+    // Only a full model passes its seat on. The scorer knew of used-up quotas and
+    // pauses, and ranked the candidates without the models they keep away.
+    let full = refusal.code == RefusalCode::NoRoute
+        && refusal
+            .detail_as::<NoRouteDetail>()
+            .is_some_and(|detail| detail.reason == NoRouteReason::ConcurrencyFull);
+    Some(Rejected {
+        cause,
+        refillable: full,
+        returns_soon: full,
+        out_of_quota: super::settings_simulate::out_of_quota(refusal),
+    })
 }
 
 fn seat_phase(slot: u64, top: u64) -> PanelPhase {
@@ -822,7 +821,7 @@ async fn replace(
             )
             .await?
             {
-                SeatAdmission::Rejected(cause) => rejected.push(cause),
+                SeatAdmission::Rejected(candidate) => rejected.push(candidate),
                 SeatAdmission::Seated(seat) => {
                     state.history.insert(seat.answer.route.route_key());
                     state.served_history.insert(seat.answer.route.pin());
@@ -842,8 +841,7 @@ async fn replace(
         if answer.cause.is_some()
             && !package_blocked
             && !shared.efforts.marks_lifted
-            && catalog.diagnostics.any_can_be_lifted()
-            && !unmarked_model_returns_soon(&state.request, &rejected, deps, None, &shared)?
+            && marks_give_way(&catalog.diagnostics, &rejected)
         {
             shared.efforts.marks_lifted = true;
             continue;
@@ -854,7 +852,7 @@ async fn replace(
                 0,
                 1,
                 state.request.package_tokens,
-                rejected,
+                causes(rejected),
             )
             .detail;
         }
@@ -893,6 +891,9 @@ pub(super) struct Field {
     facts: Vec<striatum_core::ModelFact>,
     snapshot: striatum_core::ModelRouteStateSnapshot,
     rejected: Vec<PanelRejectedCandidate>,
+    /// Models, by capacity key, whose logins are only paused or being tested. The
+    /// snapshot shows them as out of quota.
+    pausing: HashSet<String>,
     stored_ids: HashMap<String, String>,
     /// Routes that cost nothing.
     free: HashSet<String>,
@@ -975,6 +976,7 @@ fn field(
         .and_then(|s| s.tier_consumer.as_deref())
         .unwrap_or(&request.consumer);
     super::select::keyless::clear_account_state(&keyless, &mut facts, &mut snapshot);
+    let mut pausing = HashSet::new();
     if let Some(classes) = &mut priced.classes {
         let tiers = layers.tier_resolver(config, tier_consumer);
         classes.apply_configured_service_tiers(
@@ -994,7 +996,7 @@ fn field(
                 .filter(|fact| keyless.is_empty() || !keyless.contains(&fact_route_key(fact)))
         };
         classes.apply_eligibility(&mut snapshot, credentialed(), metered, false);
-        classes.apply_legacy_route_fences(&mut snapshot, credentialed(), metered, false);
+        pausing = classes.apply_legacy_route_fences(&mut snapshot, credentialed(), metered, false);
     }
     let required = request.requirements.as_ref();
     let stored_ids = deps
@@ -1125,6 +1127,7 @@ fn field(
         facts,
         snapshot,
         rejected,
+        pausing,
         stored_ids,
         free,
     })
@@ -1143,7 +1146,7 @@ async fn candidates(
     (
         scoring::SelectedPanel,
         bool,
-        Vec<PanelRejectedCandidate>,
+        Vec<Rejected>,
         HashMap<String, String>,
         CatalogSeats,
     ),
@@ -1191,6 +1194,7 @@ async fn candidates(
         mut facts,
         snapshot,
         mut rejected,
+        pausing,
         stored_ids,
         free,
     } = Arc::unwrap_or_clone(field);
@@ -1336,6 +1340,9 @@ async fn candidates(
         catalog
     };
     let mut evidence = HashMap::new();
+    // By the names a rejected model can have, those that a used-up quota doesn't
+    // keep away for long.
+    let mut soon = HashSet::new();
     // By the names a rejected model can have, what to say when only bought
     // credit is left on its key and the settings keep it from this task.
     let mut withheld = HashMap::new();
@@ -1345,6 +1352,21 @@ async fn candidates(
             let sentence = super::withheld_credit_sentence(&fact.provider_id);
             withheld.insert(route.route_key.clone(), sentence.clone());
             withheld.insert(route.capacity_key.clone(), sentence);
+        }
+        let cooling = [
+            snapshot.by_route.get(&route.route_key),
+            snapshot.by_capacity.get(&route.capacity_key),
+        ]
+        .into_iter()
+        .flatten()
+        .any(|state| {
+            state
+                .cooldown_until
+                .is_some_and(|until| until > snapshot.now)
+        });
+        if cooling || pausing.contains(&route.capacity_key) {
+            soon.insert(route.route_key.clone());
+            soon.insert(route.capacity_key.clone());
         }
         catalog
             .capacities
@@ -1431,7 +1453,13 @@ async fn candidates(
     for spare in &mut panel.runner_up {
         apply(&spare.route_key, &mut spare.prompt_params);
     }
-    rejected.extend(panel.rejected_causes.iter().map(|cause| {
+    let mut rejected: Vec<_> = rejected.into_iter().map(Rejected::for_good).collect();
+    // An answer doesn't name withdrawn models.
+    let scored_out = panel
+        .rejected_causes
+        .iter()
+        .filter(|cause| cause.reason != scoring::PanelCauseReason::Decommissioned);
+    rejected.extend(scored_out.map(|cause| {
         let reason = serde_json::to_value(cause.reason).expect("panel reason is JSON");
         let mut candidate = PanelRejectedCandidate::new(
             &cause.model,
@@ -1472,7 +1500,17 @@ async fn candidates(
             candidate.detail = Some(json!(sentence));
             candidate.reset_at_ms = None;
         }
-        candidate
+        let (returns_soon, out_of_quota) = match cause.reason {
+            scoring::PanelCauseReason::BackoffActive => (true, true),
+            scoring::PanelCauseReason::QuotaExhausted => (soon.contains(&cause.model), true),
+            _ => (false, false),
+        };
+        Rejected {
+            cause: candidate,
+            refillable: false,
+            returns_soon,
+            out_of_quota,
+        }
     }));
     Ok((
         panel,
@@ -1505,6 +1543,85 @@ fn package_fit(tokens: u64, fact: &striatum_core::ModelFact) -> PanelPackageFit 
             .min(PACKAGE_OUTPUT_RESERVE_TOKENS),
         SEAT_PROMPT_RESERVE_TOKENS,
     )
+}
+
+#[cfg(test)]
+mod rejection_tests {
+    use super::super::effort_preview::{Diagnostics, Rejection};
+    use super::*;
+    use cortexkit_role_routing::errors::PinUnavailableReason;
+
+    #[test]
+    fn a_refused_seat_is_judged_by_its_reason_and_not_by_its_text() {
+        let route = cortexkit_role_routing::select::RouteRef {
+            provider: "example".into(),
+            model: "first".into(),
+            variant: None,
+        };
+        let full = Refusal::no_route(NoRouteReason::ConcurrencyFull, Some(9));
+        let mut reworded = full.clone();
+        reworded.message = "come back later".into();
+        reworded.detail.insert("rejected".into(), json!("none"));
+        let quota = PinUnavailableReason::QuotaExhausted;
+        for (refusal, passes_on, out_of_quota) in [
+            (full, true, true),
+            (reworded, true, true),
+            (
+                Refusal::no_route(NoRouteReason::MissingCapability, None),
+                false,
+                false,
+            ),
+            (
+                Refusal::pin_unavailable("example/first", quota, Some(9)),
+                false,
+                true,
+            ),
+            (Refusal::account_hold(9), false, true),
+            (
+                Refusal::new(RefusalCode::AuthRequired, "sign in first"),
+                false,
+                false,
+            ),
+        ] {
+            let candidate = seat_rejection(&route, &refusal).unwrap();
+            assert_eq!(candidate.refillable, passes_on, "{refusal}");
+            assert_eq!(candidate.returns_soon, passes_on, "{refusal}");
+            assert_eq!(candidate.out_of_quota, out_of_quota, "{refusal}");
+            assert_eq!(candidate.cause.detail, Some(json!(refusal)));
+        }
+        let broken = Refusal::invalid_request("class", "no such class");
+        assert!(seat_rejection(&route, &broken).is_none());
+    }
+
+    #[test]
+    fn what_an_answer_says_never_lifts_or_holds_a_mark() {
+        let marked = Diagnostics {
+            rejected: [(
+                "example/marked".into(),
+                Rejection::WorkloadExcluded {
+                    workload: "reason".into(),
+                    by_user: false,
+                },
+            )]
+            .into(),
+            ..Default::default()
+        };
+        // The words of a full model and of a pause, for one that is gone.
+        let mut wording = PanelRejectedCandidate::new("example/first", "backoff_active");
+        wording.detail = Some(json!(Refusal::no_route(
+            NoRouteReason::ConcurrencyFull,
+            Some(9)
+        )));
+        let gone = Rejected::for_good(wording);
+        assert!(marks_give_way(&marked, &[gone]));
+
+        let paused = Rejected {
+            returns_soon: true,
+            ..Rejected::for_good(PanelRejectedCandidate::new("example/first", "reworded"))
+        };
+        assert!(!marks_give_way(&marked, &[paused]));
+        assert!(!marks_give_way(&Diagnostics::default(), &[]));
+    }
 }
 
 #[cfg(test)]
