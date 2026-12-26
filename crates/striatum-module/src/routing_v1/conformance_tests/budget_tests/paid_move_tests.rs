@@ -8,6 +8,7 @@ use super::*;
 use sha2::{Digest, Sha256};
 
 mod scoped_move_tests;
+mod strict_placement_tests;
 
 const RUN: &str = "fixture-run";
 const SILENT: Reply = Reply::Refuse("internal");
