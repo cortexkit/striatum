@@ -266,7 +266,7 @@ async fn of_two_modules_with_lists_the_smaller_name_comes_first() {
 }
 
 /// What an app gets for a voice message when Voice and Media lists a speech
-/// model on this computer first. The apps build their second try on these.
+/// model on this computer first. The retry excludes the first answer's engine.
 #[tokio::test]
 async fn serving_bytes_match_preferred_engine_vectors() {
     use super::samples::{Samples, NOW};
