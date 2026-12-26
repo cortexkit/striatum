@@ -193,6 +193,43 @@ impl Route for FakeRoute {
     }
 }
 
+#[tokio::test(start_paused = true)]
+async fn a_request_has_the_list_read_without_waiting_for_the_next_poll() {
+    let credentials = Arc::new(Mutex::new(crate::BrocaCredentials::default()));
+    let wake = credentials.lock().unwrap().vault_list_wake.clone();
+    let (_events, stream) = mpsc::unbounded_channel();
+    let (reads, mut requests) = mpsc::unbounded_channel();
+    let route = Arc::new(FakeRoute {
+        stream: Mutex::new(Some(stream)),
+        reads,
+    });
+    let state = Arc::new(Mutex::new(AccountQuotaState::default()));
+    let started = Instant::now();
+    let task = tokio::spawn(run(
+        route,
+        state,
+        Arc::clone(&credentials),
+        |reply: Result<ScopedCredentialListing, CredentialResolverError>| async move {
+            reply.ok().map(|listing| listing.view)
+        },
+    ));
+    let first = requests.recv().await.unwrap();
+    wake.notify_one();
+    tokio::task::yield_now().await;
+    first.send(listing("view-a", "active")).unwrap();
+    tokio::task::yield_now().await;
+    assert!(
+        requests.try_recv().is_err(),
+        "a read under way answers the request as well"
+    );
+    wake.notify_one();
+    let second = requests.recv().await.unwrap();
+    second.send(listing("view-a", "active")).unwrap();
+    assert_eq!(Instant::now(), started, "a timer caused the read");
+    task.abort();
+    assert!(task.await.unwrap_err().is_cancelled());
+}
+
 #[tokio::test]
 async fn needs_reauth_notice_reloads_and_removes_login_without_polling() {
     let scratch = cortexkit_test_support::ScratchDir::new("vault-watch-listing");

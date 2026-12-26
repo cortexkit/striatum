@@ -403,6 +403,8 @@ pub struct CredentialData {
     pub(crate) catalog_enrolled_runners:
         BTreeMap<String, crate::routing_v1::runners::enrollment::Identity>,
     pub(crate) runner_catalog_wake: Arc<tokio::sync::Notify>,
+    /// Wakes the reader of the vault's list.
+    pub(crate) vault_list_wake: Arc<tokio::sync::Notify>,
     /// Wakes the reader of the runners' lists when the vault's list changed,
     /// because a runner serves only providers it has a login for.
     pub(crate) runner_logins_wake: Arc<tokio::sync::Notify>,
