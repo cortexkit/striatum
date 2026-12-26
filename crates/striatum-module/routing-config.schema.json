@@ -151,7 +151,7 @@
           "x-ck-required": true
         },
         "scope": {
-          "description": "Count requests per account, or separately for each model on the account. Omit to inherit the less specific setting.",
+          "description": "Count requests per account, or separately for each model on the account. Omit it to count as the Model Catalog says, or per account when it says nothing.",
           "enum": [
             "account",
             "account_model"
@@ -806,17 +806,18 @@
           "x-ck-level": "advanced"
         },
         "unknown_reset_retry": {
-          "default": "900s",
-          "description": "Wait this long before retrying an account with an unknown quota reset time.",
+          "deprecated": true,
+          "description": "This setting has no effect any more: an account whose quota reset time is unknown is tried again after 15 minutes. You can remove it.",
           "pattern": "^\\+?[0-9]+[smh]$",
-          "title": "Retry delay when reset time is unknown",
+          "title": "Retry delay when reset time is unknown (no longer used)",
           "type": "string",
           "x-ck-apply": "live",
           "x-ck-kind": "duration",
           "x-ck-layers": [
             "user"
           ],
-          "x-ck-level": "expert"
+          "x-ck-level": "expert",
+          "x-ck-required": false
         },
         "weekly_reserve_percent": {
           "default": 1.0,
@@ -1575,9 +1576,10 @@
           "x-ck-required": false
         },
         "unknown_reset_retry": {
-          "description": "Wait this long before retrying an account with an unknown quota reset time. Leave unset to use the default account setting.",
+          "deprecated": true,
+          "description": "This setting has no effect any more: an account whose quota reset time is unknown is tried again after 15 minutes. You can remove it.",
           "pattern": "^\\+?[0-9]+[smh]$",
-          "title": "Retry delay when reset time is unknown",
+          "title": "Retry delay when reset time is unknown (no longer used)",
           "type": "string",
           "x-ck-apply": "live",
           "x-ck-inherits": "/accounts/unknown_reset_retry",
@@ -2066,7 +2068,6 @@
         "ordered": "main-first",
         "paid_credits": true,
         "strategy": "sticky",
-        "unknown_reset_retry": "900s",
         "weekly_reserve_percent": 1.0
       },
       "description": "These rules apply unless you set different ones for a provider.",

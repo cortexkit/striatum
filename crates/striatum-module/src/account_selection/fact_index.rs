@@ -59,18 +59,21 @@ impl SpellingIndex {
     /// that differs in case alone. Any other name stays as it was written.
     pub(crate) fn spelled<'a>(&'a self, provider: &str, name: &'a str) -> &'a str {
         let name = name.trim();
-        self.0
-            .get(provider)
-            .and_then(|models| models.get(&name.to_ascii_lowercase())?.as_deref())
+        self.known(provider, name)
+            .and_then(|known| known.as_deref())
             .unwrap_or(name)
+    }
+
+    /// The models of `provider` that are spelled like `name` but for capitals:
+    /// the only one, or `None` inside when there are several.
+    fn known(&self, provider: &str, name: &str) -> Option<&Option<String>> {
+        self.0.get(provider)?.get(&name.to_ascii_lowercase())
     }
 
     /// Whether a model of `provider` is spelled like `model` but for its
     /// capitals.
     fn has_twin(&self, provider: &str, model: &str) -> bool {
-        self.0
-            .get(provider)
-            .and_then(|models| models.get(&model.to_ascii_lowercase()))
+        self.known(provider, model)
             .is_some_and(|known| known.as_deref() != Some(model))
     }
 }

@@ -1587,8 +1587,9 @@ mod tests {
             })
             .unwrap();
         assert!(
-            plan.starts_with("SEARCH model_facts USING INDEX model_facts_by_provider_model")
-                && plan.contains("(provider_id=? AND model_id=?)"),
+            plan.starts_with("SEARCH model_facts USING ")
+                && plan
+                    .contains("INDEX model_facts_by_provider_model (provider_id=? AND model_id=?)"),
             "{plan}"
         );
     }

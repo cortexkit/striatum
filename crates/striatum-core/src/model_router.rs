@@ -3842,8 +3842,10 @@ mod task_profile_pricing_tests {
         let selected = select(input(facts, false), &RouteTaskProfiles::new());
         let pricing = selected.score.objective.task_pricing.unwrap();
         assert!(pricing.profile.is_none());
-        close(pricing.list_cost_usd.unwrap(), 18.0);
-        assert!(selected.priced_with_basket);
+        // Without a profile only the output rate of the model is compared.
+        assert_eq!(pricing.price_unit, "million output tokens");
+        close(pricing.list_cost_usd.unwrap(), 1.0);
+        assert!(!selected.priced_with_basket);
     }
 
     #[test]

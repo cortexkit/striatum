@@ -1713,7 +1713,7 @@ fn obs(
 fn migration_036_extends_the_single_usage_table_and_adds_the_class_time_index() {
     let rig = Rig::new("usage-profile-migration");
     let store = SqliteRouteStateStore::open_at_version_for_test(
-        &dev_descriptor("usage-profile-migration", rig.db_path()),
+        &dev_descriptor("striatum", rig.db_path()),
         36,
     )
     .unwrap();

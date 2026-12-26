@@ -380,7 +380,6 @@ async fn what_if_head_choices_matches_installed_declaration_and_keeps_live_state
 
     let shared = harness.credentials();
     // Install through the same verified catalog parser used by catalog refreshes.
-    let original_declarations = shared.lock().unwrap().runner_declarations.clone();
     shared.lock().unwrap().runner_declarations = super::runners::declarations_from_catalog(
         &json!([{"module_id":"broca", "nonce_verified":true,
             "role_declarations":{"routing/v1":slot}}]),
@@ -396,6 +395,8 @@ async fn what_if_head_choices_matches_installed_declaration_and_keeps_live_state
         preview["head_choices"],
         expected_head_effort_detail(&installed["result"], 1800.0, 1800.0)
     );
+    // The real picker's empty list asks the runners again; a preview doesn't.
+    let credentials = credential_state(&harness);
     let replacement = evaluate(
         &operator,
         json!({
@@ -408,6 +409,7 @@ async fn what_if_head_choices_matches_installed_declaration_and_keeps_live_state
         expected_head_effort_detail(&baseline["result"], 1800.0, 1800.0),
         "{replacement}"
     );
+    assert_eq!(credentials, credential_state(&harness));
     let (ty, still_installed) = operator
         .call(
             "route.head_choices",
@@ -416,8 +418,6 @@ async fn what_if_head_choices_matches_installed_declaration_and_keeps_live_state
         .await;
     assert_eq!(ty, FrameType::Response, "{still_installed}");
     assert_eq!(installed, still_installed);
-    shared.lock().unwrap().runner_declarations = original_declarations;
-    assert_eq!(credentials, credential_state(&harness));
     assert_eq!(before, rows(&harness));
 }
 

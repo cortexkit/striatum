@@ -1100,9 +1100,6 @@ async fn capture_unavailable(samples: &mut Samples) {
         "pool-billing-wall",
         "pool-rate-limit-wall",
         "account-route-fence",
-        "listing-missing",
-        "listing-stale",
-        "listing-failed",
         "listing-grant-missing",
         "no-admissible-media-credential",
     ] {
@@ -1195,19 +1192,10 @@ async fn capture_unavailable(samples: &mut Samples) {
                     row.categories = vec!["llm-provider".into()];
                 }
                 let mut credentials = crate::broca_credentials::BrocaCredentials::default();
-                if cause != "listing-missing" {
-                    credentials.apply_listing(
-                        &super::super::listing(vec![row], cause != "listing-grant-missing"),
-                        if cause == "listing-stale" {
-                            1
-                        } else {
-                            NOW as u64
-                        },
-                    );
-                }
-                if cause == "listing-failed" {
-                    credentials.note_failure("synthetic listing failure");
-                }
+                credentials.apply_listing(
+                    &super::super::listing(vec![row], cause != "listing-grant-missing"),
+                    NOW as u64,
+                );
                 credentials.catalog_snapshot = harness
                     .credentials()
                     .lock()

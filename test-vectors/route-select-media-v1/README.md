@@ -109,7 +109,7 @@ handler, and asserts that the entire request/reply pair equals
 - pooled-key billing wall;
 - pooled-key rate-limit wall;
 - account route fence / provider-reset wall;
-- vault listing missing, stale, failed, or without the `media-provider` list grant;
+- a vault listing without the `media-provider` list grant;
 - a loaded listing containing only a non-media (LLM-only) credential.
 
 Both transcription routes are fenced when a cause is route-specific, so another

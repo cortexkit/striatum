@@ -56,6 +56,7 @@ fn relist(harness: &super::Harness, view: &str, rows: Vec<ListedCredential>) {
         &ScopedCredentialListing {
             view: view.into(),
             credentials: rows,
+            grant_tuples: crate::broca_credentials::every_permission(),
             ..Default::default()
         },
         crate::now_ms(),

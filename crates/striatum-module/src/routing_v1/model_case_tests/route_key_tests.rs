@@ -89,6 +89,13 @@ async fn an_entry_never_reaches_the_models_below_it() {
     // With only a key, every model costs money per use and runs when somebody
     // names it. An order that names `team` doesn't name `team/small`.
     let paid = world(&[TEAM, BELOW, MODEL], &[KEY]).await;
+    paid.harness.edit_config(|config| {
+        // The shared fixture allows paid keys. The built-in rule doesn't.
+        config["providers"][PROVIDER]
+            .as_object_mut()
+            .unwrap()
+            .remove("pin_only");
+    });
     let unnamed = ask("available_routes", &[BELOW]);
     let refusal = refused(paid.owner.call("route.select", &unnamed).await);
     assert_eq!(refusal["code"], "no_route", "{refusal}");

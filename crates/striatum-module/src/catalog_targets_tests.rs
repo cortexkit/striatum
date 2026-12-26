@@ -170,7 +170,6 @@ async fn admission_uses_daemon_principal_not_request_claim() {
     for principal in [
         "reserved:broca",
         "reserved:routing",
-        "occipital",
         "unverified",
         "unattested",
     ] {

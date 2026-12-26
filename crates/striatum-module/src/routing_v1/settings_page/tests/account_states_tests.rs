@@ -150,6 +150,7 @@ async fn an_account_that_cannot_be_used_says_why() {
 async fn the_page_names_the_groups_of_keys_that_routing_may_not_list() {
     let _clock = crate::InjectedClock::set(NOW);
     let harness = computer();
+    hold(&harness);
     let shown = page(&harness).await;
     assert!(shown.get("keys_withheld").is_none(), "{shown}");
 

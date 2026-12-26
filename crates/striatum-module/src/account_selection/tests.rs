@@ -679,6 +679,7 @@ fn established_affinity_consumes_its_decisions_transient_probe_once() {
             selected_route_key: Some("anthropic/claude-opus-5-5".into()),
             selected_provider_id: Some("anthropic".into()),
             selected_model_id: Some("claude-opus-5-5".into()),
+            requirements_json: "{}".into(),
             ..Default::default()
         };
         let decision = rig.store().record_decision(&input).unwrap();
@@ -718,11 +719,8 @@ fn established_affinity_consumes_its_decisions_transient_probe_once() {
         request["expected_pin"] = first["pin"].clone();
         request["admission_id"] = json!("other-owner");
         request["model_decision_id"] = json!(other_decision);
-        assert_eq!(
-            rig.call(&ctx, ACCOUNT_FOR_OP, BROCA, request.clone())
-                .code(),
-            Some("account_hold"),
-        );
+        let reply = rig.call(&ctx, ACCOUNT_FOR_OP, BROCA, request.clone());
+        assert_eq!(reply.code(), Some("account_hold"), "{reply:?}");
 
         request["model_decision_id"] = json!(decision);
         request["admission_id"] = json!("owned-probe");

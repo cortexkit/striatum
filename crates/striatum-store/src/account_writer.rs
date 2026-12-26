@@ -300,6 +300,8 @@ trait Command: Send {
         tx: &AccountTx<'_>,
         state: Option<&mut (dyn crate::AccountWorkingState + 'static)>,
     ) -> RouteStateResult<()>;
+    /// The store error that the last run ended with, if it did.
+    fn store_error(&self) -> Option<&RouteStateStoreError>;
     fn publish(self: Box<Self>, failure: Option<&RouteStateStoreError>, timing: ReplyTiming);
 }
 
@@ -349,6 +351,10 @@ where
         });
         self.result = Some(result);
         status
+    }
+
+    fn store_error(&self) -> Option<&RouteStateStoreError> {
+        self.result.as_ref()?.as_ref().err()?.store_error()
     }
 
     fn publish(self: Box<Self>, failure: Option<&RouteStateStoreError>, timing: ReplyTiming) {
@@ -563,8 +569,14 @@ impl AccountWriter {
                                 crash_for_test("after_commit");
                             }
                             let failure = result.err();
-                            if let Some(failure) = &failure {
-                                store.note_failed_write(failure.kind, &failure.text);
+                            // A command that found no room on the disk is
+                            // rolled back alone, and the rest of its batch can
+                            // still commit.
+                            let commands = batch
+                                .iter()
+                                .filter_map(|queued| queued.command.store_error());
+                            for error in failure.iter().chain(commands) {
+                                store.note_failed_write(error.kind, &error.text);
                             }
                             for queued in batch {
                                 queued.command.publish(failure.as_ref(), timing);

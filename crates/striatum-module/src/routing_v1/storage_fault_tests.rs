@@ -200,9 +200,14 @@ async fn health_names_the_last_failed_write_until_one_succeeds() {
 
     fill_disk(&harness);
     // The first decisions still fit into the free space of existing pages.
-    while consumer.call("route.select", &select()).await.0 == FrameType::Response {}
+    let refused = loop {
+        let reply = consumer.call("route.select", &select()).await;
+        if reply.0 == FrameType::Error {
+            break reply.1;
+        }
+    };
     let full = health(&harness).await;
-    assert_eq!(full["status"], "degraded");
+    assert_eq!(full["status"], "degraded", "{refused}: {full}");
     let detail = full["detail"].as_str().unwrap();
     assert!(
         detail.contains("routing can't save its data, because the disk is full"),
