@@ -256,6 +256,17 @@ async fn an_end_that_overtakes_the_grant_gives_its_hold_back() {
             .spending_tracker
             .clone();
         let key = (format!("reserved:{}", fixture::RUNNER_ONE), id.to_owned());
+        // A new connection does not share the old one's frame queue. The
+        // spending check must still serialize these calls by admission id.
+        let routes = BoundRoutes::for_test(runner.channel, runner.epoch, &key.0);
+        let admit = async {
+            let frame = runner.request_frame("route.account_for", &params);
+            let mut replies = runner.harness.dispatch_on(frame, &routes).await;
+            let frame = replies.recv().await.unwrap();
+            assert_no_pending_refusal(&frame, || runner.harness.enforced());
+            let answer: Value = serde_json::from_slice(&frame.body).unwrap();
+            (frame.header.ty, answer)
+        };
         let end = async {
             // The handler runs on a separate thread. Starting the futures in
             // order doesn't prove that the spending question reached the owner.
@@ -272,17 +283,16 @@ async fn an_end_that_overtakes_the_grant_gives_its_hold_back() {
                 assert_eq!(answer["bound"], false);
             }
         };
-        let ((ty, answer), (), ()) =
-            tokio::join!(runner.call("route.account_for", &params), end, async {
-                while !budget.has_waiter_for_test(&key) {
-                    assert!(
-                        !verdict.is_closed(),
-                        "the spending check ended before cancellation reached it"
-                    );
-                    tokio::task::yield_now().await;
-                }
-                verdict.send(allow()).unwrap();
-            });
+        let ((ty, answer), (), ()) = tokio::join!(admit, end, async {
+            while !budget.has_waiter_for_test(&key) {
+                assert!(
+                    !verdict.is_closed(),
+                    "the spending check ended before cancellation reached it"
+                );
+                tokio::task::yield_now().await;
+            }
+            verdict.send(allow()).unwrap();
+        });
         assert_eq!(ty, FrameType::Response, "{answer}");
         assert_eq!(answer["result"]["budget_hold"]["hold_id"], HOLD);
         assert_eq!(
