@@ -1,5 +1,7 @@
 //! Spending checks sit between two allocator commands, never inside one.
 
+#[cfg(test)]
+mod dispute_tests;
 mod disputes;
 mod estimate;
 #[cfg(test)]
@@ -902,6 +904,18 @@ impl Budget {
         self.0.lock().unwrap().holds.clear();
     }
 
+    /// Fill the disputes with others until the newest is one too many, and
+    /// return how many are left.
+    #[cfg(test)]
+    pub(super) fn overfill_disputes_for_test(&self) -> usize {
+        let mut state = self.0.lock().unwrap();
+        for other in 0..disputes::MAX_DISPUTES {
+            let placement = ("fixture-other".to_owned(), format!("fixture-other-{other}"));
+            state.dispute(placement, None, false, crate::now_ms());
+        }
+        state.disputes.len()
+    }
+
     #[cfg(test)]
     pub(super) fn has_waiter_for_test(&self, key: &Key) -> bool {
         // The admission holds one reference. Its end takes a second one
@@ -983,6 +997,7 @@ impl Budget {
                 *admission != original && refused.run.as_ref() != Some(&original)
             });
             state.pending_cards.forget_expired(crate::now_ms());
+            state.disputes.run_ended(&original);
             // Somebody else may use what is under a disputed id.
             let disputed = state.disputes.contains(&original);
             let asked_for_run = state.pending_cards.admissions_asking_for(&original);
@@ -1311,6 +1326,9 @@ impl Budget {
                 (run, Move::Reassignment { admission })
             })
         };
+        if let Some(run) = moving.as_ref().map(|(run, _)| run).or(run_key.as_ref()) {
+            self.0.lock().unwrap().disputes.run_is_live(run, now);
+        }
         let inherited_watch = if let Some(saved) =
             inherited.filter(|saved| moving.as_ref().is_some_and(|(run, _)| *run == saved.run))
         {
@@ -1660,7 +1678,13 @@ impl Budget {
             }
         };
         if mismatch {
-            self.record_mismatch(&original, placement, &request, continuation);
+            self.record_mismatch(
+                &original,
+                placement,
+                &request,
+                continuation,
+                moving.is_some(),
+            );
             let refusal = placement_changed();
             return Attempt::Answered(if continuation {
                 allocate(Pass {
@@ -2069,11 +2093,9 @@ impl Budget {
         placement: Key,
         request: &VerdictRequest,
         continuation: bool,
+        for_live_run: bool,
     ) {
         let mut state = self.0.lock().unwrap();
-        let known = state.holds.get(&placement).map(|run| &run.hold.hold_id);
-        let hold = request.hold_id.as_ref().or(known).cloned();
-        state.disputes.record(placement, hold, crate::now_ms());
         state.refused.remove(original);
         state.pending_cards.remove(original, &request.request_id);
         if continuation {
@@ -2081,6 +2103,12 @@ impl Budget {
         } else {
             state.forget_standing(original);
         }
+        state.dispute(
+            placement,
+            request.hold_id.clone(),
+            for_live_run,
+            crate::now_ms(),
+        );
     }
 
     /// Have paid work wait until the modules can check it safely.

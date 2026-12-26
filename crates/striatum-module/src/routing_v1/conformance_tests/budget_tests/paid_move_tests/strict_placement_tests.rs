@@ -123,6 +123,15 @@ async fn cancel(runner: &Route, id: &str) {
     assert_eq!(ty, FrameType::Response, "{answer}");
 }
 
+/// Newer disputes than routing keeps, so the earlier ones have to justify their
+/// place.
+fn overfill_disputes(subject: &KitSubject) {
+    let shared = subject.harness().credentials();
+    let credentials = shared.lock().unwrap();
+    let kept = credentials.spending_tracker.overfill_disputes_for_test();
+    assert_eq!(kept, 4_096);
+}
+
 /// No hold was given back and no card withdrawn.
 fn took_nothing_back(owner: &Provider) {
     let calls = calls(owner);
@@ -564,6 +573,7 @@ async fn a_disputed_card_of_another_move_stays_open() {
         if disputed {
             let next = under_pin("fixture-moved-again", "reassign", &first);
             stops_for_good(Reassign, &runner.call("route.account_for", &next).await);
+            overfill_disputes(&subject);
         }
         finish(&runner, RUN, "end").await;
         cancel(&runner, "fixture-moved").await;
@@ -596,6 +606,7 @@ async fn a_disputed_hold_of_a_run_isnt_given_back_at_its_end() {
         if disputed {
             let other = under_pin("fixture-moved-again", "reassign", &first);
             stops_for_good(Reassign, &runner.call("route.account_for", &other).await);
+            overfill_disputes(&subject);
         }
         let (answer, ()) = tokio::join!(runner.call("route.account_for", &params), async {
             while owner.calls.lock().unwrap().len() < waits_at {
@@ -715,5 +726,34 @@ async fn an_absent_tracker_or_a_known_hold_needs_no_strict_pair() {
             granted(&runner, form, &params).await;
             assert!(calls(&owner).is_empty(), "{form:?}");
         }
+    }
+}
+
+/// Only what a dispute is about is left alone. Other admissions still give
+/// their holds back, and the end of the rejected request takes back nothing,
+/// also when routing no longer remembers the dispute.
+#[tokio::test]
+async fn disputes_dont_stop_the_cleanup_of_other_admissions() {
+    let (subject, _) = setup(true, true).await;
+    let (runner, owner) = strict_pair(
+        &subject,
+        [mismatch(), allow(), has_released()].map(Reply::Now).into(),
+    )
+    .await;
+    let rejected = "fixture-rejected";
+    let answer = runner.call("route.account_for", &request(rejected)).await;
+    stops_for_good(Reassign, &answer);
+    overfill_disputes(&subject);
+    granted(&runner, Reassign, &request("fixture-unrelated")).await;
+    cancel(&runner, "fixture-unrelated").await;
+    assert_eq!(releases(&owner), 1);
+
+    for restarted in [false, true] {
+        if restarted {
+            restart_with(&subject, &owner, &strict_owner());
+        }
+        cancel(&runner, rejected).await;
+        finish(&runner, rejected, &format!("end-{restarted}")).await;
+        assert_eq!(calls(&owner).len(), 3, "restarted={restarted}");
     }
 }
