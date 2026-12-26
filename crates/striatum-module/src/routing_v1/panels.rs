@@ -888,6 +888,7 @@ fn field(
     request: &SelectPanelRequest,
     standing: &[&PanelSeat],
     prepared: super::select::PricedInputs,
+    read_canonical_ids: impl FnOnce() -> Result<HashMap<String, String>, Refusal>,
     policy: &crate::config_policy::ConsumerPolicy,
     metered: bool,
     layers: &crate::tier_settings::Layers,
@@ -991,10 +992,7 @@ fn field(
         pausing = classes.apply_legacy_route_fences(&mut snapshot, credentialed(), metered, false);
     }
     let required = request.requirements.as_ref();
-    let stored_ids = deps
-        .store
-        .canonical_ids_by_route_key()
-        .map_err(store_refusal)?;
+    let stored_ids = read_canonical_ids()?;
     let canonical_id =
         |key: &str| stored_ids.get(&striatum_core::score_alias::catalog_key(aliases, key));
     let standing_families: HashSet<_> = standing
@@ -1145,7 +1143,6 @@ async fn candidates(
     Refusal,
 > {
     let config = &shared.operator_config;
-    let live = &shared.live_config;
     // Validate the requested project id against the caller's daemon-stamped
     // project before reading candidates, even if the panel will be empty.
     let (layers, _) = super::scoped_settings(
@@ -1156,7 +1153,6 @@ async fn candidates(
         Some(&shared.project_views),
     )
     .await?;
-    let aliases = &shared.catalog_targets;
     let consumers = shared.consumers();
     let mut policy =
         config.consumer_policy(&request.consumer, &Default::default(), &consumers.policies);
@@ -1172,9 +1168,69 @@ async fn candidates(
     // A dry run reads and repairs its private account state and grants no
     // probe, exactly as select's evaluation path does.
     let prepared = shared.priced(deps, dry.map(|dry| dry.accounts), metered, None)?;
+    candidates_with_inputs(
+        request,
+        extra_exclude,
+        served_history,
+        standing,
+        deps,
+        dry,
+        shared,
+        &consumers,
+        &layers,
+        &policy,
+        metered,
+        prepared,
+        || {
+            deps.store
+                .canonical_ids_by_route_key()
+                .map_err(store_refusal)
+        },
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn candidates_with_inputs(
+    request: &SelectPanelRequest,
+    extra_exclude: &[String],
+    served_history: &BTreeSet<String>,
+    standing: &[&PanelSeat],
+    deps: &Deps<'_>,
+    dry: Option<&DryRun<'_>>,
+    shared: &super::select::RequestInputs,
+    consumers: &super::consumers::Registry,
+    layers: &crate::tier_settings::Layers,
+    policy: &crate::config_policy::ConsumerPolicy,
+    metered: bool,
+    prepared: super::select::PricedInputs,
+    read_canonical_ids: impl FnOnce() -> Result<HashMap<String, String>, Refusal>,
+) -> Result<
+    (
+        scoring::SelectedPanel,
+        bool,
+        Vec<Rejected>,
+        HashMap<String, String>,
+        CatalogSeats,
+    ),
+    Refusal,
+> {
+    let config = &shared.operator_config;
+    let live = &shared.live_config;
+    let aliases = &shared.catalog_targets;
+    // A cached field already has its canonical IDs. Read them only during a
+    // field build, after applying account eligibility and quota restrictions.
     let find = |prepared| {
         field(
-            request, standing, prepared, &policy, metered, &layers, deps, dry, shared,
+            request,
+            standing,
+            prepared,
+            read_canonical_ids,
+            policy,
+            metered,
+            layers,
+            deps,
+            dry,
+            shared,
         )
     };
     let field = if standing.is_empty() {
@@ -1527,6 +1583,183 @@ fn package_fit(tokens: u64, fact: &striatum_core::ModelFact) -> PanelPackageFit 
             .min(PACKAGE_OUTPUT_RESERVE_TOKENS),
         SEAT_PROMPT_RESERVE_TOKENS,
     )
+}
+
+#[cfg(test)]
+mod in_memory_tests {
+    use super::super::{efforts, panels_tests, select};
+    use super::*;
+    use cortexkit_role_routing_conformance::fixture;
+    use striatum_core::ModelFact;
+
+    struct Fixture {
+        harness: Arc<super::super::conformance_tests::Harness>,
+        credentials: crate::SharedBrocaCredentials,
+    }
+
+    impl Fixture {
+        fn new() -> Self {
+            let harness = panels_tests::in_memory_panel_harness();
+            let credentials = harness.credentials();
+            Self {
+                harness,
+                credentials,
+            }
+        }
+
+        fn deps(&self) -> Deps<'_> {
+            Deps {
+                quota_cache: self.harness.quota_cache_for_test(),
+                store: self.harness.store(),
+                settings: crate::request_settings::RequestSettings::read(
+                    &self.harness.config_path_for_test(),
+                ),
+                broca_credentials: &self.credentials,
+            }
+        }
+    }
+
+    fn colliding_facts() -> [ModelFact; 2] {
+        [
+            panels_tests::in_memory_fact("p", "team", Some("small")),
+            panels_tests::in_memory_fact("p", "team/small", None),
+        ]
+    }
+
+    fn request() -> SelectPanelRequest {
+        parse_select_panel_request_serving(
+            &json!({"consumer":fixture::SUMMARY,"class":"audit","seed":"fixed"}),
+            super::super::describe::CAPABILITIES,
+        )
+        .unwrap()
+    }
+
+    fn inputs(deps: &Deps<'_>, facts: &[ModelFact]) -> select::RequestInputs {
+        let config = operator_config(deps);
+        let mut inputs = select::RequestInputs::for_page(
+            deps,
+            config.clone(),
+            super::super::consumers::effective(&config),
+            deps.store.get_selection_catalog().unwrap(),
+            facts.to_vec(),
+        );
+        Arc::make_mut(&mut inputs.efforts.models)
+            .insert("p/team".into(), efforts::test_graded("small", &["small"]));
+        inputs
+    }
+
+    fn rank(
+        request: &SelectPanelRequest,
+        served_history: &BTreeSet<String>,
+        deps: &Deps<'_>,
+        dry: &DryRun<'_>,
+        facts: &[ModelFact],
+        read_canonical_ids: impl FnOnce() -> Result<HashMap<String, String>, Refusal>,
+    ) -> (scoring::SelectedPanel, Vec<Rejected>, CatalogSeats) {
+        let shared = dry.inputs;
+        let consumers = shared.consumers();
+        let policy = shared.operator_config.consumer_policy(
+            &request.consumer,
+            &Default::default(),
+            &consumers.policies,
+        );
+        let metered = crate::select_policy::priced_per_token(
+            &policy,
+            crate::select_policy::Consumer::from_id(&request.consumer),
+        );
+        let mut prepared = shared
+            .priced(deps, Some(dry.accounts), metered, None)
+            .unwrap();
+        // A rendered route key is unique in SQLite. Supply both rows directly
+        // instead of letting the store replace one with the other.
+        prepared.facts = Arc::new(facts.to_vec());
+        let (panel, _, rejected, _, catalog) = candidates_with_inputs(
+            request,
+            &[],
+            served_history,
+            &[],
+            deps,
+            Some(dry),
+            shared,
+            &consumers,
+            &Default::default(),
+            &policy,
+            metered,
+            prepared,
+            read_canonical_ids,
+        )
+        .unwrap();
+        (panel, rejected, catalog)
+    }
+
+    #[test]
+    fn cached_panel_field_does_not_read_canonical_ids_again() {
+        let fixture = Fixture::new();
+        let deps = fixture.deps();
+        let facts = colliding_facts();
+        let shared = inputs(&deps, &facts);
+        let accounts = crate::account_selection::Sweep::capture(deps.store)
+            .unwrap()
+            .sharing_answers();
+        let dry = DryRun {
+            accounts: &accounts,
+            inputs: &shared,
+            profile_lookup: &select::live_profile_lookup,
+        };
+        let history = BTreeSet::new();
+        let request = request();
+        let first_read = std::cell::Cell::new(false);
+        let first = rank(&request, &history, &deps, &dry, &facts, || {
+            first_read.set(true);
+            Ok(HashMap::new())
+        });
+        let again = rank(&request, &history, &deps, &dry, &facts, || {
+            panic!("a cache hit must not read canonical IDs")
+        });
+        assert!(first_read.get());
+        assert_eq!(first.0.members.len(), 2);
+        assert_eq!(again.0.members, first.0.members);
+    }
+
+    #[test]
+    fn history_only_pin_excludes_its_own_reading_of_a_slash_collision() {
+        let fixture = Fixture::new();
+        let deps = fixture.deps();
+        let facts = colliding_facts();
+        let shared = inputs(&deps, &facts);
+        let accounts = crate::account_selection::Sweep::capture(deps.store).unwrap();
+        let dry = DryRun {
+            accounts: &accounts,
+            inputs: &shared,
+            profile_lookup: &select::live_profile_lookup,
+        };
+        let request = request();
+        for (history_pin, survivor_model, survivor_effort) in [
+            ("p/team:small", "team/small", None),
+            ("p/team/small", "team", Some("small")),
+        ] {
+            let history = BTreeSet::from([history_pin.to_owned()]);
+            let (panel, rejected, catalog) = rank(&request, &history, &deps, &dry, &facts, || {
+                Ok(HashMap::new())
+            });
+            assert_eq!(panel.members.len(), 1, "history pin {history_pin}");
+            let (_, seat) = seat_select(&request, &panel.members[0], &catalog).unwrap();
+            assert_eq!(
+                (
+                    seat.provider.as_str(),
+                    seat.model.as_str(),
+                    seat.variant.as_deref()
+                ),
+                ("p", survivor_model, survivor_effort)
+            );
+            let excluded: Vec<_> = rejected
+                .iter()
+                .filter(|candidate| candidate.cause.reason == "excluded")
+                .map(|candidate| candidate.cause.model.as_str())
+                .collect();
+            assert_eq!(excluded, ["p/team/small"], "history pin {history_pin}");
+        }
+    }
 }
 
 #[cfg(test)]
