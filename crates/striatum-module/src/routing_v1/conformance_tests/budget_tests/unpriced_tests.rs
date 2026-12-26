@@ -161,6 +161,17 @@ async fn an_extension_leaves_it_out_only_with_its_own_capability() {
         };
         assert_eq!(named(&asked[0]), first, "{capabilities:?}");
         assert_eq!(named(&asked[1]), extension, "{capabilities:?}");
+        assert_eq!(
+            asked[1]["request_id"],
+            super::paid_move_tests::extension_id(
+                "fixture-unpriced-run",
+                "continuation",
+                "fixture-move",
+                &asked[1],
+                None,
+            ),
+            "the fallback minimum is not a quoted price: {capabilities:?}"
+        );
     }
 }
 

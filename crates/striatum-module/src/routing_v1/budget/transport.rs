@@ -164,9 +164,18 @@ impl Endpoint {
         request: &VerdictRequest,
         unpriced: &mut bool,
         deadline: Instant,
+        replay_extension: bool,
     ) -> Result<VerdictReply, Cow<'static, str>> {
         if request.est_covers.is_some() && !self.accepts_run_estimate() {
             return Err("owner_cannot_read_run_estimate".into());
+        }
+        if replay_extension {
+            // An open extension card answers the exact body that opened it,
+            // including whether the estimate was omitted.
+            return self
+                .ask(request, *unpriced, deadline)
+                .await
+                .map_err(|refused| refused.reason);
         }
         let accepted = self.accepts_without_estimate(request);
         *unpriced &= accepted;
@@ -326,14 +335,18 @@ impl Transport {
         request: &VerdictRequest,
         unpriced: &mut bool,
         deadline: Instant,
+        replay_extension: bool,
     ) -> (Option<Endpoint>, Option<VerdictReply>) {
         // Use the same catalog entry that chose the estimate. A replacement
         // can declare different capabilities even under the same module id.
         let answered = match &endpoint {
             Ok(_) if deadline <= Instant::now() => Err("timed_out".into()),
-            Ok(endpoint) => timeout_at(deadline, endpoint.verdict(request, unpriced, deadline))
-                .await
-                .unwrap_or_else(|_| Err("timed_out".into())),
+            Ok(endpoint) => timeout_at(
+                deadline,
+                endpoint.verdict(request, unpriced, deadline, replay_extension),
+            )
+            .await
+            .unwrap_or_else(|_| Err("timed_out".into())),
             Err(reason) => {
                 *unpriced = false;
                 Err((*reason).into())

@@ -41,8 +41,13 @@ pub(super) async fn key_refused(runner: &Route, admitted: &Value) {
 
 /// The id under which `fixture-moved` extends the hold of `fixture-run`.
 pub(super) fn reassignment_extension(ask: &Value) -> String {
-    let credential = ask["credential_id"].as_str().unwrap();
-    super::paid_move_tests::extension_id("fixture-run", "reassignment", "fixture-moved", credential)
+    super::paid_move_tests::extension_id(
+        "fixture-run",
+        "reassignment",
+        "fixture-moved",
+        ask,
+        ask["est_cost_nanos"].as_u64(),
+    )
 }
 
 fn refuse() -> Value {

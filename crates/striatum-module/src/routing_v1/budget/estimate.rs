@@ -57,26 +57,24 @@ impl Proposal {
             nanos: Some(nanos(self.select_task_usd? * self.price_multiplier(now_ms))),
         })
     }
-}
 
-impl Budget {
     /// Estimate the next step from its prompt and the catalog. Name no amount
     /// when no price is known at all.
     ///
     /// `now_ms` is the admission instant. A provider that charges a multiple
     /// of its base rates during peak hours is held at that multiple: the
     /// catalog rates are base prices.
-    pub(super) fn step_estimate<'a>(
+    pub(super) fn step_estimate(
         &self,
-        proposal: &'a Proposal,
         now_ms: u64,
-    ) -> Result<Estimate, &'a str> {
-        let multiplier = proposal.price_multiplier(now_ms);
-        let tier = proposal
+        warn_unpriced_rates: impl FnOnce(),
+    ) -> Result<Estimate, &str> {
+        let multiplier = self.price_multiplier(now_ms);
+        let tier = self
             .chosen_tier
             .as_deref()
             .filter(|tier| *tier != "standard");
-        let fact = proposal.fact.as_ref();
+        let fact = self.fact.as_ref();
         let published = |tier| {
             let fact = fact.filter(|fact| fact.billing_plane.is_some())?;
             resolve_price_rates(
@@ -84,7 +82,7 @@ impl Budget {
                 PriceBilling::default(),
                 PriceRateRequest {
                     service_tier: Some(tier),
-                    input_tokens: Some(proposal.input_tokens),
+                    input_tokens: Some(self.input_tokens),
                     ..Default::default()
                 },
             )
@@ -125,14 +123,14 @@ impl Budget {
             }
         };
         if let Some(rates) = rates {
-            let cost = rates.input * proposal.input_tokens as f64 + rates.output * output;
+            let cost = rates.input * self.input_tokens as f64 + rates.output * output;
             return Ok(Estimate {
                 rule,
                 nanos: Some(nanos(cost * multiplier / 1_000_000.0)),
             });
         }
         let plane = fact.and_then(|fact| fact.billing_plane.as_ref());
-        let rate = |key: &str| plane_rate(plane?, key, None, proposal.input_tokens as f64);
+        let rate = |key: &str| plane_rate(plane?, key, None, self.input_tokens as f64);
         let input_rate = rate("rate.input");
         let output_rate = rate("rate.output");
         let highest_rate = plane
@@ -146,18 +144,9 @@ impl Budget {
             .filter(|rate| rate.is_finite() && *rate > 0.0)
             .reduce(f64::max);
         if input_rate.is_none() && output_rate.is_none() {
-            let route = fact.map_or_else(
-                || ("unknown".into(), "unknown".into()),
-                |fact| (fact.provider_id.clone(), fact.model_id.clone()),
-            );
-            if self.0.lock().unwrap().unpriced.insert(route.clone()) {
-                crate::warn_operator(format!(
-                    "[striatum] WARN: budget estimate has unpriced rates for {}/{}",
-                    route.0, route.1
-                ));
-            }
+            warn_unpriced_rates();
         }
-        let cost = input_rate.or(highest_rate).unwrap_or_default() * proposal.input_tokens as f64
+        let cost = input_rate.or(highest_rate).unwrap_or_default() * self.input_tokens as f64
             + output_rate.or(highest_rate).unwrap_or_default() * output;
         let rule = match (input_rate, output_rate, highest_rate) {
             (Some(_), Some(_), _) => rule,
@@ -172,6 +161,27 @@ impl Budget {
         Ok(Estimate {
             rule,
             nanos: Some(nanos(cost * multiplier / 1_000_000.0)),
+        })
+    }
+}
+
+impl Budget {
+    pub(super) fn step_estimate<'a>(
+        &self,
+        proposal: &'a Proposal,
+        now_ms: u64,
+    ) -> Result<Estimate, &'a str> {
+        proposal.step_estimate(now_ms, || {
+            let route = proposal.fact.as_ref().map_or_else(
+                || ("unknown".into(), "unknown".into()),
+                |fact| (fact.provider_id.clone(), fact.model_id.clone()),
+            );
+            if self.0.lock().unwrap().unpriced.insert(route.clone()) {
+                crate::warn_operator(format!(
+                    "[striatum] WARN: budget estimate has unpriced rates for {}/{}",
+                    route.0, route.1
+                ));
+            }
         })
     }
 }
