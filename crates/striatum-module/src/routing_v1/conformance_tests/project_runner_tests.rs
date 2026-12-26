@@ -32,7 +32,7 @@ fn fixture_with_runners(hosted: &[&str]) -> Arc<Harness> {
             .map(|model| model.route_key())
             .collect();
     }
-    install_catalog(&harness, &catalog);
+    super::install_verified_catalog(&harness, &catalog);
     install_panel_families(&harness, &catalog);
     harness.edit_config(|config| {
         for consumer in [MASON, "prefrontal.sidekick", "prefrontal.sidekick.review"] {
@@ -358,6 +358,22 @@ async fn declared_mason_placement_never_widens_global_enrollment() {
         config["runners"] = json!([{"module":AGENT,"via_vault":true}]);
     });
     let daemon = harness.project_daemon().await;
+    // The warning is reported only once per project, so use another project
+    // to show that removing the explicit entry still allows automatic enrollment.
+    let automatic = "mason-automatic";
+    daemon.set(automatic, runner_layer(MASON, json!(HARNESSES.map(agent))));
+    let enrolled = harness.bind(reserved("prefrontal"), Some(automatic)).await;
+    assert_eq!(
+        result(enrolled.call("route.select", &mason_request()).await)["runner"]["module"],
+        "broca"
+    );
+    assert!(harness
+        .credentials()
+        .lock()
+        .unwrap()
+        .catalog_enrolled_runners
+        .remove("broca")
+        .is_some());
     daemon.set(project, runner_layer(MASON, json!(HARNESSES.map(agent))));
     let caller = harness.bind(reserved("prefrontal"), Some(project)).await;
     crate::logging::take_operator_warnings();

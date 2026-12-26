@@ -20,6 +20,25 @@ const UNDECLARED_CHILD: &str = "fixture-description.review.other";
 const SETTINGS_ONLY: &str = "fixture-standalone";
 const SAMPLES_ENV: &str = "UPDATE_ROUTE_CONSUMER_DESCRIPTIONS_VECTORS";
 
+/// Both published consumer sample sets predate these four capabilities.
+/// Check each addition exactly once before comparing the older bytes.
+pub(super) fn consumer_sample_capabilities(reply: &Value) -> Vec<Value> {
+    let mut groups = reply["result"]["capabilities"].as_array().unwrap().clone();
+    for name in [
+        "select_media_preferred",
+        "pool_block_runner",
+        "account_for_card",
+        "account_release",
+    ] {
+        let index = groups
+            .iter()
+            .position(|group| group == name)
+            .unwrap_or_else(|| panic!("missing capability {name}"));
+        groups.remove(index);
+    }
+    groups
+}
+
 fn entry(module: &str, consumers: Value) -> Value {
     json!({"module_id": module, "nonce_verified": true,
         "role_declarations": {"routing/v1": {"consumers": consumers}}})
@@ -279,7 +298,7 @@ async fn recorded_samples_match_the_handler() {
             "settings": settings(),
             "request": {"method": "role.describe", "params": params},
             "reply": {"result": {
-                "capabilities": reply["result"]["capabilities"],
+                "capabilities": consumer_sample_capabilities(&reply),
                 "consumers": reply["result"]["consumers"],
             }},
         }),
