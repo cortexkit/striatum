@@ -79,7 +79,7 @@ fn read(chat: &str, media: &[String]) -> Arc<CatalogSnapshot> {
             None => whole = Some(next),
         }
     }
-    whole.unwrap().finish().unwrap()
+    whole.unwrap().finish()
 }
 
 fn resident(stage: &str) {

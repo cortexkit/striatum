@@ -338,7 +338,7 @@ fn add_page(
     };
     match next {
         Some(token) => Ok(PagedRead::More(Box::new(pages), token)),
-        None => pages.finish().map(PagedRead::Whole),
+        None => Ok(PagedRead::Whole(pages.finish())),
     }
 }
 

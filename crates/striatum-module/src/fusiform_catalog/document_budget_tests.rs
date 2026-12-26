@@ -24,7 +24,6 @@ fn live_intake(label: &str, bytes: &[u8]) -> Arc<CatalogSnapshot> {
     CatalogPage::read(bytes, true)
         .unwrap_or_else(|error| panic!("{label}: live intake reads the reply: {error}"))
         .finish()
-        .unwrap_or_else(|error| panic!("{label}: live intake finishes the snapshot: {error}"))
 }
 
 /// Remove the new fact from every model row, returning the stripped reply and

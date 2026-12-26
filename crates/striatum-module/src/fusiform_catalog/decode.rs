@@ -419,7 +419,7 @@ impl CatalogPage {
         Ok(())
     }
 
-    pub(super) fn finish(self) -> Result<Arc<CatalogSnapshot>, FusiformCatalogError> {
+    pub(super) fn finish(self) -> Arc<CatalogSnapshot> {
         // A model without a list of login methods is open to every kind of login,
         // also to a key that is paid per use. A model whose list can't be read is
         // therefore treated like an unreadable model, which keeps its stored row.
@@ -585,6 +585,6 @@ impl CatalogPage {
         super::speed_twins::validate_bases(&mut snapshot.facts);
         note_user_exclusions(&mut snapshot.facts, &self.overrides);
         snapshot.pack();
-        Ok(Arc::new(snapshot))
+        Arc::new(snapshot)
     }
 }

@@ -1212,7 +1212,7 @@ pub(crate) fn decode_catalog_get(
 ) -> Result<Arc<CatalogSnapshot>, FusiformCatalogError> {
     let page = decode::CatalogPage::read(bytes.as_ref(), false)?;
     drop(bytes);
-    page.finish()
+    Ok(page.finish())
 }
 
 #[cfg(test)]

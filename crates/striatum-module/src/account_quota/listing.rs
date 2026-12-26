@@ -445,7 +445,8 @@ mod tests {
         assert!(!credentials.apply_listing(&live, 4));
     }
 
-    /// The digest doesn't say which entries the saving version could decode.
+    /// The digest covers the vault's list, so it is the same whether or not the
+    /// version that saved the list could decode every entry.
     #[test]
     fn an_entry_that_an_older_version_could_not_decode_is_listed_after_the_update() {
         let scratch = cortexkit_test_support::ScratchDir::new("listing-undecodable-entry");

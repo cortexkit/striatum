@@ -68,7 +68,7 @@ pub(crate) fn join_replies<'a>(
     for page in pages {
         first.append(page).unwrap();
     }
-    first.finish().unwrap()
+    first.finish()
 }
 
 #[derive(Deserialize)]

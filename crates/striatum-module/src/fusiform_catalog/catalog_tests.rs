@@ -2113,7 +2113,6 @@ fn catalog_release_matches_the_narrow_decision_index() {
         decode::CatalogPage::read(&serde_json::to_vec(&page).unwrap(), true)
             .unwrap()
             .finish()
-            .unwrap()
     };
     let initial = snapshot(false);
     let release = snapshot(true);
