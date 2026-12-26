@@ -22,7 +22,7 @@ adopt_credential_entitlement_fingerprint
 pool_acquire
 pool_acquire_for_route
 pool_wall
-pool_key_states
+held_pool_keys
 v1_record_decision
 v1_record_selection
 v1_record_report

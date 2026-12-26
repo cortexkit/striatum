@@ -362,31 +362,15 @@ impl Sweep {
     pub(super) fn reconcile_route(&self, fence: &striatum_store::AccountRouteFence, until: i64) {
         self.change(|blocks| blocks.dry_run_reconcile_route(fence, until));
     }
-    pub(super) fn pool_states(
-        &self,
-        provider: &str,
-        _now: i64,
-    ) -> RouteStateResult<BTreeMap<String, striatum_core::key_pool::PoolKeyState>> {
-        let mut states = BTreeMap::<String, striatum_core::key_pool::PoolKeyState>::new();
-        for block in self.published().fence_rechecks()? {
-            if block.provider != provider {
-                continue;
-            }
-            let until = block.due_at();
-            let Some(credential) = block.credential_id else {
-                continue;
-            };
-            match block.kind.as_str() {
-                "pool_billing" => {
-                    states.entry(credential).or_default().walled_until_ms = Some(until)
-                }
-                "pool_rate" => {
-                    states.entry(credential).or_default().cooldown_until_ms = Some(until)
-                }
-                _ => {}
-            }
-        }
-        Ok(states)
+    /// The pool keys that a wall or a cooldown holds back on this copy, each as
+    /// its provider and credential.
+    pub(super) fn pool_walls(&self, now: i64) -> RouteStateResult<BTreeSet<(String, String)>> {
+        Ok(self
+            .published()
+            .fence_rechecks()?
+            .iter()
+            .filter_map(|clock| clock.held_pool_key(now))
+            .collect())
     }
 }
 

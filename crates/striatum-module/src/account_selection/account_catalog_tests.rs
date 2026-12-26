@@ -1,6 +1,7 @@
 //! One prepared catalog must answer like a catalog copied for each request.
 
 use striatum_core::{FactSource, RouteStateStore};
+use striatum_store::PoolWallKind;
 
 use super::*;
 use crate::routing_v1::request_cpu_bench as bench;
@@ -245,6 +246,67 @@ fn the_shared_catalog_answers_like_one_copied_for_the_request() {
         Arc::ptr_eq(&media.catalog, &context.catalog),
         "an engine makes no catalog of its own"
     );
+}
+
+#[test]
+fn pool_walls_equal_the_key_states_of_the_providers_with_pools() {
+    let _clock = crate::InjectedClock::set(bench::FIXTURE_NOW);
+    let fixture = fixture();
+    let store = fixture.store();
+    let key = fixture
+        .credentials()
+        .lock()
+        .unwrap()
+        .listed_credentials()
+        .iter()
+        .find(|row| row.provider_ids.iter().any(|id| id == POOL))
+        .unwrap()
+        .id
+        .clone();
+    for (provider, credential, kind, minutes) in [
+        (POOL, key.as_str(), PoolWallKind::RateLimited, 1),
+        (GATEWAY, "gateway:company", PoolWallKind::Billing, 30),
+        (MEDIA, "apikey:media", PoolWallKind::RateLimited, 5),
+        // Not a pool: this provider has catalog rows and no media key.
+        (PLAIN, key.as_str(), PoolWallKind::RateLimited, 5),
+    ] {
+        store
+            .pool_wall(
+                provider,
+                credential,
+                kind,
+                NOW + minutes * 60_000,
+                "refused",
+                NOW,
+            )
+            .unwrap();
+    }
+    for later in [0, 2, 10, 120] {
+        let now = NOW + later * 60_000;
+        let _clock = crate::InjectedClock::set(now as u64);
+        let mut expected = BTreeSet::new();
+        for provider in [POOL, GATEWAY, WITHDRAWN, MEDIA] {
+            for (credential, state) in store.pool_key_states(provider, now).unwrap() {
+                if state.walled_until_ms.is_some_and(|until| until > now)
+                    || state.cooldown_until_ms.is_some_and(|until| until > now)
+                {
+                    expected.insert((provider.to_owned(), credential));
+                }
+            }
+        }
+        if later == 0 {
+            assert_eq!(expected.len(), 3);
+        }
+        let context = ClassContext::load(
+            store,
+            &fixture.credentials(),
+            fixture.operator_config(),
+            crate::ACCOUNT_QUOTA.get(),
+            now,
+        )
+        .unwrap();
+        assert_eq!(context.pool_walls, expected, "{later} minutes later");
+    }
 }
 
 #[test]

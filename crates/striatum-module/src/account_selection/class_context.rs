@@ -1393,33 +1393,31 @@ impl ClassContext {
                     .cloned()
             })
             .collect();
-        let mut pool_walls = BTreeSet::new();
-        for provider in catalog
+        // Only the keys of these providers are taken from a pool.
+        let pools: BTreeSet<&str> = catalog
             .targets
             .keys()
-            .chain(media_providers.iter())
-            .collect::<BTreeSet<_>>()
-        {
-            let read_states = || match sweep {
-                Some(sweep) => sweep.pool_states(provider, now_ms),
-                None => crate::account_writer::pool_key_states(store, provider, now_ms),
+            .chain(&media_providers)
+            .map(String::as_str)
+            .collect();
+        let mut pool_walls = if pools.is_empty() {
+            BTreeSet::new()
+        } else {
+            let read_walls = || match sweep {
+                Some(sweep) => sweep.pool_walls(now_ms),
+                None => crate::account_writer::held_pool_keys(store, now_ms),
             };
             #[cfg(test)]
-            let read_states = || {
+            let read_walls = || {
                 if LEGACY_CONTEXT_REPAIRS.load(Ordering::SeqCst) {
-                    store.pre_read_first_pool_key_states_for_test(provider, now_ms)
+                    store.synchronized_pool_walls_for_test(now_ms)
                 } else {
-                    read_states()
+                    read_walls()
                 }
             };
-            for (credential, state) in read_states().map_err(|error| error.to_string())? {
-                if state.walled_until_ms.is_some_and(|until| until > now_ms)
-                    || state.cooldown_until_ms.is_some_and(|until| until > now_ms)
-                {
-                    pool_walls.insert((provider.clone(), credential));
-                }
-            }
-        }
+            read_walls().map_err(|error| error.to_string())?
+        };
+        pool_walls.retain(|(provider, _)| pools.contains(provider.as_str()));
         let read_quota = || {
             accounts
                 .and_then(|accounts| accounts.lock().ok().map(|state| state.clone()))

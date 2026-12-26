@@ -172,6 +172,7 @@ pub(crate) fn enabled(conn: &Connection) -> rusqlite::Result<bool> {
     .query_row([], |row| row.get(0))
 }
 
+#[cfg(any(test, feature = "test-support"))]
 pub(crate) fn needs_sync(conn: &Connection) -> rusqlite::Result<bool> {
     if !enabled(conn)? {
         return Ok(false);
