@@ -1,4 +1,6 @@
 //! Which archive belongs to which store: judging a found file and binding a new one.
+use std::sync::OnceLock;
+
 use super::*;
 
 #[derive(Debug, PartialEq, Eq)]
@@ -13,6 +15,78 @@ fn has_table(conn: &Connection, table: &str) -> rusqlite::Result<bool> {
         [table],
         |r| r.get(0),
     )
+}
+
+struct ArchiveLayout {
+    tables: Vec<(String, Vec<String>)>,
+    indexes: Vec<(String, String, String)>,
+}
+
+fn table_columns(conn: &Connection, table: &str) -> rusqlite::Result<Vec<String>> {
+    let mut statement =
+        conn.prepare("SELECT name FROM pragma_table_xinfo(?1, 'main') ORDER BY cid")?;
+    let rows = statement.query_map([table], |row| row.get(0))?;
+    rows.collect()
+}
+
+fn archive_layout() -> rusqlite::Result<&'static ArchiveLayout> {
+    static LAYOUT: OnceLock<ArchiveLayout> = OnceLock::new();
+    if let Some(layout) = LAYOUT.get() {
+        return Ok(layout);
+    }
+    // Let SQLite read the migration, including quoted names. The resulting
+    // index SQL can be used to repair an archive without running the migration
+    // over its data or creating any missing tables as if they were empty.
+    let baseline = Connection::open_in_memory()?;
+    for migration in CHAIN {
+        baseline.execute_batch(migration.statements)?;
+    }
+    let mut tables = Vec::new();
+    let mut indexes = Vec::new();
+    let mut schema = baseline.prepare(
+        "SELECT type, name, tbl_name, sql FROM main.sqlite_schema WHERE sql IS NOT NULL
+         AND type IN ('table', 'index') AND name NOT GLOB 'sqlite_*'",
+    )?;
+    let mut rows = schema.query([])?;
+    while let Some(row) = rows.next()? {
+        let name: String = row.get(1)?;
+        if row.get::<_, String>(0)? == "table" {
+            let columns = table_columns(&baseline, &name)?;
+            tables.push((name, columns));
+        } else {
+            indexes.push((name, row.get(2)?, row.get(3)?));
+        }
+    }
+    Ok(LAYOUT.get_or_init(|| ArchiveLayout { tables, indexes }))
+}
+
+fn judge_layout(conn: &Connection, found: Found) -> rusqlite::Result<Found> {
+    let layout = archive_layout()?;
+    for (table, columns) in &layout.tables {
+        if !has_table(conn, table)? || &table_columns(conn, table)? != columns {
+            return Ok(Found::Unusable(Problem::Incomplete));
+        }
+    }
+    let mut missing = Vec::new();
+    let mut index_table =
+        conn.prepare("SELECT tbl_name FROM main.sqlite_schema WHERE type='index' AND name=?1")?;
+    for (index, table, sql) in &layout.indexes {
+        match index_table
+            .query_row([index.as_str()], |row| row.get::<_, String>(0))
+            .optional()?
+        {
+            None => missing.push(sql.as_str()),
+            Some(actual_table) if &actual_table != table => {
+                return Ok(Found::Unusable(Problem::Incomplete));
+            }
+            Some(_) => {}
+        }
+    }
+    Ok(if missing.is_empty() {
+        found
+    } else {
+        Found::RepairIndexes(missing)
+    })
 }
 
 pub(crate) fn version(conn: &Connection, namespace: &str) -> rusqlite::Result<u32> {
@@ -141,6 +215,8 @@ pub(crate) enum Found {
     /// Holds nothing and may be bound to this store. An archive whose creation
     /// was cut short looks like this too.
     Unused,
+    /// Otherwise usable; the archive writer can recreate these indexes.
+    RepairIndexes(Vec<&'static str>),
     /// Written by a newer build, so its layout can't be judged here.
     Newer,
     Unusable(Problem),
@@ -197,28 +273,29 @@ pub(crate) fn judge(
     if recorded >= 1 && !has_table(conn, "history_binding")? {
         return Ok(Found::Unusable(Problem::Incomplete));
     }
-    let Some(archive) = binding(conn, "history_binding")? else {
+    let found = match binding(conn, "history_binding")? {
         // Creating an archive and binding it are separate commits. An unbound
         // one without rows is a creation that was cut short, never a loss.
-        return Ok(if archive_has_no_rows(conn)? {
-            Found::Unused
-        } else {
-            Found::Unusable(Problem::Incomplete)
-        });
+        None if archive_has_no_rows(conn)? => Found::Unused,
+        None => Found::Unusable(Problem::Incomplete),
+        Some(archive) => match state {
+            Some(state) if state.id == archive.id && archive.generation < state.generation => {
+                Found::Unusable(Problem::Older {
+                    state: state.generation,
+                    history: archive.generation,
+                })
+            }
+            Some(state) if state.id == archive.id => Found::Paired,
+            // A failed first open can leave a bound but empty archive. Reusing
+            // it is safe only before the store binds and history commits.
+            None if archive.generation == 0 && archive_has_no_rows(conn)? => Found::Unused,
+            _ => Found::Unusable(Problem::OtherStore),
+        },
     };
-    match state {
-        Some(state) if state.id == archive.id && archive.generation < state.generation => {
-            Ok(Found::Unusable(Problem::Older {
-                state: state.generation,
-                history: archive.generation,
-            }))
-        }
-        Some(state) if state.id == archive.id => Ok(Found::Paired),
-        // A failed first open can leave a bound but empty archive. Reusing it
-        // is safe only when the store has never been bound and no history was
-        // committed.
-        None if archive.generation == 0 && archive_has_no_rows(conn)? => Ok(Found::Unused),
-        _ => Ok(Found::Unusable(Problem::OtherStore)),
+    if recorded == latest_migration_version() && matches!(found, Found::Paired | Found::Unused) {
+        judge_layout(conn, found)
+    } else {
+        Ok(found)
     }
 }
 
@@ -265,7 +342,16 @@ impl History {
     pub(crate) fn bind(&self, path: &Path, state: Option<&Binding>) -> RouteStateResult<String> {
         self.writer
             .with_conn(|conn| {
-                match judge(conn, &self.owner, state)? {
+                let mut found = judge(conn, &self.owner, state)?;
+                if let Found::RepairIndexes(indexes) = found {
+                    let tx = write_transaction(conn)?;
+                    for sql in indexes {
+                        tx.execute_batch(sql)?;
+                    }
+                    tx.commit()?;
+                    found = judge(conn, &self.owner, state)?;
+                }
+                match found {
                     Found::Unused => {}
                     Found::Paired => return Ok(state.expect("a pair has two sides").id.clone()),
                     found => {

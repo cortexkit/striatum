@@ -241,7 +241,12 @@ pub(crate) fn look_at(
     }
     let judged = open(archive).and_then(|conn| {
         let found = judge(&conn, owner, state)?;
-        if whole_file && matches!(found, Found::Paired | Found::Unused) {
+        if whole_file
+            && matches!(
+                found,
+                Found::Paired | Found::Unused | Found::RepairIndexes(_)
+            )
+        {
             if let Some(problem) = quick_check(&conn)? {
                 return Ok(Found::Unusable(problem));
             }
@@ -281,7 +286,7 @@ fn make_room(
         open_to_judge,
     )?;
     let replaced = match found {
-        Found::Paired | Found::Unused | Found::Newer => None,
+        Found::Paired | Found::Unused | Found::RepairIndexes(_) | Found::Newer => None,
         Found::Unusable(Problem::Missing) => {
             // Side files without their database can't be read. SQLite clears
             // them away when it creates the new one.
