@@ -580,8 +580,9 @@ impl CatalogSnapshot {
         self.model(model).and_then(|fact| fact.input_rate)
     }
 
-    /// The input price stated for a request with this many input tokens, read as
-    /// the price in an answer is: many models cost more above a prompt size.
+    /// The Standard input price stated for a request with this many input tokens:
+    /// many models cost more above a prompt size. The price in an answer can be
+    /// higher, because it also depends on the service level and on the login.
     pub(crate) fn input_price_at(&self, model: &str, input_tokens: u64) -> Option<f64> {
         let (provider, _) = model.split_once('/')?;
         let stated = BillingPlane {

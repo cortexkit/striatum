@@ -307,6 +307,57 @@ async fn broca_complete_max_cost_usd_below_every_route_names_the_cap() {
     assert_eq!(reply["detail"]["reason"], "missing_capability", "{reply}");
 }
 
+/// The catalog's price of the first model fits the cap, but its key pays ten
+/// times as much.
+#[tokio::test]
+async fn broca_complete_key_dearer_than_the_catalog_gives_way_to_the_next_route() {
+    let (harness, _, mut facts) = setup_without_output_price(&[]);
+    facts
+        .list_rates
+        .insert(METERED.into(), RatesPerMtok::new(40.into(), 20.into()));
+    selection_facts(&harness, &facts);
+    let route = harness.bind(reserved("broca"), None).await;
+    let mut params: Value = serde_json::from_slice(BODY).unwrap();
+    // 535 input tokens cost $0.00214 by the catalog and $0.0214 with this key.
+    params["requirements"]["max_cost_usd"] = json!(0.01);
+    params["detail"] = json!(true);
+    harness.edit_config(|config| {
+        config["consumers"]["broca.complete"] =
+            json!({"owner":"broca", "mode":"ladder", "ladder":[METERED, SUBSCRIPTION]});
+    });
+    let (ty, reply) = route.call("route.select", &params).await;
+    assert_eq!(ty, FrameType::Response, "{reply}");
+    // The plan is held to the catalog's price, which fits.
+    assert_eq!(
+        reply["result"]["route"],
+        json!({"provider":"example-subscription", "model":"model-c"}),
+        "{reply}"
+    );
+    assert!(
+        reply["result"]["detail"]["rejected"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row["routeKey"] == METERED && row["reason"] == "exceeds_max_cost_usd"),
+        "{reply}"
+    );
+
+    // Nothing else may stand in for a pin, and nothing else is left when the
+    // runner has only this model.
+    let mut pinned = params.clone();
+    pinned["pin"] = json!(METERED);
+    let refused = route.call("route.select", &pinned).await;
+    harness.edit_config(|config| config["runners"][0]["routes"] = json!([METERED]));
+    for (ty, reply) in [refused, route.call("route.select", &params).await] {
+        assert_eq!(ty, FrameType::Error, "{reply}");
+        assert_eq!(reply["code"], "no_route", "{reply}");
+        assert_eq!(
+            reply["message"],
+            "no route meets the request: all eligible models exceed max_cost_usd"
+        );
+    }
+}
+
 #[tokio::test]
 async fn broca_complete_capped_retries_each_unpriceable_route_once() {
     use std::time::Instant;
