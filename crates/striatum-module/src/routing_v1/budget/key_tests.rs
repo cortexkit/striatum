@@ -96,6 +96,7 @@ fn a_changed_chosen_tier_cannot_commit_the_original_verdict() {
         phase: Phase::Commit {
             proposal,
             hold: None,
+            places_hold: false,
             estimate: Estimate {
                 rule: "fixture",
                 nanos: Some(1),

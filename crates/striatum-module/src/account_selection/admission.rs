@@ -3314,6 +3314,14 @@ fn commit_admission(
     }
     if let Some(hold) = params.budget.as_ref().and_then(|pass| pass.hold()) {
         reply["budget_hold"] = json!(hold);
+        if params.mode != RequestMode::Admit
+            && params
+                .budget
+                .as_ref()
+                .is_some_and(|pass| pass.places_hold())
+        {
+            reply[crate::routing_v1::budget::PLACED_HOLD] = json!(true);
+        }
     }
     if let Some(note) = &decision.explanation.credential_fence_probe {
         reply["reason"]["fence_probe"] = json!(note);

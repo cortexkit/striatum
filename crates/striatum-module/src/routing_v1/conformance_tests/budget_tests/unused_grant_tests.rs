@@ -300,6 +300,48 @@ async fn an_admission_that_ends_unstarted_after_a_restart_gives_its_hold_back() 
     }
 }
 
+/// Once its run has ended, a renewal or a reassignment asks its own question and
+/// gets a hold of its own. After a restart only its stored answer says so.
+#[tokio::test]
+async fn a_later_admissions_own_hold_is_given_back_after_a_restart() {
+    for (mode, caller_bearing, release) in [
+        ("renew", false, false),
+        ("renew", true, false),
+        ("renew", false, true),
+        ("reassign", false, false),
+    ] {
+        let (subject, runner) = setup(true, true).await;
+        let later = json!({"decision":"allow","hold_id":LATER_HOLD,"hold_expires_at_ms":EXPIRES});
+        let owner = Provider::register(
+            &subject.harness(),
+            running_owner(),
+            vec![Some(allow()), Some(later), Some(json!({"released":true}))],
+        )
+        .await;
+        let first = started(&runner).await;
+        observe(&runner, false, "run_finished", "fixture-run", "end-1").await;
+        let id = "fixture-later";
+        let again = granted(&runner, &on(caller_bearing, under_pin(id, mode, &first))).await;
+        assert_eq!(again["budget_hold"]["hold_id"], LATER_HOLD);
+        assert!(again.get("budget_hold_placed").is_none(), "{again}");
+        restart(&subject);
+        if release {
+            let params = json!({"admission_id":id});
+            let (ty, answer) = runner.call("route.account_release", &params).await;
+            assert_eq!(ty, FrameType::Response, "{answer}");
+        } else {
+            observe(&runner, caller_bearing, "run_finished", id, "end-2").await;
+        }
+        observe(&runner, caller_bearing, "run_finished", id, "end-again").await;
+        assert_eq!(
+            releases(&owner),
+            [released(LATER_HOLD)],
+            "{mode} caller={caller_bearing} release={release}"
+        );
+        assert_eq!(owner.calls.lock().unwrap()[1]["params"]["request_id"], id);
+    }
+}
+
 #[tokio::test]
 async fn a_restart_doesnt_release_a_hold_that_something_still_needs() {
     // A renewal that is still open shares the hold.
