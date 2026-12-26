@@ -666,7 +666,11 @@ fn full_check_reports_damage_to_either_database() {
     let findings = homes.check(Mode::Full);
     assert_eq!(findings.len(), 2);
     for (finding, (id, severity, advice)) in findings.iter().zip([
-        ("store.corrupt", Severity::Error, "Backup & Restore"),
+        (
+            "store.corrupt",
+            Severity::Error,
+            "Stop routing, move `store.db`",
+        ),
         ("history.corrupt", Severity::Info, "Nothing has to be done"),
     ]) {
         assert_eq!(finding.id().as_str(), id);

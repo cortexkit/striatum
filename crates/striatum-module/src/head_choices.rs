@@ -208,6 +208,9 @@ pub(crate) fn choices_for_harness_with_effort_detail(
     facts.retain(|fact| fact.mode_of.is_none());
     config.apply(&mut facts);
     let now_ms = now_ms();
+    crate::account_state::published(store, now_ms as i64)
+        .map_err(store_error)?
+        .overlay_model_retirements(&mut facts);
     let registry = routing_v1::runners::Registry::build_for_harness(
         config,
         credentials,
@@ -337,6 +340,7 @@ pub(crate) fn page_models(
     serving_catalog: &striatum_store::CatalogFactsSnapshot,
     config: &config_overrides::LiveConfig,
     credentials: &BrocaCredentials,
+    blocks: &striatum_store::BlockState,
     now_ms: u64,
 ) -> std::collections::BTreeSet<String> {
     let Some(reasoning) = serving_catalog.reasoning.as_deref() else {
@@ -349,6 +353,7 @@ pub(crate) fn page_models(
     let (mut facts, aliases) = picker_facts(&serving_catalog.facts, credentials);
     facts.retain(|fact| fact.mode_of.is_none());
     config.apply(&mut facts);
+    blocks.overlay_model_retirements(&mut facts);
     let registry = routing_v1::runners::Registry::build_for_selection(
         config,
         credentials,

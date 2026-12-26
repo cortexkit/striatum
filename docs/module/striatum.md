@@ -933,21 +933,20 @@ Routing's program, `ck-striatum`, is in CortexKit's program folder rather than o
 
 ### Offline diagnostics
 
-`ck doctor` checks routing's settings file and whether `store.db` or `history.db` was upgraded by a newer routing build; `ck upgrade` installs the newest release in that case. Run `ck config status` to see why a settings file was rejected. `ck doctor --full` also checks both databases for damage; [Put a backup back](#put-a-backup-back) says what to do about a damaged `store.db`. A finding about `history.db` that says nothing has to be done is only for your information: routing replaces that file by itself.
+`ck doctor` checks routing's settings file and whether `store.db` or `history.db` was upgraded by a newer routing build; `ck upgrade` installs the newest release in that case. Run `ck config status` to see why a settings file was rejected. `ck doctor --full` also checks both databases for damage; [If `store.db` is damaged](#if-storedb-is-damaged) says what to do then. A finding about `history.db` that says nothing has to be done is only for your information: routing replaces that file by itself.
 
 The version and integrity checks, and the check that both files belong together, need routing stopped. If routing or another program has either database in use, `ck doctor` reports `store.in_use` and names the file it skipped. Files that a crashed routing left behind don't count as in use: the check reads them, including the newest changes in the write-ahead log. It reports `store.not_checked` if nobody seems to use a database but reading it isn't possible without changing a file, for example after an interrupted write, which routing undoes at its next start. The finding says why. An old journal of an unfinished database beside a restored file is reported as `store.old_journal` or `history.old_journal`: nothing is undone then. At its next start, routing renames the journal to `<file>.set-aside-journal`, writes one warning to its log and uses the restored file; you can delete the renamed journal. Checks are read-only and offer no automatic fixes. Routing writes logs to stderr, which the CortexKit service captures in `run/logs/striatum.stderr.log`; `ck doctor` reads that file for routing's log lines.
 
-### Put a backup back
+### If `store.db` is damaged
 
-Backup and Restore gives you `store.db` from a day you choose, but puts it into a folder of its own. To use it:
+Routing can begin again with an empty store, and you don't need a backup for it:
 
-1. In the Alfonso Desktop app, restore AI Model Routing's data into an empty folder.
-2. Run `ck module stop striatum`.
-3. In routing's data folder, move `store.db` to another place, and with it `store.db-wal`, `store.db-shm` and `store.db-journal` if they are there. They belong to the old database. Left behind, they can damage the restored one.
-4. Copy the restored `store.db` into the data folder.
-5. Run `ck module start striatum`.
+1. Run `ck module stop striatum`.
+2. In routing's data folder, move `store.db` to another place, and with it `store.db-wal`, `store.db-shm` and `store.db-journal` if they are there. They belong to the old database. Left behind, they can damage the new one.
+3. If you have a backup of `store.db`, copy it into the data folder. Backup and Restore in the Alfonso Desktop app gives you `store.db` from a day you choose, but puts it into a folder of its own, so this copy is yours to make.
+4. Run `ck module start striatum`. Without a backup, routing creates an empty `store.db`.
 
-`history.db` can stay. If it doesn't match the restored `store.db`, routing starts an empty one by itself. What routing noted after the backup is gone: its decisions and usage records, which account serves each conversation, and which accounts and models are blocked for a while. The last two come back by themselves as requests run. A report that a model is retired has no time limit: if you had undone one after the backup, undo it again with `ck striatum fences clear --model <provider/model>`. Your settings aren't in these files and don't change.
+`history.db` can stay. If it doesn't match `store.db`, routing sets it aside or starts an empty one by itself. What routing noted after the backup is gone, or everything if you had none: its decisions and usage records, which account serves each conversation, and which accounts and models are blocked for a while. The last two come back by themselves as requests run. A report that a model is retired has no time limit: if you had undone one after the backup, undo it again with `ck striatum fences clear --model <provider/model>`. Your settings aren't in these files and don't change.
 
 ### Live health
 

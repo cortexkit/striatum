@@ -524,9 +524,11 @@ async fn the_command_in_the_finding_undoes_a_wrong_retirement_report() {
     let _clock = crate::InjectedClock::set(NOW);
     let (harness, runner, consumer) = thalamus_retirement_fixture().await;
     open_thalamus_retirement_admissions(&runner).await;
+    assert_offered_to_chats(&harness, &consumer, true).await;
     replay_thalamus_retirement(&runner).await;
     let pin = thalamus_retirement_pin();
     assert_retired_pin(&consumer.call("route.select", &pin).await);
+    assert_offered_to_chats(&harness, &consumer, false).await;
 
     let findings = retirement_findings(&harness);
     let hint = findings[0]["hint"].as_str().unwrap();
@@ -549,6 +551,32 @@ async fn the_command_in_the_finding_undoes_a_wrong_retirement_report() {
     );
     assert!(retirement_findings(&harness).is_empty());
     response(&consumer.call("route.select", &pin).await);
+    assert_offered_to_chats(&harness, &consumer, true).await;
+}
+
+/// A chat's first message on a retired model would be refused, so neither the
+/// app's picker nor the settings page may offer it.
+async fn assert_offered_to_chats(harness: &Harness, consumer: &Route, offered: bool) {
+    let reply = consumer
+        .call("route.head_choices", &json!({"runner_module":THALAMUS}))
+        .await;
+    let listed = response(&reply)["models"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|choice| choice["provider"] == GO_PROVIDER && choice["model"] == GO_MODEL);
+    assert_eq!(listed, offered, "{}", reply.1);
+    let page = crate::head_choices::page_models(
+        &harness.store().get_selection_catalog().unwrap(),
+        &harness.operator_config(),
+        &harness.credentials().lock().unwrap(),
+        &crate::account_state::snapshot(harness.store())
+            .unwrap()
+            .blocks,
+        NOW,
+    );
+    let model = format!("{GO_PROVIDER}/{GO_MODEL}");
+    assert_eq!(page.contains(&model), offered, "{page:?}");
 }
 
 #[tokio::test]

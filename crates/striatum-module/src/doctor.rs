@@ -206,12 +206,14 @@ fn pair_findings(
     };
     match pair {
         PairProbe::Fits => {}
-        PairProbe::StoreRefused if !reported(findings, "store.") => findings.push(finding(
-            "store.refused",
-            Severity::Error,
-            "AI Model Routing can't start with its store as it is. Restore AI Model Routing from Backup & Restore in Alfonso Desktop.",
-            vec![path_evidence("path", PathCategory::Data, &store)?],
-        )),
+        PairProbe::StoreRefused if !reported(findings, "store.") => {
+            findings.push(start_empty(finding(
+                "store.refused",
+                Severity::Error,
+                "AI Model Routing can't start with its store as it is. Stop routing, move `store.db` and the files that belong to it out of its data folder, and start it again. Your settings and logins stay.",
+                vec![path_evidence("path", PathCategory::Data, &store)?],
+            )));
+        }
         PairProbe::HistoryRefused if !reported(findings, "history.") => findings.push(finding(
             "history.unreadable",
             Severity::Error,
@@ -289,6 +291,26 @@ fn regular_file_in(home: &Path, path: &Path) -> io::Result<Option<PathBuf>> {
     Ok(Some(resolved))
 }
 
+/// Add the steps for a store that routing can't use. Most people have no backup
+/// of it, and nothing in it is needed for a start.
+fn start_empty(finding: Finding) -> Finding {
+    finding
+        .with_detail(
+            "1. Stop routing with the first command.\n\
+             2. Move `store.db` out of routing's data folder, and with it `store.db-wal`, `store.db-shm` and `store.db-journal` if they are there. Keep them until routing works again.\n\
+             3. If you have a backup of `store.db`, copy it into the folder.\n\
+             4. Start routing with the second command. Without a backup it begins with an empty store.\n\
+             An empty store has lost the record of past jobs, and running chats can move to another account once. Your settings and logins aren't in this file.",
+        )
+        .and_then(|finding| {
+            finding.with_commands(vec![
+                "ck module stop striatum".into(),
+                "ck module start striatum".into(),
+            ])
+        })
+        .expect("valid doctor steps")
+}
+
 /// The file's name in a sentence.
 fn described(name: &str) -> &'static str {
     if name == "store" {
@@ -321,17 +343,21 @@ fn database_findings(
     if let Some(code) = integrity_error {
         // Routing works without the history file and replaces a damaged one, but
         // the store holds what it needs to work.
-        let (severity, summary) = if name == "store" {
-            (Severity::Error, "AI Model Routing's store failed its integrity check. Restore AI Model Routing from Backup & Restore in Alfonso Desktop.")
+        findings.push(if name == "store" {
+            start_empty(finding(
+                "store.corrupt",
+                Severity::Error,
+                "AI Model Routing's store is damaged. Stop routing, move `store.db` and the files that belong to it out of its data folder, and start it again. Your settings and logins stay.",
+                vec![code_evidence(code)],
+            ))
         } else {
-            (Severity::Info, "AI Model Routing's history file failed its integrity check. Routing works without it and replaces it by itself. Nothing has to be done.")
-        };
-        findings.push(finding(
-            &format!("{name}.corrupt"),
-            severity,
-            summary,
-            vec![code_evidence(code)],
-        ));
+            finding(
+                &format!("{name}.corrupt"),
+                Severity::Info,
+                "AI Model Routing's history file failed its integrity check. Routing works without it and replaces it by itself. Nothing has to be done.",
+                vec![code_evidence(code)],
+            )
+        });
     }
     Ok(())
 }

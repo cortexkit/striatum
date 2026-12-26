@@ -1247,7 +1247,7 @@ async fn capture_unavailable(samples: &mut Samples) {
 
 /// A missing key would need a person. A list that routing hasn't read yet only
 /// needs a moment, so the app may ask again by itself.
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn serving_bytes_match_media_not_ready_vectors() {
     let _clock = crate::InjectedClock::set(NOW as u64);
     let mut samples = Samples::default();

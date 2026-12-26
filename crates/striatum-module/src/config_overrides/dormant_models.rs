@@ -142,7 +142,12 @@ impl LiveConfig {
                     add(&format!("projects.{project}.pin"), &choice.pin, true);
                 }
             }
-            if policy.operator_ladder() {
+            // Without a mode of its own, the entry replaces the order that the
+            // task's module declares.
+            if policy
+                .mode
+                .is_none_or(|mode| mode == crate::config_policy::ConsumerMode::Ladder)
+            {
                 let entries = policy.ladder.as_deref().unwrap_or_default();
                 let gone: Vec<_> = entries.iter().filter(|entry| missing(entry)).collect();
                 for entry in &gone {

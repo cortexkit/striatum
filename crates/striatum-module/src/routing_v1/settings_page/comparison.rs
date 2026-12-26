@@ -39,6 +39,7 @@ impl Answers {
                 &shown.inputs.catalog_snapshot,
                 &shown.config,
                 &shown.known.classes.credentials,
+                &shown.accounts.initial.blocks,
                 capture.now,
             );
         }
