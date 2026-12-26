@@ -1358,15 +1358,10 @@ pub(super) fn release(params: &Value, principal: &str, ctx: &Ctx<'_>) -> OpReply
                 return Ok(OpReply::Result(result));
             };
             let released = tx.mark_admission_released(&principal, &row.admission_id, now)?;
-            // Release ends the conversation's lease; it never erases affinity
-            // and never cancels a request in flight.
-            // A completed or already released admission must not end a lease
-            // that another admission may since have renewed on the same pin.
-            let lease_ended = if matches!(row.state.as_str(), "finished" | "released") {
-                false
-            } else {
-                tx.end_lease(&row.pin_id, now)?
-            };
+            // Only a successful cancellation ends a lease. A run that already
+            // started owns its lease and any pending continuation card until
+            // run_finished. A repeated cancellation may find a newer lease.
+            let lease_ended = released && tx.end_lease(&row.pin_id, now)?;
             let state = tx
                 .admission(&principal, &row.admission_id)?
                 .map_or(row.state.clone(), |current| current.state);
@@ -1378,13 +1373,14 @@ pub(super) fn release(params: &Value, principal: &str, ctx: &Ctx<'_>) -> OpReply
                     "lease_ended": lease_ended,
                 }
             });
-            // A release only succeeds for an admission that never started.
-            let end = if released && row.last_observed_at.is_none() {
-                unused_end(tx, &row)
-            } else {
-                End::Used
-            };
-            end.mark(&mut result);
+            if released {
+                let end = if row.last_observed_at.is_none() {
+                    unused_end(tx, &row)
+                } else {
+                    End::Used
+                };
+                end.mark(&mut result);
+            }
             Ok(OpReply::Result(result))
         },
     )

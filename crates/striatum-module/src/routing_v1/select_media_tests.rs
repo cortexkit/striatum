@@ -33,6 +33,9 @@ mod contract;
 #[path = "media_samples_tests.rs"]
 mod samples;
 
+#[path = "media_preferred_tests.rs"]
+mod preferred;
+
 #[path = "media_local_grades_tests.rs"]
 mod local_grades;
 

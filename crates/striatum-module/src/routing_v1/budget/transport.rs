@@ -339,12 +339,16 @@ impl Transport {
         }
     }
 
-    pub(super) async fn release(&self, endpoint: Endpoint, hold_id: &str) {
-        let _ = timeout(
+    pub(super) async fn release(&self, endpoint: Endpoint, hold_id: &str) -> bool {
+        let Ok(Ok(reply)) = timeout(
             DEADLINE,
             endpoint.call("budget.release", ReleaseRequest::new(hold_id), DEADLINE),
         )
-        .await;
+        .await
+        else {
+            return false;
+        };
+        cortexkit_role_budget::decode_release_reply(&reply).is_ok_and(|reply| reply.released)
     }
 
     /// The Spending Tracker, unless `module` names another one.

@@ -27,6 +27,9 @@ pub(crate) struct Catalog {
     titles: BTreeMap<String, BTreeMap<String, String>>,
     descriptions: BTreeMap<String, BTreeMap<String, String>>,
     engines: BTreeMap<String, cortexkit_role_routing::EngineDeclarations>,
+    // The engines on this computer that a module wants used before online ones,
+    // best first.
+    preferred: BTreeMap<String, Vec<PreferredEngine>>,
     search: BTreeMap<String, cortexkit_role_routing::SearchDeclarations>,
     agent_hosts: BTreeSet<String>,
     issues: Vec<String>,
@@ -50,10 +53,18 @@ pub(super) struct MediaRoute {
     pub engine: cortexkit_role_routing::select_engine::Engine,
 }
 
+#[derive(Clone, PartialEq)]
+struct PreferredEngine {
+    kind: String,
+    route: String,
+}
+
 #[derive(Default)]
 pub(super) struct MediaKind {
     pub routes: Vec<MediaRoute>,
     pub grades: BTreeMap<String, f64>,
+    /// The engines that come first, best first, as module and route.
+    pub preferred: Vec<(String, String)>,
 }
 
 #[derive(Default)]
@@ -106,7 +117,10 @@ pub(crate) fn replace_catalog(modules: &Value) {
     let mut current = CATALOG.get_or_init(Default::default).write().unwrap();
     // Catalog refreshes also carry unrelated module metadata. Keep the join
     // when the engine declarations have not changed.
-    if current.engines == snapshot.engines && current.search == snapshot.search {
+    if current.engines == snapshot.engines
+        && current.preferred == snapshot.preferred
+        && current.search == snapshot.search
+    {
         snapshot.media = current.media.clone();
     }
     *current = snapshot;
@@ -159,6 +173,18 @@ pub(super) fn media_routes(
                 module: module.clone(),
                 engine: engine.clone(),
             });
+        }
+    }
+    // The map's order puts the smaller module id first, so that two modules with
+    // lists of their own always give the same answer.
+    for (module, engines) in &catalog.preferred {
+        for engine in engines {
+            routes
+                .by_kind
+                .entry(engine.kind.clone())
+                .or_default()
+                .preferred
+                .push((module.clone(), engine.route.clone()));
         }
     }
     for (module, slot) in &catalog.search {
@@ -242,6 +268,46 @@ pub(crate) fn media_pair(module: &str, provider: &str, model: &str) -> bool {
     })
 }
 
+/// The `preferred` list of a media provider. A wrong entry costs only itself,
+/// never the module's engines.
+fn preferred_engines(
+    module: &str,
+    slot: &Value,
+    declared: &cortexkit_role_routing::EngineDeclarations,
+    issues: &mut Vec<String>,
+) -> Vec<PreferredEngine> {
+    let Some(list) = slot.get("preferred") else {
+        return Vec::new();
+    };
+    let Some(entries) = list.as_array() else {
+        issues.push(format!(
+            "Module {module} names the engines to use first in a form routing can't read, so routing ignores the list: preferred"
+        ));
+        return Vec::new();
+    };
+    let mut preferred: Vec<PreferredEngine> = Vec::new();
+    for (index, entry) in entries.iter().enumerate() {
+        let text = |member: &str| entry.get(member).and_then(Value::as_str);
+        let engine = declared.engines.iter().find(|engine| {
+            engine.local
+                && text("kind") == Some(engine.kind.as_str())
+                && text("provider") == Some(engine.provider.as_str())
+                && text("model") == Some(engine.model.as_str())
+        });
+        let engine = engine.map(|engine| PreferredEngine {
+            kind: engine.kind.as_str().to_owned(),
+            route: format!("{}/{}", engine.provider, engine.model),
+        });
+        match engine {
+            Some(engine) if !preferred.contains(&engine) => preferred.push(engine),
+            _ => issues.push(format!(
+                "Module {module} wants an engine used first that it doesn't declare as running on this computer, or names it twice, so routing ignores that entry: preferred[{index}]"
+            )),
+        }
+    }
+    preferred
+}
+
 pub(crate) struct Registry {
     owners: BTreeMap<String, BTreeSet<String>>,
     pub policies: BTreeMap<String, ConsumerPolicy>,
@@ -288,6 +354,11 @@ impl Catalog {
             {
                 match cortexkit_role_routing::parse_engine_declarations(slot) {
                     Ok(declarations) => {
+                        let preferred =
+                            preferred_engines(module, slot, &declarations, &mut catalog.issues);
+                        if !preferred.is_empty() {
+                            catalog.preferred.insert(module.to_owned(), preferred);
+                        }
                         catalog.engines.insert(module.to_owned(), declarations);
                     }
                     Err(error) => catalog.issues.push(format!(

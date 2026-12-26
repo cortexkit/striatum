@@ -1913,7 +1913,12 @@ pub(crate) async fn cleanup_legacy_budget(
         _ => return,
     };
     if let Some(budget) = super::budget::Budget::for_connection(deps.broca_credentials) {
-        budget.end_run((principal, id.to_owned()), end).await;
+        let took_back = budget.end_run((principal, id.to_owned()), end).await;
+        // A pending spending card can be withdrawn even before the allocator
+        // has granted an admission. That withdrawal counts as a release.
+        if took_back && method == ACCOUNT_RELEASE_OP {
+            result["release"]["released"] = json!(true);
+        }
     }
 }
 

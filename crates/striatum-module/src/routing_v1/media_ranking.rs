@@ -10,10 +10,23 @@ use crate::config_policy::{BelowBarPolicy, ConsumerPolicy};
 
 type Candidate = EngineCandidate<EvalScore, FactNumber>;
 
+/// What decides before grades, level and price.
+pub(super) struct Wishes<'a> {
+    /// The engines that their module wants used first, best first, as module and
+    /// route.
+    pub preferred: &'a [(String, String)],
+    /// Whether the request brings words that the engine should know.
+    pub words: bool,
+}
+
 pub(super) struct Ranked<'a> {
     pub top: Option<f64>,
     pub bar: Option<f64>,
     pub adequate: Vec<&'a Candidate>,
+    /// The best engine that its module wants used first.
+    pub first: Option<&'a Candidate>,
+    /// Engines passed over because another one takes the request's words.
+    pub without_words: Vec<&'a Candidate>,
     fallback: Vec<&'a Candidate>,
 }
 
@@ -38,13 +51,43 @@ pub(super) fn rank<'a>(
     top_routes: &BTreeSet<String>,
     minimums: &BTreeMap<String, f64>,
     policy: &ConsumerPolicy,
+    wishes: &Wishes<'_>,
 ) -> Ranked<'a> {
     let key =
         |candidate: &Candidate| format!("{}/{}", candidate.engine.provider, candidate.engine.model);
     let grade = |candidate: &Candidate| grades.get(&key(candidate)).copied().map(FactNumber);
-    let usable = |candidate: &Candidate| {
+    let fits = |candidate: &Candidate| {
         wire::select_engine(request, std::slice::from_ref(candidate)).is_ok()
     };
+    // The shared matching ignores the fence of a local engine. One that keeps
+    // failing must not come first, or every job would wait for its next failure.
+    let first: Vec<_> = wishes
+        .preferred
+        .iter()
+        .filter_map(|(module, route)| {
+            candidates.iter().find(|candidate| {
+                candidate.selected.module.as_ref() == Some(module)
+                    && key(candidate) == *route
+                    && !candidate.fenced
+                    && fits(candidate)
+            })
+        })
+        .collect();
+    let comes_first =
+        |candidate: &Candidate| first.iter().any(|other| std::ptr::eq(*other, candidate));
+    // A local engine that can't take the request's words stands in only when no
+    // engine is left that can. It costs nothing and would win by price.
+    let takes_words = |candidate: &Candidate| candidate.engine.bias_limit.is_some();
+    let words = wishes.words
+        && candidates
+            .iter()
+            .any(|candidate| takes_words(candidate) && fits(candidate));
+    let usable = |candidate: &Candidate| (!words || takes_words(candidate)) && fits(candidate);
+    let without_words = candidates
+        .iter()
+        .filter(|candidate| words && !takes_words(candidate) && !comes_first(candidate))
+        .filter(|candidate| fits(candidate))
+        .collect();
     // Policy, privacy and requirements bound the quality scale. Temporary route
     // and credential fences and account backoff must not lower demand in an outage.
     let top = candidates
@@ -124,10 +167,14 @@ pub(super) fn rank<'a>(
         bar.map(|n| n.0),
         adequate.len(),
     );
+    adequate.retain(|candidate| !comes_first(candidate));
+    adequate.splice(0..0, first.iter().copied());
     Ranked {
         top: top.map(|n| n.0),
         bar: bar.map(|n| n.0),
         adequate,
+        first: first.first().copied(),
+        without_words,
         fallback,
     }
 }
