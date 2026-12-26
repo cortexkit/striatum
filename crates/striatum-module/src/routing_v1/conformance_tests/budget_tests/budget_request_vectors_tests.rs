@@ -188,6 +188,13 @@ fn sample_refuse() -> Value {
 }
 
 pub(super) async fn bind_sample_head(harness: &Arc<Harness>) -> Route {
+    bind_sample_reader(harness, None).await
+}
+
+pub(super) async fn bind_sample_reader(
+    harness: &Arc<Harness>,
+    consumer_capabilities: Option<Vec<String>>,
+) -> Route {
     use subc_protocol::scope::{ScopeAttributes, ScopeKind, ScopeStamp};
     use subc_protocol::session::ModuleControlRequest;
     use subc_protocol::{BindIdentity, Principal, RouteTarget};
@@ -208,7 +215,7 @@ pub(super) async fn bind_sample_head(harness: &Arc<Harness>) -> Route {
         },
         identity: BindIdentity::new("fixture-project", "fixture-session"),
         principal: Some(principal(fixture::RUNNER_ONE)),
-        consumer_capabilities: None,
+        consumer_capabilities,
         role_versions: None,
         admission_facts: None,
         scope: Some(scope),
@@ -538,12 +545,12 @@ async fn capture_found_hold(samples: &mut BTreeMap<String, Vec<u8>>, reassign: b
 async fn capture_continuation_fresh(samples: &mut BTreeMap<String, Vec<u8>>) {
     let _guards = install_deterministic_clocks();
     let (subject, _) = setup(true, false).await;
-    let runner = bind_sample_head(&subject.harness()).await;
+    let runner = bind_sample_reader(&subject.harness(), Some(vec![FINAL_ON_RESUME.into()])).await;
     let open = json!({"decision":"allow"});
     let card = sample_pending(SAMPLE_CARD_FRESH);
     let owner = RawOwner::register(
         &subject.harness(),
-        searching_owner(),
+        strict_owner(),
         vec![Some(open.clone()), Some(open.clone()), Some(card.clone())],
     )
     .await;
@@ -561,6 +568,7 @@ async fn capture_continuation_fresh(samples: &mut BTreeMap<String, Vec<u8>>) {
     assert_eq!(calls[2]["method"], "budget.verdict");
     assert_eq!(proposed["request_id"], id);
     assert!(proposed.get("hold_id").is_none());
+    assert_eq!(proposed["strict_placement"], true);
     assert_stamped(proposed, id);
     samples.insert(
         "06-continuation-find-no-hold.request.json".into(),
@@ -928,14 +936,14 @@ async fn decision_admission_wire_matches_vectors() {
     );
 }
 
-const RUN_PRICE_NANOS: u64 = 3_000_000;
-const STEP_PRICE_NANOS: u64 = 195_072_000;
+pub(super) const RUN_PRICE_NANOS: u64 = 3_000_000;
+pub(super) const STEP_PRICE_NANOS: u64 = 195_072_000;
 
 fn run_estimate_owner() -> Value {
     super::unpriced_tests::owner_with(&[BUDGET_RUN_ESTIMATE_CAPABILITY])
 }
 
-async fn linked_run_request(harness: &Arc<Harness>, id: &str) -> Value {
+pub(super) async fn linked_run_request(harness: &Arc<Harness>, id: &str) -> Value {
     let consumer = harness.bind(reserved(fixture::CONSUMER), None).await;
     let (frame, selected) = consumer
         .call(
@@ -1017,7 +1025,7 @@ async fn whole_run_estimate_wire_matches_vector_and_pending_repeat() {
     );
 }
 
-async fn start_linked_run(runner: &Route, id: &str) {
+pub(super) async fn start_linked_run(runner: &Route, id: &str) {
     let (frame, started) = runner
         .call(
             "route.account_observe",

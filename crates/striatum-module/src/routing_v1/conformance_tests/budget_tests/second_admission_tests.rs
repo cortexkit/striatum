@@ -238,6 +238,17 @@ async fn tracker(subject: &KitSubject, answers: Vec<Option<Value>>) -> Provider 
     Provider::register(&subject.harness(), searching_owner(), answers).await
 }
 
+/// The same runner and tracker once both know strict placements. A move that has
+/// to place its first hold waits for that.
+async fn strict_pair(subject: &KitSubject, answers: Vec<Option<Value>>) -> (Route, Provider) {
+    let harness = subject.harness();
+    let owner = Provider::register(&harness, strict_owner(), answers).await;
+    (
+        bind_reader(&harness, RUNNER, &[FINAL_ON_RESUME]).await,
+        owner,
+    )
+}
+
 #[tokio::test]
 async fn a_run_that_was_asked_again_gives_the_first_hold_back() {
     let _clock = crate::InjectedClock::set(RECORDED_AT);
@@ -324,7 +335,7 @@ async fn a_run_on_a_plan_waits_for_it_and_never_asks_about_money() {
 #[tokio::test]
 async fn a_move_places_its_first_hold_under_the_second_admission() {
     let _clock = crate::InjectedClock::set(RECORDED_AT);
-    let (subject, runner) = computer("anthropic", &[FIRST_KEY, OTHER_KEY], &[]).await;
+    let (subject, _) = computer("anthropic", &[FIRST_KEY, OTHER_KEY], &[]).await;
     let answers = vec![
         allows_without_hold(),
         allows_without_hold(),
@@ -332,7 +343,7 @@ async fn a_move_places_its_first_hold_under_the_second_admission() {
         allows_without_hold(),
         allows("example-hold-1"),
     ];
-    let owner = tracker(&subject, answers).await;
+    let (runner, owner) = strict_pair(&subject, answers).await;
     let expected = [
         (Grant(None), &[(VERDICT, FIRST)] as Sent),
         (Noted, NOTHING),
@@ -410,8 +421,8 @@ async fn the_runner_releases_the_old_id_before_asking_again() {
 #[tokio::test]
 async fn releasing_the_unused_key_does_not_cancel_the_second_admissions_move() {
     let _clock = crate::InjectedClock::set(RECORDED_AT);
-    let (subject, runner) = computer("anthropic", &[FIRST_KEY, OTHER_KEY], &[]).await;
-    let owner = tracker(
+    let (subject, _) = computer("anthropic", &[FIRST_KEY, OTHER_KEY], &[]).await;
+    let (runner, owner) = strict_pair(
         &subject,
         vec![
             allows_without_hold(),
@@ -436,5 +447,7 @@ async fn releasing_the_unused_key_does_not_cancel_the_second_admissions_move() {
     play(&runner, &owner, release_exchanges("moved"), &expected).await;
     let calls = owner.calls.lock().unwrap();
     assert_eq!(calls[2]["params"]["est_cost_nanos"], 0);
+    assert!(calls[2]["params"].get("strict_placement").is_none());
+    assert_eq!(calls[3]["params"]["strict_placement"], true);
     assert_eq!(calls[3]["params"]["credential_id"], OTHER_KEY);
 }

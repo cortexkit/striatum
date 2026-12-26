@@ -91,6 +91,15 @@ impl PendingCards {
             .collect()
     }
 
+    /// The principal and the spending request id of every card.
+    pub(super) fn placements(&self) -> impl Iterator<Item = Key> + '_ {
+        self.by_admission.iter().flat_map(|(admission, cards)| {
+            cards
+                .keys()
+                .map(|request| (admission.0.clone(), request.clone()))
+        })
+    }
+
     /// Expiry ends the usefulness of a withdrawal, not the owner's authority
     /// to answer a repeat. The original question and last limit live separately.
     pub(super) fn forget_expired(&mut self, now: u64) {

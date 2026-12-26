@@ -94,6 +94,13 @@ pub(super) fn recovery_question(run: &str, proposed: &VerdictRequest) -> Verdict
     request
 }
 
+/// Whether `request` is a [`recovery_question`], which proposes no spending.
+pub(super) fn only_looks_for_hold(request: &VerdictRequest) -> bool {
+    request.credential_id.is_none()
+        && request.est_cost_nanos == 0
+        && request.card == Some(CardPolicy::Never)
+}
+
 /// Filled when a run ends while a move of it still waits for the Spending
 /// Tracker, with the hold that the run's own answer named. A reassignment waits
 /// under its own admission id, so the end of the run doesn't wait for it.
