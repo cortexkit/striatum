@@ -1249,30 +1249,34 @@ impl Budget {
                 Ok(hold) => {
                     recovering = false;
                     self.forget_recovery(&original, &question.request_id);
-                    if let (Some(hold), Ok(endpoint)) = (hold, &endpoint) {
-                        match self.keep_for_run(run, &hold, endpoint.module(), watch.as_ref()) {
-                            Ok(kept) => {
-                                request.request_id =
-                                    extension_id(run, *step, &proposal.credential_id);
-                                request.hold_id = Some(kept.hold.hold_id.clone());
-                                if continuation {
-                                    existing_hold = Some(kept);
-                                } else {
-                                    run_hold = Some(kept);
+                    match (hold, &endpoint) {
+                        (Some(hold), Ok(endpoint)) => {
+                            let owner = endpoint.module();
+                            match self.keep_for_run(run, &hold, owner, watch.as_ref()) {
+                                Ok(kept) => {
+                                    request.request_id =
+                                        extension_id(run, *step, &proposal.credential_id);
+                                    request.hold_id = Some(kept.hold.hold_id.clone());
+                                    if continuation {
+                                        existing_hold = Some(kept);
+                                    } else {
+                                        run_hold = Some(kept);
+                                    }
+                                }
+                                Err(ended) => {
+                                    return self
+                                        .refuse_ended_run(&original, endpoint, &hold, ended)
+                                        .await;
                                 }
                             }
-                            Err(ended) => {
-                                return self
-                                    .refuse_ended_run(&original, endpoint, &hold, ended)
-                                    .await;
-                            }
                         }
-                    } else if endpoint
-                        .as_ref()
-                        .is_ok_and(|owner| !owner.accepts_run_estimate())
-                    {
                         // The tracker was replaced by an older one meanwhile.
-                        return self.wait_for_update(continuation, proposal, allocate);
+                        (None, Ok(owner)) if !owner.accepts_run_estimate() => {
+                            return self.wait_for_update(continuation, proposal, allocate);
+                        }
+                        // Nothing is held for the run. `request` stays the first
+                        // placement under the run's own id, for the new key.
+                        _ => {}
                     }
                 }
                 Err(unanswered) => {

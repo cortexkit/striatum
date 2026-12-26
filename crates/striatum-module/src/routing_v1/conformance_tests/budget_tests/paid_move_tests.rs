@@ -41,7 +41,8 @@ fn principal() -> String {
     format!("reserved:{}", fixture::RUNNER_ONE)
 }
 
-/// The documented form of the id under which a move extends the run's hold,
+/// The form that `test-vectors/route-budget-requests-v1.1/README.md` gives the id
+/// under which a move extends the run's hold,
 /// written out here so that a change of it fails.
 pub(super) fn extension_id(run: &str, kind: &str, step: &str, credential: &str) -> String {
     let mut hash = Sha256::new();
