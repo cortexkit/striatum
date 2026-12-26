@@ -346,7 +346,31 @@ pub(crate) fn open_paired(
             History::open(path, false, module_id)?
         }
     };
-    let identity = history.bind(&archive, state)?;
+    let bound = history
+        .repair_indexes(&archive, state)
+        .and_then(|()| history.bind(&archive, state));
+    let (history, identity) = match bound {
+        Ok(identity) => (history, identity),
+        Err(error) => {
+            // The full check takes the archive's lease, which `history` holds.
+            drop(history);
+            let second = make_room(&archive, &descriptor, state, true)?;
+            let history = History::open(path, false, module_id)?;
+            let identity = history.bind(&archive, state)?;
+            if second.is_some() {
+                replaced = second;
+            } else {
+                // The file is sound, so the fault may pass. A full disk is one.
+                tracing::warn!(
+                    file = %archive.display(),
+                    %error,
+                    "could not create a missing index in routing's history file; \
+                     going on without it until the next start tries again"
+                );
+            }
+            (history, identity)
+        }
+    };
     if let Some(Replaced { reason, copy }) = replaced {
         tracing::warn!(
             file = %archive.display(),

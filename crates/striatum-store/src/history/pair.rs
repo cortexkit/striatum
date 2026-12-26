@@ -254,6 +254,22 @@ pub(crate) fn judge(
     owner: &str,
     state: Option<&Binding>,
 ) -> rusqlite::Result<Found> {
+    let found = judge_binding(conn, owner, state)?;
+    if matches!(found, Found::Paired | Found::Unused)
+        && version(conn, NAMESPACE)? == latest_migration_version()
+    {
+        judge_layout(conn, found)
+    } else {
+        Ok(found)
+    }
+}
+
+/// [`judge`] without a look at the tables and indexes the archive has.
+fn judge_binding(
+    conn: &Connection,
+    owner: &str,
+    state: Option<&Binding>,
+) -> rusqlite::Result<Found> {
     let recorded = version(conn, NAMESPACE)?;
     if recorded > latest_migration_version() {
         return Ok(Found::Newer);
@@ -273,7 +289,7 @@ pub(crate) fn judge(
     if recorded >= 1 && !has_table(conn, "history_binding")? {
         return Ok(Found::Unusable(Problem::Incomplete));
     }
-    let found = match binding(conn, "history_binding")? {
+    Ok(match binding(conn, "history_binding")? {
         // Creating an archive and binding it are separate commits. An unbound
         // one without rows is a creation that was cut short, never a loss.
         None if archive_has_no_rows(conn)? => Found::Unused,
@@ -291,12 +307,7 @@ pub(crate) fn judge(
             None if archive.generation == 0 && archive_has_no_rows(conn)? => Found::Unused,
             _ => Found::Unusable(Problem::OtherStore),
         },
-    };
-    if recorded == latest_migration_version() && matches!(found, Found::Paired | Found::Unused) {
-        judge_layout(conn, found)
-    } else {
-        Ok(found)
-    }
+    })
 }
 
 fn archive_has_no_rows(conn: &Connection) -> rusqlite::Result<bool> {
@@ -336,21 +347,40 @@ pub(crate) fn inspect_state(
 }
 
 impl History {
-    /// Return the identity the archive shares with the store, binding an unused
-    /// archive first. A replaced archive takes over the store's move generation:
-    /// starting again at zero would make it look like an older copy.
-    pub(crate) fn bind(&self, path: &Path, state: Option<&Binding>) -> RouteStateResult<String> {
+    /// Create the indexes that an otherwise usable archive lacks. This reads
+    /// whole tables, which no other step of a start does, so it can find damage
+    /// that the others missed.
+    pub(crate) fn repair_indexes(
+        &self,
+        path: &Path,
+        state: Option<&Binding>,
+    ) -> RouteStateResult<()> {
         self.writer
             .with_conn(|conn| {
-                let mut found = judge(conn, &self.owner, state)?;
-                if let Found::RepairIndexes(indexes) = found {
+                if let Found::RepairIndexes(indexes) = judge(conn, &self.owner, state)? {
                     let tx = write_transaction(conn)?;
                     for sql in indexes {
                         tx.execute_batch(sql)?;
                     }
                     tx.commit()?;
-                    found = judge(conn, &self.owner, state)?;
                 }
+                Ok(())
+            })
+            .map_err(|error| err(format!("{}: {error}", path.display())))
+    }
+
+    /// Return the identity the archive shares with the store, binding an unused
+    /// archive first. A replaced archive takes over the store's move generation:
+    /// starting again at zero would make it look like an older copy. An archive
+    /// that lacks only indexes is bound as it is: without them, some of its
+    /// cleanup fails, but routing doesn't need that to work.
+    pub(crate) fn bind(&self, path: &Path, state: Option<&Binding>) -> RouteStateResult<String> {
+        self.writer
+            .with_conn(|conn| {
+                let found = match judge(conn, &self.owner, state)? {
+                    Found::RepairIndexes(_) => judge_binding(conn, &self.owner, state)?,
+                    found => found,
+                };
                 match found {
                     Found::Unused => {}
                     Found::Paired => return Ok(state.expect("a pair has two sides").id.clone()),

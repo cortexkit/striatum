@@ -252,6 +252,56 @@ fn a_missing_archive_index_is_recreated_without_losing_history() {
     assert_eq!(readings(&folder.archive()), 3);
 }
 
+/// The first look at the archive finds only the index missing. Creating it
+/// reads the damaged table.
+#[test]
+fn damage_that_only_an_index_repair_meets_sets_the_archive_aside() {
+    let folder = Folder::used("set-aside-damaged-index-repair");
+    let conn = Connection::open(folder.archive()).unwrap();
+    conn.execute_batch("DROP INDEX account_hold_by_created")
+        .unwrap();
+    let number = |sql: &str| conn.query_row(sql, [], |row| row.get::<_, i64>(0)).unwrap() as usize;
+    let page_size = number("PRAGMA page_size");
+    let page = number("SELECT rootpage FROM sqlite_schema WHERE name='account_hold'");
+    drop(conn);
+    let mut bytes = std::fs::read(folder.archive()).unwrap();
+    bytes[(page - 1) * page_size..page * page_size].fill(0xff);
+    std::fs::write(folder.archive(), bytes).unwrap();
+
+    drop(folder.open());
+    assert!(!folder.copies().is_empty());
+    assert_eq!(readings(&folder.archive()), 0);
+    folder.assert_works("damage found by an index repair");
+}
+
+/// An object that has the index's name stands in for a fault outside the file,
+/// such as a full disk: the index can't be created, but nothing is damaged.
+#[test]
+fn a_sound_archive_is_used_without_the_index_that_cannot_be_created() {
+    let folder = Folder::used("set-aside-index-not-created");
+    let change = |sql: &str| {
+        Connection::open(folder.archive())
+            .unwrap()
+            .execute_batch(sql)
+            .unwrap();
+    };
+    change(
+        "DROP INDEX account_hold_by_created;
+         CREATE VIEW account_hold_by_created AS SELECT 1;",
+    );
+    let store = folder.open();
+    folder.move_reading(&store, 2);
+    drop(store);
+    assert!(folder.copies().is_empty());
+    assert_eq!(readings(&folder.archive()), 2);
+
+    change("DROP VIEW account_hold_by_created");
+    let store = folder.open();
+    // This needs the named index.
+    assert_eq!(store.prune_history(Kind::Hold, NOW, 1).unwrap(), Some(0));
+    assert!(folder.copies().is_empty());
+}
+
 #[test]
 fn a_missing_archive_is_started_again_at_the_stores_generation() {
     let folder = Folder::used("set-aside-missing");
