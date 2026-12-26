@@ -95,6 +95,40 @@ fn only_rows_in_which_routing_chose_the_model_count() {
     assert_eq!(ledger.counts(TODAY, 14), [(50, 20, 2), (90, 0, 1)]);
 }
 
+/// The explanation is text for people. Where the row itself says who chose the
+/// model, neither its words nor their order count.
+#[test]
+fn the_mark_of_who_chose_the_model_counts_not_the_explanation() {
+    let ledger = ledger("demand-chosen-by");
+    let named = format!("{NAMED_MODEL_EXPLANATION}a/b; hard admission only");
+    let warning = "the route has no price";
+    for (id, iq, chosen_by) in [
+        ("picked", 10, "routing"),
+        ("asked", 20, "request"),
+        ("set", 30, "settings"),
+        ("seat", 40, "panel"),
+    ] {
+        for (at, explanation) in [
+            json!([named, warning]),
+            json!([warning, named]),
+            json!([warning]),
+        ]
+        .iter()
+        .enumerate()
+        {
+            let id = format!("{id}-{at}");
+            ledger.record(
+                &id,
+                TODAY,
+                &json!({"iq": iq}).to_string(),
+                &explanation.to_string(),
+            );
+            ledger.set("model_chosen_by", &id, chosen_by);
+        }
+    }
+    assert_eq!(ledger.counts(TODAY, 14), [(10, 0, 3)]);
+}
+
 /// Decisions for classification were once recorded with difficulty 0, whatever
 /// was asked. Only their rows can lack the mark; for other tasks it says nothing.
 #[test]

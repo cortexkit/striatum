@@ -397,6 +397,39 @@ fn legacy_broca_request(id: &str) -> Value {
     })
 }
 
+/// A request that names no level gets its decision's level, which must not
+/// depend on the decision's history.
+#[tokio::test]
+async fn a_kept_decision_keeps_its_service_tier() {
+    let _clock = crate::InjectedClock::set(NOW);
+    let (harness, _) = setup(&["pro_200"], true, true);
+    let owner = harness.bind(reserved("tier-owner"), None).await;
+    let runner = harness.bind(reserved(RUNNER), None).await;
+    for (name, keep) in super::kept_decision_tests::KEPT {
+        let selected = owner.call("route.select", &select_sol("fast")).await;
+        assert_eq!(selected.0, FrameType::Response, "{}", selected.1);
+        assert_eq!(selected.1["result"]["service_tier_chosen"], "fast");
+        let decision = &selected.1["result"]["decision_id"];
+        keep(harness.store(), decision.as_str().unwrap());
+
+        let mut request = account_request(name, None);
+        request["decision_id"] = decision.clone();
+        let admitted = runner.call("route.account_for", &request).await;
+        assert_eq!(admitted.0, FrameType::Response, "{name}: {}", admitted.1);
+        assert_eq!(
+            admitted.1["result"]["service_tier_chosen"], "fast",
+            "{name}: {}",
+            admitted.1
+        );
+        request["admission_id"] = json!(format!("{name}-changed"));
+        request["service_tier"] = json!("standard");
+        let changed = runner.call("route.account_for", &request).await;
+        assert_eq!(changed.0, FrameType::Error, "{name}: {}", changed.1);
+        assert_eq!(changed.1["code"], "invalid_request", "{name}");
+        assert_eq!(changed.1["detail"]["bound_service_tier"], "fast", "{name}");
+    }
+}
+
 #[tokio::test]
 async fn account_service_tier_fast_prefers_eligible_plan_and_records_tier() {
     let _clock = crate::InjectedClock::set(NOW);

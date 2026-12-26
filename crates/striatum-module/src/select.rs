@@ -563,6 +563,11 @@ pub(super) async fn handle_select_request(
 ) -> Result<(), ModuleError> {
     let caller = routing_v1::Caller::for_route(frame.header.channel, route_epoch);
     let request = routing_v1::parse_route_body(&frame.body).unwrap_or_default();
+    let decision = account_selection::RequestDecision::of_request(
+        request["method"].as_str().unwrap_or_default(),
+        &request["params"],
+        store,
+    );
     handle_legacy_request(
         frame,
         route_epoch,
@@ -574,10 +579,12 @@ pub(super) async fn handle_select_request(
         routing_config_path,
         operator_config_path,
         broca_credentials,
+        &decision,
     )
     .await
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn handle_legacy_request(
     mut frame: Frame,
     route_epoch: u32,
@@ -589,6 +596,7 @@ pub(super) async fn handle_legacy_request(
     routing_config_path: &Path,
     operator_config_path: &Path,
     broca_credentials: &SharedBrocaCredentials,
+    decision: &account_selection::RequestDecision,
 ) -> Result<(), ModuleError> {
     let channel = frame.header.channel;
     frame.header.epoch = route_epoch;
@@ -650,7 +658,7 @@ pub(super) async fn handle_legacy_request(
                 principal,
                 Some(&live_config),
                 credentials.as_deref(),
-                store,
+                decision,
             )
             .with_attributed_agent(caller)
         });
@@ -680,6 +688,7 @@ pub(super) async fn handle_legacy_request(
                 call.clone(),
                 pass,
                 limits.as_ref(),
+                decision,
             )
         };
         let reply = if envelope.method == account_selection::ACCOUNT_FOR_OP
@@ -693,7 +702,7 @@ pub(super) async fn handle_legacy_request(
                 (Some(budget), Some(id)) => {
                     let key = (principal.to_owned(), id.to_owned());
                     budget
-                        .admit(Surface::CallerBearing, key, caller, store, None, |pass| {
+                        .admit(Surface::CallerBearing, key, caller, None, |pass| {
                             answer(Some(pass))
                         })
                         .await
@@ -1129,6 +1138,7 @@ pub(crate) fn answer_legacy_account(
     call: Option<account_selection::call_log::AccountCall>,
     budget: Option<routing_v1::budget::Pass>,
     limits: Option<&routing_v1::resolved_limits::CallerBearingLimits>,
+    decision: &account_selection::RequestDecision,
 ) -> account_selection::OpReply {
     if method == account_selection::ACCOUNT_OBSERVE_OP
         && params["caller"]["runner"].as_str().is_some_and(|runner| {
@@ -1191,7 +1201,7 @@ pub(crate) fn answer_legacy_account(
                 classes: Some(classes),
             };
             account_selection::handle_with_budget(
-                method, body, principal, &ctx, call, budget, limits,
+                method, body, principal, &ctx, call, budget, limits, decision,
             )
         },
         || !budget_trace.as_ref().is_some_and(|pass| pass.rolled_back()),

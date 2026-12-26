@@ -47,6 +47,7 @@ async fn admission_snapshot_reuses_selection_without_extra_writer_acquisitions()
             let store = harness.store();
             let reads = store.trace_admission_group_reads_for_test().unwrap();
             reads.take();
+            reads.take_decision_reads();
             let before = store.writer_acquisition_count_for_test();
             let commits = store.writer_commit_count_for_test();
             admission["admission_id"] = json!("measured");
@@ -69,6 +70,14 @@ async fn admission_snapshot_reuses_selection_without_extra_writer_acquisitions()
             assert!(acquisitions <= maximum,
                 "admission exceeded its writer acquisition budget: legacy={legacy}, selection={selection_kind}, {acquisitions} > {maximum}");
             assert!(ordinary.is_empty(), "{ordinary:#?}");
+            // One read for the whole request, and none on the writer.
+            let (on_readers, on_writer) = reads.take_decision_reads();
+            assert_eq!(
+                on_readers.len(),
+                usize::from(selection_kind != "none"),
+                "{on_readers:#?}"
+            );
+            assert!(on_writer.is_empty(), "{on_writer:#?}");
             assert!(keyed.len() <= 1, "{keyed:#?}");
             assert_eq!(commits, 1);
         }

@@ -229,6 +229,36 @@ async fn resolved_limits_handler_samples_regenerate_byte_for_byte() {
     verify_samples(samples, "route-limits-v1", "UPDATE_ROUTE_LIMITS_VECTORS");
 }
 
+/// A runner without a scope gets the limits of its decision's project. When
+/// that decision can't be read, an answer would lack them without a word, so
+/// the request is refused as one to repeat.
+#[tokio::test]
+async fn a_decision_that_cannot_be_read_refuses_instead_of_dropping_project_limits() {
+    let _clock = crate::InjectedClock::set(NOW);
+    let harness = setup_sol();
+    let daemon = harness.project_daemon().await;
+    daemon.set(
+        PROJECT,
+        json!({"model_limits":{KEY:{"workloads":{"mason":{"context_tokens":250_000}}}}}),
+    );
+    let owner = harness.bind(reserved(OWNER), Some(PROJECT)).await;
+    let runner = harness.bind(reserved(RUNNER), None).await;
+    let selected = call(&owner, "route.select", &select_request("mason")).await;
+    let mut request = account_request("project-rule");
+    request["decision_id"] = selected["decision_id"].clone();
+
+    let unread = crate::account_selection::RequestDecision::failed_for_test("disk I/O error");
+    let refusal = runner
+        .account_for_with_decision(&request, &unread)
+        .await
+        .unwrap_err();
+    assert_eq!(refusal.code.as_str(), "account_selection_unavailable");
+    assert!(refusal.message.contains("disk I/O error"), "{refusal:?}");
+
+    let admitted = call(&runner, "route.account_for", &request).await;
+    assert_eq!(admitted["limits"]["context_tokens"], 250_000);
+}
+
 #[tokio::test]
 async fn caller_bearing_admission_omits_uncached_inherited_project_limits() {
     let _clock = crate::InjectedClock::set(NOW);

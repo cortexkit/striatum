@@ -94,18 +94,6 @@ pub(super) fn is_usage_window(
     limit_window != Some("credit") && pool.is_some_and(|pool| pool.window_minutes.is_some())
 }
 
-/// Whether a stored selection's explanation says that the request or the
-/// settings named its model. Its caller has no other model to go to.
-pub(crate) fn model_was_pinned(explanation_json: Option<&str>) -> bool {
-    explanation_json
-        .and_then(|json| serde_json::from_str::<Value>(json).ok())
-        .is_some_and(|explanation| {
-            explanation[0]
-                .as_str()
-                .is_some_and(|line| line.starts_with(striatum_store::NAMED_MODEL_EXPLANATION))
-        })
-}
-
 /// What a request answers instead of `outcome`. Does nothing for an answer that
 /// isn't a refusal over used-up accounts, or while no provider's saved resets
 /// are used by themselves. The first refusal stands when nothing helps.
@@ -591,7 +579,7 @@ pub(crate) fn after_refusal(mut params: AccountForParams, ctx: &Ctx<'_>) -> Next
         return Next::Refuse;
     };
     params.use_catalog_spelling(Some(classes));
-    let Ok((_, _, class, _, bound_tier)) = prepare_roster(&params, ctx, true) else {
+    let Ok((_, _, class, bound_tier)) = prepare_roster(&params, ctx, true) else {
         return Next::Refuse;
     };
     params.bound_tier = bound_tier.filter(|bound| !bound.tier.is_standard());
@@ -612,7 +600,7 @@ pub(crate) fn after_refusal(mut params: AccountForParams, ctx: &Ctx<'_>) -> Next
             owner: Some(&owner),
             // A model that routing picked by itself isn't the only one that
             // could do the work: its caller selects again.
-            may_ask: wanted && (!bound || head || params.model_pinned),
+            may_ask: wanted && (!bound || head || params.decision.model_was_named()),
             may_be_let_through: wanted,
             refused_account: None,
         },

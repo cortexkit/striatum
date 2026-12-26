@@ -539,12 +539,13 @@ async fn select_with_tier_fallback(
         .map_err(store_refusal)?
         .flatten()
     {
-        if let Some((tier, _)) = deps
+        if let Some(bound) = deps
             .store
-            .decision_service_tier(&previous.decision_id)
+            .bound_decision(&previous.decision_id)
             .map_err(store_refusal)?
+            .and_then(|decision| decision.facts.service_tier)
         {
-            if let Some(tier) = ServiceTier::parse(&tier)
+            if let Some(tier) = ServiceTier::parse(&bound.tier)
                 .filter(|tier| fallback(requested).any(|level| level == *tier))
             {
                 let credential = deps

@@ -341,7 +341,15 @@ pub(super) async fn handle_frame(
                             )
                             .await;
                         }
-                        routing_v1::runners::refresh_admission_tiers(parsed, &caller, &deps).await;
+                        let decision = account_selection::RequestDecision::of_request(
+                            op,
+                            &parsed["params"],
+                            &store,
+                        );
+                        routing_v1::runners::refresh_admission_tiers(
+                            parsed, &caller, &deps, &decision,
+                        )
+                        .await;
                         if routing_v1::claims_request(parsed) {
                             return routing_v1::serve_request(
                                 frame,
@@ -350,6 +358,7 @@ pub(super) async fn handle_frame(
                                 caller,
                                 &reply,
                                 &deps,
+                                &decision,
                             )
                             .await;
                         }
@@ -364,6 +373,7 @@ pub(super) async fn handle_frame(
                             &routing_config_path,
                             &operator_config_path,
                             &broca_credentials,
+                            &decision,
                         )
                         .await
                     })

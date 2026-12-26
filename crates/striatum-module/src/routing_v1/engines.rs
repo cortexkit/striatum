@@ -64,19 +64,6 @@ impl Ord for FactNumber {
     }
 }
 
-pub(super) fn is_decision(deps: &Deps<'_>, id: &str) -> Result<bool, String> {
-    deps.store
-        .v1_selection_json(id)
-        .map_err(|error| error.to_string())?
-        .map(|snapshot| {
-            serde_json::from_str::<Value>(&snapshot)
-                .map(|value| value["engine"].is_object())
-                .map_err(|error| error.to_string())
-        })
-        .transpose()
-        .map(|value| value.unwrap_or(false))
-}
-
 /// Refusals keep the message the failing check wrote: a `no_engine` answer
 /// names the filter that emptied the candidate set, which a single generic
 /// message would hide.
@@ -1078,23 +1065,15 @@ fn authorize(caller: &Caller, kind: &wire::Kind, engine: &EngineIdentity) -> Res
 pub(super) fn report(params: &Value, caller: &Caller, deps: &Deps<'_>) -> Result<Value, Refusal> {
     let report = measurements::parse_engine_report_request(params).map_err(measurement_refusal)?;
     authorize(caller, &report.kind, &report.engine)?;
-    let binding = deps
+    let decision = deps
         .store
-        .v1_decision(&report.decision_id)
+        .bound_decision(&report.decision_id)
         .map_err(measurement_store_refusal)?;
-    let ledger = deps
-        .store
-        .get_decision_by_id(&report.decision_id)
-        .map_err(measurement_store_refusal)?;
-    if !binding.is_some_and(|decision| {
-        caller.attested_module() == Some(decision.runner_module.as_str())
-            && decision.provider == report.engine.provider
-            && decision.model == report.engine.model
-    }) || !ledger.is_some_and(|decision| {
-        decision.decision_kind == "engine"
-            && serde_json::from_str::<Value>(&decision.requirements_json)
-                .ok()
-                .is_some_and(|request| request["kind"] == report.kind.as_str())
+    if !decision.is_some_and(|decision| {
+        caller.attested_module() == Some(decision.binding.runner_module.as_str())
+            && decision.binding.provider == report.engine.provider
+            && decision.binding.model == report.engine.model
+            && decision.facts.engine_work() == Some(report.kind.as_str())
     }) {
         return Err(measurement_refusal(Refusal::unknown_decision()));
     }

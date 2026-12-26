@@ -23,6 +23,7 @@ use serde_json::{json, Map, Value};
 use subc_protocol::{ErrorBody, Flags, Frame, FrameType, Priority};
 use tokio::sync::mpsc;
 
+use crate::account_selection::RequestDecision;
 use crate::{
     account_selection, send, storage_answers, ModuleError, SharedBrocaCredentials,
     SharedQuotaCache, SharedStore,
@@ -146,6 +147,8 @@ mod gateway_tests;
 #[cfg(test)]
 #[path = "../head_choices_tests.rs"]
 mod head_choices_tests;
+#[cfg(test)]
+mod kept_decision_tests;
 #[cfg(test)]
 mod key_pool_tests;
 #[cfg(test)]
@@ -443,7 +446,13 @@ pub(crate) async fn serve(
 ) -> Result<(), ModuleError> {
     let caller = Caller::for_route(frame.header.channel, route_epoch);
     let request = parse_route_body(&frame.body);
-    serve_request(frame, route_epoch, request, caller, writer, deps).await
+    let parsed = request.as_ref().unwrap_or(&Value::Null);
+    let decision = RequestDecision::of_request(
+        parsed["method"].as_str().unwrap_or_default(),
+        &parsed["params"],
+        deps.store,
+    );
+    serve_request(frame, route_epoch, request, caller, writer, deps, &decision).await
 }
 
 pub(crate) async fn serve_request(
@@ -453,6 +462,7 @@ pub(crate) async fn serve_request(
     caller: Caller,
     writer: &mpsc::Sender<Frame>,
     deps: &Deps<'_>,
+    decision: &RequestDecision,
 ) -> Result<(), ModuleError> {
     let timing = crate::stage_timing::AccountCallTiming::new();
     let (ver, channel, corr) = (frame.header.ver, frame.header.channel, frame.header.corr);
@@ -504,7 +514,7 @@ pub(crate) async fn serve_request(
                 let reply = if method == ops::ROUTE_POOL_BLOCK {
                     pool_block::read(&frame.body, &caller, deps)
                 } else {
-                    answer(&method, &params, &caller, deps).await
+                    answer_with(&method, &params, &caller, deps, decision).await
                 };
                 #[cfg(test)]
                 if let (Some((injected, expected)), Some(before)) = (probe, before) {
@@ -655,7 +665,20 @@ pub(crate) async fn answer(
     caller: &Caller,
     deps: &Deps<'_>,
 ) -> Result<Value, Refusal> {
-    let answer = answer_inner(method, params, caller, deps)
+    let decision = RequestDecision::of_request(method, params, deps.store);
+    answer_with(method, params, caller, deps, &decision).await
+}
+
+/// `decision` is the one that an account request names. It was read before the
+/// request's readiness was checked, and nothing reads it again.
+async fn answer_with(
+    method: &str,
+    params: &Value,
+    caller: &Caller,
+    deps: &Deps<'_>,
+    decision: &RequestDecision,
+) -> Result<Value, Refusal> {
+    let answer = answer_inner(method, params, caller, deps, decision)
         .await
         .map_err(|refusal| name_storage_fault(method, refusal));
     if !matches!(
@@ -695,6 +718,7 @@ async fn answer_inner(
     params: &Value,
     caller: &Caller,
     deps: &Deps<'_>,
+    decision: &RequestDecision,
 ) -> Result<Value, Refusal> {
     match method {
         crate::ROUTE_WHAT_IF_OP => what_if::what_if(params, caller, deps).await,
@@ -704,7 +728,9 @@ async fn answer_inner(
         ops::ROUTE_ENGINE_REPORT => engines::report(params, caller, deps),
         ops::ROUTE_ENGINE_EVAL => engines::evaluate(params, caller, deps),
         ops::ROUTE_REPORT => report::report(params, caller, deps).map(|(answer, _)| answer),
-        ops::ROUTE_ACCOUNT_FOR => accounts::account_for_with_budget(params, caller, deps).await,
+        ops::ROUTE_ACCOUNT_FOR => {
+            accounts::account_for_with_budget(params, caller, deps, decision).await
+        }
         ops::ROUTE_ACCOUNT_OBSERVE => accounts::account_observe(params, caller, deps).await,
         ops::ROUTE_SELECT_PANEL => panels::select_panel(params, caller, deps).await,
         ops::ROUTE_EXPLAIN => reads::explain(params, caller, deps),

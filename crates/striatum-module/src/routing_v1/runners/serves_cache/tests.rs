@@ -483,6 +483,17 @@ async fn keyless_selection_does_not_admit_an_account_even_when_a_login_appears()
         .await;
     assert_eq!(ty, FrameType::Response, "{reply}");
     let decision = &reply["result"];
+    let mut decisions = vec![decision["decision_id"].clone()];
+    while decisions.len() < crate::routing_v1::kept_decision_tests::KEPT.len() {
+        let (ty, again) = consumer
+            .call(
+                "route.select",
+                &json!({"consumer":"sidekick", "requirements":{"iq":0}}),
+            )
+            .await;
+        assert_eq!(ty, FrameType::Response, "{again}");
+        decisions.push(again["result"]["decision_id"].clone());
+    }
     assert_eq!(decision["route"]["provider"], "opencode");
     assert_eq!(decision["runner"]["harness"], "opencode2");
     assert!(decision["runner"].get("auth").is_none());
@@ -550,22 +561,31 @@ async fn keyless_selection_does_not_admit_an_account_even_when_a_login_appears()
         crate::now_ms(),
     );
     let runner = harness.bind(reserved(MODULE), None).await;
-    let (ty, admission) = runner
-        .call(
-            "route.account_for",
-            &json!({
-                "provider":"opencode", "model":model, "decision_id":decision["decision_id"],
-                "conversation_key":"keyless", "admission_id":"keyless-test"
-            }),
-        )
-        .await;
-    assert_eq!(ty, FrameType::Error, "{admission}");
-    assert_eq!(admission["code"], "account_unservable", "{admission}");
-    assert_eq!(
-        admission["detail"],
-        json!({"reason":"login_not_required"}),
-        "{admission}"
-    );
+    for ((name, keep), decision) in crate::routing_v1::kept_decision_tests::KEPT
+        .into_iter()
+        .zip(decisions)
+    {
+        keep(harness.store(), decision.as_str().unwrap());
+        let (ty, admission) = runner
+            .call(
+                "route.account_for",
+                &json!({
+                    "provider":"opencode", "model":model, "decision_id":decision,
+                    "conversation_key":"keyless", "admission_id":"keyless-test"
+                }),
+            )
+            .await;
+        assert_eq!(ty, FrameType::Error, "{name}: {admission}");
+        assert_eq!(
+            admission["code"], "account_unservable",
+            "{name}: {admission}"
+        );
+        assert_eq!(
+            admission["detail"],
+            json!({"reason":"login_not_required"}),
+            "{name}: {admission}"
+        );
+    }
 }
 
 #[tokio::test]

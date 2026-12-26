@@ -2400,6 +2400,48 @@ async fn runner_hold_caps_default_to_900_and_survive_selection_and_admission() {
     assert_eq!(reply.1["code"], "account_pool_exhausted", "{}", reply.1);
 }
 
+/// The longest wait belongs to the decision, not to its history.
+#[tokio::test]
+async fn a_kept_decision_keeps_its_longest_wait() {
+    let _clock = crate::InjectedClock::set(NOW);
+    let (harness, _) = setup("synthetic", false);
+    harness.edit_config(|config| {
+        config["consumers"]["mason"] = json!({
+            "owner":OWNER,"mode":"ladder","ladder":["synthetic/model"]
+        })
+    });
+    let caller = harness.bind(reserved(OWNER), None).await;
+    let runner = harness.bind(reserved(RUNNER), None).await;
+    let mut decisions = Vec::new();
+    for (name, keep) in super::kept_decision_tests::KEPT {
+        let selected = caller
+            .call(
+                "route.select",
+                &json!({"consumer":"mason","requirements":{"iq":30}}),
+            )
+            .await;
+        assert_eq!(selected.0, FrameType::Response, "{}", selected.1);
+        decisions.push((name, keep, selected.1["result"]["decision_id"].clone()));
+    }
+    // Longer than the 900 seconds that each selection allowed.
+    exhaust_oauth_until(&harness, "synthetic", NOW as i64 + 2_400_000);
+    let mut request = account_request("synthetic", "unbound");
+    request["hold_wait_max_s"] = json!(3000);
+    let unbound = runner.call("route.account_for", &request).await;
+    assert_eq!(unbound.1["code"], "account_hold", "{}", unbound.1);
+    for (name, keep, decision) in decisions {
+        keep(harness.store(), decision.as_str().unwrap());
+        request["admission_id"] = json!(name);
+        request["decision_id"] = decision;
+        let reply = runner.call("route.account_for", &request).await;
+        assert_eq!(
+            reply.1["code"], "account_pool_exhausted",
+            "{name}: {}",
+            reply.1
+        );
+    }
+}
+
 #[tokio::test]
 async fn ladder_holds_a_blocked_entry_but_demand_and_no_wait_use_the_next_model() {
     let _clock = crate::InjectedClock::set(NOW);

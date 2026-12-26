@@ -150,6 +150,8 @@ struct Proposal {
     chosen_tier: Option<String>,
     admission_body: Option<String>,
     select_id: Option<String>,
+    /// What the selection's answer said one task costs.
+    select_task_usd: Option<f64>,
     fact: Option<ModelFact>,
     input_tokens: u64,
     /// Peak-hour schedules for the route, evaluated at the admission instant.
@@ -369,6 +371,7 @@ impl Pass {
         result: &Value,
         fingerprint: &str,
         select_id: Option<&str>,
+        select_task_usd: Option<f64>,
         subscription_covers: impl FnOnce(&str) -> bool,
         price_inputs: impl FnOnce() -> (
             Option<ModelFact>,
@@ -422,6 +425,7 @@ impl Pass {
                     chosen_tier: chosen_tier.map(str::to_owned),
                     admission_body: admission_body.get().cloned(),
                     select_id: select_id.map(str::to_owned),
+                    select_task_usd,
                     fact,
                     input_tokens,
                     time_windows,
@@ -609,7 +613,6 @@ impl Budget {
         surface: Surface,
         original: Key,
         caller: &Caller,
-        store: &striatum_store::SqliteRouteStateStore,
         card: Option<CardPolicy>,
         allocate: impl Fn(Pass) -> R,
     ) -> R {
@@ -686,7 +689,7 @@ impl Budget {
             }
             (prior.request, prior.unpriced, prior.estimate)
         } else {
-            let estimate = match self.estimate(&proposal, store, now) {
+            let estimate = match self.estimate(&proposal, now) {
                 Ok(estimate) => estimate,
                 Err(tier) => return R::refused(missing_quote(tier)),
             };

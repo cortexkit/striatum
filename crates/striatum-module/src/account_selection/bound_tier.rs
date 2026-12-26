@@ -13,23 +13,17 @@ pub(super) struct BoundTier {
 }
 
 impl BoundTier {
-    pub(super) fn read(
+    pub(super) fn prepare(
         params: &AccountForParams,
         ctx: &Ctx<'_>,
         provider: &str,
-        selection: Option<&striatum_store::V1Decision>,
     ) -> Result<Option<Self>, OpReply> {
-        let Some((tier, allowed)) = params
-            .model_decision_id
-            .as_deref()
-            .map(|id| ctx.store.decision_service_tier(id))
-            .transpose()
-            .map_err(store_error)?
-            .flatten()
+        let decision = params.decision.get().map_err(store_error)?;
+        let Some(bound) = decision.and_then(|decision| decision.facts().service_tier.as_ref())
         else {
             return Ok(None);
         };
-        let tier = ServiceTier::parse(&tier).ok_or_else(|| {
+        let tier = ServiceTier::parse(&bound.tier).ok_or_else(|| {
             unservable_refusal(
                 cortexkit_role_routing::errors::AccountUnservableReason::StoredStateInvalid,
                 vec![],
@@ -51,12 +45,14 @@ impl BoundTier {
                 (classes, registry, fact)
             });
         // Old model decisions do not name a runner, so use the one serving the request.
-        let runner = selection.map_or_else(
+        let runner = params.decision.binding().map_or_else(
             || normalize(&params.caller.runner),
-            |d| d.runner_module.clone(),
+            |binding| binding.runner_module.clone(),
         );
-        let credentials = allowed
-            .into_iter()
+        let credentials = bound
+            .logins
+            .iter()
+            .cloned()
             .map(|id| {
                 let reason = if tier.is_standard() {
                     None

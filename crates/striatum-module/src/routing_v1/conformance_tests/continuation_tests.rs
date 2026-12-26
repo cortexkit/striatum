@@ -297,6 +297,43 @@ async fn continuation_offer_is_durable_idempotent_linked_and_releases_unused_dem
     );
 }
 
+/// A move copies the binding with everything later requests act on. It copies
+/// the ledger row while there is one, and goes on without it afterwards.
+#[tokio::test]
+async fn a_kept_decision_moves_with_everything_later_requests_need() {
+    for (name, keep) in crate::routing_v1::kept_decision_tests::KEPT {
+        let (subject, _, runner, request) = paused().await;
+        let harness = subject.harness();
+        let store = harness.store();
+        let previous = request["previous_decision_id"].as_str().unwrap();
+        keep(store, previous);
+        let offer = result(runner.call("route.account_for", &request).await);
+        assert_eq!(offer["kind"], "offer", "{name}: {offer}");
+        let moved = offer["decision_id"].as_str().unwrap();
+        // The copy has no answer, and an older decision's price is only there.
+        // Spending questions name the run's first selection, which has it.
+        let facts = |id: &str| striatum_store::DecisionFacts {
+            estimated_task_usd: None,
+            ..store.bound_decision(id).unwrap().unwrap().facts
+        };
+        assert_eq!(facts(moved), facts(previous), "{name}");
+        assert_eq!(
+            store.get_decision_by_id(moved).unwrap().is_some(),
+            store.get_decision_by_id(previous).unwrap().is_some(),
+            "{name}"
+        );
+        result(
+            runner
+                .call(
+                    "route.account_observe",
+                    &offer_observation(&offer, "admission_started", "first-move"),
+                )
+                .await,
+        );
+        next_offer(&runner, &request, &offer).await;
+    }
+}
+
 #[tokio::test]
 async fn continuation_first_usage_consumes_reservation_and_keeps_task_profile() {
     let (subject, consumer, runner, request) = paused().await;

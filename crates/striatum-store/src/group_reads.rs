@@ -10,6 +10,10 @@
 //! `UPDATE`/`DELETE` whose predicate names its own row) are not reads; any
 //! `SELECT` from these tables, including a sub-query inside a write, is.
 //!
+//! The same trace counts the reads of a decision (`routing_v1_decision`,
+//! `model_route_decisions`). Nothing of a decision changes after its selection,
+//! so a request reads it once, on a pooled reader.
+//!
 //! A statement carrying [`crate::KEYED_EXCEPTION`] in its SQL is the one sanctioned
 //! read: a primary-key lookup of an admission or continuation that the memory
 //! state does not hold because it is closed. Those are recorded separately.
@@ -23,6 +27,8 @@ use striatum_core::route_state_store::RouteStateResult;
 use crate::{err, SqliteRouteStateStore, KEYED_EXCEPTION};
 
 const GROUP_TABLES: [&str; 3] = ["account_admission", "account_affinity", "account_continue"];
+
+const DECISION_TABLES: [&str; 2] = ["routing_v1_decision", "model_route_decisions"];
 
 /// Whether `sql` reads one of the admission group's tables.
 pub fn reads_admission_group(sql: &str) -> bool {
@@ -82,9 +88,20 @@ unsafe fn trigger_event(statement: *mut c_void, text: &str) -> bool {
 pub struct GroupReads {
     reads: Mutex<Vec<String>>,
     keyed: Mutex<Vec<String>>,
+    reader_decisions: Mutex<Vec<String>>,
+    writer_decisions: Mutex<Vec<String>>,
 }
 
 impl GroupReads {
+    /// Reads of a decision's tables: (on pooled readers, on the writer),
+    /// clearing both.
+    pub fn take_decision_reads(&self) -> (Vec<String>, Vec<String>) {
+        (
+            std::mem::take(&mut self.reader_decisions.lock().unwrap()),
+            std::mem::take(&mut self.writer_decisions.lock().unwrap()),
+        )
+    }
+
     /// (ordinary reads, keyed-exception reads), clearing both.
     pub fn take(&self) -> (Vec<String>, Vec<String>) {
         (
@@ -93,7 +110,15 @@ impl GroupReads {
         )
     }
 
-    fn record(&self, sql: &str) {
+    fn record(&self, sql: &str, on_writer: bool) {
+        if reads_tables(sql, &DECISION_TABLES) {
+            let list = if on_writer {
+                &self.writer_decisions
+            } else {
+                &self.reader_decisions
+            };
+            list.lock().unwrap().push(sql.to_owned());
+        }
         if !reads_admission_group(sql) {
             return;
         }
@@ -106,6 +131,11 @@ impl GroupReads {
     }
 }
 
+struct GroupTap {
+    reads: &'static GroupReads,
+    on_writer: bool,
+}
+
 unsafe extern "C" fn on_statement(
     _mask: c_uint,
     context: *mut c_void,
@@ -116,26 +146,27 @@ unsafe extern "C" fn on_statement(
         return 0;
     }
     // SAFETY: for SQLITE_TRACE_STMT, SQLite passes the statement's
-    // NUL-terminated SQL text; `context` is the leaked `GroupReads` below,
+    // NUL-terminated SQL text; `context` is the leaked `GroupTap` below,
     // which lives for the rest of the process.
     let text = unsafe { CStr::from_ptr(sql as *const std::ffi::c_char) }.to_string_lossy();
     // Statements a trigger runs arrive as "-- <trigger>"; their own reads are
     // part of the write that fired them.
     if !unsafe { trigger_event(statement, &text) } {
-        unsafe { &*(context as *const GroupReads) }.record(&text);
+        let tap = unsafe { &*(context as *const GroupTap) };
+        tap.reads.record(&text, tap.on_writer);
     }
     0
 }
 
-fn attach(conn: &Connection, reads: &'static GroupReads) {
+fn attach(conn: &Connection, tap: &'static GroupTap) {
     // SAFETY: the handle belongs to a live connection we hold; the callback
-    // only reads the statement text and touches `reads`, which is 'static.
+    // only reads the statement text and touches `tap`, which is 'static.
     unsafe {
         ffi::sqlite3_trace_v2(
             conn.handle(),
             ffi::SQLITE_TRACE_STMT as c_uint,
             Some(on_statement),
-            reads as *const GroupReads as *mut c_void,
+            tap as *const GroupTap as *mut c_void,
         );
     }
 }
@@ -145,24 +176,32 @@ impl SqliteRouteStateStore {
     /// Each reader is checked out at once, so none can escape the trace.
     pub fn trace_admission_group_reads_for_test(&self) -> RouteStateResult<&'static GroupReads> {
         let reads: &'static GroupReads = Box::leak(Box::default());
+        let writer: &'static GroupTap = Box::leak(Box::new(GroupTap {
+            reads,
+            on_writer: true,
+        }));
+        let reader: &'static GroupTap = Box::leak(Box::new(GroupTap {
+            reads,
+            on_writer: false,
+        }));
         self.store
             .with_conn(|conn| {
-                attach(conn, reads);
+                attach(conn, writer);
                 Ok(())
             })
             .map_err(err)?;
         fn each_reader(
             store: &SqliteRouteStateStore,
             remaining: usize,
-            reads: &'static GroupReads,
+            tap: &'static GroupTap,
         ) -> Result<(), cortexkit_store::StoreError> {
             if remaining == 0 {
                 return Ok(());
             }
             let mut nested = Ok(());
             store.store.with_read(|conn| {
-                attach(conn, reads);
-                nested = each_reader(store, remaining - 1, reads);
+                attach(conn, tap);
+                nested = each_reader(store, remaining - 1, tap);
                 Ok(())
             })?;
             nested
@@ -170,7 +209,7 @@ impl SqliteRouteStateStore {
         each_reader(
             self,
             cortexkit_store::SqliteOpenOptions::default().read_pool_size,
-            reads,
+            reader,
         )
         .map_err(err)?;
         Ok(reads)

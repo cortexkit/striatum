@@ -180,16 +180,14 @@ pub(super) fn prepare_service_tier(
 ) -> Result<Option<cortexkit_role_routing::service_tier::ServiceTier>, OpReply> {
     use cortexkit_role_routing::service_tier::{fallback, ServiceTier};
     let bound = parsed
-        .model_decision_id
-        .as_deref()
-        .map(|id| ctx.store.decision_service_tier(id))
-        .transpose()
+        .decision
+        .get()
         .map_err(store_error)?
-        .flatten();
+        .and_then(|decision| decision.facts().service_tier.as_ref());
     // prepare_roster already revalidated the decision's tier and allowed
     // credentials. Do not step down or re-rank that stored credential set.
-    if let Some((tier, _)) = bound {
-        let tier = ServiceTier::parse(&tier).ok_or_else(|| {
+    if let Some(bound) = bound {
+        let tier = ServiceTier::parse(&bound.tier).ok_or_else(|| {
             unservable_refusal(
                 cortexkit_role_routing::errors::AccountUnservableReason::StoredStateInvalid,
                 vec![],

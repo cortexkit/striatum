@@ -327,24 +327,8 @@ impl AccountTx<'_> {
             .map_err(err)
     }
 
-    /// The explanation stored with a selection.
-    pub fn selection_explanation(&self, decision: &str) -> RouteStateResult<Option<String>> {
-        #[cfg(any(test, feature = "test-support"))]
-        let _writer_entry = crate::writer_entry_trace::enter(
-            "account_tx::account_selection::continuation::selection_explanation",
-        );
-        self.conn
-            .query_row(
-                "SELECT explanation_json FROM model_route_decisions WHERE id=?1",
-                [decision],
-                |row| row.get(0),
-            )
-            .optional()
-            .map(Option::flatten)
-            .map_err(err)
-    }
-
-    /// Copy selection provenance and frozen pricing; only identity and lifecycle are new.
+    /// Copy a selection's binding with what later requests act on, and its
+    /// ledger row while there is one; only identity and lifecycle are new.
     pub fn link_continued_decision(
         &self,
         previous: &str,
@@ -382,14 +366,10 @@ impl AccountTx<'_> {
             .map(|column| format!("\"{column}\""))
             .collect::<Vec<_>>()
             .join(",");
-        let copied=self.conn.execute(&format!("INSERT INTO model_route_decisions ({names}) SELECT {} FROM model_route_decisions WHERE id=?1",values.join(",")),params![previous,decision,now]).map_err(err)?;
-        if copied != 1 {
-            return Err(striatum_core::RouteStateStoreError(
-                "previous selection is missing".into(),
-            ));
-        }
+        // The row is history. When it was pruned, the move goes on without one.
+        self.conn.execute(&format!("INSERT INTO model_route_decisions ({names}) SELECT {} FROM model_route_decisions WHERE id=?1",values.join(",")),params![previous,decision,now]).map_err(err)?;
         self.conn.execute(
-            "INSERT INTO routing_v1_decision (decision_id,principal,consumer,project_id,provider,model,variant,runner_module,affinity,created_at_ms,expires_at_ms,allowed_account_class) SELECT ?2,principal,consumer,project_id,provider,model,variant,runner_module,affinity,?3,?4,allowed_account_class FROM routing_v1_decision WHERE decision_id=?1",
+            "INSERT INTO routing_v1_decision (decision_id,principal,consumer,project_id,provider,model,variant,runner_module,affinity,created_at_ms,expires_at_ms,allowed_account_class,facts_json) SELECT ?2,principal,consumer,project_id,provider,model,variant,runner_module,affinity,?3,?4,allowed_account_class,facts_json FROM routing_v1_decision WHERE decision_id=?1",
             params![previous,decision,now,until],
         ).map(|_|()).map_err(err)
     }

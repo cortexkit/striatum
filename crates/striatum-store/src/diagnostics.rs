@@ -277,7 +277,7 @@ impl SqliteRouteStateStore {
                     "WITH windowed AS (
                          SELECT id, created_at, consumer, target_agent, selected_route_key,
                                 selected_provider_id, selected_model_id, requirements_json,
-                                score_json, explanation_json, rejected_json
+                                score_json, explanation_json, rejected_json, model_chosen_by
                          FROM model_route_decisions
                          WHERE created_at >= ?1 AND created_at <= ?2
                            AND decision_kind = 'single'
@@ -295,9 +295,11 @@ impl SqliteRouteStateStore {
                             -- A caller that names its model (a head's work pin,
                             -- or a seat or session admitting the exact model it
                             -- already chose) narrows the candidates on purpose.
-                            CASE WHEN selected_route_key IS NOT NULL
-                                  AND (explanation_json LIKE '%model pinned by head%'
-                                       OR explanation_json LIKE '%admission-only pin:%')
+                            -- Older rows say so only in their explanation.
+                            CASE WHEN selected_route_key IS NULL THEN 0
+                                 WHEN model_chosen_by IS NOT NULL THEN model_chosen_by <> 'routing'
+                                 WHEN explanation_json LIKE '%model pinned by head%'
+                                      OR explanation_json LIKE '%admission-only pin:%'
                                  THEN 1 ELSE 0 END,
                             CASE WHEN selected_route_key IS NULL THEN COALESCE(
                                 (SELECT json_extract(rejection.value, '$.reason') AS reason
@@ -610,6 +612,49 @@ mod tests {
         assert!(pinned(&admission));
         assert!(pinned(&head));
         assert!(!pinned(&chosen), "a scored choice is not a pin");
+    }
+
+    /// Where a row says who chose the model, its explanation doesn't count.
+    #[test]
+    fn the_mark_of_who_chose_the_model_decides_what_reads_as_pinned() {
+        use striatum_core::route_state_store::ChosenBy;
+        let store = store("chosen-by");
+        let named = "model pinned by head: openai/gpt-6-luna; hard admission only";
+        let served = |chosen_by: ChosenBy, explanation: serde_json::Value, at: i64| {
+            decision(
+                &store,
+                DecisionInput {
+                    target_agent: "athena".into(),
+                    requirements_json: json!({"iq": 0}).to_string(),
+                    selected_route_key: Some("openai/gpt-6-luna".into()),
+                    selected_provider_id: Some("openai".into()),
+                    selected_model_id: Some("gpt-6-luna".into()),
+                    score_json: "null".into(),
+                    rejected_json: "[]".into(),
+                    explanation_json: Some(explanation.to_string()),
+                    model_chosen_by: Some(chosen_by),
+                    ..Default::default()
+                },
+                at,
+            )
+        };
+        let expected = [
+            (
+                served(ChosenBy::Routing, json!(["a warning", named]), NOW - 400),
+                false,
+            ),
+            (
+                served(ChosenBy::Request, json!(["a warning"]), NOW - 300),
+                true,
+            ),
+            (served(ChosenBy::Settings, json!([]), NOW - 200), true),
+            (served(ChosenBy::Panel, json!([named]), NOW - 100), true),
+        ];
+        let rows = store.diagnostic_decisions(NOW - 60_000, NOW, 100).unwrap();
+        for (id, pinned) in expected {
+            let row = rows.iter().find(|row| row.id == id).unwrap();
+            assert_eq!(row.pinned, pinned, "{row:?}");
+        }
     }
 }
 

@@ -498,9 +498,10 @@ pub(crate) struct AccountForParams {
     /// this request found none.
     #[serde(skip)]
     pub(crate) opened: saved_reset::Opened,
-    /// A pin fixed the model of the decision that this request is bound to.
+    /// The decision named by `model_decision_id`, as it was read for the whole
+    /// request.
     #[serde(skip)]
-    pub(crate) model_pinned: bool,
+    pub(crate) decision: RequestDecision,
     #[serde(default)]
     pub(super) service_tier: Option<cortexkit_role_routing::service_tier::ServiceTier>,
     #[serde(skip)]
@@ -633,7 +634,7 @@ impl AccountForParams {
             call: None,
             budget: None,
             opened: Default::default(),
-            model_pinned: false,
+            decision: RequestDecision::default(),
             service_tier: request.service_tier,
             service_tier_chosen: None,
             bound_tier: None,
@@ -867,6 +868,7 @@ pub(super) fn account_for(
     call: Option<call_log::AccountCall>,
     budget: Option<crate::routing_v1::budget::Pass>,
     limits: Option<&crate::routing_v1::resolved_limits::CallerBearingLimits>,
+    decision: &RequestDecision,
 ) -> OpReply {
     checking("account_for_parse");
     let mut parsed = match parse_account_for(params) {
@@ -874,6 +876,7 @@ pub(super) fn account_for(
         Err(reply) => return reply,
     };
     parsed.call = call;
+    parsed.decision = decision.clone();
     if let Some(refusal) = budget
         .as_ref()
         .and_then(|pass| pass.admission_body(&fingerprint(&parsed)))
@@ -898,6 +901,7 @@ pub(super) fn account_for(
         let mut again = parse_account_for(params)?;
         again.call.clone_from(&parsed_call);
         again.budget.clone_from(&parsed_budget);
+        again.decision = decision.clone();
         again.opened = opened;
         Ok::<_, OpReply>(again)
     };
@@ -911,14 +915,7 @@ pub(super) fn account_for(
                 .is_some_and(|classes| classes.quota.saved_resets.can_help())
         },
         |opened| {
-            repeat(opened).map_or(saved_reset::Next::Refuse, |mut again| {
-                again.model_pinned = again
-                    .model_decision_id
-                    .as_deref()
-                    .and_then(|id| ctx.store.get_decision_by_id(id).ok().flatten())
-                    .is_some_and(|decision| {
-                        saved_reset::model_was_pinned(decision.explanation_json.as_deref())
-                    });
+            repeat(opened).map_or(saved_reset::Next::Refuse, |again| {
                 saved_reset::after_refusal(again, ctx)
             })
         },
@@ -1192,19 +1189,14 @@ pub(super) fn prepare_and_admit(
         );
     }
     checking("roster_prepare");
-    let bound_tier = match parsed.model_decision_id.as_deref() {
-        Some(id) => match ctx.store.decision_service_tier(id) {
-            Ok(tier) => tier.map(|(tier, _)| tier),
-            Err(error) => return Err(store_error(error)),
-        },
-        None => None,
-    };
-    let tier = bound_tier
-        .as_deref()
+    let decision = parsed.decision.get().map_err(store_error)?;
+    let tier = decision
+        .and_then(|decision| decision.facts().service_tier.as_ref())
+        .map(|bound| bound.tier.as_str())
         .or_else(|| parsed.service_tier.map(|tier| tier.as_str()));
     refuse_unread_tier_inputs(&parsed, ctx, tier)?;
     let keep_route_fenced = parsed.fork_of.is_none();
-    let (mut roster, mut route_fenced, class, selection, bound_tier) =
+    let (mut roster, mut route_fenced, class, bound_tier) =
         match prepare_roster(&parsed, ctx, keep_route_fenced) {
             Ok(prepared) => prepared,
             Err(reply) => return Err(reply),
@@ -1276,7 +1268,6 @@ pub(super) fn prepare_and_admit(
         principal,
         ctx.classes.as_ref(),
         class,
-        selection.as_ref(),
     ));
     if let Some(reply) = route_fence_refusal(
         &roster,
@@ -1384,7 +1375,7 @@ pub(super) fn prepare_and_admit(
     // while the selection transaction is open.
     let mut command_ctx = ctx.command_context();
     command_ctx.reply_limits =
-        limits.and_then(|limits| limits.bind(selection.as_ref(), &provider, &parsed.model));
+        limits.and_then(|limits| limits.bind(parsed.decision.binding(), &provider, &parsed.model));
     let principal = principal.to_owned();
     let finish = finish.take();
     let admission_id = parsed.admission_id.clone();
@@ -1488,6 +1479,10 @@ pub(super) fn budget_checked(
         result,
         fingerprint,
         params.model_decision_id.as_deref(),
+        params
+            .decision
+            .if_read()
+            .and_then(|decision| decision.facts().estimated_task_usd),
         |credential| {
             route.is_some_and(|(classes, fact)| {
                 // A plan pays for its key's usage, but not for bought credit.
@@ -1578,42 +1573,24 @@ pub(crate) fn run_after_roster_hook(admission_id: &str) {
     }
 }
 
-/// The account class the request's routing decision allows, and the decision
-/// itself when the v1 store holds it. A request without a decision may use any
-/// class but pay-per-token-only.
+/// The account class the request's routing decision allows. A request without
+/// a decision may use any class but pay-per-token-only.
 pub(super) fn decision_class(
     parsed: &AccountForParams,
-    ctx: &Ctx<'_>,
-) -> Result<
-    (
-        striatum_core::accounts::AllowedAccountClass,
-        Option<striatum_store::V1Decision>,
-    ),
-    OpReply,
-> {
-    let selection = parsed
-        .model_decision_id
-        .as_deref()
-        .map(|id| ctx.store.v1_decision(id))
-        .transpose()
-        .map_err(store_error)?
-        .flatten();
-    let class = match (parsed.model_decision_id.as_deref(), selection.as_ref()) {
-        (_, Some(decision)) => decision.allowed_account_class,
-        (None, None) => striatum_core::accounts::AllowedAccountClass::NotPayPerToken,
-        (Some(id), None) => match ctx.store.decision_account_class(id) {
-            Ok(Some(class)) => class,
-            Ok(None) => {
-                checking("unknown_decision");
-                return Err(OpReply::error(
-                    "unknown_decision",
-                    "selection decision does not exist",
-                ));
-            }
-            Err(error) => return Err(store_error(error)),
-        },
-    };
-    Ok((class, selection))
+) -> Result<striatum_core::accounts::AllowedAccountClass, OpReply> {
+    match parsed.decision.get().map_err(store_error)? {
+        Some(decision) => Ok(decision.allowed_account_class()),
+        None if parsed.model_decision_id.is_none() => {
+            Ok(striatum_core::accounts::AllowedAccountClass::NotPayPerToken)
+        }
+        None => {
+            checking("unknown_decision");
+            Err(OpReply::error(
+                "unknown_decision",
+                "selection decision does not exist",
+            ))
+        }
+    }
 }
 
 pub(super) fn prepare_roster(
@@ -1625,13 +1602,12 @@ pub(super) fn prepare_roster(
         RosterBuild,
         BTreeMap<String, i64>,
         striatum_core::accounts::AllowedAccountClass,
-        Option<striatum_store::V1Decision>,
         Option<BoundTier>,
     ),
     OpReply,
 > {
     let provider = normalize(&parsed.provider);
-    let (class, selection) = decision_class(parsed, ctx)?;
+    let class = decision_class(parsed)?;
     let mut route_fenced = BTreeMap::new();
     let mut roster = match ctx.classes.as_ref() {
         Some(classes) => {
@@ -1648,7 +1624,7 @@ pub(super) fn prepare_roster(
     if !keep_route_fenced {
         roster.skip_route_fenced(&route_fenced);
     }
-    let bound_tier = BoundTier::read(parsed, ctx, &provider, selection.as_ref())?;
+    let bound_tier = BoundTier::prepare(parsed, ctx, &provider)?;
     if let (Some(bound), Some(roster)) = (&bound_tier, &mut roster.roster) {
         for account in &mut roster.accounts {
             account
@@ -1683,7 +1659,7 @@ pub(super) fn prepare_roster(
             )));
         }
     }
-    Ok((roster, route_fenced, class, selection, bound_tier))
+    Ok((roster, route_fenced, class, bound_tier))
 }
 
 /// Check a cold worker launch without reserving an account or creating affinity.
