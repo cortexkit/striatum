@@ -155,3 +155,28 @@ fn windows_reopened(old: &Usage, new: &Usage, old_at: i64, now: i64) -> bool {
             && after.reading.used_percent < 100.0
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn supply_quota_reset_recognizes_periods_without_a_minute_count() {
+        let usage = |id: &str, kind: &str, used: u8, minutes: Option<i64>| -> Usage {
+            serde_json::from_value(json!({"extraRateWindows": [{
+                "id": id, "windowKind": kind,
+                "window": {"usedPercent": used, "windowMinutes": minutes}
+            }]}))
+            .unwrap()
+        };
+        let month = usage("kimi-monthly", "monthly", 100, None);
+        let next = usage("kimi-monthly", "monthly", 0, None);
+        assert!(windows_reopened(&month, &next, 1, 2));
+        let week = usage("gemini-weekly", "weekly", 100, None);
+        for minutes in [None, Some(10_080), Some(300)] {
+            let next = usage("gemini-weekly", "weekly", 0, minutes);
+            assert_eq!(windows_reopened(&week, &next, 1, 2), minutes != Some(300));
+        }
+    }
+}
