@@ -393,7 +393,9 @@ async fn admitted_on_a(runner: &Route, id: &str, model: &str) -> bool {
         assert_eq!(answer["result"]["account"]["account_id"], A);
         return true;
     }
-    assert_eq!(answer["code"], "account_pool_exhausted", "{id}: {answer}");
+    // `account_pool_reserve_limited` when only the reading keeps the model out.
+    let code = answer["code"].as_str().unwrap();
+    assert!(code.starts_with("account_pool_"), "{id}: {answer}");
     false
 }
 
