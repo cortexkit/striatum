@@ -281,7 +281,7 @@ impl RequestInputs {
         let sources = SelectionPolicySources {
             live_config: &self.live_config,
             operator_config: &self.operator_config,
-            operator_config_path: deps.operator_config_path,
+            operator_config_path: deps.settings.path(),
             catalog_targets: &self.catalog_targets,
         };
         let priced = crate::select::price_selection_inputs_for_sweep(

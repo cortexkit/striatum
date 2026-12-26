@@ -108,10 +108,6 @@ pub(super) fn usage(v: serde_json::Value) -> ProviderUsage {
     serde_json::from_value(v).expect("provider usage")
 }
 
-async fn run_route_wire_request(store: &SharedStore, request: serde_json::Value) -> Frame {
-    run_route_wire_request_with_operator_config(store, request, &test_operator_config()).await
-}
-
 fn empty_broca_credentials() -> SharedBrocaCredentials {
     // These wire fixtures represent a completed catalog load with no supplied
     // planes. Cold-start tests construct the uninitialized cache explicitly.
@@ -153,22 +149,6 @@ fn test_operator_config() -> PathBuf {
     .clone()
 }
 
-async fn run_route_wire_request_with_operator_config(
-    store: &SharedStore,
-    request: serde_json::Value,
-    operator_config_path: &Path,
-) -> Frame {
-    run_route_wire_request_with_paths(
-        store,
-        request,
-        operator_config_path,
-        &Arc::new(Mutex::new(BrocaCredentials::api_test_credentials(
-            &store.get_facts().unwrap(),
-        ))),
-    )
-    .await
-}
-
 fn opt_in_fixture_providers(path: &Path, facts: &[ModelFact]) {
     let document = std::fs::read_to_string(path).unwrap();
     let mut config: serde_json::Value = serde_json::from_str(&document).unwrap();
@@ -185,34 +165,13 @@ fn opt_in_fixture_providers(path: &Path, facts: &[ModelFact]) {
     }
 }
 
-pub(super) async fn run_route_wire_request_with_paths(
-    store: &SharedStore,
-    mut request: serde_json::Value,
-    operator_config_path: &Path,
-    broca_credentials: &SharedBrocaCredentials,
-) -> Frame {
-    let fixture_config = test_operator_config();
-    // Default-path legacy fixtures use an explicit test operator policy,
-    // not fresh-install defaults. Opt their catalog providers into spending
-    // so availability/fence tests remain independent of the billing default.
-    if !operator_config_path.exists() || operator_config_path == fixture_config {
-        opt_in_fixture_providers(&fixture_config, &store.get_facts().unwrap());
-    }
-    let operator_config_path = if operator_config_path.exists() {
-        operator_config_path
-    } else {
-        &fixture_config
-    };
-    // Legacy wire fixtures exercise executor availability from an explicit
-    // list or Broca substrate. Launch-mapping tests use their own fixture.
-    if request["method"] == ROUTE_SELECT_OP {
-        authorize_legacy_policy_fixture(&request["params"], operator_config_path);
-        request["params"]
-            .as_object_mut()
-            .unwrap()
-            .entry("executor")
-            .or_insert(json!("broca"));
-    }
+async fn run_route_wire_request(store: &SharedStore, request: serde_json::Value) -> Frame {
+    // Fresh-install defaults keep pay-per-use providers out of automatic
+    // choice. These tests are about other things, so they let every provider
+    // of their catalog in.
+    let facts = store.get_facts().unwrap();
+    let config_path = test_operator_config();
+    opt_in_fixture_providers(&config_path, &facts);
     let frame = Frame::build(
         FrameType::Request,
         Flags::new(false, Priority::Interactive, false),
@@ -222,43 +181,30 @@ pub(super) async fn run_route_wire_request_with_paths(
         serde_json::to_vec(&request).unwrap(),
     )
     .unwrap();
-    let quota_cache = Arc::new(Mutex::new(QuotaCache::default()));
+    let deps = routing_v1::Deps {
+        quota_cache: &Arc::new(Mutex::new(QuotaCache::default())),
+        store,
+        settings: request_settings::RequestSettings::read(&config_path),
+        broca_credentials: &Arc::new(Mutex::new(BrocaCredentials::api_test_credentials(&facts))),
+    };
+    let decision = account_selection::RequestDecision::of_request(
+        request["method"].as_str().unwrap_or_default(),
+        &request["params"],
+        store,
+    );
     let (tx, mut rx) = mpsc::channel(1);
-    handle_select_request(
+    handle_legacy_request(
         frame,
         1,
+        &request,
+        &routing_v1::Caller::unverified("unattested"),
         &tx,
-        &quota_cache,
-        store,
-        &Arc::new(Mutex::new(None)),
-        &test_operator_config(),
-        operator_config_path,
-        broca_credentials,
+        &deps,
+        &decision,
     )
     .await
     .unwrap();
     rx.recv().await.unwrap()
-}
-
-/// Policy fixtures own their legacy target labels. Admission itself is
-/// exercised by the route-bound routing/v1 harness, not these policy helpers.
-pub(super) fn authorize_legacy_policy_fixture(params: &serde_json::Value, config_path: &Path) {
-    if let Some(target) = params["targetAgent"].as_str() {
-        let operator = config_overrides::live_config(config_path);
-        let owner = operator
-            .consumer_owners()
-            .get(target)
-            .cloned()
-            .unwrap_or_else(|| "prefrontal".into());
-        routing_v1::consumers::replace_catalog(&json!([{
-            "module_id": owner, "nonce_verified": true,
-            "role_declarations": {"routing/v1": {"consumers": [{"name": target}]}}
-        }]));
-        route_principals().lock().unwrap().insert(
-            7,
-            crate::route_transport::test_principal(1, format!("reserved:{owner}")),
-        );
-    }
 }
 
 /// UTC RFC 3339 for a Unix-millisecond instant (civil-from-days), so quota
@@ -300,7 +246,7 @@ pub(super) async fn health_report_for_with_credentials(
     handle_control_request(
         frame,
         &writer,
-        &mut RouteEpochs::new(),
+        &BoundRoutes::default(),
         &Arc::new(Mutex::new(CatalogReachHealth::new(600_000))),
         broca_credentials,
         &Arc::new(Mutex::new(cache)),

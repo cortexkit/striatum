@@ -65,11 +65,8 @@ pub(super) async fn select_panel(
         // a live probe or recovery test.
         let accounts =
             crate::account_selection::Sweep::capture(deps.store).map_err(store_refusal)?;
-        let inputs = super::select::RequestInputs::read_with_config(
-            deps,
-            crate::config_overrides::live_config(deps.routing_config_path),
-            config.clone(),
-        )?;
+        let inputs =
+            super::select::RequestInputs::read_with_config(deps, config.clone(), config.clone())?;
         let dry = DryRun {
             live_config: inputs.live_config.clone(),
             operator_config: config,
@@ -707,7 +704,7 @@ async fn evaluate_seat(
     )
     .await;
     dry.accounts
-        .after_evaluation(deps.routing_config_path, true, slot as usize + 1);
+        .after_evaluation(deps.settings.path(), true, slot as usize + 1);
     let answer = match evaluated {
         Ok(answer) => answer,
         Err(refusal) => {
@@ -868,14 +865,7 @@ fn panel_inputs(
     if let Some(dry) = dry {
         return Ok(dry.inputs.clone());
     }
-    super::select::RequestInputs::read_with_config(
-        deps,
-        dry.map_or_else(
-            || crate::config_overrides::live_config(deps.routing_config_path),
-            |dry| dry.live_config.clone(),
-        ),
-        dry.map_or_else(|| operator_config(deps), |dry| dry.operator_config.clone()),
-    )
+    super::select::RequestInputs::read(deps, None)
 }
 
 #[derive(Default)]

@@ -164,10 +164,10 @@ async fn scoped_image_calls_attribute_account_decisions() {
             serde_json::to_vec(&bind).unwrap(),
         );
         let route = harness.bind_frame(bind, channel, epoch).await;
-        let caller = crate::routing_v1::Caller::for_route(channel, epoch);
+        let caller = route.caller_for_test();
         assert_eq!(caller.principal, "reserved:colliculus");
         assert_eq!(
-            caller.scope_authority.unwrap().run_id.as_deref(),
+            caller.scope_authority.as_ref().unwrap().run_id.as_deref(),
             (name == "worker").then_some(RUN)
         );
 
@@ -194,7 +194,7 @@ async fn scoped_image_calls_attribute_account_decisions() {
         )
         .unwrap();
         assert!(harness.dispatch(goodbye).await.recv().await.is_none());
-        assert!(crate::route_scope(channel, epoch).is_none());
+        assert!(!harness.routes().is_bound(channel, epoch));
         let stale = route.request_frame("route.select", &select_params());
         assert!(harness.dispatch(stale).await.recv().await.is_none());
 

@@ -160,7 +160,6 @@ pub(super) struct BackgroundState {
     pub(super) loops: BackgroundLoops,
     pub(super) broca_credentials: SharedBrocaCredentials,
     pub(super) override_path: PathBuf,
-    pub(super) operator_config_path: PathBuf,
 }
 
 /// What the loops start from: the quota identities, the full credential listing,
@@ -329,8 +328,6 @@ pub(super) async fn start(
     // replacements; model overrides remain request overlays so withdrawing one
     // exposes the stored fact without rewriting operator score placements.
     let override_path = config.config_path.clone();
-    // Selection policy and model-fact overrides share the routing-owned file.
-    let operator_config_path = override_path.clone();
     config_overrides::live_config(&override_path);
     loops.spawn(
         "config refresh",
@@ -363,7 +360,6 @@ pub(super) async fn start(
         loops,
         broca_credentials,
         override_path,
-        operator_config_path,
     })
 }
 

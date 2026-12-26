@@ -160,7 +160,7 @@ pub(crate) fn refusal(
         .unwrap_or(rule.callers);
     match callers {
         Callers::Anyone | Callers::Handler(_) => None,
-        Callers::Person => (!is_person(caller)).then(|| {
+        Callers::Person => (!caller.is_person()).then(|| {
             not_permitted(
                 operation,
                 "the person at this computer or on a paired device",
@@ -170,7 +170,7 @@ pub(crate) fn refusal(
         Callers::Module(module) => {
             (!is_module(caller, module)).then(|| not_permitted(operation, module, caller))
         }
-        Callers::ModuleOrPerson(module) => (!is_module(caller, module) && !is_person(caller))
+        Callers::ModuleOrPerson(module) => (!is_module(caller, module) && !caller.is_person())
             .then(|| not_permitted(operation, &format!("{module} and the person"), caller)),
         Callers::Runner => routing_v1::accounts::require_runner(caller, deps)
             .err()
@@ -178,17 +178,11 @@ pub(crate) fn refusal(
         Callers::SelectingModule(module) if !is_module(caller, module) => {
             Some(not_permitted(operation, module, caller))
         }
-        Callers::SelectorOrPerson if is_person(caller) => None,
+        Callers::SelectorOrPerson if caller.is_person() => None,
         Callers::SelectingModule(_) | Callers::SelectorOrPerson => {
             foreign_decision(operation, &request["params"], caller, deps)
         }
     }
-}
-
-fn is_person(caller: &Caller) -> bool {
-    caller
-        .binding
-        .is_some_and(|(channel, epoch)| crate::head_choices::operator_route(channel, epoch))
 }
 
 fn is_module(caller: &Caller, module: &str) -> bool {

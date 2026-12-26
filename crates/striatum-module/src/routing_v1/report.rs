@@ -774,8 +774,7 @@ mod tests {
             let deps = Deps {
                 quota_cache: &quota_cache,
                 store: &store,
-                routing_config_path: &config_path,
-                operator_config_path: &config_path,
+                settings: crate::request_settings::RequestSettings::read(&config_path),
                 broca_credentials: &credentials,
             };
             let decision = striatum_store::V1Decision {

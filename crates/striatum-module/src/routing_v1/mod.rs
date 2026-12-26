@@ -15,7 +15,6 @@
 //! shortening an existing block. An operator can clear it early with
 //! `route.clear_cooldown`.
 
-use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use cortexkit_role_routing::errors::{Refusal, RefusalCode};
@@ -25,6 +24,8 @@ use subc_protocol::{ErrorBody, Flags, Frame, FrameType, Priority};
 use tokio::sync::mpsc;
 
 use crate::account_selection::RequestDecision;
+use crate::request_settings::RequestSettings;
+use crate::route_binding::{AttributedAgent, BoundRoute, BoundRoutes};
 use crate::{
     account_selection, send, storage_answers, ModuleError, SharedBrocaCredentials,
     SharedQuotaCache, SharedStore,
@@ -250,9 +251,20 @@ pub(crate) fn claims_request(request: &Value) -> bool {
 pub(crate) struct Deps<'a> {
     pub quota_cache: &'a SharedQuotaCache,
     pub store: &'a SharedStore,
-    pub routing_config_path: &'a Path,
-    pub operator_config_path: &'a Path,
+    pub settings: RequestSettings,
     pub broca_credentials: &'a SharedBrocaCredentials,
+}
+
+impl<'a> Deps<'a> {
+    /// The same request started again under `settings`.
+    fn under(&self, settings: RequestSettings) -> Deps<'a> {
+        Deps {
+            quota_cache: self.quota_cache,
+            store: self.store,
+            settings,
+            broca_credentials: self.broca_credentials,
+        }
+    }
 }
 
 /// [`Deps`] for work that outlives the borrow, on a thread of its own.
@@ -260,8 +272,7 @@ pub(crate) struct Deps<'a> {
 pub(crate) struct OwnedDeps {
     quota_cache: SharedQuotaCache,
     store: SharedStore,
-    routing_config_path: PathBuf,
-    operator_config_path: PathBuf,
+    settings: RequestSettings,
     broca_credentials: SharedBrocaCredentials,
 }
 
@@ -270,8 +281,7 @@ impl From<&Deps<'_>> for OwnedDeps {
         Self {
             quota_cache: Arc::clone(deps.quota_cache),
             store: Arc::clone(deps.store),
-            routing_config_path: deps.routing_config_path.to_path_buf(),
-            operator_config_path: deps.operator_config_path.to_path_buf(),
+            settings: deps.settings.clone(),
             broca_credentials: Arc::clone(deps.broca_credentials),
         }
     }
@@ -282,54 +292,46 @@ impl OwnedDeps {
         Deps {
             quota_cache: &self.quota_cache,
             store: &self.store,
-            routing_config_path: &self.routing_config_path,
-            operator_config_path: &self.operator_config_path,
+            settings: self.settings.clone(),
             broca_credentials: &self.broca_credentials,
         }
     }
 }
 
-/// The caller of one request, read from its route.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// The caller of one request: the binding of its route, captured before the
+/// request waits for anything.
+#[derive(Debug, Clone)]
 pub(crate) struct Caller {
-    /// The route binding is rechecked at admission, after any queued work.
-    pub binding: Option<(u16, u32)>,
-    /// `reserved:<module>`, `direct`, `unverified` or `unattested`.
-    pub principal: String,
-    /// The app id the daemon stamped at bind, separate from the principal.
-    pub operator_app: Option<String>,
-    /// The scope the route is bound under; `None` for an unscoped route.
-    pub scope: Option<crate::DecisionScope>,
-    /// Authority from the daemon's scope stamp, independent of ledger metadata.
-    pub scope_authority: Option<ScopeAuthority>,
-    /// A module authenticated by the bus's publisher subject permissions.
-    event_module: Option<String>,
+    bound: Arc<BoundRoute>,
+    source: CallerSource,
 }
 
-/// Retain daemon-stamped authorization for consumer admission even when routing
-/// receives no project or workdir metadata.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct ScopeAuthority {
-    pub owner: String,
-    pub reference: String,
-    pub kind: subc_protocol::scope::ScopeKind,
-    pub scope_epoch: u64,
-    pub project_id: Option<String>,
-    pub owner_authorized: bool,
-    /// The flow the scope belongs to, when the daemon stamped one: the route
-    /// carries a flow step, never its owner agent.
-    pub flow_id: Option<String>,
-    /// The agent or worker run the scope belongs to, when the daemon stamped one.
-    pub run_id: Option<String>,
+#[derive(Debug, Clone)]
+enum CallerSource {
+    /// Whether the route is still bound the same way is checked again at
+    /// admission, after any queued work.
+    Route { channel: u16, routes: BoundRoutes },
+    /// A module authenticated by the bus's publisher subject permissions.
+    Event,
+    /// A principal that nothing vouches for.
+    #[cfg(test)]
+    Unverified,
+}
+
+impl std::ops::Deref for Caller {
+    type Target = BoundRoute;
+
+    fn deref(&self) -> &BoundRoute {
+        &self.bound
+    }
 }
 
 impl Caller {
-    pub(crate) fn attributed_agent(&self) -> Option<&crate::route_transport::AttributedAgent> {
+    pub(crate) fn attributed_agent(&self) -> Option<&AttributedAgent> {
         self.scope.as_ref()?.attributed_agent.as_ref()
     }
 
     fn attributed_alfonso(&self) -> Option<&str> {
-        use crate::route_transport::AttributedAgent;
         self.attributed_agent().map(|agent| match agent {
             AttributedAgent::AgentId(id) | AttributedAgent::OnBehalfOfAgent(id) => id.as_str(),
         })
@@ -346,64 +348,56 @@ impl Caller {
             })
     }
 
-    pub(crate) fn for_route(channel: u16, epoch: u32) -> Self {
+    /// `None` when `channel` isn't bound under `epoch`.
+    pub(crate) fn for_route(routes: &BoundRoutes, channel: u16, epoch: u32) -> Option<Self> {
         #[cfg(test)]
         crate::test_thread_state::lifecycle_probe(|probe| {
             probe
                 .callers
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         });
-        Self {
-            binding: Some((channel, epoch)),
-            principal: crate::route_principal(channel, epoch),
-            operator_app: crate::route_operator_app(channel, epoch),
-            scope: crate::route_scope(channel, epoch),
-            scope_authority: crate::route_scope_authority(channel, epoch),
-            event_module: None,
-        }
+        Some(Self {
+            bound: routes.get(channel, epoch)?,
+            source: CallerSource::Route {
+                channel,
+                routes: routes.clone(),
+            },
+        })
     }
 
     pub(crate) fn for_event(module: &str) -> Self {
         Self {
-            binding: None,
-            principal: format!("reserved:{module}"),
-            operator_app: None,
-            scope: None,
-            scope_authority: None,
-            event_module: Some(module.to_owned()),
+            bound: Arc::new(BoundRoute::without_route(format!("reserved:{module}"))),
+            source: CallerSource::Event,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn unverified(principal: &str) -> Self {
+        Self {
+            bound: Arc::new(BoundRoute::without_route(principal.into())),
+            source: CallerSource::Unverified,
         }
     }
 
     fn module_identity_is_current(&self) -> bool {
-        self.binding_is_current()
-            || self.event_module.as_ref().is_some_and(|module| {
-                self.principal.strip_prefix("reserved:") == Some(module.as_str())
-            })
+        matches!(self.source, CallerSource::Event) || self.binding_is_current()
     }
 
+    /// Whether the route is still bound the way it was when the request came.
     pub(crate) fn binding_is_current(&self) -> bool {
-        self.current_binding_matches(false)
+        match &self.source {
+            CallerSource::Route { channel, routes } => {
+                routes.get(*channel, self.bound.epoch).as_ref() == Some(&self.bound)
+            }
+            _ => false,
+        }
     }
 
-    fn current_binding_matches(&self, require_own: bool) -> bool {
-        self.binding.is_some_and(|(channel, epoch)| {
-            // A missing route and a real unattested caller share a principal
-            // label, so require a stored binding with the matching epoch.
-            crate::route_principals()
-                .lock()
-                .ok()
-                .is_some_and(|principals| {
-                    principals.get(&channel).is_some_and(|bound| {
-                        bound.epoch == epoch
-                            && bound.label == self.principal
-                            && (!require_own || bound.own)
-                    })
-                })
-                && crate::route_scope_authority(channel, epoch) == self.scope_authority
-                && self.operator_app.as_ref().is_none_or(|app| {
-                    crate::route_operator_app(channel, epoch).as_ref() == Some(app)
-                })
-        })
+    /// Whether the request comes from the person at this computer or on one of
+    /// their paired devices.
+    pub(crate) fn is_person(&self) -> bool {
+        self.is_person && self.binding_is_current()
     }
 
     /// The module the daemon verified this caller to be, if it did.
@@ -439,8 +433,8 @@ async fn scoped_settings(
         return Ok((crate::tier_settings::Layers::default(), None));
     };
     let view = match request_views {
-        Some(views) => views.get(deps.routing_config_path, project).await,
-        None => crate::managed_settings::project_view(deps.routing_config_path, project).await,
+        Some(views) => views.get(deps.settings.path(), project).await,
+        None => crate::managed_settings::project_view(deps.settings.path(), project).await,
     };
     let Some(view) = view else {
         return Ok((
@@ -477,10 +471,10 @@ async fn scoped_settings(
 pub(crate) async fn serve(
     frame: Frame,
     route_epoch: u32,
+    caller: Caller,
     writer: &mpsc::Sender<Frame>,
     deps: &Deps<'_>,
 ) -> Result<(), ModuleError> {
-    let caller = Caller::for_route(frame.header.channel, route_epoch);
     let request = parse_route_body(&frame.body);
     let parsed = request.as_ref().unwrap_or(&Value::Null);
     let decision = RequestDecision::of_request(
@@ -1010,9 +1004,9 @@ fn account_ctx<'a>(
     })
 }
 
-/// The routing configuration (`model_routing`) the v1 ops read.
-fn operator_config(deps: &Deps<'_>) -> std::sync::Arc<crate::config_overrides::LiveConfig> {
-    crate::config_overrides::live_config(deps.operator_config_path)
+/// The routing configuration this request runs under.
+fn operator_config(deps: &Deps<'_>) -> Arc<crate::config_overrides::LiveConfig> {
+    Arc::clone(deps.settings.config())
 }
 
 fn now_ms() -> u64 {

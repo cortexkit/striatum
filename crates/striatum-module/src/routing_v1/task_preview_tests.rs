@@ -62,7 +62,7 @@ pub(super) async fn assert_agrees(
 ) {
     if rows.is_empty()
         || PAUSED.load(Ordering::Relaxed)
-        || crate::account_selection::Sweep::hooked(deps.routing_config_path)
+        || crate::account_selection::Sweep::hooked(deps.settings.path())
     {
         return;
     }

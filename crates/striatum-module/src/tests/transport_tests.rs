@@ -37,7 +37,7 @@ async fn undecodable_control_request_is_refused_without_stopping_serving() {
         serde_json::to_vec(&unknown_scope_field).unwrap(),
     ] {
         let (writer, mut replies) = mpsc::channel(3);
-        let mut route_epochs = RouteEpochs::from([(317, 41)]);
+        let routes = BoundRoutes::for_test(317, 41, "unattested");
         // Exercise the same dispatch and continuation decision as the live
         // read loop: a refusal, a valid bind, then a health request.
         for (corr, body) in [
@@ -53,10 +53,9 @@ async fn undecodable_control_request_is_refused_without_stopping_serving() {
                 &writer,
                 &quota_cache,
                 &store,
-                &mut route_epochs,
+                &routes,
                 &min_band,
                 &rig.dir.join("routing.jsonc"),
-                &rig.dir.join("operator.jsonc"),
                 &broca_credentials,
                 &catalog_health,
             )
@@ -73,7 +72,7 @@ async fn undecodable_control_request_is_refused_without_stopping_serving() {
                     let error: ErrorBody = serde_json::from_slice(&reply.body).unwrap();
                     assert_eq!(error.code, "invalid_request");
                     assert!(error.message.starts_with("invalid control request: "));
-                    assert_eq!(route_epochs.get(&317), Some(&41));
+                    assert_eq!(routes.bound(), [(317, 41)]);
                 }
                 12 => {
                     assert_eq!(reply.header.ty, FrameType::Response);
@@ -81,7 +80,7 @@ async fn undecodable_control_request_is_refused_without_stopping_serving() {
                         serde_json::from_slice::<ModuleControlResponse>(&reply.body).unwrap(),
                         ModuleControlResponse::RouteBindAck {}
                     );
-                    assert_eq!(route_epochs.get(&317), Some(&42));
+                    assert_eq!(routes.bound(), [(317, 42)]);
                 }
                 13 => {
                     assert_eq!(reply.header.ty, FrameType::Response);
@@ -89,7 +88,7 @@ async fn undecodable_control_request_is_refused_without_stopping_serving() {
                         serde_json::from_slice::<ModuleControlResponse>(&reply.body).unwrap(),
                         ModuleControlResponse::HealthCheck { .. }
                     ));
-                    assert_eq!(route_epochs.get(&317), Some(&42));
+                    assert_eq!(routes.bound(), [(317, 42)]);
                 }
                 _ => unreachable!(),
             }
@@ -101,7 +100,7 @@ async fn undecodable_control_request_is_refused_without_stopping_serving() {
 #[tokio::test]
 async fn route_bind_replaces_the_epoch_for_a_reused_channel() {
     let (writer, mut replies) = mpsc::channel(2);
-    let mut route_epochs = RouteEpochs::new();
+    let routes = BoundRoutes::default();
     let catalog_health = Arc::new(Mutex::new(CatalogReachHealth::new(600_000)));
 
     for (corr, epoch) in [(1, 41), (2, 42)] {
@@ -122,7 +121,7 @@ async fn route_bind_replaces_the_epoch_for_a_reused_channel() {
         handle_control_request(
             frame,
             &writer,
-            &mut route_epochs,
+            &routes,
             &catalog_health,
             &empty_broca_credentials(),
             &Arc::new(Mutex::new(QuotaCache::default())),
@@ -133,13 +132,74 @@ async fn route_bind_replaces_the_epoch_for_a_reused_channel() {
         let ack = replies.recv().await.unwrap();
         assert_eq!(ack.header.channel, 0);
         assert_eq!(ack.header.epoch, 0);
-        assert_eq!(route_epochs.get(&7), Some(&epoch));
+        assert_eq!(routes.bound(), [(7, epoch)]);
     }
 
-    clear_route_epoch(&mut route_epochs, 7, 41);
-    assert_eq!(route_epochs.get(&7), Some(&42));
-    clear_route_epoch(&mut route_epochs, 7, 42);
-    assert!(!route_epochs.contains_key(&7));
+    routes.release(7, 41);
+    assert_eq!(routes.bound(), [(7, 42)]);
+    routes.release(7, 42);
+    assert!(routes.is_empty());
+}
+
+/// Channel numbers are counted per connection, so two connections to the daemon
+/// can use the same one for different callers.
+#[tokio::test]
+async fn sessions_with_the_same_channel_number_do_not_share_a_binding() {
+    let rig = Rig::new("two-sessions");
+    let store = Arc::new(rig.open_store());
+    let quota = Arc::new(Mutex::new(QuotaCache::default()));
+    let health = Arc::new(Mutex::new(CatalogReachHealth::new(600_000)));
+    let credentials = empty_broca_credentials();
+    let min_band = Arc::new(Mutex::new(None));
+    let (writer, mut replies) = mpsc::channel(4);
+    let sessions = [BoundRoutes::default(), BoundRoutes::default()];
+    let principals = [
+        json!({"kind":"direct"}),
+        json!({"kind":"reserved", "module_id":"broca"}),
+    ];
+    let mut frames = Vec::new();
+    for (session, principal) in sessions.iter().zip(principals) {
+        let bind = json!({
+            "op":"route.bind", "route_channel":7, "epoch":1,
+            "target":{"kind":"management_surface", "module_id":DEFAULT_MODULE_ID},
+            "identity":{"project_root":rig.dir, "harness":"test", "session":"1"},
+            "principal":principal,
+        });
+        let body = serde_json::to_vec(&bind).unwrap();
+        frames.push((
+            session,
+            Frame::build(FrameType::Request, control_flags(), 0, 0, 1, body).unwrap(),
+        ));
+    }
+    let goodbye = Frame::build(FrameType::Goodbye, control_flags(), 7, 1, 0, Vec::new()).unwrap();
+    let caller = |session| routing_v1::Caller::for_route(session, 7, 1).unwrap();
+    let handle = |session, frame| {
+        handle_frame(
+            frame,
+            &writer,
+            &quota,
+            &store,
+            session,
+            &min_band,
+            &rig.dir,
+            &credentials,
+            &health,
+        )
+    };
+    for (session, frame) in frames {
+        assert!(handle(session, frame).await.unwrap());
+        assert_eq!(replies.recv().await.unwrap().header.ty, FrameType::Response);
+    }
+    let [person, module] = [caller(&sessions[0]), caller(&sessions[1])];
+    assert!(person.is_person() && person.principal == "direct");
+    assert!(!module.is_person() && module.principal == "reserved:broca");
+
+    assert!(handle(&sessions[1], goodbye).await.unwrap());
+    assert!(!module.binding_is_current());
+    assert!(
+        person.is_person(),
+        "the other session's route is still bound"
+    );
 }
 
 #[tokio::test]
@@ -153,7 +213,7 @@ async fn a_queued_frame_keeps_its_attested_flow_after_goodbye() {
     let (writer, mut replies) = mpsc::channel(4);
     let channel = 338;
     let epoch = 1;
-    let mut epochs = RouteEpochs::new();
+    let routes = BoundRoutes::default();
     let flags = Flags::new(false, Priority::Interactive, false);
     let bind = json!({
         "op":"route.bind", "route_channel":channel, "epoch":epoch,
@@ -192,17 +252,16 @@ async fn a_queued_frame_keeps_its_attested_flow_after_goodbye() {
             &writer,
             &quota,
             &store,
-            &mut epochs,
+            &routes,
             &min_band,
             &rig.dir.join("routing.jsonc"),
-            &rig.dir.join("operator.jsonc"),
             &credentials,
             &health,
         )
         .await
         .unwrap());
     }
-    assert!(!epochs.contains_key(&channel));
+    assert!(routes.is_empty());
     assert_eq!(replies.try_recv().unwrap().header.corr, 1);
     let reply = tokio::time::timeout(Duration::from_secs(5), replies.recv())
         .await
@@ -263,7 +322,6 @@ mod select_wire_error_reporting {
     async fn a_route_handler_failing_before_its_reply_answers_internal_error() {
         let rig = Rig::new("route-handler-error-reply");
         let store = Arc::new(rig.open_store());
-        coordination_route();
         let decision_id = "unreadable-identity";
         store
             .seed_preupgrade_decision_for_test(
@@ -291,7 +349,7 @@ mod select_wire_error_reporting {
                 ),
             );
         let (writer, mut replies) = mpsc::channel(4);
-        let mut route_epochs = RouteEpochs::from([(7, 1)]);
+        let routes = coordination_route();
         take_operator_warnings();
         assert!(handle_frame(
             route_frame(
@@ -304,10 +362,9 @@ mod select_wire_error_reporting {
             &writer,
             &Arc::new(Mutex::new(QuotaCache::default())),
             &store,
-            &mut route_epochs,
+            &routes,
             &Arc::new(Mutex::new(None)),
             &rig.dir.join("routing.jsonc"),
-            &rig.dir.join("operator.jsonc"),
             &empty_broca_credentials(),
             &Arc::new(Mutex::new(CatalogReachHealth::new(600_000))),
         )
@@ -517,11 +574,8 @@ mod select_wire_error_reporting {
 
 /// Bind channel 7 to Agent Coordination, the only module that may still report
 /// through the older operations.
-fn coordination_route() {
-    route_principals().lock().unwrap().insert(
-        7,
-        crate::route_transport::test_principal(1, "reserved:prefrontal".into()),
-    );
+fn coordination_route() -> BoundRoutes {
+    BoundRoutes::for_test(7, 1, "reserved:prefrontal")
 }
 
 /// Route handlers call the SQLite store synchronously. While one handler's
@@ -567,10 +621,9 @@ mod route_handler_isolation {
         // handler's cooldown write waits inside the store call.
         let lock_holder = rusqlite::Connection::open(&db).unwrap();
         lock_holder.execute_batch("BEGIN EXCLUSIVE").unwrap();
-        coordination_route();
 
         let (writer, mut replies) = mpsc::channel(4);
-        let mut route_epochs = RouteEpochs::from([(7, 1)]);
+        let routes = coordination_route();
         let request = Frame::build(
             FrameType::Request,
             Flags::new(false, Priority::Interactive, false),
@@ -594,10 +647,9 @@ mod route_handler_isolation {
             &writer,
             &Arc::new(Mutex::new(QuotaCache::default())),
             &store,
-            &mut route_epochs,
+            &routes,
             &Arc::new(Mutex::new(None)),
             &rig.dir.join("routing.jsonc"),
-            &rig.dir.join("operator.jsonc"),
             &empty_broca_credentials(),
             &Arc::new(Mutex::new(CatalogReachHealth::new(600_000))),
         )

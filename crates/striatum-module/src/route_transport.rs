@@ -1,193 +1,7 @@
-//! Frame dispatch, daemon-attested route bindings, and response framing.
+//! Frame dispatch and response framing.
 //! Keep the wire and runtime handoff separate from the operations it dispatches.
 
 use super::*;
-
-pub(super) type RouteEpochs = HashMap<u16, u32>;
-
-/// The caller identity the daemon attested when it bound each route (for
-/// example `reserved:broca` for the supervised Broca module), by channel, with
-/// the epoch it was bound under. The account-selection operations namespace
-/// admissions and affinity by it and accept a report only for an admission
-/// they issued to the same identity; consumer admission also reads it. It is a
-/// process global so the shared request handler keeps its signature.
-static ROUTE_PRINCIPALS: OnceLock<Mutex<HashMap<u16, BoundPrincipal>>> = OnceLock::new();
-
-pub(crate) struct BoundPrincipal {
-    pub(crate) epoch: u32,
-    pub(crate) label: String,
-    // Helpers and relays can have the same reserved principal as their owner.
-    pub(crate) own: bool,
-}
-
-#[cfg(test)]
-pub(crate) fn test_principal(epoch: u32, label: String) -> BoundPrincipal {
-    BoundPrincipal {
-        epoch,
-        label,
-        own: false,
-    }
-}
-
-pub(super) fn route_principals() -> &'static Mutex<HashMap<u16, BoundPrincipal>> {
-    ROUTE_PRINCIPALS.get_or_init(|| Mutex::new(HashMap::new()))
-}
-
-/// The principal label for a request on `channel` under `epoch`; a route whose
-/// bind carried no attestation is `unattested`.
-pub(super) fn route_principal(channel: u16, epoch: u32) -> String {
-    route_principals()
-        .lock()
-        .ok()
-        .and_then(|map| {
-            map.get(&channel)
-                .filter(|bound| bound.epoch == epoch)
-                .map(|bound| bound.label.clone())
-        })
-        .unwrap_or_else(|| account_selection::principal_label(None))
-}
-
-/// App ids are bound to a route epoch and do not replace the attested principal.
-static ROUTE_OPERATOR_APPS: OnceLock<Mutex<HashMap<u16, (u32, String)>>> = OnceLock::new();
-
-fn route_operator_apps() -> &'static Mutex<HashMap<u16, (u32, String)>> {
-    ROUTE_OPERATOR_APPS.get_or_init(|| Mutex::new(HashMap::new()))
-}
-
-pub(super) fn route_operator_app(channel: u16, epoch: u32) -> Option<String> {
-    route_operator_apps().lock().ok().and_then(|map| {
-        map.get(&channel)
-            .filter(|(bound, _)| *bound == epoch)
-            .map(|(_, app)| app.clone())
-    })
-}
-
-/// The scope stamp of each bind whose route this module records decisions for,
-/// by channel, reduced to what the decision ledger keeps: the Entorhinal
-/// project id, the session folder and the agent the work is attributed to.
-/// `None` for a route opened without a scope. The daemon sends the project id
-/// and folder only to a target that provides `scope-workdir/v1`, and a worker's
-/// `on_behalf_of_agent` only to one that provides `scope-on-behalf-of/v1` or
-/// `worker-runs/v1`; a field the daemon didn't send records nothing.
-static ROUTE_SCOPES: OnceLock<Mutex<HashMap<u16, (u32, Option<DecisionScope>)>>> = OnceLock::new();
-
-/// Authorization is kept separately from decision-ledger metadata so a scope
-/// without a project id still carries its daemon-attested owner and permission.
-static ROUTE_SCOPE_AUTHORITY: OnceLock<
-    Mutex<HashMap<u16, (u32, Option<routing_v1::ScopeAuthority>)>>,
-> = OnceLock::new();
-
-pub(super) fn route_scope_authority(
-    channel: u16,
-    epoch: u32,
-) -> Option<routing_v1::ScopeAuthority> {
-    ROUTE_SCOPE_AUTHORITY
-        .get_or_init(|| Mutex::new(HashMap::new()))
-        .lock()
-        .ok()
-        .and_then(|map| {
-            map.get(&channel)
-                .filter(|(bound, _)| *bound == epoch)
-                .and_then(|(_, scope)| scope.clone())
-        })
-}
-
-fn route_scopes() -> &'static Mutex<HashMap<u16, (u32, Option<DecisionScope>)>> {
-    ROUTE_SCOPES.get_or_init(|| Mutex::new(HashMap::new()))
-}
-
-/// The ledger metadata a route's scope was bound to, not caller authority.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub(super) struct DecisionScope {
-    pub(super) project_id: Option<String>,
-    pub(super) workdir: Option<String>,
-    pub(super) attributed_agent: Option<AttributedAgent>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
-#[serde(rename_all = "snake_case")]
-pub(super) enum AttributedAgent {
-    AgentId(String),
-    OnBehalfOfAgent(String),
-}
-
-impl DecisionScope {
-    /// The fields of a bind's scope stamp; `None` when the bind carried no
-    /// scope at all. The stamp is the daemon's, read from the control frame,
-    /// never from a request.
-    fn from_stamp(scope: Option<&subc_protocol::scope::ScopeStamp>) -> Option<Self> {
-        scope.map(|stamp| Self {
-            project_id: stamp.project_id.clone(),
-            workdir: stamp.workdir.clone(),
-            attributed_agent: stamp
-                .attributes
-                .agent_id
-                .clone()
-                .map(AttributedAgent::AgentId)
-                .or_else(|| {
-                    stamp
-                        .attributes
-                        .on_behalf_of_agent
-                        .clone()
-                        .map(AttributedAgent::OnBehalfOfAgent)
-                }),
-        })
-    }
-}
-
-/// Record the scope of the route bound on `channel` under `epoch`.
-fn remember_route_scope(channel: u16, epoch: u32, scope: Option<DecisionScope>) {
-    if let Ok(mut map) = route_scopes().lock() {
-        map.insert(channel, (epoch, scope));
-    }
-}
-
-pub(super) fn clear_route_scope(channel: u16, epoch: u32) {
-    head_choices::forget_bind(channel, epoch);
-    if let Ok(mut map) = route_scopes().lock() {
-        if map.get(&channel).is_some_and(|(bound, _)| *bound == epoch) {
-            map.remove(&channel);
-        }
-    }
-    if let Ok(mut map) = ROUTE_SCOPE_AUTHORITY
-        .get_or_init(|| Mutex::new(HashMap::new()))
-        .lock()
-    {
-        if map.get(&channel).is_some_and(|(bound, _)| *bound == epoch) {
-            map.remove(&channel);
-        }
-    }
-}
-
-/// The scope the request on `channel` was bound under, when it still holds
-/// for `epoch`.
-pub(super) fn route_scope(channel: u16, epoch: u32) -> Option<DecisionScope> {
-    route_scopes().lock().ok().and_then(|map| {
-        map.get(&channel)
-            .filter(|(bound, _)| *bound == epoch)
-            .and_then(|(_, scope)| scope.clone())
-    })
-}
-
-pub(super) fn clear_route_epoch(route_epochs: &mut RouteEpochs, channel: u16, epoch: u32) {
-    if route_epochs.get(&channel) == Some(&epoch) {
-        route_epochs.remove(&channel);
-        clear_route_scope(channel, epoch);
-        if let Ok(mut apps) = route_operator_apps().lock() {
-            if apps.get(&channel).is_some_and(|(bound, _)| *bound == epoch) {
-                apps.remove(&channel);
-            }
-        }
-        if let Ok(mut principals) = route_principals().lock() {
-            if principals
-                .get(&channel)
-                .is_some_and(|bound| bound.epoch == epoch)
-            {
-                principals.remove(&channel);
-            }
-        }
-    }
-}
 
 /// Returns `Ok(false)` to stop the loop (graceful goodbye / EOF).
 pub(super) async fn handle_frame(
@@ -195,10 +9,9 @@ pub(super) async fn handle_frame(
     writer: &mpsc::Sender<Frame>,
     quota_cache: &SharedQuotaCache,
     store: &SharedStore,
-    route_epochs: &mut RouteEpochs,
+    routes: &BoundRoutes,
     _min_band: &SharedMinBand,
-    routing_config_path: &Path,
-    operator_config_path: &Path,
+    config_path: &Path,
     broca_credentials: &SharedBrocaCredentials,
     catalog_health: &SharedCatalogHealth,
 ) -> Result<bool, ModuleError> {
@@ -209,18 +22,18 @@ pub(super) async fn handle_frame(
         }
         FrameType::Goodbye if frame.header.channel == 0 => Ok(false),
         FrameType::Goodbye => {
-            clear_route_epoch(route_epochs, frame.header.channel, frame.header.epoch);
+            routes.release(frame.header.channel, frame.header.epoch);
             Ok(true)
         }
         FrameType::Request if frame.header.channel == 0 => {
             handle_control_request(
                 frame,
                 writer,
-                route_epochs,
+                routes,
                 catalog_health,
                 broca_credentials,
                 quota_cache,
-                managed_settings::problem(routing_config_path)
+                managed_settings::problem(config_path)
                     .map(|problem| problem.while_serving())
                     .into_iter()
                     .chain(store.failed_write().map(storage_answers::while_serving))
@@ -230,12 +43,14 @@ pub(super) async fn handle_frame(
             Ok(true)
         }
         FrameType::Request => {
-            let Some(&route_epoch) = route_epochs.get(&frame.header.channel) else {
+            // Bind and Goodbye are dispatched on this loop. Capture who asks
+            // before either can change the channel while the request is queued.
+            let route_epoch = frame.header.epoch;
+            let Some(caller) =
+                routing_v1::Caller::for_route(routes, frame.header.channel, route_epoch)
+            else {
                 return Ok(true);
             };
-            if frame.header.epoch != route_epoch {
-                return Ok(true);
-            }
             // Data-plane request on a route channel. Spawn so a slow selection
             // never head-of-line-blocks another route, and run the handler on
             // the blocking pool because it calls the SQLite store synchronously
@@ -245,13 +60,9 @@ pub(super) async fn handle_frame(
             let writer = writer.clone();
             let quota_cache = Arc::clone(quota_cache);
             let store = Arc::clone(store);
-            let routing_config_path = routing_config_path.to_path_buf();
-            let operator_config_path = operator_config_path.to_path_buf();
+            let config_path = config_path.to_path_buf();
             let broca_credentials = Arc::clone(broca_credentials);
             let (ver, channel, corr) = (frame.header.ver, frame.header.channel, frame.header.corr);
-            // Bind and Goodbye are dispatched on this loop. Capture authority
-            // before either can change the channel while the request is queued.
-            let caller = routing_v1::Caller::for_route(channel, route_epoch);
             let handler = async move {
                 answer_route_request(&writer, ver, channel, route_epoch, corr, |reply| {
                     // A settings request comes back from the checks it shares
@@ -291,8 +102,7 @@ pub(super) async fn handle_frame(
                         let deps = routing_v1::Deps {
                             quota_cache: &quota_cache,
                             store: &store,
-                            routing_config_path: &routing_config_path,
-                            operator_config_path: &operator_config_path,
+                            settings: request_settings::RequestSettings::read(&config_path),
                             broca_credentials: &broca_credentials,
                         };
                         if let Some(refusal) = route_access::refusal(op, parsed, &caller, &deps) {
@@ -393,11 +203,7 @@ pub(super) async fn handle_frame(
                             parsed,
                             &caller,
                             &reply,
-                            &quota_cache,
-                            &store,
-                            &routing_config_path,
-                            &operator_config_path,
-                            &broca_credentials,
+                            &deps,
                             &decision,
                         )
                         .await
@@ -532,7 +338,7 @@ where
 pub(super) async fn handle_control_request(
     frame: Frame,
     writer: &mpsc::Sender<Frame>,
-    route_epochs: &mut RouteEpochs,
+    routes: &BoundRoutes,
     catalog_health: &SharedCatalogHealth,
     broca_credentials: &SharedBrocaCredentials,
     quota_cache: &SharedQuotaCache,
@@ -541,7 +347,7 @@ pub(super) async fn handle_control_request(
     handle_control_request_with_readiness(
         frame,
         writer,
-        route_epochs,
+        routes,
         catalog_health,
         broca_credentials,
         quota_cache,
@@ -554,7 +360,7 @@ pub(super) async fn handle_control_request(
 pub(super) async fn handle_control_request_with_readiness(
     frame: Frame,
     writer: &mpsc::Sender<Frame>,
-    route_epochs: &mut RouteEpochs,
+    routes: &BoundRoutes,
     catalog_health: &SharedCatalogHealth,
     broca_credentials: &SharedBrocaCredentials,
     quota_cache: &SharedQuotaCache,
@@ -605,57 +411,6 @@ pub(super) async fn handle_control_request_with_readiness(
                     (None, false)
                 }
             };
-            if let Ok(mut map) = route_operator_apps().lock() {
-                if let Some(app) = operator_app {
-                    map.insert(route_channel, (epoch, app));
-                } else {
-                    map.remove(&route_channel);
-                }
-            }
-            head_choices::remember_bind(
-                route_channel,
-                epoch,
-                principal.as_ref(),
-                scope.is_some(),
-                &identity.harness,
-                &identity.session,
-            );
-            if let Ok(mut map) = route_principals().lock() {
-                map.insert(
-                    route_channel,
-                    BoundPrincipal {
-                        epoch,
-                        label: account_selection::principal_label(principal.as_ref()),
-                        own,
-                    },
-                );
-            }
-            remember_route_scope(
-                route_channel,
-                epoch,
-                DecisionScope::from_stamp(scope.as_ref()),
-            );
-            if let Ok(mut map) = ROUTE_SCOPE_AUTHORITY
-                .get_or_init(|| Mutex::new(HashMap::new()))
-                .lock()
-            {
-                map.insert(
-                    route_channel,
-                    (
-                        epoch,
-                        scope.as_ref().map(|stamp| routing_v1::ScopeAuthority {
-                            owner: account_selection::principal_label(Some(&stamp.owner)),
-                            reference: stamp.scope_ref.clone(),
-                            kind: stamp.kind.clone(),
-                            scope_epoch: stamp.scope_epoch,
-                            project_id: stamp.project_id.clone(),
-                            owner_authorized: stamp.owner_authorized,
-                            flow_id: stamp.attributes.flow_id.clone(),
-                            run_id: stamp.attributes.run_id.clone(),
-                        }),
-                    ),
-                );
-            }
             // The catalog is machine-global, but the wire identity is binding-specific.
             // Install it only after the accepted bind ACK is queued.
             let body = serde_json::to_vec(&ModuleControlResponse::RouteBindAck {})
@@ -671,7 +426,17 @@ pub(super) async fn handle_control_request_with_readiness(
             )
             .map_err(|e| ModuleError::Message(e.to_string()))?;
             send(writer, response).await?;
-            route_epochs.insert(route_channel, epoch);
+            routes.bind(
+                route_channel,
+                BoundRoute::new(
+                    epoch,
+                    principal.as_ref(),
+                    own,
+                    operator_app,
+                    scope.as_ref(),
+                    &identity.harness,
+                ),
+            );
             Ok(())
         }
         ModuleControlRequest::HealthCheck {} => {

@@ -54,10 +54,7 @@ pub(super) fn list(params: &Value, caller: &Caller, deps: &Deps<'_>) -> Result<V
     // The reply names the person's logins, so only the person at this
     // computer, or a paired app through Connected Devices, may read it. An
     // agent's route is refused even when it is local.
-    if !caller
-        .binding
-        .is_some_and(|(channel, epoch)| crate::head_choices::operator_route(channel, epoch))
-    {
+    if !caller.is_person() {
         return Err(provider_refusal(
             "not_permitted",
             "route.account_choices is available only to a local direct route that is not an agent's, or to a paired app through Connected Devices",

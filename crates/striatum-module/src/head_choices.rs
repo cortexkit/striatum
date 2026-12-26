@@ -41,65 +41,6 @@ enum PickerMode {
     FindSettingsExclusion,
 }
 
-static OPERATOR_BINDS: OnceLock<Mutex<HashMap<u16, (u32, bool)>>> = OnceLock::new();
-
-fn operator_binds() -> &'static Mutex<HashMap<u16, (u32, bool)>> {
-    OPERATOR_BINDS.get_or_init(|| Mutex::new(HashMap::new()))
-}
-
-pub(super) fn remember_bind(
-    channel: u16,
-    epoch: u32,
-    principal: Option<&subc_protocol::Principal>,
-    scoped: bool,
-    harness: &str,
-    _session: &str,
-) {
-    // Mirror core's operator_route: Callosum attests federated operators;
-    // Local direct callers must not be scoped agents.
-    let operator = match principal {
-        Some(subc_protocol::Principal::Reserved { module_id }) => module_id == "callosum",
-        Some(subc_protocol::Principal::Direct) => !scoped && !harness.starts_with("fed-"),
-        _ => false,
-    };
-    if let Ok(mut binds) = operator_binds().lock() {
-        binds.insert(channel, (epoch, operator));
-    }
-}
-
-#[cfg(test)]
-pub(super) fn recorded_operator_for_test(channel: u16, epoch: u32) -> Option<bool> {
-    operator_binds()
-        .lock()
-        .unwrap()
-        .get(&channel)
-        .filter(|(bound, _)| *bound == epoch)
-        .map(|(_, operator)| *operator)
-}
-
-/// Whether the route was bound by the person at this computer or one of their
-/// paired devices, by the rule `remember_bind` recorded at bind time: a local
-/// direct route that is not an agent's, or Connected Devices' attested route.
-/// A rebind under a new epoch, or no recorded bind, is not an operator route.
-pub(crate) fn operator_route(channel: u16, epoch: u32) -> bool {
-    operator_binds()
-        .lock()
-        .ok()
-        .and_then(|binds| binds.get(&channel).copied())
-        .is_some_and(|(bound, operator)| bound == epoch && operator)
-}
-
-pub(super) fn forget_bind(channel: u16, epoch: u32) {
-    if let Ok(mut binds) = operator_binds().lock() {
-        if binds
-            .get(&channel)
-            .is_some_and(|(bound, _)| *bound == epoch)
-        {
-            binds.remove(&channel);
-        }
-    }
-}
-
 fn not_ready() -> ErrorBody {
     ErrorBody {
         code: "routing_not_ready".into(),
@@ -582,7 +523,7 @@ pub(super) async fn serve(
     frame: Frame,
     writer: &mpsc::Sender<Frame>,
     store: &SharedStore,
-    operator_config_path: &Path,
+    config: &config_overrides::LiveConfig,
     credentials: &SharedBrocaCredentials,
 ) -> Result<(), ModuleError> {
     let (ver, channel, epoch, corr) = (
@@ -609,7 +550,7 @@ pub(super) async fn serve(
         let guard = credentials.lock().map_err(|_| not_ready())?;
         choices_for_harness(
             store,
-            &config_overrides::live_config(operator_config_path),
+            config,
             &guard,
             &params.params.runner_module,
             params.params.harness.as_deref(),

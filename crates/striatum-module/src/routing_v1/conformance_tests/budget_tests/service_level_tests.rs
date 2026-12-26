@@ -1,7 +1,7 @@
 use super::time_window_tests::{schedules_reply, WEEKDAY_PEAK};
 use super::*;
 use crate::fusiform_catalog::PlaneCatalog;
-use crate::routing_v1::budget::{Budget, Surface};
+use crate::routing_v1::budget::{Attempt, Budget, Question, Surface};
 use cortexkit_role_routing::errors::{Refusal, RefusalCode};
 use cortexkit_role_routing::service_tier::ServiceTier;
 use serde_json::Map;
@@ -136,11 +136,15 @@ async fn synthetic_admit(
         credentials.billing_catalog.clone()
     };
     let caller = crate::routing_v1::Caller::for_event(fixture::RUNNER_ONE);
-    budget
+    let attempt = budget
         .admit(
-            Surface::RoutingV1,
-            (caller.principal.clone(), tier.to_owned()),
-            &caller,
+            Question {
+                surface: Surface::RoutingV1,
+                original: (caller.principal.clone(), tier.to_owned()),
+                caller: &caller,
+                card: None,
+                settings: &RequestSettings::read(&harness.config_path_for_test()),
+            },
             None,
             |pass| {
                 let result = json!({
@@ -155,7 +159,11 @@ async fn synthetic_admit(
                 Ok(json!({"budget_hold":pass.hold()}))
             },
         )
-        .await
+        .await;
+    match attempt {
+        Attempt::Answered(answer) => answer,
+        Attempt::SettingsChanged { .. } => panic!("nobody changed the settings"),
+    }
 }
 
 async fn assert_admitted_at(

@@ -136,8 +136,7 @@ impl Handler {
             let deps = routing_v1::Deps {
                 quota_cache: &handler.quota_cache,
                 store: &handler.store,
-                routing_config_path: &handler.config_path,
-                operator_config_path: &handler.config_path,
+                settings: crate::request_settings::RequestSettings::read(&handler.config_path),
                 broca_credentials: &handler.credentials,
             };
             let request = json!({"method":fact.op,"params":fact.params});
@@ -159,8 +158,7 @@ impl Handler {
                     &caller.principal,
                     &handler.store,
                     &handler.credentials,
-                    &handler.config_path,
-                    &crate::config_overrides::live_config(&handler.config_path),
+                    deps.settings.config(),
                     None,
                     None,
                     None,

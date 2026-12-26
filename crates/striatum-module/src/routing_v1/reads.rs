@@ -212,10 +212,7 @@ pub(super) fn explain(params: &Value, caller: &Caller, deps: &Deps<'_>) -> Resul
 /// Whether the caller is the person's settings screen on this computer: not a
 /// module, an agent or a paired device.
 pub(super) fn local_settings_client(caller: &Caller) -> bool {
-    caller.principal == "direct"
-        && caller
-            .binding
-            .is_some_and(|(channel, epoch)| crate::head_choices::operator_route(channel, epoch))
+    caller.principal == "direct" && caller.is_person()
 }
 
 /// A local settings edit names the task being configured, not the caller's own task.
@@ -301,7 +298,7 @@ pub(super) fn account_status(
 ) -> Result<Value, Refusal> {
     refuse_unknown_members(params, &["provider", "account_id"])?;
     let request = cortexkit_role_routing::account_status::parse_account_status_request(params)?;
-    let config = crate::config_overrides::live_config(deps.routing_config_path);
+    let config = super::operator_config(deps);
     let policy = config.allocator_policy(&request.provider);
     let ctx = crate::account_selection::Ctx {
         store: deps.store,

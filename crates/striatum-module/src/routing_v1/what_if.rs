@@ -228,23 +228,16 @@ pub(super) async fn what_if_with_profile_lookup(
             Ok((module, declaration))
         })
         .collect::<Result<BTreeMap<_, _>, Refusal>>()?;
-    let live = crate::config_overrides::live_config(deps.routing_config_path);
-    let operator = operator_config(deps);
     let patch = params.policy_patch.unwrap_or_default();
     let pricing = params.pricing_patch.unwrap_or_default();
-    let live = Arc::new(
-        live.with_model_policy_patch(&patch.models)
-            .map_err(|error| Refusal::invalid_request("policy_patch", error))?
-            .with_pricing_patch(&pricing)
-            .map_err(|error| Refusal::invalid_request("pricing_patch", error))?,
-    );
     let operator = Arc::new(
-        operator
+        operator_config(deps)
             .with_model_policy_patch(&patch.models)
             .map_err(|error| Refusal::invalid_request("policy_patch", error))?
             .with_pricing_patch(&pricing)
             .map_err(|error| Refusal::invalid_request("pricing_patch", error))?,
     );
+    let live = Arc::clone(&operator);
     let registry = super::consumers::effective(&operator);
     if !registry.knows(&params.consumer) {
         return Err(Refusal::invalid_request(
@@ -272,8 +265,7 @@ pub(super) async fn what_if_with_profile_lookup(
         broca_credentials: &credentials,
         quota_cache: deps.quota_cache,
         store: deps.store,
-        routing_config_path: deps.routing_config_path,
-        operator_config_path: deps.operator_config_path,
+        settings: deps.settings.clone(),
     };
     let head_choices = params
         .head_choices
@@ -389,7 +381,7 @@ pub(super) async fn what_if_with_profile_lookup(
             }
         }
         results.push(row);
-        accounts.after_evaluation(deps.routing_config_path, false, results.len());
+        accounts.after_evaluation(deps.settings.path(), false, results.len());
     }
     // The settings page promises these picks from the task preview, so every
     // sweep a test runs also checks that the two agree.

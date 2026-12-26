@@ -135,7 +135,7 @@ async fn provider_outcome_wire_records_terminal_outcomes_and_frozen_reset_fence(
             frame,
             &tx,
             &store,
-            Path::new("/nonexistent/provider-reset-wire.jsonc"),
+            &config_overrides::live_config(Path::new("/nonexistent/provider-reset-wire.jsonc")),
             &SharedBrocaCredentials::default(),
         )
         .await
@@ -303,7 +303,7 @@ async fn report_legacy_outcome_for_fence_test(store: &SharedStore, params: serde
         frame,
         &tx,
         store,
-        Path::new("/nonexistent/fence-outcome.jsonc"),
+        &config_overrides::live_config(Path::new("/nonexistent/fence-outcome.jsonc")),
         &SharedBrocaCredentials::default(),
     )
     .await
@@ -522,7 +522,7 @@ async fn legacy_credit_window_is_decoder_only_and_success_or_operator_clear_heal
             frame,
             &tx,
             store,
-            Path::new("/nonexistent/credit-outcome.jsonc"),
+            &config_overrides::live_config(Path::new("/nonexistent/credit-outcome.jsonc")),
             credentials,
         )
         .await
@@ -628,17 +628,6 @@ async fn clear_fences_as(
     principal: &str,
     credential: &str,
 ) -> Frame {
-    route_principals().lock().unwrap().insert(
-        channel,
-        crate::route_transport::test_principal(1, principal.to_string()),
-    );
-    let attested = match principal.strip_prefix("reserved:") {
-        Some(module) => Some(subc_protocol::Principal::Reserved {
-            module_id: module.into(),
-        }),
-        None => (principal == "direct").then_some(subc_protocol::Principal::Direct),
-    };
-    crate::head_choices::remember_bind(channel, 1, attested.as_ref(), false, "shell", "session");
     let frame = Frame::build(
         FrameType::Request,
         Flags::new(false, Priority::Interactive, false),
@@ -658,9 +647,8 @@ async fn clear_fences_as(
         &tx,
         &Arc::new(Mutex::new(QuotaCache::default())),
         store,
-        &mut RouteEpochs::from([(channel, 1)]),
+        &BoundRoutes::for_test(channel, 1, principal),
         &Arc::new(Mutex::new(None)),
-        &no_settings,
         &no_settings,
         &empty_broca_credentials(),
         &Arc::new(Mutex::new(CatalogReachHealth::new(600_000))),

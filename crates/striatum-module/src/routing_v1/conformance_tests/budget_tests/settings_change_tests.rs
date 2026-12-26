@@ -1,0 +1,158 @@
+//! New settings that are saved while an admission waits for its spending
+//! answer. The proposal it asked about came from the old ones.
+
+use super::*;
+
+const PROVIDER: &str = fixture::SUBSCRIPTION_PROVIDER;
+
+fn output_limit(config: &mut Value, tokens: u64) {
+    config["model_limits"][fixture::HOLD_FIRST] = json!({"output_tokens":tokens});
+}
+
+/// Ask for an admission and replace the settings before the Spending Tracker
+/// answers with `verdict`. Any later call gets one of `then`.
+async fn admit_across_a_change(
+    subject: &KitSubject,
+    runner: &Route,
+    params: &Value,
+    change: impl FnOnce(&mut Value),
+    verdict: Value,
+    then: Vec<Value>,
+) -> ((FrameType, Value), Vec<Value>) {
+    let harness = subject.harness();
+    let (answer, waiting) = tokio::sync::oneshot::channel();
+    let mut replies = vec![Reply::Wait(waiting)];
+    replies.extend(then.into_iter().map(Reply::Now));
+    let owner = Provider::script(&harness, running_owner(), replies).await;
+    let (reply, ()) = tokio::join!(runner.call("route.account_for", params), async {
+        owner.received.notified().await;
+        harness.replace_settings(change);
+        answer.send(verdict).unwrap();
+    });
+    let calls = owner.calls.lock().unwrap().clone();
+    (reply, calls)
+}
+
+#[tokio::test]
+async fn an_admission_starts_again_and_keeps_the_hold_of_an_unchanged_question() {
+    for legacy in [false, true] {
+        let (subject, runner) = setup(true, true).await;
+        subject
+            .harness()
+            .edit_config(|config| output_limit(config, 8_000));
+        let mut params = request("fixture-same-question");
+        if legacy {
+            params["caller"] = json!({"runner":fixture::RUNNER_ONE});
+        }
+        let ((ty, answer), calls) = admit_across_a_change(
+            &subject,
+            &runner,
+            &params,
+            |config| output_limit(config, 4_000),
+            allow(),
+            vec![],
+        )
+        .await;
+        assert_eq!(ty, FrameType::Response, "legacy={legacy}: {answer}");
+        let result = &answer["result"];
+        assert_eq!(result["limits"]["output_tokens"], 4_000, "{answer}");
+        assert_eq!(result["budget_hold"]["hold_id"], HOLD, "{answer}");
+        // The Spending Tracker answers a repeated request id with the same
+        // hold, so asking twice would add nothing.
+        assert_eq!(calls.len(), 1, "{calls:?}");
+        assert_eq!(
+            calls[0]["params"]["decision_id"], result["reason"]["decision_id"],
+            "the Spending Tracker was told the decision that was made"
+        );
+    }
+}
+
+#[tokio::test]
+async fn new_settings_that_cover_the_login_by_a_plan_give_the_hold_back() {
+    let (subject, runner) = setup(true, true).await;
+    let ((ty, answer), calls) = admit_across_a_change(
+        &subject,
+        &runner,
+        &request("fixture-now-covered"),
+        |config| config["providers"][PROVIDER]["subscription"] = json!(true),
+        allow(),
+        vec![json!({"released":true})],
+    )
+    .await;
+    assert_eq!(ty, FrameType::Response, "{answer}");
+    assert_eq!(answer["result"]["account"]["method"], "apikey");
+    assert!(answer["result"].get("budget_hold").is_none(), "{answer}");
+    assert_eq!(calls.len(), 2, "{calls:?}");
+    assert_eq!(
+        calls[1],
+        json!({"method":"budget.release","params":{"hold_id":HOLD}})
+    );
+}
+
+/// The Spending Tracker would answer a second question under the same request
+/// id with the first hold, without a look at the other login's limit.
+#[tokio::test]
+async fn new_settings_that_choose_another_login_end_the_admission() {
+    let (subject, runner) = setup(true, false).await;
+    let order = |config: &mut Value, accounts: [&str; 2]| {
+        config["providers"][PROVIDER]["accounts"] = json!({"strategy":"ordered", "order":accounts});
+    };
+    subject
+        .harness()
+        .edit_config(|config| order(config, ["account-1", "account-2"]));
+    let id = "fixture-other-login";
+    let ((ty, answer), calls) = admit_across_a_change(
+        &subject,
+        &runner,
+        &request(id),
+        |config| order(config, ["account-2", "account-1"]),
+        allow(),
+        vec![json!({"released":true})],
+    )
+    .await;
+    assert_eq!(ty, FrameType::Error, "{answer}");
+    assert_eq!(answer["code"], "account_selection_unavailable", "{answer}");
+    assert!(
+        answer["message"]
+            .as_str()
+            .unwrap()
+            .contains("login changed"),
+        "{answer}"
+    );
+    no_admission(&subject, id);
+    assert_eq!(calls.len(), 2, "{calls:?}");
+    assert_eq!(calls[0]["params"]["credential_id"], "credential-1");
+    assert_eq!(
+        calls[1],
+        json!({"method":"budget.release","params":{"hold_id":HOLD}})
+    );
+}
+
+#[tokio::test]
+async fn an_admission_without_a_hold_asks_again_under_the_new_settings() {
+    let (subject, runner) = setup(true, true).await;
+    subject
+        .harness()
+        .edit_config(|config| output_limit(config, 8_000));
+    let ((ty, answer), calls) = admit_across_a_change(
+        &subject,
+        &runner,
+        &request("fixture-asked-again"),
+        |config| output_limit(config, 4_000),
+        json!({"decision":"allow"}),
+        vec![allow()],
+    )
+    .await;
+    assert_eq!(ty, FrameType::Response, "{answer}");
+    assert_eq!(answer["result"]["limits"]["output_tokens"], 4_000);
+    assert_eq!(answer["result"]["budget_hold"]["hold_id"], HOLD);
+    assert_eq!(calls.len(), 2, "{calls:?}");
+    assert_eq!(
+        calls[0]["params"]["request_id"],
+        calls[1]["params"]["request_id"]
+    );
+    assert_eq!(
+        calls[1]["params"]["decision_id"],
+        answer["result"]["reason"]["decision_id"]
+    );
+}

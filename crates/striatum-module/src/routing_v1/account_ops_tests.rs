@@ -225,8 +225,8 @@ async fn session_authority_requires_a_current_head_scope_and_verified_host_capab
         .request_frame("route.account_for", &request("stale"))
         .header
         .channel;
-    let mut caller = super::Caller::for_route(channel, 1);
-    caller.binding = Some((channel, 2));
+    let caller = route.caller_for_test();
+    harness.routes().release(channel, 1);
     let credentials = Arc::new(std::sync::Mutex::new(
         crate::broca_credentials::BrocaCredentials::default(),
     ));
@@ -235,8 +235,7 @@ async fn session_authority_requires_a_current_head_scope_and_verified_host_capab
     let deps = super::Deps {
         quota_cache: &quota,
         store: harness.store(),
-        routing_config_path: path,
-        operator_config_path: path,
+        settings: crate::request_settings::RequestSettings::read(path),
         broca_credentials: &credentials,
     };
     assert_eq!(

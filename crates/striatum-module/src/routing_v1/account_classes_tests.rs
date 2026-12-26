@@ -39,7 +39,7 @@ fn assert_configured_runner_caller_without_writer(harness: &Harness, frame: &sub
     crate::test_config::write(&path, serde_json::to_vec(&config).unwrap()).unwrap();
     let credentials = harness.credentials();
     let quota_cache = Default::default();
-    let caller = super::Caller::for_route(frame.header.channel, frame.header.epoch);
+    let caller = harness.caller_of(frame);
     let acquisitions = harness.store().writer_acquisition_count_for_test();
     assert_eq!(
         super::accounts::admission_runner(
@@ -47,8 +47,7 @@ fn assert_configured_runner_caller_without_writer(harness: &Harness, frame: &sub
             &super::Deps {
                 quota_cache: &quota_cache,
                 store: harness.store(),
-                routing_config_path: &path,
-                operator_config_path: &path,
+                settings: crate::request_settings::RequestSettings::read(&path),
                 broca_credentials: &credentials,
             }
         )
