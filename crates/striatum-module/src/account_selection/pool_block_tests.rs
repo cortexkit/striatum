@@ -16,6 +16,10 @@ const MODEL: &str = "fixture-chat";
 const NOW: i64 = 1_755_000_000_000;
 const RESET: i64 = NOW + 65_000;
 
+fn blocked_until(ctx: &Ctx<'_>, provider: &str, model: &str) -> Option<i64> {
+    proof(ctx, provider, model).map(|block| block.recheck_at)
+}
+
 struct Fixture {
     _scratch: ScratchDir,
     store: SqliteRouteStateStore,
@@ -119,7 +123,7 @@ impl Fixture {
             .account_transaction(|tx| {
                 tx.insert_pool_fence(&AccountPoolFenceRow {
                     evidence: AccountFenceRow {
-                        fence_id: format!("fixture-wall-{index}"),
+                        fence_id: format!("fixture-wall-{index}-{pool:?}"),
                         provider: PROVIDER.into(),
                         account_id: fence.account_id.clone(),
                         scope_json: json!(pool).to_string(),
@@ -329,6 +333,28 @@ fn general_windows_cannot_borrow_from_scoped_or_named_pools() {
 }
 
 #[test]
+fn the_first_login_needs_both_its_windows_to_reset() {
+    let fixture = Fixture::new(7);
+    fixture.set_reading(0, |entry| {
+        entry["usage"]["primary"] = json!({
+            "windowMinutes":300,"windowKind":"five_hour",
+            "resetsAt":rfc3339(RESET + 2_000),"usedPercent":100
+        });
+    });
+    fixture.wall(0, PoolKey::general(GeneralWindow::FiveHour));
+    // Login zero's week ends first but its five-hour limit lasts longer.
+    // Login one becomes usable first. Its provider reset is not the recheck.
+    assert_eq!(
+        proof(&fixture.context(NOW), PROVIDER, MODEL),
+        Some(Block {
+            recheck_at: RESET,
+            resets_at: RESET + 1_000,
+            window: GeneralWindow::SevenDay,
+        })
+    );
+}
+
+#[test]
 fn a_five_hour_wall_uses_the_earlier_date_from_its_own_window() {
     let fixture = Fixture::new(1);
     for index in 1..7 {
@@ -344,6 +370,14 @@ fn a_five_hour_wall_uses_the_earlier_date_from_its_own_window() {
         entry["usage"]["secondary"] = weekly(RESET + 45_000, 100);
     });
     assert_eq!(fixture.check(NOW), Some(RESET + 20_000));
+    assert_eq!(
+        proof(&fixture.context(NOW), PROVIDER, MODEL),
+        Some(Block {
+            recheck_at: RESET + 20_000,
+            resets_at: RESET + 30_000,
+            window: GeneralWindow::FiveHour,
+        })
+    );
     fixture.set_reading(6, |entry| {
         entry["usage"]["primary"]["usedPercent"] = json!(99)
     });

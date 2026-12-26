@@ -13,12 +13,16 @@ fn params() -> Value {
 }
 
 pub(super) async fn bound(harness: &Arc<Harness>, claim: &str, scoped: bool) -> Route {
+    bound_as(harness, "prefrontal", claim, scoped).await
+}
+
+async fn bound_as(harness: &Arc<Harness>, module: &str, claim: &str, scoped: bool) -> Route {
     let channel = harness.reserve_channel();
     let mut bind = json!({
         "op":"route.bind", "route_channel":channel, "epoch":1,
         "target":{"kind":"management_surface","module_id":crate::DEFAULT_MODULE_ID},
         "identity":{"project_root":cortexkit_test_support::scratch_root(),"harness":"prefrontal","session":"inbox-pool-check"},
-        "principal":reserved("prefrontal"),
+        "principal":reserved(module),
         "caller":{"incarnation":"fixture","spawn":1,"authority_epoch":0,"claim":claim,"first_party":false,"origin":"other",
             "approved_declarations_digest":"44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a"}
     });
@@ -29,7 +33,7 @@ pub(super) async fn bound(harness: &Arc<Harness>, claim: &str, scoped: bool) -> 
 }
 
 #[tokio::test]
-async fn pool_check_is_an_advertised_query_only_for_agent_coordination() {
+async fn pool_check_requires_an_own_unscoped_binding() {
     let (harness, _) = setup("synthetic", false);
     let owner = bound(&harness, "own", false).await;
     let (ty, reply) = owner.call("role.describe", &json!({})).await;
@@ -89,6 +93,42 @@ async fn pool_check_is_an_advertised_query_only_for_agent_coordination() {
     }
 }
 
+fn enroll(credentials: &mut crate::broca_credentials::BrocaCredentials, verified: bool) {
+    super::runners::DescribeCache::default().catalog(
+        &json!([{"module_id":RUNNER,"nonce_verified":verified,"role_declarations":{
+            "routing/v1":{"runner":{"follows_account_choice":true}}
+        }}]),
+        &[],
+        credentials,
+        NOW as i64,
+    );
+}
+
+#[tokio::test]
+async fn pool_block_runner_requires_current_enrollment_and_an_own_unscoped_binding() {
+    let _clock = crate::InjectedClock::set(NOW);
+    let (harness, mut credentials) = setup("synthetic", false);
+    let runner = bound_as(&harness, RUNNER, "own", false).await;
+    for verified in [false, true, false] {
+        enroll(&mut credentials, verified);
+        harness.set_credentials(credentials.clone());
+        let (ty, reply) = runner.call(OP, &params()).await;
+        if !verified {
+            assert_eq!(ty, FrameType::Error, "{reply}");
+            assert_eq!(reply["code"], "account_not_authorized");
+            continue;
+        }
+        assert_eq!(ty, FrameType::Response, "{reply}");
+        assert_eq!(reply["result"], json!({"blocked":false}));
+        for (claim, scoped) in [("own", true), ("relay", false), ("brokered", false)] {
+            let other = bound_as(&harness, RUNNER, claim, scoped).await;
+            let (ty, reply) = other.call(OP, &params()).await;
+            assert_eq!(ty, FrameType::Error, "{reply}");
+            assert_eq!(reply["code"], "account_not_authorized");
+        }
+    }
+}
+
 async fn check(owner: &Route, expected: Value) {
     let (ty, body) = owner.call_raw(OP, &params()).await;
     assert_eq!(
@@ -139,6 +179,7 @@ async fn a_full_weekly_reading_is_not_a_confirmed_wall_on_the_last_login() {
         ..Default::default()
     };
     credentials.apply_listing(&listing, NOW);
+    enroll(&mut credentials, true);
     harness.set_credentials(credentials);
     let resets = NOW + 7_200_000;
     let readings = |used: f64| {
@@ -185,8 +226,16 @@ async fn a_full_weekly_reading_is_not_a_confirmed_wall_on_the_last_login() {
         assert_eq!(reply["result"]["observation"]["bound"], true);
     }
     let before = rows(&harness);
+    let reader = bound_as(&harness, RUNNER, "own", false).await;
     for _ in 0..2 {
         check(&owner, json!({"blocked":true,"retry_after_secs":900})).await;
+        let (ty, reply) = reader.call(OP, &params()).await;
+        assert_eq!(ty, FrameType::Response, "{reply}");
+        assert_eq!(
+            reply["result"],
+            json!({"blocked":true,"retry_after_secs":900,
+                "resets_at_ms":resets,"limit_window":"seven_day"})
+        );
         assert_eq!(rows(&harness), before);
     }
 }

@@ -117,7 +117,7 @@ pub(crate) const RULES: &[Rule] = &[
     rule(ops::ROUTE_HEAD_CHOICES, Callers::Anyone),
     rule(
         ops::ROUTE_POOL_BLOCK,
-        Callers::Handler("Agent Coordination, on its own connection"),
+        Callers::Handler("Agent Coordination or an enrolled model runner, on its own connection"),
     ),
     rule(
         diagnostics_findings::OP,

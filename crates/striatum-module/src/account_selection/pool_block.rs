@@ -8,9 +8,35 @@ use crate::broca_credentials::{credential_serves_fact, AuthCatalog};
 use cortexkit_claustrum_client::ListedCredential;
 use striatum_core::accounts::{decision::AgeBand, quota_now::age_band, PoolKey};
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Block {
+    pub recheck_at: i64,
+    pub resets_at: i64,
+    pub window: GeneralWindow,
+}
+
+impl Block {
+    /// Recheck as soon as any evidence expires. On one login both limits
+    /// have to clear; across logins a single usable path is enough.
+    fn combine(self, other: Self, pick: fn(Reset, Reset) -> Reset) -> Self {
+        let (resets_at, window) = pick(self.reset(), other.reset());
+        Self {
+            recheck_at: self.recheck_at.min(other.recheck_at),
+            resets_at,
+            window,
+        }
+    }
+
+    fn reset(self) -> Reset {
+        (self.resets_at, self.window)
+    }
+}
+
+type Reset = (i64, GeneralWindow);
+
 /// A next check time only when every serving credential has a binding general
 /// quota wall. An inconclusive read says nothing about whether work can run.
-pub(crate) fn blocked_until(ctx: &Ctx<'_>, provider: &str, model: &str) -> Option<i64> {
+pub(crate) fn proof(ctx: &Ctx<'_>, provider: &str, model: &str) -> Option<Block> {
     let classes = ctx.classes.as_ref()?;
     let now = ctx.now_ms.max(classes.now_ms);
     let provider = normalize(provider);
@@ -51,7 +77,7 @@ pub(crate) fn blocked_until(ctx: &Ctx<'_>, provider: &str, model: &str) -> Optio
     // Selection and runners resolve legacy `serves` against different
     // catalogs. Include both sets before any class, tier, or runner filter.
     let runner_catalog: AuthCatalog = classes.facts().collect();
-    let mut earliest = None::<i64>;
+    let mut earliest = None::<Block>;
     for row in classes.credentials.listed_credentials() {
         if facts.iter().any(|fact| {
             [&classes.catalog.auth, &runner_catalog]
@@ -59,7 +85,8 @@ pub(crate) fn blocked_until(ctx: &Ctx<'_>, provider: &str, model: &str) -> Optio
                 .any(|catalog| credential_serves_fact(row, fact, catalog, &classes.credentials))
         }) {
             let deadline = credential_deadline(classes, vault, provider, model, row, now)?;
-            earliest = Some(earliest.map_or(deadline, |at| at.min(deadline)));
+            earliest =
+                Some(earliest.map_or(deadline, |prior| prior.combine(deadline, std::cmp::min)));
         }
     }
     earliest
@@ -72,7 +99,7 @@ fn credential_deadline(
     model: &str,
     row: &ListedCredential,
     now: i64,
-) -> Option<i64> {
+) -> Option<Block> {
     if row.credential_type != "oauth"
         || row
             .auth_method
@@ -187,10 +214,14 @@ fn credential_deadline(
                 {
                     return None;
                 }
-                deadline(fence, reset, now)
+                Some(Block {
+                    recheck_at: deadline(fence, reset, now)?,
+                    resets_at: reset,
+                    window: period,
+                })
             })
         })
-        .min()
+        .reduce(|prior, next| prior.combine(next, std::cmp::max))
 }
 
 fn deadline(fence: &Fence, reading_reset: i64, now: i64) -> Option<i64> {

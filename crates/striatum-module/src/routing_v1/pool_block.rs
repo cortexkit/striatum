@@ -1,4 +1,4 @@
-//! A negative check for automatic inbox delivery. A false result does not
+//! A negative check before handing off a message. A false result does not
 //! select an account or establish that a runner will be able to send.
 
 use super::{quota_retry_hint, Caller, Deps};
@@ -16,20 +16,35 @@ struct Envelope<'a> {
     params: &'a RawValue,
 }
 
-fn authorize(caller: &Caller) -> Result<(), Refusal> {
-    if caller.principal == "reserved:prefrontal"
-        && caller.scope.is_none()
+#[derive(PartialEq, Eq)]
+enum Reader {
+    Coordination,
+    Runner,
+}
+
+fn authorize(caller: &Caller, deps: &Deps<'_>) -> Result<Reader, Refusal> {
+    if caller.scope.is_none()
         && caller.scope_authority.is_none()
         && caller.own
         && caller.binding_is_current()
     {
-        Ok(())
-    } else {
-        Err(Refusal::new(
-            RefusalCode::AccountNotAuthorized,
-            "Only Agent Coordination can check for a pool-wide block.",
-        ))
+        if caller.principal == "reserved:prefrontal" {
+            return Ok(Reader::Coordination);
+        }
+        // Settings and a remembered declaration can keep account reporting
+        // open through a restart. Neither proves a runner is enrolled now.
+        if caller.attested_module().is_some_and(|module| {
+            deps.broca_credentials
+                .lock()
+                .is_ok_and(|credentials| credentials.catalog_enrolled_runners.contains_key(module))
+        }) {
+            return Ok(Reader::Runner);
+        }
     }
+    Err(Refusal::new(
+        RefusalCode::AccountNotAuthorized,
+        "Only Agent Coordination or a verified model runner can check for a pool-wide block.",
+    ))
 }
 
 fn unavailable(error: impl Into<StoreFailure>) -> Refusal {
@@ -41,7 +56,7 @@ fn unavailable(error: impl Into<StoreFailure>) -> Refusal {
 }
 
 pub(super) fn read(body: &[u8], caller: &Caller, deps: &Deps<'_>) -> Result<Value, Refusal> {
-    authorize(caller)?;
+    authorize(caller, deps)?;
     let envelope: Envelope<'_> = serde_json::from_slice(body)
         .map_err(|_| Refusal::invalid_request("params", "Expected one pool check."))?;
     if envelope.method != cortexkit_role_routing::ops::ROUTE_POOL_BLOCK {
@@ -75,12 +90,11 @@ pub(super) fn read(body: &[u8], caller: &Caller, deps: &Deps<'_>) -> Result<Valu
         now_ms,
         classes: Some(classes),
     };
-    let until =
-        crate::account_selection::pool_block::blocked_until(&ctx, &input.provider, &input.model);
-    authorize(caller)?;
+    let proof = crate::account_selection::pool_block::proof(&ctx, &input.provider, &input.model);
+    let reader = authorize(caller, deps)?;
     let now = super::now_ms();
-    let retry = until
-        .and_then(|ms| u64::try_from(ms).ok())
+    let retry = proof
+        .and_then(|block| u64::try_from(block.recheck_at).ok())
         .and_then(|ms| quota_retry_hint(Some(ms), now))
         .filter(|ms| *ms > now)
         .and_then(|ms| NonZeroU64::new((ms - now).div_ceil(1000)));
@@ -88,5 +102,12 @@ pub(super) fn read(body: &[u8], caller: &Caller, deps: &Deps<'_>) -> Result<Valu
         Some(seconds) => PoolBlockAnswer::blocked(Some(seconds)),
         None => PoolBlockAnswer::no_proof(),
     };
-    serde_json::to_value(answer).map_err(unavailable)
+    let mut result = serde_json::to_value(answer).map_err(unavailable)?;
+    // Agent Coordination's strict reader rejects any extra member. Only a
+    // runner needs the provider's time for the message shown to the person.
+    if let (Reader::Runner, Some(_), Some(block)) = (reader, retry, proof) {
+        result["resets_at_ms"] = block.resets_at.into();
+        result["limit_window"] = serde_json::to_value(block.window).map_err(unavailable)?;
+    }
+    Ok(result)
 }
