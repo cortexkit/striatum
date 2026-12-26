@@ -235,10 +235,6 @@ How routing chooses which of your accounts serves each conversation:
 
 By default, routing keeps conversations on their account (`sticky`).
 
-### `/accounts/unknown_reset_retry`
-
-How long to wait before trying an account again when its quota reset time is unknown, written like `900s`, `15m` or `1h`. Default: `900s`.
-
 ### `/accounts/weekly_reserve_percent`
 
 Share of each weekly quota that no request may use, from 0 to 100 percent. Default: `1`. Setting it to `0` does not lift a provider-reported quota limit. Where saved resets are used when work would stop, work may use up the default share before it stops; a share that you set yourself always stays.
@@ -774,10 +770,6 @@ Prefer this provider's accounts with at least this percentage of quota remaining
 ### `/providers/accounts/strategy`
 
 How routing chooses which of this provider's accounts serves each conversation, as described under `/accounts/strategy`. Omit it to use the `/accounts` value.
-
-### `/providers/accounts/unknown_reset_retry`
-
-How long to wait before trying one of this provider's accounts again when its reset time is unknown, written like `15m`. Omit it to use the `/accounts` value.
 
 ### `/providers/accounts/weekly_reserve_percent`
 

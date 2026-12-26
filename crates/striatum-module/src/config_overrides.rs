@@ -1852,12 +1852,6 @@ fn allocator_policy_from(
         if let Some(duration) = &source.hold_when_reset_within {
             duration.seconds()?;
         }
-        if let Some(duration) = &source.unknown_reset_retry {
-            policy.unknown_reset_retry_ms = i64::try_from(duration.seconds()?)
-                .ok()
-                .and_then(|seconds| seconds.checked_mul(1000))
-                .ok_or("unknown_reset_retry too large")?;
-        }
         if let Some(enabled) = source.paid_credits {
             policy.paid_credits = enabled;
         }
@@ -1974,7 +1968,6 @@ mod account_policy_config_tests {
             striatum_core::accounts::AccountStrategy::Hybrid
         );
         assert_eq!(policy.max_hold_s, 30);
-        assert_eq!(policy.unknown_reset_retry_ms, 7_200_000);
         assert_eq!(policy.pool_floors[0].key.name.as_deref(), Some("pool-a"));
         assert!(policy.paid_credits);
         for invalid in [

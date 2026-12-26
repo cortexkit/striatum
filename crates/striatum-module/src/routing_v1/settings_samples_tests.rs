@@ -243,14 +243,18 @@ async fn live_handlers_match_route_settings_samples() {
         let policies = &reply["result"]["account_policies"];
         assert_eq!(policies["anthropic"]["strategy"], expected[0]);
         assert_eq!(policies[METERED]["strategy"], expected[1]);
-        samples.insert(
-            format!("effective-accounts-{name}.json"),
+        let name = format!("effective-accounts-{name}.json");
+        let recorded = recorded_accounts(&name);
+        assert_eq!(
             json!({
                 "settings": settings,
                 "request": {"method":"role.describe", "params":params},
                 "reply": {"result":{"account_policies":policies}},
             }),
+            without_removed_retry_delay(recorded.clone()),
+            "{name}"
         );
+        samples.insert(name, recorded);
     }
 
     let facts = prepare_preview(&harness);
@@ -436,6 +440,34 @@ async fn live_handlers_match_route_settings_v13_samples() {
 
     let update = std::env::var_os("UPDATE_ROUTE_SETTINGS_V13_VECTORS").is_some();
     verify("route-settings-v1.3", &samples, update);
+}
+
+/// An account sample as it was published. Readers pin its bytes, so it is never
+/// written again.
+fn recorded_accounts(name: &str) -> Value {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../test-vectors/route-settings-v1.1")
+        .join(name);
+    let bytes = fs::read(&path).unwrap_or_else(|error| panic!("{name}: {error}"));
+    serde_json::from_slice(&bytes).unwrap_or_else(|error| panic!("{name}: {error}"))
+}
+
+/// The published account samples hold the retry delay for an unknown reset,
+/// which had no effect. The reply must omit it and keep every other member.
+fn without_removed_retry_delay(mut sample: Value) -> Value {
+    let policies = sample["reply"]["result"]["account_policies"]
+        .as_object_mut()
+        .unwrap();
+    for policy in policies.values_mut() {
+        assert_eq!(
+            policy
+                .as_object_mut()
+                .unwrap()
+                .remove("unknown_reset_retry_ms"),
+            Some(json!(900_000))
+        );
+    }
+    sample
 }
 
 async fn call(operator: &Route, method: &str, params: &Value) -> Value {

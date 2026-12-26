@@ -24,11 +24,28 @@ fn module_page() -> String {
     std::fs::read_to_string(&path).unwrap_or_else(|error| panic!("{}: {error}", path.display()))
 }
 
+/// A retired setting stays declared, so that a settings file that names it
+/// stays valid, but the page no longer describes it.
+fn drop_retired_settings(schema: &mut Value) {
+    match schema {
+        Value::Object(node) => {
+            if let Some(Value::Object(fields)) = node.get_mut("properties") {
+                fields.retain(|_, field| field["deprecated"] != true);
+            }
+            node.values_mut().for_each(drop_retired_settings);
+        }
+        Value::Array(nodes) => nodes.iter_mut().for_each(drop_retired_settings),
+        _ => {}
+    }
+}
+
 #[test]
 fn module_page_has_one_heading_for_every_declared_setting() {
     // The coverage check walks schema fields, so resolve local references first.
     let schema = Schema::new(declared_schema()).expect("invalid declared settings schema");
-    let coverage = settings_coverage(schema.normalized(), &module_page())
+    let mut documented = schema.normalized().clone();
+    drop_retired_settings(&mut documented);
+    let coverage = settings_coverage(&documented, &module_page())
         .expect("normalized settings schema must have an object root");
     assert!(
         coverage.section_found

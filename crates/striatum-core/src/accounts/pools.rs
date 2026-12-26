@@ -446,9 +446,6 @@ pub enum BlockEnd {
     /// Its known reset passed. The next admission is the post-reset trial
     /// run; a new confirmed exhaustion blocks the account again.
     ResetPassed,
-    /// It had no known reset and its retry time came: the Retry-After hint,
-    /// or `unknown_reset_retry_ms` after confirmation.
-    RetryDue,
     /// A fresh reading observed after the confirmation shows headroom.
     Reading,
 }

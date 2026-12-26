@@ -553,10 +553,6 @@ pub struct AllocatorPolicy {
     /// it from the vault listing; it is not part of the published policy.
     #[serde(skip)]
     pub account_workspaces: std::collections::BTreeMap<String, String>,
-    /// When a block has no known reset and no Retry-After hint, the next
-    /// admission may try the account this long after confirmation.
-    #[serde(default = "default_unknown_reset_retry_ms")]
-    pub unknown_reset_retry_ms: i64,
     /// Readings younger than this are in the full band.
     pub full_band_ms: i64,
     /// Readings at least this old are in the excluded band.
@@ -580,12 +576,6 @@ pub struct AllocatorPolicy {
     /// `quota_model_pools`). Not part of the published policy.
     #[serde(skip)]
     pub model_pools: Vec<crate::quota_extract::ModelPool>,
-}
-
-/// Fifteen minutes, the quota overlay's own recheck horizon for a window with no
-/// reported reset.
-fn default_unknown_reset_retry_ms() -> i64 {
-    crate::quota::NO_RESET_REPROBE_HORIZON_MS as i64
 }
 
 fn default_max_hold_s() -> u64 {
@@ -618,7 +608,6 @@ impl Default for AllocatorPolicy {
             account_request_principals: Vec::new(),
             account_order: Vec::new(),
             account_workspaces: Default::default(),
-            unknown_reset_retry_ms: default_unknown_reset_retry_ms(),
             full_band_ms: 5 * 60_000,
             excluded_band_ms: 20 * 60_000,
             discounted_floor_factor: 0.25,
