@@ -2294,6 +2294,28 @@ async fn select_at_tier_attempt(
         // itself. Select then supplies only the pool hint, so selecting work
         // never counts as a second active run.
         if !runner_admits_keys {
+            let allowed_credentials = priced
+                .classes
+                .as_ref()
+                .map(|classes| {
+                    let class = classes.class(selected_fact, priced_per_token);
+                    // A legacy runner skips account admission and the Spending
+                    // Tracker. Do not hand it a plan key that would use bought credit.
+                    let withhold_credit = class.subscription
+                        || (inputs.purchased_credit_provider.as_deref()
+                            != Some(route.provider.as_str())
+                            && operator_config.limits_purchased_credit(&route.provider));
+                    class
+                        .rows
+                        .into_iter()
+                        .filter(|row| {
+                            !withhold_credit
+                                || !classes.spends_bought_credit(&row.id, selected_fact)
+                        })
+                        .map(|row| row.id.clone())
+                        .collect()
+                })
+                .unwrap_or_default();
             let session = format!(
                 "v1:{}:{}:{}",
                 caller.principal.len(),
@@ -2306,7 +2328,7 @@ async fn select_at_tier_attempt(
             );
             #[cfg(test)]
             super::key_pool_tests::before_select_lease(deps.store, &route.provider, now_ms as i64);
-            let grant = key_pool::acquire(
+            let grant = key_pool::acquire_with_class(
                 &key_pool::PoolCtx {
                     config: Some(&super::operator_config(deps)),
                     store: deps.store,
@@ -2318,6 +2340,7 @@ async fn select_at_tier_attempt(
                 &route.model,
                 route.variant.as_deref(),
                 &session,
+                Some(&allowed_credentials),
             )
             .map_err(|refusal| {
                 let pin = match basis {
