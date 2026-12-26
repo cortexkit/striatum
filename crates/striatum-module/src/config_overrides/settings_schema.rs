@@ -346,6 +346,15 @@ fn reshape(node: &mut Value, scalars: &Map<String, Value>, owner: &str, field: &
     if matches!(owner, "DefaultAccountsPolicy" | "ProviderAccountsPolicy") {
         account_field(node, owner, field);
     }
+    match (owner, field) {
+        ("SynthesizerPin", "model") => {
+            node.insert("x-ck-kind".into(), json!("model_ref"));
+        }
+        ("CapSettings", "models") => {
+            node.insert("x-ck-key-kind".into(), json!("model_ref"));
+        }
+        _ => {}
+    }
     if matches!(
         field,
         "max_hold" | "hold_when_reset_within" | "unknown_reset_retry"

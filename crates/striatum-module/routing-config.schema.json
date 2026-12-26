@@ -225,6 +225,7 @@
           "type": "object",
           "unevaluatedProperties": false,
           "x-ck-apply": "live",
+          "x-ck-key-kind": "model_ref",
           "x-ck-layers": [
             "user"
           ]
@@ -1994,6 +1995,7 @@
           "title": "Pinned model",
           "type": "string",
           "x-ck-apply": "live",
+          "x-ck-kind": "model_ref",
           "x-ck-layers": [
             "user"
           ],

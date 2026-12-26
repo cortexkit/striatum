@@ -427,6 +427,14 @@ fn schema_pins_field_metadata_and_omission() {
     assert_eq!(ladder["items"]["x-ck-kind"], "model_ref");
     assert_eq!(ladder["items"]["type"], "string");
     assert_eq!(pin["$ref"], "#/$defs/SynthesizerPin");
+    let fields = &defs["SynthesizerPin"]["properties"];
+    assert_eq!(fields["model"]["x-ck-kind"], "model_ref");
+    assert!(fields["variant"].get("x-ck-kind").is_none());
+    let caps = &defs["CapSettings"]["properties"];
+    assert_eq!(caps["models"]["x-ck-key-kind"], "model_ref");
+    for other in ["providers", "plans", "accounts"] {
+        assert!(caps[other].get("x-ck-key-kind").is_none());
+    }
     assert!(pin.get("x-ck-kind").is_none());
     assert!(pin.get("default").is_none());
     for panel in defs["PanelPolicies"]["properties"]
