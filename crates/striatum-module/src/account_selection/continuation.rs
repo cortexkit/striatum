@@ -572,8 +572,8 @@ pub(crate) fn continue_account_with_call(
                 record_observation(tx,&scoped,principal,principal,false,true,&observation,&raw,&roster_facts)?;
             }
             if !ctx.flags.enabled { return Ok(refuse("account_selection_disabled", "account selection is disabled")); }
-            if let Some(hold) = budget.as_ref().and_then(|pass| pass.continuation_hold()) {
-                return Ok(ContinueAnswer::Hold(hold));
+            if let Some(answer) = budget.as_ref().and_then(|pass| pass.continuation_answer()) {
+                return Ok(answer);
             }
             if original.get("requested_account").is_some_and(|value| !value.is_null()) {
                 return Ok(ContinueAnswer::Refuse(ContinueRefusal::new("pin_unavailable", json!({"reason":"caller_pinned"}))));
