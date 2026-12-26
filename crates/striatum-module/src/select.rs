@@ -685,7 +685,8 @@ pub(super) async fn handle_legacy_request(
     .await
 }
 
-/// Answer an account operation in its older shape. An admission starts again
+/// Answer an account operation in its older shape, in which the request names its
+/// caller itself (`params.caller`). An admission starts again
 /// once when the settings are replaced while its spending answer is awaited.
 async fn answer_account_request(
     method: &str,

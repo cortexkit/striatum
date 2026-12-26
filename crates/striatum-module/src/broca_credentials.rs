@@ -749,6 +749,11 @@ impl CredentialData {
         self.view.is_some() && self.last_error.is_none() && !self.listing_serves_selection(now_ms)
     }
 
+    /// The same for media keys, which need a newer list.
+    pub(crate) fn media_list_lapsed(&self, now_ms: u64) -> bool {
+        self.view.is_some() && self.last_error.is_none() && !self.listing_is_fresh(now_ms)
+    }
+
     /// The same for the lists of what the running runners can run.
     pub(crate) fn runner_list_lapsed(&self, now_ms: u64) -> bool {
         self.runner_describe_connected.iter().any(|module| {
@@ -1246,6 +1251,25 @@ impl CredentialData {
 
     pub(crate) fn media_listing_ready(&self, at_ms: u64) -> bool {
         self.media_list_granted && self.last_error.is_none() && self.listing_is_fresh(at_ms)
+    }
+
+    /// Why no media key can be used for the moment, and how long to wait before
+    /// asking again. `None` when the keys are known, or when the vault doesn't
+    /// let routing list them, which waiting doesn't change.
+    pub(crate) fn media_keys_unread(&self, at_ms: u64) -> Option<(&'static str, u64)> {
+        if self.view.is_none() || self.media_list_lapsed(at_ms) {
+            Some((
+                "Routing hasn't read the vault's current list of media keys yet. Ask again in a moment.",
+                1_000,
+            ))
+        } else if self.media_list_granted && self.last_error.is_some() {
+            Some((
+                "Routing couldn't read the vault's list of media keys just now and tries again by itself. Ask again in a few seconds.",
+                5_000,
+            ))
+        } else {
+            None
+        }
     }
 
     pub(crate) fn mapped_providers(&self) -> HashSet<String> {

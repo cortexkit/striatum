@@ -1042,21 +1042,21 @@ impl Budget {
                     phase: Phase::Hold(limit),
                 }));
             }
+            if let Some(settings) = replaced_settings() {
+                // An open card asks about a login that the old settings chose.
+                self.withdraw_question(&original).await;
+                return Attempt::SettingsChanged {
+                    settings,
+                    verdict: Reached {
+                        turn,
+                        allowed: None,
+                    },
+                };
+            }
             // A run in progress stays on an account that charges credit, for its
             // prompt cache. Once paying is refused, a plan that can take over
             // is better than a stop.
             if proposal.on_credit {
-                if let Some(settings) = replaced_settings() {
-                    // An open card asks about a login that the old settings chose.
-                    self.withdraw_question(&original).await;
-                    return Attempt::SettingsChanged {
-                        settings,
-                        verdict: Reached {
-                            turn,
-                            allowed: None,
-                        },
-                    };
-                }
                 let reply = allocate(Pass {
                     decision_id: crate::account_selection::new_id("acd"),
                     phase: Phase::Propose {

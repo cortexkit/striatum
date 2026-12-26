@@ -89,6 +89,40 @@ async fn new_settings_that_cover_the_login_by_a_plan_give_the_hold_back() {
     );
 }
 
+/// The answer was about a login that the new settings no longer charge for.
+#[tokio::test]
+async fn a_refusal_from_before_the_new_settings_does_not_end_the_admission() {
+    for (decision, then) in [
+        (json!({"decision":"refuse","limit":limit()}), vec![]),
+        (
+            json!({"decision":"pending","limit":limit(),"card_id":"fixture-card"}),
+            vec![json!({"withdrawn":true})],
+        ),
+    ] {
+        let (subject, runner) = setup(true, true).await;
+        let id = "fixture-refused-then-covered";
+        let withdrawn = then.len();
+        let ((ty, answer), calls) = admit_across_a_change(
+            &subject,
+            &runner,
+            &request(id),
+            |config| config["providers"][PROVIDER]["subscription"] = json!(true),
+            decision,
+            then,
+        )
+        .await;
+        assert_eq!(ty, FrameType::Response, "{answer}");
+        assert!(answer["result"].get("budget_hold").is_none(), "{answer}");
+        assert_eq!(calls.len(), 1 + withdrawn, "{calls:?}");
+        if withdrawn > 0 {
+            assert_eq!(
+                calls[1],
+                json!({"method":"budget.withdraw","params":{"request_id":id}})
+            );
+        }
+    }
+}
+
 /// The Spending Tracker would answer a second question under the same request
 /// id with the first hold, without a look at the other login's limit.
 #[tokio::test]

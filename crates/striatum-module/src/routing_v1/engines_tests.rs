@@ -546,6 +546,58 @@ async fn engine_accounts_fail_closed_without_media_grant_or_eligible_key_and_nev
     }
 }
 
+/// The vault's list ages by the wall clock, and its reader's timer stands still
+/// while the computer sleeps. Media keys need a list of the last 15 minutes.
+#[tokio::test(start_paused = true)]
+async fn a_media_choice_after_a_sleep_waits_for_the_vaults_list() {
+    const NOW: u64 = 1_800_000_000_000;
+    let _clock = crate::InjectedClock::set(NOW);
+    let harness = setup(vec![engine("remote", false)]);
+    let route = harness.bind(reserved("colliculus"), None).await;
+    let credentials = harness.credentials();
+    let listed_at = |at| {
+        credentials
+            .lock()
+            .unwrap()
+            .apply_listing(&listing(vec![key("opaque-media")], true), at);
+    };
+    let minute = 60_000;
+    listed_at(NOW - 20 * minute);
+    let wake = credentials.lock().unwrap().vault_list_wake.clone();
+
+    // Tokio's paused clock stands still while a request runs, so this gives up
+    // only once the request was answered without asking.
+    let asked = || tokio::time::timeout(std::time::Duration::from_secs(60), wake.notified());
+
+    // The vault doesn't answer in time: nobody may give up for good.
+    let request = request();
+    let ((ty, refused), asked_first) = tokio::join!(route.call("route.select", &request), async {
+        let asked = asked().await;
+        tokio::time::advance(std::time::Duration::from_millis(2_001)).await;
+        asked
+    });
+    assert!(asked_first.is_ok(), "the request asked for the list");
+    assert_eq!(ty, FrameType::Error, "{refused}");
+    assert_eq!(refused["code"], "routing_not_ready", "{refused}");
+    assert_eq!(
+        refused["detail"],
+        json!({"retryable":true, "retry_after_ms":1_000})
+    );
+
+    let (reply, asked_again) = tokio::join!(route.call("route.select", &request), async {
+        let asked = asked().await;
+        listed_at(NOW);
+        asked
+    });
+    assert!(asked_again.is_ok(), "the request asked for the list again");
+    assert_eq!(reply.0, FrameType::Response, "{}", reply.1);
+    assert_eq!(
+        reply.1["result"]["engine"]["model"], "remote",
+        "{}",
+        reply.1
+    );
+}
+
 #[test]
 fn engine_media_listing_failure_revokes_cached_admission_readiness() {
     let mut credentials = crate::broca_credentials::BrocaCredentials::default();

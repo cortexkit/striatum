@@ -11,6 +11,26 @@ pub(in crate::routing_v1) fn not_ready_instead(
     refusal: &Refusal,
     deps: &Deps<'_>,
 ) -> Option<Refusal> {
+    if depends_on_lists(refusal) {
+        not_ready(deps)
+    } else {
+        None
+    }
+}
+
+/// The same for a media choice, which depends on the vault's media keys alone.
+pub(in crate::routing_v1) fn media_not_ready_instead(
+    refusal: &Refusal,
+    deps: &Deps<'_>,
+) -> Option<Refusal> {
+    if !depends_on_lists(refusal) {
+        return None;
+    }
+    let credentials = deps.broca_credentials.lock().ok()?;
+    credentials.media_keys_unread(now_ms()).map(ask_again)
+}
+
+fn depends_on_lists(refusal: &Refusal) -> bool {
     let depends_on_inputs = match refusal.code {
         RefusalCode::NoRoute => true,
         RefusalCode::PinUnavailable => {
@@ -19,23 +39,20 @@ pub(in crate::routing_v1) fn not_ready_instead(
         }
         _ => false,
     };
-    if !depends_on_inputs || refusal.wait_until_ms().is_some() {
-        return None;
-    }
-    not_ready(deps)
+    depends_on_inputs && refusal.wait_until_ms().is_none()
 }
 
 /// The answer while routing misses what every choice needs.
 pub(in crate::routing_v1) fn not_ready(deps: &Deps<'_>) -> Option<Refusal> {
-    let (message, retry_after_ms) = deps
-        .broca_credentials
-        .lock()
-        .ok()?
-        .unread_for_selection(now_ms())?;
+    let credentials = deps.broca_credentials.lock().ok()?;
+    credentials.unread_for_selection(now_ms()).map(ask_again)
+}
+
+fn ask_again((message, retry_after_ms): (&'static str, u64)) -> Refusal {
     let mut refusal = provider_refusal("routing_not_ready", message);
     refusal.detail.insert("retryable".into(), json!(true));
     refusal
         .detail
         .insert("retry_after_ms".into(), json!(retry_after_ms));
-    Some(refusal)
+    refusal
 }

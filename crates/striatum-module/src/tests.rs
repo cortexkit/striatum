@@ -9,7 +9,7 @@ use super::*;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use striatum_core::model_facts::{Confidence, ModelFact, ModelScores};
-use striatum_core::{FactSource, NativeUsageFacts, UsageObservation};
+use striatum_core::FactSource;
 
 static TEST_COUNTER: AtomicU64 = AtomicU64::new(0);
 

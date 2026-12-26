@@ -12,7 +12,7 @@ use striatum_core::{
     admit_routes, derive_provider_key, make_capacity_key, make_route_key, select_model_route,
     CatalogFactField, DecisionInput, DecisionOutcomeUpdate, ExclusionPolicy, FactSource,
     FailureBackoffConfig, ModelRequirements, RouteFailureReason, RouteOutcome, RouteStateStore,
-    RouteStateUpdate, RouteWallClass, RoutingConfig, SelectModelRouteInput, UsageObservation,
+    RouteStateUpdate, RouteWallClass, RoutingConfig, SelectModelRouteInput,
     FAILURE_BACKOFF_INITIAL_MS,
 };
 use striatum_store::{

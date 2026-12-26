@@ -213,7 +213,9 @@ pub(super) async fn select(
             if kind == "search" {
                 return super::engines::select_search(&resolved, caller, deps);
             }
-            return super::engines::select_media(&resolved, caller, deps);
+            return super::engines::select_media(&resolved, caller, deps).map_err(|refusal| {
+                readiness::media_not_ready_instead(&refusal, deps).unwrap_or(refusal)
+            });
         }
         if params.get("kind").is_some() {
             let mut resolved = params.clone();

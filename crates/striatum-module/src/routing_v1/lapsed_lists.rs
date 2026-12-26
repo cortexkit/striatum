@@ -14,6 +14,7 @@ use serde_json::Value;
 use tokio::sync::watch;
 use tokio::time::Instant;
 
+use crate::broca_credentials::CredentialData;
 use crate::SharedBrocaCredentials;
 
 const WAIT: Duration = Duration::from_secs(2);
@@ -22,10 +23,23 @@ const WAIT: Duration = Duration::from_secs(2);
 /// run already has, and must not wait.
 fn chooses(method: &str, params: &Value) -> bool {
     match method {
-        ops::ROUTE_SELECT | ops::ROUTE_SELECT_PANEL | ops::ROUTE_HEAD_CHOICES => true,
+        ops::ROUTE_SELECT
+        | ops::ROUTE_SELECT_PANEL
+        | ops::ROUTE_HEAD_CHOICES
+        | ops::ROUTE_MEDIA_CHOICES => true,
         ops::ROUTE_ACCOUNT_FOR => params["mode"] != "renew",
         _ => false,
     }
+}
+
+/// Whether the call asks for a media model by name of its kind. Media keys need a
+/// newer list than other logins.
+fn needs_media_keys(method: &str, params: &Value) -> bool {
+    method == ops::ROUTE_MEDIA_CHOICES
+        || method == ops::ROUTE_SELECT
+            && params["kind"]
+                .as_str()
+                .is_some_and(|kind| super::engines::MEDIA_KINDS.contains(&kind))
 }
 
 /// [`read_again`] for a call that chooses from the lists. Every other call goes on
@@ -36,28 +50,32 @@ pub(crate) async fn read_again_for(
     credentials: &SharedBrocaCredentials,
 ) {
     if chooses(method, params) {
-        read_again(credentials).await;
+        wait_for_reads(credentials, needs_media_keys(method, params)).await;
     }
 }
 
 /// Wait until every lapsed list was read again or couldn't be read, but no longer
 /// than [`WAIT`]. Returns at once when none lapsed.
 pub(super) async fn read_again(credentials: &SharedBrocaCredentials) {
+    wait_for_reads(credentials, false).await;
+}
+
+async fn wait_for_reads(credentials: &SharedBrocaCredentials, media: bool) {
     let deadline = Instant::now() + WAIT;
-    let Some(mut reads) = wake_readers(credentials) else {
+    let Some(mut reads) = wake_readers(credentials, media) else {
         return;
     };
-    let read = async { while reads.changed().await.is_ok() && any_lapsed(credentials) {} };
+    let read = async { while reads.changed().await.is_ok() && any_lapsed(credentials, media) {} };
     // A request that waited in vain goes on: its answer then says that routing
     // isn't ready, see `CredentialData::unread_for_selection`.
     let _ = tokio::time::timeout_at(deadline, read).await;
 }
 
 /// Have the lapsed lists read. `None` when no list lapsed.
-fn wake_readers(credentials: &SharedBrocaCredentials) -> Option<watch::Receiver<()>> {
+fn wake_readers(credentials: &SharedBrocaCredentials, media: bool) -> Option<watch::Receiver<()>> {
     let credentials = credentials.lock().ok()?;
     let now = crate::now_ms();
-    let vault = credentials.vault_list_lapsed(now);
+    let vault = vault_lapsed(&credentials, media, now);
     let runners = credentials.runner_list_lapsed(now);
     if !vault && !runners {
         return None;
@@ -75,10 +93,14 @@ fn wake_readers(credentials: &SharedBrocaCredentials) -> Option<watch::Receiver<
     Some(credentials.list_reads.subscribe())
 }
 
-fn any_lapsed(credentials: &SharedBrocaCredentials) -> bool {
+fn vault_lapsed(credentials: &CredentialData, media: bool, now: u64) -> bool {
+    credentials.vault_list_lapsed(now) || media && credentials.media_list_lapsed(now)
+}
+
+fn any_lapsed(credentials: &SharedBrocaCredentials, media: bool) -> bool {
     credentials.lock().is_ok_and(|credentials| {
         let now = crate::now_ms();
-        credentials.vault_list_lapsed(now) || credentials.runner_list_lapsed(now)
+        vault_lapsed(&credentials, media, now) || credentials.runner_list_lapsed(now)
     })
 }
 
