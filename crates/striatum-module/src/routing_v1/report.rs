@@ -665,8 +665,7 @@ mod tests {
         let deps = Deps {
             quota_cache: &quota,
             store: &store,
-            routing_config_path: &config_path,
-            operator_config_path: &config_path,
+            settings: crate::request_settings::RequestSettings::read(&config_path),
             broca_credentials: &credentials,
         };
         let usage = serde_json::from_value(serde_json::json!({"output_tokens": 20})).unwrap();
