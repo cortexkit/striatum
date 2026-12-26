@@ -286,6 +286,18 @@ pub(crate) fn input_price(credentials: &BrocaCredentials, fact: &ModelFact) -> O
         .input_price(&credentials.catalog_route_key(fact))
 }
 
+/// [`input_price`] for a request with this many input tokens.
+pub(crate) fn input_price_at(
+    credentials: &BrocaCredentials,
+    fact: &ModelFact,
+    input_tokens: u64,
+) -> Option<f64> {
+    credentials
+        .catalog_snapshot
+        .as_ref()?
+        .input_price_at(&credentials.catalog_route_key(fact), input_tokens)
+}
+
 /// The routes of one difficulty, in the order they are tried.
 #[derive(Clone, PartialEq)]
 pub(super) struct RankedRoutes {

@@ -172,7 +172,10 @@ fn known_value(pricing: &SubscriptionPricing) -> Option<f64> {
     (!assumed && value.is_finite() && value > 0.0).then_some(value)
 }
 
-fn plane_rate(plane: &BillingPlane, key: &str, tier: Option<&str>, input: f64) -> Option<f64> {
+/// The rate of one dimension, such as `rate.input`, for a request whose whole
+/// prompt has `input` tokens. Many models cost more above a prompt size, for the
+/// whole request and not only for the tokens above that size.
+pub fn plane_rate(plane: &BillingPlane, key: &str, tier: Option<&str>, input: f64) -> Option<f64> {
     plane.rate(plane_rate_key(plane, key, tier, input)?)
 }
 

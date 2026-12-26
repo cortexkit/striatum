@@ -580,6 +580,20 @@ impl CatalogSnapshot {
         self.model(model).and_then(|fact| fact.input_rate)
     }
 
+    /// The input price stated for a request with this many input tokens, read as
+    /// the price in an answer is: many models cost more above a prompt size.
+    pub(crate) fn input_price_at(&self, model: &str, input_tokens: u64) -> Option<f64> {
+        let (provider, _) = model.split_once('/')?;
+        let stated = BillingPlane {
+            provider_id: provider.into(),
+            auth_method: "any".into(),
+            kind: "catalog".into(),
+            selection_reason: "input price check".into(),
+            rates: self.stated_rates(model),
+        };
+        striatum_core::price_rates::plane_rate(&stated, "rate.input", None, input_tokens as f64)
+    }
+
     /// The rates stated for a model, whichever login serves it.
     pub(crate) fn stated_rates(&self, model: &str) -> BTreeMap<String, BillingRate> {
         self.rates
