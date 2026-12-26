@@ -759,6 +759,7 @@ fn select_panel_admitted(
         considered_facts,
         input.panel_spec.class,
         f64::from(class_policy.floor.unwrap_or(0)),
+        iq_bar,
     );
 
     // A catalog without lineage still supplies one family for diversity: `other`.
@@ -1433,6 +1434,7 @@ fn collapse_siblings(
     known_facts: &[ModelFact],
     class: PanelClass,
     floor: f64,
+    iq_bar: Option<f64>,
 ) -> (Vec<Candidate>, Vec<SiblingCollapse>) {
     let prefer_pro = matches!(
         class,
@@ -1457,9 +1459,12 @@ fn collapse_siblings(
     let mut collapses = Vec::new();
 
     for (base_key, mut group) in groups {
-        // A paid sibling never takes the place of one that a plan covers,
-        // whichever of them the class would rather have.
-        let has_covered = group.iter().any(|candidate| !candidate.paid);
+        // A paid sibling never takes the place of one that a plan covers and
+        // that is good enough for a seat, whichever of them the class would
+        // rather have.
+        let has_covered = group.iter().any(|candidate| {
+            !candidate.paid && iq_bar.is_none_or(|bar| candidate.route.fact.scores.elo >= bar)
+        });
         let may_stay = |candidate: &Candidate| !(has_covered && candidate.paid);
         let pro_key = format!("{base_key}-pro");
         let has_pro = group

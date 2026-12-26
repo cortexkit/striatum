@@ -5,7 +5,7 @@
 use super::*;
 use crate::block_storage::keyed_updates;
 use crate::catalog::row_to_fact;
-use striatum_core::blocks::Kind;
+use striatum_core::blocks::{HealthList, Kind, LifetimeClass};
 
 pub struct ClearedRouteCooldowns {
     pub route_key: String,
@@ -838,7 +838,8 @@ impl crate::AccountTx<'_> {
     /// End every block of a login that a person may clear, on every provider:
     /// those that name the login, and those of its `accounts`, each given as a
     /// provider and the login's account there. A limit is written again by the
-    /// next refusal if it's real. Returns what ended, ordered by provider.
+    /// next refusal if it's real. Returns what still blocked something, ordered
+    /// by provider.
     pub fn clear_blocks_for_login(
         &self,
         credential_id: &str,
@@ -913,6 +914,13 @@ impl crate::AccountTx<'_> {
         Ok(standing
             .into_iter()
             .filter(|(_, row)| row.is_origin())
+            // The pause of a model stays stored after its time, but the health
+            // report no longer lists it (`diagnostic_login_blocks`).
+            .filter(|(kind, row)| {
+                kind.meaning().health != HealthList::LoginModels
+                    || row.block.lifetime == LifetimeClass::Quota
+                    || row.block.next_recheck_at > now_ms
+            })
             .map(|(kind, row)| ClearedBlock {
                 kind,
                 provider: row.block.scope.provider,

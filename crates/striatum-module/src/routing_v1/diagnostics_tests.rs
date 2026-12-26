@@ -160,6 +160,14 @@ async fn a_model_blocked_on_a_login_is_listed_until_the_login_is_cleared() {
         )
         .await;
     assert_eq!(ty, FrameType::Response, "{cleared}");
+    // The person hears of the blocks that the report listed, and no other.
+    let models: Vec<_> = cleared["result"]["cleared"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|block| block["model"].as_str().unwrap())
+        .collect();
+    assert_eq!(models, ["limited", "spent", "failing"]);
     let (_, reply) = head.call(OP, &json!({})).await;
     assert_eq!(reply["result"]["findings"], json!([]));
 }

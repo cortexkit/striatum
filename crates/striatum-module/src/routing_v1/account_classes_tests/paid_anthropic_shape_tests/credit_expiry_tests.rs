@@ -441,6 +441,38 @@ async fn new_console_credit_lifts_billing_fence() {
         .all(|fence| fence.provider_id != POOL || fence.credential_id != KEYS[0]));
 }
 
+/// A plan can be used with an API key, too. Its readings would take an empty
+/// balance for used-up quota and give the key back at the next one.
+#[tokio::test]
+async fn an_empty_balance_of_a_key_with_quota_readings_counts_as_a_refusal() {
+    for (usage, reason) in [
+        (json!({}), "billing_exhausted"),
+        (
+            json!({"primary":{"usedPercent":10.0, "windowMinutes":300,
+                "resetsAt":rfc3339(NOW as i64 + 7_200_000)}}),
+            "credential_refused",
+        ),
+    ] {
+        let _clock = crate::InjectedClock::set(NOW);
+        let harness = credit_fence_harness(true);
+        let reading = json!({"provider":"example-plan", "apiProvider":"anthropic",
+            "credentialRef":KEYS[0], "source":"vault", "fetchedAt":rfc3339(NOW as i64),
+            "usage":usage});
+        install_quota([None, None], &[("example-plan", vec![reading])]);
+        let broca = harness.bind(reserved("broca"), None).await;
+        refuse_first_key(&broca).await;
+        let held = broca
+            .call("route.account_for", &single_key_request("again"))
+            .await;
+        assert_eq!(held.0, FrameType::Error, "{}", held.1);
+        assert_eq!(
+            held.1["detail"]["exclusions"][0]["reason"], reason,
+            "{}",
+            held.1
+        );
+    }
+}
+
 #[tokio::test]
 async fn billing_refusal_without_console_credit_reading_keeps_hourly_probe() {
     for (direct_catalog, link, spend) in [

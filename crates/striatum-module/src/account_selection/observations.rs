@@ -567,13 +567,21 @@ fn apply_credential_refused(
             )
         })
         .flatten();
-    // The person tops up an empty balance, but replaces a refused key. A plan's
-    // login keeps the generic code: with a billing code, its refusal could be
-    // taken for the plan's used-up quota.
+    // The person tops up an empty balance, but replaces a refused key. A login
+    // with quota readings, which can be a plan's API key, too, keeps the generic
+    // code: with a billing code, its refusal could be taken for used-up quota
+    // that the next reading gives back.
     let empty_key = crate::credential_fences::is_billing_code(code)
         && classes.credentials.listed_credentials().iter().any(|row| {
             row.id == credential
                 && row.auth_method.as_deref().unwrap_or(&row.credential_type) == "apikey"
+        })
+        && !crate::credential_fences::credential_account_id(
+            &classes.credentials.quota_account_ids(&classes.quota),
+            credential,
+        )
+        .is_some_and(|account| {
+            crate::credential_fences::has_quota_signal_for_account(&classes.quota, &account)
         });
     for provider in providers {
         // A provider with no catalog rows borrows a vendor's rows through its

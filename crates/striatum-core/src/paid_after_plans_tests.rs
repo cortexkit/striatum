@@ -301,6 +301,12 @@ fn a_paid_sibling_never_takes_the_place_of_a_covered_one() {
         model("mixed", "other-pro", 2000.0, 5.0),
     ];
     assert_eq!(seat(&pro, PanelClass::Evaluate, true), ["mixed/other-pro"]);
+    // A covered model that isn't good enough for a seat holds none back.
+    let weak = [
+        model("mixed", "base", 1500.0, 5.0),
+        model("mixed", "base-pro", 2000.0, 1.0),
+    ];
+    assert_eq!(seat(&weak, PanelClass::Audit, true), ["mixed/base-pro"]);
     // Where plans don't come first, the class decides.
     assert_eq!(seat(&base, PanelClass::Audit, false), ["mixed/base-pro"]);
     assert_eq!(seat(&pro, PanelClass::Evaluate, false), ["mixed/other"]);
