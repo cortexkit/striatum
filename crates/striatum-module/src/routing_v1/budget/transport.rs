@@ -11,10 +11,15 @@ use cortexkit_role_budget::{
 use serde_json::{json, Value};
 use subc_client_rs::{CallError, CallOptions, NotSentCause, OutcomeUnknownCause, SubcConsumer};
 use subc_protocol::{BindIdentity, RouteTarget};
-use tokio::time::timeout;
+use tokio::time::{timeout, timeout_at, Instant};
 
 const DEADLINE: Duration = Duration::from_millis(300);
 const WARM_DEADLINE: Duration = Duration::from_secs(2);
+
+/// How long a request that starts asking now may wait for its answers.
+pub(super) fn verdict_deadline() -> Instant {
+    Instant::now() + DEADLINE
+}
 
 #[derive(Clone, Default)]
 pub(super) struct Transport(Arc<Mutex<State>>);
@@ -112,6 +117,8 @@ impl Endpoint {
         &self.owner.module
     }
 
+    /// The version that takes a run's estimate also returns a hold by its request
+    /// id alone, so a search for the hold can't change what the id stands for.
     pub(super) fn accepts_run_estimate(&self) -> bool {
         self.owner.run_estimate
     }
@@ -156,29 +163,36 @@ impl Endpoint {
         &self,
         request: &VerdictRequest,
         unpriced: &mut bool,
+        deadline: Instant,
     ) -> Result<VerdictReply, Cow<'static, str>> {
         if request.est_covers.is_some() && !self.accepts_run_estimate() {
             return Err("owner_cannot_read_run_estimate".into());
         }
         let accepted = self.accepts_without_estimate(request);
         *unpriced &= accepted;
-        let mut answer = self.ask(request, *unpriced).await;
+        let mut answer = self.ask(request, *unpriced, deadline).await;
         // A request id that was first asked without an estimate has to stay
         // so. Routing can't always know that it was: a run may be renewed after
         // a restart, when its model has a price again. The refusal says so.
         if accepted && answer.as_ref().is_err_and(|refused| refused.estimate) {
             *unpriced = !*unpriced;
-            answer = self.ask(request, *unpriced).await;
+            answer = self.ask(request, *unpriced, deadline).await;
         }
         answer.map_err(|refused| refused.reason)
     }
 
-    async fn ask(&self, request: &VerdictRequest, unpriced: bool) -> Result<VerdictReply, Refused> {
+    async fn ask(
+        &self,
+        request: &VerdictRequest,
+        unpriced: bool,
+        deadline: Instant,
+    ) -> Result<VerdictReply, Refused> {
+        let left = deadline.saturating_duration_since(Instant::now());
         let reply = if unpriced {
-            self.call("budget.verdict", without_estimate(request), DEADLINE)
+            self.call("budget.verdict", without_estimate(request), left)
                 .await
         } else {
-            self.call("budget.verdict", request, DEADLINE).await
+            self.call("budget.verdict", request, left).await
         };
         let reply = reply.map_err(|error| match error {
             CallError::Module(body) => Refused::by_owner(body.code, body.detail.as_ref()),
@@ -304,17 +318,20 @@ impl Transport {
 
     /// `unpriced` asks to leave the estimate out. Afterwards it says whether
     /// the Spending Tracker was asked that way; without the capability, or
-    /// without a Spending Tracker, it wasn't.
+    /// without a Spending Tracker, it wasn't. `deadline` comes from
+    /// [`verdict_deadline`], once for all questions that one request asks.
     pub(super) async fn verdict(
         &self,
         endpoint: Result<Endpoint, &'static str>,
         request: &VerdictRequest,
         unpriced: &mut bool,
+        deadline: Instant,
     ) -> (Option<Endpoint>, Option<VerdictReply>) {
         // Use the same catalog entry that chose the estimate. A replacement
         // can declare different capabilities even under the same module id.
         let answered = match &endpoint {
-            Ok(endpoint) => timeout(DEADLINE, endpoint.verdict(request, unpriced))
+            Ok(_) if deadline <= Instant::now() => Err("timed_out".into()),
+            Ok(endpoint) => timeout_at(deadline, endpoint.verdict(request, unpriced, deadline))
                 .await
                 .unwrap_or_else(|_| Err("timed_out".into())),
             Err(reason) => {

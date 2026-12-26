@@ -1,0 +1,1 @@
+{"method":"budget.verdict","params":{"agent_id":"fixture-head-agent","credential_id":"credential-2","decision_id":"acd_f2b96695e5e23a9fb2000075","est_cost_nanos":195072000,"hold_id":"sample-hold-found","kind":"model","project_id":"fixture-project","request_id":"move-ea6a79a266ba1ca426f827e136dda9ed44cb6ebb264b7f1f2403fb182a6919ef"}}

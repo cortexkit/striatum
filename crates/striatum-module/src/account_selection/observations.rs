@@ -492,7 +492,7 @@ pub(super) fn record_observation(
             if row.started_at.is_none() && row.run_id.is_none() && row.last_observed_at.is_none() {
                 unused_end(tx, row)
             } else {
-                End::Used
+                used_end(row)
             }
         }),
         None => (parsed.kind == "run_finished").then_some(End::Unknown),
@@ -517,7 +517,17 @@ pub(super) fn record_observation(
 /// something else still needs that one.
 fn unused_end(tx: &crate::account_state::AccountCommand<'_>, row: &AccountAdmissionRow) -> End {
     let placed = crate::routing_v1::budget::placed_hold(&row.request_mode, &row.reply_json);
-    End::Unused(placed.filter(|hold| !tx.another_admission_needs_hold(row, &hold.hold_id)))
+    End::Unused {
+        placed: placed.filter(|hold| !tx.another_admission_needs_hold(row, &hold.hold_id)),
+        named: crate::routing_v1::budget::stored_hold(&row.reply_json),
+    }
+}
+
+/// The end of an admission that a run used.
+fn used_end(row: &AccountAdmissionRow) -> End {
+    End::Used {
+        named: crate::routing_v1::budget::stored_hold(&row.reply_json),
+    }
 }
 
 fn apply_credential_refused(
@@ -1379,7 +1389,7 @@ pub(super) fn release(params: &Value, principal: &str, ctx: &Ctx<'_>) -> OpReply
                 let end = if row.last_observed_at.is_none() {
                     unused_end(tx, &row)
                 } else {
-                    End::Used
+                    used_end(&row)
                 };
                 end.mark(&mut result);
             }

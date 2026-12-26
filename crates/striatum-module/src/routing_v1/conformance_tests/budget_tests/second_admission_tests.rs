@@ -213,7 +213,7 @@ async fn play(
 }
 
 async fn tracker(subject: &KitSubject, answers: Vec<Option<Value>>) -> Provider {
-    Provider::register(&subject.harness(), running_owner(), answers).await
+    Provider::register(&subject.harness(), searching_owner(), answers).await
 }
 
 #[tokio::test]
@@ -306,6 +306,8 @@ async fn a_move_places_its_first_hold_under_the_second_admission() {
     let answers = vec![
         allows_without_hold(),
         allows_without_hold(),
+        // The move looks for a hold of the run before it asks about its key.
+        allows_without_hold(),
         allows("example-hold-1"),
     ];
     let owner = tracker(&subject, answers).await;
@@ -315,7 +317,7 @@ async fn a_move_places_its_first_hold_under_the_second_admission() {
         (Grant(None), &[(VERDICT, SECOND)]),
         (Noted, NOTHING),
         (Noted, NOTHING),
-        (Moved, &[(VERDICT, SECOND)]),
+        (Moved, &[(VERDICT, SECOND), (VERDICT, SECOND)]),
         (Noted, NOTHING),
         (Noted, NOTHING),
         (Noted, NOTHING),
@@ -323,5 +325,8 @@ async fn a_move_places_its_first_hold_under_the_second_admission() {
     ];
     play(&runner, &owner, exchanges("moved"), &expected).await;
     let calls = owner.calls.lock().unwrap();
-    assert!(calls[2]["params"].get("hold_id").is_none(), "{calls:?}");
+    assert_eq!(calls[2]["params"]["est_cost_nanos"], 0, "{calls:?}");
+    assert!(calls[2]["params"].get("credential_id").is_none());
+    assert_eq!(calls[3]["params"]["credential_id"], OTHER_KEY);
+    assert!(calls[3]["params"].get("hold_id").is_none(), "{calls:?}");
 }
