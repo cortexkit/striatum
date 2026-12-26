@@ -599,7 +599,8 @@ pub(super) fn prepare(
         striatum_core::billing::plan_pays(
             fact.billing_plane.as_ref(),
             candidates.subscription_keys.contains(&key)
-                || candidates.key_plan_covered.contains(&key),
+                || (!catalog_targets.contains_key(&fact.provider_id)
+                    && candidates.key_plan_covered.contains(&key)),
         )
     });
     Ok(Attempt {

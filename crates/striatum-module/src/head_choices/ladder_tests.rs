@@ -396,7 +396,7 @@ fn borrowed_alias_requires_the_same_credential_membership_as_selection() {
         )
         .unwrap();
         let class = production.class(fact, false);
-        assert!(!class.subscription);
+        assert!(class.subscription);
         let usable_ids: Vec<_> = class
             .rows
             .iter()
@@ -417,7 +417,7 @@ fn borrowed_alias_requires_the_same_credential_membership_as_selection() {
             assert_eq!(
                 choices,
                 json!({"models":[{
-                    "provider":ALIAS, "model":"chat", "billing":"per_token",
+                    "provider":ALIAS, "model":"chat", "billing":"subscription",
                     "choices":[{"value":format!("{ALIAS}/chat")}]
                 }]})
             );

@@ -81,11 +81,7 @@ impl ClassContext {
     /// Whether the next request on this key has to be paid from bought credit,
     /// for the spending limit. A missing reading counts only where the settings
     /// say who may spend the provider's credit.
-    pub(in crate::account_selection) fn spends_bought_credit(
-        &self,
-        credential: &str,
-        fact: &ModelFact,
-    ) -> bool {
+    pub(crate) fn spends_bought_credit(&self, credential: &str, fact: &ModelFact) -> bool {
         self.credentials
             .listed_credentials()
             .iter()
