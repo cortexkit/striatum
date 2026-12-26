@@ -788,7 +788,7 @@ mod grand_family_tests {
             family("gpt-clone", Some("deepseek")).as_deref(),
             Some("deepseek")
         );
-        // Served strings are never silently normalized or discarded.
+        // A family that the catalog states is never silently changed or dropped.
         assert_eq!(
             family("m1", Some("Not Canonical")).as_deref(),
             Some("Not Canonical")
