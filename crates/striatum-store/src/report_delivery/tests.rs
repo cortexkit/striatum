@@ -465,7 +465,6 @@ fn commit(
             output_tokens: value as f64,
             observed_at: value as f64,
             input_tokens: None,
-            duration_ms: -1.0,
             reasoning_tokens: None,
             cached_read_tokens: None,
             cache_write_tokens: None,
