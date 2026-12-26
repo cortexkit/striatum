@@ -36,7 +36,16 @@ fn recording() -> PathBuf {
 
 /// The recorded requests and replies of one scenario, in order.
 fn exchanges(scenario: &str) -> Vec<Value> {
-    std::fs::read_to_string(recording().join(format!("{scenario}.routing.jsonl")))
+    read_exchanges(recording(), scenario)
+}
+
+fn release_exchanges(scenario: &str) -> Vec<Value> {
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("fixtures/broca-second-admission-v2");
+    read_exchanges(path, scenario)
+}
+
+fn read_exchanges(folder: PathBuf, scenario: &str) -> Vec<Value> {
+    std::fs::read_to_string(folder.join(format!("{scenario}.routing.jsonl")))
         .unwrap()
         .lines()
         .map(|line| serde_json::from_str(line).unwrap())
@@ -138,6 +147,7 @@ enum Answer {
     Moved,
     /// `continue` has the run wait, for this reason.
     Wait(&'static str),
+    Released(bool),
     Noted,
 }
 use Answer::*;
@@ -195,6 +205,18 @@ async fn play(
             Wait(code) => {
                 assert_eq!(result["kind"], "hold", "{about}");
                 assert_eq!(result["routing_code"], *code, "{about}");
+            }
+            Released(first) => {
+                assert_eq!(method, "route.account_release");
+                assert_eq!(result, &exchange["reply"]["result"], "{about}");
+                assert_eq!(
+                    result["release"],
+                    json!({
+                        "admission_id": FIRST, "state": "released",
+                        "released": first, "lease_ended": first,
+                    }),
+                    "{about}"
+                );
             }
             Noted => assert_eq!(method, "route.account_observe"),
         }
@@ -329,4 +351,90 @@ async fn a_move_places_its_first_hold_under_the_second_admission() {
     assert!(calls[2]["params"].get("credential_id").is_none());
     assert_eq!(calls[3]["params"]["credential_id"], OTHER_KEY);
     assert!(calls[3]["params"].get("hold_id").is_none(), "{calls:?}");
+}
+
+/// A lost reply can lead to two releases before the runner even learns of
+/// the conflict. Only the first release gives back the original reservation.
+#[tokio::test]
+async fn a_conflicting_repeat_after_two_releases_needs_a_new_id() {
+    let _clock = crate::InjectedClock::set(RECORDED_AT);
+    let (subject, runner) = computer("deepseek", &["apikey:deepseek"], &[]).await;
+    let owner = tracker(
+        &subject,
+        vec![
+            allows("example-hold-1"),
+            has_released(),
+            allows("example-hold-2"),
+        ],
+    )
+    .await;
+    let expected = [
+        (Grant(Some("example-hold-1")), &[(VERDICT, FIRST)] as Sent),
+        (Released(true), &[(RELEASE, "example-hold-1")]),
+        (Released(false), NOTHING),
+        (Refused("admission_conflict"), NOTHING),
+        (Released(false), NOTHING),
+        (Grant(Some("example-hold-2")), &[(VERDICT, SECOND)]),
+        (Noted, NOTHING),
+        (Noted, NOTHING),
+        (Noted, NOTHING),
+    ];
+    play(&runner, &owner, release_exchanges("conflict"), &expected).await;
+}
+
+#[tokio::test]
+async fn the_runner_releases_the_old_id_before_asking_again() {
+    let _clock = crate::InjectedClock::set(RECORDED_AT);
+    let (subject, runner) = computer("deepseek", &["apikey:example-paid"], &[]).await;
+    let owner = tracker(
+        &subject,
+        vec![
+            allows("example-hold-1"),
+            has_released(),
+            allows("example-hold-2"),
+        ],
+    )
+    .await;
+    let expected = [
+        (Grant(Some("example-hold-1")), &[(VERDICT, FIRST)] as Sent),
+        (Released(true), &[(RELEASE, "example-hold-1")]),
+        (Grant(Some("example-hold-2")), &[(VERDICT, SECOND)]),
+        (Noted, NOTHING),
+        (Noted, NOTHING),
+        (Noted, NOTHING),
+        (Noted, NOTHING),
+    ];
+    play(&runner, &owner, release_exchanges("asked-again"), &expected).await;
+}
+
+#[tokio::test]
+async fn releasing_the_unused_key_does_not_cancel_the_second_admissions_move() {
+    let _clock = crate::InjectedClock::set(RECORDED_AT);
+    let (subject, runner) = computer("anthropic", &[FIRST_KEY, OTHER_KEY], &[]).await;
+    let owner = tracker(
+        &subject,
+        vec![
+            allows_without_hold(),
+            allows_without_hold(),
+            allows_without_hold(),
+            allows("example-hold-1"),
+        ],
+    )
+    .await;
+    let expected = [
+        (Grant(None), &[(VERDICT, FIRST)] as Sent),
+        (Released(true), NOTHING),
+        (Grant(None), &[(VERDICT, SECOND)]),
+        (Noted, NOTHING),
+        (Noted, NOTHING),
+        (Moved, &[(VERDICT, SECOND), (VERDICT, SECOND)]),
+        (Noted, NOTHING),
+        (Noted, NOTHING),
+        (Noted, NOTHING),
+        (Noted, NOTHING),
+    ];
+    play(&runner, &owner, release_exchanges("moved"), &expected).await;
+    let calls = owner.calls.lock().unwrap();
+    assert_eq!(calls[2]["params"]["est_cost_nanos"], 0);
+    assert_eq!(calls[3]["params"]["credential_id"], OTHER_KEY);
 }
