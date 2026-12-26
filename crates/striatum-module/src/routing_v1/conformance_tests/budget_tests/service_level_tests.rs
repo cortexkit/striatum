@@ -2,6 +2,7 @@ use super::time_window_tests::{schedules_reply, WEEKDAY_PEAK};
 use super::*;
 use crate::fusiform_catalog::PlaneCatalog;
 use crate::routing_v1::budget::{Attempt, Budget, Question, Surface};
+use cortexkit_role_budget::BUDGET_RUN_ESTIMATE_CAPABILITY;
 use cortexkit_role_routing::errors::{Refusal, RefusalCode};
 use cortexkit_role_routing::service_tier::ServiceTier;
 use serde_json::Map;
@@ -167,17 +168,21 @@ async fn discounted_service_levels_hold_standard_even_with_a_linked_task_price()
     served.extend(rates("spot", 2, 4));
     let (subject, _) = tier_setup(served, Map::new(), false).await;
     let harness = subject.harness();
-    let owner = Provider::register(&harness, running_owner(), vec![Some(allow()); 2]).await;
+    let owner = Provider::register(
+        &harness,
+        super::unpriced_tests::owner_with(&[BUDGET_RUN_ESTIMATE_CAPABILITY]),
+        vec![Some(allow()); 2],
+    )
+    .await;
     for tier in ["flex", "spot"] {
         // The linked task price reflects the discount, not the pre-report reserve.
         let reply = synthetic_admit(&harness, tier, Some(0.002)).await.unwrap();
         assert_eq!(reply["budget_hold"]["hold_id"], HOLD);
         // 1,024 input tokens at $4/M + 64 output tokens at $8/M.
-        assert_eq!(
-            owner.calls.lock().unwrap().last().unwrap()["params"]["est_cost_nanos"],
-            4_608_000,
-            "{tier}"
-        );
+        let calls = owner.calls.lock().unwrap();
+        let ask = &calls.last().unwrap()["params"];
+        assert_eq!(ask["est_cost_nanos"], 4_608_000, "{tier}");
+        assert!(ask.get("est_covers").is_none(), "{ask}");
     }
     assert_eq!(owner.calls.lock().unwrap().len(), 2);
 }
@@ -189,7 +194,12 @@ async fn an_admission_asks_for_the_price_that_its_selection_answered() {
     use striatum_core::task_profile::{ProfileLevel, TaskProfile, TokenVector};
     let (subject, runner) = tier_setup(rates("standard", 4, 8), Map::new(), false).await;
     let harness = subject.harness();
-    let owner = Provider::register(&harness, running_owner(), vec![Some(allow())]).await;
+    let owner = Provider::register(
+        &harness,
+        super::unpriced_tests::owner_with(&[BUDGET_RUN_ESTIMATE_CAPABILITY]),
+        vec![Some(allow())],
+    )
+    .await;
     // Finished tasks used 500 input tokens, at $4/M.
     let profiles = |_: &str, _: f64, facts: &[ModelFact]| crate::select::TaskProfileLookup {
         profiles: facts
@@ -230,6 +240,7 @@ async fn an_admission_asks_for_the_price_that_its_selection_answered() {
     let calls = owner.calls.lock().unwrap();
     assert_eq!(calls.len(), 1, "{calls:?}");
     assert_eq!(calls[0]["params"]["est_cost_nanos"], 2_000_000);
+    assert_eq!(calls[0]["params"]["est_covers"], "run");
 }
 
 #[tokio::test]

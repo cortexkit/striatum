@@ -52,34 +52,42 @@ fn nanos(dollars: f64) -> u64 {
 /// when no price is known.
 pub(super) const UNPRICED_MINIMUM_NANOS: u64 = 1;
 
+impl Proposal {
+    fn price_multiplier(&self, now_ms: u64) -> f64 {
+        self.time_windows
+            .multiplier_at(i64::try_from(now_ms).unwrap_or(i64::MAX))
+            .unwrap_or(1.0)
+    }
+
+    /// The selection quotes a task, not the next model call's token counts.
+    pub(super) fn whole_run_estimate(&self, now_ms: u64) -> Option<Estimate> {
+        if !matches!(self.chosen_tier.as_deref(), None | Some("standard")) {
+            return None;
+        }
+        Some(Estimate {
+            rule: "linked_select_price",
+            nanos: Some(nanos(self.select_task_usd? * self.price_multiplier(now_ms))),
+        })
+    }
+}
+
 impl Budget {
-    /// Names no amount when no price is known at all.
+    /// Estimate the next step from its prompt and the catalog. Name no amount
+    /// when no price is known at all.
     ///
     /// `now_ms` is the admission instant. A provider that charges a multiple
     /// of its base rates during peak hours is held at that multiple: the
-    /// catalog rates and a linked selection's price are both base prices.
-    pub(super) fn estimate<'a>(
+    /// catalog rates are base prices.
+    pub(super) fn step_estimate<'a>(
         &self,
         proposal: &'a Proposal,
         now_ms: u64,
     ) -> Result<Estimate, &'a str> {
-        let multiplier = proposal
-            .time_windows
-            .multiplier_at(i64::try_from(now_ms).unwrap_or(i64::MAX))
-            .unwrap_or(1.0);
+        let multiplier = proposal.price_multiplier(now_ms);
         let tier = proposal
             .chosen_tier
             .as_deref()
             .filter(|tier| *tier != "standard");
-        if tier.is_none() {
-            if let Some(price) = proposal.select_task_usd {
-                return Ok(Estimate {
-                    rule: "linked_select_price",
-                    nanos: Some(nanos(price * multiplier)),
-                });
-            }
-        }
-
         let fact = proposal.fact.as_ref();
         let published = |tier| {
             let fact = fact.filter(|fact| fact.billing_plane.is_some())?;

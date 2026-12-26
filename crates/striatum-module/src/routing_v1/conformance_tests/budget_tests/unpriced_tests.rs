@@ -12,7 +12,7 @@ const UNPRICED_EXTEND: &str = "budget-unpriced-extend/v1";
 const ESTIMATE_REFUSED: &[u8] =
     include_bytes!("../../../../fixtures/budget-unpriced-v1/refusal-malformed.json");
 
-fn owner_with(capabilities: &[&str]) -> Value {
+pub(super) fn owner_with(capabilities: &[&str]) -> Value {
     let mut modules = running_owner();
     modules[0]["capabilities"]["provides"]
         .as_array_mut()
@@ -52,6 +52,7 @@ fn asked(owner: &Provider) -> Vec<Value> {
             assert_eq!(call["method"], "budget.verdict");
             let params = call["params"].clone();
             let without = params.get("est_cost_nanos").is_none();
+            assert!(params.get("est_covers").is_none(), "{params}");
             let read = decode_verdict_ask(&params).unwrap();
             assert_eq!(matches!(read, VerdictAsk::Unpriced(_)), without, "{params}");
             params
@@ -139,9 +140,11 @@ async fn an_extension_leaves_it_out_only_with_its_own_capability() {
         (&[UNPRICED, UNPRICED_EXTEND], None, None),
     ] {
         let (subject, runner) = unpriced_setup(false).await;
+        let mut capabilities = capabilities.to_vec();
+        capabilities.push(cortexkit_role_budget::BUDGET_RUN_ESTIMATE_CAPABILITY);
         let owner = Provider::register(
             &subject.harness(),
-            owner_with(capabilities),
+            owner_with(&capabilities),
             vec![Some(allow()), Some(allow())],
         )
         .await;

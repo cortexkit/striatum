@@ -3,13 +3,16 @@
 mod estimate;
 #[cfg(test)]
 mod key_tests;
+mod placement_estimates;
 mod transport;
 
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
-use cortexkit_role_budget::{CardPolicy, Kind, SpendLimitReached, Verdict, VerdictRequest};
+use cortexkit_role_budget::{
+    CardPolicy, EstCovers, Kind, SpendLimitReached, Verdict, VerdictRequest,
+};
 use cortexkit_role_routing::account::BudgetHold;
 use cortexkit_role_routing::account_continue::ContinueHold;
 use cortexkit_role_routing::errors::{Refusal, RefusalCode};
@@ -18,6 +21,7 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use striatum_core::ModelFact;
 
+use self::placement_estimates::{Placements, Reserve};
 use super::accounts::AdmissionError;
 use super::Caller;
 use crate::account_selection::OpReply;
@@ -89,6 +93,7 @@ struct State {
     continuation_pending: HashMap<Key, Standing>,
     refused: HashMap<Key, LastRefusal>,
     pending_cards: HashMap<Key, HashMap<String, PendingCard>>,
+    placements: Placements,
     unpriced: HashSet<(String, String)>,
 }
 
@@ -702,6 +707,7 @@ impl Budget {
             let mut state = self.0.lock().unwrap();
             state.standing.remove(&original);
             state.continuation_pending.remove(&original);
+            state.placements.forget(&original);
             state.refused.retain(|admission, refused| {
                 *admission != original && refused.run.as_ref() != Some(&original)
             });
@@ -987,17 +993,10 @@ impl Budget {
         let run_hold = run_key
             .as_ref()
             .and_then(|run| self.0.lock().unwrap().holds.get(run).cloned());
+        let endpoint = self.1.endpoint();
         let (request, mut unpriced, mut estimate) = if let Some(prior) = previous {
             (prior.request, prior.unpriced, prior.estimate)
         } else {
-            let estimate = match self.estimate(&proposal, now) {
-                Ok(estimate) => estimate,
-                Err(tier) => {
-                    let refusal = missing_quote(tier);
-                    self.release_unused(allowed).await;
-                    return Attempt::Answered(R::refused(refusal));
-                }
-            };
             // Budget matches priced spend to the original run id. Under
             // budget/v1's repeat rule, a no-hold allow is checked again, but
             // an allow that placed a hold (even if we timed out) replays it.
@@ -1027,8 +1026,59 @@ impl Budget {
                     "a spending admission id must be 1–128 printable ASCII bytes",
                 )));
             }
+            let hold_id = if continuation {
+                existing_hold.as_ref()
+            } else {
+                run_hold
+                    .as_ref()
+                    .filter(|_| proposal.run.as_ref().is_some_and(|run| !run.stays))
+            }
+            .map(|run| run.hold.hold_id.clone());
+            let known = if hold_id.is_none() {
+                let id = (original.0.clone(), request_id.clone());
+                self.0.lock().unwrap().placements.get(&id)
+            } else {
+                None
+            };
+            let whole_run = match (&allowed, known) {
+                (Some(allowed), _) => allowed.asked.est_covers.is_some(),
+                (None, Some(reserve)) => reserve.whole_run,
+                (None, None) => {
+                    !continuation
+                        && proposal.run.is_none()
+                        && hold_id.is_none()
+                        && endpoint
+                            .as_ref()
+                            .is_ok_and(|owner| owner.accepts_run_estimate())
+                }
+            };
+            // If settings changed after the owner placed a hold, price the new
+            // proposal to check that the hold still fits. Other repeats keep
+            // the amount we asked for.
+            let remembered = known
+                .filter(|_| allowed.is_none())
+                .and_then(|reserve| reserve.priced);
+            let estimate = remembered.or_else(|| {
+                whole_run
+                    .then(|| proposal.whole_run_estimate(now))
+                    .flatten()
+            });
+            let (estimate, whole_run) = match estimate {
+                Some(estimate) => (estimate, whole_run),
+                None => match self.step_estimate(&proposal, now) {
+                    Ok(estimate) => (estimate, false),
+                    Err(tier) => {
+                        let refusal = missing_quote(tier);
+                        self.release_unused(allowed).await;
+                        return Attempt::Answered(R::refused(refusal));
+                    }
+                },
+            };
             let nanos = estimate.nanos.unwrap_or(estimate::UNPRICED_MINIMUM_NANOS);
             let mut request = VerdictRequest::new(request_id, Kind::Model, nanos);
+            if whole_run {
+                request = request.with_est_covers(EstCovers::Run);
+            }
             request.decision_id = Some(
                 if surface == Surface::RoutingV1 {
                     proposal.select_id.as_ref().unwrap_or(&proposal.decision_id)
@@ -1045,14 +1095,7 @@ impl Budget {
                 .scope
                 .as_ref()
                 .and_then(|scope| scope.project_id.clone());
-            request.hold_id = if continuation {
-                existing_hold.as_ref()
-            } else {
-                run_hold
-                    .as_ref()
-                    .filter(|_| proposal.run.as_ref().is_some_and(|run| !run.stays))
-            }
-            .map(|run| run.hold.hold_id.clone());
+            request.hold_id = hold_id;
             request.card = card;
             (request, estimate.nanos.is_none(), estimate)
         };
@@ -1076,7 +1119,23 @@ impl Budget {
                 };
                 (Some(allowed.endpoint), Some(hold))
             }
-            None => self.1.verdict(&request, &mut unpriced).await,
+            None => {
+                if request.hold_id.is_none()
+                    && endpoint.as_ref().is_ok_and(|owner| {
+                        request.est_covers.is_none() || owner.accepts_run_estimate()
+                    })
+                {
+                    let id = (original.0.clone(), request.request_id.clone());
+                    self.0.lock().unwrap().placements.remember(
+                        id,
+                        Reserve {
+                            priced: estimate.nanos.map(|_| estimate),
+                            whole_run: request.est_covers.is_some(),
+                        },
+                    );
+                }
+                self.1.verdict(endpoint, &request, &mut unpriced).await
+            }
         };
         if estimate.nanos.is_none() && !unpriced {
             estimate = Estimate {

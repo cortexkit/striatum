@@ -5,7 +5,8 @@ use std::time::Duration;
 use cortexkit_role_budget::{
     decode_verdict_reply, decode_withdraw_reply, ReleaseRequest, ReplyDecodeError,
     UnpricedVerdictRequest, Verdict, VerdictRequest, WithdrawReply, WithdrawRequest,
-    BUDGET_UNPRICED_CAPABILITY, BUDGET_UNPRICED_EXTEND_CAPABILITY, CONTRACT, MALFORMED,
+    BUDGET_RUN_ESTIMATE_CAPABILITY, BUDGET_UNPRICED_CAPABILITY, BUDGET_UNPRICED_EXTEND_CAPABILITY,
+    CONTRACT, MALFORMED,
 };
 use serde_json::{json, Value};
 use subc_client_rs::{CallError, CallOptions, NotSentCause, OutcomeUnknownCause, SubcConsumer};
@@ -42,6 +43,7 @@ struct Owner {
     unpriced: bool,
     /// It also accepts such a request for a hold that is already open.
     unpriced_extend: bool,
+    run_estimate: bool,
 }
 
 impl State {
@@ -110,6 +112,10 @@ impl Endpoint {
         &self.owner.module
     }
 
+    pub(super) fn accepts_run_estimate(&self) -> bool {
+        self.owner.run_estimate
+    }
+
     async fn call(
         &self,
         method: &str,
@@ -141,6 +147,7 @@ impl Endpoint {
             && (request.hold_id.is_none() || self.owner.unpriced_extend)
             && request.max_cost_nanos.is_none()
             && request.media.is_none()
+            && request.est_covers.is_none()
     }
 
     /// Ask for a verdict. `unpriced` says to leave the estimate out, and is
@@ -150,6 +157,9 @@ impl Endpoint {
         request: &VerdictRequest,
         unpriced: &mut bool,
     ) -> Result<Verdict, Cow<'static, str>> {
+        if request.est_covers.is_some() && !self.accepts_run_estimate() {
+            return Err("owner_cannot_read_run_estimate".into());
+        }
         let accepted = self.accepts_without_estimate(request);
         *unpriced &= accepted;
         let mut answer = self.ask(request, *unpriced).await;
@@ -219,11 +229,16 @@ fn catalog_owner(modules: &Value) -> Option<Owner> {
             module: module["module_id"].as_str()?.to_owned(),
             unpriced: provides(BUDGET_UNPRICED_CAPABILITY),
             unpriced_extend: provides(BUDGET_UNPRICED_EXTEND_CAPABILITY),
+            run_estimate: provides(BUDGET_RUN_ESTIMATE_CAPABILITY),
         })
     })
 }
 
 impl Transport {
+    pub(super) fn endpoint(&self) -> Result<Endpoint, &'static str> {
+        self.0.lock().unwrap().endpoint()
+    }
+
     pub(super) fn replace_catalog(&self, modules: &Value, consumer: &Arc<SubcConsumer>) {
         let owner = catalog_owner(modules);
         let mut state = self.0.lock().unwrap();
@@ -292,10 +307,12 @@ impl Transport {
     /// without a Spending Tracker, it wasn't.
     pub(super) async fn verdict(
         &self,
+        endpoint: Result<Endpoint, &'static str>,
         request: &VerdictRequest,
         unpriced: &mut bool,
     ) -> (Option<Endpoint>, Option<Verdict>) {
-        let endpoint = self.0.lock().unwrap().endpoint();
+        // Use the same catalog entry that chose the estimate. A replacement
+        // can declare different capabilities even under the same module id.
         let answered = match &endpoint {
             Ok(endpoint) => timeout(DEADLINE, endpoint.verdict(request, unpriced))
                 .await
