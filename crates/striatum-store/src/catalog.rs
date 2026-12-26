@@ -1173,10 +1173,10 @@ impl crate::AccountTx<'_> {
         let retained_json =
             serde_json::to_string(&retained.iter().collect::<Vec<_>>()).map_err(err)?;
         self.command_sql(|connection: &Connection| {
-                let tx = connection;
-                if complete_snapshot {
-                    tx.execute(
-                        "UPDATE model_facts
+            let tx = connection;
+            if complete_snapshot {
+                tx.execute(
+                    "UPDATE model_facts
                          SET facts_source = 'fusiform', fusiform_version = ?1,
                              fusiform_present = 0, updated_at = ?2
                          WHERE NOT EXISTS (
@@ -1184,226 +1184,232 @@ impl crate::AccountTx<'_> {
                            WHERE json_extract(kept.value, '$[0]') = model_facts.provider_id
                              AND json_extract(kept.value, '$[1]') = model_facts.model_id
                          )",
-                        params![cursor.catalog_version, now_ms(), retained_json],
-                    )?;
+                    params![cursor.catalog_version, now_ms(), retained_json],
+                )?;
+            }
+            // Every stored (provider, model) pair, read once for the whole
+            // batch. A live catalog carries thousands of entries, and asking
+            // SQLite per entry whether its pair or its provider is already
+            // stored cost two counting queries each. A row minted below is
+            // added here too, so a later entry in the same batch sees it
+            // exactly as a fresh query would.
+            let mut stored_models: HashMap<String, HashSet<String>> = HashMap::new();
+            {
+                let mut statement = tx.prepare("SELECT provider_id, model_id FROM model_facts")?;
+                let pairs = statement.query_map([], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                })?;
+                for pair in pairs {
+                    let (provider_id, model_id) = pair?;
+                    stored_models
+                        .entry(provider_id)
+                        .or_default()
+                        .insert(model_id);
                 }
-                // Every stored (provider, model) pair, read once for the whole
-                // batch. A live catalog carries thousands of entries, and asking
-                // SQLite per entry whether its pair or its provider is already
-                // stored cost two counting queries each. A row minted below is
-                // added here too, so a later entry in the same batch sees it
-                // exactly as a fresh query would.
-                let mut stored_models: HashMap<String, HashSet<String>> = HashMap::new();
-                {
-                    let mut statement =
-                        tx.prepare("SELECT provider_id, model_id FROM model_facts")?;
-                    let pairs = statement.query_map([], |row| {
-                        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-                    })?;
-                    for pair in pairs {
-                        let (provider_id, model_id) = pair?;
-                        stored_models.entry(provider_id).or_default().insert(model_id);
-                    }
+            }
+            let mut insert_fact = tx.prepare(
+                "INSERT INTO model_facts (
+                   route_key, capacity_key, provider_id, model_id, variant, family,
+                   scores_json, context_window, max_output_tokens, cost_tier,
+                   cost_per_mtok_out, input_rate, cache_read_rate,
+                   cache_write_rate, reasoning_rate, supports_vision,
+                   supports_tool_use, prompt_defaults_json, confidence, notes,
+                    speed_multiplier, excluded, source, updated_at,
+                    facts_source, fusiform_version,
+                   fusiform_present, context_window_source,
+                   max_output_tokens_source, cost_tier_source,
+                   cost_per_mtok_out_source, supports_vision_source,
+                   supports_tool_use_source, auth_methods_json,
+                   reasoning_efforts_json, canonical_id, upstream_status, model_type, model_kind,
+                   login_methods_documented, mode_of_mode, mode_of_model_id, named_only
+                 ) VALUES (
+                   ?1, ?1, ?2, ?3, NULL, NULL, ?4, ?5, ?6, ?7,
+                   ?8, ?9, ?10, ?11, ?12, ?13, ?14, NULL, 'unknown',
+                   'discovered by Fusiform; awaiting operator score placement',
+                    NULL, 0, 'unscored', ?15,
+                   'fusiform', ?16, ?17,
+                   'fusiform', 'fusiform', 'fusiform', 'fusiform',
+                    'fusiform', 'fusiform', ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27
+                 )",
+            )?;
+            let mut update_fact = tx.prepare(
+                "UPDATE model_facts SET
+                   context_window = CASE WHEN context_window_source = 'override'
+                     THEN context_window ELSE ?1 END,
+                   max_output_tokens = CASE WHEN max_output_tokens_source = 'override'
+                     THEN max_output_tokens ELSE ?2 END,
+                   cost_tier = CASE WHEN cost_tier_source = 'override'
+                     THEN cost_tier ELSE ?3 END,
+                   cost_per_mtok_out = CASE WHEN cost_per_mtok_out_source = 'override'
+                     THEN cost_per_mtok_out ELSE ?4 END,
+                   input_rate = ?5,
+                   cache_read_rate = ?6,
+                   cache_write_rate = ?7,
+                   reasoning_rate = ?8,
+                   supports_vision = CASE WHEN supports_vision_source = 'override'
+                     THEN supports_vision ELSE ?9 END,
+                   supports_tool_use = CASE WHEN supports_tool_use_source = 'override'
+                     THEN supports_tool_use ELSE ?10 END,
+                   context_window_source = CASE WHEN context_window_source = 'override'
+                     THEN context_window_source ELSE 'fusiform' END,
+                   max_output_tokens_source = CASE WHEN max_output_tokens_source = 'override'
+                     THEN max_output_tokens_source ELSE 'fusiform' END,
+                   cost_tier_source = CASE WHEN cost_tier_source = 'override'
+                     THEN cost_tier_source ELSE 'fusiform' END,
+                   cost_per_mtok_out_source = CASE WHEN cost_per_mtok_out_source = 'override'
+                     THEN cost_per_mtok_out_source ELSE 'fusiform' END,
+                   supports_vision_source = CASE WHEN supports_vision_source = 'override'
+                     THEN supports_vision_source ELSE 'fusiform' END,
+                   supports_tool_use_source = CASE WHEN supports_tool_use_source = 'override'
+                     THEN supports_tool_use_source ELSE 'fusiform' END,
+                   facts_source = 'fusiform', fusiform_version = ?11,
+                   fusiform_present = ?12, updated_at = ?13,
+                   auth_methods_json = ?16, reasoning_efforts_json = ?17,
+                   canonical_id = ?18, upstream_status = ?19,
+                   model_type = ?20, model_kind = ?21, login_methods_documented = ?22,
+                   mode_of_mode = ?23, mode_of_model_id = ?24, named_only = ?25
+                 WHERE provider_id = ?14 AND model_id = ?15",
+            )?;
+            let mut update_lineage = tx.prepare(
+                "UPDATE model_facts SET family = ?1, family_source = ?2, catalog_efforts_json = ?5
+                 WHERE provider_id = ?3 AND model_id = ?4",
+            )?;
+            for fact in facts {
+                if fact.mode_of.is_none() && fact.model_id.ends_with("-fast") {
+                    // Keep the legacy exclusion for unmarked IDs that the request service rejects.
+                    continue;
                 }
-                for fact in facts {
-                    if fact.mode_of.is_none() && fact.model_id.ends_with("-fast") {
-                        // Keep the legacy exclusion for unmarked IDs that the request service rejects.
+                if fact.provider_id.trim().is_empty() || fact.model_id.trim().is_empty() {
+                    return Err(rusqlite::Error::InvalidParameterName(
+                        "Fusiform provider/model identity must be non-empty".to_string(),
+                    ));
+                }
+                let auth_methods_json = fact
+                    .auth_methods
+                    .as_ref()
+                    .map(serde_json::to_string)
+                    .transpose()
+                    .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
+                let reasoning_efforts_json = fact
+                    .reasoning_efforts
+                    .as_ref()
+                    .map(serde_json::to_string)
+                    .transpose()
+                    .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
+                let route_key =
+                    striatum_core::make_route_key(&fact.provider_id, &fact.model_id, None);
+                let pair_stored = stored_models
+                    .get(&fact.provider_id)
+                    .is_some_and(|models| models.contains(&fact.model_id));
+                let (mode_of_mode, mode_of_model_id) = mode_of_columns(fact.mode_of.as_ref());
+                if !pair_stored {
+                    // A model first seen already withdrawn has nothing to route and
+                    // nothing for the operator to place; minting it would only add a
+                    // dead row per retired model under every routed provider.
+                    if !fact.present {
                         continue;
                     }
-                    if fact.provider_id.trim().is_empty() || fact.model_id.trim().is_empty() {
-                        return Err(rusqlite::Error::InvalidParameterName(
-                            "Fusiform provider/model identity must be non-empty".to_string(),
-                        ));
+                    // Discover models only under providers already in the store
+                    // or authorized by credential metadata or a score placement.
+                    // Importing every provider would store thousands of
+                    // unrelated rows and deepen every selection's candidate scan.
+                    let known_provider = stored_models.contains_key(&fact.provider_id);
+                    if !known_provider && !mapped_providers.contains(&fact.provider_id) {
+                        continue;
                     }
-                    let auth_methods_json = fact
-                        .auth_methods
-                        .as_ref()
-                        .map(serde_json::to_string)
-                        .transpose()
-                        .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
-                    let reasoning_efforts_json = fact
-                        .reasoning_efforts
-                        .as_ref()
-                        .map(serde_json::to_string)
-                        .transpose()
-                        .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
-                    let route_key = striatum_core::make_route_key(
-                        &fact.provider_id,
-                        &fact.model_id,
-                        None,
-                    );
-                    let pair_stored = stored_models
-                        .get(&fact.provider_id)
-                        .is_some_and(|models| models.contains(&fact.model_id));
-                    let (mode_of_mode, mode_of_model_id) = mode_of_columns(fact.mode_of.as_ref());
-                    if !pair_stored {
-                        // A model first seen already withdrawn has nothing to route and
-                        // nothing for the operator to place; minting it would only add a
-                        // dead row per retired model under every routed provider.
-                        if !fact.present {
-                            continue;
-                        }
-                        // Discover models only under providers already in the store
-                        // or authorized by credential metadata or a score placement.
-                        // Importing every provider would store thousands of
-                        // unrelated rows and deepen every selection's candidate scan.
-                        let known_provider = stored_models.contains_key(&fact.provider_id);
-                        if !known_provider && !mapped_providers.contains(&fact.provider_id) {
-                            continue;
-                        }
-                        tx.execute(
-                            "INSERT INTO model_facts (
-                               route_key, capacity_key, provider_id, model_id, variant, family,
-                               scores_json, context_window, max_output_tokens, cost_tier,
-                               cost_per_mtok_out, input_rate, cache_read_rate,
-                               cache_write_rate, reasoning_rate, supports_vision,
-                               supports_tool_use, prompt_defaults_json, confidence, notes,
-                                speed_multiplier, excluded, source, updated_at,
-                                facts_source, fusiform_version,
-                               fusiform_present, context_window_source,
-                               max_output_tokens_source, cost_tier_source,
-                               cost_per_mtok_out_source, supports_vision_source,
-                               supports_tool_use_source, auth_methods_json,
-                               reasoning_efforts_json, canonical_id, upstream_status, model_type, model_kind,
-                               login_methods_documented, mode_of_mode, mode_of_model_id, named_only
-                             ) VALUES (
-                               ?1, ?1, ?2, ?3, NULL, NULL, ?4, ?5, ?6, ?7,
-                               ?8, ?9, ?10, ?11, ?12, ?13, ?14, NULL, 'unknown',
-                               'discovered by Fusiform; awaiting operator score placement',
-                                NULL, 0, 'unscored', ?15,
-                               'fusiform', ?16, ?17,
-                               'fusiform', 'fusiform', 'fusiform', 'fusiform',
-                                'fusiform', 'fusiform', ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27
-                             )",
-                            params![
-                                route_key,
-                                fact.provider_id,
-                                fact.model_id,
-                                scores_json,
-                                fact.context_window,
-                                fact.max_output_tokens.map(bind_u64).transpose()?,
-                                fact.cost_tier,
-                                fact.cost_per_mtok_out,
-                                fact.input_rate,
-                                fact.cache_read_rate,
-                                fact.cache_write_rate,
-                                fact.reasoning_rate,
-                                bool_to_int(fact.supports_vision),
-                                bool_to_int(fact.supports_tool_use),
-                                now_ms(),
-                                cursor.catalog_version,
-                                if fact.present { 1_i64 } else { 0_i64 },
-                                auth_methods_json,
-                                reasoning_efforts_json,
-                                fact.canonical_id,
-                                fact.upstream_status,
-                                fact.model_type,
-                                fact.model_kind,
-                                fact.login_methods_documented,
-                                mode_of_mode,
-                                mode_of_model_id,
-                                fact.named_only,
-                            ],
-                        )?;
-                        stored_models
-                            .entry(fact.provider_id.clone())
-                            .or_default()
-                            .insert(fact.model_id.clone());
-                        // The model_facts insert trigger has already created this route's
-                        // state row, inheriting any live provider wall and its cause.
-                        derive_provider_key(&fact.provider_id).ok_or_else(|| {
-                            rusqlite::Error::InvalidParameterName(format!(
-                                "provider {} has no canonical key",
-                                fact.provider_id
-                            ))
-                        })?;
-                    } else {
-                        tx.execute(
-                            "UPDATE model_facts SET
-                               context_window = CASE WHEN context_window_source = 'override'
-                                 THEN context_window ELSE ?1 END,
-                               max_output_tokens = CASE WHEN max_output_tokens_source = 'override'
-                                 THEN max_output_tokens ELSE ?2 END,
-                               cost_tier = CASE WHEN cost_tier_source = 'override'
-                                 THEN cost_tier ELSE ?3 END,
-                               cost_per_mtok_out = CASE WHEN cost_per_mtok_out_source = 'override'
-                                 THEN cost_per_mtok_out ELSE ?4 END,
-                               input_rate = ?5,
-                               cache_read_rate = ?6,
-                               cache_write_rate = ?7,
-                               reasoning_rate = ?8,
-                               supports_vision = CASE WHEN supports_vision_source = 'override'
-                                 THEN supports_vision ELSE ?9 END,
-                               supports_tool_use = CASE WHEN supports_tool_use_source = 'override'
-                                 THEN supports_tool_use ELSE ?10 END,
-                               context_window_source = CASE WHEN context_window_source = 'override'
-                                 THEN context_window_source ELSE 'fusiform' END,
-                               max_output_tokens_source = CASE WHEN max_output_tokens_source = 'override'
-                                 THEN max_output_tokens_source ELSE 'fusiform' END,
-                               cost_tier_source = CASE WHEN cost_tier_source = 'override'
-                                 THEN cost_tier_source ELSE 'fusiform' END,
-                               cost_per_mtok_out_source = CASE WHEN cost_per_mtok_out_source = 'override'
-                                 THEN cost_per_mtok_out_source ELSE 'fusiform' END,
-                               supports_vision_source = CASE WHEN supports_vision_source = 'override'
-                                 THEN supports_vision_source ELSE 'fusiform' END,
-                               supports_tool_use_source = CASE WHEN supports_tool_use_source = 'override'
-                                 THEN supports_tool_use_source ELSE 'fusiform' END,
-                               facts_source = 'fusiform', fusiform_version = ?11,
-                               fusiform_present = ?12, updated_at = ?13,
-                               auth_methods_json = ?16, reasoning_efforts_json = ?17,
-                               canonical_id = ?18, upstream_status = ?19,
-                               model_type = ?20, model_kind = ?21, login_methods_documented = ?22,
-                               mode_of_mode = ?23, mode_of_model_id = ?24, named_only = ?25
-                             WHERE provider_id = ?14 AND model_id = ?15",
-                            params![
-                                fact.context_window,
-                                fact.max_output_tokens.map(bind_u64).transpose()?,
-                                fact.cost_tier,
-                                fact.cost_per_mtok_out,
-                                fact.input_rate,
-                                fact.cache_read_rate,
-                                fact.cache_write_rate,
-                                fact.reasoning_rate,
-                                bool_to_int(fact.supports_vision),
-                                bool_to_int(fact.supports_tool_use),
-                                cursor.catalog_version,
-                                if fact.present { 1_i64 } else { 0_i64 },
-                                now_ms(),
-                                fact.provider_id,
-                                fact.model_id,
-                                auth_methods_json,
-                                reasoning_efforts_json,
-                                fact.canonical_id,
-                                fact.upstream_status,
-                                fact.model_type,
-                                fact.model_kind,
-                                fact.login_methods_documented,
-                                mode_of_mode,
-                                mode_of_model_id,
-                                fact.named_only,
-                            ],
-                        )?;
-                    }
-                    // Lineage is catalog-owned even when a row previously carried
-                    // an operator family or a glob-derived family. Update variants too.
-                    let catalog_efforts_json = fact.catalog_efforts.as_ref()
-                        .map(serde_json::to_string).transpose()
-                        .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
-                    tx.execute(
-                        "UPDATE model_facts SET family = ?1, family_source = ?2, catalog_efforts_json = ?5
-                         WHERE provider_id = ?3 AND model_id = ?4",
-                        params![
-                            fact.lineage,
-                            if fact.lineage.is_some() { "curated" } else { "absent" },
-                            fact.provider_id,
-                            fact.model_id,
-                            catalog_efforts_json,
-                        ],
-                    )?;
+                    insert_fact.execute(params![
+                        route_key,
+                        fact.provider_id,
+                        fact.model_id,
+                        scores_json,
+                        fact.context_window,
+                        fact.max_output_tokens.map(bind_u64).transpose()?,
+                        fact.cost_tier,
+                        fact.cost_per_mtok_out,
+                        fact.input_rate,
+                        fact.cache_read_rate,
+                        fact.cache_write_rate,
+                        fact.reasoning_rate,
+                        bool_to_int(fact.supports_vision),
+                        bool_to_int(fact.supports_tool_use),
+                        now_ms(),
+                        cursor.catalog_version,
+                        if fact.present { 1_i64 } else { 0_i64 },
+                        auth_methods_json,
+                        reasoning_efforts_json,
+                        fact.canonical_id,
+                        fact.upstream_status,
+                        fact.model_type,
+                        fact.model_kind,
+                        fact.login_methods_documented,
+                        mode_of_mode,
+                        mode_of_model_id,
+                        fact.named_only,
+                    ])?;
+                    stored_models
+                        .entry(fact.provider_id.clone())
+                        .or_default()
+                        .insert(fact.model_id.clone());
+                    // The insert trigger seeds the new route's state with the
+                    // provider's quota pressure and last error, if any.
+                    derive_provider_key(&fact.provider_id).ok_or_else(|| {
+                        rusqlite::Error::InvalidParameterName(format!(
+                            "provider {} has no canonical key",
+                            fact.provider_id
+                        ))
+                    })?;
+                } else {
+                    update_fact.execute(params![
+                        fact.context_window,
+                        fact.max_output_tokens.map(bind_u64).transpose()?,
+                        fact.cost_tier,
+                        fact.cost_per_mtok_out,
+                        fact.input_rate,
+                        fact.cache_read_rate,
+                        fact.cache_write_rate,
+                        fact.reasoning_rate,
+                        bool_to_int(fact.supports_vision),
+                        bool_to_int(fact.supports_tool_use),
+                        cursor.catalog_version,
+                        if fact.present { 1_i64 } else { 0_i64 },
+                        now_ms(),
+                        fact.provider_id,
+                        fact.model_id,
+                        auth_methods_json,
+                        reasoning_efforts_json,
+                        fact.canonical_id,
+                        fact.upstream_status,
+                        fact.model_type,
+                        fact.model_kind,
+                        fact.login_methods_documented,
+                        mode_of_mode,
+                        mode_of_model_id,
+                        fact.named_only,
+                    ])?;
                 }
-                crate::block_state::model_retirement::clear_confirmed_retirements(tx, facts)?;
-                tx.execute(
-                    "INSERT INTO fusiform_catalog_cursor (
+                // Lineage is catalog-owned even when a row previously carried
+                // an operator family or a glob-derived family. Update variants too.
+                let catalog_efforts_json = fact
+                    .catalog_efforts
+                    .as_ref()
+                    .map(serde_json::to_string)
+                    .transpose()
+                    .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
+                update_lineage.execute(params![
+                    fact.lineage,
+                    if fact.lineage.is_some() {
+                        "curated"
+                    } else {
+                        "absent"
+                    },
+                    fact.provider_id,
+                    fact.model_id,
+                    catalog_efforts_json,
+                ])?;
+            }
+            crate::block_state::model_retirement::clear_confirmed_retirements(tx, facts)?;
+            tx.execute(
+                "INSERT INTO fusiform_catalog_cursor (
                        singleton, catalog_version, resolved_at_ms, updated_at, trust_id
                      ) VALUES (1, ?1, ?2, ?3, ?4)
                      ON CONFLICT(singleton) DO UPDATE SET
@@ -1411,16 +1417,16 @@ impl crate::AccountTx<'_> {
                        resolved_at_ms = excluded.resolved_at_ms,
                        updated_at = excluded.updated_at,
                        trust_id = excluded.trust_id",
-                    params![
-                        cursor.catalog_version,
-                        cursor.resolved_at_ms,
-                        now_ms(),
-                        cursor.trust_id
-                    ],
-                )?;
-                Ok(())
-            })
-            .map_err(err)
+                params![
+                    cursor.catalog_version,
+                    cursor.resolved_at_ms,
+                    now_ms(),
+                    cursor.trust_id
+                ],
+            )?;
+            Ok(())
+        })
+        .map_err(err)
     }
 
     pub fn upsert_fact(&self, fact: &ModelFact, source: FactSource) -> RouteStateResult<()> {
@@ -1565,6 +1571,28 @@ mod tests {
             )
             .unwrap();
         store
+    }
+
+    #[test]
+    fn catalog_update_seeks_both_parts_of_the_model_pair() {
+        let scratch = cortexkit_test_support::ScratchDir::new("catalog-pair-plan");
+        let store = fingerprint_test_store(&scratch, "catalog-pair-plan");
+        let plan: String = store
+            .store
+            .with_conn(|conn| {
+                conn.query_row(
+                    "EXPLAIN QUERY PLAN UPDATE model_facts SET updated_at=?1
+                     WHERE provider_id=?2 AND model_id=?3",
+                    params![1_i64, "fingerprint", "existing"],
+                    |row| row.get(3),
+                )
+            })
+            .unwrap();
+        assert!(
+            plan.starts_with("SEARCH model_facts USING INDEX model_facts_by_provider_model")
+                && plan.contains("(provider_id=? AND model_id=?)"),
+            "{plan}"
+        );
     }
 
     /// The fingerprint hashed from `model_facts` as it is now, bypassing the cache.
