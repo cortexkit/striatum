@@ -46,20 +46,42 @@ fn principal() -> String {
 /// The form that `test-vectors/route-budget-requests-v1.1/README.md` gives the id
 /// under which a move extends the run's hold,
 /// written out here so that a change of it fails.
-pub(super) fn extension_id(run: &str, kind: &str, step: &str, credential: &str) -> String {
-    let mut hash = Sha256::new();
-    for part in [
+pub(super) fn extension_id(
+    run: &str,
+    kind: &str,
+    step: &str,
+    ask: &Value,
+    nanos: Option<u64>,
+) -> String {
+    let mut parts: Vec<_> = [
         "striatum/budget-move/v1",
         &principal(),
         run,
         kind,
         step,
-        credential,
+        ask["credential_id"].as_str().unwrap(),
+        ask["hold_id"].as_str().unwrap(),
+    ]
+    .map(|part| part.as_bytes().to_vec())
+    .into_iter()
+    .collect();
+    for optional in [
+        ask["agent_id"].as_str().map(|id| id.as_bytes().to_vec()),
+        ask["project_id"].as_str().map(|id| id.as_bytes().to_vec()),
+        nanos.map(|cost| cost.to_le_bytes().to_vec()),
     ] {
-        hash.update((part.len() as u64).to_le_bytes());
-        hash.update(part);
+        match optional {
+            None => parts.push(vec![0]),
+            Some(bytes) => parts.extend([vec![1], bytes]),
+        }
     }
-    format!("move-{:x}", hash.finalize())
+    // These fixtures use standard speed, on a key that pays per call.
+    parts.extend([b"standard".to_vec(), vec![0]]);
+    let bytes: Vec<_> = parts
+        .into_iter()
+        .flat_map(|part| (part.len() as u64).to_le_bytes().into_iter().chain(part))
+        .collect();
+    format!("move-{:x}", Sha256::digest(bytes))
 }
 
 async fn three_keys() -> (KitSubject, Route) {
@@ -124,7 +146,7 @@ fn again(form: Form, params: &Value, attempt: usize) -> Value {
     params
 }
 
-fn extension(form: Form, params: &Value, credential: &Value) -> String {
+fn extension(form: Form, params: &Value, ask: &Value) -> String {
     let (kind, step) = match form {
         Continue => ("continuation", &params["selection_id"]),
         _ => ("reassignment", &params["admission_id"]),
@@ -133,7 +155,8 @@ fn extension(form: Form, params: &Value, credential: &Value) -> String {
         RUN,
         kind,
         step.as_str().unwrap(),
-        credential.as_str().unwrap(),
+        ask,
+        Some(ask["est_cost_nanos"].as_u64().unwrap()),
     )
 }
 
@@ -251,10 +274,7 @@ async fn a_hold_found_after_a_restart_doesnt_hide_the_new_keys_limit() {
         checks_new_key(&asked[2], &first);
         let ask = &asked[2]["params"];
         assert_eq!(ask["hold_id"], HOLD);
-        assert_eq!(
-            ask["request_id"],
-            extension(form, &params, &ask["credential_id"])
-        );
+        assert_eq!(ask["request_id"], extension(form, &params, ask));
 
         // The hold is known again, so the next attempt only asks about the key.
         let params = again(form, &params, 2);
@@ -616,13 +636,188 @@ async fn a_repeated_move_keeps_its_id_for_the_same_key_only() {
             let ids = [2, 4].map(|call: usize| {
                 let ask = &asked[call]["params"];
                 assert_eq!(ask["hold_id"], HOLD);
-                let id = extension(form, &params, &ask["credential_id"]);
+                let id = extension(form, &params, ask);
                 assert_eq!(ask["request_id"], json!(id), "{form:?}");
                 id
             });
             assert_eq!(ids[0] == ids[1], same_key, "{form:?}: {asked:?}");
         }
     }
+}
+
+fn set_input_rate(subject: &KitSubject, rate: f64) {
+    super::pricing_tests::set_rates(
+        subject,
+        [Some(rate), Some(0.0)],
+        &[("rate.input", rate), ("rate.output", 0.0)],
+    );
+}
+
+/// A lost placement can leave the tracker with a grant that routing never used.
+/// The tracker looks up the old grant by id regardless of the amount re-asked.
+#[tokio::test]
+async fn a_repeated_move_checks_a_changed_price_even_for_the_same_key() {
+    for form in FORMS {
+        for recover_first in [false, true] {
+            for retry_rate in [2.0, 3.0, 1.0] {
+                let (subject, runner) = three_keys().await;
+                set_input_rate(&subject, 2.0);
+                let (grant, waiting) = tokio::sync::oneshot::channel();
+                let mut answers = vec![Reply::Now(allow())];
+                if recover_first {
+                    answers.push(Reply::Now(allow()));
+                }
+                let first = answers.len();
+                answers.extend([
+                    Reply::Wait(waiting),
+                    Reply::Now(allow()),
+                    Reply::Lookup {
+                        previous: first,
+                        hit: allow(),
+                        miss: refuse(),
+                    },
+                ]);
+                let owner = tracker(&subject, answers).await;
+                let (_, params) = start(&runner, form).await;
+                if recover_first {
+                    restart(&subject, &owner);
+                }
+                let rows = subject
+                    .harness()
+                    .credentials()
+                    .lock()
+                    .unwrap()
+                    .listed_credentials()
+                    .to_vec();
+                let (answer, ()) = tokio::join!(runner.call("route.account_for", &params), async {
+                    while owner.calls.lock().unwrap().len() <= first {
+                        owner.received.notified().await;
+                    }
+                    let asked = calls(&owner);
+                    let target = asked[first]["params"]["credential_id"].as_str().unwrap();
+                    withdraw_credential(&subject, target);
+                    grant.send(allow()).unwrap();
+                });
+                login_changed(&answer);
+
+                restart(&subject, &owner);
+                list(&subject, "fixture-restored-login", rows);
+                set_input_rate(&subject, retry_rate);
+                let answer = runner.call("route.account_for", &params).await;
+                let asked = calls(&owner);
+                assert_eq!(asked.len(), first + 3, "{form:?}: {asked:?}");
+                if recover_first {
+                    looks_for_hold(&asked[first - 1]);
+                }
+                looks_for_hold(&asked[first + 1]);
+                let original = &asked[first]["params"];
+                let repeated = &asked[first + 2]["params"];
+                assert_eq!(original["credential_id"], repeated["credential_id"]);
+                assert_eq!(original["hold_id"], HOLD);
+                assert_eq!(repeated["hold_id"], HOLD);
+                assert_eq!(original["est_cost_nanos"], 2_048_000);
+                let unchanged = retry_rate == 2.0;
+                assert_eq!(repeated["est_cost_nanos"], (retry_rate as u64) * 1_024_000);
+                assert_eq!(
+                    original["request_id"] == repeated["request_id"],
+                    unchanged,
+                    "{form:?}, recovered first={recover_first}: the old grant must not answer a changed price: {answer:?}"
+                );
+                let (ty, answer) = answer;
+                if unchanged {
+                    assert_eq!(ty, FrameType::Response, "{answer}");
+                    if form == Continue {
+                        assert_eq!(answer["result"]["kind"], "offer");
+                        assert_eq!(answer["result"]["credential_id"], repeated["credential_id"]);
+                    } else {
+                        assert_eq!(answer["result"]["budget_hold"]["hold_id"], HOLD);
+                    }
+                } else if form == Continue {
+                    assert_eq!(ty, FrameType::Response, "{answer}");
+                    assert_eq!(answer["result"]["routing_code"], "spend_limit_reached");
+                } else {
+                    assert_eq!(ty, FrameType::Error, "{answer}");
+                    assert_eq!(answer["code"], "spend_limit_reached");
+                    no_admission(&subject, "fixture-moved");
+                }
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_known_extension_card_replays_exactly_but_cannot_approve_a_changed_price() {
+    for form in FORMS {
+        let (subject, runner) = setup(true, false).await;
+        set_input_rate(&subject, 2.0);
+        let owner = tracker(
+            &subject,
+            vec![allow(), card(), allow(), refuse()]
+                .into_iter()
+                .map(Reply::Now)
+                .collect(),
+        )
+        .await;
+        let (_, params) = start(&runner, form).await;
+        refused(&runner, form, &params).await;
+
+        set_input_rate(&subject, 3.0);
+        let params = again(form, &params, 2);
+        let answer = runner.call("route.account_for", &params).await;
+        let asked = calls(&owner);
+        assert_eq!(asked.len(), 3, "{form:?}: {asked:?}");
+        assert_eq!(asked[2], asked[1], "{form:?}: the card's exact question");
+        login_changed(&answer);
+        assert!(answer.1["message"].as_str().unwrap().contains("price"));
+        if form != Continue {
+            no_admission(&subject, "fixture-moved");
+        }
+
+        refused(&runner, form, &params).await;
+        let asked = calls(&owner);
+        assert_eq!(asked.len(), 4, "{form:?}: {asked:?}");
+        let original = &asked[1]["params"];
+        let fresh = &asked[3]["params"];
+        assert_eq!(fresh["credential_id"], original["credential_id"]);
+        assert_eq!(fresh["hold_id"], HOLD);
+        assert_eq!(fresh["est_cost_nanos"], 3_072_000);
+        assert_ne!(fresh["request_id"], original["request_id"]);
+    }
+}
+
+#[tokio::test]
+async fn a_known_extension_card_cannot_approve_a_move_under_another_scope() {
+    let (subject, runner) = setup(true, false).await;
+    let owner = tracker(
+        &subject,
+        [allow(), card(), allow(), refuse()]
+            .into_iter()
+            .map(Reply::Now)
+            .collect(),
+    )
+    .await;
+    let (_, params) = start(&runner, Reassign).await;
+    refused(&runner, Reassign, &params).await;
+
+    // The agent and project change, but the same runner still owns the run.
+    let scoped = super::budget_request_vectors_tests::bind_sample_head(&subject.harness()).await;
+    login_changed(&scoped.call("route.account_for", &params).await);
+    no_admission(&subject, "fixture-moved");
+    refused(&scoped, Reassign, &params).await;
+
+    let asked = calls(&owner);
+    assert_eq!(asked.len(), 4, "{asked:?}");
+    assert_eq!(asked[2], asked[1]);
+    let original = &asked[1]["params"];
+    let fresh = &asked[3]["params"];
+    assert!(original.get("agent_id").is_none());
+    assert!(original.get("project_id").is_none());
+    assert_eq!(fresh["agent_id"], "fixture-head-agent");
+    assert_eq!(fresh["project_id"], "fixture-project");
+    for same in ["credential_id", "hold_id", "est_cost_nanos"] {
+        assert_eq!(fresh[same], original[same], "{same}: {asked:?}");
+    }
+    assert_ne!(fresh["request_id"], original["request_id"]);
 }
 
 /// A card can be open for the run, or a limit reached, when routing looks for the
@@ -702,10 +897,7 @@ async fn an_older_card_of_the_run_doesnt_approve_the_new_key() {
             checks_new_key(&asked[5], &first);
             let ask = &asked[5]["params"];
             assert_eq!(ask["hold_id"], HOLD);
-            assert_eq!(
-                ask["request_id"],
-                extension(form, &params, &ask["credential_id"])
-            );
+            assert_eq!(ask["request_id"], extension(form, &params, ask));
         }
     }
 }
@@ -745,10 +937,7 @@ async fn a_card_of_one_reassignment_doesnt_approve_the_key_of_the_next() {
     let ask = &asked[6]["params"];
     assert_ne!(ask["credential_id"], carded, "{asked:?}");
     assert_eq!(ask["hold_id"], HOLD);
-    assert_eq!(
-        ask["request_id"],
-        extension(Reassign, &next, &ask["credential_id"])
-    );
+    assert_eq!(ask["request_id"], extension(Reassign, &next, ask));
 }
 
 /// An old tracker could take the search for a changed question and close the run's
@@ -882,10 +1071,7 @@ async fn an_approval_for_one_key_isnt_used_for_another() {
             let ask = &asked[card_call + 2]["params"];
             assert_ne!(ask["credential_id"], approved, "{form:?}: {asked:?}");
             assert_eq!(ask["hold_id"], HOLD, "{form:?}: {asked:?}");
-            assert_eq!(
-                ask["request_id"],
-                extension(form, &params, &ask["credential_id"])
-            );
+            assert_eq!(ask["request_id"], extension(form, &params, ask));
         }
     }
 }

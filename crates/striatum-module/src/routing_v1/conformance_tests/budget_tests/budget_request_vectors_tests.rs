@@ -187,7 +187,7 @@ fn sample_refuse() -> Value {
     json!({"decision":"refuse","limit":limit()})
 }
 
-async fn bind_sample_head(harness: &Arc<Harness>) -> Route {
+pub(super) async fn bind_sample_head(harness: &Arc<Harness>) -> Route {
     use subc_protocol::scope::{ScopeAttributes, ScopeKind, ScopeStamp};
     use subc_protocol::session::ModuleControlRequest;
     use subc_protocol::{BindIdentity, Principal, RouteTarget};
@@ -439,8 +439,7 @@ async fn capture_continuation_extend(samples: &mut BTreeMap<String, Vec<u8>>) {
 }
 
 fn move_id(run: &str, kind: &str, step: &str, ask: &Value) -> String {
-    let credential = ask["credential_id"].as_str().unwrap();
-    super::paid_move_tests::extension_id(run, kind, step, credential)
+    super::paid_move_tests::extension_id(run, kind, step, ask, Some(STEP_PRICE_NANOS))
 }
 
 /// The question that looks for the hold of a run that moves.

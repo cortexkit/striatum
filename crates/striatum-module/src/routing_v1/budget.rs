@@ -22,7 +22,9 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use striatum_core::ModelFact;
 
-use self::moves::{extension_id, recovery_question, EndWatch, EndWatches, Move, RunEnded};
+use self::moves::{
+    extension_id, normalized_tier, recovery_question, EndWatch, EndWatches, Move, RunEnded,
+};
 use self::pending_cards::{PendingCard, PendingCards};
 use super::accounts::AdmissionError;
 use super::Caller;
@@ -191,6 +193,7 @@ enum Phase {
         run: Arc<Mutex<Option<ServedRun>>>,
         inheritance: Option<InheritanceProbe>,
         plans_only: bool,
+        replay_extension: bool,
     },
     Commit {
         proposal: Proposal,
@@ -199,6 +202,7 @@ enum Phase {
         /// the run that it is for.
         places_hold: bool,
         estimate: Estimate,
+        extension_check: Option<ExtensionCheck>,
         /// The run that the pin serves now, to compare with the proposal's.
         run: Arc<Mutex<Option<ServedRun>>>,
         changed: Arc<Mutex<Option<Refusal>>>,
@@ -225,6 +229,14 @@ struct Proposal {
     inherited: Option<InheritedHold>,
     /// A subscription pays this request from bought credit.
     on_credit: bool,
+    uses_paid_credits: bool,
+}
+
+#[derive(Clone, Debug)]
+struct ExtensionCheck {
+    now: u64,
+    nanos: Option<u64>,
+    paid_credits: Arc<AtomicBool>,
 }
 
 #[derive(Clone, Debug)]
@@ -385,6 +397,17 @@ fn price_moved() -> Refusal {
     )
 }
 
+fn spending_scope(caller: &Caller) -> (Option<&str>, Option<&str>) {
+    let agent = caller.attributed_agent().map(|agent| match agent {
+        AttributedAgent::AgentId(id) | AttributedAgent::OnBehalfOfAgent(id) => id.as_str(),
+    });
+    let project = caller
+        .scope
+        .as_ref()
+        .and_then(|scope| scope.project_id.as_deref());
+    (agent, project)
+}
+
 fn run_moved() -> Refusal {
     Refusal::new(
         RefusalCode::parse("account_selection_unavailable"),
@@ -533,9 +556,15 @@ fn hold_in(mut reply: Value) -> Option<BudgetHold> {
 
 impl Pass {
     pub(crate) fn note_paid_credits(&self, uses_paid_credits: bool) {
-        if let Phase::Propose { paid_credits, .. } = &self.phase {
-            paid_credits.store(uses_paid_credits, Ordering::Relaxed);
-        }
+        let paid_credits = match &self.phase {
+            Phase::Propose { paid_credits, .. } => paid_credits,
+            Phase::Commit {
+                extension_check: Some(check),
+                ..
+            } => &check.paid_credits,
+            _ => return,
+        };
+        paid_credits.store(uses_paid_credits, Ordering::Relaxed);
     }
 
     /// The Spending Tracker refused to pay credit for this request.
@@ -696,6 +725,13 @@ impl Pass {
         let credential_id = account["credential_id"].as_str().unwrap_or_default();
         let account_id = account["account_id"].as_str().unwrap_or_default();
         let chosen_tier = result["service_tier_chosen"].as_str();
+        let method = account["method"].as_str();
+        let metered = may_pay_by_use(method);
+        // An API key can draw included quota instead of paying per token.
+        let pays_for_use = |uses_paid_credits| {
+            uses_paid_credits
+                || metered && (method != Some("apikey") || !subscription_covers(credential_id))
+        };
         match &self.phase {
             Phase::Propose {
                 output,
@@ -703,20 +739,16 @@ impl Pass {
                 paid_credits,
                 run,
                 inheritance,
+                replay_extension,
                 ..
             } => {
-                let method = account["method"].as_str();
-                let metered = may_pay_by_use(method);
-                // An API key can draw included quota instead of paying per token.
-                // Once the allocator draws paid credits, the sign-in is no exemption.
-                if !paid_credits.load(Ordering::Relaxed)
-                    && (!metered
-                        || (method == Some("apikey") && subscription_covers(credential_id)))
-                {
+                let uses_paid_credits = paid_credits.load(Ordering::Relaxed);
+                if !replay_extension && !pays_for_use(uses_paid_credits) {
                     return Ok(());
                 }
                 let (mut fact, input_tokens, time_windows, catalog) = price_inputs();
-                if matches!(chosen_tier, None | Some("standard"))
+                if !replay_extension
+                    && normalized_tier(chosen_tier) == "standard"
                     && fact.as_ref().is_some_and(estimate::is_explicitly_free)
                 {
                     return Ok(());
@@ -741,6 +773,7 @@ impl Pass {
                         .as_ref()
                         .and_then(|probe| probe.found.lock().unwrap().take()),
                     on_credit: !metered,
+                    uses_paid_credits,
                 });
                 Err(AdmissionError::Budget)
             }
@@ -748,20 +781,55 @@ impl Pass {
                 proposal,
                 run,
                 changed,
+                extension_check,
                 ..
             } => {
                 let live = run.lock().unwrap().clone();
+                let old_tier = proposal.chosen_tier.as_deref();
+                let tier_changed = if extension_check.is_some() {
+                    normalized_tier(chosen_tier) != normalized_tier(old_tier)
+                } else {
+                    chosen_tier != old_tier
+                };
                 let refusal = if credential_id != proposal.credential_id
                     || account_id != proposal.account_id
                     || fingerprint != proposal.fingerprint
                 {
                     Some(moved())
-                } else if chosen_tier != proposal.chosen_tier.as_deref() {
+                } else if tier_changed {
                     Some(tier_moved())
                 } else if live.as_ref().map(|run| run.admission_id.as_str()) != proposal.run_id() {
                     // The hold is the run's. Once it has ended, somebody else
                     // gives that hold back, and this work would spend without one.
                     Some(run_moved())
+                } else if let Some(check) = extension_check {
+                    let uses_paid_credits = check.paid_credits.load(Ordering::Relaxed);
+                    if uses_paid_credits != proposal.uses_paid_credits
+                        || !pays_for_use(uses_paid_credits)
+                    {
+                        Some(price_moved())
+                    } else {
+                        let (mut fact, input_tokens, time_windows, catalog) = price_inputs();
+                        if let (Some(tier), Some(fact), Some(catalog)) =
+                            (chosen_tier, &mut fact, catalog)
+                        {
+                            estimate::attach_mode_rates(fact, catalog, tier);
+                        }
+                        let free = normalized_tier(chosen_tier) == "standard"
+                            && fact.as_ref().is_some_and(estimate::is_explicitly_free);
+                        let live = Proposal {
+                            fact,
+                            input_tokens,
+                            time_windows,
+                            chosen_tier: chosen_tier.map(str::to_owned),
+                            ..proposal.clone()
+                        };
+                        (free
+                            || !live
+                                .step_estimate(check.now, || {})
+                                .is_ok_and(|estimate| estimate.nanos == check.nanos))
+                        .then(price_moved)
+                    }
                 } else {
                     None
                 };
@@ -1116,6 +1184,8 @@ impl Budget {
                 state.holds.get(&original).cloned(),
             )
         };
+        let replay = previous.as_ref().filter(|prior| !prior.recovery);
+        let extension_replay = replay.filter(|prior| prior.request.hold_id.is_some());
         let candidate = Arc::new(Mutex::new(None));
         let pass = Pass {
             decision_id: previous
@@ -1141,6 +1211,7 @@ impl Budget {
                     found: Arc::default(),
                 }),
                 plans_only: false,
+                replay_extension: extension_replay.is_some(),
             },
         };
         let reply = allocate(pass);
@@ -1159,7 +1230,7 @@ impl Budget {
             // become the best placement since the card was opened.
             let recovery = prior.recovery;
             let prior = prior.proposal.clone();
-            if !continuation {
+            if !continuation || extension_replay.is_some() {
                 proposal = prior;
             } else if !recovery {
                 proposal.credential_id = prior.credential_id;
@@ -1247,6 +1318,14 @@ impl Budget {
                 .is_none_or(|allowed| allowed.asked.hold_id.is_some())
         })
         .map(|run| run.hold.hold_id.clone());
+        let (agent_id, project_id) = spending_scope(caller);
+        let replay_terms_changed = extension_replay.is_some_and(|prior| {
+            prior.request.agent_id.as_deref() != agent_id
+                || prior.request.project_id.as_deref() != project_id
+                || extended
+                    .as_ref()
+                    .is_some_and(|hold| Some(hold) != prior.request.hold_id.as_ref())
+        });
         let mut recovering = match &previous {
             Some(prior) => prior.recovery,
             None => moving.is_some() && extended.is_none() && allowed.is_none(),
@@ -1259,10 +1338,8 @@ impl Budget {
         {
             return self.wait_for_update(continuation, proposal, allocate);
         }
-        let (mut request, mut unpriced, mut estimate) = match &previous {
-            Some(prior) if !prior.recovery => {
-                (prior.request.clone(), prior.unpriced, prior.estimate)
-            }
+        let (mut request, mut unpriced, mut estimate) = match replay {
+            Some(prior) => (prior.request.clone(), prior.unpriced, prior.estimate),
             _ => {
                 // Budget matches priced spend to the original run id. Under
                 // budget/v1's repeat rule, a no-hold allow is checked again, but
@@ -1270,18 +1347,17 @@ impl Budget {
                 // So a renewal that keeps its sign-in repeats the run's own
                 // question and adds nothing. A move whose run has no hold asks
                 // under the run's id too, where the run's spend is matched.
-                let request_id = match (&moving, &extended) {
-                    (Some((run, step)), Some(_)) => {
-                        extension_id(run, *step, &proposal.credential_id)
-                    }
-                    (Some((run, _)), None) => run.1.clone(),
-                    (None, _) => proposal
+                let request_id = match &moving {
+                    Some((run, _)) => run.1.clone(),
+                    None => proposal
                         .run_id()
                         .map_or_else(|| original.1.clone(), str::to_owned),
                 };
-                if request_id.is_empty()
-                    || request_id.len() > 128
-                    || !request_id.bytes().all(|byte| (0x21..=0x7e).contains(&byte))
+                // A known hold gets a framed move id instead of this run id.
+                if extended.is_none()
+                    && (request_id.is_empty()
+                        || request_id.len() > 128
+                        || !request_id.bytes().all(|byte| (0x21..=0x7e).contains(&byte)))
                 {
                     self.release_unused(allowed).await;
                     return Attempt::Answered(R::refused(Refusal::invalid_request(
@@ -1289,17 +1365,18 @@ impl Budget {
                         "a spending admission id must be 1–128 printable ASCII bytes",
                     )));
                 }
-                let quote_run = allowed.as_ref().map_or_else(
-                    || {
-                        !continuation
-                            && proposal.run.is_none()
-                            && endpoint
-                                .as_ref()
-                                .is_ok_and(|owner| owner.accepts_run_estimate())
-                    },
-                    // Recheck the same scope when settings changed during the call.
-                    |prior| prior.asked.est_covers.is_some(),
-                );
+                let quote_run = extended.is_none()
+                    && allowed.as_ref().map_or_else(
+                        || {
+                            !continuation
+                                && proposal.run.is_none()
+                                && endpoint
+                                    .as_ref()
+                                    .is_ok_and(|owner| owner.accepts_run_estimate())
+                        },
+                        // Recheck the same scope when settings changed during the call.
+                        |prior| prior.asked.est_covers.is_some(),
+                    );
                 let quote = quote_run
                     .then(|| proposal.whole_run_estimate(now))
                     .flatten();
@@ -1328,15 +1405,8 @@ impl Budget {
                     .clone(),
                 );
                 request.credential_id = Some(proposal.credential_id.clone());
-                request.agent_id = caller.attributed_agent().map(|agent| match agent {
-                    AttributedAgent::AgentId(id) | AttributedAgent::OnBehalfOfAgent(id) => {
-                        id.clone()
-                    }
-                });
-                request.project_id = caller
-                    .scope
-                    .as_ref()
-                    .and_then(|scope| scope.project_id.clone());
+                request.agent_id = agent_id.map(str::to_owned);
+                request.project_id = project_id.map(str::to_owned);
                 request.hold_id = extended;
                 request.card = card;
                 (request, estimate.nanos.is_none(), estimate)
@@ -1346,7 +1416,7 @@ impl Budget {
         // An answer under the run's own id can be about an older key, so look
         // for the hold first and let a question of its own check the new key.
         let mut recovered = None;
-        if let Some((run, step)) = moving.as_ref().filter(|_| recovering) {
+        if let Some((run, _)) = moving.as_ref().filter(|_| recovering) {
             let (question, mut unpriced_question) = match &previous {
                 Some(prior) => (prior.request.clone(), prior.unpriced),
                 None => (recovery_question(&run.1, &request), false),
@@ -1358,6 +1428,7 @@ impl Budget {
                     &question,
                     &mut unpriced_question,
                     deadline,
+                    false,
                 )
                 .await;
             let found = match reply.as_ref().map(|reply| &reply.verdict) {
@@ -1379,8 +1450,6 @@ impl Budget {
                             let owner = endpoint.module();
                             match self.keep_for_run(run, &hold, owner, watch.as_ref()) {
                                 Ok(kept) => {
-                                    request.request_id =
-                                        extension_id(run, *step, &proposal.credential_id);
                                     request.hold_id = Some(kept.hold.hold_id.clone());
                                     if continuation {
                                         existing_hold = Some(kept);
@@ -1412,6 +1481,20 @@ impl Budget {
             }
         }
 
+        if let Some((run, step)) = moving
+            .as_ref()
+            .filter(|_| replay.is_none() && request.hold_id.is_some())
+        {
+            request.request_id = extension_id(
+                run,
+                *step,
+                &request,
+                estimate.nanos,
+                proposal.chosen_tier.as_deref(),
+                proposal.uses_paid_credits,
+            );
+        }
+        let quoted_estimate = estimate;
         let asked_unpriced = unpriced;
         let (endpoint, reply) = match (allowed, recovered) {
             (Some(mut allowed), _) => {
@@ -1434,10 +1517,34 @@ impl Budget {
             (None, Some(answer)) => answer,
             (None, None) => {
                 self.1
-                    .verdict(endpoint, &request, &mut unpriced, deadline)
+                    .verdict(
+                        endpoint,
+                        &request,
+                        &mut unpriced,
+                        deadline,
+                        extension_replay.is_some(),
+                    )
                     .await
             }
         };
+        if let Some(Verdict::Allow { hold_id, .. }) = reply.as_ref().map(|reply| &reply.verdict) {
+            if extension_replay.is_some()
+                && (replay_terms_changed
+                    || hold_id
+                        .as_ref()
+                        .is_some_and(|hold| Some(hold) != request.hold_id.as_ref()))
+            {
+                let mut state = self.0.lock().unwrap();
+                state.refused.remove(&original);
+                state.pending_cards.remove(&original, &request.request_id);
+                if continuation {
+                    state.continuation_pending.remove(&original);
+                } else {
+                    state.forget_standing(&original);
+                }
+                return Attempt::Answered(R::refused(price_moved()));
+            }
+        }
         if let (
             Some((run, _)),
             Some(endpoint),
@@ -1562,6 +1669,13 @@ impl Budget {
             // limit contains an unknown field. Keep the breakdown internally
             // but send only the total until runners can read the extra field.
             limit.limit.held_nanos = None;
+            // An unpriced extension may have sent the fallback minimum. The
+            // card still stands for an unknown price, not a quoted minimum.
+            let estimate = if request.hold_id.is_some() {
+                quoted_estimate
+            } else {
+                estimate
+            };
             if continuation {
                 let mut state = self.0.lock().unwrap();
                 if let Some(owner) = pending_owner {
@@ -1614,6 +1728,7 @@ impl Budget {
                         run: Arc::default(),
                         inheritance: None,
                         plans_only: true,
+                        replay_extension: false,
                     },
                 });
                 if !reply.is_error() {
@@ -1692,6 +1807,11 @@ impl Budget {
                     && request.hold_id.is_none()
                     && request.request_id == original.1,
                 estimate,
+                extension_check: extension_replay.map(|prior| ExtensionCheck {
+                    now,
+                    nanos: prior.estimate.nanos,
+                    paid_credits: Arc::default(),
+                }),
                 run: live_run.clone(),
                 changed: changed.clone(),
             },

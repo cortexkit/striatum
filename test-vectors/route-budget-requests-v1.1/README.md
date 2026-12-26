@@ -15,7 +15,7 @@ same, byte for byte; `07` and `08` of set 1 are `12` and `13` here.
 ## What a move asks
 
 The owner answers a request id that has an open or matched hold, or an open card,
-with that hold or card, whatever login and amount the question names. So an
+with that hold or card, whatever login, amount or scope the question names. So an
 answer under the run's own id says nothing about the key that the run moves to.
 Routing therefore asks about that key under another id, and only extends the hold:
 
@@ -38,20 +38,36 @@ gets neither the search nor a question about the new key, and the move waits
 until the owner is updated.
 
 A question about the new key names the request's own card policy, if any. Routing
-repeats the question of an open card unchanged. A card that was already open under
-the run's id can be about another key, so its approval only finds the hold, which
-routing then extends as in 1.
+repeats the question of an open card unchanged. If an extension is approved but
+the live move no longer matches, routing stops the attempt without using the
+approval for the changed terms. A card that was already open under the run's id
+can be about another key, so its approval only finds the hold, which routing then
+extends as in 1.
 
 Both questions together wait at most 300 ms for the owner. Neither is asked
 for a new admission, or for a renewal, which keeps its key.
 
-The request id of an extension is `move-` and the hex SHA-256 of these parts, each
-with its length in bytes before it as eight bytes, little-endian:
-`striatum/budget-move/v1`, the caller's principal, the run's own request id,
-`continuation` or `reassignment`, the `selection_id` of the continuation or the
-`admission_id` of the reassignment, and the new key's `credential_id`. A repeat
-of the same move onto the same key has the same id, also after a restart; a move
-onto another key never has it.
+The request id of an extension is `move-` and the hex SHA-256 of these parts, in
+order. Each part is preceded by its byte length as an eight-byte little-endian
+integer. Strings are UTF-8 bytes.
+
+1. `striatum/budget-move/v1`, the caller's principal, the run's own request id,
+   `continuation` or `reassignment`, and the `selection_id` of the continuation
+   or the `admission_id` of the reassignment.
+2. The new key's `credential_id` and the `hold_id` being extended.
+3. Optional `agent_id`, optional `project_id`, and optional step estimate in
+   nanos. Each optional value starts with a one-byte part (`0x00` for absent,
+   `0x01` for present). Only a present value has a second part: its string
+   bytes, which may be empty, or its estimate as eight little-endian bytes.
+   An unknown estimate stays absent in the id even if the request has to send
+   the one-nano fallback.
+4. The chosen speed tier (`standard` also represents an omitted tier), and a
+   one-byte part for whether the move draws paid credits (`0x00` or `0x01`).
+
+The extension always asks for a model step with no maximum. A repeat with the
+same terms has the same id across a restart, independent of the routing decision
+id and time. A move onto the same key with a different estimate, even a lower
+one, asks a new question.
 
 ## Samples
 

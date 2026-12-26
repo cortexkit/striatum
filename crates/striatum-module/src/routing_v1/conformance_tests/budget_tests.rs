@@ -159,6 +159,15 @@ impl Provider {
                                         let answer = answers.lock().unwrap().pop_front().expect("unexpected budget call");
                                         let answer = match answer {
                                             Reply::Now(value) => Some(value),
+                                            Reply::Lookup { previous, hit, miss } => {
+                                                let calls = captured.lock().unwrap();
+                                                let id = |call: &Value| call["params"]["request_id"].clone();
+                                                Some(if id(&calls[previous]) == id(calls.last().unwrap()) {
+                                                    hit
+                                                } else {
+                                                    miss
+                                                })
+                                            }
                                             Reply::Wait(reply) => reply.await.ok(),
                                             Reply::Never => None,
                                             Reply::Wire(bytes) => {
@@ -230,6 +239,11 @@ impl Provider {
 
 enum Reply {
     Now(Value),
+    Lookup {
+        previous: usize,
+        hit: Value,
+        miss: Value,
+    },
     Wait(tokio::sync::oneshot::Receiver<Value>),
     Never,
     Wire(&'static [u8]),
@@ -535,8 +549,13 @@ async fn pending_card_rechecks_the_exact_same_budget_request() {
 
 /// The id under which the move of [`start_continuation`] extends the run's hold.
 fn continuation_extension(run: &str, ask: &Value) -> String {
-    let credential = ask["credential_id"].as_str().unwrap();
-    paid_move_tests::extension_id(run, "continuation", "fixture-move", credential)
+    paid_move_tests::extension_id(
+        run,
+        "continuation",
+        "fixture-move",
+        ask,
+        ask["est_cost_nanos"].as_u64(),
+    )
 }
 
 async fn start_continuation(runner: &Route, id: &str) -> (Value, Value) {

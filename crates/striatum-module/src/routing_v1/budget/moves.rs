@@ -20,11 +20,33 @@ pub(super) enum Move<'a> {
     Reassignment { admission: &'a str },
 }
 
-/// The request id under which a move extends the hold of its run. A repeat of
-/// the same move gets the same id, also from a routing that was restarted, so it
-/// reserves nothing twice. The id changes with the key, because an answer about
-/// one key says nothing about the limit of another.
-pub(super) fn extension_id(run: &Key, step: Move<'_>, credential_id: &str) -> String {
+pub(super) fn normalized_tier(tier: Option<&str>) -> &str {
+    tier.unwrap_or("standard")
+}
+
+fn frame(hash: &mut Sha256, part: &[u8]) {
+    hash.update((part.len() as u64).to_le_bytes());
+    hash.update(part);
+}
+
+fn frame_optional(hash: &mut Sha256, part: Option<&[u8]>) {
+    frame(hash, &[u8::from(part.is_some())]);
+    if let Some(part) = part {
+        frame(hash, part);
+    }
+}
+
+/// A repeat is a lookup at the tracker, not a check of the terms it sends now.
+/// Keep the same id for the same extension across restarts without sharing
+/// answers between different holds, keys, prices, or scopes.
+pub(super) fn extension_id(
+    run: &Key,
+    step: Move<'_>,
+    request: &VerdictRequest,
+    nanos: Option<u64>,
+    tier: Option<&str>,
+    paid_credits: bool,
+) -> String {
     let (kind, id) = match step {
         Move::Continuation { selection } => ("continuation", selection),
         Move::Reassignment { admission } => ("reassignment", admission),
@@ -36,11 +58,26 @@ pub(super) fn extension_id(run: &Key, step: Move<'_>, credential_id: &str) -> St
         &run.1,
         kind,
         id,
-        credential_id,
+        request
+            .credential_id
+            .as_deref()
+            .expect("extension credential"),
+        request.hold_id.as_deref().expect("extension hold"),
     ] {
-        hash.update((part.len() as u64).to_le_bytes());
-        hash.update(part);
+        frame(&mut hash, part.as_bytes());
     }
+    for scope in [&request.agent_id, &request.project_id] {
+        frame_optional(&mut hash, scope.as_deref().map(str::as_bytes));
+    }
+    frame_optional(
+        &mut hash,
+        nanos
+            .map(u64::to_le_bytes)
+            .as_ref()
+            .map(|nanos| nanos.as_slice()),
+    );
+    frame(&mut hash, normalized_tier(tier).as_bytes());
+    frame(&mut hash, &[u8::from(paid_credits)]);
     format!("move-{:x}", hash.finalize())
 }
 
