@@ -428,7 +428,7 @@ fn pool_window_spent(window: &RateWindow, now_ms: i64) -> bool {
         && window
             .resets_at
             .as_deref()
-            .and_then(account_quota::parse_rfc3339_ms)
+            .and_then(striatum_core::quota_extract::parse_rfc3339_ms)
             .is_none_or(|reset| reset > now_ms)
 }
 
@@ -497,7 +497,7 @@ pub(super) fn route_exhausted_reset(
             window
                 .resets_at
                 .as_deref()
-                .and_then(account_quota::parse_rfc3339_ms)
+                .and_then(striatum_core::quota_extract::parse_rfc3339_ms)
         })
         .max()
 }
@@ -614,7 +614,7 @@ pub(super) fn route_fence_recoveries(
             .entry
             .get("fetchedAt")
             .and_then(Value::as_str)
-            .and_then(account_quota::parse_rfc3339_ms)
+            .and_then(striatum_core::quota_extract::parse_rfc3339_ms)
             .filter(|at| *at > newest_report)
         else {
             continue;
@@ -797,7 +797,7 @@ fn legacy_route_fence_repair(
                             .entry
                             .get("fetchedAt")
                             .and_then(Value::as_str)
-                            .and_then(account_quota::parse_rfc3339_ms)
+                            .and_then(striatum_core::quota_extract::parse_rfc3339_ms)
                     })
                     .flatten()
                 else {
@@ -1004,7 +1004,7 @@ pub(super) fn reconcile_credential_quota_holds(
         );
         let reading_at = crate::credential_fences::latest_reading_for_account(quota, &account)
             .and_then(|reading| reading.entry.get("fetchedAt").and_then(Value::as_str))
-            .and_then(account_quota::parse_rfc3339_ms);
+            .and_then(striatum_core::quota_extract::parse_rfc3339_ms);
         let contradicted_at_receipt =
             headroom && reading_at.is_some_and(|at| at <= refusal.observed_at_ms);
         let prior_quota = prior_hold

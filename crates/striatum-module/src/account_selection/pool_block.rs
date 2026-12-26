@@ -108,7 +108,7 @@ fn credential_deadline(
     }
 
     let entry: AccountEntry = serde_json::from_value(reading.entry.clone()).ok()?;
-    let observed = account_quota::parse_rfc3339_ms(entry.fetched_at.as_deref()?)?;
+    let observed = striatum_core::quota_extract::parse_rfc3339_ms(entry.fetched_at.as_deref()?)?;
     let policy = classes.config.allocator_policy_ref(provider);
     let usage = entry.usage.as_ref()?;
     if entry.has_error()

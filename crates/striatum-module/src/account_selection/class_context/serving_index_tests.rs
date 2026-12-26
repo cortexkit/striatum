@@ -83,7 +83,7 @@ fn old_view(
             r.entry
                 .get("fetchedAt")
                 .and_then(Value::as_str)
-                .and_then(account_quota::parse_rfc3339_ms)
+                .and_then(striatum_core::quota_extract::parse_rfc3339_ms)
         });
     let usage = reading
         .and_then(|r| serde_json::from_value::<AccountEntry>(r.entry.clone()).ok())
@@ -168,7 +168,7 @@ fn old_allocation(
                     r.entry
                         .get("fetchedAt")
                         .and_then(Value::as_str)
-                        .and_then(account_quota::parse_rfc3339_ms)
+                        .and_then(striatum_core::quota_extract::parse_rfc3339_ms)
                 })
             {
                 add_credit_inputs(&mut result, account, &reading.entry);

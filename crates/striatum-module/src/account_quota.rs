@@ -36,6 +36,7 @@ use cortexkit_claustrum_client::{
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use striatum_core::quota::{RateWindow, StaleDisclosure, Usage, LAST_GOOD_MAX_AGE_MS};
+use striatum_core::quota_extract::parse_rfc3339_ms;
 use striatum_store::{
     PersistedAccountReading, PersistedProviderCompleteness, PersistedVaultRoster,
     SqliteRouteStateStore,
@@ -239,74 +240,6 @@ pub(super) fn decode_usage_envelope_value(value: &Value) -> Result<DecodedEnvelo
 // ---------------------------------------------------------------------------
 // Timestamps and age bands
 // ---------------------------------------------------------------------------
-
-/// Parse an RFC 3339 timestamp (fractional seconds of any precision, `Z` or a
-/// numeric offset) to Unix milliseconds. Fractions below a millisecond are
-/// truncated.
-pub fn parse_rfc3339_ms(text: &str) -> Option<i64> {
-    let bytes = text.as_bytes();
-    if bytes.len() < 20 || bytes[4] != b'-' || bytes[7] != b'-' || bytes[13] != b':' {
-        return None;
-    }
-    if !matches!(bytes[10], b'T' | b't' | b' ') || bytes[16] != b':' {
-        return None;
-    }
-    let number = |range: std::ops::Range<usize>| -> Option<i64> {
-        let slice = text.get(range)?;
-        slice
-            .bytes()
-            .all(|byte| byte.is_ascii_digit())
-            .then(|| slice.parse().ok())
-            .flatten()
-    };
-    let (year, month, day) = (number(0..4)?, number(5..7)?, number(8..10)?);
-    let (hour, minute, second) = (number(11..13)?, number(14..16)?, number(17..19)?);
-    if !(1..=12).contains(&month) || !(1..=31).contains(&day) || hour > 23 || minute > 59 {
-        return None;
-    }
-    if second > 60 {
-        return None;
-    }
-    let mut index = 19;
-    let mut millis = 0;
-    if bytes.get(index) == Some(&b'.') {
-        index += 1;
-        let start = index;
-        while bytes.get(index).is_some_and(u8::is_ascii_digit) {
-            index += 1;
-        }
-        if index == start {
-            return None;
-        }
-        let fraction = &text[start..index];
-        let padded: String = fraction.chars().chain("000".chars()).take(3).collect();
-        millis = padded.parse::<i64>().ok()?;
-    }
-    let offset_minutes = match bytes.get(index)? {
-        b'Z' | b'z' if index + 1 == bytes.len() => 0,
-        sign @ (b'+' | b'-') if index + 6 == bytes.len() && bytes[index + 3] == b':' => {
-            let hours = number(index + 1..index + 3)?;
-            let minutes = number(index + 4..index + 6)?;
-            let total = hours * 60 + minutes;
-            if *sign == b'-' {
-                -total
-            } else {
-                total
-            }
-        }
-        _ => return None,
-    };
-    // Days from the civil date (Howard Hinnant's algorithm).
-    let shifted_year = if month <= 2 { year - 1 } else { year };
-    let era = shifted_year.div_euclid(400);
-    let year_of_era = shifted_year - era * 400;
-    let month_index = (month + 9) % 12;
-    let day_of_year = (153 * month_index + 2) / 5 + day - 1;
-    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
-    let days = era * 146_097 + day_of_era - 719_468;
-    let seconds = days * 86_400 + hour * 3_600 + minute * 60 + second - offset_minutes * 60;
-    Some(seconds * 1_000 + millis)
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -3057,7 +2990,7 @@ mod tests {
             Some(NOON_MS + 500)
         );
         assert_eq!(parse_rfc3339_ms("2026-09-29T07:00:00-05:00"), Some(NOON_MS));
-        assert_eq!(parse_rfc3339_ms("2026-09-29T12:00:00"), None);
+        assert_eq!(parse_rfc3339_ms("2026-09-29T12:00:00"), Some(NOON_MS));
         assert_eq!(parse_rfc3339_ms("not a date"), None);
     }
 

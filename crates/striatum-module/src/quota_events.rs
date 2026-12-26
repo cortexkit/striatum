@@ -436,11 +436,11 @@ impl LiveQuota {
             .entry
             .fetched_at
             .as_deref()
-            .and_then(account_quota::parse_rfc3339_ms)
+            .and_then(striatum_core::quota_extract::parse_rfc3339_ms)
             .zip(
                 body["fetchedAt"]
                     .as_str()
-                    .and_then(account_quota::parse_rfc3339_ms),
+                    .and_then(striatum_core::quota_extract::parse_rfc3339_ms),
             )
             .is_some_and(|(snapshot, event)| snapshot > event);
         // When notices are missing, read Insula's current inventory after

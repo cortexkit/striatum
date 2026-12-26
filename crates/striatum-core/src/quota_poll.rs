@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::quota::ProviderUsage;
-use crate::quota_extract::{extract_windows, fetched_at_ms};
+use crate::quota_extract::{extract_windows, parse_rfc3339_ms};
 use crate::route_state_store::{
     QuotaReadingLogRow, QuotaStaleDisclosure, RouteStateResult, RouteStateStore, UsageObservation,
 };
@@ -35,7 +35,7 @@ pub fn reading_log_rows_for_poll(
     }
 
     let account_key = render_account_key(provider_id, entry.account_identity());
-    let fetched_at = fetched_at_ms(entry).and_then(|value| i64::try_from(value).ok());
+    let fetched_at = entry.fetched_at.as_deref().and_then(parse_rfc3339_ms);
     let banked_credit_count = entry
         .saved_resets
         .as_ref()

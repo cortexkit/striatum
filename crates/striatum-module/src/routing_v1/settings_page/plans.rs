@@ -248,7 +248,7 @@ impl Usage {
             window: window.and_then(|window| Some(window["kind"].as_str()?.to_owned())),
             resets_at_ms: window
                 .and_then(|window| window["resets_at"].as_str())
-                .and_then(crate::account_quota::parse_rfc3339_ms),
+                .and_then(striatum_core::quota_extract::parse_rfc3339_ms),
         }
     }
 }

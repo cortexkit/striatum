@@ -7,7 +7,7 @@ use super::ClassContext;
 use crate::account_quota::console_credit::{
     live_credit, live_reading_total_micros, org_credit_reading,
 };
-use crate::account_quota::parse_rfc3339_ms;
+use striatum_core::quota_extract::parse_rfc3339_ms;
 
 impl ClassContext {
     pub(super) fn org_credit_reading(&self, credential: &str) -> Option<&Value> {

@@ -335,7 +335,7 @@ async fn account_status_and_what_if_use_the_polled_key_only_monthly_window() {
         .as_str()
         .unwrap()
         .to_owned();
-    let now = crate::account_quota::parse_rfc3339_ms("2026-11-27T13:41:27Z").unwrap();
+    let now = striatum_core::quota_extract::parse_rfc3339_ms("2026-11-27T13:41:27Z").unwrap();
     let _clock = crate::InjectedClock::set(now as u64);
     let harness = Harness::new("key-only-quota");
     let mut fact = kimi_fact();
@@ -473,7 +473,7 @@ fn kimi_join_report() -> Value {
         "multiplier": 3.60,
         "last_eligible": {
             "day": "2026-11-14",
-            "interval_end_ms": crate::account_quota::parse_rfc3339_ms("2026-11-15T00:00:00Z").unwrap(),
+            "interval_end_ms": striatum_core::quota_extract::parse_rfc3339_ms("2026-11-15T00:00:00Z").unwrap(),
             "multiplier": 4.40
         },
         "plan_prices": [{

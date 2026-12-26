@@ -55,25 +55,6 @@ pub struct ExtractedWindow {
 
 const WINDOW_SLOTS: [&str; 3] = ["primary", "secondary", "tertiary"];
 
-/// Parse an RFC3339/ISO-8601 timestamp to ms epoch, mirroring JS `Date.parse`.
-/// Returns `None` when the provider omitted or malformed the recovery time.
-/// Ms epoch of the source's observation time, when the producer published one.
-pub fn fetched_at_ms(entry: &ProviderUsage) -> Option<u64> {
-    entry
-        .fetched_at
-        .as_deref()
-        .and_then(chrono_parse_rfc3339)
-        .filter(|ms| ms.is_finite() && *ms >= 0.0)
-        .map(|ms| ms as u64)
-}
-
-fn parse_resets_at(s: &str) -> Option<f64> {
-    // The wire emits RFC3339 (what the quota module serializes); chrono via the
-    // `time`-free path isn't a dep here, so parse the common shape directly.
-    // Accept a trailing 'Z' or a numeric offset.
-    chrono_parse_rfc3339(s)
-}
-
 fn rate_window_to_extracted(
     w: Option<&RateWindow>,
     window_key: String,
@@ -91,7 +72,11 @@ fn rate_window_to_extracted(
     let utilization = (w.used_percent / 100.0).clamp(0.0, 1.0);
     // A garbled timestamp must not hide a burning window: the window keeps its
     // utilization and is paced through the no-recovery-time fallback.
-    let resets_at = w.resets_at.as_deref().and_then(parse_resets_at);
+    let resets_at = w
+        .resets_at
+        .as_deref()
+        .and_then(parse_rfc3339_ms)
+        .map(|ms| ms as f64);
     // An idle window used to return None here, on the reasoning that it carries no
     // pressure worth pacing. It carries something else: THIS ACCOUNT IS FREE. The
     // across-account fold walls a capacity only when every account holding a signal
@@ -584,69 +569,27 @@ pub fn extract_windows(
     aggregate_account_extractor(entry, cb_provider_name)
 }
 
-// ── minimal RFC3339 parse (no chrono dep in -core) ─────────────────────────
-// Parses "YYYY-MM-DDTHH:MM:SS(.fff)?(Z|+HH:MM|-HH:MM)" to ms epoch. Returns None on
-// any shape it cannot parse (the window is then skipped, matching JS Date.parse →
-// NaN → skip).
-pub(crate) fn chrono_parse_rfc3339(s: &str) -> Option<f64> {
-    let bytes = s.as_bytes();
-    if bytes.len() < 19 {
+/// Parse RFC 3339 to whole Unix milliseconds. Stored readings may omit the
+/// zone; their clock time is UTC.
+pub fn parse_rfc3339_ms(text: &str) -> Option<i64> {
+    use time::{format_description::well_known::Rfc3339, OffsetDateTime};
+
+    // The library permits any byte between the date and time. Only accept the
+    // RFC's T/t separator and its space-separated form.
+    if !matches!(text.as_bytes().get(10), Some(b'T' | b't' | b' ')) {
         return None;
     }
-    let year: i64 = s.get(0..4)?.parse().ok()?;
-    let month: i64 = s.get(5..7)?.parse().ok()?;
-    let day: i64 = s.get(8..10)?.parse().ok()?;
-    let hour: i64 = s.get(11..13)?.parse().ok()?;
-    let min: i64 = s.get(14..16)?.parse().ok()?;
-    let sec: i64 = s.get(17..19)?.parse().ok()?;
-    if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
-        return None;
+    let zone_missing = text
+        .get(19..)?
+        .bytes()
+        .all(|b| b.is_ascii_digit() || b == b'.');
+    let parsed = if zone_missing {
+        OffsetDateTime::parse(&format!("{text}Z"), &Rfc3339)
+    } else {
+        OffsetDateTime::parse(text, &Rfc3339)
     }
-
-    // Optional fractional seconds + timezone, starting at index 19.
-    let rest = &s[19..];
-    let mut millis_frac: i64 = 0;
-    let mut idx = 0usize;
-    let rest_bytes = rest.as_bytes();
-    if rest_bytes.first() == Some(&b'.') {
-        idx = 1;
-        let mut frac = String::new();
-        while idx < rest_bytes.len() && rest_bytes[idx].is_ascii_digit() {
-            frac.push(rest_bytes[idx] as char);
-            idx += 1;
-        }
-        // Take the first 3 digits as ms.
-        let frac3: String = frac.chars().take(3).collect();
-        let padded = format!("{frac3:0<3}");
-        millis_frac = padded.parse().unwrap_or(0);
-    }
-    // Timezone offset in minutes.
-    let tz_min: i64 = match rest_bytes.get(idx) {
-        Some(b'Z') | None => 0,
-        Some(b'+') | Some(b'-') => {
-            let sign = if rest_bytes[idx] == b'-' { -1 } else { 1 };
-            let off = &rest[idx + 1..];
-            let oh: i64 = off.get(0..2)?.parse().ok()?;
-            let om: i64 = off.get(3..5).and_then(|v| v.parse().ok()).unwrap_or(0);
-            sign * (oh * 60 + om)
-        }
-        _ => return None,
-    };
-
-    let days = days_from_civil(year, month, day);
-    let secs = days * 86_400 + hour * 3600 + min * 60 + sec - tz_min * 60;
-    Some((secs * 1000 + millis_frac) as f64)
-}
-
-/// Days since 1970-01-01 (Howard Hinnant's civil-from-days, inverse). Valid for the
-/// Gregorian calendar; sufficient for quota reset timestamps.
-fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
-    let y = if m <= 2 { y - 1 } else { y };
-    let era = if y >= 0 { y } else { y - 399 } / 400;
-    let yoe = y - era * 400;
-    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    era * 146_097 + doe - 719_468
+    .ok()?;
+    i64::try_from(parsed.unix_timestamp_nanos().div_euclid(1_000_000)).ok()
 }
 
 #[cfg(test)]
@@ -676,15 +619,15 @@ mod tests {
     #[test]
     fn rfc3339_parses_z_and_offset() {
         // 2026-01-01T00:00:00Z = 1767225600000 ms.
-        let z = chrono_parse_rfc3339("2026-01-01T00:00:00Z").unwrap();
-        assert_eq!(z, 1_767_225_600_000.0);
+        let z = parse_rfc3339_ms("2026-01-01T00:00:00Z").unwrap();
+        assert_eq!(z, 1_767_225_600_000);
         // Same instant via +00:00 and a fractional second.
-        let frac = chrono_parse_rfc3339("2026-01-01T00:00:00.500Z").unwrap();
-        assert_eq!(frac, 1_767_225_600_500.0);
+        let frac = parse_rfc3339_ms("2026-01-01T00:00:00.500Z").unwrap();
+        assert_eq!(frac, 1_767_225_600_500);
         // A +02:00 offset is 2h earlier in UTC.
-        let off = chrono_parse_rfc3339("2026-01-01T02:00:00+02:00").unwrap();
+        let off = parse_rfc3339_ms("2026-01-01T02:00:00+02:00").unwrap();
         assert_eq!(off, z);
-        assert!(chrono_parse_rfc3339("not-a-date").is_none());
+        assert!(parse_rfc3339_ms("not-a-date").is_none());
     }
 
     #[test]

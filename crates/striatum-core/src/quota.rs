@@ -1622,7 +1622,7 @@ mod tests {
     }
 
     fn ms(rfc3339: &str) -> f64 {
-        crate::quota_extract::chrono_parse_rfc3339(rfc3339).expect("fixture timestamp")
+        crate::quota_extract::parse_rfc3339_ms(rfc3339).expect("fixture timestamp") as f64
     }
 
     #[test]

@@ -112,7 +112,7 @@ pub(crate) fn exhausted_quota_reset_for_account(
             if let Some(reset) = window
                 .resets_at
                 .as_deref()
-                .and_then(crate::account_quota::parse_rfc3339_ms)
+                .and_then(striatum_core::quota_extract::parse_rfc3339_ms)
                 .filter(|reset| *reset > now_ms)
             {
                 resets.push(reset);
@@ -137,7 +137,7 @@ pub(crate) fn fresh_route_windows(
     let fetched = entry
         .fetched_at
         .as_deref()
-        .and_then(crate::account_quota::parse_rfc3339_ms)?;
+        .and_then(striatum_core::quota_extract::parse_rfc3339_ms)?;
     let usage = entry.usage.as_ref()?;
     Some((
         fetched,
@@ -185,7 +185,7 @@ pub(crate) fn fresh_headroom_after_for_account(
     let fetched = entry
         .fetched_at
         .as_deref()
-        .and_then(crate::account_quota::parse_rfc3339_ms);
+        .and_then(striatum_core::quota_extract::parse_rfc3339_ms);
     if fetched.is_none_or(|fetched| fetched <= fence_observed_ms) {
         return false;
     }
@@ -236,7 +236,7 @@ pub(crate) fn current_quota_reading(
     let fetched = entry
         .fetched_at
         .as_deref()
-        .and_then(crate::account_quota::parse_rfc3339_ms)
+        .and_then(striatum_core::quota_extract::parse_rfc3339_ms)
         .unwrap_or(i64::MIN);
     let mut valid = false;
     let mut binding = false;
@@ -250,7 +250,7 @@ pub(crate) fn current_quota_reading(
             if !window
                 .resets_at
                 .as_deref()
-                .and_then(crate::account_quota::parse_rfc3339_ms)
+                .and_then(striatum_core::quota_extract::parse_rfc3339_ms)
                 .is_some_and(|reset| reset <= now && fetched < reset)
             {
                 return true;
@@ -315,7 +315,7 @@ pub(crate) fn latest_reading_for_account<'a>(
                 .entry
                 .get("fetchedAt")
                 .and_then(serde_json::Value::as_str)
-                .and_then(crate::account_quota::parse_rfc3339_ms)
+                .and_then(striatum_core::quota_extract::parse_rfc3339_ms)
         })
 }
 
@@ -342,7 +342,7 @@ pub(crate) fn latest_fresh_entry(
     let fetched = entry
         .fetched_at
         .as_deref()
-        .and_then(crate::account_quota::parse_rfc3339_ms)?;
+        .and_then(striatum_core::quota_extract::parse_rfc3339_ms)?;
     let age = now_ms.saturating_sub(fetched);
     // Fresh means routing would still place cold work on the reading's age:
     // inside the full (under `FULL_BAND_MS`) or discounted (under

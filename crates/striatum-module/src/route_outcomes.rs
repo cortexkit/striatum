@@ -610,8 +610,10 @@ pub(super) fn record_provider_reset_fence(
     let reset = match provider.resets_at_ms {
         Some(reset)
             if (account_exhausted || reset > now)
-                && account_quota::parse_rfc3339_ms(&account_selection::rfc3339(reset))
-                    .is_some() =>
+                && striatum_core::quota_extract::parse_rfc3339_ms(&account_selection::rfc3339(
+                    reset,
+                ))
+                .is_some() =>
         {
             reset
         }

@@ -3,6 +3,7 @@
 
 use super::*;
 pub(super) use crate::account_quota::stable_readings::warn_rejected_quota;
+use striatum_core::quota_extract::parse_rfc3339_ms;
 
 // ---------------------------------------------------------------------------
 // Roster: vault identities joined with Insula readings
@@ -38,9 +39,7 @@ pub(super) fn is_default_record(credential_id: &str) -> bool {
 fn reset_time(text: Option<&str>) -> ResetTime {
     match text {
         None => ResetTime::Missing,
-        Some(text) => {
-            account_quota::parse_rfc3339_ms(text).map_or(ResetTime::Unparsable, ResetTime::At)
-        }
+        Some(text) => parse_rfc3339_ms(text).map_or(ResetTime::Unparsable, ResetTime::At),
     }
 }
 
@@ -150,10 +149,7 @@ pub(super) fn quota_reading_from_entry(
         ),
     };
     Some(QuotaReading {
-        observed_at_ms: entry
-            .fetched_at
-            .as_deref()
-            .and_then(account_quota::parse_rfc3339_ms),
+        observed_at_ms: entry.fetched_at.as_deref().and_then(parse_rfc3339_ms),
         // An error without a class is still a degraded entry.
         error_class: entry
             .error_class
@@ -166,10 +162,7 @@ pub(super) fn quota_reading_from_entry(
                     .map(|_| "unclassified_error".to_string())
             }),
         stale: entry.stale.as_ref().map(|stale| StaleDisclosure {
-            since_ms: stale
-                .since
-                .as_deref()
-                .and_then(account_quota::parse_rfc3339_ms),
+            since_ms: stale.since.as_deref().and_then(parse_rfc3339_ms),
             class: stale.class.clone(),
         }),
         five_hour: general(GeneralWindow::FiveHour.window_minutes()),
@@ -381,7 +374,7 @@ pub(super) fn allocator_roster_for_model(
                                 .entry
                                 .get("fetchedAt")
                                 .and_then(Value::as_str)
-                                .and_then(account_quota::parse_rfc3339_ms),
+                                .and_then(parse_rfc3339_ms),
                             &reading.provider,
                         )
                     });

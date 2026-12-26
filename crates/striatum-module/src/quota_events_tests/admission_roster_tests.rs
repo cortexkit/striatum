@@ -1,8 +1,11 @@
 use super::*;
+use crate::account_selection::roster::allocator_roster;
 use crate::account_selection::{handle, rfc3339, Ctx, OpReply, ACCOUNT_FOR_OP};
 use crate::config_overrides::AccountSelectionFlags;
 use cortexkit_claustrum_client::{ListedCredential, ScopedCredentialListing};
-use striatum_core::accounts::AllocatorPolicy;
+use striatum_core::accounts::{AllocatorPolicy, ResetTime};
+use striatum_core::model_router::ModelRouteStateSnapshot;
+use striatum_core::quota::merge_quota_overlay;
 
 #[path = "supply_tests.rs"]
 mod supply_tests;
@@ -101,6 +104,97 @@ async fn ingest_snapshot(live: &LiveQuota, at: i64, entries: &[Value], complete:
         ..Default::default()
     };
     assert!(snapshot(&mut source, live).await);
+}
+
+fn selection_overlay(windows: &[crate::ProviderUsage], at: i64) -> ModelRouteStateSnapshot {
+    let mut snapshot = ModelRouteStateSnapshot {
+        now: at as f64,
+        ..Default::default()
+    };
+    let facts = [crate::tests::fact("anthropic", "synthetic-model")];
+    merge_quota_overlay(&mut snapshot, windows, &facts, &[]);
+    snapshot
+}
+
+fn live_selection_overlay(live: &LiveQuota, at: i64) -> ModelRouteStateSnapshot {
+    selection_overlay(&live.cache.lock().unwrap().windows, at)
+}
+
+#[tokio::test]
+async fn timestamps_agree_in_overlay_roster_and_reading_log() {
+    const BASE: i64 = 1_767_225_600_000; // 2026-01-01T00:00:00Z
+    let at = BASE + 60_000;
+    for (timestamp, expected) in [
+        (Some("2026-01-01T00:02:00Z"), Some(BASE + 120_000)),
+        (Some("2026-01-01T00:02:00z"), Some(BASE + 120_000)),
+        (
+            Some("2026-01-01T02:02:00.123999999999+02:00"),
+            Some(BASE + 120_123),
+        ),
+        (Some("2025-12-31T19:02:00-05:00"), Some(BASE + 120_000)),
+        (Some("2026-01-01T00:02:00.5"), Some(BASE + 120_500)),
+        (Some("2026-01-01T00:00:00z"), Some(BASE)),
+        (Some("1969-12-31T23:59:59.9999Z"), Some(-1)),
+        (Some("2026-02-31T00:02:00Z"), None),
+        (Some("2026-01-01T00:02:00Zextra"), None),
+        (Some("2026-01-01T00:02:00+02"), None),
+        (Some("2026-01-01X00:02:00Z"), None),
+        (Some("2026-01-01T00:02:00."), None),
+        (None, None),
+    ] {
+        let (_scratch, live) = fixture();
+        list_logins(&live, false);
+        let mut entry = claude(A, at);
+        entry["fetchedAt"] = json!(timestamp);
+        entry["usage"] = json!({"primary": {
+            "usedPercent": 100.0, "windowMinutes": 300, "resetsAt": timestamp,
+        }});
+        ingest_snapshot(&live, at, &[entry], true).await;
+
+        let overlay = live_selection_overlay(&live, at);
+        let expected_wall = match expected {
+            Some(reset) if reset <= at => None,
+            Some(reset) => Some(reset as f64),
+            None => Some((at + 15 * 60_000) as f64),
+        };
+        assert_eq!(
+            overlay
+                .by_capacity
+                .get("anthropic/synthetic-model")
+                .and_then(|state| state.quota_exhausted_until),
+            expected_wall,
+            "overlay: {timestamp:?}"
+        );
+
+        let roster = allocator_roster(&live.accounts.lock().unwrap(), "anthropic", at)
+            .roster
+            .unwrap();
+        let quota = roster
+            .accounts
+            .into_iter()
+            .find(|row| row.account_id == A)
+            .unwrap()
+            .quota
+            .unwrap();
+        assert_eq!(quota.observed_at_ms, expected, "roster: {timestamp:?}");
+        let window = quota.five_hour.unwrap();
+        let expected_reset = match (timestamp, expected) {
+            (_, Some(reset)) => ResetTime::At(reset),
+            (Some(_), None) => ResetTime::Unparsable,
+            (None, None) => ResetTime::Missing,
+        };
+        assert_eq!(window.resets_at, expected_reset, "roster: {timestamp:?}");
+        assert_eq!(window.used_percent, 100.0);
+
+        let log = live
+            .store
+            .get_quota_readings(&format!("anthropic/{A}"))
+            .unwrap();
+        assert_eq!(log.len(), 1, "log: {timestamp:?}");
+        assert_eq!(log[0].fetched_at, expected, "log: {timestamp:?}");
+        assert_eq!(log[0].resets_at, expected, "log: {timestamp:?}");
+        assert_eq!(log[0].used_percent, 100.0);
+    }
 }
 
 async fn ingest_sample(live: &LiveQuota, at: i64, sample: Value) {

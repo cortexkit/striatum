@@ -3,8 +3,8 @@
 
 use crate::{
     account_quota::{
-        map_scoped_window, parse_rfc3339_ms, scope_family_for_model, AccountEntry,
-        AccountQuotaState, AgeBand, SharedAccountQuota,
+        map_scoped_window, scope_family_for_model, AccountEntry, AccountQuotaState, AgeBand,
+        SharedAccountQuota,
     },
     quota_consumer::{QuotaConsumer, QuotaConsumerError},
 };
@@ -29,6 +29,7 @@ use std::{
 use striatum_core::{
     model_facts::{make_capacity_key, RoutePricing},
     model_router::ModelRouteStateSnapshot,
+    quota_extract::parse_rfc3339_ms,
     subscription::{
         free_before_reset::AccountWindows, MeasuredValue, PlanMeasurements, QuotaAccount,
         QuotaConstraint, SubscriptionPlan, SubscriptionPool, DEFAULT_PLAN_FEE_USD,
