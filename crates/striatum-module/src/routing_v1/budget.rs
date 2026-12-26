@@ -1247,7 +1247,11 @@ impl Budget {
                 state.forget_standing(&original);
             }
         }
-        if let Some(limit) = limit {
+        if let Some(mut limit) = limit {
+            // Older Model Runner versions discard the entire refusal if a
+            // limit contains an unknown field. Keep the breakdown internally
+            // but send only the total until runners can read the extra field.
+            limit.limit.held_nanos = None;
             if continuation {
                 let mut state = self.0.lock().unwrap();
                 if let Some(owner) = pending_owner {

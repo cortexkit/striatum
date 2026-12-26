@@ -497,6 +497,45 @@ async fn start_continuation(runner: &Route, id: &str) -> (Value, Value) {
 }
 
 #[tokio::test]
+async fn reserved_amount_is_read_but_not_forwarded_to_older_runners() {
+    let (subject, runner) = setup(true, false).await;
+    let mut total = limit();
+    total["spent_nanos"] = json!(800_000);
+    let mut detailed = total.clone();
+    detailed["held_nanos"] = json!(600_000);
+    detailed["later_member"] = json!(1);
+    let owner = Provider::register(
+        &subject.harness(),
+        running_owner(),
+        vec![
+            Some(json!({"decision":"refuse", "limit":detailed})),
+            Some(allow()),
+            Some(json!({"decision":"pending", "limit":detailed, "card_id":"fixture-card"})),
+        ],
+    )
+    .await;
+    let (ty, refused) = runner
+        .call("route.account_for", &request("fixture-held"))
+        .await;
+    assert_eq!(ty, FrameType::Error, "{refused}");
+    assert_eq!(refused["code"], "spend_limit_reached");
+    assert_eq!(refused["detail"], json!({"limit":total}));
+    let (_, continuation) = start_continuation(&runner, "fixture-held-move").await;
+    let (ty, held) = runner.call("route.account_for", &continuation).await;
+    assert_eq!(ty, FrameType::Response, "{held}");
+    assert_eq!(
+        held["result"],
+        json!({"kind":"hold", "routing_code":"spend_limit_reached",
+        "detail":{"limit":total, "card_id":"fixture-card"}, "until_ms":EXPIRES})
+    );
+    assert_eq!(
+        runner.call("route.account_for", &continuation).await.1,
+        held
+    );
+    assert_eq!(owner.calls.lock().unwrap().len(), 3);
+}
+
+#[tokio::test]
 async fn paid_continuation_extends_original_hold_and_caches_a_refused_move() {
     let (subject, runner) = setup(true, false).await;
     let owner = Provider::register(
