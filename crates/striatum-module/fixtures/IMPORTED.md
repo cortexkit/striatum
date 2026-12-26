@@ -8,9 +8,9 @@
 
 | File | SHA-256 |
 | --- | --- |
-| `declaration_listed.json` | `e9b4f9fb1cd47e7dd56c5c0f198d2fb9afd8f9fc9286356dd9e6e031d3cc1860` |
-| `declaration_preferred.json` | `42e50edb9ba5621feaaecc36aac09bcab3ac1b680551ff99beb9da4c473eb413` |
-| `declaration_without.json` | `99a07ae13ade6c39b102ab8ed75db3a1d0dde0e8ce6ec4f70b44ca58815591f6` |
+| `declaration_listed.json` | `e55e44773da06b938ecc247c46e0a168c1acd0470b6fccfb25df0874a48eab8c` |
+| `declaration_preferred.json` | `44881d2782f197298293102d72590803f4b8c1e9a6990a9389fc8d9b3a521441` |
+| `declaration_without.json` | `77dd4dc4f2e31ad4b9d6e54387b5450c127d785dfd4a7be7f1a99c8a348abc6f` |
 
 ## Agent runtime snapshots
 

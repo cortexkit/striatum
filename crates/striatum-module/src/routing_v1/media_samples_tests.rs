@@ -662,15 +662,6 @@ async fn local_speech_declarations_put_only_a_preferred_engine_ahead_of_online()
     for (recording, first) in [(preferred, true), (listed, false), (without, false)] {
         declare_speech(serde_json::from_str(recording).unwrap());
         let mut params = voice_request();
-        // The example online engine advertises WAV but no duration limit.
-        // Only the local engine can promise to handle a 30-second message.
-        if first {
-            let mut timed = params.clone();
-            let local = super::select(&phone, &timed).await;
-            assert_eq!(local["engine"]["model"], model);
-            timed["exclude"] = json!([format!("local/{model}")]);
-            super::refuse(&phone, &timed, "no_route", None).await;
-        }
         params["requirements"] = json!({"format":"audio/wav"});
         let answer = super::select(&phone, &params).await;
         assert_eq!(answer["engine"]["module"], "colliculus");
@@ -686,12 +677,17 @@ async fn local_speech_declarations_put_only_a_preferred_engine_ahead_of_online()
         }
         let mut private = voice_request();
         private["privacy"] = json!("local_only");
-        if recording == without {
-            super::refuse(&phone, &private, "no_route", None).await;
-        } else {
-            let local = super::select(&phone, &private).await;
-            assert_eq!(local["engine"]["model"], model);
-            assert!(local.get("price").is_none());
+        for bias in [false, true] {
+            if bias {
+                private["requirements"]["bias"] = json!(true);
+            }
+            if recording == without {
+                super::refuse(&phone, &private, "no_route", None).await;
+            } else {
+                let local = super::select(&phone, &private).await;
+                assert_eq!(local["engine"]["model"], model);
+                assert!(local.get("price").is_none());
+            }
         }
     }
 }
@@ -701,20 +697,12 @@ async fn retry_uses_the_online_engines_declared_duration_size_and_word_list() {
     let _clock = crate::InjectedClock::set(NOW as u64);
     let harness = transcription_fixture();
     let phone = harness.bind(reserved("callosum"), None).await;
-    // Keep the new local entry and pair it with the full online declaration,
-    // not the shortened example that omits its limits.
     let mut media: Value = serde_json::from_str(include_str!(
         "../../fixtures/colliculus-local-speech-v1/declaration_preferred.json"
     ))
     .unwrap();
-    let full: Value = serde_json::from_str(include_str!(
-        "../../fixtures/colliculus-5b/media-role-describe.json"
-    ))
-    .unwrap();
     assert_eq!(media["engines"][0]["model"], "gpt-transcribe");
-    assert_eq!(full["engines"][0]["model"], "gpt-transcribe");
-    media["engines"][0] = full["engines"][0].clone();
-    declare_speech(media);
+    declare_speech(media.clone());
     let mut params = voice_request();
     params["requirements"]["input_bytes"] = json!(1_000_000);
     params["requirements"]["bias"] = json!(true);
@@ -726,6 +714,22 @@ async fn retry_uses_the_online_engines_declared_duration_size_and_word_list() {
     assert!(retry["price"].is_object());
     params["privacy"] = json!("local_only");
     super::refuse(&phone, &params, "no_route", None).await;
+
+    // A provider that lists WAV but gives no duration limit cannot promise
+    // to handle a timed message, even when it is the only engine left.
+    media["engines"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("max_duration_ms");
+    declare_speech(media);
+    params["privacy"] = json!("remote_allowed");
+    super::refuse(&phone, &params, "no_route", None).await;
+    params["requirements"]
+        .as_object_mut()
+        .unwrap()
+        .remove("duration_ms");
+    let untimed = super::select(&phone, &params).await;
+    assert_eq!(untimed["engine"]["model"], "gpt-transcribe");
 }
 
 #[tokio::test]
