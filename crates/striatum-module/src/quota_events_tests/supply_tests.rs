@@ -237,6 +237,251 @@ async fn supply_first_usable_reading_wakes_after_admission_can_pick_it() {
     world.hints.none().await;
 }
 
+fn primary(account: &str, at: i64, percent: f64, end: i64) -> Value {
+    let mut entry = claude(account, at);
+    entry["usage"]["primary"]["usedPercent"] = json!(percent);
+    entry["usage"]["primary"]["rawUsedPercent"] = json!(percent);
+    entry["usage"]["primary"]["resetsAt"] = json!(rfc3339(end));
+    entry
+}
+
+#[tokio::test(start_paused = true)]
+async fn supply_quota_reset_saved_reset_wakes_without_moving_the_end() {
+    let mut world = World::new().await;
+    world.list("two-logins", Some(("active", "pro"))).await;
+    let end = world.now + 300_000;
+    let mut full = primary(A, world.now, 100.0, end);
+    full["savedResets"] = json!({"availableCount": 1});
+    ingest_snapshot(&world.live, world.now, &[full, claude(B, world.now)], true).await;
+    world.hints.none().await;
+    assert_eq!(
+        world.admit("before-saved-reset")["account"]["account_id"],
+        B
+    );
+
+    let at = world.now + 1_000;
+    let mut reset = primary(A, at, 0.0, end);
+    reset["savedResets"] = json!({"availableCount": 0});
+    ingest_snapshot(&world.live, at, &[reset, claude(B, at)], true).await;
+    world.hints.next("a saved reset at the same end date").await;
+    admitted_on_a(
+        &admit(
+            &world.live,
+            at,
+            "after-saved-reset",
+            "after-saved-reset",
+            None,
+        ),
+        "cold_scored",
+    );
+    world.hints.none().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn supply_quota_reset_rollover_wakes_on_the_new_incremental_reading() {
+    let mut world = World::new().await;
+    world.list("two-logins", Some(("active", "pro"))).await;
+    let bus = bus();
+    let mut cursor = Cursor::new(&bus, &world.live).await;
+    let end = world.now + 1_000;
+    let mut full = primary(A, world.now, 100.0, end);
+    full["epoch"] = json!("rollover");
+    full["seq"] = json!(1);
+    let mut source = Source {
+        snapshot: json!({"result": [full, claude(B, world.now)], "completeProviders": ["claude"]})
+            .to_string()
+            .into_bytes(),
+        ..Default::default()
+    };
+    let mut sequence = SequenceState::default();
+    {
+        let _clock = crate::InjectedClock::set(world.now as u64);
+        publish(&bus, &mut source, &full.to_string()).await;
+        consume_one(
+            &mut cursor,
+            &mut source,
+            &world.live,
+            &mut sequence,
+            SUBJECT,
+        )
+        .await
+        .unwrap();
+    }
+    world.hints.none().await;
+
+    let at = end + 1_000;
+    {
+        let _clock = crate::InjectedClock::set(at as u64);
+        tokio::time::advance(Duration::from_secs(2)).await;
+        world.hints.none().await;
+        let mut reset = primary(A, at, 3.0, end + 300 * 60_000);
+        reset["epoch"] = json!("rollover");
+        reset["seq"] = json!(2);
+        publish(&bus, &mut source, &reset.to_string()).await;
+        consume_one(
+            &mut cursor,
+            &mut source,
+            &world.live,
+            &mut sequence,
+            SUBJECT,
+        )
+        .await
+        .unwrap();
+    }
+    assert_eq!((cursor.acks, source.snapshots), (2, 1));
+    world.hints.next("a new reading after rollover").await;
+    world.hints.none().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn supply_quota_reset_multiple_limits_share_one_hint_and_replays_are_silent() {
+    let mut world = World::new().await;
+    world.list("two-logins", Some(("active", "pro"))).await;
+    let end = world.now + 300_000;
+    let full = [
+        primary(A, world.now, 100.0, end),
+        primary(B, world.now, 100.0, end),
+    ];
+    ingest_snapshot(&world.live, world.now, &full, true).await;
+    world.hints.none().await;
+
+    let at = world.now + 1_000;
+    let reset = [primary(A, at, 4.0, end), primary(B, at, 3.0, end)];
+    let committed = {
+        let _clock = crate::InjectedClock::set(at as u64);
+        let body = json!({"result": reset, "completeProviders": ["claude"]});
+        world
+            .live
+            .commit_body(body.to_string().as_bytes(), false)
+            .unwrap()
+    };
+    world.hints.none().await;
+    world.live.publish(committed).unwrap();
+    world
+        .hints
+        .next("two limits reopening in the same publication")
+        .await;
+    world.hints.none().await;
+    ingest_snapshot(&world.live, at + 1_000, &reset, true).await;
+    world.hints.none().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn supply_quota_reset_unconfirmed_or_mismatched_readings_do_not_wake() {
+    let mut world = World::new().await;
+    world.list("two-logins", Some(("active", "pro"))).await;
+    let end = world.now + 3_600_000;
+    let at = world.now + 1_000;
+    let full = primary(A, world.now, 100.0, end);
+    let open = primary(A, at, 5.0, end);
+    let other = primary(B, world.now, 50.0, end);
+    let alter = |key: &str, value: Value| {
+        let mut reading = open.clone();
+        reading[key] = value;
+        reading
+    };
+    let mut only_effective = open.clone();
+    only_effective["usage"]["primary"]["rawUsedPercent"] = json!(100.0);
+    let mut wrong_period = open.clone();
+    wrong_period["usage"]["primary"]["windowMinutes"] = json!(60);
+    let mut another_window = open.clone();
+    another_window["usage"]["primary"] = Value::Null;
+    let mut still_full = full.clone();
+    still_full["fetchedAt"] = json!(rfc3339(end + 1_000));
+
+    for (incoming, receipt) in [
+        (only_effective, at),
+        (wrong_period, at),
+        (another_window, at),
+        (alter("credentialRef", json!(CRED_B)), at),
+        (alter("provider", json!("other-adapter")), at),
+        (alter("fetchedAt", json!(rfc3339(world.now))), at),
+        (alter("fetchedAt", json!(rfc3339(world.now - 1_000))), at),
+        (open.clone(), at + 21 * 60_000),
+        (alter("stale", json!({"class": "upstream_failed"})), at),
+        (alter("error", json!("upstream rejected the read")), at),
+        (still_full, end + 1_000),
+    ] {
+        ingest_snapshot(&world.live, world.now, &[full.clone(), other.clone()], true).await;
+        world.hints.none().await;
+        ingest_snapshot(&world.live, receipt, &[incoming, other.clone()], true).await;
+        world.hints.none().await;
+    }
+
+    ingest_snapshot(&world.live, world.now, &[full, other.clone()], true).await;
+    ingest_snapshot(&world.live, at, &[other.clone()], true).await;
+    world.hints.none().await;
+    ingest_snapshot(&world.live, at + 1_000, &[open, other], true).await;
+    world.hints.none().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn supply_quota_reset_scoped_windows_match_by_id_not_position() {
+    let mut world = World::new().await;
+    world.list("two-logins", Some(("active", "pro"))).await;
+    let end = world.now + 300_000;
+    let scoped = |id, percent| {
+        json!({"id": id, "window": {"usedPercent": percent, "windowMinutes": 300,
+                                    "resetsAt": rfc3339(end)}})
+    };
+    let row = |at, scoped_windows: Vec<Value>| {
+        let mut entry = claude(A, at);
+        entry["usage"]["extraRateWindows"] = json!(scoped_windows);
+        entry
+    };
+    let full = row(world.now, vec![scoped("opus", 100), scoped("sonnet", 40)]);
+    ingest_snapshot(&world.live, world.now, &[full], true).await;
+    world.hints.none().await;
+
+    let at = world.now + 1_000;
+    let other = row(
+        at,
+        vec![
+            scoped("sonnet", 20),
+            scoped("haiku", 5),
+            scoped("opus", 100),
+        ],
+    );
+    ingest_snapshot(&world.live, at, &[other], true).await;
+    world.hints.none().await;
+
+    let at = at + 1_000;
+    let reopened = row(at, vec![scoped("opus", 5), scoped("sonnet", 20)]);
+    ingest_snapshot(&world.live, at, &[reopened], true).await;
+    world.hints.next("the same scoped window with room").await;
+    world.hints.none().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn supply_quota_reset_releasing_an_admission_is_silent() {
+    use crate::account_selection::ACCOUNT_RELEASE_OP;
+
+    let mut world = World::new().await;
+    world.list("two-logins", Some(("active", "pro"))).await;
+    world.initial_usage(true).await;
+    world.hints.none().await;
+    admitted_on_a(&world.admit("released-admission"), "cold_scored");
+    let body = json!({"method": ACCOUNT_RELEASE_OP, "params": {
+        "admission_id": "released-admission"
+    }});
+    let ctx = Ctx {
+        store: &world.live.store,
+        accounts: Some(&world.live.accounts),
+        flags: AccountSelectionFlags { enabled: true },
+        policy: &AllocatorPolicy::default(),
+        now_ms: world.now + 1_000,
+        classes: None,
+    };
+    let released = handle(
+        ACCOUNT_RELEASE_OP,
+        body.to_string().as_bytes(),
+        "reserved:broca",
+        &ctx,
+    );
+    assert!(matches!(released, OpReply::Result(value) if value["release"]["released"] == true));
+    world.hints.none().await;
+}
+
 #[tokio::test(start_paused = true)]
 async fn supply_equal_removed_and_failed_listings_are_silent() {
     let mut world = World::new().await;
