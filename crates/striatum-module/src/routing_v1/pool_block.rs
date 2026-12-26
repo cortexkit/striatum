@@ -53,17 +53,13 @@ pub(super) fn read(body: &[u8], caller: &Caller, deps: &Deps<'_>) -> Result<Valu
     // private snapshot used for previews, never on a live account writer.
     let now_ms = super::now_ms() as i64;
     let sweep = Sweep::capture(deps.store).map_err(unavailable)?;
-    let catalog = deps
-        .store
-        .get_facts_with_generation()
-        .map_err(unavailable)?;
+    let catalog = deps.store.get_selection_catalog().map_err(unavailable)?;
     let accounts = crate::ACCOUNT_QUOTA.get();
     let classes = ClassContext::read_for_sweep(
         deps.store,
         deps.broca_credentials,
         config,
         accounts,
-        catalog.facts.clone(),
         &catalog,
         now_ms,
         Some(&sweep),

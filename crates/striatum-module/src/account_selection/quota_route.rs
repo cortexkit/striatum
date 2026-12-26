@@ -46,6 +46,7 @@ impl ClassContext {
         if let Some(vendor) = reading.routing_provider() {
             return vendor == fact.provider_id
                 || self
+                    .catalog
                     .targets
                     .get(&fact.provider_id)
                     .is_some_and(|target| target == vendor);

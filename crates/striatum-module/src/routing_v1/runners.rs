@@ -367,6 +367,238 @@ impl From<Vec<RunnerPolicy>> for RunnerPolicies<'_> {
     }
 }
 
+/// What all runners of one build are worked out from, and what the harnesses of
+/// one module have in common. Which models a harness runs comes from its own
+/// list alone. Whether a login here can pay for such a model doesn't depend on
+/// the harness, so it's asked once for a module.
+struct Reach<'a> {
+    config: Option<&'a crate::config_overrides::LiveConfig>,
+    sign_in_required: Option<&'a BTreeMap<String, BTreeSet<String>>>,
+    credentials: &'a BrocaCredentials,
+    catalog: AuthCatalog,
+    rows: Vec<ReachRow<'a>>,
+    now_ms: u64,
+    /// By module and whether it follows the choice of an account, one answer for
+    /// each row that some harness needed it for.
+    logins: std::cell::RefCell<BTreeMap<(String, bool), LoginAnswers>>,
+}
+
+struct ReachRow<'a> {
+    fact: &'a ModelFact,
+    route: String,
+    capacity: String,
+}
+
+type LoginAnswers = Vec<Option<LoginReach>>;
+
+#[derive(Clone, Copy)]
+struct LoginReach {
+    usable: bool,
+    /// A login would serve, but the runner can't offer its account.
+    unoffered: bool,
+}
+
+impl<'a> Reach<'a> {
+    fn new(
+        source: &RunnerPolicies<'a>,
+        credentials: &'a BrocaCredentials,
+        facts: &'a [ModelFact],
+        now_ms: u64,
+    ) -> Self {
+        Self {
+            config: source.config,
+            sign_in_required: source.sign_in_required,
+            credentials,
+            catalog: facts.iter().collect(),
+            rows: facts
+                .iter()
+                .map(|fact| ReachRow {
+                    fact,
+                    route: make_route_key(
+                        &fact.provider_id,
+                        &fact.model_id,
+                        fact.variant.as_deref(),
+                    ),
+                    capacity: format!("{}/{}", fact.provider_id, fact.model_id),
+                })
+                .collect(),
+            now_ms,
+            logins: Default::default(),
+        }
+    }
+
+    /// The harness that a session starts on when the request names none.
+    fn starting_harness<'b>(&'b self, module: &str, requested: Option<&'b str>) -> Option<&'b str> {
+        requested.or_else(|| {
+            let declaration = self
+                .credentials
+                .runner_declarations
+                .get(module)?
+                .as_contract();
+            declaration.default_harness.as_deref().or_else(|| {
+                match declaration.harnesses.as_deref() {
+                    Some([only]) => Some(only.as_str()),
+                    _ => None,
+                }
+            })
+        })
+    }
+
+    fn login(&self, module: &str, follows_account_choice: bool, position: usize) -> LoginReach {
+        let mut logins = self.logins.borrow_mut();
+        let answers = logins
+            .entry((module.to_owned(), follows_account_choice))
+            .or_insert_with(|| vec![None; self.rows.len()]);
+        *answers[position].get_or_insert_with(|| {
+            #[cfg(test)]
+            LOGIN_CHECKS.with(|checks| checks.set(checks.get() + 1));
+            let fact = self.rows[position].fact;
+            let mut unoffered = false;
+            let usable = has_usable_login(
+                self.config,
+                self.credentials,
+                &self.catalog,
+                module,
+                follows_account_choice,
+                fact,
+                self.sign_in_required
+                    .and_then(|rows| rows.get(&fact.provider_id)),
+                &mut unoffered,
+            );
+            LoginReach { usable, unoffered }
+        })
+    }
+
+    /// What `policy`'s module can run on the harness `selected`, or on all
+    /// harnesses that start sessions.
+    fn runner(&self, mut policy: RunnerPolicy, selected: Option<&str>) -> EffectiveRunner {
+        let (credentials, now_ms) = (self.credentials, self.now_ms);
+        let wire_declaration = credentials.runner_declarations.get(&policy.module);
+        let declaration = wire_declaration.map(RunnerDeclaration::as_contract);
+        let follows_account_choice =
+            declaration.map_or(policy.via_vault, |d| d.follows_account_choice);
+        let starts_sessions =
+            wire_declaration.is_none_or(|d| match d.limits_for_harness(selected) {
+                Ok(limits) => limits.starts_sessions == Some(true),
+                Err(error) => {
+                    report_harness_limits_once(&policy.module, &error);
+                    d.starts_sessions
+                }
+            });
+        let listing_usable = credentials.listing_serves_selection(now_ms);
+        let serves = credentials.runner_serves.get(&policy.module);
+        let serves_status = match declaration.and_then(|d| d.harnesses.as_ref()) {
+            Some(harnesses) => harnesses.iter().cloned().map(Some).collect::<Vec<_>>(),
+            None => vec![None],
+        }
+        .into_iter()
+        .map(|harness| {
+            let status = serves.map_or(ListStatus::Missing, |serves| {
+                serves.status(harness.as_deref(), now_ms as i64)
+            });
+            (harness, status)
+        })
+        .collect();
+        let entries = serving_entries(
+            credentials,
+            &policy.module,
+            wire_declaration,
+            selected,
+            now_ms,
+            false,
+        );
+        let mut statically_reachable_models = BTreeSet::new();
+        let mut reachable_models = BTreeSet::new();
+        let mut keyless_models = BTreeSet::new();
+        let mut no_account_models = BTreeSet::new();
+        for (position, row) in self.rows.iter().enumerate() {
+            let fact = row.fact;
+            let Some(entries) = entries.get(fact.provider_id.as_str()) else {
+                continue;
+            };
+            // The current fact is already a catalog member, including
+            // when it was expanded from a vault provider alias.
+            let (mut keyless, mut needs_login) = (false, false);
+            for entry in entries {
+                match entry.placement(&fact.model_id) {
+                    Some(true) => keyless = true,
+                    Some(false) => needs_login = true,
+                    None => {}
+                }
+            }
+            if !keyless && !needs_login {
+                continue;
+            }
+            let key = &row.capacity;
+            if keyless {
+                keyless_models.insert(key.clone());
+            }
+            let login = (needs_login && !keyless)
+                .then(|| self.login(&policy.module, follows_account_choice, position));
+            if keyless || login.is_some_and(|login| login.usable) {
+                statically_reachable_models.insert(key.clone());
+                // A vault listing past its limit can still define the
+                // quality range used for ranking, but cannot authorize a
+                // new send. Keyless models don't use the listing.
+                if keyless || listing_usable {
+                    reachable_models.insert(key.clone());
+                }
+            } else if login.is_some_and(|login| login.unoffered) {
+                no_account_models.insert(key.clone());
+            }
+        }
+        no_account_models.retain(|model| !statically_reachable_models.contains(model));
+        let route_policy = placement_routes(self.config, &policy);
+        let routes = self
+            .rows
+            .iter()
+            .filter(|row| {
+                reachable_models.contains(&row.capacity)
+                    && route_policy
+                        .as_ref()
+                        .is_none_or(|specs| specs.resolve(&row.route, false))
+            })
+            .map(|row| row.route.clone())
+            .collect();
+        policy.routes = Some(routes);
+        let routed_accounts = credentials
+            .runner_routed_accounts
+            .get(&policy.module)
+            .filter(|_| declaration.is_some_and(|d| d.follows_account_choice))
+            .cloned()
+            .unwrap_or_default();
+        if let Some(declaration) = declaration {
+            policy.tool_capabilities = declaration.tool_capabilities.clone();
+        }
+        EffectiveRunner {
+            policy,
+            follows_account_choice,
+            routed_accounts,
+            harnesses: declaration
+                .and_then(|d| d.harnesses.clone())
+                .unwrap_or_default(),
+            default_harness: declaration.and_then(|d| d.default_harness.clone()),
+            starts_sessions,
+            wire_declaration: wire_declaration.cloned(),
+            route_policy,
+            reachable_models,
+            statically_reachable_models,
+            keyless_models,
+            serves_status,
+            no_account_models,
+            harness_choices: None,
+            placement_baseline: None,
+            shared_placement_key: false,
+        }
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How often a build asked whether a login here can pay for a model.
+    static LOGIN_CHECKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 impl Registry {
     /// Use the same enrollment, serves and login join as selection, but treat
     /// reported sign-in loss as unavailable without applying quota blocks.
@@ -519,15 +751,7 @@ impl Registry {
         facts: &[ModelFact],
         now_ms: u64,
     ) -> Self {
-        Self::build_resolved(
-            policies.into(),
-            credentials,
-            facts,
-            now_ms,
-            None,
-            false,
-            &facts.iter().collect(),
-        )
+        Self::build_resolved(policies.into(), credentials, facts, now_ms, None, false)
     }
 
     pub(crate) fn build_for_harness<'a>(
@@ -537,15 +761,7 @@ impl Registry {
         now_ms: u64,
         harness: Option<&str>,
     ) -> Self {
-        Self::build_resolved(
-            policies.into(),
-            credentials,
-            facts,
-            now_ms,
-            harness,
-            false,
-            &facts.iter().collect(),
-        )
+        Self::build_resolved(policies.into(), credentials, facts, now_ms, harness, false)
     }
 
     /// Session selection resolves defaults; a picker without a harness sees
@@ -557,15 +773,7 @@ impl Registry {
         now_ms: u64,
         harness: Option<&str>,
     ) -> Self {
-        Self::build_resolved(
-            policies.into(),
-            credentials,
-            facts,
-            now_ms,
-            harness,
-            true,
-            &facts.iter().collect(),
-        )
+        Self::build_resolved(policies.into(), credentials, facts, now_ms, harness, true)
     }
 
     fn build_resolved(
@@ -575,158 +783,18 @@ impl Registry {
         now_ms: u64,
         harness: Option<&str>,
         resolve_default: bool,
-        catalog: &AuthCatalog,
     ) -> Self {
-        let entries = source
-            .enrolled(credentials, now_ms)
+        let policies = source.enrolled(credentials, now_ms);
+        let reach = Reach::new(&source, credentials, facts, now_ms);
+        let entries = policies
             .into_iter()
-            .map(|mut policy| {
-                let wire_declaration = credentials.runner_declarations.get(&policy.module);
-                let declaration = wire_declaration.map(RunnerDeclaration::as_contract);
-                let selected = harness.or_else(|| {
-                    let declaration = declaration.filter(|_| resolve_default)?;
-                    declaration.default_harness.as_deref().or_else(|| {
-                        match declaration.harnesses.as_deref() {
-                            Some([only]) => Some(only.as_str()),
-                            _ => None,
-                        }
-                    })
-                });
-                let follows_account_choice =
-                    declaration.map_or(policy.via_vault, |d| d.follows_account_choice);
-                let starts_sessions =
-                    wire_declaration.is_none_or(|d| match d.limits_for_harness(selected) {
-                        Ok(limits) => limits.starts_sessions == Some(true),
-                        Err(error) => {
-                            report_harness_limits_once(&policy.module, &error);
-                            d.starts_sessions
-                        }
-                    });
-                let listing_usable = credentials.listing_serves_selection(now_ms);
-                let serves = credentials.runner_serves.get(&policy.module);
-                let serves_status = match declaration.and_then(|d| d.harnesses.as_ref()) {
-                    Some(harnesses) => harnesses.iter().cloned().map(Some).collect::<Vec<_>>(),
-                    None => vec![None],
-                }
-                .into_iter()
-                .map(|harness| {
-                    let status = serves.map_or(ListStatus::Missing, |serves| {
-                        serves.status(harness.as_deref(), now_ms as i64)
-                    });
-                    (harness, status)
-                })
-                .collect();
-                let entries = serving_entries(
-                    credentials,
-                    &policy.module,
-                    wire_declaration,
-                    selected,
-                    now_ms,
-                    false,
-                );
-                let mut statically_reachable_models = BTreeSet::new();
-                let mut reachable_models = BTreeSet::new();
-                let mut keyless_models = BTreeSet::new();
-                let mut no_account_models = BTreeSet::new();
-                for fact in facts
-                    .iter()
-                    .filter(|fact| entries.contains_key(fact.provider_id.as_str()))
-                {
-                    let entries = &entries[fact.provider_id.as_str()];
-                    // The current fact is already a catalog member, including
-                    // when it was expanded from a vault provider alias.
-                    let (mut keyless, mut needs_login) = (false, false);
-                    for entry in entries {
-                        match entry.placement(&fact.model_id) {
-                            Some(true) => keyless = true,
-                            Some(false) => needs_login = true,
-                            None => {}
-                        }
-                    }
-                    if !keyless && !needs_login {
-                        continue;
-                    }
-                    let key = format!("{}/{}", fact.provider_id, fact.model_id);
-                    if keyless {
-                        keyless_models.insert(key.clone());
-                    }
-                    let mut unoffered = false;
-                    let has_login = needs_login
-                        && !keyless
-                        && has_usable_login(
-                            source.config,
-                            credentials,
-                            catalog,
-                            &policy.module,
-                            follows_account_choice,
-                            fact,
-                            source
-                                .sign_in_required
-                                .and_then(|rows| rows.get(&fact.provider_id)),
-                            &mut unoffered,
-                        );
-                    if keyless || has_login {
-                        statically_reachable_models.insert(key.clone());
-                        // A vault listing past its limit can still define the
-                        // quality range used for ranking, but cannot authorize a
-                        // new send. Keyless models don't use the listing.
-                        if keyless || listing_usable {
-                            reachable_models.insert(key);
-                        }
-                    } else if unoffered {
-                        no_account_models.insert(key);
-                    }
-                }
-                no_account_models.retain(|model| !statically_reachable_models.contains(model));
-                let route_policy = placement_routes(source.config, &policy);
-                let routes = facts
-                    .iter()
-                    .filter(|fact| {
-                        let key = make_route_key(
-                            &fact.provider_id,
-                            &fact.model_id,
-                            fact.variant.as_deref(),
-                        );
-                        reachable_models
-                            .contains(&format!("{}/{}", fact.provider_id, fact.model_id))
-                            && route_policy
-                                .as_ref()
-                                .is_none_or(|specs| specs.resolve(&key, false))
-                    })
-                    .map(|fact| {
-                        make_route_key(&fact.provider_id, &fact.model_id, fact.variant.as_deref())
-                    })
-                    .collect();
-                policy.routes = Some(routes);
-                let routed_accounts = credentials
-                    .runner_routed_accounts
-                    .get(&policy.module)
-                    .filter(|_| declaration.is_some_and(|d| d.follows_account_choice))
-                    .cloned()
-                    .unwrap_or_default();
-                if let Some(declaration) = declaration {
-                    policy.tool_capabilities = declaration.tool_capabilities.clone();
-                }
-                EffectiveRunner {
-                    policy,
-                    follows_account_choice,
-                    routed_accounts,
-                    harnesses: declaration
-                        .and_then(|d| d.harnesses.clone())
-                        .unwrap_or_default(),
-                    default_harness: declaration.and_then(|d| d.default_harness.clone()),
-                    starts_sessions,
-                    wire_declaration: wire_declaration.cloned(),
-                    route_policy,
-                    reachable_models,
-                    statically_reachable_models,
-                    keyless_models,
-                    serves_status,
-                    no_account_models,
-                    harness_choices: None,
-                    placement_baseline: None,
-                    shared_placement_key: false,
-                }
+            .map(|policy| {
+                let selected = if resolve_default {
+                    reach.starting_harness(&policy.module, harness)
+                } else {
+                    harness
+                };
+                reach.runner(policy, selected)
             })
             .collect();
         Self { entries }
@@ -800,19 +868,21 @@ impl Registry {
 
 pub(crate) fn effective(deps: &super::Deps<'_>) -> Registry {
     let mut facts = deps.store.get_facts().unwrap_or_default();
-    deps.broca_credentials
+    let Ok(credentials) = deps
+        .broca_credentials
         .lock()
-        .map(|credentials| {
-            let targets = credentials.catalog_targets(&facts);
-            striatum_core::score_alias::append_alias_rows(&mut facts, &targets);
-            Registry::build(
-                super::operator_config(deps).as_ref(),
-                &credentials,
-                &facts,
-                crate::now_ms(),
-            )
-        })
-        .unwrap_or_default()
+        .map(|credentials| credentials.snapshot())
+    else {
+        return Registry::default();
+    };
+    let targets = credentials.catalog_targets(&facts);
+    striatum_core::score_alias::append_alias_rows(&mut facts, &targets);
+    Registry::build(
+        super::operator_config(deps).as_ref(),
+        &credentials,
+        &facts,
+        crate::now_ms(),
+    )
 }
 
 pub(super) fn unbound_route_is_keyless(

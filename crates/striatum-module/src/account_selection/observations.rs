@@ -546,7 +546,7 @@ fn apply_credential_refused(
         .listed_credentials()
         .iter()
         .filter(|row| row.id == credential)
-        .flat_map(|row| crate::broca_credentials::credential_providers(row, &classes.catalog))
+        .flat_map(|row| crate::broca_credentials::credential_providers(row, &classes.catalog.auth))
         .collect();
     if let Some(row) = admission.filter(|row| row.credential_id == credential) {
         providers.insert(row.provider.clone());
@@ -575,15 +575,15 @@ fn apply_credential_refused(
         // A provider with no catalog rows borrows a vendor's rows through its
         // active API keys. Even if the refused key is now invalid and no longer
         // supplies that mapping, record its refusal in the pooled-key wall.
-        let pool = classes.targets.contains_key(&provider)
-            || (!classes.catalog.contains(&provider)
+        let pool = classes.catalog.targets.contains_key(&provider)
+            || (!classes.catalog.auth.contains(&provider)
                 && classes.credentials.listed_credentials().iter().any(|row| {
                     row.id == credential
                         && row.credential_type == "apikey"
                         && row
                             .serves
                             .iter()
-                            .filter(|vendor| classes.catalog.contains(*vendor))
+                            .filter(|vendor| classes.catalog.auth.contains(*vendor))
                             .count()
                             == 1
                 }));

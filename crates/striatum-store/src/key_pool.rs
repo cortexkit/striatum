@@ -7,7 +7,7 @@
 //! affinity, decide, write), so two concurrent acquires never both see a key
 //! as idle. Nothing is deleted: expiry is a comparison with the clock.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use rusqlite::{params, Connection, OptionalExtension};
@@ -174,14 +174,10 @@ pub(crate) fn key_states_from(
             state.cooldown_until_ms = None;
         }
     }
-    for origin in rechecks.iter().filter(|origin| {
-        matches!(origin.kind.as_str(), "pool_billing" | "pool_rate")
-            && origin.provider == provider
-            && origin.account_id.is_none()
-            && origin.model.is_none()
-            && origin.principal.is_none()
-            && origin.size_class.is_none()
-    }) {
+    for origin in rechecks
+        .iter()
+        .filter(|origin| origin.is_pool_wall() && origin.provider == provider)
+    {
         if let Some(credential) = &origin.credential_id {
             let state = states.entry(credential.clone()).or_default();
             let field = if origin.kind == "pool_rate" {
@@ -196,6 +192,25 @@ pub(crate) fn key_states_from(
         states.entry(id).or_default().in_flight = u32::try_from(count).unwrap_or(u32::MAX);
     }
     states
+}
+
+impl crate::FenceRecheck {
+    /// Whether this is the clock of a key's wall or cooldown.
+    fn is_pool_wall(&self) -> bool {
+        matches!(self.kind.as_str(), "pool_billing" | "pool_rate")
+            && self.account_id.is_none()
+            && self.model.is_none()
+            && self.principal.is_none()
+            && self.size_class.is_none()
+    }
+
+    /// The provider and credential of the pool key that this clock holds back
+    /// at `now_ms`.
+    pub fn held_pool_key(&self, now_ms: i64) -> Option<(String, String)> {
+        let credential = self.credential_id.as_ref()?;
+        (self.is_pool_wall() && self.due_at() > now_ms)
+            .then(|| (self.provider.clone(), credential.clone()))
+    }
 }
 
 /// Live leases per key of `provider`, from the lease table, which the
@@ -228,6 +243,13 @@ const LEASE_COUNTS_SQL: &str = "SELECT credential_id, COUNT(*) FROM pool_key_lea
 /// rows anyway. Longer than any lease of a pool key. One that ends later was taken while the
 /// clock ran ahead, and doesn't make its key busy.
 const LONGEST_LEASE_MS: i64 = 60 * 60_000;
+
+fn held_among(clocks: &[crate::FenceRecheck], now_ms: i64) -> BTreeSet<(String, String)> {
+    clocks
+        .iter()
+        .filter_map(|clock| clock.held_pool_key(now_ms))
+        .collect()
+}
 
 fn touch(
     conn: &Connection,
@@ -388,6 +410,7 @@ impl SqliteRouteStateStore {
     }
 
     /// Every key state routing holds for `provider`, with live leases counted.
+    #[cfg(any(test, feature = "test-support"))]
     pub fn pool_key_states(
         &self,
         provider: &str,
@@ -407,51 +430,42 @@ impl SqliteRouteStateStore {
     }
 
     /// Always synchronize recheck clocks in a write transaction before reading
-    /// key rows. Tests compare rows and routing answers against
-    /// [`Self::pool_key_states_from`], which checks whether synchronization is needed.
+    /// the held keys. Tests compare rows and routing answers against
+    /// [`Self::held_pool_keys`], which checks whether synchronization is needed.
     #[cfg(feature = "test-support")]
-    pub fn pre_read_first_pool_key_states_for_test(
+    pub fn synchronized_pool_walls_for_test(
         &self,
-        provider: &str,
         now_ms: i64,
-    ) -> RouteStateResult<BTreeMap<String, PoolKeyState>> {
-        self.account_transaction(|tx| tx.key_states_on(provider, now_ms, None).map_err(err))
+    ) -> RouteStateResult<BTreeSet<(String, String)>> {
+        self.account_transaction(|tx| tx.held_pool_keys_on(now_ms).map_err(err))
     }
 
-    /// Key states for a request outside the writer, from `published`, the
-    /// account state's block tables, with the live leases from a pooled
-    /// reader. A command synchronizes the clocks first only when the state
-    /// shows a sync would change one. Without a state this is the SQL
-    /// [`Self::pool_key_states`].
-    pub fn pool_key_states_from(
+    /// The pool keys that a wall or a cooldown holds back at `now_ms`, each as
+    /// its provider and credential, from `published`, the account state's block
+    /// tables. A command synchronizes the clocks first only when the state shows
+    /// a sync would change one. Without a state the tables are read.
+    pub fn held_pool_keys(
         &self,
-        provider: &str,
         now_ms: i64,
         published: Option<&crate::BlockState>,
-    ) -> RouteStateResult<BTreeMap<String, PoolKeyState>> {
-        let Some(state) = published.filter(|state| state.enabled()) else {
-            return self.pool_key_states(provider, now_ms);
+    ) -> RouteStateResult<BTreeSet<(String, String)>> {
+        let read;
+        let state = match published {
+            Some(state) => state,
+            None => {
+                read = self.store.with_read(crate::BlockState::read).map_err(err)?;
+                &read
+            }
         };
         if !state.needs_sync() {
-            let rows = state.pool_key_rows(provider).map_err(err)?;
-            let leases = self
-                .store
-                .with_read(|conn: &Connection| Ok(lease_counts(conn, provider, now_ms, None)?))
-                .map_err(err)?;
-            return Ok(key_states_from(
-                provider,
-                rows,
-                &state.clock_rechecks(),
-                true,
-                leases,
-            ));
+            return Ok(held_among(&state.clock_rechecks(), now_ms));
         }
-        let provider = provider.to_owned();
         self.account_command(crate::AccountCommandKind::Maintenance, move |tx| {
-            tx.key_states_on(&provider, now_ms, None).map_err(err)
+            tx.held_pool_keys_on(now_ms).map_err(err)
         })
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     fn read_first_key_states(
         &self,
         provider: &str,
@@ -461,8 +475,7 @@ impl SqliteRouteStateStore {
         let (states, needs_sync) = self
             .store
             .with_read(|conn: &Connection| {
-                // The SQL reader, for a store without account state; request
-                // paths use `pool_key_states_from`.
+                // The SQL reader; request paths use `held_pool_keys`.
                 Ok((
                     read_key_states(conn, provider, now_ms, None)?,
                     crate::fence_rechecks::needs_sync(conn)?,
@@ -514,6 +527,13 @@ impl crate::AccountTx<'_> {
             )),
             None => read_key_states(self.conn, provider, now_ms, excluded_lease),
         }
+    }
+
+    /// The held keys inside a command: the clocks synchronized first, then read
+    /// from the working state (SQL without one).
+    fn held_pool_keys_on(&self, now_ms: i64) -> rusqlite::Result<BTreeSet<(String, String)>> {
+        crate::fence_rechecks::sync_on(self, now_ms)?;
+        Ok(held_among(&self.clock_rechecks_on()?, now_ms))
     }
 
     /// A lease is granted, reused, released or refused on key states, clocks

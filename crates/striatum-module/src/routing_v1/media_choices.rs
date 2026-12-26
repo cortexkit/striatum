@@ -146,7 +146,6 @@ pub(super) fn list(params: &Value, caller: &Caller, deps: &Deps<'_>) -> Result<V
                         deps.broca_credentials,
                         config.clone(),
                         crate::ACCOUNT_QUOTA.get(),
-                        inputs.facts.clone(),
                         &inputs.catalog_snapshot,
                         now as i64,
                         Some(&sweep),

@@ -100,8 +100,7 @@ fn disjoint_candidates_refusal_scoped(
     }
     let classes = ctx.classes.as_ref()?;
     let eligible_rows: Vec<_> = classes
-        .facts
-        .iter()
+        .facts()
         .filter(|fact| {
             fact.provider_id == normalize(&params.provider) && fact.model_id == params.model
         })
@@ -243,19 +242,13 @@ pub(super) fn prepare_service_tier(
             continue;
         };
         let mut facts: Vec<_> = classes
-            .facts
-            .iter()
+            .facts()
             .filter(|fact| {
                 fact.provider_id == normalize(&parsed.provider) && fact.model_id == parsed.model
             })
             .cloned()
             .collect();
-        let registry = crate::routing_v1::runners::Registry::build(
-            classes.config.as_ref(),
-            &classes.credentials,
-            &classes.facts,
-            classes.now_ms.max(0) as u64,
-        );
+        let registry = classes.runner_registry();
         let runners: Vec<_> = registry
             .policies()
             .into_iter()
@@ -655,12 +648,12 @@ fn empty_roster_refusal_scoped(
         // Paid pools borrow the catalog model but keep their own provider id.
         // Their keys need the same spending decision as direct provider keys.
         classes
-            .facts
-            .iter()
+            .facts()
             .filter(|fact| {
                 fact.model_id == model
                     && (fact.provider_id == provider
                         || classes
+                            .catalog
                             .targets
                             .get(&fact.provider_id)
                             .is_some_and(|target| target == provider))
@@ -685,7 +678,7 @@ fn empty_roster_refusal_scoped(
                     if !paid_rows.iter().any(|paid| paid.id == row.id)
                         && !crate::broca_credentials::credential_providers(
                             row,
-                            &classes.catalog,
+                            &classes.catalog.auth,
                         )
                         .iter()
                         .any(|mapped| mapped == provider) =>
@@ -729,25 +722,21 @@ fn empty_roster_refusal_scoped(
         // Missing model credentials only imply sign-in when the provider is
         // known. Credential-provider mappings also name routing-only aliases
         // and gateways without their own catalog model rows.
-        let known_provider = classes.catalog.contains(provider)
-            || classes.targets.contains_key(provider)
-            || classes
-                .facts
-                .iter()
-                .any(|fact| fact.provider_id == provider)
+        let known_provider = classes.catalog.auth.contains(provider)
+            || classes.catalog.targets.contains_key(provider)
+            || classes.facts().any(|fact| fact.provider_id == provider)
             || classes.credentials.listed_credentials().iter().any(|row| {
                 row.categories
                     .iter()
                     .any(|category| matches!(category.as_str(), "llm-provider" | "llm-gateway"))
-                    && crate::broca_credentials::credential_providers(row, &classes.catalog)
+                    && crate::broca_credentials::credential_providers(row, &classes.catalog.auth)
                         .iter()
                         .any(|mapped| mapped == provider)
             });
         if !known_provider {
             checking("unknown_provider");
             let providers: BTreeSet<_> = classes
-                .facts
-                .iter()
+                .facts()
                 .filter(|fact| fact.model_id == model)
                 .map(|fact| fact.provider_id.as_str())
                 .collect();

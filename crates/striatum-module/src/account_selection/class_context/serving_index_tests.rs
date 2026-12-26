@@ -76,7 +76,11 @@ fn old_view(
             r.account_id == account
                 && r.tombstoned_at_ms.is_none()
                 && r.routing_provider().is_some_and(|p| {
-                    p == f.provider_id || c.targets.get(&f.provider_id).is_some_and(|t| t == p)
+                    p == f.provider_id
+                        || c.catalog
+                            .targets
+                            .get(&f.provider_id)
+                            .is_some_and(|t| t == p)
                 })
         })
         .max_by_key(|r| {
@@ -150,12 +154,16 @@ fn old_allocation(
         }
     }
     if let Some(fact) = c
-        .facts
-        .iter()
+        .facts()
         .find(|f| f.provider_id == provider && f.model_id == model)
     {
         for row in c.credentials.listed_credentials().iter().filter(|r| {
-            crate::broca_credentials::credential_serves_fact(r, fact, &c.catalog, &c.credentials)
+            crate::broca_credentials::credential_serves_fact(
+                r,
+                fact,
+                &c.catalog.auth,
+                &c.credentials,
+            )
         }) {
             let account = c.account_id(row);
             if let Some(reading) = c
@@ -205,10 +213,10 @@ fn old_class<'a>(
     resolve_class(
         c.credentials.listed_credentials(),
         &f,
-        &c.catalog,
+        &c.catalog.auth,
         &c.credentials,
         &specs,
-        c.targets.contains_key(&f.provider_id),
+        c.catalog.targets.contains_key(&f.provider_id),
         priced,
         c.config.metered_fallback(&f.provider_id),
         |row| {
@@ -217,7 +225,7 @@ fn old_class<'a>(
             }
             let key = format!("{}/{}", f.provider_id, f.model_id);
             let covered = |r: &cortexkit_claustrum_client::ListedCredential| {
-                !c.targets.contains_key(&f.provider_id)
+                !c.catalog.targets.contains_key(&f.provider_id)
                     && striatum_core::provider_model_spec::resolve_spec(
                         &specs,
                         &key,
@@ -234,7 +242,7 @@ fn old_class<'a>(
                         && crate::broca_credentials::credential_serves_fact(
                             r,
                             &f,
-                            &c.catalog,
+                            &c.catalog.auth,
                             &c.credentials,
                         )
                 })
@@ -317,7 +325,7 @@ fn assert_differential(base: &ClassContext) {
                 .collect();
             c.replace_rechecks(origins);
             for priced in [false, true] {
-                let mut facts = c.facts.to_vec();
+                let mut facts: Vec<_> = c.facts().cloned().collect();
                 c.credentials.price_facts(&mut facts, c.config.pricing());
                 for fact in &mut facts {
                     let old = old_class(&c, fact, priced);
@@ -346,7 +354,7 @@ fn assert_differential(base: &ClassContext) {
                         crate::broca_credentials::credential_serves_fact(
                             row,
                             fact,
-                            &c.catalog,
+                            &c.catalog.auth,
                             &c.credentials,
                         )
                     }) {
@@ -417,8 +425,8 @@ fn serving_index_differential_all_facts_payments_probes_and_continuations() {
     drop(production);
     let fixture = bench::representative_fixture(counts());
     let mut previous = context(&fixture);
-    assert!(previous.facts.iter().any(|f| f.provider_id == "cpu-pool-0"));
-    assert!(!previous.catalog.contains("cpu-pool-0"));
+    assert!(previous.facts().any(|f| f.provider_id == "cpu-pool-0"));
+    assert!(!previous.catalog.auth.contains("cpu-pool-0"));
     assert_differential(&previous);
     let unchanged = context(&fixture);
     assert!(std::sync::Arc::ptr_eq(
@@ -480,7 +488,7 @@ fn serving_index_differential_all_facts_payments_probes_and_continuations() {
                 // rows therefore removes that target without a vault change.
                 credentials.refresh_serving_methods(
                     &Default::default(),
-                    &previous.facts,
+                    &previous.catalog.facts,
                     bench::FIXTURE_NOW as i64,
                     &[],
                 );
@@ -510,7 +518,7 @@ fn serving_index_differential_all_facts_payments_probes_and_continuations() {
         credentials.publish_billing_catalog(billing);
         credentials.refresh_serving_methods(
             &Default::default(),
-            &previous.facts,
+            &previous.catalog.facts,
             bench::FIXTURE_NOW as i64 + 1,
             &[],
         );
@@ -532,8 +540,7 @@ fn dynamic_indexes_are_lazy_once_and_probe_reservation_replaces_rechecks() {
     assert!(clone.indexes.blocks.get().is_none());
     let row = c.credentials.listed_credentials()[0].clone();
     let fact = c
-        .facts
-        .iter()
+        .facts()
         .find(|f| row.provider_ids.contains(&f.provider_id))
         .unwrap()
         .clone();

@@ -17,8 +17,7 @@ pub(crate) fn blocked_until(ctx: &Ctx<'_>, provider: &str, model: &str) -> Optio
     let provider = provider.as_str();
     let model = classes.catalog_spelling(provider, model);
     let facts: Vec<_> = classes
-        .facts
-        .iter()
+        .facts()
         .filter(|fact| fact.provider_id == provider && fact.model_id == model)
         .collect();
     if facts.is_empty()
@@ -51,11 +50,11 @@ pub(crate) fn blocked_until(ctx: &Ctx<'_>, provider: &str, model: &str) -> Optio
 
     // Selection and runners resolve legacy `serves` against different
     // catalogs. Include both sets before any class, tier, or runner filter.
-    let runner_catalog: AuthCatalog = classes.facts.iter().collect();
+    let runner_catalog: AuthCatalog = classes.facts().collect();
     let mut earliest = None::<i64>;
     for row in classes.credentials.listed_credentials() {
         if facts.iter().any(|fact| {
-            [&classes.catalog, &runner_catalog]
+            [&classes.catalog.auth, &runner_catalog]
                 .iter()
                 .any(|catalog| credential_serves_fact(row, fact, catalog, &classes.credentials))
         }) {

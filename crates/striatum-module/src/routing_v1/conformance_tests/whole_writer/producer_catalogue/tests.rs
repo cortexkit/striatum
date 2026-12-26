@@ -97,7 +97,7 @@ pub(super) fn assert_reconciled(trace: &striatum_store::writer_entry_trace::Trac
             .collect();
         if writing.is_empty() {
             assert_eq!(
-                name, "pool_key_states",
+                name, "held_pool_keys",
                 "new canonical non-writer needs review: {name}"
             );
             continue;

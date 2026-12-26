@@ -128,8 +128,8 @@ impl Inputs {
             &classes.config,
             &classes.credentials,
             fact,
-            &classes.catalog,
-            &classes.targets,
+            &classes.catalog.auth,
+            &classes.catalog.targets,
         );
         entry.selection.iter().any(|row| {
             classes.credentials.listed_credentials()[row.index].id == credential

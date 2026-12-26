@@ -484,7 +484,6 @@ fn select_request(
             || crate::ACCOUNT_QUOTA.get(),
             |view| view.account_quota.as_ref(),
         ),
-        inputs.facts.clone(),
         &inputs.catalog_snapshot,
         now as i64,
         evaluation.as_ref().map(|view| view.accounts.as_ref()),

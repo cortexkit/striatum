@@ -48,16 +48,16 @@ pub(crate) fn pull_back_future_times(
     Ok(())
 }
 
-pub(crate) fn pool_key_states(
+/// The pool keys that a wall or a cooldown holds back, each as its provider and
+/// credential.
+pub(crate) fn held_pool_keys(
     store: &SqliteRouteStateStore,
-    provider: &str,
     now_ms: i64,
-) -> RouteStateResult<BTreeMap<String, striatum_core::key_pool::PoolKeyState>> {
+) -> RouteStateResult<BTreeSet<(String, String)>> {
     #[cfg(test)]
-    let _writer_entry =
-        striatum_store::writer_entry_trace::enter("module_adapter::pool_key_states");
+    let _writer_entry = striatum_store::writer_entry_trace::enter("module_adapter::held_pool_keys");
     let published = crate::account_state::published(store, now_ms)?;
-    store.pool_key_states_from(provider, now_ms, published.block_state())
+    store.held_pool_keys(now_ms, published.block_state())
 }
 
 pub(crate) fn prune_unserved_unpicked_facts(
@@ -128,7 +128,7 @@ pub(crate) fn execute_with_error<T: Send + 'static, E: striatum_store::AccountCo
     result
 }
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::{Arc, Mutex, PoisonError};
 use striatum_core::route_state_store::*;
 use striatum_core::RouteStateStore;

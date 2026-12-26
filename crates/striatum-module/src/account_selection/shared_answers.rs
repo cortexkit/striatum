@@ -163,8 +163,7 @@ struct AnswerInputs {
     route_fences: Vec<striatum_store::AccountRouteFence>,
     transient_route_fences: Vec<striatum_store::AccountRouteFence>,
     pool_walls: BTreeSet<(String, String)>,
-    catalog: crate::broca_credentials::AuthCatalog,
-    targets: BTreeMap<String, String>,
+    catalog: Arc<AccountCatalog>,
     vendorless_quota: quota_route::VendorlessQuota,
     continuation_credential: Option<String>,
     media_route: bool,
@@ -178,6 +177,7 @@ struct AnswerInputs {
 impl AnswerInputs {
     /// The first member in which two contexts differ.
     fn difference(&self, other: &Self) -> Option<&'static str> {
+        let same_catalog = Arc::ptr_eq(&self.catalog, &other.catalog);
         [
             (
                 "credentials",
@@ -205,8 +205,14 @@ impl AnswerInputs {
                 self.transient_route_fences == other.transient_route_fences,
             ),
             ("pool_walls", self.pool_walls == other.pool_walls),
-            ("catalog", self.catalog == other.catalog),
-            ("targets", self.targets == other.targets),
+            (
+                "catalog",
+                same_catalog || self.catalog.auth == other.catalog.auth,
+            ),
+            (
+                "targets",
+                same_catalog || self.catalog.targets == other.catalog.targets,
+            ),
             (
                 "vendorless_quota",
                 self.vendorless_quota == other.vendorless_quota,
@@ -392,13 +398,13 @@ impl ClassContext {
     fn answer_inputs(&self) -> AnswerInputs {
         let Self {
             // Part of the question: see `RouteKey` and `Answers`.
-            facts: _,
+            engine_fact: _,
             tier_accounts: _,
             // The same for the whole evaluation: `SharedAnswers::quota`.
             quota: _,
             shared_answers,
-            // Work that `config`, `credentials`, `catalog` and `targets` give
-            // for a row, and other values derived from the fields below.
+            // Work that `config`, `credentials` and `catalog` give for a row, and
+            // other values derived from the fields below.
             serving_index: _,
             class_memo: _,
             // Its probe holds are read below; the rest is derived.
@@ -425,7 +431,6 @@ impl ClassContext {
             transient_route_fences,
             pool_walls,
             catalog,
-            targets,
             vendorless_quota,
             continuation_credential,
             media_route,
@@ -447,8 +452,7 @@ impl ClassContext {
             route_fences: route_fences.clone(),
             transient_route_fences: transient_route_fences.clone(),
             pool_walls: pool_walls.clone(),
-            catalog: catalog.clone(),
-            targets: targets.clone(),
+            catalog: Arc::clone(catalog),
             vendorless_quota: vendorless_quota.clone(),
             continuation_credential: continuation_credential.clone(),
             media_route: *media_route,

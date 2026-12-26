@@ -1346,7 +1346,7 @@ pub(super) fn prepare_and_admit(
             {
                 // No eligible set is available to prove a stable disagreement.
                 // Keep temporary exclusions on the existing retry path.
-                let accounts: BTreeSet<_> = classes.facts.iter()
+                let accounts: BTreeSet<_> = classes.facts()
                     .filter(|fact| fact.provider_id == provider && fact.model_id == parsed.model)
                     .flat_map(|fact| classes.class(fact, class == striatum_core::accounts::AllowedAccountClass::PricedPerTokenOnly).rows)
                     .map(|row| classes.account_id(row).to_owned()).collect();

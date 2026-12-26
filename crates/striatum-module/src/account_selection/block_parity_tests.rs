@@ -281,7 +281,7 @@ fn compare(fixture: &bench::RequestFixture, mut current: ClassContext) {
         .map(|[provider, _, credential, model]| {
             let mut row = current.credentials.listed_credentials()[0].clone();
             row.id = credential.clone();
-            let mut fact = current.facts[0].clone();
+            let mut fact = current.catalog.facts[0].clone();
             fact.provider_id = provider.clone();
             fact.model_id = model.clone();
             (row, fact)
@@ -298,7 +298,7 @@ fn compare(fixture: &bench::RequestFixture, mut current: ClassContext) {
         })
         .collect();
     for row in current.credentials.listed_credentials() {
-        for fact in current.facts.iter() {
+        for fact in current.facts() {
             identities.push(ParityIdentity {
                 account: current.account_id(row),
                 row,

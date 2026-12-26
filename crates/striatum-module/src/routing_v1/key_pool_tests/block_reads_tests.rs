@@ -5,9 +5,9 @@
 //! readers that now answer from the state reads SQL.
 //!
 //! The route-state snapshot that `route.select` scores against is built from
-//! the state's route and provider rows; pool key states from the
-//! state's key rows and clocks, with only the live lease counts read from the
-//! lease table, which is no block table.
+//! the state's route and provider rows; the held pool keys from the state's
+//! clocks. Only a lease counts the runs of each key, from the lease table, which
+//! is no block table.
 //!
 //! Reads inside the writer are forbidden too: the clock synchronization
 //! (`sync`/`register`), the claim and probe decisions (claims,
@@ -599,6 +599,44 @@ fn oracle_reads_text(
     let _ = store.account_read(|tx| tx.report_credential_refusals());
     let _ = store.account_read(|tx| tx.report_route_fences(0));
     trace.take().reader.into_iter().collect()
+}
+
+/// An account request asks only whether a pool key is held back. How many runs
+/// a key has matters to a lease alone, and counting them takes a statement for
+/// every pool.
+#[test]
+fn an_account_request_counts_no_leases() {
+    let now = 1_800_000_000_000;
+    let _clock = crate::InjectedClock::set(now);
+    let harness = harness_with_routed_accounts(Some(&["apikey"]));
+    let store = harness.store();
+    crate::account_state::initialize(store).unwrap();
+    lease_for(&harness, "first-session").expect("the pool's key is free");
+    let load = || {
+        crate::account_selection::ClassContext::load(
+            store,
+            &harness.credentials(),
+            harness.operator_config(),
+            crate::ACCOUNT_QUOTA.get(),
+            now as i64,
+        )
+        .unwrap()
+    };
+    load();
+    let trace = store.trace_account_reads_for_test().unwrap();
+    let lease_reads = || {
+        let seen = trace.take();
+        seen.reader
+            .iter()
+            .chain(&seen.writer)
+            .filter(|sql| reads_tables(sql, &["pool_key_lease"]))
+            .count()
+    };
+    load();
+    assert_eq!(lease_reads(), 0);
+    // The trace does see the count that a lease makes.
+    lease_for(&harness, "second-session").expect("the pool's key takes another run");
+    assert!(lease_reads() > 0);
 }
 
 /// An admission decides which probe clocks apply from the working state, and

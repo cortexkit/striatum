@@ -41,12 +41,7 @@ impl BoundTier {
             .as_ref()
             .filter(|_| !tier.is_standard())
             .map(|classes| {
-                let registry = crate::routing_v1::runners::Registry::build(
-                    classes.config.as_ref(),
-                    &classes.credentials,
-                    &classes.facts,
-                    classes.now_ms.max(0) as u64,
-                );
+                let registry = classes.runner_registry();
                 let fact = classes.fact_for(provider, &params.model);
                 (classes, registry, fact)
             });

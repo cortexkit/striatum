@@ -385,14 +385,14 @@ fn borrowed_alias_requires_the_same_credential_membership_as_selection() {
         let (facts, _) = picker_facts(&catalog.facts, &fixture.credentials);
         let fact = facts.iter().find(|fact| fact.provider_id == ALIAS).unwrap();
         let credentials = Arc::new(Mutex::new(fixture.credentials.clone()));
-        let production = account_selection::class_context::ClassContext::read_with_catalog(
+        let production = account_selection::class_context::ClassContext::read_for_sweep(
             &fixture.store,
             &credentials,
             Arc::clone(&config),
             None,
-            catalog.facts.clone(),
             &catalog,
             now_ms() as i64,
+            None,
         )
         .unwrap();
         let class = production.class(fact, false);

@@ -18,7 +18,7 @@
 //! operator's old `score_alias` map, but nothing here reads it: the vault is
 //! the only source of the mapping.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use crate::model_facts::ModelFact;
 
@@ -118,16 +118,37 @@ pub fn catalog_key(aliases: &BTreeMap<String, String>, route_key: &str) -> Strin
 /// a borrowed one for scores and policy, but catalog classifications still come
 /// from the model it serves: an alias cannot turn an engine into a chat model.
 pub fn append_alias_rows(facts: &mut Vec<ModelFact>, aliases: &BTreeMap<String, String>) {
+    if aliases.is_empty() {
+        return;
+    }
+    let mut rows_by_provider: HashMap<&str, Vec<usize>> = HashMap::new();
+    for (index, fact) in facts.iter().enumerate() {
+        rows_by_provider
+            .entry(fact.provider_id.as_str())
+            .or_default()
+            .push(index);
+    }
     let mut borrowed = Vec::new();
     let mut classifications = Vec::new();
     for alias in aliases.keys() {
         let Some(target) = alias_target(aliases, alias) else {
             continue;
         };
-        for fact in facts.iter().filter(|fact| fact.provider_id == target) {
-            for (index, _) in facts.iter().enumerate().filter(|(_, existing)| {
-                existing.provider_id == *alias && existing.model_id == fact.model_id
-            }) {
+        // Usually empty: a provider borrows rows because it has none.
+        let own_rows = rows_by_provider
+            .get(alias.as_str())
+            .map_or(&[][..], Vec::as_slice);
+        for &source in rows_by_provider.get(target).into_iter().flatten() {
+            let fact = &facts[source];
+            #[cfg(test)]
+            tests::ROWS_COMPARED.with(|rows| rows.set(rows.get() + own_rows.len()));
+            let mut owned = false;
+            for &index in own_rows {
+                let existing = &facts[index];
+                if existing.model_id != fact.model_id {
+                    continue;
+                }
+                owned |= existing.variant == fact.variant;
                 classifications.push((
                     index,
                     fact.model_type.clone(),
@@ -136,11 +157,6 @@ pub fn append_alias_rows(facts: &mut Vec<ModelFact>, aliases: &BTreeMap<String, 
                     fact.named_only,
                 ));
             }
-            let owned = facts.iter().any(|existing| {
-                existing.provider_id == *alias
-                    && existing.model_id == fact.model_id
-                    && existing.variant == fact.variant
-            });
             if owned {
                 continue;
             }
@@ -166,6 +182,12 @@ pub fn append_alias_rows(facts: &mut Vec<ModelFact>, aliases: &BTreeMap<String, 
 mod tests {
     use super::*;
     use crate::model_facts_seed::model_facts_seed;
+
+    thread_local! {
+        /// Rows of an alias that were compared with a row of its target.
+        pub(super) static ROWS_COMPARED: std::cell::Cell<usize> =
+            const { std::cell::Cell::new(0) };
+    }
 
     fn aliases() -> BTreeMap<String, String> {
         BTreeMap::from([("anthropic-platform".to_string(), "anthropic".to_string())])
@@ -239,6 +261,89 @@ mod tests {
         assert_eq!(facts[1].model_type, None);
         assert_eq!(facts[1].model_kind, None);
         assert!(!facts[1].named_only);
+    }
+
+    /// Every row of an alias found by reading all rows for each target row: what
+    /// the grouped rows must give, in the same order.
+    fn append_by_scanning(facts: &mut Vec<ModelFact>, aliases: &BTreeMap<String, String>) {
+        let stored = facts.clone();
+        for alias in aliases.keys() {
+            let Some(target) = alias_target(aliases, alias) else {
+                continue;
+            };
+            for source in stored.iter().filter(|fact| fact.provider_id == target) {
+                let mut owned = false;
+                for own in facts.iter_mut().take(stored.len()) {
+                    if own.provider_id == *alias && own.model_id == source.model_id {
+                        owned |= own.variant == source.variant;
+                        own.model_type = source.model_type.clone();
+                        own.model_kind = source.model_kind.clone();
+                        own.mode_of = source.mode_of.clone();
+                        own.named_only = source.named_only;
+                    }
+                }
+                if !owned {
+                    let mut row = source.clone();
+                    row.provider_id = alias.clone();
+                    row.subscription_multiplier = None;
+                    row.billing_plane = None;
+                    facts.push(row);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn grouped_rows_equal_a_scan_for_mixed_owned_rows_in_either_order() {
+        let mut stored: Vec<ModelFact> = model_facts_seed().to_vec();
+        let mut source = stored
+            .iter()
+            .find(|fact| fact.provider_id == "anthropic")
+            .unwrap()
+            .clone();
+        source.model_kind = Some("extraction".into());
+        source.subscription_multiplier = Some(12.0);
+        // The same model twice, with one of its variants owned by an alias.
+        let mut variant = source.clone();
+        variant.variant = Some("high".into());
+        variant.model_kind = Some("decision".into());
+        let mut owned = variant.clone();
+        owned.provider_id = "anthropic-platform".into();
+        owned.model_kind = None;
+        owned.scores.elo = 1234.0;
+        stored.extend([source, owned, variant]);
+        // Two aliases share a target, and one of them borrows every row.
+        let aliases = BTreeMap::from([
+            ("anthropic-gateway".to_string(), "anthropic".to_string()),
+            ("anthropic-platform".to_string(), "anthropic".to_string()),
+            ("chained".to_string(), "anthropic-platform".to_string()),
+        ]);
+        for reversed in [false, true] {
+            if reversed {
+                stored.reverse();
+            }
+            let mut expected = stored.clone();
+            append_by_scanning(&mut expected, &aliases);
+            let mut facts = stored.clone();
+            append_alias_rows(&mut facts, &aliases);
+            assert!(facts.len() > stored.len());
+            assert_eq!(facts, expected, "reversed={reversed}");
+        }
+    }
+
+    #[test]
+    fn an_alias_without_rows_is_not_looked_for_in_the_catalog() {
+        let mut facts: Vec<ModelFact> = model_facts_seed().to_vec();
+        ROWS_COMPARED.with(|rows| rows.set(0));
+        append_alias_rows(&mut facts, &aliases());
+        assert_eq!(ROWS_COMPARED.with(|rows| rows.get()), 0);
+        // Now the alias owns its rows, and only those are compared.
+        let own = facts
+            .iter()
+            .filter(|fact| fact.provider_id == "anthropic-platform")
+            .count();
+        append_alias_rows(&mut facts, &aliases());
+        assert_eq!(ROWS_COMPARED.with(|rows| rows.get()), own * own);
     }
 
     #[test]

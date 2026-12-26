@@ -3,8 +3,8 @@
 
 pub(super) const READ_ONLY: &[(&str, &str)] = &[
     (
-        "module_adapter::pool_key_states",
-        "reads key state from the published block snapshot",
+        "module_adapter::held_pool_keys",
+        "reads which pool keys are held from the published block snapshot",
     ),
     (
         "account_tx::account_selection::size_admission_for_model_decision",
