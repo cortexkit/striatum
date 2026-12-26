@@ -222,7 +222,7 @@ impl<'a> RoutePreview<'a> {
                 paid: route_is_paid(&route, covered, input.runtime_snapshot.as_ref()),
                 uncached: route_is_uncached(&input, &route),
                 metered_cost: normalized_metered_cost(&route.fact),
-                full: concurrency.accounts(&route.route_key).is_some(),
+                full: concurrency.is_full(&route.capacity_key),
                 grade: grade_index(&mut grades, &route.fact),
                 route,
                 runtime,
@@ -525,7 +525,7 @@ impl<'a> RoutePreview<'a> {
                 .map(|(route, _)| {
                     (
                         grade_index(&mut grades, &route.fact),
-                        concurrency.accounts(&route.route_key).is_some(),
+                        concurrency.is_full(&route.capacity_key),
                     )
                 })
                 .collect();

@@ -16,7 +16,15 @@ pub struct ConcurrencyAvailability {
 }
 
 impl ConcurrencyAvailability {
-    pub fn accounts(&self, route: &str) -> Option<&Vec<AccountConcurrency>> {
+    /// Whether no account has room for another request to this model. Asked with
+    /// the capacity key, because the text of a route key doesn't tell a variant
+    /// of `team` from the model `team/small`.
+    pub fn is_full(&self, capacity_key: &str) -> bool {
+        self.full_routes.contains_key(capacity_key)
+    }
+
+    /// The accounts that fill a route already known to be full.
+    fn accounts(&self, route: &str) -> Option<&Vec<AccountConcurrency>> {
         self.full_routes.get(route).or_else(|| {
             // A variant follows the last slash. The model's own id may hold others.
             self.full_routes.get(route.rsplit_once('/')?.0)

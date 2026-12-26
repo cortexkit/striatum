@@ -72,6 +72,35 @@ async fn an_entry_never_reaches_the_models_below_it() {
         let answer = result(both.owner.call("route.select", &ask).await);
         assert_eq!(answer["route"]["model"], chosen, "{ask}: {answer}");
     }
+
+    // A conversation continues on its own model, or is chosen for anew.
+    let mut chat = pin("mason", TEAM);
+    chat["affinity"] = json!("example-chat");
+    result(both.owner.call("route.select", &chat).await);
+    chat.as_object_mut().unwrap().remove("pin");
+    let answer = result(both.owner.call("route.select", &chat).await);
+    assert_eq!(answer["route"]["model"], TEAM, "{answer}");
+    chat["exclude"] = json!([key(TEAM)]);
+    chat["prefer"] = json!([key(MODEL)]);
+    let answer = result(both.owner.call("route.select", &chat).await);
+    assert_eq!(answer["route"]["model"], MODEL, "{answer}");
+    drop(both);
+
+    // With only a key, every model costs money per use and runs when somebody
+    // names it. An order that names `team` doesn't name `team/small`.
+    let paid = world(&[TEAM, BELOW, MODEL], &[KEY]).await;
+    let unnamed = ask("available_routes", &[BELOW]);
+    let refusal = refused(paid.owner.call("route.select", &unnamed).await);
+    assert_eq!(refusal["code"], "no_route", "{refusal}");
+    paid.harness.edit_config(|config| {
+        config["consumers"]["mason"]["mode"] = json!("ladder");
+        config["consumers"]["mason"]["ladder"] = json!([key(TEAM), key(MODEL)]);
+    });
+    for (excluded, chosen) in [(MODEL, TEAM), (TEAM, MODEL)] {
+        let ask = ask("exclude", &[excluded]);
+        let answer = result(paid.owner.call("route.select", &ask).await);
+        assert_eq!(answer["route"]["model"], chosen, "{ask}: {answer}");
+    }
 }
 
 #[tokio::test]

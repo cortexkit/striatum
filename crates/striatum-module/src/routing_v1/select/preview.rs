@@ -635,7 +635,7 @@ impl<'a> Selection<'a> {
         };
         // Decision models that the task's order doesn't name follow by price.
         let ordered = match &self.classifier_order {
-            Some(order) => order.named(&decided.selected.route_key),
+            Some(order) => order.named(&decided.selected.route_key, &decided.selected.capacity_key),
             None => self.laddered(),
         };
         let why = if decided.basis != Basis::Automatic || ordered {
@@ -792,8 +792,7 @@ impl<'a> Selection<'a> {
         order
             .entries()
             .skip_while(|(route, exact)| {
-                !(selected.route_key == *route
-                    || (!exact && selected.route_key.starts_with(&format!("{route}/"))))
+                !(selected.route_key == *route || (!exact && selected.capacity_key == *route))
             })
             .skip(1)
             .filter_map(|(route, exact)| self.score_decision_models(self.usable, route, exact).ok())
@@ -818,9 +817,9 @@ impl<'a> Selection<'a> {
         };
         let scoring = decisions.prepared.automatic(self);
         self.facts.iter().any(|fact| {
-            let key = fact_route_key(fact);
-            order.tries(&key)
-                && self.allows_decision_model(decisions, fact, &key)
+            let route = fact_route_keys(fact);
+            order.tries(&route.route_key, &route.capacity_key)
+                && self.allows_decision_model(decisions, fact, &route.route_key)
                 && matches!(
                     self.readiness(fact, &scoring.routes),
                     Readiness::OutOfQuota { .. }
@@ -845,14 +844,17 @@ impl<'a> Selection<'a> {
             .iter()
             .filter(|fact| self.statically_available.contains(&fact_route_key(fact)))
             .filter_map(|fact| {
-                let route_key = fact_route_key(fact);
+                let RouteKeys {
+                    route_key,
+                    capacity_key,
+                } = fact_route_keys(fact);
                 let reach = match &pin {
                     // A grade never keeps the one fixed model from the task.
                     Some(pin) => (pin.provider == fact.provider_id && pin.model == fact.model_id)
                         .then_some(100),
                     None => decisions
                         .routes
-                        .reach(&route_key)
+                        .reach(&route_key, &capacity_key)
                         .filter(|_| self.allows_decision_model(decisions, fact, &route_key)),
                 }?;
                 let price = credentials.as_ref().and_then(|credentials| {
@@ -1045,8 +1047,7 @@ impl<'a> Selection<'a> {
             }
             Some(block) => Readiness::Unavailable(block.reason),
             None if self.usable.contains(&route.route_key) => {
-                if self.use_concurrency_at_start()
-                    && self.concurrency.accounts(&route.route_key).is_some()
+                if self.use_concurrency_at_start() && self.concurrency.is_full(&route.capacity_key)
                 {
                     Readiness::Unavailable("concurrency_full".into())
                 } else {

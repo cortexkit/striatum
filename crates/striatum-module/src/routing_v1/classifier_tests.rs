@@ -181,6 +181,22 @@ fn live_describe_bytes_are_checksum_pinned_and_contract_valid() {
     );
 }
 
+#[test]
+fn an_ordered_model_stands_for_its_variants_and_no_longer_model_id() {
+    let ladder = vec!["example/team".to_owned()];
+    let routes = super::classifier::OrderableRoutes::new(None, Vec::new(), ladder, |_| true);
+    let order = routes.at(50.0);
+    for (route, capacity, named) in [
+        ("example/team", "example/team", true),
+        ("example/team/high", "example/team", true),
+        ("example/team/small", "example/team/small", false),
+    ] {
+        assert_eq!(routes.reach(route, capacity), named.then_some(100));
+        assert_eq!(order.named(route, capacity), named, "{route}");
+        assert_eq!(order.tries(route, capacity), named, "{route}");
+    }
+}
+
 #[tokio::test]
 async fn native_listing_routes_without_chat_wire_families_and_input_price_ignores_iq() {
     let harness = rig(|_| {}, |_| {});

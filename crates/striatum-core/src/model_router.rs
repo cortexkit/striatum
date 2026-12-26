@@ -2186,7 +2186,7 @@ fn admit_and_price_shortlist(
     let held_back = hold_back_paid(&mut gate, config, |idx| {
         let route = &admissible[idx].route;
         let covered = covered(route);
-        let full = concurrency.is_some_and(|c| c.accounts(&route.route_key).is_some())
+        let full = concurrency.is_some_and(|c| c.is_full(&route.capacity_key))
             || slots.is_some_and(|slots| slots.saturated(&route.capacity_key).is_some());
         (
             covered && !full,
@@ -2606,19 +2606,14 @@ pub fn evaluate_model_route_with_concurrency(
         .collect();
 
     if let Some(concurrency) = concurrency {
+        let full = |s: &Scored| concurrency.is_full(&admissible[s.idx].route.capacity_key);
         let removed: Vec<String> = scored
             .iter()
-            .filter_map(|s| {
-                let key = &admissible[s.idx].route.route_key;
-                concurrency.accounts(key).is_some().then(|| key.clone())
-            })
+            .filter(|s| full(s))
+            .map(|s| admissible[s.idx].route.route_key.clone())
             .collect();
         let mut refusal = concurrency.refusal(&removed);
-        scored.retain(|s| {
-            concurrency
-                .accounts(&admissible[s.idx].route.route_key)
-                .is_none()
-        });
+        scored.retain(|s| !full(s));
         if scored.is_empty() {
             refusal.candidates =
                 candidate_quality_scores(&input.facts, &admitted_keys(&admissible));

@@ -103,6 +103,14 @@ fn a_cheaper_paid_route_waits_only_for_a_plan_that_can_do_the_job() {
     // The plan's accounts are at their limit of parallel requests.
     let full = pick(&facts, on(true), Some("plan/covered"), None);
     assert_eq!(full.route_key, "paid/cheap");
+    // Another model of the plan has room, although its id begins with the full one's.
+    let below = [
+        model(PLAN, "covered", 1900.0, 20.0),
+        model(PLAN, "covered/small", 1900.0, 20.0),
+        facts[1].clone(),
+    ];
+    let room = pick(&below, on(true), Some("plan/covered"), None);
+    assert_eq!(room.route_key, "plan/covered/small");
     // The plan has only a model that isn't good enough.
     let weak = [model(PLAN, "covered", 1000.0, 20.0), facts[1].clone()];
     assert_eq!(pick(&weak, on(true), None, None).route_key, "paid/cheap");

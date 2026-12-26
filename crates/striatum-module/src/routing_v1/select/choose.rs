@@ -110,7 +110,7 @@ impl Selection<'_> {
             route.route_key()
         };
         Some(LadderStep {
-            routes: select_policy::routes_matching(self.available, &route_key),
+            routes: select_policy::routes_matching(self.available, self.facts, &route_key),
             variant: operator.then_some(route.variant).flatten(),
             route_key,
         })
@@ -239,10 +239,9 @@ impl Selection<'_> {
         };
         let mut ordered = ladder_choice.unwrap_or_else(|| {
             select_policy::select_ordered(
-                usable,
                 request_pin.as_deref(),
                 project_pin,
-                continuing,
+                continuing.map(|model| select_policy::routes_matching(usable, facts, model)),
                 |pin| self.pin(pin, available, request_pin.is_none() || request_pin_exempt),
                 |only| self.score(only),
                 || {

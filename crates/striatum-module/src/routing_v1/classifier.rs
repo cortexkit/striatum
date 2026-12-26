@@ -11,6 +11,7 @@ use striatum_core::{fact_route_key, fact_route_keys, ModelFact};
 
 use crate::account_refusal_log::LogLimiter;
 use crate::broca_credentials::BrocaCredentials;
+use crate::select_policy::names_route;
 
 const LAST_GOOD_MS: i64 = 5 * 60_000;
 pub(crate) const DESCRIBE_REQUEST: &[u8] = br#"{"method":"role.describe","params":{}}"#;
@@ -307,8 +308,8 @@ pub(super) struct RankedRoutes {
 }
 
 impl RankedRoutes {
-    // Only automatic graded picks require exact keys: a model ID can start
-    // with another model's ID plus a slash without sharing its grade.
+    // Only automatic graded picks require exact keys: a variant that can't be
+    // used has no grade, and its model must not bring it along.
     pub(super) fn entries(&self) -> impl Iterator<Item = (&str, bool)> {
         self.ladder
             .iter()
@@ -316,26 +317,22 @@ impl RankedRoutes {
             .chain(self.automatic.iter().map(|key| (key.as_str(), self.graded)))
     }
 
-    pub(super) fn permits_recovery(&self, route: &str) -> bool {
-        !self.graded || self.tries(route)
+    pub(super) fn permits_recovery(&self, route_key: &str, capacity_key: &str) -> bool {
+        !self.graded || self.tries(route_key, capacity_key)
     }
 
-    pub(super) fn tries(&self, route: &str) -> bool {
-        self.entries()
-            .any(|(key, exact)| key == route || (!exact && stands_for(key, route)))
+    pub(super) fn tries(&self, route_key: &str, capacity_key: &str) -> bool {
+        self.entries().any(|(key, exact)| {
+            key == route_key || (!exact && names_route(key, route_key, capacity_key))
+        })
     }
 
     /// Whether the task's order names this route, rather than its price.
-    pub(super) fn named(&self, route: &str) -> bool {
-        self.ladder.iter().any(|entry| stands_for(entry, route))
+    pub(super) fn named(&self, route_key: &str, capacity_key: &str) -> bool {
+        self.ladder
+            .iter()
+            .any(|entry| names_route(entry, route_key, capacity_key))
     }
-}
-
-/// Whether an entry is this route, or the model that it is a variant of.
-fn stands_for(entry: &str, route: &str) -> bool {
-    route
-        .strip_prefix(entry)
-        .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
 }
 
 /// The decision models one task may use, ready to be ordered for any difficulty.
@@ -427,11 +424,15 @@ impl OrderableRoutes {
     /// The highest whole difficulty the model is good enough for. A model that
     /// the task's order names is used at every difficulty. `None` for a model
     /// the task can't use.
-    pub(super) fn reach(&self, key: &str) -> Option<u8> {
-        if self.ladder.iter().any(|entry| stands_for(entry, key)) {
+    pub(super) fn reach(&self, route_key: &str, capacity_key: &str) -> Option<u8> {
+        if self
+            .ladder
+            .iter()
+            .any(|entry| names_route(entry, route_key, capacity_key))
+        {
             return Some(100);
         }
-        let route = self.automatic.iter().find(|route| route.key == key)?;
+        let route = self.automatic.iter().find(|route| route.key == route_key)?;
         (0..=100)
             .rev()
             .find(|iq| self.good_enough(route, f64::from(*iq)))

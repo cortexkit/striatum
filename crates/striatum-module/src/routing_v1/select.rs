@@ -1807,17 +1807,23 @@ async fn select_at_tier_attempt(
         .as_ref()
         .map(|routes| routes.at(f64::from(requirements.iq)));
     let recoverable = |order: Option<&super::classifier::RankedRoutes>| {
-        available
+        facts
             .iter()
-            .filter(|key| order.is_none_or(|order| order.permits_recovery(key)))
+            .map(fact_route_keys)
+            .filter(|route| available.contains(&route.route_key))
+            .filter(|route| {
+                order.is_none_or(|order| {
+                    order.permits_recovery(&route.route_key, &route.capacity_key)
+                })
+            })
+            .map(|route| route.route_key)
             .filter(|key| {
                 consumer_policy.mode != Some(crate::config_policy::ConsumerMode::Ladder)
                     || consumer_policy.ladder.iter().flatten().any(|entry| {
                         work_model_pin::parse_pin(entry, facts)
-                            .is_some_and(|route| route.route_key() == **key)
+                            .is_some_and(|route| route.route_key() == *key)
                     })
             })
-            .cloned()
             .collect::<HashSet<String>>()
     };
     let recovery_available = recoverable(classifier_order.as_ref());
@@ -2674,11 +2680,13 @@ impl<'a> Selection<'a> {
                         }
                     },
                     Err(mut error) => {
-                        let prefix = format!("{route}/");
-                        let matches =
-                            |key: &str| key == route || (!exact && key.starts_with(&prefix));
-                        error.rejected.retain(|row| matches(&row.route_key));
-                        error.adequate_blockers.retain(|key, _| matches(key));
+                        let named: HashSet<String> = if exact {
+                            HashSet::from([route.to_owned()])
+                        } else {
+                            select_policy::routes_named(self.facts, route).collect()
+                        };
+                        error.rejected.retain(|row| named.contains(&row.route_key));
+                        error.adequate_blockers.retain(|key, _| named.contains(key));
                         if let Some(at) = error.earliest_reset {
                             if earliest.as_ref().is_none_or(|(previous, _)| at < *previous) {
                                 earliest = Some((at, error.earliest_reset_route.clone()));
@@ -2725,7 +2733,7 @@ impl<'a> Selection<'a> {
         let only = if exact {
             available.get(route).into_iter().cloned().collect()
         } else {
-            select_policy::routes_matching(available, route)
+            select_policy::routes_matching(available, self.facts, route)
         };
         self.score_candidates_evaluated(&only, false, None, Some(route), None)
     }
@@ -2944,8 +2952,9 @@ impl<'a> Selection<'a> {
                 let key = &route.route_key;
                 if self.keyless_routes.contains(key)
                     || !self.recovery_available.contains(key)
-                    || recovery_key
-                        .is_some_and(|only| key != only && !key.starts_with(&format!("{only}/")))
+                    || recovery_key.is_some_and(|only| {
+                        !select_policy::names_route(only, key, &route.capacity_key)
+                    })
                     || !self
                         .sources
                         .operator_config
@@ -3037,15 +3046,13 @@ impl<'a> Selection<'a> {
             .iter()
             .filter_map(|(key, block)| block.retry_at_ms().map(|reset| (key.clone(), reset as f64)))
             .collect();
-        let mut recovery_available: HashSet<_> = self
-            .recovery_available
+        let named = recovery_key
+            .map(|only| select_policy::routes_matching(&self.recovery_available, self.facts, only));
+        let mut recovery_available: HashSet<_> = named
+            .as_ref()
+            .unwrap_or(&self.recovery_available)
             .iter()
             .filter(|key| {
-                if recovery_key
-                    .is_some_and(|only| *key != only && !key.starts_with(&format!("{only}/")))
-                {
-                    return false;
-                }
                 self.sources
                     .operator_config
                     .route_allowed(self.consumer, key, pinned)

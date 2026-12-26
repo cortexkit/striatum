@@ -191,7 +191,7 @@ pub(crate) fn select_in_order(
         } else {
             (pin.clone(), None)
         };
-        let only = routes_matching(available, &key);
+        let only = routes_matching(available, facts, &key);
         match attempt(&only, variant.as_deref(), Some(&key)) {
             Ok(mut selected) => {
                 selected.rejected.retain(|entry| {
@@ -225,14 +225,15 @@ pub(crate) fn select_in_order(
                         earliest_reset = Some((reset, error.earliest_reset_route.clone()));
                     }
                 }
+                // The scorer names a route with the effort that the entry asks for.
+                let named: std::collections::HashSet<String> = routes_named(facts, &key)
+                    .chain(variant.as_ref().map(|variant| format!("{key}/{variant}")))
+                    .collect();
                 rejected.extend(
                     error
                         .rejected
                         .iter()
-                        .filter(|entry| {
-                            entry.route_key == key
-                                || entry.route_key.starts_with(&format!("{key}/"))
-                        })
+                        .filter(|entry| named.contains(&entry.route_key))
                         .cloned(),
                 );
                 last = Some(error);
@@ -651,31 +652,52 @@ pub(crate) enum OrderFailure<PinE, ScoreE> {
     Score(ScoreE),
 }
 
-/// Routes in `available` that match a canonical route key or its slash-suffixed
-/// variants. Colons in a model id are part of the key, not separators.
+/// Whether `name` stands for a route: its exact key, or its model in any
+/// variant.
+///
+/// The text of a route key alone doesn't tell: `provider/team/small` can be
+/// variant `small` of `team`, or a model of its own that `provider/team` doesn't
+/// name. The capacity key says which.
+pub(crate) fn names_route(name: &str, route_key: &str, capacity_key: &str) -> bool {
+    name == route_key || name == capacity_key
+}
+
+/// The keys of the routes that `name` stands for, see [`names_route`].
+pub(crate) fn routes_named<'a>(
+    facts: &'a [ModelFact],
+    name: &'a str,
+) -> impl Iterator<Item = String> + 'a {
+    let provider = name.split_once('/').map(|(provider, _)| provider);
+    facts
+        .iter()
+        .filter(move |fact| provider == Some(fact.provider_id.as_str()))
+        .map(fact_route_keys)
+        .filter(move |route| names_route(name, &route.route_key, &route.capacity_key))
+        .map(|route| route.route_key)
+}
+
+/// The routes in `available` that `name` stands for, see [`names_route`].
 pub(crate) fn routes_matching(
     available: &std::collections::HashSet<String>,
-    key: &str,
+    facts: &[ModelFact],
+    name: &str,
 ) -> std::collections::HashSet<String> {
-    let prefix = format!("{key}/");
-    available
-        .iter()
-        .filter(|route| *route == key || route.starts_with(&prefix))
-        .cloned()
+    routes_named(facts, name)
+        .filter(|route| available.contains(route))
         .collect()
 }
 
 /// Request pin, then project pin, then a continuing model, then `mode`.
 ///
-/// A present pin is a one-entry ladder: it does not fall through. A continuing
-/// model is kept only while `score` still accepts it; otherwise `mode` runs.
+/// A present pin is a one-entry ladder: it does not fall through. `continuing`
+/// holds the usable routes of the conversation's model. It is kept only while
+/// `score` still accepts one of them; otherwise `mode` runs.
 /// `mode` is the consumer's ladder or demand, supplied by the caller so a
 /// ladder can keep the refusals `select_in_order` records.
 pub(crate) fn select_ordered<T, PinE, ScoreE>(
-    available: &std::collections::HashSet<String>,
     request_pin: Option<&str>,
     project_pin: Option<&str>,
-    continuing: Option<&str>,
+    continuing: Option<std::collections::HashSet<String>>,
     mut admit_pin: impl FnMut(&str) -> Result<T, PinE>,
     mut score: impl FnMut(&std::collections::HashSet<String>) -> Result<T, ScoreE>,
     mode: impl FnOnce() -> Result<T, ScoreE>,
@@ -690,12 +712,9 @@ pub(crate) fn select_ordered<T, PinE, ScoreE>(
             .map(|selected| (selected, OrderBasis::ProjectPin))
             .map_err(OrderFailure::Pin);
     }
-    if let Some(previous) = continuing {
-        let only = routes_matching(available, previous);
-        if !only.is_empty() {
-            if let Ok(selected) = score(&only) {
-                return Ok((selected, OrderBasis::Continuing));
-            }
+    if let Some(only) = continuing.filter(|only| !only.is_empty()) {
+        if let Ok(selected) = score(&only) {
+            return Ok((selected, OrderBasis::Continuing));
         }
     }
     mode()
@@ -960,6 +979,27 @@ mod candidate_tests {
     }
 
     #[test]
+    fn a_model_name_stands_for_its_variants_and_no_longer_model_id() {
+        let mut facts = ["team", "team", "team/small", "teams"]
+            .map(|model| crate::tests::fact("example", model));
+        facts[1].variant = Some("high".into());
+        let available: HashSet<String> = facts.iter().map(fact_route_key).collect();
+        for (name, routes) in [
+            ("example/team", &["example/team", "example/team/high"][..]),
+            ("example/team/high", &["example/team/high"][..]),
+            ("example/team/small", &["example/team/small"][..]),
+        ] {
+            let expected: HashSet<String> = routes.iter().map(|key| (*key).to_owned()).collect();
+            assert_eq!(
+                routes_matching(&available, &facts, name),
+                expected,
+                "{name}"
+            );
+        }
+        assert!(routes_matching(&available, &facts, "example").is_empty());
+    }
+
+    #[test]
     fn a_provider_without_an_account_set_is_not_eligible() {
         let (_, snapshot) = prepare(Vec::new(), &[], Default::default());
         assert_eq!(
@@ -1029,21 +1069,13 @@ mod order_unit_tests {
 
     #[test]
     fn order_is_request_pin_then_project_pin_then_continuing_then_mode() {
-        let available = HashSet::from(["a/m".to_owned(), "b/m".to_owned(), "c/m".to_owned()]);
+        let continuing = || Some(HashSet::from(["c/m".to_owned()]));
         let admit = |pin: &str| Ok::<_, &str>(format!("pin:{pin}"));
         let score = |set: &HashSet<String>| Ok::<_, &str>(format!("score:{}", set.len()));
         let mode = || Ok::<_, &str>("mode".to_owned());
 
-        let (chosen, basis) = select_ordered(
-            &available,
-            Some("a/m"),
-            Some("b/m"),
-            Some("c/m"),
-            admit,
-            score,
-            mode,
-        )
-        .unwrap();
+        let (chosen, basis) =
+            select_ordered(Some("a/m"), Some("b/m"), continuing(), admit, score, mode).unwrap();
         assert_eq!(
             (chosen, basis),
             ("pin:a/m".to_owned(), OrderBasis::RequestPin)
@@ -1052,16 +1084,8 @@ mod order_unit_tests {
         let admit = |pin: &str| Ok::<_, &str>(format!("pin:{pin}"));
         let score = |set: &HashSet<String>| Ok::<_, &str>(format!("score:{}", set.len()));
         let mode = || Ok::<_, &str>("mode".to_owned());
-        let (chosen, basis) = select_ordered(
-            &available,
-            None,
-            Some("b/m"),
-            Some("c/m"),
-            admit,
-            score,
-            mode,
-        )
-        .unwrap();
+        let (chosen, basis) =
+            select_ordered(None, Some("b/m"), continuing(), admit, score, mode).unwrap();
         assert_eq!(
             (chosen, basis),
             ("pin:b/m".to_owned(), OrderBasis::ProjectPin)
@@ -1070,27 +1094,23 @@ mod order_unit_tests {
         let admit = |pin: &str| Ok::<_, &str>(format!("pin:{pin}"));
         let score = |set: &HashSet<String>| Ok::<_, &str>(format!("score:{}", set.len()));
         let mode = || Ok::<_, &str>("mode".to_owned());
-        let (chosen, basis) =
-            select_ordered(&available, None, None, Some("c/m"), admit, score, mode).unwrap();
+        let (chosen, basis) = select_ordered(None, None, continuing(), admit, score, mode).unwrap();
         assert_eq!(basis, OrderBasis::Continuing);
         assert_eq!(chosen, "score:1");
 
         let admit = |pin: &str| Ok::<_, &str>(format!("pin:{pin}"));
         let score = |set: &HashSet<String>| Ok::<_, &str>(format!("score:{}", set.len()));
         let mode = || Ok::<_, &str>("mode".to_owned());
-        let (chosen, basis) =
-            select_ordered(&available, None, None, None, admit, score, mode).unwrap();
+        let (chosen, basis) = select_ordered(None, None, None, admit, score, mode).unwrap();
         assert_eq!((chosen, basis), ("mode".to_owned(), OrderBasis::Mode));
     }
 
     #[test]
     fn a_continuing_model_that_is_no_longer_allowed_falls_through_to_mode() {
-        let available = HashSet::from(["a/m".to_owned()]);
         let (chosen, basis) = select_ordered(
-            &available,
             None,
             None,
-            Some("gone/model"),
+            Some(HashSet::from(["a/m".to_owned()])),
             |_: &str| Ok::<_, &str>("pin"),
             |_: &HashSet<String>| Err("not allowed"),
             || Ok::<_, &str>("mode"),
@@ -1101,9 +1121,7 @@ mod order_unit_tests {
 
     #[test]
     fn a_request_pin_does_not_fall_through() {
-        let available = HashSet::from(["a/m".to_owned()]);
         let error = select_ordered(
-            &available,
             Some("a/m"),
             Some("b/m"),
             None,
