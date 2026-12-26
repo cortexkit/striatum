@@ -33,6 +33,7 @@
 use std::collections::BTreeMap;
 use std::collections::HashSet;
 
+pub(crate) use striatum_core::blocks::is_billing_code;
 use striatum_core::route_state_store::{CredentialEntitlementFence, CredentialRefusal};
 use striatum_core::{
     RouteStateResult, REASON_CREDENTIAL_BILLING_EXHAUSTED, REASON_CREDENTIAL_UNENTITLED,
@@ -913,16 +914,6 @@ pub(crate) fn rejection_reason(
     } else {
         REASON_CREDENTIAL_UNENTITLED
     }
-}
-
-/// Broca's provider codes for a credential out of paid balance: `billing_exhausted`,
-/// `insufficient_quota` from older Broca releases, and `credit_insufficient` (a
-/// balance too small for the request, OpenRouter's 402).
-pub(crate) fn is_billing_code(code: &str) -> bool {
-    matches!(
-        code,
-        "billing_exhausted" | "insufficient_quota" | "credit_insufficient"
-    )
 }
 
 #[cfg(test)]
