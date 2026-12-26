@@ -5,6 +5,13 @@
 //! long as anything can name it. So everything that a later request acts on is
 //! in the binding row, and only explanations, diagnostics, job counts and
 //! outcomes read the ledger.
+//!
+//! One thing stays there: the login that served the decision. It changes after
+//! the selection, with every admission, so it isn't one of the facts that are
+//! written once. Without the ledger row that login isn't known: a selection
+//! that follows the decision judges its service level without it. And when the
+//! decision was let through a block to test whether the block is over, a report
+//! that names a login doesn't settle that test.
 
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};

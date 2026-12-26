@@ -1396,7 +1396,8 @@ impl AccountTx<'_> {
     }
 
     /// Whether the decision's remembered serving identity names `credential`;
-    /// true when no credential is reported.
+    /// true when no credential is reported. That login is only in the ledger, so
+    /// a decision without its row (a restored backup can leave it out) names none.
     fn decision_names_credential(
         &self,
         decision: &str,
@@ -1412,6 +1413,8 @@ impl AccountTx<'_> {
                 params![decision, credential],
                 |row| row.get(0),
             )
+            .optional()
+            .map(|named| named.unwrap_or(false))
             .map_err(err)
     }
 
