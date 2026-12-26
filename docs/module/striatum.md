@@ -939,6 +939,10 @@ Routing's program, `ck-striatum`, is in CortexKit's program folder rather than o
 
 The version and integrity checks, and the check that both files belong together, need routing stopped. If routing or another program has either database in use, `ck doctor` reports `store.in_use` and names the file it skipped. Files that a crashed routing left behind don't count as in use: the check reads them, including the newest changes in the write-ahead log. It reports `store.not_checked` if nobody seems to use a database but reading it isn't possible without changing a file, for example after an interrupted write, which routing undoes at its next start. The finding says why. An old journal of an unfinished database beside a restored file is reported as `store.old_journal` or `history.old_journal`: nothing is undone then. At its next start, routing renames the journal to `<file>.set-aside-journal`, writes one warning to its log and uses the restored file; you can delete the renamed journal. Checks are read-only and offer no automatic fixes. Routing writes logs to stderr, which the CortexKit service captures in `run/logs/striatum.stderr.log`; `ck doctor` reads that file for routing's log lines.
 
+### Restoring a lost computer
+
+An automatic restore brings back your approved routing settings. It leaves the databases on the replacement computer in place. Account choices and temporary blocks from the lost computer do not replace the ones here.
+
 ### If `store.db` is damaged
 
 Routing can begin again with an empty store, and you don't need a backup for it:
