@@ -58,8 +58,9 @@ async fn panel(route: &Route, request: &Value) -> SelectPanelAnswer {
     answer
 }
 
-/// The runners' reach takes a while to work out. Requests do it from a snapshot
-/// of the logins, so that nobody waits for the logins meanwhile.
+/// It takes a while to work out which models each runner can serve with the
+/// logins of this computer. Requests do it from a snapshot of the logins, so that
+/// nobody waits for their lock meanwhile.
 #[tokio::test]
 async fn the_logins_stay_free_while_a_request_works_out_the_runners_reach() {
     use crate::test_thread_state::{LifecycleProbe, LIFECYCLE_PROBE};

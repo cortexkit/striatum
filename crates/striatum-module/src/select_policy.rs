@@ -225,7 +225,8 @@ pub(crate) fn select_in_order(
                         earliest_reset = Some((reset, error.earliest_reset_route.clone()));
                     }
                 }
-                // The scorer names a route with the effort that the entry asks for.
+                // For an entry `provider/model:high`, the scorer calls a refused route
+                // `provider/model/high`, also where the catalog lists only the model.
                 let named: std::collections::HashSet<String> = routes_named(facts, &key)
                     .chain(variant.as_ref().map(|variant| format!("{key}/{variant}")))
                     .collect();
