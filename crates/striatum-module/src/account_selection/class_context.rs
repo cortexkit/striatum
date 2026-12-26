@@ -725,7 +725,7 @@ pub(crate) fn resolve_class<'a>(
     metered_fallback: bool,
     usable: impl Fn(&cortexkit_claustrum_client::ListedCredential) -> bool,
 ) -> RouteClass<'a> {
-    let key = format!("{}/{}", fact.provider_id, fact.model_id);
+    let key = fact.route_id().capacity().legacy_capacity_key();
     let serving: Vec<_> = rows
         .iter()
         .filter(|row| {
@@ -1002,7 +1002,7 @@ impl ClassContext {
         let mut accounts = BTreeMap::new();
         facts.retain_mut(|fact| {
             self.tier_accounts = None;
-            let key = format!("{}/{}", fact.provider_id, fact.model_id);
+            let key = fact.route_id().capacity().legacy_capacity_key();
             let requested = resolve(fact);
             for tier in fallback(requested.unwrap_or_default()) {
                 self.tier_accounts = None;
@@ -1059,7 +1059,11 @@ impl ClassContext {
             return BTreeSet::new();
         };
         let route = striatum_core::fact_route_keys(fact);
-        if !registry.runs(&runner.policy, &route.route_key, &route.capacity_key) {
+        if !registry.runs(
+            &runner.policy,
+            &route.id.legacy_route_key(),
+            &route.id.capacity().legacy_capacity_key(),
+        ) {
             return BTreeSet::new();
         }
         let class = self.class(fact, priced);
@@ -1095,7 +1099,7 @@ impl ClassContext {
         let mut allowed = BTreeMap::new();
         let mut rejections = Vec::new();
         for fact in facts {
-            let key = format!("{}/{}", fact.provider_id, fact.model_id);
+            let key = fact.route_id().capacity().legacy_capacity_key();
             let class = self.class(fact, priced);
             let mut candidates = Vec::new();
             let own_on_credits = matches!(own, OwnLogin::LastRun(own)
@@ -1252,7 +1256,7 @@ impl ClassContext {
     pub(crate) fn service_tier_accounts(&self, provider: &str, model: &str) -> Vec<String> {
         self.tier_accounts
             .as_ref()
-            .and_then(|accounts| accounts.get(&format!("{provider}/{model}")))
+            .and_then(|accounts| accounts.get(&striatum_core::make_capacity_key(provider, model)))
             .cloned()
             .unwrap_or_default()
     }
@@ -1296,7 +1300,7 @@ impl ClassContext {
             .map_or(provider, String::as_str);
         let plane = self.credentials.billing_catalog.token_limits(
             &(provider.into(), method.into()),
-            &format!("{provider}/{model}"),
+            &striatum_core::make_capacity_key(provider, model),
         );
         let context = plane.and_then(|limits| limits.context).or_else(|| {
             fact.and_then(|fact| fact.context_window)
@@ -2115,7 +2119,7 @@ impl ClassContext {
         fact: &striatum_core::ModelFact,
     ) -> AccountView {
         let account_id = self.account_id(row).to_owned();
-        let capacity = format!("{}/{}", fact.provider_id, fact.model_id);
+        let capacity = fact.route_id().capacity().legacy_capacity_key();
         let model_pools = self.config.quota_model_pools();
         let index = self.reading_index();
         let reading = self
@@ -2292,7 +2296,7 @@ impl ClassContext {
                     .is_none())
             && self.tier_accounts.as_ref().is_none_or(|accounts| {
                 accounts
-                    .get(&format!("{}/{}", fact.provider_id, fact.model_id))
+                    .get(&fact.route_id().capacity().legacy_capacity_key())
                     .is_some_and(|ids| ids.contains(&row.id))
             })
             && !self
@@ -2732,7 +2736,7 @@ impl ClassContext {
             return None;
         }
         let specs = &self.config.compiled_routing_policy().subscription;
-        let key = format!("{}/{}", fact.provider_id, fact.model_id);
+        let key = fact.route_id().capacity().legacy_capacity_key();
         let covered = |row: &cortexkit_claustrum_client::ListedCredential| {
             !self.catalog.targets.contains_key(&fact.provider_id)
                 && crate::plan_coverage::row_plan_covered(specs, &key, row)
@@ -3869,7 +3873,7 @@ impl ClassContext {
                         quota_reading_from_entry(
                             entry,
                             account,
-                            Some(&format!("{provider}/{model}")),
+                            Some(&striatum_core::make_capacity_key(provider, model)),
                             self.config.quota_model_pools_ref(),
                         )
                     });

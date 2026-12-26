@@ -61,7 +61,12 @@ impl Selection<'_> {
         self.facts
             .iter()
             .filter(|fact| fact.provider_id == plan)
-            .any(|fact| holds(self.snapshot, &fact_route_keys(fact).capacity_key))
+            .any(|fact| {
+                holds(
+                    self.snapshot,
+                    &fact_route_keys(fact).id.capacity().legacy_capacity_key(),
+                )
+            })
     }
 
     /// The pay-per-use plans nobody has decided about that have a model for
@@ -149,7 +154,7 @@ impl Selection<'_> {
         });
         let free = |model: &str| {
             self.facts.iter().any(|fact| {
-                format!("{}/{}", fact.provider_id, fact.model_id) == model
+                fact.route_id().capacity().legacy_capacity_key() == model
                     && self.cost(fact, &fact_route_key(fact)) == RouteCost::Free
             })
         };
@@ -206,11 +211,11 @@ impl Selection<'_> {
             &rejections,
             classifier,
         );
-        let admitted: HashSet<&str> = admission
+        let admitted: HashSet<String> = admission
             .admitted
             .iter()
-            .map(|entry| entry.route.route_key.as_str())
-            .filter(|key| waiting.contains(*key))
+            .map(|entry| entry.route.id().legacy_route_key())
+            .filter(|key| waiting.contains(key.as_str()))
             .collect();
         self.facts
             .iter()

@@ -28,12 +28,15 @@ impl Selection<'_> {
             if !eligible.contains(&RouteRef {
                 provider: fact.provider_id.clone(),
                 model: fact.model_id.clone(),
-                variant: variants.get(&route.route_key).cloned().flatten(),
+                variant: variants
+                    .get(&route.id.legacy_route_key())
+                    .cloned()
+                    .flatten(),
             }) {
                 // Keep facts in scoring so eligibility cannot change the scores
                 // used to measure IQ. Reject by exact route key because capacity
                 // availability would also admit other catalog variants.
-                rejections.insert(route.route_key, "not_available".into());
+                rejections.insert(route.id.legacy_route_key(), "not_available".into());
             }
         }
         Cow::Owned(rejections)

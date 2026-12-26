@@ -157,7 +157,7 @@ async fn broca_serves_keeps_pick_and_rejected_bytes_when_wire_facts_change() {
     for seeded in harness.store().get_facts().unwrap() {
         harness
             .store()
-            .delete_fact(&striatum_core::fact_to_route(&seeded).route_key)
+            .delete_fact(&striatum_core::fact_route_key(&seeded))
             .unwrap();
     }
     let facts = vec![
@@ -817,7 +817,7 @@ async fn broca_missing_provider_account_is_rejected_on_select_despite_insula_lin
     for seeded in harness.store().get_facts().unwrap() {
         harness
             .store()
-            .delete_fact(&striatum_core::fact_to_route(&seeded).route_key)
+            .delete_fact(&striatum_core::fact_route_key(&seeded))
             .unwrap();
     }
     let facts = vec![fact("xai", "grok-4.7", Some(&["oauth"]))];

@@ -3979,7 +3979,7 @@ fn migration_100_clears_legacy_defaults_without_removing_explicit_fact_rows() {
     drop(SqliteRouteStateStore::open_at_version_for_test(&descriptor, 99).unwrap());
     let mut pinned = fact("migration-example", "model");
     pinned.variant = Some("high".into());
-    let route = striatum_core::fact_to_route(&pinned);
+    let route = pinned.route_id();
     let sql = rusqlite::Connection::open(rig.db_path()).unwrap();
     // Write the pre-upgrade row without invoking the current catalog writer.
     sql.execute(
@@ -3990,8 +3990,8 @@ fn migration_100_clears_legacy_defaults_without_removing_explicit_fact_rows() {
          ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11,
                    '{\"variant\":\"low\",\"temperature\":0.4}', 'curated', 'override', 1, 'absent')",
         rusqlite::params![
-            route.route_key,
-            route.capacity_key,
+            route.legacy_route_key(),
+            route.capacity().legacy_capacity_key(),
             pinned.provider_id,
             pinned.model_id,
             pinned.variant,

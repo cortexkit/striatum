@@ -55,13 +55,11 @@ impl<'a> ContextFit<'a> {
             .filter(|fact| available(fact))
             .filter(|fact| {
                 let route = fact_route_keys(fact);
+                let legacy_route = route.id.legacy_route_key();
+                let legacy_capacity = route.id.capacity().legacy_capacity_key();
                 runners.iter().any(|runner| {
-                    registry.can_run(runner, &route.route_key, &route.capacity_key)
-                        || registry.serves_on_other_harness(
-                            runner,
-                            &route.route_key,
-                            &route.capacity_key,
-                        )
+                    registry.can_run(runner, &legacy_route, &legacy_capacity)
+                        || registry.serves_on_other_harness(runner, &legacy_route, &legacy_capacity)
                 })
             })
             .map(|fact| {

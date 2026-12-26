@@ -61,8 +61,10 @@ pub(super) fn lift_quota_walls<'a>(
     for fact in facts {
         let route = fact_route_keys(fact);
         for state in [
-            snapshot.by_route.get_mut(&route.route_key),
-            snapshot.by_capacity.get_mut(&route.capacity_key),
+            snapshot.by_route.get_mut(&route.id.legacy_route_key()),
+            snapshot
+                .by_capacity
+                .get_mut(&route.id.capacity().legacy_capacity_key()),
         ]
         .into_iter()
         .flatten()
@@ -140,7 +142,9 @@ impl Selection<'_> {
                 .or(self.fallback_pin)
                 .or(self.project_pin)?;
             let parsed = work_model_pin::parse_pin(pin, self.facts)?;
-            let (route, capacity) = work_model_pin::route_keys(&parsed, self.facts);
+            let id = work_model_pin::route_keys(&parsed, self.facts);
+            let route = id.legacy_route_key();
+            let capacity = id.capacity().legacy_capacity_key();
             self.valid_variant(&parsed.provider, &parsed.model, parsed.variant.as_deref())?;
             return Some(vec![Step {
                 routes: select_policy::routes_matching(self.available, self.facts, &route),
@@ -206,7 +210,7 @@ impl Selection<'_> {
             return Some(());
         };
         work_model_pin::validate_variant(
-            &format!("{provider}/{model}:{variant}"),
+            &striatum_core::make_pin(provider, model, Some(variant)),
             provider,
             model,
             Some(variant),

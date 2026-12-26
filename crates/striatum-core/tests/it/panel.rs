@@ -493,7 +493,8 @@ fn reserved_headroom_panel_cause_publishes_structured_reset_without_prose_timest
             fact("sub", 1_700.0, Some("a")),
             fact("plain", 1_700.0, Some("b")),
         ]);
-        input.is_subscription_route = Some(Box::new(|route| route.model_id == "sub"));
+        input.is_subscription_route =
+            Some(Box::new(|route| route.id().capacity().model() == "sub"));
         input.runtime_snapshot = Some(ModelRouteStateSnapshot {
             now: 1791682778812.0,
             by_capacity: HashMap::from([(
@@ -610,7 +611,9 @@ fn ordering_temperature_and_promotion() {
     let facts = vec![slow_sub, high, fast_sub];
     let mut input = panel_input(facts);
     input.panel_spec.temperature_spread = Some(vec![0.2]);
-    input.is_subscription_route = Some(Box::new(|route| route.model_id.ends_with("sub")));
+    input.is_subscription_route = Some(Box::new(|route| {
+        route.id().capacity().model().ends_with("sub")
+    }));
     let panel = select_panel_with_policy(input, &DEFAULT_ROUTING_CONFIG, &best(2)).unwrap();
     assert_eq!(panel.members[0].route_key, "p/high", "iq orders first");
     assert_eq!(panel.members[1].route_key, "p/fast-sub");

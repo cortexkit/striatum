@@ -1388,7 +1388,7 @@ impl RoutingRoute for KitRoute {
                     profiles: facts
                         .iter()
                         .filter_map(|fact| {
-                            let key = striatum_core::fact_to_route(fact).route_key;
+                            let key = striatum_core::fact_route_key(fact);
                             profiles.get(&key).cloned().map(|profile| (key, profile))
                         })
                         .collect(),

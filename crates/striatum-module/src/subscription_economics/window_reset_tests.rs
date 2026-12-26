@@ -83,7 +83,7 @@ fn picked(economics: &EconomicsCache, now: i64) -> String {
         exclude_route_keys: Vec::new(),
         operator_exclude_keys: Vec::new(),
         required_capabilities: None,
-        is_subscription_route: Some(Box::new(|route| route.provider_id == "acme")),
+        is_subscription_route: Some(Box::new(|route| route.id().capacity().provider() == "acme")),
         min_best_effort_adequacy: None,
         prefer_prompt_cache: false,
         providers_without_prompt_cache: Default::default(),

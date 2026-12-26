@@ -206,7 +206,7 @@ async fn an_admission_asks_for_the_price_that_its_selection_answered() {
             .iter()
             .map(|fact| {
                 (
-                    striatum_core::fact_to_route(fact).route_key,
+                    striatum_core::fact_route_key(fact),
                     TaskProfile {
                         tokens: TokenVector {
                             fresh_input: 500.0,

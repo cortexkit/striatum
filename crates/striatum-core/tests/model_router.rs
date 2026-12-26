@@ -573,7 +573,7 @@ fn a_subscription_route_without_a_pressure_reading_says_the_signal_is_absent() {
     });
     let extra = Extra {
         is_subscription_route: Some(Box::new(|route: &ModelRoute| {
-            route.provider_id == "opencode-go"
+            route.id().capacity().provider() == "opencode-go"
         })),
         runtime_snapshot: Some(ModelRouteStateSnapshot {
             now: 1_000_000.0,
@@ -614,7 +614,7 @@ fn a_subscription_route_with_a_pressure_reading_does_not_claim_the_signal_is_abs
     );
     let extra = Extra {
         is_subscription_route: Some(Box::new(|route: &ModelRoute| {
-            route.provider_id == "opencode-go"
+            route.id().capacity().provider() == "opencode-go"
         })),
         runtime_snapshot: Some(ModelRouteStateSnapshot {
             now: 1_000_000.0,
@@ -682,12 +682,12 @@ fn quota_exhaustion_does_not_change_the_request_frontier() {
     let baseline_luna = baseline
         .admitted
         .iter()
-        .find(|route| route.route.route_key == "p/luna")
+        .find(|route| route.route.id().legacy_route_key() == "p/luna")
         .unwrap();
     let pressured_luna = pressured
         .admitted
         .iter()
-        .find(|route| route.route.route_key == "p/luna")
+        .find(|route| route.route.id().legacy_route_key() == "p/luna")
         .unwrap();
     assert_eq!(baseline_luna.adequacy, pressured_luna.adequacy);
 }
@@ -740,7 +740,7 @@ fn runtime_availability_preserves_frontier_without_admitting_blocked_routes() {
     let baseline_weak = &baseline
         .admitted
         .iter()
-        .find(|r| r.route.route_key == "p/weak")
+        .find(|r| r.route.id().legacy_route_key() == "p/weak")
         .unwrap()
         .adequacy;
     assert_eq!(baseline.top_routable.elo, 1_800.0);
@@ -797,7 +797,7 @@ fn runtime_availability_preserves_frontier_without_admitting_blocked_routes() {
             &blocked
                 .admitted
                 .iter()
-                .find(|r| r.route.route_key == "p/weak")
+                .find(|r| r.route.id().legacy_route_key() == "p/weak")
                 .unwrap()
                 .adequacy,
             baseline_weak
@@ -1367,7 +1367,9 @@ fn subscription_coverage_is_reported_but_does_not_zero_cost() {
         ..Default::default()
     });
     let extra = Extra {
-        is_subscription_route: Some(Box::new(|route: &ModelRoute| route.provider_id == "sub")),
+        is_subscription_route: Some(Box::new(|route: &ModelRoute| {
+            route.id().capacity().provider() == "sub"
+        })),
         ..Default::default()
     };
     let r =
@@ -1389,7 +1391,9 @@ fn subscription_coverage_appears_in_the_explanation_of_a_winning_sub_route() {
         ..Default::default()
     });
     let extra = Extra {
-        is_subscription_route: Some(Box::new(|route: &ModelRoute| route.provider_id == "sub")),
+        is_subscription_route: Some(Box::new(|route: &ModelRoute| {
+            route.id().capacity().provider() == "sub"
+        })),
         ..Default::default()
     };
     let r = select_model_route(input(vec![pricy_sub], req(40.0, 0.0), extra)).unwrap();
@@ -1643,7 +1647,7 @@ fn unpriced_high_elo_subscription_loses_iq30_and_names_unknown_price() {
         vec![plan.clone(), metered],
         req(30.0, 0.0),
         Extra {
-            is_subscription_route: Some(Box::new(|r| r.provider_id == "meta")),
+            is_subscription_route: Some(Box::new(|r| r.id().capacity().provider() == "meta")),
             ..Default::default()
         },
     ))
@@ -2412,7 +2416,7 @@ fn iq_endpoints_admit_all_at_zero_and_clear_only_the_top_at_100() {
         .admitted
         .iter()
         .filter(|route| route.adequacy.clears_adequacy_floor())
-        .map(|route| route.route.route_key.as_str())
+        .map(|route| route.route.id().legacy_route_key())
         .collect();
     assert_eq!(cleared, vec!["p/top"]);
 }
@@ -2671,7 +2675,7 @@ fn generated_shortlists_select_one_winner_in_any_arrival_order() {
                     req(80.0, 0.0),
                     Extra {
                         is_subscription_route: Some(Box::new(move |route: &ModelRoute| {
-                            covered.contains(&route.provider_id)
+                            covered.contains(route.id().capacity().provider())
                         })),
                         ..Default::default()
                     },
@@ -3589,7 +3593,9 @@ fn no_route_refusal_groups_fences_and_attributes_xai_wall() {
         .iter()
         .map(|fact| format!("{}/{}", fact.provider_id, fact.model_id))
         .collect();
-    input.is_subscription_route = Some(Box::new(|route| route.provider_id == "anthropic"));
+    input.is_subscription_route = Some(Box::new(|route| {
+        route.id().capacity().provider() == "anthropic"
+    }));
     let error = select_model_route(input).unwrap_err();
     assert_eq!(error.reason, RouteFailureReason::QuotaOrCooldownExhausted);
     assert_eq!(error.earliest_reset, Some(until));

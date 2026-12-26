@@ -3,13 +3,13 @@
 use std::collections::{BTreeMap, HashMap};
 
 use cortexkit_role_routing::select::RouteRef;
-use striatum_core::model_facts::{fact_route_key, fact_to_route, ModelFact, ModelRequirements};
+use striatum_core::model_facts::{fact_route_key, ModelFact, ModelRequirements};
 use striatum_core::model_router::{
     admit_routes_with_score_policy, evaluate_model_route_with_concurrency, SelectModelRouteInput,
     SelectedModelRoute,
 };
 use striatum_core::provider_model_spec::ExclusionPolicy;
-use striatum_core::{ConcurrencySlots, RoutingConfig};
+use striatum_core::{make_capacity_key, CapacityId, ConcurrencySlots, RouteId, RoutingConfig};
 use striatum_store::{PublishedEfforts, ReasoningCatalog};
 
 use crate::variant_policy;
@@ -42,7 +42,7 @@ pub(crate) fn split_model_and_variant<'a, 'f>(
     };
     if facts
         .into_iter()
-        .any(|fact| fact.provider_id == provider && fact.model_id == requested_model)
+        .any(|fact| matches_capacity(fact, CapacityId::from_parts(provider, requested_model)))
     {
         (requested_model, None)
     } else {
@@ -73,18 +73,24 @@ pub(crate) fn parse_pin<'f>(
     })
 }
 
-pub(crate) fn route_keys(pin: &RouteRef, facts: &[ModelFact]) -> (String, String) {
+fn matches_capacity(fact: &ModelFact, capacity: CapacityId<&str>) -> bool {
+    *fact.route_id().capacity() == capacity
+}
+
+fn matches_route(fact: &ModelFact, route: RouteId<&str>) -> bool {
+    fact.route_id() == route
+}
+
+pub(crate) fn route_keys<'a>(pin: &'a RouteRef, facts: &'a [ModelFact]) -> RouteId<&'a str> {
+    let capacity = CapacityId::from_parts(pin.provider.as_str(), pin.model.as_str());
     let variant = pin.variant.as_deref().or_else(|| {
         facts
             .iter()
-            .filter(|fact| fact.provider_id == pin.provider && fact.model_id == pin.model)
+            .filter(|fact| matches_capacity(fact, capacity))
             .min_by_key(|fact| usize::from(fact.variant.is_some()))
             .and_then(|fact| fact.variant.as_deref())
     });
-    (
-        striatum_core::make_route_key(&pin.provider, &pin.model, variant),
-        striatum_core::make_capacity_key(&pin.provider, &pin.model),
-    )
+    RouteId::with_capacity(capacity, variant)
 }
 
 /// Select the exact route a caller named. The operator's `exclude` lists (the
@@ -160,12 +166,12 @@ pub(crate) fn select_with_availability(
     // Some catalog IDs contain a colon (for example a model size). Prefer a
     // complete catalog identity; only an additional suffix is a reasoning tier.
     let (model, variant) = split_model_and_variant(provider, requested_model, &input.facts);
-    let identity = format!("{provider}/{model}");
-    let facts: Vec<ModelFact> = input
+    let capacity = CapacityId::from_parts(provider, model);
+    let identity = capacity.legacy_capacity_key();
+    let facts: Vec<_> = input
         .facts
         .iter()
-        .filter(|fact| fact.provider_id == provider && fact.model_id == model)
-        .cloned()
+        .filter(|fact| matches_capacity(fact, capacity))
         .collect();
     if facts.is_empty() {
         return Err(refuse("unknown_model", format!("unknown model {model:?} for provider {provider:?}; valid variants: none (unknown model)")));
@@ -174,11 +180,16 @@ pub(crate) fn select_with_availability(
         validate_variant(pin, provider, model, variant, catalog, catalog_targets)?;
     let mut fact = facts
         .iter()
-        .find(|fact| fact.variant.as_deref() == variant)
-        .or_else(|| facts.iter().find(|fact| fact.variant.is_none()))
-        .unwrap_or(&facts[0])
+        .copied()
+        .find(|fact| matches_route(fact, RouteId::with_capacity(capacity, variant)))
+        .or_else(|| {
+            facts
+                .iter()
+                .copied()
+                .find(|fact| matches_route(fact, RouteId::with_capacity(capacity, None)))
+        })
+        .unwrap_or(facts[0])
         .clone();
-    let route = fact_to_route(&fact);
     if fact.decommissioned {
         return Err(refuse(
             "decommissioned",
@@ -186,8 +197,8 @@ pub(crate) fn select_with_availability(
         ));
     }
     if let Some(reason) = availability_rejections
-        .get(&route.route_key)
-        .or_else(|| availability_rejections.get(&route.capacity_key))
+        .get(&fact_route_key(&fact))
+        .or_else(|| availability_rejections.get(&identity))
         .filter(|reason| {
             reason.starts_with("not_chat_model:") || reason.starts_with("not_chat_kind:")
         })
@@ -246,7 +257,7 @@ pub(crate) fn select_with_availability(
     );
     let Some(admitted) = admission.admitted.first() else {
         let rejection = &admission.rejected[0];
-        let route = fact_to_route(&input.facts[0]);
+        let route = input.facts[0].route_id();
         let until = input
             .runtime_snapshot
             .as_ref()
@@ -258,8 +269,8 @@ pub(crate) fn select_with_availability(
             })
             .and_then(|snapshot| {
                 [
-                    snapshot.by_route.get(&route.route_key),
-                    snapshot.by_capacity.get(&route.capacity_key),
+                    snapshot.by_route.get(&route.legacy_route_key()),
+                    snapshot.by_capacity.get(&identity),
                 ]
                 .into_iter()
                 .flatten()
@@ -358,7 +369,7 @@ pub(crate) fn validate_variant(
     let Some(variant) = variant else {
         return Ok(None);
     };
-    let identity = format!("{provider}/{model}");
+    let identity = make_capacity_key(provider, model);
     match catalog
         .and_then(|catalog| variant_policy::published(catalog, catalog_targets, provider, model))
     {
@@ -394,6 +405,46 @@ mod tests {
     use super::*;
     use std::collections::HashSet;
     use striatum_core::model_router::RequiredCapabilities;
+
+    const _: fn(&ModelFact, RouteId<&str>) -> bool = matches_route;
+    const _: fn(&ModelFact, CapacityId<&str>) -> bool = matches_capacity;
+
+    #[test]
+    fn route_keys_keep_a_catalog_colon_before_an_explicit_effort() {
+        let facts = [crate::tests::fact("p", "team:size")];
+        for (text, effort) in [("p/team:size", None), ("p/team:size:high", Some("high"))] {
+            let pin = parse_pin(text, &facts).expect("valid pin");
+            assert_eq!(
+                route_keys(&pin, &facts),
+                RouteId::from_parts("p", "team:size", effort)
+            );
+        }
+    }
+
+    #[test]
+    fn route_keys_resolve_omitted_effort_in_fact_order() {
+        let row = |variant: Option<&str>| ModelFact {
+            variant: variant.map(str::to_owned),
+            ..crate::tests::fact("p", "team")
+        };
+        let facts = [row(Some("zeta")), row(Some("alpha")), row(None)];
+        let bare = parse_pin("p/team", &facts).expect("valid pin");
+        let explicit = parse_pin("p/team:alpha", &facts).expect("valid pin");
+        for (rows, effort) in [(&facts[..2], Some("zeta")), (&facts[..], None)] {
+            assert_eq!(
+                route_keys(&bare, rows),
+                RouteId::from_parts("p", "team", effort)
+            );
+            assert_eq!(
+                route_keys(&explicit, rows),
+                RouteId::from_parts("p", "team", Some("alpha"))
+            );
+        }
+        assert_eq!(
+            route_keys(&bare, &[]),
+            RouteId::from_parts("p", "team", None)
+        );
+    }
 
     /// The operator's exclude list is an automatic-selection fence only, so an
     /// excluded route named by the head is admitted; hard admission (context,
@@ -484,7 +535,7 @@ mod tests {
             target_agent: "mason".into(),
             target_is_head: false,
             requirements: ModelRequirements { iq: 0.0, eq: 0.0 },
-            available_models: HashSet::from([format!("{provider}/{model}")]),
+            available_models: HashSet::from([make_capacity_key(provider, model)]),
             facts: vec![crate::tests::fact(provider, model)],
             runtime_snapshot: None,
             exclude_route_keys: Vec::new(),

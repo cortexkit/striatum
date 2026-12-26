@@ -21,6 +21,9 @@ pub mod key_pool;
 pub mod launch_policy;
 pub mod model_facts;
 pub mod model_facts_seed;
+pub mod model_identity;
+#[cfg(test)]
+mod model_identity_eligibility_tests;
 pub mod model_router;
 pub mod package_ceiling;
 pub mod panel;
@@ -58,6 +61,7 @@ pub use model_facts::{
     GRAND_FAMILY_NORMALIZATIONS, MODEL_METRICS,
 };
 pub use model_facts_seed::model_facts_seed;
+pub use model_identity::{make_pin, CapacityId, RouteId};
 pub use model_router::{
     admit_routes, select_model_route, select_model_route_with_config,
     select_model_route_with_slots, selection_cost, AdmissionResult, AdmittedRoute,

@@ -872,7 +872,10 @@ async fn harness_choice_shares_login_checks_but_no_list() {
         let mut chosen = std::collections::BTreeSet::new();
         for fact in &facts {
             let keys = striatum_core::fact_route_keys(fact);
-            let (route, capacity) = (&keys.route_key, &keys.capacity_key);
+            let (route, capacity) = (
+                &keys.id.legacy_route_key(),
+                &keys.id.capacity().legacy_capacity_key(),
+            );
             let expected = alone
                 .iter()
                 .find(|(_, registry)| registry.runs("declaring", route, capacity))

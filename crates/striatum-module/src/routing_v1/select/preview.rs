@@ -525,8 +525,8 @@ impl<'a> Selection<'a> {
             select_policy::subscription_covered(
                 self.priced_per_token,
                 self.subscription_keys,
-                &route.route_key,
-                &route.capacity_key,
+                &route.id.legacy_route_key(),
+                &route.id.capacity().legacy_capacity_key(),
             ),
         )
     }
@@ -796,11 +796,14 @@ impl<'a> Selection<'a> {
             .iter()
             .find(|fact| fact_route_key(fact) == route_key)?;
         let route = fact_route_keys(fact);
+        let legacy_route = route.id.legacy_route_key();
+        let legacy_capacity = route.id.capacity().legacy_capacity_key();
         let choice = self.effort(fact, false, None).ok()?;
-        self.runner(&route.route_key, &route.capacity_key)?;
+        self.runner(&legacy_route, &legacy_capacity)?;
         Some(RouteChoice {
-            billing: self.billing(fact, &route.route_key, &scoring.routes),
-            route_key: route.route_key,
+            billing: self.billing(fact, &legacy_route, &scoring.routes),
+            route_key: legacy_route,
+
             provider: fact.provider_id.clone(),
             model: fact.model_id.clone(),
             variant: choice.variant,
@@ -884,8 +887,10 @@ impl<'a> Selection<'a> {
         let scoring = decisions.prepared.automatic(self);
         self.facts.iter().any(|fact| {
             let route = fact_route_keys(fact);
-            order.tries(&route.route_key, &route.capacity_key)
-                && self.allows_decision_model(decisions, fact, &route.route_key)
+            let legacy_route = route.id.legacy_route_key();
+            let legacy_capacity = route.id.capacity().legacy_capacity_key();
+            order.tries(&legacy_route, &legacy_capacity)
+                && self.allows_decision_model(decisions, fact, &legacy_route)
                 && matches!(
                     self.readiness(fact, &scoring.routes),
                     Readiness::OutOfQuota { .. }
@@ -910,10 +915,9 @@ impl<'a> Selection<'a> {
             .iter()
             .filter(|fact| self.statically_available.contains(&fact_route_key(fact)))
             .filter_map(|fact| {
-                let RouteKeys {
-                    route_key,
-                    capacity_key,
-                } = fact_route_keys(fact);
+                let route = fact.route_id();
+                let route_key = route.legacy_route_key();
+                let capacity_key = route.capacity().legacy_capacity_key();
                 let reach = match &pin {
                     // A grade never keeps the one fixed model from the task.
                     Some(pin) => (pin.provider == fact.provider_id && pin.model == fact.model_id)
@@ -976,7 +980,8 @@ impl<'a> Selection<'a> {
             .iter()
             .filter(|fact| {
                 let route = fact_route_keys(fact);
-                route.route_key == step.route_key || route.capacity_key == step.route_key
+                route.id.legacy_route_key() == step.route_key
+                    || route.id.capacity().legacy_capacity_key() == step.route_key
             })
             .map(|fact| {
                 let route = fact_route_key(fact);
@@ -1039,7 +1044,8 @@ impl<'a> Selection<'a> {
         let routes = &scoring.routes;
         let named = |fact: &&ModelFact| {
             let route = fact_route_keys(fact);
-            route.route_key == step.route_key || route.capacity_key == step.route_key
+            route.id.legacy_route_key() == step.route_key
+                || route.id.capacity().legacy_capacity_key() == step.route_key
         };
         let quality = routes
             .facts()
@@ -1049,14 +1055,13 @@ impl<'a> Selection<'a> {
             .max_by_key(|(reach, _)| *reach)
             .map(|((iq, eq), fit)| (Reach { iq, eq }, fit));
         let fact = self.facts.iter().find(named);
-        let model = fact.map(|fact| format!("{}/{}", fact.provider_id, fact.model_id));
+        let model = fact.map(|fact| fact.route_id().capacity().legacy_capacity_key());
         let reach = fixed_eq.zip(fact).and_then(|((eq, iq), fact)| {
             let route = fact_route_keys(fact);
+            let legacy_route = route.id.legacy_route_key();
             routes
-                .fixed_eq_reaches(eq, iq, |key| {
-                    key == step.route_key || key == route.route_key
-                })
-                .map(|(_, reach)| (reach, self.billing(fact, &route.route_key, routes)))
+                .fixed_eq_reaches(eq, iq, |key| key == step.route_key || key == legacy_route)
+                .map(|(_, reach)| (reach, self.billing(fact, &legacy_route, routes)))
                 .max_by_key(|(reach, _)| reach.iq)
         });
         (model, quality, reach)
@@ -1066,6 +1071,8 @@ impl<'a> Selection<'a> {
     /// say about using it.
     fn readiness(&self, fact: &ModelFact, routes: &RoutePreview<'_>) -> Readiness {
         let route = fact_route_keys(fact);
+        let legacy_route = route.id.legacy_route_key();
+        let legacy_capacity = route.id.capacity().legacy_capacity_key();
         if fact.decommissioned {
             return Readiness::Unavailable("decommissioned".into());
         }
@@ -1078,7 +1085,7 @@ impl<'a> Selection<'a> {
         ) {
             return Readiness::Unavailable(reason);
         }
-        if let Some(reason) = self.rejections.get(&route.route_key) {
+        if let Some(reason) = self.rejections.get(&legacy_route) {
             // Payment-class refusals are sentences; every other one is a code.
             return Readiness::Unavailable(if reason.contains(' ') {
                 "payment_class".into()
@@ -1086,7 +1093,7 @@ impl<'a> Selection<'a> {
                 reason.clone()
             });
         }
-        if let Some(block) = self.account_blocks.get(&route.route_key) {
+        if let Some(block) = self.account_blocks.get(&legacy_route) {
             return if block.out_of_quota() {
                 Readiness::OutOfQuota {
                     until_ms: block.reset_at_ms.and_then(|at| u64::try_from(at).ok()),
@@ -1105,16 +1112,15 @@ impl<'a> Selection<'a> {
                 Readiness::OutOfQuota {
                     until_ms: striatum_core::model_router::route_wall_until(
                         self.snapshot,
-                        &route.route_key,
-                        &route.capacity_key,
+                        &legacy_route,
+                        &legacy_capacity,
                     )
                     .map(|until| until as u64),
                 }
             }
             Some(block) => Readiness::Unavailable(block.reason),
-            None if self.usable.contains(&route.route_key) => {
-                if self.use_concurrency_at_start() && self.concurrency.is_full(&route.capacity_key)
-                {
+            None if self.usable.contains(&legacy_route) => {
+                if self.use_concurrency_at_start() && self.concurrency.is_full(&legacy_capacity) {
                     Readiness::Unavailable("concurrency_full".into())
                 } else {
                     Readiness::Ready
@@ -1207,6 +1213,7 @@ impl<'a> Selection<'a> {
             .filter(|fact| fact.mode_of.is_none())
             .map(|fact| {
                 let route = fact_route_keys(fact);
+                let legacy_route = route.id.legacy_route_key();
                 let mut graded = fact.clone();
                 let (variant, readiness) = match self.effort(fact, false, None) {
                     Ok(choice) => {
@@ -1219,20 +1226,20 @@ impl<'a> Selection<'a> {
                     ),
                 };
                 Candidate {
-                    refused_by: self.refused_by(fact, &route.route_key),
+                    refused_by: self.refused_by(fact, &legacy_route),
                     reach: scoring
                         .routes
                         .reach(&graded)
                         .map(|(iq, eq)| Reach { iq, eq }),
-                    fixed_eq: fixed.get(route.route_key.as_str()).copied(),
+                    fixed_eq: fixed.get(legacy_route.as_str()).copied(),
                     readiness,
-                    billing: self.billing(fact, &route.route_key, &scoring.routes),
+                    billing: self.billing(fact, &legacy_route, &scoring.routes),
                     fit: fit(&scoring.routes, &graded, priced.then_some(self.demand)),
-                    cost: costs.get(&route.route_key).copied(),
+                    cost: costs.get(&legacy_route).copied(),
                     variant,
                     provider: fact.provider_id.clone(),
                     model: fact.model_id.clone(),
-                    route_key: route.route_key,
+                    route_key: legacy_route,
                 }
             })
             .collect()

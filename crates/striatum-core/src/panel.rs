@@ -7,9 +7,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 
-use crate::model_facts::{
-    make_capacity_key, ModelFact, ModelRequirements, ModelRoute, FAST_SUFFIX,
-};
+use crate::model_facts::{ModelFact, ModelRequirements, ModelRoute, FAST_SUFFIX};
+use crate::model_identity::compare_legacy_route_keys;
 use crate::model_router::{
     admit_routes_with_availability, compute_objective, normalized_metered_cost, CostBasis,
     ModelRouteStateSnapshot, RequiredCapabilities, REASON_DEPRECATED_UPSTREAM, REASON_EXCLUDED,
@@ -19,6 +18,7 @@ use crate::package_ceiling::seat_package_ceiling;
 use crate::provider_model_spec::{ExclusionPolicy, RequestEntry};
 use crate::routing_config::{demand_bar, QualityScaleRecord, RoutingConfig};
 use crate::subscription::free_before_reset::FreeResetKey;
+use crate::{CapacityId, RouteId};
 
 /// Whose availability list a panel's seats were judged against.
 ///
@@ -605,9 +605,10 @@ fn select_panel_admitted(
         })
         .flatten()
         .and_then(|fact| {
-            let route = crate::model_facts::fact_to_route(fact);
-            let runtime =
-                crate::model_router::merged_runtime_state(&route, input.runtime_snapshot.as_ref());
+            let runtime = crate::model_router::merged_runtime_state(
+                fact.route_id(),
+                input.runtime_snapshot.as_ref(),
+            );
             if rejected.reason == "quota_exhausted" {
                 runtime.quota_exhausted_until
             } else {
@@ -670,7 +671,7 @@ fn select_panel_admitted(
                     .as_ref()
                     .is_some_and(|pool| pool.quota_is_unknown());
                 causes.push(PanelCause {
-                    model: admitted.route.capacity_key.clone(),
+                    model: admitted.route.id().capacity().legacy_capacity_key(),
                     reason: PanelCauseReason::QuotaExhausted,
                     detail: Some(if unread {
                         crate::subscription::QUOTA_UNKNOWN.into()
@@ -697,7 +698,7 @@ fn select_panel_admitted(
     for (admitted, is_subscription) in admitted {
         if let Some(tokens) = package_tokens {
             let ceiling = seat_package_ceiling(
-                &admitted.route.route_key,
+                &admitted.route.id().legacy_route_key(),
                 context_window_tokens(&admitted.route.fact),
                 admitted.route.fact.max_output_tokens,
             );
@@ -713,7 +714,7 @@ fn select_panel_admitted(
                     package_limits.push((ceiling.route_key.clone(), ceiling.tokens));
                 }
                 causes.push(PanelCause {
-                    model: admitted.route.capacity_key.clone(),
+                    model: admitted.route.id().capacity().legacy_capacity_key(),
                     reason: PanelCauseReason::PackageTooLarge,
                     reset_at_ms: None,
                     detail: Some(package_cause_detail(
@@ -787,7 +788,7 @@ fn select_panel_admitted(
     let canonical_of = |candidate: &Candidate| {
         context
             .canonical_ids
-            .get(&candidate.route.route_key)
+            .get(&candidate.route.id().legacy_route_key())
             .map(String::as_str)
             .filter(|id| !id.trim().is_empty())
     };
@@ -818,7 +819,7 @@ fn select_panel_admitted(
             selected_models.extend(canonical_of(candidate));
             seats.push(PanelSeat {
                 slot: selected.len(),
-                route_key: candidate.route.route_key.clone(),
+                route_key: candidate.route.id().legacy_route_key(),
                 reason: PanelPhase::TopK,
                 rank: Some(rank + 1),
             });
@@ -857,7 +858,7 @@ fn select_panel_admitted(
                 selected_models.extend(canonical_of(&candidates[index]));
                 seats.push(PanelSeat {
                     slot: selected.len(),
-                    route_key: candidates[index].route.route_key.clone(),
+                    route_key: candidates[index].route.id().legacy_route_key(),
                     reason: PanelPhase::Extra,
                     rank: (!random).then_some(rank + 1),
                 });
@@ -875,14 +876,14 @@ fn select_panel_admitted(
         }
         if selected_families.contains(candidate.route.fact.family.as_ref().unwrap()) {
             causes.push(PanelCause {
-                model: candidate.route.capacity_key.clone(),
+                model: candidate.route.id().capacity().legacy_capacity_key(),
                 reason: PanelCauseReason::FamilyDuplicate,
                 reset_at_ms: None,
                 detail: None,
             });
         } else if let Some(id) = canonical_of(candidate).filter(|id| selected_models.contains(id)) {
             causes.push(PanelCause {
-                model: candidate.route.capacity_key.clone(),
+                model: candidate.route.id().capacity().legacy_capacity_key(),
                 reason: PanelCauseReason::FamilyDuplicate,
                 reset_at_ms: None,
                 detail: Some(format!("same model as a seated route (canonical id {id})")),
@@ -892,7 +893,7 @@ fn select_panel_admitted(
             && selected.iter().any(|&index| !candidates[index].paid)
         {
             causes.push(PanelCause {
-                model: candidate.route.capacity_key.clone(),
+                model: candidate.route.id().capacity().legacy_capacity_key(),
                 reason: PanelCauseReason::AfterPlans,
                 reset_at_ms: None,
                 detail: Some("plans filled the seats, and paid use comes after plans".into()),
@@ -920,7 +921,7 @@ fn select_panel_admitted(
         .map(|&index| {
             let candidate = &candidates[index];
             PanelMember {
-                route_key: candidate.route.route_key.clone(),
+                route_key: candidate.route.id().legacy_route_key(),
                 prompt_params: candidate.prompt_params.clone(),
                 family: candidate.route.fact.family.clone(),
                 temperature: None,
@@ -941,7 +942,7 @@ fn select_panel_admitted(
         .map(|(index, phase)| {
             let candidate = &candidates[index];
             PanelRunnerUp {
-                route_key: candidate.route.route_key.clone(),
+                route_key: candidate.route.id().legacy_route_key(),
                 prompt_params: candidate.prompt_params.clone(),
                 family: candidate.route.fact.family.clone(),
                 max_output_tokens: candidate.route.fact.max_output_tokens,
@@ -1106,13 +1107,13 @@ fn select_panel_admitted(
         seed: random_drawn.then(|| context.seed.clone()),
         seats,
         pins: context.pins.clone(),
-        seated_variants: members
+        seated_variants: selected
             .iter()
             .enumerate()
-            .map(|(slot, member)| SeatedVariant {
+            .map(|(slot, &index)| SeatedVariant {
                 slot,
-                route_key: member.route_key.clone(),
-                variant: sibling_variant(&member.route_key),
+                route_key: members[slot].route_key.clone(),
+                variant: sibling_variant(candidates[index].route.id()),
                 reasoning_variant: None,
                 reasoning_variant_source: None,
                 reasoning_variant_fallbacks: Vec::new(),
@@ -1122,22 +1123,14 @@ fn select_panel_admitted(
         quality_scale: QualityScaleRecord::for_config(quality_scale, config),
     };
 
-    let eligible_keys: HashSet<_> = eligible
-        .iter()
-        .map(|c| c.route.route_key.as_str())
-        .collect();
+    let eligible_keys: HashSet<_> = eligible.iter().map(|c| c.route.id().as_view()).collect();
     let mut quality_candidates = considered_facts
         .iter()
         .filter(|fact| !fact.decommissioned)
         .map(|fact| {
-            let key = crate::model_facts::make_route_key(
-                &fact.provider_id,
-                &fact.model_id,
-                fact.variant.as_deref(),
-            );
             crate::model_router::CandidateQualityScore::from_fact(
                 fact,
-                eligible_keys.contains(key.as_str()),
+                eligible_keys.contains(&fact.route_id()),
             )
         })
         .collect::<Vec<_>>();
@@ -1216,7 +1209,7 @@ mod reset_tests {
             available_models: facts
                 .iter()
                 .skip(900)
-                .map(|fact| make_capacity_key(&fact.provider_id, &fact.model_id))
+                .map(|fact| fact.route_id().capacity().legacy_capacity_key())
                 .collect(),
             facts,
             runtime_snapshot: Some(snapshot),
@@ -1329,7 +1322,7 @@ fn fact_prompt_params(fact: &ModelFact) -> Map<String, Value> {
 
 fn below_bar_cause(candidate: &Candidate) -> PanelCause {
     PanelCause {
-        model: candidate.route.capacity_key.clone(),
+        model: candidate.route.id().capacity().legacy_capacity_key(),
         reason: PanelCauseReason::BelowIqFloor,
         reset_at_ms: None,
         detail: None,
@@ -1358,7 +1351,7 @@ fn order_extras(indices: &mut [usize], candidates: &[Candidate], order: PanelExt
     indices.sort_by(|a, b| {
         let (a, b) = (&candidates[*a], &candidates[*b]);
         match order {
-            PanelExtraOrder::Random => a.route.route_key.cmp(&b.route.route_key),
+            PanelExtraOrder::Random => compare_legacy_route_keys(a.route.id(), b.route.id()),
             PanelExtraOrder::Iq => candidate_order(a, b, PanelOrder::Iq),
             PanelExtraOrder::Eq => candidate_order(a, b, PanelOrder::Eq),
             PanelExtraOrder::Cost => candidate_order(a, b, PanelOrder::Cost),
@@ -1400,14 +1393,14 @@ fn iq_lineage_order(a: &Candidate, b: &Candidate) -> Ordering {
         .then_with(|| b.speed_score.total_cmp(&a.speed_score))
         .then_with(|| a.metered_cost.total_cmp(&b.metered_cost))
         .then_with(|| a.route.fact.family.cmp(&b.route.fact.family))
-        .then_with(|| a.route.route_key.cmp(&b.route.route_key))
+        .then_with(|| compare_legacy_route_keys(a.route.id(), b.route.id()))
 }
 
 fn cost_primary_order(a: &Candidate, b: &Candidate) -> Ordering {
     price_order(a, b)
         .then_with(|| b.speed_score.total_cmp(&a.speed_score))
         .then_with(|| a.metered_cost.total_cmp(&b.metered_cost))
-        .then_with(|| a.route.route_key.cmp(&b.route.route_key))
+        .then_with(|| compare_legacy_route_keys(a.route.id(), b.route.id()))
 }
 
 fn price_order(a: &Candidate, b: &Candidate) -> Ordering {
@@ -1417,16 +1410,20 @@ fn price_order(a: &Candidate, b: &Candidate) -> Ordering {
         .then_with(|| FreeResetKey::compare(a.free_reset, b.free_reset))
 }
 
-fn sibling_group_key(route: &ModelRoute, capacity_keys: &HashSet<String>) -> String {
+fn sibling_group_key<'a>(
+    route: &'a ModelRoute,
+    capacity_keys: &HashSet<CapacityId<&str>>,
+) -> CapacityId<&'a str> {
+    let capacity = route.id().capacity();
     for suffix in [FAST_SUFFIX, "-pro"] {
-        if let Some(base_model) = route.model_id.strip_suffix(suffix) {
-            let base_key = make_capacity_key(&route.provider_id, base_model);
+        if let Some(base_model) = capacity.model().strip_suffix(suffix) {
+            let base_key = CapacityId::from_parts(capacity.provider(), base_model);
             if capacity_keys.contains(&base_key) {
                 return base_key;
             }
         }
     }
-    route.capacity_key.clone()
+    capacity.as_view()
 }
 
 fn collapse_siblings(
@@ -1440,14 +1437,18 @@ fn collapse_siblings(
         class,
         PanelClass::Diagnose | PanelClass::Audit | PanelClass::Spec
     ) && floor >= 80.0;
-    let capacity_keys: HashSet<String> = known_facts
+    let capacity_keys: HashSet<_> = known_facts
         .iter()
-        .map(|fact| make_capacity_key(&fact.provider_id, &fact.model_id))
+        .map(|fact| *fact.route_id().capacity())
         .collect();
-    let mut groups: Vec<(String, Vec<Candidate>)> = Vec::new();
+    let mut groups: Vec<(CapacityId, Vec<Candidate>)> = Vec::new();
     let mut indices = HashMap::new();
     for candidate in candidates {
         let group_key = sibling_group_key(&candidate.route, &capacity_keys);
+        let group_key = CapacityId::from_parts(
+            group_key.provider().to_owned(),
+            group_key.model().to_owned(),
+        );
         let index = *indices.entry(group_key.clone()).or_insert_with(|| {
             groups.push((group_key, Vec::new()));
             groups.len() - 1
@@ -1466,27 +1467,28 @@ fn collapse_siblings(
             !candidate.paid && iq_bar.is_none_or(|bar| candidate.route.fact.scores.elo >= bar)
         });
         let may_stay = |candidate: &Candidate| !(has_covered && candidate.paid);
-        let pro_key = format!("{base_key}-pro");
-        let has_pro = group
-            .iter()
-            .any(|candidate| may_stay(candidate) && candidate.route.capacity_key == pro_key);
+        let pro_model = format!("{}-pro", base_key.model());
+        let pro_key = CapacityId::from_parts(base_key.provider(), pro_model.as_str());
+        let has_pro = group.iter().any(|candidate| {
+            may_stay(candidate) && candidate.route.id().capacity().as_view() == pro_key
+        });
         let preferred_key = if prefer_pro && has_pro {
-            pro_key.as_str()
+            pro_key
         } else {
-            base_key.as_str()
+            base_key.as_view()
         };
         let selected_index = group
             .iter()
             .enumerate()
             .filter(|(_, candidate)| {
-                may_stay(candidate) && candidate.route.capacity_key == preferred_key
+                may_stay(candidate) && candidate.route.id().capacity().as_view() == preferred_key
             })
             .min_by(|(_, a), (_, b)| {
-                let a_is_variant = a.route.route_key != a.route.capacity_key;
-                let b_is_variant = b.route.route_key != b.route.capacity_key;
+                let a_is_variant = a.route.id().variant().is_some();
+                let b_is_variant = b.route.id().variant().is_some();
                 a_is_variant
                     .cmp(&b_is_variant)
-                    .then_with(|| a.route.route_key.cmp(&b.route.route_key))
+                    .then_with(|| compare_legacy_route_keys(a.route.id(), b.route.id()))
             })
             .map(|(index, _)| index)
             .or_else(|| group.iter().position(may_stay));
@@ -1494,14 +1496,14 @@ fn collapse_siblings(
             continue;
         };
         let retained = group.remove(selected_index);
-        let retained_route_key = retained.route.route_key.clone();
+        let retained_route_key = retained.route.id().legacy_route_key();
         let collapsed_route_keys: Vec<String> = group
             .iter()
-            .map(|candidate| candidate.route.route_key.clone())
+            .map(|candidate| candidate.route.id().legacy_route_key())
             .collect();
         if !collapsed_route_keys.is_empty() {
             collapses.push(SiblingCollapse {
-                model: base_key,
+                model: base_key.legacy_capacity_key(),
                 retained_route_key,
                 collapsed_route_keys,
             });
@@ -1512,11 +1514,21 @@ fn collapse_siblings(
     (collapsed_candidates, collapses)
 }
 
-fn sibling_variant(route_key: &str) -> SeatedSiblingVariant {
-    // The key may end in a variant, and a model's own id may hold slashes.
-    if route_key
+fn sibling_variant(route: &RouteId) -> SeatedSiblingVariant {
+    // The historical check ignored the first slash component. Normally that
+    // is the whole provider; a model ID or effort can hold several components.
+    let capacity = route.capacity();
+    if capacity
+        .provider()
         .split('/')
         .skip(1)
+        .chain(capacity.model().split('/'))
+        .chain(
+            route
+                .variant()
+                .into_iter()
+                .flat_map(|value| value.split('/')),
+        )
         .any(|part| part.ends_with("-pro"))
     {
         SeatedSiblingVariant::Pro

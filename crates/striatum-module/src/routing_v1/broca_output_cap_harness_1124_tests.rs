@@ -121,7 +121,7 @@ pub(super) fn setup_with_models(label: &str, facts: &[ModelFact]) -> Arc<Harness
     for fact in harness.store().get_facts().unwrap() {
         harness
             .store()
-            .delete_fact(&striatum_core::fact_to_route(&fact).route_key)
+            .delete_fact(&striatum_core::fact_route_key(&fact))
             .unwrap();
     }
     harness.install_facts(facts);

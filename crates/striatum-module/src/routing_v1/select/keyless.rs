@@ -20,14 +20,16 @@ pub(in crate::routing_v1) fn models_without_logins<'a>(
     if registry.has_keyless_routes() {
         for fact in facts {
             let route = fact_route_keys(fact);
+            let legacy_route = route.id.legacy_route_key();
+            let legacy_capacity = route.id.capacity().legacy_capacity_key();
             for policy in policies
                 .iter()
-                .filter(|policy| registry.runs(*policy, &route.route_key, &route.capacity_key))
+                .filter(|policy| registry.runs(*policy, &legacy_route, &legacy_capacity))
             {
                 let model = (fact.provider_id.as_str(), fact.model_id.as_str());
                 if registry
                     .get(policy)
-                    .is_some_and(|runner| runner.keyless(&route.route_key, &route.capacity_key))
+                    .is_some_and(|runner| runner.keyless(&legacy_route, &legacy_capacity))
                 {
                     keyless.insert(model);
                 } else {
@@ -54,16 +56,18 @@ pub(in crate::routing_v1) fn routes(
         .iter()
         .filter_map(|fact| {
             let route = fact_route_keys(fact);
+            let legacy_route = route.id.legacy_route_key();
+            let legacy_capacity = route.id.capacity().legacy_capacity_key();
             crate::select_policy::choose_runner(
                 policies,
                 preferred,
-                &route.route_key,
-                &route.capacity_key,
+                &legacy_route,
+                &legacy_capacity,
                 &runs,
             )
             .and_then(|policy| registry.get(policy))
-            .filter(|runner| runner.keyless(&route.route_key, &route.capacity_key))
-            .map(|_| route.route_key)
+            .filter(|runner| runner.keyless(&legacy_route, &legacy_capacity))
+            .map(|_| legacy_route)
         })
         .collect()
 }
@@ -102,22 +106,24 @@ pub(in crate::routing_v1) fn clear_account_state(
     let shared: HashSet<_> = facts
         .iter()
         .map(fact_route_keys)
-        .filter(|route| !routes.contains(&route.route_key))
-        .map(|route| route.capacity_key)
+        .filter(|route| !routes.contains(&route.id.legacy_route_key()))
+        .map(|route| route.id.capacity().legacy_capacity_key())
         .collect();
     for fact in facts {
         let route = fact_route_keys(fact);
-        if !routes.contains(&route.route_key) {
+        let legacy_route = route.id.legacy_route_key();
+        let legacy_capacity = route.id.capacity().legacy_capacity_key();
+        if !routes.contains(&legacy_route) {
             continue;
         }
         fact.billing_plane = None;
         fact.subscription_multiplier = None;
-        if let Some(state) = snapshot.by_route.get_mut(&route.route_key) {
+        if let Some(state) = snapshot.by_route.get_mut(&legacy_route) {
             state.clear_account_state();
         }
-        if shared.contains(&route.capacity_key) {
-            snapshot.keyless_mixed_routes.insert(route.route_key);
-        } else if let Some(state) = snapshot.by_capacity.get_mut(&route.capacity_key) {
+        if shared.contains(&legacy_capacity) {
+            snapshot.keyless_mixed_routes.insert(legacy_route);
+        } else if let Some(state) = snapshot.by_capacity.get_mut(&legacy_capacity) {
             state.clear_account_state();
         }
     }

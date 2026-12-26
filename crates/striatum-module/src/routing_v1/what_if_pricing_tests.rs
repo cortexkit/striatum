@@ -284,12 +284,7 @@ fn kimi_lookup(
                 .filter_map(|fact| {
                     profiles
                         .get(&format!("{}/{}", fact.provider_id, fact.model_id))
-                        .map(|profile| {
-                            (
-                                striatum_core::fact_to_route(fact).route_key,
-                                profile.clone(),
-                            )
-                        })
+                        .map(|profile| (striatum_core::fact_route_key(fact), profile.clone()))
                 })
                 .collect(),
             providers_without_cache_write_reports: Default::default(),
@@ -835,12 +830,7 @@ async fn what_if_pricing_patch_reproduces_cost_scaled_after_table_without_live_w
                     .filter_map(|fact| {
                         profiles
                             .get(&format!("{}/{}", fact.provider_id, fact.model_id))
-                            .map(|profile| {
-                                (
-                                    striatum_core::fact_to_route(fact).route_key,
-                                    profile.clone(),
-                                )
-                            })
+                            .map(|profile| (striatum_core::fact_route_key(fact), profile.clone()))
                     })
                     .collect(),
                 providers_without_cache_write_reports: Default::default(),
@@ -921,7 +911,7 @@ async fn task_preview_agrees_when_prices_change_by_iq_band() {
                         let scale = 1.0 + ((band + at) * 7 % 5) as f64 * 3.0;
                         profile.tokens.fresh_input *= scale;
                         profile.tokens.output_excluding_reasoning *= scale;
-                        Some((striatum_core::fact_to_route(fact).route_key, profile))
+                        Some((striatum_core::fact_route_key(fact), profile))
                     })
                     .collect(),
                 providers_without_cache_write_reports: Default::default(),

@@ -3145,7 +3145,7 @@ mod tests {
             exclude_route_keys: Vec::new(),
             operator_exclude_keys: Vec::new(),
             required_capabilities: None,
-            is_subscription_route: Some(Box::new(|r| r.provider_id != "xai")),
+            is_subscription_route: Some(Box::new(|r| r.id().capacity().provider() != "xai")),
             min_best_effort_adequacy: None,
             prefer_prompt_cache: false,
             providers_without_prompt_cache: Default::default(),

@@ -106,7 +106,10 @@ impl RequestInputs {
             .into_iter()
             .map(|mut fact| {
                 let route = fact_route_keys(&fact);
-                let (key, model) = (&route.route_key, &route.capacity_key);
+                let (key, model) = (
+                    &route.id.legacy_route_key(),
+                    &route.id.capacity().legacy_capacity_key(),
+                );
                 let keyless = keyless.contains(key);
                 let class = classes.class(&fact, false);
                 let signed_in = !class.rows.is_empty();

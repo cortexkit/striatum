@@ -98,8 +98,8 @@ impl SelectionPass<'_> {
                 subscription_covered(
                     priced_per_token,
                     &subscription_keys,
-                    &route.route_key,
-                    &route.capacity_key,
+                    &route.id().legacy_route_key(),
+                    &route.id().capacity().legacy_capacity_key(),
                 )
             })),
             min_best_effort_adequacy: self.min_band,
@@ -119,8 +119,12 @@ pub(crate) fn apply_explicit_variant(input: &mut SelectModelRouteInput<'_>, vari
     let Some(variant) = variant else { return };
     for fact in &mut input.facts {
         let route = fact_route_keys(fact);
-        if input.available_models.contains(&route.route_key)
-            || input.available_models.contains(&route.capacity_key)
+        if input
+            .available_models
+            .contains(&route.id.legacy_route_key())
+            || input
+                .available_models
+                .contains(&route.id.capacity().legacy_capacity_key())
         {
             fact.variant = Some(variant.into());
             let defaults = fact.prompt_defaults.get_or_insert_with(Default::default);
@@ -180,16 +184,21 @@ pub(crate) fn select_in_order(
     let mut concurrency_reset: Option<(f64, Option<String>)> = None;
     let mut earliest_reset: Option<(f64, Option<String>)> = None;
     for pin in policy.ladder.iter().flatten() {
-        let (key, variant) = if policy.operator_ladder() {
+        let target = if policy.operator_ladder() {
             let Some(route) = crate::work_model_pin::parse_pin(pin, facts) else {
                 continue;
             };
-            (format!("{}/{}", route.provider, route.model), route.variant)
+            Some(route)
         } else {
-            (pin.clone(), None)
+            None
         };
+        let key = target.as_ref().map_or_else(
+            || pin.clone(),
+            |route| striatum_core::make_capacity_key(&route.provider, &route.model),
+        );
+        let variant = target.as_ref().and_then(|route| route.variant.as_deref());
         let only = routes_matching(available, facts, &key);
-        match attempt(&only, variant.as_deref(), Some(&key)) {
+        match attempt(&only, variant, Some(&key)) {
             Ok(mut selected) => {
                 selected.rejected.retain(|entry| {
                     !rejected
@@ -225,7 +234,9 @@ pub(crate) fn select_in_order(
                 // For an entry `provider/model:high`, the scorer calls a refused route
                 // `provider/model/high`, also where the catalog lists only the model.
                 let named: std::collections::HashSet<String> = routes_named(facts, &key)
-                    .chain(variant.as_ref().map(|variant| format!("{key}/{variant}")))
+                    .chain(target.as_ref().zip(variant).map(|(route, variant)| {
+                        striatum_core::make_route_key(&route.provider, &route.model, Some(variant))
+                    }))
                     .collect();
                 rejected.extend(
                     error
@@ -341,7 +352,9 @@ pub(crate) fn prepare_candidates(
             let mut metered_accounts = std::collections::HashSet::new();
             for fact in facts {
                 let route = fact_route_keys(fact);
-                if keyless_routes.is_some_and(|routes| routes.contains(&route.route_key)) {
+                let legacy_route = route.id.legacy_route_key();
+                let legacy_capacity = route.id.capacity().legacy_capacity_key();
+                if keyless_routes.is_some_and(|routes| routes.contains(&legacy_route)) {
                     continue;
                 }
                 let provider_rows: Vec<_> = provider_logins
@@ -364,7 +377,7 @@ pub(crate) fn prepare_candidates(
                 if serving.is_empty() {
                     snapshot
                         .by_route
-                        .entry(route.route_key.clone())
+                        .entry(legacy_route.clone())
                         .or_default()
                         .statically_routable = Some(false);
                 }
@@ -375,7 +388,7 @@ pub(crate) fn prepare_candidates(
                         .iter()
                         .any(|row| crate::plan_coverage::key_plan_covered(row))
                 {
-                    key_plan_covered.insert(route.route_key.clone());
+                    key_plan_covered.insert(legacy_route.clone());
                 }
                 let resolved = classes.map_or_else(
                     || {
@@ -394,10 +407,10 @@ pub(crate) fn prepare_candidates(
                     |classes| classes.class(fact, priced_per_token),
                 );
                 if priced_per_token && !resolved.rows.is_empty() && !resolved.subscription {
-                    metered_accounts.insert(route.route_key.clone());
+                    metered_accounts.insert(legacy_route.clone());
                 }
                 if resolved.subscription {
-                    subscription_keys.insert(route.route_key.clone());
+                    subscription_keys.insert(legacy_route.clone());
                 }
                 let class: Vec<_> = serving
                     .iter()
@@ -418,7 +431,7 @@ pub(crate) fn prepare_candidates(
                 if class.is_empty() || (!refused.is_empty() && !(defer_pool_pin && pool_fact)) {
                     snapshot
                         .by_capacity
-                        .entry(route.capacity_key.clone())
+                        .entry(legacy_capacity.clone())
                         .or_default()
                         .credential_refusal = Some(CredentialRefusalMark {
                         reason: if class.is_empty() {
@@ -470,8 +483,8 @@ pub(crate) fn prepare_candidates(
                 .flat_map(|reason| {
                     let route = fact_route_keys(fact);
                     [
-                        (route.route_key, reason.clone()),
-                        (route.capacity_key, reason),
+                        (route.id.legacy_route_key(), reason.clone()),
+                        (route.id.capacity().legacy_capacity_key(), reason),
                     ]
                 })
         })
@@ -669,9 +682,11 @@ pub(crate) fn routes_named<'a>(
     facts
         .iter()
         .filter(move |fact| provider == Some(fact.provider_id.as_str()))
-        .map(fact_route_keys)
-        .filter(move |route| names_route(name, &route.route_key, &route.capacity_key))
-        .map(|route| route.route_key)
+        .filter_map(move |fact| {
+            let route = fact.route_id();
+            let key = route.legacy_route_key();
+            names_route(name, &key, &route.capacity().legacy_capacity_key()).then_some(key)
+        })
 }
 
 /// The routes in `available` that `name` stands for, see [`names_route`].

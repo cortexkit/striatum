@@ -2,7 +2,7 @@ use std::collections::HashMap;
 
 use serde_json::json;
 use striatum_core::task_profile::{ProfileLevel, TaskProfile, TokenVector};
-use striatum_core::{fact_to_route, ModelFact};
+use striatum_core::{fact_route_key, ModelFact};
 use subc_protocol::FrameType;
 
 use super::dispatch_tests::configured;
@@ -54,7 +54,7 @@ pub(super) fn lookup(
             profiles: facts
                 .iter()
                 .filter_map(|fact| {
-                    let key = fact_to_route(fact).route_key;
+                    let key = fact_route_key(fact);
                     profiles.get(&key).map(|profile| (key, profile.clone()))
                 })
                 .collect(),

@@ -184,7 +184,7 @@ fn fixture_for_catalog(served_provider: &str, model: &str) -> Arc<Harness> {
     for fact in harness.store().get_facts().unwrap() {
         harness
             .store()
-            .delete_fact(&striatum_core::fact_to_route(&fact).route_key)
+            .delete_fact(&striatum_core::fact_route_key(&fact))
             .unwrap();
     }
     let facts = vec![crate::tests::fact(served_provider, model)];

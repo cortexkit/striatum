@@ -6,7 +6,7 @@ use cortexkit_role_routing_conformance::{fixture, SelectionFacts};
 use serde_json::{json, Value};
 use striatum_core::RouteStateStore;
 use striatum_core::{
-    fact_to_route,
+    fact_route_key,
     task_profile::{ProfileLevel, TaskProfile, TokenVector},
     ModelFact,
 };
@@ -72,7 +72,7 @@ fn lookup(
                 .iter()
                 .map(|fact| {
                     (
-                        fact_to_route(fact).route_key,
+                        fact_route_key(fact),
                         TaskProfile {
                             tokens,
                             level: ProfileLevel::OwnCell,
@@ -216,7 +216,7 @@ async fn settlement_estimate_uses_explicit_reasoning_rates_without_changing_wire
         .get_facts()
         .unwrap()
         .into_iter()
-        .find(|fact| fact_to_route(fact).route_key == A)
+        .find(|fact| fact_route_key(fact) == A)
         .unwrap();
     let mut plane = BillingPlane {
         provider_id: fact.provider_id.clone(),
@@ -343,7 +343,7 @@ async fn mixed_credentials_quote_subscription_or_metered_and_fallback_uses_list_
             .iter()
             .map(|fact| {
                 (
-                    fact_to_route(fact).route_key,
+                    fact_route_key(fact),
                     TaskProfile {
                         tokens: TokenVector {
                             fresh_input: 1_000_000.0,
@@ -778,7 +778,7 @@ async fn answer_thresholds_use_request_size_before_context_and_profile() {
         .get_facts()
         .unwrap()
         .into_iter()
-        .find(|fact| fact_to_route(fact).route_key == A)
+        .find(|fact| fact_route_key(fact) == A)
         .unwrap();
     fact.context_window = Some(1_000_000.0);
     fact.billing_plane = Some(BillingPlane {

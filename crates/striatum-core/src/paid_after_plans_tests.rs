@@ -3,6 +3,7 @@
 
 use super::*;
 use crate::concurrency_availability::{AccountConcurrency, ConcurrencyAvailability};
+use crate::fact_route_key;
 use crate::panel::{
     select_panel_with_availability, ClassPanelPolicy, PanelCauseReason, PanelClass,
     PanelExtraOrder, PanelOrder, PanelPhase, PanelSelectionContext, PanelSpec, SelectPanelInput,
@@ -196,7 +197,8 @@ fn panel(
         operator_exclude_keys: Vec::new(),
         required_capabilities: None,
         is_subscription_route: Some(Box::new(|route| {
-            route.fact.provider_id == PLAN || COVERED.contains(&route.capacity_key.as_str())
+            route.fact.provider_id == PLAN
+                || COVERED.contains(&route.id().capacity().legacy_capacity_key().as_str())
         })),
     };
     let context = PanelSelectionContext {

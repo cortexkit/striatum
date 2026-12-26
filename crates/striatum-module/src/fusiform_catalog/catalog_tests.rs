@@ -749,7 +749,7 @@ fn muse_golden_curated_auth_methods_gate_credential_admission() {
             admission
                 .admitted
                 .iter()
-                .any(|row| row.route.route_key == restricted),
+                .any(|row| row.route.id().legacy_route_key() == restricted),
             admitted,
             "credential methods {methods:?}"
         );

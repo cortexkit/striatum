@@ -109,7 +109,7 @@ impl Selection<'_> {
         let route = work_model_pin::parse_pin(entry, self.facts)?;
         let operator = self.consumer_policy.operator_ladder();
         let route_key = if operator {
-            format!("{}/{}", route.provider, route.model)
+            striatum_core::make_capacity_key(&route.provider, &route.model)
         } else {
             route.route_key()
         };
@@ -666,7 +666,8 @@ impl Selection<'_> {
                     .then(|| {
                         consumer_policy.ladder.iter().flatten().find_map(|entry| {
                             let route = work_model_pin::parse_pin(entry, self.facts)?;
-                            (format!("{}/{}", route.provider, route.model) == *key)
+                            (striatum_core::make_capacity_key(&route.provider, &route.model)
+                                == *key)
                                 .then_some(route.variant)
                                 .flatten()
                         })
@@ -767,7 +768,7 @@ impl Selection<'_> {
                     .facts
                     .iter()
                     .find(|fact| fact_route_key(fact) == row.route_key)?;
-                let capacity = fact_route_keys(fact).capacity_key;
+                let capacity = fact_route_keys(fact).id.capacity().legacy_capacity_key();
                 purchased_credit::is_withheld(self.snapshot, &capacity).then(|| {
                     (
                         &fact.provider_id,

@@ -50,7 +50,7 @@ struct ReadingWalls<'a> {
 impl ReadingWalls<'_> {
     /// Whether anything closes the route, so that it's worth looking further.
     fn stand(&self, snapshot: &ModelRouteStateSnapshot, fact: &ModelFact) -> bool {
-        let capacity = fact_route_keys(fact).capacity_key;
+        let capacity = fact_route_keys(fact).id.capacity().legacy_capacity_key();
         snapshot.by_capacity.get(&capacity).is_some_and(|state| {
             state
                 .quota_exhausted_until
@@ -66,7 +66,7 @@ impl ReadingWalls<'_> {
     /// account for it. A block that a report stored for the route itself stays.
     /// `subscription`: that account is a plan's.
     fn open(&self, snapshot: &mut ModelRouteStateSnapshot, fact: &ModelFact, subscription: bool) {
-        let capacity = fact_route_keys(fact).capacity_key;
+        let capacity = fact_route_keys(fact).id.capacity().legacy_capacity_key();
         let Some(state) = snapshot.by_capacity.get_mut(&capacity) else {
             return;
         };
@@ -137,7 +137,7 @@ impl ReadingWalls<'_> {
             self.config,
             |entry, capacity| self.purchased_credit.decide(entry, capacity),
         );
-        let capacity = fact_route_keys(fact).capacity_key;
+        let capacity = fact_route_keys(fact).id.capacity().legacy_capacity_key();
         snapshot.by_capacity.get(&capacity).is_some_and(|state| {
             state
                 .quota_exhausted_until
@@ -309,20 +309,22 @@ pub(super) fn prepare(
     let available_fact = |fact: &ModelFact| {
         eligible_routes::includes_model(request.eligible_routes.as_deref(), fact)
             && request.available_routes.as_ref().is_none_or(|routes| {
-                routes.contains(&format!("{}/{}", fact.provider_id, fact.model_id))
+                routes.contains(&fact.route_id().capacity().legacy_capacity_key())
             })
     };
     let runner_rejections: HashMap<String, String> = facts
         .iter()
         .filter_map(|fact| {
             let route = fact_route_keys(fact);
+            let legacy_route = route.id.legacy_route_key();
+            let legacy_capacity = route.id.capacity().legacy_capacity_key();
             (!runners
                 .iter()
-                .any(|runner| runs(runner, &route.route_key, &route.capacity_key))
+                .any(|runner| runs(runner, &legacy_route, &legacy_capacity))
                 && runners.iter().any(|runner| {
-                    registry.no_runner_account(runner, &route.route_key, &route.capacity_key)
+                    registry.no_runner_account(runner, &legacy_route, &legacy_capacity)
                 }))
-            .then_some((route.route_key, "no_runner_account".into()))
+            .then_some((legacy_route, "no_runner_account".into()))
         })
         .collect();
     let requirements = &request.requirements;
@@ -406,9 +408,13 @@ pub(super) fn prepare(
                 }
                 let route = fact_route_keys(fact);
                 striatum_core::model_facts::llm_classification_rejection(fact, classifier).is_none()
-                    && runners
-                        .iter()
-                        .any(|runner| runs(runner, &route.route_key, &route.capacity_key))
+                    && runners.iter().any(|runner| {
+                        runs(
+                            runner,
+                            &route.id.legacy_route_key(),
+                            &route.id.capacity().legacy_capacity_key(),
+                        )
+                    })
             },
         )?;
     }
@@ -444,10 +450,12 @@ pub(super) fn prepare(
         .iter()
         .filter_map(|fact| {
             let route = fact_route_keys(fact);
+            let legacy_route = route.id.legacy_route_key();
+            let legacy_capacity = route.id.capacity().legacy_capacity_key();
             (!runners
                 .iter()
-                .any(|runner| registry.can_run(runner, &route.route_key, &route.capacity_key)))
-            .then_some(route.route_key)
+                .any(|runner| registry.can_run(runner, &legacy_route, &legacy_capacity)))
+            .then_some(legacy_route)
         })
         .collect();
     let statically_available: HashSet<String> = capable
@@ -459,10 +467,12 @@ pub(super) fn prepare(
         .iter()
         .filter_map(|fact| {
             let route = fact_route_keys(fact);
+            let legacy_route = route.id.legacy_route_key();
+            let legacy_capacity = route.id.capacity().legacy_capacity_key();
             runners
                 .iter()
-                .any(|runner| runs(runner, &route.route_key, &route.capacity_key))
-                .then_some(route.route_key)
+                .any(|runner| runs(runner, &legacy_route, &legacy_capacity))
+                .then_some(legacy_route)
         })
         .collect();
     if available.is_empty()
@@ -579,10 +589,10 @@ pub(super) fn prepare(
         let mut account_snapshot = snapshot.clone();
         for fact in &facts {
             let route = fact_route_keys(fact);
-            if let Some(block) = account_blocks.get(&route.route_key) {
+            if let Some(block) = account_blocks.get(&route.id.legacy_route_key()) {
                 let state = account_snapshot
                     .by_capacity
-                    .entry(route.capacity_key)
+                    .entry(route.id.capacity().legacy_capacity_key())
                     .or_default();
                 if block.out_of_quota() {
                     state.quota_exhausted_until = block.reset_at_ms.map(|reset| reset as f64);

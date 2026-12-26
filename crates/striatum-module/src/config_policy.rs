@@ -645,11 +645,15 @@ impl ConsumerPolicy {
     /// Whether the order that a person wrote in the settings names this route.
     pub(crate) fn operator_order_names(
         &self,
-        route: &striatum_core::model_facts::RouteKeys,
+        route: &striatum_core::model_facts::RouteKeys<'_>,
     ) -> bool {
         self.operator_ladder()
             && self.ladder.iter().flatten().any(|entry| {
-                crate::select_policy::names_route(entry, &route.route_key, &route.capacity_key)
+                crate::select_policy::names_route(
+                    entry,
+                    &route.id.legacy_route_key(),
+                    &route.id.capacity().legacy_capacity_key(),
+                )
             })
     }
 }

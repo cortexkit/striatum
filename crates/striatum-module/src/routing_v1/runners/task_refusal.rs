@@ -93,7 +93,7 @@ pub(crate) fn empty_reachable(
                     runner
                         .route_policy
                         .as_ref()
-                        .is_none_or(|specs| specs.resolve(&route.route_key, false))
+                        .is_none_or(|specs| specs.resolve(&route.id.legacy_route_key(), false))
                 })
                 .peekable();
             if allowed.peek().is_none() {

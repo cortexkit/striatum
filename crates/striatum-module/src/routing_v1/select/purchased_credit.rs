@@ -115,7 +115,7 @@ pub(super) fn close_route(
     );
     let state = snapshot
         .by_capacity
-        .entry(fact_route_keys(fact).capacity_key)
+        .entry(fact_route_keys(fact).id.capacity().legacy_capacity_key())
         .or_default();
     state.quota_exhausted_until = Some(
         state

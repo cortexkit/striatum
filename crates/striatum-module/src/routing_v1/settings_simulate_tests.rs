@@ -122,8 +122,8 @@ fn model_of(harness: &Harness, route_key: &Value) -> Value {
         .get_facts()
         .unwrap()
         .iter()
-        .find(|fact| striatum_core::fact_to_route(fact).route_key == *route_key)
-        .map(|fact| json!(format!("{}/{}", fact.provider_id, fact.model_id)))
+        .find(|fact| striatum_core::fact_route_key(fact) == *route_key)
+        .map(|fact| json!(fact.route_id().capacity().legacy_capacity_key()))
         .unwrap_or_else(|| panic!("{route_key} is not in the catalog"))
 }
 

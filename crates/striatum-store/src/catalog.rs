@@ -1430,7 +1430,7 @@ impl crate::AccountTx<'_> {
     pub fn upsert_fact(&self, fact: &ModelFact, source: FactSource) -> RouteStateResult<()> {
         #[cfg(any(test, feature = "test-support"))]
         let _writer_entry = crate::writer_entry_trace::enter("account_tx::catalog::upsert_fact");
-        let route = fact_to_route(fact);
+        let route = fact.route_id();
         derive_provider_key(&fact.provider_id)
             .ok_or_else(|| refused("model fact has no canonical provider key"))?;
         let scores_json = serde_json::to_string(&fact.scores).map_err(err)?;
@@ -1504,8 +1504,8 @@ impl crate::AccountTx<'_> {
                         notes=excluded.notes, speed_multiplier=excluded.speed_multiplier,
                          source=excluded.source, updated_at=excluded.updated_at",
                     params![
-                        route.route_key,
-                        route.capacity_key,
+                        route.legacy_route_key(),
+                        route.capacity().legacy_capacity_key(),
                         fact.provider_id,
                         fact.model_id,
                         fact.variant,

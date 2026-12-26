@@ -1015,9 +1015,11 @@ fn field(
             return true;
         }
         let route = fact_route_keys(fact);
+        let legacy_route = route.id.legacy_route_key();
+        let legacy_capacity = route.id.capacity().legacy_capacity_key();
         if let Some(reason) = striatum_core::model_facts::llm_classification_rejection(fact, false)
         {
-            rejected.push(PanelRejectedCandidate::new(route.route_key, reason));
+            rejected.push(PanelRejectedCandidate::new(legacy_route, reason));
             return false;
         }
         let window_fits = required.and_then(|r| r.context_window).is_none_or(|min| {
@@ -1057,7 +1059,7 @@ fn field(
                 "family_duplicate",
                 "family is already represented by a standing seat",
             ))
-        } else if canonical_id(&route.route_key).is_some_and(|id| standing_models.contains(id)) {
+        } else if canonical_id(&legacy_route).is_some_and(|id| standing_models.contains(id)) {
             Some((
                 "model_duplicate",
                 "the canonical model is already represented by a standing seat",
@@ -1065,7 +1067,7 @@ fn field(
         } else if !request
             .available_routes
             .as_ref()
-            .is_none_or(|routes| routes.contains(&route.capacity_key))
+            .is_none_or(|routes| routes.contains(&legacy_capacity))
         {
             Some((
                 "unavailable",
@@ -1073,7 +1075,7 @@ fn field(
             ))
         } else if !runners
             .iter()
-            .any(|r| registry.runs(r, &route.route_key, &route.capacity_key))
+            .any(|r| registry.runs(r, &legacy_route, &legacy_capacity))
         {
             Some((
                 "unavailable",
@@ -1083,7 +1085,7 @@ fn field(
             None
         };
         if let Some((reason, detail)) = cause {
-            let mut cause = PanelRejectedCandidate::new(route.route_key, reason);
+            let mut cause = PanelRejectedCandidate::new(legacy_route, reason);
             cause.detail = Some(json!(detail));
             rejected.push(cause);
             false
@@ -1347,6 +1349,8 @@ fn candidates_with_inputs(
                 return true;
             }
             let route = fact_route_keys(fact);
+            let legacy_route = route.id.legacy_route_key();
+            let legacy_capacity = route.id.capacity().legacy_capacity_key();
             match preview.resolve(fact, aliases, workload, false, None) {
                 Ok(choice) => {
                     if !served_history.is_empty() {
@@ -1356,8 +1360,7 @@ fn candidates_with_inputs(
                             variant: choice.variant.clone(),
                         };
                         if served_history.contains(&served.pin()) {
-                            rejected
-                                .push(PanelRejectedCandidate::new(&route.route_key, "excluded"));
+                            rejected.push(PanelRejectedCandidate::new(&legacy_route, "excluded"));
                             return false;
                         }
                     }
@@ -1365,22 +1368,21 @@ fn candidates_with_inputs(
                     if choice.minimum_unverified.is_some()
                         && fact.score_provenance != striatum_core::ScoreProvenance::Unscored
                         && !fact.named_only
-                        && !operator_exclude.contains(&route.route_key)
+                        && !operator_exclude.contains(&legacy_route)
                     {
                         catalog
                             .diagnostics
                             .minimum_unverified
-                            .insert(route.route_key.clone(), route.capacity_key);
+                            .insert(legacy_route.clone(), legacy_capacity);
                     }
-                    catalog.choices.insert(route.route_key, choice);
+                    catalog.choices.insert(legacy_route, choice);
                     true
                 }
                 Err(reason) => {
-                    let mut candidate =
-                        PanelRejectedCandidate::new(&route.route_key, reason.code());
+                    let mut candidate = PanelRejectedCandidate::new(&legacy_route, reason.code());
                     candidate.detail = Some(json!(reason));
                     rejected.push(candidate);
-                    catalog.diagnostics.rejected.insert(route.route_key, reason);
+                    catalog.diagnostics.rejected.insert(legacy_route, reason);
                     false
                 }
             }
@@ -1396,15 +1398,17 @@ fn candidates_with_inputs(
     let mut withheld = HashMap::new();
     for fact in &facts {
         let route = fact_route_keys(fact);
-        if super::select::purchased_credit::is_withheld(&snapshot, &route.capacity_key) {
-            let unread = super::select::purchased_credit::is_unread(&snapshot, &route.capacity_key);
+        let legacy_route = route.id.legacy_route_key();
+        let legacy_capacity = route.id.capacity().legacy_capacity_key();
+        if super::select::purchased_credit::is_withheld(&snapshot, &legacy_capacity) {
+            let unread = super::select::purchased_credit::is_unread(&snapshot, &legacy_capacity);
             let sentence = super::withheld_credit_sentence(&fact.provider_id, unread);
-            withheld.insert(route.route_key.clone(), sentence.clone());
-            withheld.insert(route.capacity_key.clone(), sentence);
+            withheld.insert(legacy_route.clone(), sentence.clone());
+            withheld.insert(legacy_capacity.clone(), sentence);
         }
         let cooling = [
-            snapshot.by_route.get(&route.route_key),
-            snapshot.by_capacity.get(&route.capacity_key),
+            snapshot.by_route.get(&legacy_route),
+            snapshot.by_capacity.get(&legacy_capacity),
         ]
         .into_iter()
         .flatten()
@@ -1413,27 +1417,27 @@ fn candidates_with_inputs(
                 .cooldown_until
                 .is_some_and(|until| until > snapshot.now)
         });
-        if cooling || pausing.contains(&route.capacity_key) {
-            soon.insert(route.route_key.clone());
-            soon.insert(route.capacity_key.clone());
+        if cooling || pausing.contains(&legacy_capacity) {
+            soon.insert(legacy_route.clone());
+            soon.insert(legacy_capacity.clone());
         }
         catalog
             .capacities
-            .insert(route.route_key.clone(), route.capacity_key.clone());
+            .insert(legacy_route.clone(), legacy_capacity.clone());
         let fit = request
             .package_tokens
             .map(|tokens| package_fit(tokens, fact));
         let reset = striatum_core::model_router::route_wall_until(
             &snapshot,
-            &route.route_key,
-            &route.capacity_key,
+            &legacy_route,
+            &legacy_capacity,
         )
         .filter(|until| until.is_finite() && *until > 0.0)
         .map(|until| until.ceil() as u64);
         evidence
-            .entry(route.capacity_key)
+            .entry(legacy_capacity)
             .or_insert_with(|| (fit.clone(), reset));
-        evidence.insert(route.route_key, (fit, reset));
+        evidence.insert(legacy_route, (fit, reset));
     }
     let mut panel = scoring::select_panel_with_availability(
         scoring::SelectPanelInput {
@@ -1460,8 +1464,8 @@ fn candidates_with_inputs(
             )
             .to_owned(),
             is_subscription_route: Some(Box::new(|route| {
-                subscription.contains(&route.route_key)
-                    || subscription.contains(&route.capacity_key)
+                subscription.contains(&route.id().legacy_route_key())
+                    || subscription.contains(&route.id().capacity().legacy_capacity_key())
             })),
         },
         &outcome.routing_config,
@@ -1690,6 +1694,76 @@ mod in_memory_tests {
         )
         .unwrap();
         (panel, rejected, catalog)
+    }
+
+    #[test]
+    fn identity_materialization_budget() {
+        use striatum_core::model_facts::FACT_TO_ROUTE_CALLS;
+        use striatum_core::{ModelRequirements, RequiredCapabilities, SelectModelRouteInput};
+
+        let fixture = Fixture::new();
+        let deps = fixture.deps();
+        let facts = [
+            panels_tests::in_memory_fact("p", "team", None),
+            panels_tests::in_memory_fact("p", "team/small", None),
+        ];
+        let shared = inputs(&deps, &facts);
+        let accounts = crate::account_selection::Sweep::capture(deps.store).unwrap();
+        let dry = DryRun {
+            accounts: &accounts,
+            inputs: &shared,
+            profile_lookup: &select::live_profile_lookup,
+        };
+        let input = || SelectModelRouteInput {
+            target_agent: "worker".into(),
+            target_is_head: false,
+            requirements: ModelRequirements { iq: 0.0, eq: 0.0 },
+            available_models: facts.iter().map(fact_route_key).collect(),
+            facts: facts.to_vec(),
+            runtime_snapshot: None,
+            exclude_route_keys: Vec::new(),
+            operator_exclude_keys: Vec::new(),
+            required_capabilities: Some(RequiredCapabilities {
+                min_context: Some(0.0),
+                ..Default::default()
+            }),
+            is_subscription_route: None,
+            min_best_effort_adequacy: None,
+            prefer_prompt_cache: false,
+            providers_without_prompt_cache: Default::default(),
+            providers_without_cache_write_reports: Default::default(),
+        };
+
+        FACT_TO_ROUTE_CALLS.with(|count| count.set(0));
+        let core = striatum_core::select_model_route(input()).unwrap();
+        let core_calls = FACT_TO_ROUTE_CALLS.with(|count| count.replace(0));
+        assert_eq!(core.model.provider_id, "p");
+
+        let (panel, _, _) = rank(&request(), &BTreeSet::new(), &deps, &dry, &facts, || {
+            Ok(HashMap::new())
+        });
+        let panel_calls = FACT_TO_ROUTE_CALLS.with(|count| count.replace(0));
+        assert_eq!(panel.members.len(), 2);
+
+        let pin = crate::work_model_pin::select(
+            "p/team:small",
+            input(),
+            &striatum_core::DEFAULT_ROUTING_CONFIG,
+            None,
+            None,
+            &Default::default(),
+        )
+        .unwrap_or_else(|refusal| panic!("{}: {}", refusal.code, refusal.message));
+        let pin_calls = FACT_TO_ROUTE_CALLS.with(|count| count.replace(0));
+        assert_eq!(pin.route_key, "p/team/small");
+        println!("fact_to_route calls: core={core_calls}, panel={panel_calls}, pin={pin_calls}");
+        assert!(core_calls <= 2 && panel_calls <= 2 && pin_calls <= 3);
+
+        let parsed = crate::work_model_pin::parse_pin("p/team:small", &facts).unwrap();
+        let pin_id = crate::work_model_pin::route_keys(&parsed, &facts);
+        assert_eq!(pin_id.capacity(), facts[0].route_id().capacity());
+        assert_eq!(pin_id.variant(), Some("small"));
+        assert_eq!(FACT_TO_ROUTE_CALLS.with(|count| count.get()), 0);
     }
 
     #[test]

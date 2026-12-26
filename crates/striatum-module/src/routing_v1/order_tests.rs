@@ -1234,7 +1234,7 @@ async fn decision_rows_record_quota_signal_state_and_policy_revision() {
 async fn refusal_decision_row_carries_per_candidate_rejections() {
     let harness = harness(&[(CHEAP, true, false, 200_000)]);
     for fact in harness.store().get_facts().unwrap() {
-        let route = striatum_core::fact_to_route(&fact).route_key;
+        let route = striatum_core::fact_route_key(&fact);
         if route != CHEAP {
             harness.store().delete_fact(&route).unwrap();
         }

@@ -227,7 +227,7 @@ pub(crate) fn meets_capabilities(
     requirements: &Requirements,
     now: i64,
 ) -> bool {
-    let key = format!("{}/{}", fact.provider_id, fact.model_id);
+    let key = fact.route_id().capacity().legacy_capacity_key();
     let Some(model) = credentials
         .classifier_models
         .get(module)
@@ -372,8 +372,8 @@ impl OrderableRoutes {
                 let grade = credentials
                     .catalog_snapshot
                     .as_ref()?
-                    .media_grade("decision", &route.capacity_key)?;
-                Some((route.route_key, grade))
+                    .media_grade("decision", &route.id.capacity().legacy_capacity_key())?;
+                Some((route.id.legacy_route_key(), grade))
             })
             .collect();
         facts.sort_by(|a, b| {

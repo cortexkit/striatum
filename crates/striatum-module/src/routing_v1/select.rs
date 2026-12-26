@@ -26,7 +26,6 @@ use cortexkit_role_routing::select::{
     ToolsRequirement, EXPLANATION_MAX_CHARS,
 };
 use serde_json::{json, Value};
-use striatum_core::model_facts::RouteKeys;
 use striatum_core::model_router::{
     ModelRouteStateSnapshot, NoRouteError, RejectedRoute, RequiredCapabilities, RouteFailureReason,
     SelectedModelRoute,
@@ -1737,11 +1736,13 @@ async fn select_at_tier_attempt(
     // decision model. A route or account that is blocked for now still counts.
     let classifier_usable = |exclusions: &ExclusionSpecs, fact: &ModelFact| {
         let route = fact_route_keys(fact);
-        let key = &route.route_key;
+        let key = &route.id.legacy_route_key();
         !fact.decommissioned
             && !fact.is_deprecated_upstream()
             && fact.mode_of.is_none()
-            && exclusions.source_for(key, &route.capacity_key).is_none()
+            && exclusions
+                .source_for(key, &route.id.capacity().legacy_capacity_key())
+                .is_none()
             && !rejections.contains_key(key)
             && operator_config.route_allowed_on_plane(
                 &consumer,
@@ -1777,14 +1778,15 @@ async fn select_at_tier_attempt(
     let recoverable = |order: Option<&super::classifier::RankedRoutes>| {
         facts
             .iter()
-            .map(fact_route_keys)
-            .filter(|route| available.contains(&route.route_key))
-            .filter(|route| {
-                order.is_none_or(|order| {
-                    order.permits_recovery(&route.route_key, &route.capacity_key)
-                })
+            .filter_map(|fact| {
+                let route = fact.route_id();
+                let key = route.legacy_route_key();
+                (available.contains(&key)
+                    && order.is_none_or(|order| {
+                        order.permits_recovery(&key, &route.capacity().legacy_capacity_key())
+                    }))
+                .then_some(key)
             })
-            .map(|route| route.route_key)
             .filter(|key| {
                 consumer_policy.mode != Some(crate::config_policy::ConsumerMode::Ladder)
                     || consumer_policy.ladder.iter().flatten().any(|entry| {
@@ -1840,7 +1842,7 @@ async fn select_at_tier_attempt(
                 })
             })
         })
-        .map(|previous| format!("{}/{}", previous.provider, previous.model));
+        .map(|previous| striatum_core::make_capacity_key(&previous.provider, &previous.model));
     let runs: &RunsRoute<'_> = &runs;
     let selection = Selection {
         request,
@@ -2005,9 +2007,9 @@ async fn select_at_tier_attempt(
     price_answer::record_rejections(&mut selected.rejected, unpriceable);
     let chosen_tier = service_tier.or_else(|| {
         configured_tiers
-            .get(&format!(
-                "{}/{}",
-                selected.model.provider_id, selected.model.model_id
+            .get(&striatum_core::make_capacity_key(
+                &selected.model.provider_id,
+                &selected.model.model_id,
             ))
             .copied()
     });
@@ -2626,11 +2628,11 @@ impl<'a> Selection<'a> {
         !admission
             .admitted
             .iter()
-            .any(|entry| hostable.contains(&entry.route.route_key))
+            .any(|entry| hostable.contains(&entry.route.id().legacy_route_key()))
             && admission
                 .admitted
                 .iter()
-                .any(|entry| excluded.contains(&entry.route.route_key))
+                .any(|entry| excluded.contains(&entry.route.id().legacy_route_key()))
     }
 
     fn score(&self, available: &HashSet<String>) -> Result<SelectedModelRoute, NoRouteError> {
@@ -2768,9 +2770,10 @@ impl<'a> Selection<'a> {
         let Some(variant) = variant else {
             return Ok(());
         };
-        let pin = format!(
-            "{}/{}:{variant}",
-            selected.model.provider_id, selected.model.model_id
+        let pin = striatum_core::make_pin(
+            &selected.model.provider_id,
+            &selected.model.model_id,
+            Some(variant),
         );
         work_model_pin::validate_variant(
             &pin,
@@ -2945,11 +2948,13 @@ impl<'a> Selection<'a> {
             .iter()
             .filter_map(|fact| {
                 let route = fact_route_keys(fact);
-                let key = &route.route_key;
+                let legacy_route = route.id.legacy_route_key();
+                let legacy_capacity = route.id.capacity().legacy_capacity_key();
+                let key = &legacy_route;
                 if self.keyless_routes.contains(key)
                     || !self.recovery_available.contains(key)
                     || recovery_key.is_some_and(|only| {
-                        !select_policy::names_route(only, key, &route.capacity_key)
+                        !select_policy::names_route(only, key, &legacy_capacity)
                     })
                     || !self
                         .sources
@@ -2960,18 +2965,18 @@ impl<'a> Selection<'a> {
                 }
                 let keep_free = if self.preview.is_some()
                     || head
-                    || (pinned && recovery_key == Some(route.capacity_key.as_str()))
+                    || (pinned && recovery_key == Some(legacy_capacity.as_str()))
                     || !select_policy::subscription_covered(
                         self.priced_per_token,
                         self.subscription_keys,
-                        &route.route_key,
-                        &route.capacity_key,
+                        &legacy_route,
+                        &legacy_capacity,
                     ) {
                     0.0
                 } else {
                     self.snapshot
                         .by_capacity
-                        .get(&route.capacity_key)
+                        .get(&legacy_capacity)
                         .and_then(|state| state.subscription_pool.as_ref())
                         .filter(|pool| !pool.available(pool.keep_free_percent, head))
                         .map_or(0.0, |pool| pool.keep_free_percent)
@@ -3008,7 +3013,7 @@ impl<'a> Selection<'a> {
                 }
                 let block = block?;
                 block.reset_at_ms.or(block.quota_reset_at_ms)?;
-                Some((route.route_key, block))
+                Some((legacy_route, block))
             })
             .collect()
     }
@@ -3062,15 +3067,17 @@ impl<'a> Selection<'a> {
         let mut recovery_snapshot = self.scoring_snapshot(named);
         for fact in self.facts {
             let route = fact_route_keys(fact);
-            if recoveries.get(&route.route_key).is_some_and(|block| {
+            let legacy_route = route.id.legacy_route_key();
+            let legacy_capacity = route.id.capacity().legacy_capacity_key();
+            if recoveries.get(&legacy_route).is_some_and(|block| {
                 block
                     .credential_code
                     .as_deref()
                     .is_some_and(crate::credential_fences::is_billing_code)
             }) {
                 for state in [
-                    recovery_snapshot.by_route.get_mut(&route.route_key),
-                    recovery_snapshot.by_capacity.get_mut(&route.capacity_key),
+                    recovery_snapshot.by_route.get_mut(&legacy_route),
+                    recovery_snapshot.by_capacity.get_mut(&legacy_capacity),
                 ]
                 .into_iter()
                 .flatten()
@@ -3288,31 +3295,30 @@ impl<'a> Selection<'a> {
         let available = &input.available_models;
         input.facts.retain_mut(|fact| {
             let route = fact_route_keys(fact);
-            let pinned = pinned
-                && !self.panel_seat
-                && pinned_route.is_none_or(|key| route.capacity_key == key);
+            let legacy_route = route.id.legacy_route_key();
+            let legacy_capacity = route.id.capacity().legacy_capacity_key();
+            let pinned =
+                pinned && !self.panel_seat && pinned_route.is_none_or(|key| legacy_capacity == key);
             let explicit = pinned.then_some(explicit_variant).flatten();
             match self.effort(fact, pinned, explicit) {
                 Ok(choice) => {
-                    if available.contains(&route.route_key)
-                        || available.contains(&route.capacity_key)
-                    {
+                    if available.contains(&legacy_route) || available.contains(&legacy_capacity) {
                         if let Some(diag) = &mut diagnostics {
                             if choice.minimum_unverified.is_some()
                                 && fact.score_provenance != striatum_core::ScoreProvenance::Unscored
                             {
                                 diag.minimum_unverified
-                                    .insert(route.route_key.clone(), route.capacity_key);
+                                    .insert(legacy_route.clone(), legacy_capacity);
                             }
                         }
-                        variants.insert(route.route_key, choice.variant.clone());
+                        variants.insert(legacy_route, choice.variant.clone());
                     }
                     choice.apply_scores(fact);
                     true
                 }
                 Err(reason) => {
                     if let Some(diag) = &mut diagnostics {
-                        diag.rejected.insert(route.route_key, reason);
+                        diag.rejected.insert(legacy_route, reason);
                     }
                     false
                 }
@@ -3392,7 +3398,8 @@ impl<'a> Selection<'a> {
                 !fact.named_only
                     || route.is_none_or(|wanted| {
                         let route = fact_route_keys(fact);
-                        route.capacity_key == wanted || route.route_key == wanted
+                        route.id.capacity().legacy_capacity_key() == wanted
+                            || route.id.legacy_route_key() == wanted
                     })
             });
         }
@@ -3436,7 +3443,9 @@ impl<'a> Selection<'a> {
             ));
         }
         let variant = parsed.variant.as_deref();
-        let (pin_key, pin_capacity) = work_model_pin::route_keys(&parsed, self.facts);
+        let pin_id = work_model_pin::route_keys(&parsed, self.facts);
+        let pin_key = pin_id.legacy_route_key();
+        let pin_capacity = pin_id.capacity().legacy_capacity_key();
         if let Some(refused) = self.unpriceable.get(&pin_key) {
             return Err(refused.refusal());
         }
@@ -3644,9 +3653,9 @@ impl<'a> Selection<'a> {
             .iter()
             .find(|fact| fact_route_key(fact) == pin_key)
             .or_else(|| {
-                self.facts
-                    .iter()
-                    .find(|fact| fact_route_keys(fact).capacity_key == pin_capacity)
+                self.facts.iter().find(|fact| {
+                    fact_route_keys(fact).id.capacity().legacy_capacity_key() == pin_capacity
+                })
             })?
             .clone();
         if let Some(variant) = variant {
@@ -3908,17 +3917,20 @@ impl ProfileShortlist {
         let mut served_facts = Vec::new();
         for fact in &input.facts {
             let route = fact_route_keys(fact);
-            if !input.available_models.contains(&route.route_key)
-                && !input.available_models.contains(&route.capacity_key)
+            let legacy_route = route.id.legacy_route_key();
+            let legacy_capacity = route.id.capacity().legacy_capacity_key();
+            if !input.available_models.contains(&legacy_route)
+                && !input.available_models.contains(&legacy_capacity)
             {
                 continue;
             }
-            let variant = catalog_variants.get(&route.route_key).cloned().flatten();
+            let variant = catalog_variants.get(&legacy_route).cloned().flatten();
             let mut served = fact.clone();
             served.variant = variant;
             // Profiles follow the variant that will run, while routing keeps
             // the original keys for exclusions, availability and reservations.
-            identities.push((route.route_key, fact_route_key(&served)));
+            identities.push((legacy_route, fact_route_key(&served)));
+
             served_facts.push(served);
         }
         Self {
@@ -4007,7 +4019,6 @@ fn clone_scoring_snapshot(snapshot: &ModelRouteStateSnapshot) -> ModelRouteState
 
 #[cfg(test)]
 mod tests {
-    use striatum_core::fact_to_route;
     mod account_reset_tests;
     mod quota_retry_tests;
     use super::super::{
