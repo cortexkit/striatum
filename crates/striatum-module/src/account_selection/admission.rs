@@ -2927,7 +2927,7 @@ pub(super) fn serve_with_details(
                         }
                         _ => None,
                     };
-                    budget.note_run(asked.or_else(|| {
+                    let served = asked.or_else(|| {
                         tx.live_run_on_pin(principal, &hash, provider, &pin.account_id)
                             // A run that never reported its start isn't counted
                             // as live for long, but it's still the renewed one.
@@ -2941,7 +2941,19 @@ pub(super) fn serve_with_details(
                                 stays: pin.credential_id == admission.credential_id
                                     && pin.account_id == admission.account_id,
                             })
-                    }));
+                    });
+                    if let Some(run) = served
+                        .as_ref()
+                        .filter(|run| !run.stays && params.mode == RequestMode::Reassign)
+                    {
+                        budget.note_inherited_hold(
+                            tx,
+                            principal,
+                            &run.key,
+                            Some(&run.admission_id),
+                        );
+                    }
+                    budget.note_run(served);
                 }
             }
             // Check before inserting the reservation, which would make the

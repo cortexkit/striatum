@@ -607,6 +607,9 @@ pub(crate) fn continue_account_with_call(
                 }
                 _ => return Ok(ContinueAnswer::Hold(ContinueHold::new("account_selection_unavailable",json!("no compatible account is available")))),
             };
+            if let Some(budget) = budget.as_ref().filter(|_| matches!(admitted.request_mode.as_str(), "renew" | "reassign")) {
+                budget.note_inherited_hold(tx, principal, &request.admission_id, None);
+            }
             // A copy: the writer may run this command again, and each run
             // must start from the request as parsed.
             let mut params = parsed.clone().unwrap();

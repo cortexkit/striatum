@@ -22,7 +22,7 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use striatum_core::ModelFact;
 
-use self::moves::{extension_id, recovery_question, EndWatches, Move, RunEnded};
+use self::moves::{extension_id, recovery_question, EndWatch, EndWatches, Move, RunEnded};
 use self::pending_cards::{PendingCard, PendingCards};
 use super::accounts::AdmissionError;
 use super::Caller;
@@ -189,6 +189,7 @@ enum Phase {
         standing: Option<Proposal>,
         paid_credits: Arc<AtomicBool>,
         run: Arc<Mutex<Option<ServedRun>>>,
+        inheritance: Option<InheritanceProbe>,
         plans_only: bool,
     },
     Commit {
@@ -221,8 +222,23 @@ struct Proposal {
     /// Peak-hour schedules for the route, evaluated at the admission instant.
     time_windows: RouteTimeWindows,
     run: Option<ServedRun>,
+    inherited: Option<InheritedHold>,
     /// A subscription pays this request from bought credit.
     on_credit: bool,
+}
+
+#[derive(Clone, Debug)]
+struct InheritanceProbe {
+    original: Key,
+    state: Arc<Mutex<State>>,
+    found: Arc<Mutex<Option<InheritedHold>>>,
+}
+
+#[derive(Clone, Debug)]
+struct InheritedHold {
+    run: Key,
+    hold: BudgetHold,
+    watch: EndWatch,
 }
 
 /// The live run whose shared pin a renewal or reassignment asks about. The
@@ -490,6 +506,17 @@ pub(crate) fn placed_hold(request_mode: &str, reply_json: &str) -> Option<Budget
         .flatten()
 }
 
+/// A renewal or reassignment can name a hold placed under another admission.
+pub(crate) fn inherited_hold(request_mode: &str, reply_json: &str) -> Option<BudgetHold> {
+    if !matches!(request_mode, "renew" | "reassign") {
+        return None;
+    }
+    let reply = stored_reply(reply_json)?;
+    (reply[PLACED_HOLD] != true)
+        .then(|| hold_in(reply))
+        .flatten()
+}
+
 fn stored_reply(reply_json: &str) -> Option<Value> {
     // Most answers name no hold, and parsing them all would cost more.
     if !reply_json.contains("budget_hold") {
@@ -531,6 +558,48 @@ impl Pass {
     pub(crate) fn note_run(&self, served: Option<ServedRun>) {
         if let Phase::Propose { run, .. } | Phase::Commit { run, .. } = &self.phase {
             *run.lock().unwrap() = served;
+        }
+    }
+
+    /// Called by the writer after it has validated the predecessor. The stored
+    /// key can include a session reference that is not part of the spending id.
+    pub(crate) fn note_inherited_hold(
+        &self,
+        tx: &crate::account_state::AccountCommand<'_>,
+        principal: &str,
+        admission_key: &str,
+        spending_id: Option<&str>,
+    ) {
+        let Phase::Propose {
+            inheritance: Some(probe),
+            ..
+        } = &self.phase
+        else {
+            return;
+        };
+        let run = spending_id.map_or_else(
+            || probe.original.clone(),
+            |id| (probe.original.0.clone(), id.to_owned()),
+        );
+        let now = crate::now_ms();
+        if probe
+            .state
+            .lock()
+            .unwrap()
+            .holds
+            .get(&run)
+            .is_some_and(|known| known.hold.expires_at_ms > now)
+        {
+            return;
+        }
+        if let Some(hold) = tx
+            .inherited_budget_hold(principal, admission_key)
+            .filter(|hold| hold.expires_at_ms > now)
+        {
+            // Watch while the writer still has the open record, so an end
+            // committed before the proposal is used cannot revive the hold.
+            let watch = probe.state.lock().unwrap().watch_end(&run);
+            *probe.found.lock().unwrap() = Some(InheritedHold { run, hold, watch });
         }
     }
 
@@ -631,6 +700,7 @@ impl Pass {
                 admission_body,
                 paid_credits,
                 run,
+                inheritance,
                 ..
             } => {
                 let method = account["method"].as_str();
@@ -665,6 +735,9 @@ impl Pass {
                     input_tokens,
                     time_windows,
                     run: run.lock().unwrap().clone(),
+                    inherited: inheritance
+                        .as_ref()
+                        .and_then(|probe| probe.found.lock().unwrap().take()),
                     on_credit: !metered,
                 });
                 Err(AdmissionError::Budget)
@@ -1059,6 +1132,11 @@ impl Budget {
                     .map(|prior| prior.proposal.clone()),
                 paid_credits: Arc::default(),
                 run: Arc::default(),
+                inheritance: Some(InheritanceProbe {
+                    original: original.clone(),
+                    state: self.0.clone(),
+                    found: Arc::default(),
+                }),
                 plans_only: false,
             },
         };
@@ -1068,6 +1146,7 @@ impl Budget {
             self.release_unused(allowed).await;
             return Attempt::Answered(reply);
         };
+        let inherited = proposal.inherited.take();
         if let Some(prior) = &previous {
             if !continuation && prior.proposal.fingerprint != proposal.fingerprint {
                 self.release_unused(allowed).await;
@@ -1102,10 +1181,53 @@ impl Budget {
                 (run, Move::Reassignment { admission })
             })
         };
-        let watch = run_key
-            .as_ref()
-            .filter(|_| moving.is_some() && run_hold.is_none())
-            .map(|run| self.0.lock().unwrap().watch_end(run));
+        let inherited_watch = if let Some(saved) =
+            inherited.filter(|saved| moving.as_ref().is_some_and(|(run, _)| *run == saved.run))
+        {
+            let kept = {
+                let mut state = self.0.lock().unwrap();
+                if saved.watch.get().is_some() {
+                    Err(run_moved())
+                } else {
+                    let now = crate::now_ms();
+                    let live = state
+                        .holds
+                        .get(&saved.run)
+                        .filter(|held| held.hold.expires_at_ms > now);
+                    Ok(live.cloned().or_else(|| {
+                        if saved.hold.expires_at_ms <= now {
+                            return None;
+                        }
+                        // The saved answer already named this hold. It gives the
+                        // extension something to check, not permission to move.
+                        let shared = RunHold {
+                            hold: saved.hold,
+                            placed_by: None,
+                            unannounced: false,
+                        };
+                        state.holds.insert(saved.run, shared.clone());
+                        Some(shared)
+                    }))
+                }
+            };
+            match kept {
+                Ok(kept) if continuation => existing_hold = kept,
+                Ok(kept) => run_hold = kept,
+                Err(refusal) => {
+                    self.release_unused(allowed).await;
+                    return Attempt::Answered(R::refused(refusal));
+                }
+            }
+            Some(saved.watch)
+        } else {
+            None
+        };
+        let watch = inherited_watch.or_else(|| {
+            run_key
+                .as_ref()
+                .filter(|_| moving.is_some() && run_hold.is_none())
+                .map(|run| self.0.lock().unwrap().watch_end(run))
+        });
         let endpoint = self.1.endpoint();
         let deadline = transport::verdict_deadline();
         // A known hold is extended, unless the answer that is already here asked
@@ -1487,6 +1609,7 @@ impl Budget {
                         standing: None,
                         paid_credits: Arc::default(),
                         run: Arc::default(),
+                        inheritance: None,
                         plans_only: true,
                     },
                 });

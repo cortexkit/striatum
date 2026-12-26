@@ -919,6 +919,23 @@ impl AccountCommand<'_> {
         }
     }
 
+    /// Only the writer's open admission can name a shared hold for a move.
+    pub(crate) fn inherited_budget_hold(
+        &self,
+        principal: &str,
+        id: &str,
+    ) -> Option<cortexkit_role_routing::account::BudgetHold> {
+        let row = &self.admission_state()?.open_admission(principal, id)?.row;
+        (row.state.as_str() != "expired")
+            .then(|| {
+                crate::routing_v1::budget::inherited_hold(
+                    row.request_mode.as_str(),
+                    &row.reply_json,
+                )
+            })
+            .flatten()
+    }
+
     /// Success needs both the admission and its probe metadata. Open runs use
     /// memory; a closed run reads the row and metadata in one keyed exception.
     pub(crate) fn admission_for_success(

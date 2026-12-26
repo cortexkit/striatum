@@ -307,6 +307,246 @@ async fn a_move_without_a_hold_asks_about_the_new_key_under_the_runs_id() {
     }
 }
 
+const INHERITED: &str = "fixture-inherited";
+
+async fn scoped_head(subject: &KitSubject) -> Route {
+    use subc_protocol::scope::{ScopeAttributes, ScopeKind, ScopeStamp};
+    super::super::super::consumers::replace_catalog(&json!([{
+        "module_id":"fixture-head-host","nonce_verified":true,"provides":["agent-host/v1"]
+    }]));
+    let mut attributes = ScopeAttributes::default();
+    attributes.agent_id = Some("fixture-head-agent".into());
+    let owner = serde_json::from_value(reserved("fixture-head-host")).unwrap();
+    let mut scope = json!(ScopeStamp::new(owner, "fixture-head", 1, ScopeKind::Head)
+        .with_owner_authorized(true)
+        .with_attributes(attributes));
+    scope["project_id"] = json!("fixture-head-project");
+    let harness = subject.harness();
+    let channel = harness.reserve_channel();
+    harness.bind_frame(json!({
+        "op":"route.bind","route_channel":channel,"epoch":1,
+        "target":{"kind":"management_surface","module_id":DEFAULT_MODULE_ID},
+        "identity":{"project_root":cortexkit_test_support::scratch_root(),"harness":"inherited-spending","session":"fixture-session"},
+        "principal":reserved("fixture-head-relay"),
+        "scope":scope
+    }), channel, 1).await
+}
+
+async fn start_inherited_hold(runner: &Route, renew: bool) -> (Value, Value) {
+    let first = started(runner).await;
+    if !renew {
+        key_refused(runner, &first).await;
+    }
+    let mode = if renew { "renew" } else { "reassign" };
+    let inherited = granted(runner, Reassign, &under_pin(INHERITED, mode, &first)).await;
+    assert_eq!(inherited["budget_hold"], first["budget_hold"]);
+    assert_eq!(inherited["account"] == first["account"], renew);
+    let (frame, started) = runner.call("route.account_observe", &json!({
+        "kind":"admission_started","event_id":"fixture-inherited-start","admission_id":INHERITED,
+        "run_id":INHERITED
+    })).await;
+    assert_eq!(frame, FrameType::Response, "{started}");
+    assert_eq!(started["result"]["observation"]["bound"], true, "{started}");
+    (first, inherited)
+}
+
+async fn move_from_inherited(runner: &Route, inherited: &Value, form: Form) -> Value {
+    if form == Continue {
+        return json!({"mode":"continue", "admission_id":INHERITED, "run_id":INHERITED,
+        "conversation_key":RUN, "previous_decision_id":inherited["reason"]["decision_id"],
+        "selection_id":"fixture-inherited-move", "exhausted":{
+            "credential_id":inherited["account"]["credential_id"], "account":inherited["account"]["account_id"],
+            "limit_window":"signed_out", "observed_at_ms":crate::now_ms()
+        }});
+    }
+    let (frame, answer) = runner
+        .call(
+            "route.account_observe",
+            &json!({
+                "kind":"credential_refused","event_id":"fixture-inherited-key-refused",
+                "admission_id":INHERITED,"provider_code":"billing_exhausted",
+                "credential_id":inherited["account"]["credential_id"]
+            }),
+        )
+        .await;
+    assert_eq!(frame, FrameType::Response, "{answer}");
+    let mut params = under_pin("fixture-inherited-move", "reassign", inherited);
+    if form == CallerBearing {
+        params["caller"] = json!({"runner":fixture::RUNNER_ONE});
+    }
+    params
+}
+
+async fn shared_hold_after_restart(form: Form, renew: bool, expired: bool) {
+    let now = crate::now_ms();
+    let _clock = crate::InjectedClock::set(now);
+    let (subject, runner) = if renew {
+        setup(true, false).await
+    } else {
+        three_keys().await
+    };
+    let runner = if renew {
+        scoped_head(&subject).await
+    } else {
+        runner
+    };
+    let mut initial = allow();
+    initial["hold_expires_at_ms"] = json!(now + 1_000);
+    let (verdict, waiting) = tokio::sync::oneshot::channel();
+    let mut replies = Vec::new();
+    let decoy_hold = "fixture-other-hold";
+    if renew {
+        let mut decoy = initial.clone();
+        decoy["hold_id"] = json!(decoy_hold);
+        replies.extend([Reply::Now(decoy.clone()), Reply::Now(decoy)]);
+    }
+    replies.extend([
+        Reply::Now(initial.clone()),
+        Reply::Now(initial),
+        Reply::Wait(waiting),
+        Reply::Now(refuse()),
+    ]);
+    let owner = tracker(&subject, replies).await;
+    if renew {
+        // A different open renewal of the same scoped conversation is not
+        // the predecessor and must not supply its saved hold.
+        let decoy = granted(&runner, Reassign, &request("fixture-decoy")).await;
+        let renewal = granted(
+            &runner,
+            Reassign,
+            &under_pin("fixture-decoy-renewed", "renew", &decoy),
+        )
+        .await;
+        assert_eq!(renewal["budget_hold"]["hold_id"], decoy_hold);
+    }
+    let (_, inherited) = start_inherited_hold(&runner, renew).await;
+    assert_eq!(inherited["budget_hold"]["hold_id"], HOLD);
+    let prior = if renew { 4 } else { 2 };
+    restart(&subject, &owner);
+    let _later = expired.then(|| crate::InjectedClock::set(now + 1_000));
+    let params = move_from_inherited(&runner, &inherited, form).await;
+    let (detail, ()) = tokio::join!(refused(&runner, form, &params), async {
+        while owner.calls.lock().unwrap().len() <= prior {
+            owner.received.notified().await;
+        }
+        // The new key has a limit against a held extension. A lookup without
+        // the shared hold finds nothing under the new admission's id.
+        let ask = &calls(&owner)[prior]["params"];
+        verdict
+            .send(if ask["hold_id"] == HOLD {
+                refuse()
+            } else {
+                no_hold()
+            })
+            .unwrap();
+    });
+    assert_eq!(detail, json!({"limit":limit()}));
+    let asked = calls(&owner);
+    assert_eq!(
+        asked.len(),
+        prior + if expired { 2 } else { 1 },
+        "{asked:?}"
+    );
+    assert_eq!(releases(&owner), 0);
+    let ask = asked.last().unwrap();
+    checks_new_key(ask, &inherited);
+    let ask = &ask["params"];
+    assert!(ask.get("est_covers").is_none(), "{ask}");
+    if expired {
+        assert_eq!(ask["request_id"], INHERITED);
+        assert!(ask.get("hold_id").is_none(), "{ask}");
+    } else {
+        assert_ne!(ask["request_id"], INHERITED, "{ask}");
+        assert_ne!(ask["request_id"], "fixture-inherited-move", "{ask}");
+        assert_ne!(ask["request_id"], RUN, "{ask}");
+        if renew {
+            assert_eq!(ask["agent_id"], "fixture-head-agent", "{ask}");
+            assert_eq!(ask["project_id"], "fixture-head-project", "{ask}");
+        }
+    }
+    if form != Continue {
+        no_admission(&subject, "fixture-inherited-move");
+    }
+    if !expired {
+        // The hold remains known, but its id still does not allow the move.
+        // The scripted second verdict must refuse it again for the new key.
+        let retry = again(form, &params, 2);
+        assert_eq!(refused(&runner, form, &retry).await, detail);
+        let asked = calls(&owner);
+        assert_eq!(asked.len(), prior + 2, "{asked:?}");
+        assert_eq!(asked[prior + 1]["params"]["hold_id"], HOLD);
+        finish(&runner, INHERITED, "fixture-inherited-finished").await;
+        assert_eq!(
+            calls(&owner).len(),
+            prior + 2,
+            "finishing must not release the shared hold"
+        );
+        if form == Continue {
+            let (_, closed) = runner
+                .call("route.account_for", &again(form, &params, 3))
+                .await;
+            assert_ne!(closed["result"]["kind"], "offer", "{closed}");
+            assert_eq!(
+                calls(&owner).len(),
+                prior + 2,
+                "a closed run must not check spending"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_move_recovers_a_scoped_renewals_inherited_hold() {
+    shared_hold_after_restart(Continue, true, false).await;
+}
+
+#[tokio::test]
+async fn a_move_recovers_a_reassignments_inherited_hold() {
+    for form in FORMS {
+        shared_hold_after_restart(form, false, false).await;
+    }
+}
+
+#[tokio::test]
+async fn a_move_does_not_recover_an_expired_inherited_hold() {
+    for form in FORMS {
+        shared_hold_after_restart(form, false, true).await;
+    }
+}
+
+#[tokio::test]
+async fn a_late_extension_does_not_revive_a_run_with_an_inherited_hold() {
+    let (subject, runner) = three_keys().await;
+    let (verdict, waiting) = tokio::sync::oneshot::channel();
+    let owner = tracker(
+        &subject,
+        vec![
+            Reply::Now(allow()),
+            Reply::Now(allow()),
+            Reply::Wait(waiting),
+        ],
+    )
+    .await;
+    let (_, inherited) = start_inherited_hold(&runner, false).await;
+    restart(&subject, &owner);
+    let params = move_from_inherited(&runner, &inherited, Reassign).await;
+    let (answer, ()) = tokio::join!(runner.call("route.account_for", &params), async {
+        while owner.calls.lock().unwrap().len() < 3 {
+            owner.received.notified().await;
+        }
+        assert_eq!(calls(&owner)[2]["params"]["hold_id"], HOLD);
+        finish(&runner, INHERITED, "fixture-inherited-finished-during-move").await;
+        verdict.send(allow()).unwrap();
+    });
+    login_changed(&answer);
+    no_admission(&subject, "fixture-inherited-move");
+    assert_eq!(
+        calls(&owner).len(),
+        3,
+        "a late reply must not release the shared hold"
+    );
+}
+
 fn list(subject: &KitSubject, view: &str, rows: Vec<cortexkit_claustrum_client::ListedCredential>) {
     let shared = subject.harness().credentials();
     shared.lock().unwrap().apply_listing(
