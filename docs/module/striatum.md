@@ -950,13 +950,21 @@ Routing can begin again with an empty store, and you don't need a backup for it:
 
 ### Live health
 
-Run `ck health striatum` for detail. Routing reports itself degraded, with the reason, when:
+Run `ck health striatum`. It asks routing at that moment and shows its status, `ok` or `degraded`, and below it one sentence. When all is well, that's "Running normally". Otherwise the sentence says what the problem means for you and what you can do, if there is anything to do. If there are several problems, you see the most important one, in this order:
 
-- its pricing information hasn't loaded yet ("routing pricing not ready");
-- its quota readings have gone stale ("quota snapshot stale"); routing then treats quota as unknown;
-- it skipped login entries from the Credential Vault that it couldn't read, or is working without a current list of logins.
+1. Routing can't save its data, for example because the disk is full or its database is locked, damaged or not accessible.
+2. Routing can't use its settings, or the CortexKit service doesn't give it any. It keeps working with the last good settings if it has some. `ck config status` shows more.
+3. Routing is still starting.
+4. The Model Catalog withdrew its model list, or routing can't use the list yet. Routing takes no new requests until it has a valid list.
+5. Routing has no current list of logins from the Credential Vault, finds no login that it can use, or left out entries that it couldn't read.
+6. The prices from the Model Catalog haven't arrived yet.
+7. Routing has had no new readings from Usage Limits for over 15 minutes, or the last try to get them failed.
 
-The health details also show whether the Model Catalog has been reached, how many logins routing knows, and when quota was last refreshed.
+Two values follow the sentence: `pricingReady` says whether the prices have arrived, and `serving` is `false` while routing still starts.
+
+`ck health striatum --verbose` adds routing's notes for operators, which name every problem that is present, with ages and error texts. It also shows all measured values, such as whether the Model Catalog has been reached, how many active logins routing knows, and when it last got readings from Usage Limits. A note can also be there while routing is `ok`: "no model sign-ins in the vault yet" on a new computer, or "no quota module" when Usage Limits isn't running.
+
+`ck health` without a name shows the same sentence in its list of modules. It comes from the service's last regular check, so it can be a little older. If routing isn't running, the list says why instead.
 
 **When another module is down.**
 

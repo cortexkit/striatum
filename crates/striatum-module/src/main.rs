@@ -40,6 +40,7 @@ mod doctor;
 mod engram_catalog;
 mod fusiform_catalog;
 mod head_choices;
+mod health_report;
 mod key_pool;
 mod legacy_wire;
 #[cfg(test)]
@@ -167,15 +168,15 @@ use striatum_core::{
 use striatum_store::SqliteRouteStateStore;
 use subc_client_rs::config::{CONFIG_GATE_CAPABILITY, CONFIG_REVIEW_OP};
 use subc_protocol::manifest::Concurrency;
+#[cfg(test)]
+use subc_protocol::session::HealthStatus;
 use subc_protocol::{
     manifest::{
         Bindings, BuildGitShaSource, GitTreeState, IdentityBinding, LaunchNonceSource,
         ManagementOperation, ManagementOperationKind, ManifestProvenance, ModuleManifest,
         ProviderRole, StorageBinding, StorageKind, StorageScope, TrustTier,
     },
-    session::{
-        HealthStatus, ModuleControlRequest, ModuleControlResponse, MODULE_CONTROL_OP_HEALTH_CHECK,
-    },
+    session::{ModuleControlRequest, ModuleControlResponse, MODULE_CONTROL_OP_HEALTH_CHECK},
     ErrorBody, Flags, Frame, FrameType, ModuleHelloAckBody, ModuleHelloBody, Priority,
     PROTOCOL_VERSION,
 };

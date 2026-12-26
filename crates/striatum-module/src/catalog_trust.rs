@@ -25,6 +25,7 @@ use serde::Serialize;
 use serde_json::{json, Value};
 use tokio::time::Instant;
 
+use crate::health_report::{Area, Concern};
 use crate::{BrocaCredentials, SharedBrocaCredentials};
 
 #[cfg(test)]
@@ -97,6 +98,38 @@ enum Refused {
     Changed,
     Pending,
     Unchecked,
+}
+
+impl Refused {
+    fn concern(self) -> Concern {
+        let (note, summary) = match self {
+            Self::Withdrawn => (
+                "model list withdrawn: routing is refusing new requests",
+                "The Model Catalog withdrew its model list, so AI Model Routing takes no new requests; running work goes on, and new requests work again by themselves once there is a valid list.",
+            ),
+            Self::Unknown => (
+                "model list trust unreadable: routing is refusing new requests",
+                "AI Model Routing can't read whether the Model Catalog's list of models is still valid, so it takes no new requests until it can; running work goes on.",
+            ),
+            Self::Changed => (
+                "model list changed: routing is loading the new one",
+                "The Model Catalog has a new model list that AI Model Routing still has to load; new requests work again by themselves once it's loaded.",
+            ),
+            Self::Pending => (
+                "model list has no verified release yet",
+                "The Model Catalog has no confirmed model list yet, so AI Model Routing takes no new requests; they work by themselves once there is one.",
+            ),
+            Self::Unchecked => (
+                "model list trust can't be checked",
+                "AI Model Routing can't check yet whether its model list is still valid because the Model Catalog doesn't answer; new requests work again by themselves once it does.",
+            ),
+        };
+        Concern {
+            area: Area::ModelList,
+            note: note.into(),
+            summary,
+        }
+    }
 }
 
 fn verdict(finding: &Finding, loaded: &Loaded) -> Result<(), Refused> {
@@ -449,7 +482,7 @@ impl CatalogTrust {
 
     /// The state for the health report, and why requests are refused. Health
     /// neither asks Model Catalog nor starts a refresh.
-    pub(crate) fn health(&self, loaded: &Loaded) -> (Value, Option<&'static str>) {
+    pub(crate) fn health(&self, loaded: &Loaded) -> (Value, Option<Concern>) {
         let finding = self
             .recent()
             .or_else(|| self.read().map(Finding::Recorded))
@@ -474,16 +507,9 @@ impl CatalogTrust {
             },
         };
         let refused = finding.and_then(|finding| verdict(&finding, loaded).err());
-        let detail = refused.map(|refused| match refused {
-            Refused::Withdrawn => "model list withdrawn: routing is refusing new requests",
-            Refused::Unknown => "model list trust unreadable: routing is refusing new requests",
-            Refused::Changed => "model list changed: routing is loading the new one",
-            Refused::Pending => "model list has no verified release yet",
-            Refused::Unchecked => "model list trust can't be checked",
-        });
         (
             json!({ "state": state, "refusing": refused.is_some() }),
-            detail,
+            refused.map(Refused::concern),
         )
     }
 }

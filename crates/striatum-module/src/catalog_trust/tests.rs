@@ -60,6 +60,24 @@ impl CatalogTrust {
     }
 }
 
+#[test]
+fn every_refusal_tells_a_person_what_it_means() {
+    let mut summaries = Vec::new();
+    for refused in [
+        Refused::Withdrawn,
+        Refused::Unknown,
+        Refused::Changed,
+        Refused::Pending,
+        Refused::Unchecked,
+    ] {
+        let concern = refused.concern();
+        assert_eq!(concern.area, Area::ModelList, "{refused:?}");
+        crate::health_report::tests::assert_for_a_person(concern.summary);
+        assert!(!summaries.contains(&concern.summary), "{refused:?}");
+        summaries.push(concern.summary);
+    }
+}
+
 /// A verified record with the recorded format and a chosen id.
 pub(crate) fn verified(id: &str, since_ms: i64) -> Vec<u8> {
     let mut record: Value = serde_json::from_slice(sample!("verified-file")).unwrap();

@@ -12,6 +12,7 @@ use serde_json::{json, Map, Value};
 use striatum_core::{RouteStateStoreError, StoreErrorKind};
 use striatum_store::StorageFault;
 
+use crate::health_report::{Area, Concern};
 use crate::{ErrorBody, ModuleError};
 
 pub(crate) const RETRY_AFTER_S: u64 = 5;
@@ -34,30 +35,76 @@ pub(crate) const fn sentence(fault: StorageFault) -> &'static str {
         }
         StorageFault::Disk => "The disk reports errors, so routing can't read or save its data.",
         StorageFault::Damaged => {
-            "Routing's database is damaged. Restore AI Model Routing from Backup & Restore in Alfonso Desktop."
+            "Routing's database is damaged. To see what to do, run `ck doctor --full`"
         }
     }
 }
 
 /// For health while routing works but its last write failed.
-pub(crate) fn while_serving(fault: StorageFault) -> String {
+pub(crate) fn while_serving(fault: StorageFault) -> Concern {
     let advice = if fault.can_pass() {
         ""
     } else {
-        ". Restore AI Model Routing from Backup & Restore in Alfonso Desktop"
+        ". To see what to do, run `ck doctor --full`"
     };
-    format!(
-        "routing can't save its data, because {}{advice}",
-        fault.reason()
-    )
+    Concern {
+        area: Area::Storage,
+        note: format!(
+            "routing can't save its data, because {}{advice}",
+            fault.reason()
+        ),
+        summary: match fault {
+            StorageFault::DiskFull => {
+                "The disk is full, so AI Model Routing can't save its data and new requests can fail; free some space, and it goes on by itself."
+            }
+            StorageFault::Locked => {
+                "AI Model Routing's database is locked or busy, so new requests can fail; it tries again by itself, so close other programs that use the database only if this stays."
+            }
+            StorageFault::OtherProcess => {
+                "Another copy of AI Model Routing still uses its database, so this one can't save its data and new requests can fail; it tries again by itself."
+            }
+            StorageFault::NoAccess => {
+                "AI Model Routing can't open or change its database files, so new requests can fail; check that your user account may write to its data folder."
+            }
+            StorageFault::Disk => {
+                "The disk reports errors, so AI Model Routing can't save its data and new requests can fail; it tries again by itself, but check the disk."
+            }
+            StorageFault::Damaged => {
+                "AI Model Routing's database is damaged, so it can't save its data and new requests can fail; to see what to do, run `ck doctor --full`."
+            }
+        },
+    }
 }
 
 /// For health while the start waits for the fault to pass.
-pub(crate) fn while_starting(fault: StorageFault) -> String {
-    format!(
-        "routing can't start yet, because {}. It tries again by itself until it can",
-        fault.reason()
-    )
+pub(crate) fn while_starting(fault: StorageFault) -> Concern {
+    Concern {
+        area: Area::Storage,
+        note: format!(
+            "routing can't start yet, because {}. It tries again by itself until it can",
+            fault.reason()
+        ),
+        summary: match fault {
+            StorageFault::DiskFull => {
+                "The disk is full, so AI Model Routing can't start yet; free some space, and it starts by itself."
+            }
+            StorageFault::Locked => {
+                "AI Model Routing can't start yet because its database is locked or busy; it tries again by itself, so close other programs that use the database only if this stays."
+            }
+            StorageFault::OtherProcess => {
+                "AI Model Routing can't start yet because another copy of it still uses its database; it starts by itself once that copy has ended."
+            }
+            StorageFault::NoAccess => {
+                "AI Model Routing can't start yet because it can't open or change its database files; check that your user account may write to its data folder."
+            }
+            StorageFault::Disk => {
+                "AI Model Routing can't start yet because the disk reports errors; it tries again by itself, but check the disk."
+            }
+            StorageFault::Damaged => {
+                "AI Model Routing can't start because its database is damaged; to see what to do, run `ck doctor --full`."
+            }
+        },
+    }
 }
 
 /// For a request that comes while the start waits for the fault to pass.
