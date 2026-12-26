@@ -1159,8 +1159,9 @@ fn select_panel_admitted_inner(
         let random = extra_order == PanelExtraOrder::Random;
         if random {
             extras = draw_extras(extras, &candidates, &context.seed);
+        } else {
+            extras.sort_by_key(|index| candidates[*index].paid);
         }
-        extras.sort_by_key(|index| candidates[*index].paid);
         let mut seated_extras = 0;
         for (rank, &index) in extras.iter().enumerate() {
             if seated_extras == class_policy.extra {
@@ -1729,15 +1730,23 @@ fn order_extras(indices: &mut [usize], candidates: &[Candidate], order: PanelExt
 /// Draw both the initial extra seats and all their replacement spares now, so a
 /// resumed consult needs no random cursor. The pool arrives sorted by route key;
 /// removing every route in the winning family leaves the remaining order intact.
-fn draw_extras(mut pool: Vec<usize>, candidates: &[Candidate], seed: &str) -> Vec<usize> {
-    let mut draws = Vec::new();
-    while !pool.is_empty() {
-        let digest = Sha256::digest(format!("{seed}\n{}", draws.len()).as_bytes());
-        let value = u64::from_be_bytes(digest[..8].try_into().unwrap());
-        let winner = pool[(value % pool.len() as u64) as usize];
-        draws.push(winner);
-        let family = &candidates[winner].route.fact.family;
-        pool.retain(|index| &candidates[*index].route.fact.family != family);
+///
+/// A draw keeps one route of its family, so the routes that a plan covers are
+/// drawn first. A paid route can then only stand for a family without a plan.
+fn draw_extras(pool: Vec<usize>, candidates: &[Candidate], seed: &str) -> Vec<usize> {
+    let family = |index: usize| &candidates[index].route.fact.family;
+    let (covered, paid): (Vec<usize>, Vec<usize>) =
+        pool.into_iter().partition(|index| !candidates[*index].paid);
+    let mut draws: Vec<usize> = Vec::new();
+    for mut pool in [covered, paid] {
+        pool.retain(|index| draws.iter().all(|drawn| family(*drawn) != family(*index)));
+        while !pool.is_empty() {
+            let digest = Sha256::digest(format!("{seed}\n{}", draws.len()).as_bytes());
+            let value = u64::from_be_bytes(digest[..8].try_into().unwrap());
+            let winner = pool[(value % pool.len() as u64) as usize];
+            draws.push(winner);
+            pool.retain(|index| family(*index) != family(winner));
+        }
     }
     draws
 }
@@ -1822,10 +1831,14 @@ fn collapse_siblings(
     let mut collapses = Vec::new();
 
     for (base_key, mut group) in groups {
+        // A paid sibling never takes the place of one that a plan covers,
+        // whichever of them the class would rather have.
+        let has_covered = group.iter().any(|candidate| !candidate.paid);
+        let may_stay = |candidate: &Candidate| !(has_covered && candidate.paid);
         let pro_key = format!("{base_key}-pro");
         let has_pro = group
             .iter()
-            .any(|candidate| candidate.route.capacity_key == pro_key);
+            .any(|candidate| may_stay(candidate) && candidate.route.capacity_key == pro_key);
         let preferred_key = if prefer_pro && has_pro {
             pro_key.as_str()
         } else {
@@ -1834,7 +1847,9 @@ fn collapse_siblings(
         let selected_index = group
             .iter()
             .enumerate()
-            .filter(|(_, candidate)| candidate.route.capacity_key == preferred_key)
+            .filter(|(_, candidate)| {
+                may_stay(candidate) && candidate.route.capacity_key == preferred_key
+            })
             .min_by(|(_, a), (_, b)| {
                 let a_is_variant = a.route.route_key != a.route.capacity_key;
                 let b_is_variant = b.route.route_key != b.route.capacity_key;
@@ -1843,16 +1858,7 @@ fn collapse_siblings(
                     .then_with(|| a.route.route_key.cmp(&b.route.route_key))
             })
             .map(|(index, _)| index)
-            .or_else(|| {
-                if prefer_pro {
-                    group
-                        .iter()
-                        .position(|candidate| candidate.route.capacity_key == base_key)
-                } else {
-                    None
-                }
-            })
-            .or_else(|| (!group.is_empty()).then_some(0));
+            .or_else(|| group.iter().position(may_stay));
         let Some(selected_index) = selected_index else {
             continue;
         };

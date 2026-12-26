@@ -4,8 +4,9 @@
 use super::*;
 use crate::concurrency_availability::{AccountConcurrency, ConcurrencyAvailability};
 use crate::panel::{
-    select_panel_with_policy, ClassPanelPolicy, PanelCauseReason, PanelClass, PanelDiversity,
-    PanelExtraOrder, PanelOrder, PanelSelection, PanelSpec, SelectPanelInput,
+    select_panel_with_availability, ClassPanelPolicy, PanelCauseReason, PanelClass, PanelDiversity,
+    PanelExtraOrder, PanelOrder, PanelPhase, PanelSelection, PanelSelectionContext, PanelSpec,
+    SelectPanelInput, SelectedPanel,
 };
 
 const PLAN: &str = "plan";
@@ -128,7 +129,16 @@ fn a_free_route_is_no_paid_route() {
     assert_eq!(pick(&facts, on(true), None, None).route_key, "zero/price");
 }
 
-fn seats(facts: &[ModelFact], config: RoutingConfig, policy: ClassPanelPolicy) -> Vec<String> {
+/// Models that a plan covers although their provider has paid ones as well.
+const COVERED: [&str; 2] = ["mixed/base", "mixed/other-pro"];
+
+fn panel(
+    facts: &[ModelFact],
+    config: RoutingConfig,
+    policy: ClassPanelPolicy,
+    class: PanelClass,
+    seed: &str,
+) -> SelectedPanel {
     let input = SelectPanelInput {
         package_tokens: None,
         selection: PanelSelection::NPick,
@@ -140,7 +150,7 @@ fn seats(facts: &[ModelFact], config: RoutingConfig, policy: ClassPanelPolicy) -
             size: policy.top_k + policy.extra,
             iq_floor: 0.0,
             diversity: PanelDiversity::Family,
-            class: PanelClass::Audit,
+            class,
             temperature_spread: None,
         },
         facts: facts.to_vec(),
@@ -148,20 +158,23 @@ fn seats(facts: &[ModelFact], config: RoutingConfig, policy: ClassPanelPolicy) -
         exclude_route_keys: Vec::new(),
         operator_exclude_keys: Vec::new(),
         required_capabilities: None,
-        is_subscription_route: Some(Box::new(|route| route.fact.provider_id == PLAN)),
+        is_subscription_route: Some(Box::new(|route| {
+            route.fact.provider_id == PLAN || COVERED.contains(&route.capacity_key.as_str())
+        })),
     };
-    let panel = select_panel_with_policy(input, &config, &policy).unwrap();
-    let seats = panel
+    let context = PanelSelectionContext {
+        seed: seed.into(),
+        ..Default::default()
+    };
+    select_panel_with_availability(input, &config, &policy, &context, &HashMap::new()).unwrap()
+}
+
+fn members(panel: &SelectedPanel) -> Vec<String> {
+    panel
         .members
         .iter()
         .map(|member| member.route_key.clone())
-        .collect();
-    if config.paid_after_plans {
-        for cause in &panel.rejected_causes {
-            assert_eq!(cause.reason, PanelCauseReason::AfterPlans, "{cause:?}");
-        }
-    }
-    seats
+        .collect()
 }
 
 #[test]
@@ -172,19 +185,128 @@ fn plans_fill_the_seats_of_a_panel_and_paid_routes_the_rest() {
         model(PLAN, "two", 1940.0, 5.0),
         model("paid", "last", 1930.0, 1.0),
     ];
-    let policy = |top_k, extra| ClassPanelPolicy {
+    let seats = |paid_after_plans, top_k, extra| {
+        let policy = ClassPanelPolicy {
+            top_k,
+            by: PanelOrder::Iq,
+            extra,
+            extra_by: (extra > 0).then_some(PanelExtraOrder::Iq),
+            floor: Some(50),
+        };
+        let panel = panel(&facts, on(paid_after_plans), policy, PanelClass::Audit, "");
+        if paid_after_plans {
+            for cause in &panel.rejected_causes {
+                assert_eq!(cause.reason, PanelCauseReason::AfterPlans, "{cause:?}");
+            }
+        }
+        members(&panel)
+    };
+    assert_eq!(seats(false, 2, 0), ["paid/strongest", "plan/one"]);
+    assert_eq!(seats(true, 2, 0), ["plan/one", "plan/two"]);
+    assert_eq!(
+        seats(true, 2, 1),
+        ["plan/one", "plan/two", "paid/strongest"]
+    );
+    assert_eq!(
+        seats(true, 1, 1),
+        ["plan/one", "plan/two"],
+        "also for the extra seat"
+    );
+}
+
+fn of_family(provider: &str, id: &str, family: &str) -> ModelFact {
+    ModelFact {
+        family: Some(family.into()),
+        ..model(provider, id, 1900.0, 1.0)
+    }
+}
+
+fn random_extra(top_k: usize) -> ClassPanelPolicy {
+    ClassPanelPolicy {
         top_k,
         by: PanelOrder::Iq,
-        extra,
-        extra_by: (extra > 0).then_some(PanelExtraOrder::Iq),
+        extra: 1,
+        extra_by: Some(PanelExtraOrder::Random),
         floor: Some(50),
+    }
+}
+
+/// A reseller can list a family many times. The lot falls on routes, so these
+/// would win most draws if they took part beside the family's plan.
+#[test]
+fn the_random_seat_goes_to_the_plan_of_a_family_that_a_key_serves_too() {
+    let mut facts = vec![
+        model(PLAN, "first", 2000.0, 5.0),
+        model(PLAN, "second", 1950.0, 5.0),
+        of_family(PLAN, "third", "third"),
+    ];
+    facts.extend((0..20).map(|index| of_family("paid", &format!("third-{index:02}"), "third")));
+    for seed in 0..50 {
+        let panel = panel(
+            &facts,
+            on(true),
+            random_extra(2),
+            PanelClass::Audit,
+            &format!("seed-{seed}"),
+        );
+        assert_eq!(
+            members(&panel),
+            ["plan/first", "plan/second", "plan/third"],
+            "seed {seed}"
+        );
+    }
+}
+
+/// The expected order was worked out apart from this code, from the hash of the
+/// seed and the number of the draw. That number goes on from the plans to the
+/// paid routes, so the first paid draw is the third draw of all.
+#[test]
+fn the_random_order_draws_plans_first_and_then_the_families_without_one() {
+    let mut facts = vec![model(PLAN, "top", 2000.0, 5.0)];
+    facts.extend(["a", "b"].map(|family| of_family(PLAN, family, family)));
+    facts.extend(["a", "c", "d", "e"].map(|family| of_family("paid", family, family)));
+    let panel = panel(
+        &facts,
+        on(true),
+        random_extra(1),
+        PanelClass::Audit,
+        "consult-42",
+    );
+    assert_eq!(members(&panel), ["plan/top", "plan/b"]);
+    let spares: Vec<_> = panel
+        .runner_up
+        .iter()
+        .filter(|spare| spare.phase == PanelPhase::Extra)
+        .map(|spare| spare.route_key.as_str())
+        .collect();
+    assert_eq!(spares, ["plan/a", "paid/d", "paid/c", "paid/e"]);
+}
+
+#[test]
+fn a_paid_sibling_never_takes_the_place_of_a_covered_one() {
+    let seat = |facts: &[ModelFact], class, paid_after_plans| {
+        let policy = ClassPanelPolicy {
+            top_k: 1,
+            by: PanelOrder::Iq,
+            extra: 0,
+            extra_by: None,
+            floor: Some(80),
+        };
+        members(&panel(facts, on(paid_after_plans), policy, class, ""))
     };
-    let by_price = seats(&facts, on(false), policy(2, 0));
-    assert_eq!(by_price, ["paid/strongest", "plan/one"]);
-    let plans = seats(&facts, on(true), policy(2, 0));
-    assert_eq!(plans, ["plan/one", "plan/two"]);
-    let rest = seats(&facts, on(true), policy(2, 1));
-    assert_eq!(rest, ["plan/one", "plan/two", "paid/strongest"]);
-    let extra = seats(&facts, on(true), policy(1, 1));
-    assert_eq!(extra, ["plan/one", "plan/two"], "also for the extra seat");
+    // An audit would rather have the stronger sibling, an evaluation the base
+    // model. The plan covers the other one each time.
+    let base = [
+        model("mixed", "base", 1900.0, 5.0),
+        model("mixed", "base-pro", 2000.0, 1.0),
+    ];
+    assert_eq!(seat(&base, PanelClass::Audit, true), ["mixed/base"]);
+    let pro = [
+        model("mixed", "other", 1900.0, 1.0),
+        model("mixed", "other-pro", 2000.0, 5.0),
+    ];
+    assert_eq!(seat(&pro, PanelClass::Evaluate, true), ["mixed/other-pro"]);
+    // Where plans don't come first, the class decides.
+    assert_eq!(seat(&base, PanelClass::Audit, false), ["mixed/base-pro"]);
+    assert_eq!(seat(&pro, PanelClass::Evaluate, false), ["mixed/other"]);
 }
