@@ -3,12 +3,10 @@
 //!
 //! A routing setting decides when it is set: `providers.<provider>.subscription`
 //! or a model's `subscription`, true or false. When neither is set, the
-//! credential decides. A sign-in is plan-covered. An API key is plan-covered
-//! when its vault cost setting (the listing's `charge_basis`) says a
-//! subscription includes its usage; a key the vault records as metered, or
-//! whose cost setting is unknown, is pay-per-use. A gateway is never
-//! plan-covered by its cost setting: it bills the upstream API's metered rates.
-//! Borrowing a catalog supplies model facts, not coverage. Only direct API keys
+//! credential decides. A sign-in is plan-covered. An API key or gateway is
+//! plan-covered when its vault cost setting (the listing's `charge_basis`) says
+//! a subscription includes its usage; metered and unknown keys are pay-per-use.
+//! Borrowing a catalog supplies model facts, not coverage. API keys and gateways
 //! keep their own coverage rule when their route borrows model facts.
 //!
 //! Every place that classes an account reads the class through this module, so
@@ -23,13 +21,15 @@ use striatum_core::ModelFact;
 
 use crate::broca_credentials::{credential_serves_fact, AuthCatalog, CredentialData};
 
-/// An API key whose vault cost setting says a subscription includes its usage.
+/// A key or gateway whose vault cost setting says a subscription includes its usage.
 pub(crate) fn key_plan_covered(row: &ListedCredential) -> bool {
-    is_direct_key(row) && row.charge_basis == ChargeBasis::SubscriptionIncluded
+    is_key_or_gateway(row) && row.charge_basis == ChargeBasis::SubscriptionIncluded
 }
 
-fn is_direct_key(row: &ListedCredential) -> bool {
-    row.auth_method.as_deref() == Some("apikey")
+fn is_key_or_gateway(row: &ListedCredential) -> bool {
+    row.auth_method
+        .as_deref()
+        .is_some_and(striatum_core::billing::is_api_metered_auth_method)
 }
 
 /// Whether `row` is plan-covered on the route or capacity `key`. `specs` holds
@@ -42,7 +42,7 @@ pub(crate) fn row_plan_covered(
     row: &ListedCredential,
     borrowed: bool,
 ) -> bool {
-    if is_direct_key(row) {
+    if is_key_or_gateway(row) {
         specs.resolve(key, key_plan_covered(row))
     } else {
         !borrowed && specs.resolve(key, row.credential_type == "oauth")
@@ -51,7 +51,7 @@ pub(crate) fn row_plan_covered(
 
 /// The same rule for a route as a whole, for the built-in pin-only rule:
 /// `setting` is the most specific subscription mark the routing settings give
-/// the route, and `key_plan_covered` says whether an API key serving it is
+/// the route, and `key_plan_covered` says whether a key or gateway serving it is
 /// plan-covered by its cost setting.
 pub(crate) fn route_plan_covered(setting: Option<bool>, key_plan_covered: bool) -> bool {
     setting.unwrap_or(key_plan_covered)
@@ -60,7 +60,7 @@ pub(crate) fn route_plan_covered(setting: Option<bool>, key_plan_covered: bool) 
 /// Adds to `subscription_keys`, the routes the routing settings alone mark
 /// plan-covered, each route in `key_plan_covered` that no setting in `specs`
 /// marks pay-per-use. The result is the routes [`row_plan_covered`] would
-/// class as plan-covered for an API key, for paths that class whole routes.
+/// class as plan-covered for a key or gateway, for paths that class whole routes.
 pub(crate) fn extend_subscription_keys(
     subscription_keys: &mut HashSet<String>,
     specs: &(impl SpecResolver + ?Sized),
@@ -74,7 +74,7 @@ pub(crate) fn extend_subscription_keys(
     );
 }
 
-/// Route keys served by an active, plan-covered API key. With no `specs`, this
+/// Route keys served by an active, plan-covered key or gateway. With no `specs`, this
 /// records the key's own cost setting for callers that apply settings later.
 pub(crate) fn key_plan_covered_routes(
     credentials: &CredentialData,
@@ -86,7 +86,7 @@ pub(crate) fn key_plan_covered_routes(
         .listed_credentials()
         .iter()
         .filter(|row| match specs {
-            Some(_) => is_direct_key(row),
+            Some(_) => is_key_or_gateway(row),
             None => key_plan_covered(row),
         })
         .collect();

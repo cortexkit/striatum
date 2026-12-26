@@ -6,6 +6,9 @@ use super::budget_tests::{allow, running_owner, Provider};
 use super::*;
 use crate::routing_v1::{consumers, runners::DescribeCache};
 
+#[path = "gateway_platform_key_tests.rs"]
+mod gateway_tests;
+
 const MODEL: &str = "gpt-6-luna";
 const PLATFORM: &str = "openai-platform";
 const KEY: &str = "apikey:openai";
@@ -76,6 +79,7 @@ async fn covered_platform_key_is_automatic_and_admitted_without_a_spending_ask()
         );
         assert_eq!(pick["billing"], "subscription", "{consumer}: {preview}");
     }
+    hold_settings_view(&harness);
     let (frame, page) = user.call("route.settings_page", &json!({})).await;
     assert_eq!(frame, FrameType::Response, "{page}");
     let plan = page["result"]["plans"]
@@ -172,41 +176,6 @@ async fn mixed_platform_keys_admit_only_the_covered_key_for_automatic_work() {
         "{admitted}"
     );
     assert!(tracker.calls.lock().unwrap().is_empty());
-}
-
-#[tokio::test]
-async fn a_gateway_borrowing_platform_models_stays_metered() {
-    let gateway = ListedCredential {
-        id: "gateway:example".into(),
-        auth_method: Some("gateway".into()),
-        categories: vec!["llm-gateway".into()],
-        ..covered_key()
-    };
-    let harness = bench_fixture_with_keys("gateway-platform-models", vec![gateway]);
-    let mut snapshot = catalog();
-    snapshot["login_methods"][0]["auth_methods"] = json!(["gateway"]);
-    publish_plane(&harness, &snapshot, "gateway");
-    load_catalog(&harness, &snapshot);
-    let mason = harness.bind(reserved("prefrontal"), None).await;
-    let (frame, refused) = mason
-        .call(
-            "route.select",
-            &json!({
-                "consumer":"prefrontal.mason", "requirements":{"iq":0}, "detail":true,
-            }),
-        )
-        .await;
-    assert_eq!(frame, FrameType::Error, "{refused}");
-    let user = harness.bind(json!({"kind":"direct"}), None).await;
-    let (frame, picker) = user
-        .call("route.head_choices", &json!({"runner_module":"broca"}))
-        .await;
-    assert_eq!(frame, FrameType::Response, "{picker}");
-    let models = picker["result"]["models"].as_array().unwrap();
-    assert_eq!(models.len(), 1, "{picker}");
-    assert_eq!(models[0]["provider"], PLATFORM, "{picker}");
-    assert_eq!(models[0]["billing"], "per_token", "{picker}");
-    assert_eq!(models[0]["pin_only"], true, "{picker}");
 }
 
 #[tokio::test]
@@ -411,6 +380,16 @@ fn select_pin() -> Value {
         "consumer":"ck-bench", "requirements":{"iq":0},
         "pin":format!("{PLATFORM}/{MODEL}"), "detail":true,
     })
+}
+
+fn hold_settings_view(harness: &Harness) {
+    use crate::settings_page::test_support_tests::{view, MODULE};
+
+    let path = harness.config_path_for_test();
+    let settings = path
+        .exists()
+        .then(|| std::fs::read_to_string(&path).unwrap());
+    crate::settings_page::hold(&path, MODULE, &view(1, settings.as_deref(), None));
 }
 
 fn bench_fixture(label: &str) -> Arc<Harness> {

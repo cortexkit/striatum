@@ -42,14 +42,7 @@ fn an_unmarked_api_key_takes_its_class_from_its_cost_setting() {
             "{basis:?}"
         );
     }
-    // A gateway bills the upstream API's metered rates whatever its row says,
-    // and a sign-in stays plan-covered whatever its row says.
-    assert!(!row_plan_covered(
-        &none,
-        key,
-        &row("gateway", "gateway", ChargeBasis::SubscriptionIncluded),
-        false,
-    ));
+    // A sign-in stays plan-covered whatever its row says.
     assert!(row_plan_covered(
         &none,
         key,
@@ -94,23 +87,26 @@ fn a_subscription_mark_overrides_the_keys_cost_setting() {
 }
 
 #[test]
-fn a_borrowed_route_uses_its_own_marks_and_only_direct_keys_are_covered() {
+fn a_borrowed_route_uses_its_own_marks_for_keys_and_gateways() {
     let key = "fixture-alias/model";
-    let included = row("key", "apikey", ChargeBasis::SubscriptionIncluded);
-    let metered = row("sibling", "apikey", ChargeBasis::MeteredApi);
     let upstream_only = specs(&["fixture-provider"]);
-    assert!(row_plan_covered(&upstream_only, key, &included, true));
-    assert!(!row_plan_covered(&upstream_only, key, &metered, true));
-
     let marked = specs(&["fixture-alias"]);
-    assert!(row_plan_covered(&marked, key, &metered, true));
-    assert!(!row_plan_covered(
-        &specs(&["fixture-alias", "-fixture-alias/model"]),
-        key,
-        &included,
-        true,
-    ));
-    for method in ["gateway", "oauth", "unknown"] {
+    for method in ["apikey", "gateway"] {
+        let included = row("key", method, ChargeBasis::SubscriptionIncluded);
+        let metered = row("sibling", method, ChargeBasis::MeteredApi);
+        let unknown = row("unknown", method, ChargeBasis::Unknown);
+        assert!(row_plan_covered(&upstream_only, key, &included, true));
+        assert!(!row_plan_covered(&upstream_only, key, &metered, true));
+        assert!(!row_plan_covered(&upstream_only, key, &unknown, true));
+        assert!(row_plan_covered(&marked, key, &metered, true));
+        assert!(!row_plan_covered(
+            &specs(&["fixture-alias", "-fixture-alias/model"]),
+            key,
+            &included,
+            true,
+        ));
+    }
+    for method in ["oauth", "unknown"] {
         assert!(!row_plan_covered(
             &marked,
             key,

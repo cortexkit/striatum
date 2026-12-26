@@ -818,7 +818,7 @@ Service speed to request for this provider: `standard`, `fast` or `ultrafast`. O
 
 ### `/providers/subscription`
 
-`true` treats this provider as a flat-rate subscription, so routing may choose its models automatically; it doesn't override an explicit `pin_only: true`. `false` treats it as pay-per-use. Either value overrides the cost setting each API key has in the vault (set in Desktop's Sign-ins & keys or with `ck auth set-charge-basis`). Omit it to use each key's own cost setting: a key marked as included in a subscription is plan-covered, so it is chosen automatically and skips the Spending Tracker check, and a metered or unknown key is pay-per-use. Sign-ins are plan-covered and gateways pay-per-use unless this says otherwise.
+`true` treats this provider as a flat-rate subscription, so routing may choose its models automatically; it doesn't override an explicit `pin_only: true`. `false` treats it as pay-per-use. Either value overrides the cost setting of each API key or company gateway in the vault (set in Desktop's Sign-ins & keys or with `ck auth set-charge-basis`). Omit it to use each credential's own cost setting: a key or gateway marked as included in a subscription can be chosen automatically and skips the Spending Tracker check while the plan pays. Metered or unknown credentials stay pay-per-use. A route that borrows another provider's catalog does not borrow its coverage. Sign-ins are plan-covered unless this setting says otherwise.
 
 ### `/providers/subscription_multiplier`
 

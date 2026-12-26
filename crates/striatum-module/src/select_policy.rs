@@ -20,7 +20,7 @@ pub(crate) struct SelectionPass<'a> {
     pub exclude: &'a [RequestEntry],
     pub operator_exclude: &'a [String],
     pub subscription_keys: &'a std::collections::HashSet<String>,
-    /// Routes an API key serves whose vault cost setting makes it plan-covered.
+    /// Routes a key or gateway serves whose vault cost setting makes it plan-covered.
     pub key_plan_covered: &'a std::collections::HashSet<String>,
     /// Routes that cost nothing.
     pub free_routes: &'a std::collections::HashSet<String>,
@@ -385,8 +385,8 @@ pub(crate) fn prepare_candidates(
                     },
                     |classes| classes.class(fact, priced_per_token),
                 );
-                // A borrowed route's plan key must not clear the built-in
-                // pin-only rule when selection is about to use a metered key.
+                // A covered login on a borrowed route must not clear the
+                // built-in pin-only rule when selection would use a metered login.
                 if (!borrowed || resolved.subscription)
                     && serving
                         .iter()

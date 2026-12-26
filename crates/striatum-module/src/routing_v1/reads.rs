@@ -99,7 +99,7 @@ pub(super) fn consumer_models(
         entry.elo = fact.scores.elo.is_finite().then_some(fact.scores.elo);
         entry.eq = fact.scores.eq.is_finite().then_some(fact.scores.eq);
         // This read describes standing subscription coverage, not whether an
-        // account has quota right now. The settings decide first; an API key's
+        // account has quota right now. The settings decide first; a credential's
         // own cost setting covers a model the settings don't mark.
         let covered = if borrowed {
             alias_plan(&route)

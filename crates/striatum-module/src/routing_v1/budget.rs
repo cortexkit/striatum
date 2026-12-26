@@ -727,10 +727,12 @@ impl Pass {
         let chosen_tier = result["service_tier_chosen"].as_str();
         let method = account["method"].as_str();
         let metered = may_pay_by_use(method);
-        // An API key can draw included quota instead of paying per token.
+        // API keys and gateways can draw included quota instead of paying per token.
         let pays_for_use = |uses_paid_credits| {
             uses_paid_credits
-                || metered && (method != Some("apikey") || !subscription_covers(credential_id))
+                || metered
+                    && (!method.is_some_and(striatum_core::billing::is_api_metered_auth_method)
+                        || !subscription_covers(credential_id))
         };
         match &self.phase {
             Phase::Propose {
