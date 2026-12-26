@@ -1191,12 +1191,12 @@ mod tests {
         )
         .unwrap();
         let (updates, _) = catalog.parts();
-        crate::routing_v1::effort_preview::seed_for_test(
+        crate::routing_v1::efforts::seed_for_test(
             rig.dir.join("routing.sqlite"),
             "openai/gpt-6-sol",
             updates[0].catalog_efforts.clone().unwrap(),
         );
-        let efforts = crate::routing_v1::effort_preview::Efforts {
+        let efforts = crate::routing_v1::efforts::Efforts {
             models: rig.store.get_selection_catalog().unwrap().efforts.clone(),
             ..Default::default()
         };

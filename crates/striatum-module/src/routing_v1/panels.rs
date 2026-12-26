@@ -197,7 +197,7 @@ pub(super) struct EvaluatedSeat {
     pub family: Option<String>,
     /// The scorer's rank within the seat's phase; absent for a random extra draw.
     pub rank: Option<usize>,
-    pub catalog_choice: Option<super::effort_preview::Choice>,
+    pub catalog_choice: Option<super::efforts::Choice>,
 }
 
 /// What a dry-run panel would seat, with the scorer's admission evidence.
@@ -207,7 +207,7 @@ pub(super) struct PanelEvaluation {
     /// Whether a model without a seat is only out of quota, paused or full.
     pub out_of_quota: bool,
     pub funnel: scoring::PanelCandidateFunnel,
-    pub effort_diagnostics: Option<super::effort_preview::Diagnostics>,
+    pub effort_diagnostics: Option<super::efforts::Diagnostics>,
 }
 
 /// Seat a new panel exactly as live selection does, against call-local
@@ -282,7 +282,7 @@ impl Rejected {
 /// Whether the marks that the catalog's publisher set to keep models from a kind
 /// of work give way for a seat that would stay empty: only if one of them can,
 /// and no model without such a mark returns in a moment.
-fn marks_give_way(diagnostics: &super::effort_preview::Diagnostics, rejected: &[Rejected]) -> bool {
+fn marks_give_way(diagnostics: &super::efforts::Diagnostics, rejected: &[Rejected]) -> bool {
     diagnostics.any_can_be_lifted() && !rejected.iter().any(|candidate| candidate.returns_soon)
 }
 
@@ -291,7 +291,7 @@ struct Pass {
     panel: scoring::SelectedPanel,
     seats: Vec<Seat>,
     rejected: Vec<Rejected>,
-    diagnostics: super::effort_preview::Diagnostics,
+    diagnostics: super::efforts::Diagnostics,
 }
 
 struct SeatedPanel {
@@ -300,7 +300,7 @@ struct SeatedPanel {
     /// Present when fewer seats than the policy's width were filled.
     shortfall: Option<PanelShortfall>,
     out_of_quota: bool,
-    diagnostics: super::effort_preview::Diagnostics,
+    diagnostics: super::efforts::Diagnostics,
 }
 
 /// Seat a panel. One that would stay empty is seated once more without the marks
@@ -678,7 +678,7 @@ async fn evaluate_seat(
     deps: &Deps<'_>,
     dry: &DryRun<'_>,
     shared: &super::select::RequestInputs,
-    catalog_choice: Option<&super::effort_preview::Choice>,
+    catalog_choice: Option<&super::efforts::Choice>,
 ) -> Result<SeatAdmission<EvaluatedSeat>, Refusal> {
     // The seat request's requirements are the inert `iq: 0`; the evaluation's
     // demand must match it, as the live seat check reads it from the request.
@@ -871,8 +871,8 @@ fn panel_inputs(
 #[derive(Default)]
 struct CatalogSeats {
     capacities: HashMap<String, String>,
-    choices: HashMap<String, super::effort_preview::Choice>,
-    diagnostics: super::effort_preview::Diagnostics,
+    choices: HashMap<String, super::efforts::Choice>,
+    diagnostics: super::efforts::Diagnostics,
 }
 
 /// What the panels of one task choose from, before the panel's class matters.
@@ -1536,7 +1536,7 @@ fn package_fit(tokens: u64, fact: &striatum_core::ModelFact) -> PanelPackageFit 
 
 #[cfg(test)]
 mod rejection_tests {
-    use super::super::effort_preview::{Diagnostics, Rejection};
+    use super::super::efforts::{Diagnostics, Rejection};
     use super::*;
     use cortexkit_role_routing::errors::PinUnavailableReason;
 

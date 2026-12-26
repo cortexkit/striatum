@@ -1096,10 +1096,10 @@ fn variant_ladder_harness(first_variant: &str, legacy: bool) -> Arc<Harness> {
         config["models"][SETTINGS_LADDER[1]]["pin_only_for"] = json!([]);
     });
     for route in SETTINGS_LADDER {
-        super::effort_preview::seed_for_test(
+        super::efforts::seed_for_test(
             h.store_path(),
             route,
-            super::effort_preview::test_graded("low", &["low", "medium", "high"]),
+            super::efforts::test_graded("low", &["low", "medium", "high"]),
         );
     }
     h.attach_reasoning_catalog(striatum_store::ReasoningCatalog {

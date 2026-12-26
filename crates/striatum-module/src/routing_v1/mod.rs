@@ -46,7 +46,7 @@ mod consumer_descriptions_tests;
 mod consumer_titles_tests;
 pub(crate) mod consumers;
 pub(crate) mod describe;
-pub(crate) mod effort_preview;
+pub(crate) mod efforts;
 #[cfg(test)]
 mod ladder_choices_tests;
 pub(crate) mod lapsed_lists;

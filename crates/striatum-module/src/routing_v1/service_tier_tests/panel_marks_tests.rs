@@ -1,7 +1,7 @@
 //! The catalog's marks and a panel that asks for a service level.
 
 use super::*;
-use crate::routing_v1::effort_preview::{seed_for_test, test_graded};
+use crate::routing_v1::efforts::{seed_for_test, test_graded};
 
 const MARKED: &str = "gpt-example-marked";
 

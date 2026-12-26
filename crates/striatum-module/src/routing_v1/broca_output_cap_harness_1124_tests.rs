@@ -11,7 +11,7 @@ use subc_protocol::FrameType;
 
 use super::conformance_tests::{reserved, Harness, Route};
 use super::consumers;
-use super::effort_preview::{seed_for_test, test_graded};
+use super::efforts::{seed_for_test, test_graded};
 use super::runners::{declarations_from_catalog, DescribeCache};
 use crate::broca_credentials::BrocaCredentials;
 use crate::fusiform_catalog::{decode_catalog_get, PlaneCatalog};

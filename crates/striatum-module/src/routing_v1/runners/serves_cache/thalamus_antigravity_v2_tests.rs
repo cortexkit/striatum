@@ -5,7 +5,7 @@ use subc_protocol::FrameType;
 use super::super::{enrollment, DescribeCache};
 use crate::broca_credentials::BrocaCredentials;
 use crate::routing_v1::conformance_tests::{reserved, Harness};
-use crate::routing_v1::effort_preview::{seed_for_test, test_graded};
+use crate::routing_v1::efforts::{seed_for_test, test_graded};
 
 const MODULE: &str = "thalamus-harness";
 const HARNESS: &str = "antigravity";

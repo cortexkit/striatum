@@ -112,10 +112,10 @@ fn prepare_selection_inputs_preserves_the_catalog_observed_speed_overlay() {
     sibling.variant = Some("low".into());
     store.upsert_fact(&base, FactSource::Override).unwrap();
     store.upsert_fact(&sibling, FactSource::Override).unwrap();
-    crate::routing_v1::effort_preview::seed_for_test(
+    crate::routing_v1::efforts::seed_for_test(
         rig.dir.join("store.db"),
         "observed-caller/fixture",
-        crate::routing_v1::effort_preview::test_graded("high", &["low", "high"]),
+        crate::routing_v1::efforts::test_graded("high", &["low", "high"]),
     );
 
     let observed_at = now_ms().saturating_sub(10_000) as f64;

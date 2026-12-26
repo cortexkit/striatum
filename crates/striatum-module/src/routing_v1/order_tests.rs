@@ -855,7 +855,7 @@ async fn the_answer_carries_route_runner_variant_limits_decision_and_expiry() {
 }
 
 fn seed_code_effort(harness: &Harness) {
-    use super::effort_preview::{seed_for_test, test_graded};
+    use super::efforts::{seed_for_test, test_graded};
     let mut efforts = test_graded("low", &["low", "xhigh"]);
     efforts.workloads.entry("code".into()).or_default().default = Some("xhigh".into());
     seed_for_test(harness.store_path(), CHEAP, efforts);

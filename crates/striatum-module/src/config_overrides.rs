@@ -40,18 +40,18 @@ pub const CONFIG_POLL_INTERVAL: Duration = Duration::from_secs(2);
 #[cfg(test)]
 mod contract_tests;
 mod dormant_models;
+mod entity_rules;
 #[cfg(test)]
 mod managed_settings_tests;
 pub(crate) mod model_limits;
-mod new_shape;
 mod settings_schema;
 pub(crate) mod settings_shape;
+pub(crate) use entity_rules::{RouteCost, SelectionPolicyMemo};
 pub(crate) use model_limits::ModelLimits;
-pub(crate) use new_shape::{RouteCost, SelectionPolicyMemo};
 #[cfg(test)]
 mod automatic_for_tests;
 #[cfg(test)]
-mod new_shape_tests;
+mod entity_rules_tests;
 
 /// A complete, validated document held for the lifetime of one selection. Model
 /// overrides are overlays, not store writes: withdrawing one exposes stored facts
@@ -80,7 +80,7 @@ impl PartialEq for SnapshotKey {
 
 #[derive(Debug)]
 struct CompiledPolicy {
-    entities: new_shape::EntityPolicyIndex,
+    entities: entity_rules::EntityPolicyIndex,
     routing: striatum_core::launch_policy::CompiledRoutingPolicy,
     allocator_default: Arc<striatum_core::accounts::AllocatorPolicy>,
     allocators: BTreeMap<String, Arc<striatum_core::accounts::AllocatorPolicy>>,
@@ -129,7 +129,7 @@ impl CompiledPolicy {
             Arc::new(policy)
         };
         Self {
-            entities: new_shape::EntityPolicyIndex::compile(config),
+            entities: entity_rules::EntityPolicyIndex::compile(config),
             routing: striatum_core::launch_policy::CompiledRoutingPolicy::compile(
                 ModelRoutingPolicyInput {
                     exclude: clean_spec_entries(config.model_routing.exclude.all.clone()),
