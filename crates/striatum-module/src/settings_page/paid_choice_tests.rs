@@ -275,7 +275,7 @@ fn yes_gives_the_edits_of_the_switch_and_no_saves_an_empty_list() {
         assert_eq!(edits(&again), edits(&no), "{text}");
         let back = answered(&no, &subjects, "mint", true);
         assert_eq!(rules(text, &back, "mint").0, Some(false), "{text}");
-        for task in ["work.build", "work.review"] {
+        for task in ["work.build", "work.review", "broca.classifier"] {
             let target = Target::Plan("mint".into());
             let state = |draft: &Draft| {
                 let config = delivered(Some(text), None, draft.edits());

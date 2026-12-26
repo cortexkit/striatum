@@ -213,10 +213,6 @@ pub(super) fn selected(
     };
     let billing = billing.cloned().unwrap_or_default();
     let allowed = |pinned| {
-        if striatum_store::is_classification(task) {
-            // Decision models are chosen without the rule for paid use.
-            return config.route_allowed(task, &route, pinned);
-        }
         config.route_allowed_on_plane(
             task,
             &route,

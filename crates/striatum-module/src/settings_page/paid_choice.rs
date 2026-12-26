@@ -4,7 +4,7 @@
 //! Without an answer the built-in rule lets such a key run only when somebody
 //! names its model. Then a person who has no other key can chat, but every task
 //! is refused. The settings page asks about it, and a refused job names it.
-//! Both use the functions here, so they can't disagree about what is open.
+//! Both use [`waits_for_answer`], so they can't disagree about what is open.
 
 use std::collections::BTreeSet;
 
@@ -39,8 +39,9 @@ pub(crate) struct Pickable<'a> {
     pub keyless: bool,
 }
 
-/// Whether the question is about `task`. A person picks the model of a chat,
-/// and the classifier's tasks may use a paid key without an answer.
+/// Whether the page asks because of `task`. A person picks the model of a chat.
+/// Classification alone opens no question, because a person may never use it:
+/// a refused classification job names the key when there is one to decide about.
 fn concerns(task: &str) -> bool {
     task != HEAD && !crate::routing_v1::classifier::matches_consumer(task)
 }
@@ -72,7 +73,7 @@ pub(crate) fn waits_for_answer(
     billing: &Billing,
     free: &dyn Fn(&str) -> bool,
 ) -> bool {
-    concerns(task)
+    task != HEAD
         && !billing.free
         && !config.route_allowed_on_plane(
             task,
