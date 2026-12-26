@@ -2,7 +2,7 @@
 //! Quota refresh can reconcile these records without admitting a new request.
 
 use super::*;
-use striatum_core::accounts::PoolKey;
+use striatum_core::accounts::{PoolKey, PoolScope};
 
 /// The confirming evidence stored with a block. Its pool key and recovery
 /// set are stored in their own columns, so blocks confirmed before blocks
@@ -510,8 +510,8 @@ enum RouteRecovery {
     /// The whole account recovered: every route fence of the credential
     /// reported before the reading may clear.
     Account,
-    /// The pools this route draws on recovered: only this route clears,
-    /// since the credential's other routes may draw on other pools.
+    /// The pools or windows this route draws on recovered: only this route
+    /// clears, since the credential's other routes may draw on others.
     Route,
 }
 
@@ -560,6 +560,14 @@ fn route_fence_recovery(
     // A credential-wide clear requires newer evidence than every report and
     // recovery of every retained pool, not just the route being scored.
     let reading = quota_reading_for_model(&latest.entry, account, None, &[]);
+    let ended = |block: &AccountPoolFenceRow| {
+        serde_json::from_str::<Fence>(&block.evidence.fence_json).is_ok_and(|mut evidence| {
+            evidence.pool = block.pool_key.clone();
+            evidence.recovery_set = block.recovery_set.clone();
+            evidence.observed_at_ms = evidence.observed_at_ms.max(newest_report);
+            block_end(&evidence, reading.as_ref(), now_ms, &policy).is_some()
+        })
+    };
     let recovered = if blocks.is_empty() {
         crate::credential_fences::fresh_headroom_after_for_account(
             quota,
@@ -569,17 +577,37 @@ fn route_fence_recovery(
             &policy,
         )
     } else {
-        blocks.iter().all(|block| {
-            serde_json::from_str::<Fence>(&block.evidence.fence_json).is_ok_and(|mut evidence| {
-                evidence.pool = block.pool_key.clone();
-                evidence.recovery_set = block.recovery_set.clone();
-                evidence.observed_at_ms = evidence.observed_at_ms.max(newest_report);
-                block_end(&evidence, reading.as_ref(), now_ms, &policy).is_some()
-            })
-        })
+        blocks.iter().all(ended)
     };
     if recovered {
-        RouteRecovery::Account
+        return RouteRecovery::Account;
+    }
+    // What meters only another model family says nothing about this route, and it
+    // can stay spent for a week, as a Claude plan's Fable window does.
+    let family = policy.family_for_model(&fence.model);
+    let mut own_blocks = blocks
+        .iter()
+        .filter(|block| {
+            !matches!(
+                block.pool_key.as_ref().map(|key| &key.scope),
+                Some(PoolScope::Family(metered)) if *metered != family
+            )
+        })
+        .peekable();
+    let recovered = if own_blocks.peek().is_none() {
+        crate::credential_fences::fresh_headroom_after_for_model(
+            quota,
+            account,
+            &fence.model,
+            newest_report,
+            now_ms,
+            &policy,
+        )
+    } else {
+        own_blocks.all(ended)
+    };
+    if recovered {
+        RouteRecovery::Route
     } else {
         RouteRecovery::Unproven
     }
