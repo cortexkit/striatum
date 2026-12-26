@@ -1679,7 +1679,7 @@ struct RoutingConfigFile {
     concurrency: crate::concurrency_caps::CapSettings,
     #[serde(flatten)]
     model_routing: ModelRoutingSection,
-    /// Lower catalog token limits by provider, model, workload, or attributed Alfonso.
+    /// Limit tokens by provider, model, workload, or attributed Alfonso, never above what the Model Catalog states. A limit from a workspace or project settings file comes before your general ones, also when it is higher.
     #[serde(default)]
     #[schemars(title = "Model token limits")]
     model_limits: model_limits::ModelLimits,
@@ -1695,7 +1695,7 @@ struct RoutingConfigFile {
     #[serde(default)]
     #[schemars(title = "Runners routing may use")]
     runners: Vec<RunnerPolicy>,
-    /// Allow these callers to mark a model choice as made by the user.
+    /// Allow these callers to mark the model that a job names. A marked model may use the quota kept free by `keep_free_percent`, whether a person or an agent named it.
     #[serde(default = "default_pin_origin_callers")]
     #[schemars(title = "Callers allowed to mark user choices")]
     pin_origin_callers: Vec<String>,
@@ -1876,17 +1876,22 @@ impl LiveConfig {
             })
     }
 
+    /// The account policies that `role.describe` shows to every caller. They
+    /// leave out who is named in them: an account id can be the person's email
+    /// address.
     pub(crate) fn effective_account_policies(&self) -> serde_json::Value {
         serde_json::Value::Object(
             self.config
                 .providers
                 .keys()
                 .map(|provider| {
-                    (
-                        provider.clone(),
-                        serde_json::to_value(self.allocator_policy(provider))
-                            .expect("account policy serializes"),
-                    )
+                    let mut policy = serde_json::to_value(self.allocator_policy_ref(provider))
+                        .expect("account policy serializes");
+                    if let Some(members) = policy.as_object_mut() {
+                        members.remove("account_order");
+                        members.remove("account_request_principals");
+                    }
+                    (provider.clone(), policy)
                 })
                 .collect(),
         )

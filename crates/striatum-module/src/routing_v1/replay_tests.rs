@@ -410,9 +410,10 @@ pub(super) fn project_recorded_limits(bytes: &[u8], recording: &[u8]) -> Vec<u8>
     serde_json::to_vec(&observed).unwrap()
 }
 
-// The frozen describe reply recorded members that had no effect: spending caps
-// and the retry delay for an unknown reset. Remove only those from the expected
-// policies; the actual reply must omit them.
+// The frozen describe reply recorded members that had no effect, spending caps
+// and the retry delay for an unknown reset, and two that can name a person's
+// accounts and callers. Remove only those from the expected policies; the actual
+// reply must omit them.
 fn project_removed_policy_members(expected: &mut Value) {
     let mut projected = 0;
     for case in expected["cases"].as_array_mut().unwrap() {
@@ -431,6 +432,8 @@ fn project_removed_policy_members(expected: &mut Value) {
                 assert!(policy
                     .remove("unknown_reset_retry_ms")
                     .is_some_and(|delay| delay.is_i64()));
+                assert!(policy.remove("account_order").is_some());
+                assert!(policy.remove("account_request_principals").is_some());
                 projected += 1;
             }
         }

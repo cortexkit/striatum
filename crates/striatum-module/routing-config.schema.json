@@ -456,7 +456,7 @@
           "x-ck-required": false
         },
         "runners": {
-          "description": "Replace the global runner list for this consumer and its dotted subgroups. An empty list disables all runners.",
+          "description": "Replace the global runner list for this consumer and its dotted subgroups. An empty list disables all runners. A workspace or project settings file can only narrow this list.",
           "items": {
             "$ref": "#/$defs/ConsumerRunnerPolicy",
             "description": "One module that can run the selected model.",
@@ -821,10 +821,10 @@
         },
         "weekly_reserve_percent": {
           "default": 1.0,
-          "description": "Share of each weekly quota no request may use, 0 to 100 percent.",
+          "description": "Weekly quota for running conversations only; `floors` stops them, too.",
           "maximum": 100,
           "minimum": 0,
-          "title": "Weekly quota always kept free (%)",
+          "title": "Weekly quota kept from new conversations (%)",
           "type": "number",
           "x-ck-apply": "live",
           "x-ck-layers": [
@@ -1590,10 +1590,10 @@
           "x-ck-required": false
         },
         "weekly_reserve_percent": {
-          "description": "Share of each weekly quota no request may use, 0 to 100 percent. Leave unset to use the default account setting.",
+          "description": "Weekly quota for running conversations only; `floors` stops them, too. Leave unset to use the default account setting.",
           "maximum": 100,
           "minimum": 0,
-          "title": "Weekly quota always kept free (%)",
+          "title": "Weekly quota kept from new conversations (%)",
           "type": "number",
           "x-ck-apply": "live",
           "x-ck-inherits": "/accounts/weekly_reserve_percent",
@@ -1656,7 +1656,7 @@
         },
         "keep_free_percent": {
           "default": 0.0,
-          "description": "Reserve this percentage of each account's weekly quota for operator-facing sessions, from 0 to 100. Background work doesn't start on an account that has no more than this left. Work that has already started may finish there.",
+          "description": "Reserve this percentage of each account's weekly quota for operator-facing sessions, from 0 to 100. Background work whose model routing chooses doesn't start on an account that has no more than this left. Work that has already started may finish there, and a job that names its model may use the share, also when an agent named it.",
           "title": "Weekly quota kept free for agents (%)",
           "type": "number",
           "x-ck-apply": "live",
@@ -2237,7 +2237,7 @@
       "default": {
         "alfonsos": {}
       },
-      "description": "Lower catalog token limits by provider, model, workload, or attributed Alfonso.",
+      "description": "Limit tokens by provider, model, workload, or attributed Alfonso, never above what the Model Catalog states. A limit from a workspace or project settings file comes before your general ones, also when it is higher.",
       "title": "Model token limits",
       "x-ck-apply": "live",
       "x-ck-fleet": true,
@@ -2318,7 +2318,7 @@
       "default": [
         "reserved:prefrontal"
       ],
-      "description": "Allow these callers to mark a model choice as made by the user.",
+      "description": "Allow these callers to mark the model that a job names. A marked model may use the quota kept free by `keep_free_percent`, whether a person or an agent named it.",
       "items": {
         "description": "Full identity of one trusted caller.",
         "type": "string",

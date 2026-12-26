@@ -40,7 +40,7 @@ How routing chooses which of your accounts serves each conversation.
 
 ## accounts.weekly_reserve_percent
 
-Share of each weekly quota that no request may use, from 0 to 100 percent. Default: `1`. Set to `0` to use all quota that the provider still reports as available. Where saved resets are used when work would stop, work may use up the default share before it stops. A share that you set here always stays, even if you set `1`.
+Share of each weekly quota that new conversations leave free, from 0 to 100 percent. A conversation that already runs on the account goes on there, to keep its prompt cache. For a limit that stops running conversations as well, use `accounts.floors`. Default: `1`. Set to `0` to use all quota that the provider still reports as available. Where saved resets are used when work would stop, new work may use up the default share before it stops, but never a share that you set here, even if you set `1`.
 
 ## catalog
 
@@ -92,7 +92,7 @@ Always use this model in the project, as provider/model or provider/model:varian
 
 ## consumers.*.runners.*
 
-A runner module this consumer may use. A consumer's `runners` list replaces the global list, including automatically enrolled runners: omit a runner to keep this consumer's work off it, or use an empty list to allow no runner. The first listed runner that can serve the chosen route is named.
+A runner module this consumer may use. A consumer's `runners` list replaces the global list, including automatically enrolled runners: omit a runner to keep this consumer's work off it, or use an empty list to allow no runner. The first listed runner that can serve the chosen route is named. A workspace or project settings file can only narrow your list for a consumer: it can't add a runner, a harness or a route that the list leaves out.
 
 ## consumers.*.runners.*.routes
 
@@ -318,7 +318,7 @@ Number of leading models to select, from 1 to 8.
 
 ## pin_origin_callers
 
-Full caller identities allowed to mark a model choice as made by the user. An empty list allows nobody.
+Full caller identities whose jobs may use the quota that `providers.*.keep_free_percent` keeps free when they name their model. It doesn't matter whether a person or an agent named it. An empty list allows nobody.
 
 ## providers
 

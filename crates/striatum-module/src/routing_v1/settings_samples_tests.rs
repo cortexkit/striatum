@@ -251,7 +251,7 @@ async fn live_handlers_match_route_settings_samples() {
                 "request": {"method":"role.describe", "params":params},
                 "reply": {"result":{"account_policies":policies}},
             }),
-            without_removed_retry_delay(recorded.clone()),
+            without_removed_members(recorded.clone()),
             "{name}"
         );
         samples.insert(name, recorded);
@@ -453,19 +453,20 @@ fn recorded_accounts(name: &str) -> Value {
 }
 
 /// The published account samples hold the retry delay for an unknown reset,
-/// which had no effect. The reply must omit it and keep every other member.
-fn without_removed_retry_delay(mut sample: Value) -> Value {
+/// which had no effect, and two members that can name a person's accounts and
+/// callers. The reply must omit these and keep every other member.
+fn without_removed_members(mut sample: Value) -> Value {
     let policies = sample["reply"]["result"]["account_policies"]
         .as_object_mut()
         .unwrap();
     for policy in policies.values_mut() {
+        let policy = policy.as_object_mut().unwrap();
         assert_eq!(
-            policy
-                .as_object_mut()
-                .unwrap()
-                .remove("unknown_reset_retry_ms"),
+            policy.remove("unknown_reset_retry_ms"),
             Some(json!(900_000))
         );
+        assert!(policy.remove("account_order").is_some());
+        assert_eq!(policy.remove("account_request_principals"), Some(json!([])));
     }
     sample
 }

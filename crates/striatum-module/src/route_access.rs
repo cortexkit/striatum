@@ -36,6 +36,11 @@ pub(crate) enum Callers {
     Module(&'static str),
     /// One module, or the person.
     ModuleOrPerson(&'static str),
+    /// Any module on a route of its own, and the person. A runner and the module
+    /// given here also pass under a scope, because they ask on the route of the
+    /// work they do. Any other scoped route is an agent's, opened directly or
+    /// passed on by a module.
+    ModulesOrPerson(&'static str),
     /// A runner. A module that routing hasn't read yet is asked to come back.
     Runner,
     /// One module, for a decision that it selected itself.
@@ -102,7 +107,13 @@ pub(crate) const RULES: &[Rule] = &[
     // before it got an admission. Hardly anybody sends it, but nothing else
     // closes such a card. The handler touches the caller's own runs only.
     rule(account_selection::ACCOUNT_RELEASE_OP, Callers::Runner),
-    rule(ops::ROUTE_ACCOUNT_STATUS, Callers::Anyone),
+    // Runners ask before they warm a prompt cache, and Agent Coordination before
+    // it resumes a waiting worker. The answer says how full a named account is
+    // and which of its logins need attention, which no agent has to know.
+    rule(
+        ops::ROUTE_ACCOUNT_STATUS,
+        Callers::ModulesOrPerson(COORDINATION),
+    ),
     rule(ops::ROUTE_HEAD_CHOICES, Callers::Anyone),
     rule(
         ops::ROUTE_POOL_BLOCK,
@@ -173,9 +184,20 @@ pub(crate) fn refusal(
         }
         Callers::ModuleOrPerson(module) => (!is_module(caller, module) && !caller.is_person())
             .then(|| not_permitted(operation, &format!("{module} and the person"), caller)),
-        Callers::Runner => routing_v1::accounts::require_runner(caller, deps)
-            .err()
-            .map(error_body),
+        Callers::ModulesOrPerson(module)
+            if caller.is_person()
+                || is_module(caller, module)
+                || (caller.scope_authority.is_none()
+                    && caller.binding_is_current()
+                    && caller.attested_module().is_some()) =>
+        {
+            None
+        }
+        Callers::Runner | Callers::ModulesOrPerson(_) => {
+            routing_v1::accounts::require_runner(caller, deps)
+                .err()
+                .map(error_body)
+        }
         Callers::SelectingModule(module) if !is_module(caller, module) => {
             Some(not_permitted(operation, module, caller))
         }

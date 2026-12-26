@@ -84,7 +84,7 @@ To allow it for some callers only, name them in `automatic_for` instead. Every o
 }
 ```
 
-**Choose which runner a project uses.** A workspace or project may change runner placement, service speed and token limits (see `/model_limits`), and nothing else. Put them in `.cortexkit/striatum.jsonc` at the workspace or project root. The runner must either be listed in your own settings or be enrolled automatically from the CortexKit service's list of modules. A workspace file counts only when the workspace's folder is approved in Agents and Projects (`ck workspaces root` approves it after you confirm); an unapproved workspace's file is ignored:
+**Choose which runner a project uses.** A workspace or project may change runner placement, service speed and token limits (see `/model_limits`), and nothing else. Put them in `.cortexkit/striatum.jsonc` at the workspace or project root. The runner must either be listed in your own settings or be enrolled automatically from the CortexKit service's list of modules. If your own settings have a runner list for the task, the file can only narrow it: it can't add a runner, a harness or a provider that your list leaves out. A workspace file counts only when the workspace's folder is approved in Agents and Projects (`ck workspaces root` approves it after you confirm); an unapproved workspace's file is ignored:
 
 ```jsonc
 {
@@ -96,7 +96,7 @@ To allow it for some callers only, name them in `automatic_for` instead. Every o
 }
 ```
 
-**Reserve quota for your own sessions.** Keep 20% of a provider's weekly quota free for the agent sessions you talk to, so background workers can't use it up:
+**Reserve quota for your own sessions.** Keep 20% of a provider's weekly quota free for the agent sessions you talk to, so background workers whose model routing picks can't use it up:
 
 ```jsonc
 {
@@ -155,7 +155,7 @@ Routing doesn't need `history.db` to work. If the file is missing, damaged, or d
 
 Retention settings decide how long most records stay (see `/retention`). When your computer's clock has moved by more than a day, routing deletes nothing until the clock has been steady for an hour, so a wrong date doesn't cost you the history. The files aren't encrypted; anyone who can read your user account's files can read them.
 
-**Who can change what.** Your own settings file can change everything. A workspace or project settings file can change only a consumer's runners and service speeds, and the token limits of providers and models. If a project's file sets anything else, the CortexKit service leaves those lines out and uses the rest; a workspace's file is refused as a whole. A project's file is a preference, not a protection: it can't forbid a provider, and it doesn't change which models a person can choose for a chat. To steer the work that agents delegate in a project, name the allowed providers in `/consumers/runners/routes`. A request can't pick a project for itself: routing uses the project the CortexKit service attaches to the caller. Only you can preview decisions and lift a block on a login or a model, on this computer or on a paired device. An agent's session can't. A recorded decision is shown only to the module that asked for it and to you. An agent you talk to can read routing's list of current problems, which names logins by their ID. Only the callers listed in `/pin_origin_callers` can mark a model choice as made by you.
+**Who can change what.** Your own settings file can change everything. A workspace or project settings file can change only a consumer's runners and service speeds, and the token limits of providers and models. If a project's file sets anything else, the CortexKit service leaves those lines out and uses the rest; a workspace's file is refused as a whole. A project's file is a preference, not a protection: it can't forbid a provider, and it doesn't change which models a person can choose for a chat. To steer the work that agents delegate in a project, name the allowed providers in `/consumers/runners/routes`. What you allow for a task there in your own settings holds in every project: a workspace or project file can only narrow it, and when it leaves nothing of it, the task is refused with a message that names the file. A request can't pick a project for itself: routing uses the project the CortexKit service attaches to the caller. Only you can preview decisions and lift a block on a login or a model, on this computer or on a paired device. An agent's session can't. A recorded decision is shown only to the module that asked for it and to you. An agent you talk to can read routing's list of current problems, which names logins by their ID. Any module can ask how full an account is if it knows the account's ID, and so can you; an agent's session can't. The description of routing that everybody can read names no account. Only the callers listed in `/pin_origin_callers` can let a job that names its model use the quota you keep free for your own sessions.
 
 **Approvals.** Routing asks for no approvals. It runs nothing and sends nothing to providers; it only answers which model and account to use.
 
@@ -181,7 +181,7 @@ These rules apply unless you set different ones for a provider.
 
 ### `/accounts/floors`
 
-Minimum remaining quota for individual quota pools. Routing doesn't start new work on an account whose remaining quota in a pool is below that pool's floor. A list of entries with the fields below. Default: empty.
+Minimum remaining quota for individual quota pools. Routing doesn't start new work on an account whose remaining quota in a pool is below that pool's floor, and a conversation that already runs there leaves the account at its next request. A list of entries with the fields below. Default: empty.
 
 ### `/accounts/floors/model`
 
@@ -238,7 +238,7 @@ By default, routing keeps conversations on their account (`sticky`).
 
 ### `/accounts/weekly_reserve_percent`
 
-Share of each weekly quota that no request may use, from 0 to 100 percent. Default: `1`. Setting it to `0` does not lift a provider-reported quota limit. Where saved resets are used when work would stop, work may use up the default share before it stops; a share that you set yourself always stays.
+Share of each weekly quota that new conversations leave free, from 0 to 100 percent. A conversation that already runs on the account goes on there, to keep its prompt cache, and can use up this share. For a limit that stops running conversations as well, use `/accounts/floors`. Default: `1`. Setting it to `0` does not lift a provider-reported quota limit. Where saved resets are used when work would stop, new work may use up the default share before it stops, but never a share that you set yourself.
 
 ### `/catalog`
 
@@ -374,7 +374,7 @@ Name of the module you prefer to run this consumer's models.
 
 ### `/consumers/runners`
 
-Replaces the global runner list, including automatically enrolled runners, for this consumer and its dotted names. List only the runners you want it to use, in order of preference. An empty list allows no runner. This setting can also be set in a workspace or project file. Each entry has the fields below.
+Replaces the global runner list, including automatically enrolled runners, for this consumer and its dotted names. List only the runners you want it to use, in order of preference. An empty list allows no runner. This setting can also be set in a workspace or project file, but such a file can only narrow your own list: an entry counts only for the runners, harnesses and routes that your list allows as well. Each entry has the fields below.
 
 ### `/consumers/runners/harness`
 
@@ -382,7 +382,7 @@ Limit this entry to one of the runner's named execution environments.
 
 ### `/consumers/runners/module`
 
-Name of the runner module. Required in each entry. In a workspace or project file, the module must either be in your global `/runners` list or be enrolled automatically from the CortexKit service's list of modules.
+Name of the runner module. Required in each entry. In a workspace or project file, the module must either be in your global `/runners` list or be enrolled automatically from the CortexKit service's list of modules, and your own list for this consumer, if you have one, must name it, too.
 
 ### `/consumers/runners/routes`
 
@@ -426,7 +426,7 @@ Minimum fit, from 0 to 1, for choosing a fallback model when no model meets the 
 
 ### `/model_limits`
 
-Lower token limits by `provider` or `provider/model`. Routing excludes models that cannot meet a request's declared context or output needs. It looks for each limit separately: first in the attributed Alfonso's rules, then in workspace and project rules, then in global rules. Within any of those groups, a model entry wins over a provider entry.
+Token limits by `provider` or `provider/model`. Routing excludes models that cannot meet a request's declared context or output needs. It looks for each limit separately: first in the attributed Alfonso's rules, then in workspace and project rules, then in global rules. Within any of those groups, a model entry wins over a provider entry. A workspace's or project's limit comes before your general rule, so it also wins when it is higher. No rule can raise a limit above what the Model Catalog states for the model.
 
 ### `/model_limits/context_tokens`
 
@@ -710,7 +710,7 @@ Number of leading models to select, from 1 to 8. Required when `/panels/spec` is
 
 ### `/pin_origin_callers`
 
-The callers allowed to mark a model choice as made by you, each written as the caller's full identity as the CortexKit service reports it. A choice marked this way is treated as your own pick rather than an automatic one. An empty list allows nobody. Default: Agent Coordination only.
+The callers whose jobs may use the quota that `/providers/keep_free_percent` keeps free when they name their model, each written as the caller's full identity as the CortexKit service reports it. Agent Coordination marks every job that names a model this way, whether you named it or an agent did. An empty list allows nobody. Default: Agent Coordination only.
 
 ### `/providers`
 
@@ -774,7 +774,7 @@ How routing chooses which of this provider's accounts serves each conversation, 
 
 ### `/providers/accounts/weekly_reserve_percent`
 
-This provider's weekly quota reserve, from 0 to 100 percent. Omit it to use `/accounts/weekly_reserve_percent`. Unlike `/providers/keep_free_percent`, this reserve applies to all requests.
+This provider's weekly quota reserve, from 0 to 100 percent. Omit it to use `/accounts/weekly_reserve_percent`. Unlike `/providers/keep_free_percent`, this reserve also holds for the sessions you talk to. Like the general one, it keeps only new conversations away; `/providers/accounts/floors` stops running ones, too.
 
 ### `/providers/automatic_for`
 
@@ -786,7 +786,7 @@ When a saved quota reset counts as an extra weekly window in the price of this p
 
 ### `/providers/keep_free_percent`
 
-Percentage of each account's weekly quota to keep free for the sessions you talk to directly, from 0 to 100. It counts for each account by itself, and only for the weekly quota: a background worker doesn't start on an account that has no more than this left, even while another account of the plan has plenty. Work that has already started may finish on its account. If it has to move to another account in the middle, it uses the kept share only when no account outside it is free. Your own sessions can always use the share, and so can work for which you named the model in the settings. Credit you bought isn't spent to protect the share: it comes in only when no account has weekly quota left. A changed percentage counts at once. Workers are also refused when no account of the plan has a quota reading and this is above 0, because nobody can tell then whether that share is left; the refusal says so. Default: `0`.
+Percentage of each account's weekly quota to keep free for the sessions you talk to directly, from 0 to 100. It counts for each account by itself, and only for the weekly quota: a background worker doesn't start on an account that has no more than this left, even while another account of the plan has plenty. Work that has already started may finish on its account. If it has to move to another account in the middle, it uses the kept share only when no account outside it is free. The share is kept from work whose model routing picks. Your own sessions can always use it. So can work for which the settings name the model, and a job that names its model itself, whether you named it or an agent did for you (see `/pin_origin_callers`). Credit you bought isn't spent to protect the share: it comes in only when no account has weekly quota left. A changed percentage counts at once. Workers are also refused when no account of the plan has a quota reading and this is above 0, because nobody can tell then whether that share is left; the refusal says so. Default: `0`.
 
 ### `/providers/models`
 
@@ -970,7 +970,7 @@ Two values follow the sentence: `pricingReady` says whether the prices have arri
 
 - **Model Catalog:** routing keeps the models it already knows and retries. Until the first catalog has loaded, model pickers get a "not ready, try again" answer.
 - **Credential Vault:** routing keeps the last list of logins it saw, restored from its store after a restart. Before it has any list, account requests get a "try again in 3 seconds" answer.
-- **Usage Limits:** routing keeps serving without quota information. An account with no quota reading counts as available. A reading stops counting after 20 minutes, or after 30 minutes when Usage Limits itself passed it on as an older value. From then on the account is used only when no other subscription account can take the work, and not while its last reading shows a used-up limit that hasn't reset yet. Credits and pay-per-use keys still come after that. If `/providers/keep_free_percent` is above 0, workers are refused on accounts with no reading that counts.
+- **Usage Limits:** routing keeps serving without quota information. An account with no quota reading counts as available. A reading stops counting after 20 minutes, or after 30 minutes when Usage Limits itself passed it on as an older value. From then on the account is used only when no other subscription account can take the work, and not while its last reading shows a used-up limit that hasn't reset yet. Credits and pay-per-use keys still come after that. If `/providers/keep_free_percent` is above 0, workers whose model routing picks are refused on accounts with no reading that counts.
 - **Spending Tracker:** routing prices subscriptions with `/providers/subscription_multiplier` or `/subscription_multipliers` instead, or with a value of 1 when neither is set.
 
 **Common problems.**
@@ -980,7 +980,7 @@ Two values follow the sentence: `pricingReady` says whether the prices have arri
 - **A new model is never chosen automatically.** Routing chooses a model automatically only once it has a quality score from the Model Catalog or from `/models/elo`. Models the catalog marks as deprecated are refused.
 - **A model or provider is skipped for a while.** After `/consecutive_terminal_failure_threshold` failed sends in a row, routing avoids the route for ten minutes, doubling up to one hour. A successful run resets the count.
 - **A model isn't chosen because it was reported as retired, but it still works.** Routing stops using a model when a provider answers that it's gone. If that was wrong, run `ck striatum fences clear --model <provider/model>`.
-- **A conversation stays on a nearly full account.** This is intended: routing moves a conversation only when the provider refuses the account for a limit, to keep its prompt cache. Use `/accounts/floors` or `/accounts/soft_quota_remaining_percent` to steer new conversations away from accounts earlier.
+- **A conversation stays on a nearly full account.** This is intended: routing moves a conversation only when the provider refuses the account for a limit, to keep its prompt cache. Use `/accounts/weekly_reserve_percent` or `/accounts/soft_quota_remaining_percent` to steer new conversations away from accounts earlier, and `/accounts/floors` for a limit that running conversations respect, too.
 - **A workspace or project settings file has no effect.** Those files may set only `/consumers/runners`, `/consumers/service_tier`, `/consumers/service_tiers` and `/model_limits` without `/model_limits/alfonsos`. Anything else in a project's file is left out, and a workspace's file with such a line is refused as a whole; `ck config status` shows which.
 - **Your settings file is rejected.** Run `ck config status`: the CortexKit service names the setting at fault.
 - **Routing says that the disk is full or that its database is locked.** Free some space, or close the program that holds `store.db` open. Routing tries again by itself, so you don't have to restart it.

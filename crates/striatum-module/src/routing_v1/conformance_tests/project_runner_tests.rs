@@ -647,6 +647,211 @@ async fn project_routes_and_harnesses_cannot_widen_a_global_entry() {
     );
 }
 
+const OTHER_MODEL: &str = "anthropic/model-b";
+const SETTINGS_FILE: &str = ".cortexkit/striatum.jsonc";
+
+fn request_for(consumer: &str, model: &str) -> Value {
+    let mut params = request(consumer);
+    params["pin"] = json!(model);
+    params
+}
+
+/// The refusal must name the settings file, in its message and for each entry.
+fn assert_project_file_refused(reply: &(FrameType, Value)) {
+    assert_eq!(reply.0, FrameType::Error, "{}", reply.1);
+    let reply = &reply.1;
+    assert_eq!(reply["code"], "no_route", "{reply}");
+    assert_eq!(reply["detail"]["reason"], "harness_unavailable", "{reply}");
+    assert!(
+        reply["message"].as_str().unwrap().contains(SETTINGS_FILE),
+        "{reply}"
+    );
+    for row in reply["detail"]["runners"].as_array().unwrap() {
+        assert_eq!(row["filter"], "project_settings", "{reply}");
+        assert!(
+            row["message"].as_str().unwrap().contains(SETTINGS_FILE),
+            "{reply}"
+        );
+    }
+}
+
+/// The view of a project whose settings come from its workspace's file.
+fn workspace_view(user: &Value, layer: &Value) -> subc_protocol::config::ConfigView {
+    use subc_protocol::config::{ConfigLayer, ConfigLayerSnapshot, Layer};
+    let mut view = crate::managed_settings::test_daemon::project_view(user, ID, layer);
+    for source in view.sources.values_mut() {
+        if *source == Layer::Project {
+            *source = Layer::Workspace;
+        }
+    }
+    view.layers.pop();
+    let mut snapshot = ConfigLayerSnapshot::file(
+        crate::DEFAULT_MODULE_ID,
+        ConfigLayer::Workspace,
+        "/ignored/workspace/striatum.jsonc",
+        Some(serde_json::to_vec(layer).unwrap()),
+    );
+    snapshot.project_id = Some(ID.into());
+    snapshot.workspace_id = Some("example-workspace".into());
+    view.layers.push(snapshot);
+    view
+}
+
+#[tokio::test]
+async fn a_project_cannot_widen_a_tasks_own_list() {
+    use subc_protocol::config::ConfigGetReply;
+
+    let harness = fixture_with_runners(&HARNESSES);
+    let mut user = Value::Null;
+    harness.edit_config(|config| {
+        config["consumers"][MASON]["runners"] = json!([{"module":"broca","routes":[OTHER_MODEL]}]);
+        config["consumers"]["prefrontal.sidekick"]["runners"] = json!([agent("pi")]);
+        user = config.clone();
+    });
+    let daemon = harness.project_daemon().await;
+    let caller = harness.bind(reserved(fixture::CONSUMER), Some(ID)).await;
+    // Routing fetches a changed view again only for a project it has read.
+    daemon.no_overrides(ID);
+    result(
+        caller
+            .call("route.select", &request_for(MASON, OTHER_MODEL))
+            .await,
+    );
+    for workspace in [false, true] {
+        let set = |layer: Value| {
+            if workspace {
+                let view = workspace_view(&user, &layer);
+                daemon.deliver(ID, ConfigGetReply::new(Some(view), None));
+            } else {
+                daemon.set(ID, layer);
+            }
+        };
+        // An entry without routes keeps the person's routes for the task, also
+        // next to a runner that the person's list doesn't name.
+        for runners in [
+            json!([{"module":"broca"}]),
+            json!([agent("claude-code"), {"module":"broca","routes":["anthropic"]}]),
+        ] {
+            set(runner_layer(MASON, runners));
+            daemon.changed(ID).await;
+            let kept = result(
+                caller
+                    .call("route.select", &request_for(MASON, OTHER_MODEL))
+                    .await,
+            );
+            assert_eq!(kept["runner"]["module"], "broca", "{kept}");
+            let refused = caller
+                .call("route.select", &request_for(MASON, MODEL))
+                .await;
+            assert_eq!(refused.0, FrameType::Error, "{}", refused.1);
+        }
+        // Nothing is left of these, and no wider list steps in.
+        for (consumer, runners) in [
+            (MASON, json!([agent("claude-code")])),
+            (MASON, json!([{"module":"broca","routes":[MODEL]}])),
+            (
+                "prefrontal.sidekick.review",
+                json!([{"module":"broca"}, agent("claude-code")]),
+            ),
+        ] {
+            set(runner_layer(consumer, runners));
+            daemon.changed(ID).await;
+            for model in [MODEL, OTHER_MODEL] {
+                assert_project_file_refused(
+                    &caller
+                        .call("route.select", &request_for(consumer, model))
+                        .await,
+                );
+            }
+        }
+        // The bare entry gets the one harness that the person named.
+        set(runner_layer(
+            "prefrontal.sidekick.review",
+            json!([{"module":AGENT}]),
+        ));
+        daemon.changed(ID).await;
+        assert_agent(
+            &result(
+                caller
+                    .call("route.select", &request("prefrontal.sidekick.review"))
+                    .await,
+            ),
+            "pi",
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_project_narrows_a_task_without_its_own_list() {
+    let harness = fixture_with_runners(&HARNESSES);
+    let daemon = harness.project_daemon().await;
+    daemon.set(
+        ID,
+        runner_layer(
+            MASON,
+            json!([
+                {"module":"broca","routes":[OTHER_MODEL]},
+                {"module":AGENT,"harness":"pi","routes":[MODEL]}
+            ]),
+        ),
+    );
+    let caller = harness.bind(reserved(fixture::CONSUMER), Some(ID)).await;
+    let other = result(
+        caller
+            .call("route.select", &request_for(MASON, OTHER_MODEL))
+            .await,
+    );
+    assert_eq!(other["runner"]["module"], "broca", "{other}");
+    assert_agent(
+        &result(caller.call("route.select", &request(MASON)).await),
+        "pi",
+    );
+}
+
+#[tokio::test]
+async fn the_declared_runner_keeps_the_routes_of_the_tasks_own_list() {
+    for (own, project, serves) in [
+        // The person's entry for the declared runner, hidden by the project's list.
+        (
+            json!([{"module":"broca","routes":[OTHER_MODEL]}]),
+            Some(json!([agent("pi")])),
+            true,
+        ),
+        // The person's list names another runner only.
+        (json!([{"module":AGENT,"routes":[OTHER_MODEL]}]), None, true),
+        (
+            json!([{"module":AGENT,"routes":[OTHER_MODEL]}]),
+            Some(json!([agent("pi")])),
+            true,
+        ),
+        // An empty list allows no runner at all.
+        (json!([]), Some(json!([agent("pi")])), false),
+    ] {
+        let case = format!("{own} with {project:?}");
+        let harness = mason_declared_on_broca();
+        harness.edit_config(|config| config["consumers"][MASON]["runners"] = own);
+        let daemon = harness.project_daemon().await;
+        match project {
+            Some(runners) => daemon.set(ID, runner_layer(MASON, runners)),
+            None => daemon.no_overrides(ID),
+        }
+        let caller = harness.bind(reserved("prefrontal"), Some(ID)).await;
+        let select = |model: &str| {
+            let mut params = mason_request();
+            params["pin"] = json!(model);
+            params
+        };
+        let refused = caller.call("route.select", &select(MODEL)).await;
+        assert_eq!(refused.0, FrameType::Error, "{case}: {}", refused.1);
+        let reply = caller.call("route.select", &select(OTHER_MODEL)).await;
+        if serves {
+            assert_eq!(result(reply)["runner"]["module"], "broca", "{case}");
+        } else {
+            assert_eq!(reply.0, FrameType::Error, "{case}: {}", reply.1);
+        }
+    }
+}
+
 #[tokio::test]
 async fn project_may_choose_an_auto_enrolled_verified_runner() {
     let harness = fixture_with_runners(&HARNESSES);
