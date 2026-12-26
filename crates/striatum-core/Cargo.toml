@@ -13,3 +13,4 @@ serde_json = { workspace = true }
 # SHA-256 for the account allocator's Retry-After jitter (ported exactly from
 # anthropic-auth) and the golden-vector fixture digest check.
 sha2 = { workspace = true }
+time = { version = "0.3", default-features = false, features = ["parsing"] }

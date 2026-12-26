@@ -36,6 +36,7 @@ use cortexkit_claustrum_client::{
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use striatum_core::quota::{RateWindow, StaleDisclosure, Usage, LAST_GOOD_MAX_AGE_MS};
+use striatum_core::quota_extract::parse_rfc3339_ms;
 use striatum_store::{
     PersistedAccountReading, PersistedProviderCompleteness, PersistedVaultRoster,
     SqliteRouteStateStore,
@@ -184,7 +185,7 @@ impl AccountEntry {
 /// could not use.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct DecodedEnvelope {
-    pub entries: Vec<(AccountEntry, Value)>,
+    pub entries: Vec<DecodedEntry>,
     pub complete_providers: Vec<String>,
     /// Entries without an account id or credential ref; they cannot be keyed to
     /// a routing login.
@@ -192,6 +193,13 @@ pub struct DecodedEnvelope {
     /// Decode errors for entries routing could not read. The rest of the reply
     /// is still used.
     pub undecodable_entries: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct DecodedEntry {
+    position: usize,
+    entry: AccountEntry,
+    raw: Value,
 }
 
 /// Decode the whole `usage.get` envelope, `{"result": [...], "completeProviders": [...]}`.
@@ -224,12 +232,16 @@ pub(super) fn decode_usage_envelope_value(value: &Value) -> Result<DecodedEnvelo
         complete_providers,
         ..DecodedEnvelope::default()
     };
-    for raw in result {
+    for (position, raw) in result.iter().enumerate() {
         match serde_json::from_value::<AccountEntry>(raw.clone()) {
             Ok(entry) if entry.account_id().is_none() && entry.credential_ref().is_none() => {
                 decoded.unkeyed_entries += 1;
             }
-            Ok(entry) => decoded.entries.push((entry, raw.clone())),
+            Ok(entry) => decoded.entries.push(DecodedEntry {
+                position,
+                entry,
+                raw: raw.clone(),
+            }),
             Err(error) => decoded.undecodable_entries.push(error.to_string()),
         }
     }
@@ -239,74 +251,6 @@ pub(super) fn decode_usage_envelope_value(value: &Value) -> Result<DecodedEnvelo
 // ---------------------------------------------------------------------------
 // Timestamps and age bands
 // ---------------------------------------------------------------------------
-
-/// Parse an RFC 3339 timestamp (fractional seconds of any precision, `Z` or a
-/// numeric offset) to Unix milliseconds. Fractions below a millisecond are
-/// truncated.
-pub fn parse_rfc3339_ms(text: &str) -> Option<i64> {
-    let bytes = text.as_bytes();
-    if bytes.len() < 20 || bytes[4] != b'-' || bytes[7] != b'-' || bytes[13] != b':' {
-        return None;
-    }
-    if !matches!(bytes[10], b'T' | b't' | b' ') || bytes[16] != b':' {
-        return None;
-    }
-    let number = |range: std::ops::Range<usize>| -> Option<i64> {
-        let slice = text.get(range)?;
-        slice
-            .bytes()
-            .all(|byte| byte.is_ascii_digit())
-            .then(|| slice.parse().ok())
-            .flatten()
-    };
-    let (year, month, day) = (number(0..4)?, number(5..7)?, number(8..10)?);
-    let (hour, minute, second) = (number(11..13)?, number(14..16)?, number(17..19)?);
-    if !(1..=12).contains(&month) || !(1..=31).contains(&day) || hour > 23 || minute > 59 {
-        return None;
-    }
-    if second > 60 {
-        return None;
-    }
-    let mut index = 19;
-    let mut millis = 0;
-    if bytes.get(index) == Some(&b'.') {
-        index += 1;
-        let start = index;
-        while bytes.get(index).is_some_and(u8::is_ascii_digit) {
-            index += 1;
-        }
-        if index == start {
-            return None;
-        }
-        let fraction = &text[start..index];
-        let padded: String = fraction.chars().chain("000".chars()).take(3).collect();
-        millis = padded.parse::<i64>().ok()?;
-    }
-    let offset_minutes = match bytes.get(index)? {
-        b'Z' | b'z' if index + 1 == bytes.len() => 0,
-        sign @ (b'+' | b'-') if index + 6 == bytes.len() && bytes[index + 3] == b':' => {
-            let hours = number(index + 1..index + 3)?;
-            let minutes = number(index + 4..index + 6)?;
-            let total = hours * 60 + minutes;
-            if *sign == b'-' {
-                -total
-            } else {
-                total
-            }
-        }
-        _ => return None,
-    };
-    // Days from the civil date (Howard Hinnant's algorithm).
-    let shifted_year = if month <= 2 { year - 1 } else { year };
-    let era = shifted_year.div_euclid(400);
-    let year_of_era = shifted_year - era * 400;
-    let month_index = (month + 9) % 12;
-    let day_of_year = (153 * month_index + 2) / 5 + day - 1;
-    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
-    let days = era * 146_097 + day_of_era - 719_468;
-    let seconds = days * 86_400 + hour * 3_600 + minute * 60 + second - offset_minutes * 60;
-    Some(seconds * 1_000 + millis)
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -523,26 +467,69 @@ pub struct AccountReadings {
 pub struct MergeOutcome {
     pub updated: Vec<(String, String)>,
     pub tombstoned: Vec<(String, String)>,
-    /// Accounts that appeared more than once in the reply, with the lane kept.
-    pub duplicate_lanes: Vec<String>,
 }
 
 /// Pick one entry per account when a reply carries several lanes for it: the
 /// latest producer date wins, then the smaller `source`, then the smaller
 /// serialized entry, so the choice never depends on reply order.
 fn lane_order_key(
-    entry: &AccountEntry,
-    raw: &Value,
+    row: &DecodedEntry,
 ) -> (
     Option<i64>,
     std::cmp::Reverse<String>,
     std::cmp::Reverse<String>,
 ) {
     (
-        entry.fetched_at.as_deref().and_then(parse_rfc3339_ms),
-        std::cmp::Reverse(entry.source.clone().unwrap_or_default()),
-        std::cmp::Reverse(raw.to_string()),
+        row.entry.fetched_at.as_deref().and_then(parse_rfc3339_ms),
+        std::cmp::Reverse(row.entry.source.clone().unwrap_or_default()),
+        std::cmp::Reverse(row.raw.to_string()),
     )
+}
+
+/// Keep one whole reading per login after resolving credential-only lanes.
+/// The discarded positions also exclude those lanes from picks and event
+/// coverage without discarding unrelated rows the account view cannot use.
+pub(super) fn choose_usage_readings(
+    state: &AccountQuotaState,
+    envelope: &mut DecodedEnvelope,
+) -> BTreeSet<usize> {
+    resolve_credential_refs(envelope, &state.credential_identities);
+    let mut chosen: BTreeMap<_, &DecodedEntry> = BTreeMap::new();
+    let mut seen_twice = BTreeSet::new();
+    let mut discarded = BTreeSet::new();
+    for row in &envelope.entries {
+        let account = row.entry.reading_account_id();
+        let Some(identity) = account.or_else(|| row.entry.credential_ref()) else {
+            continue;
+        };
+        // An unresolved credential can inform picks by its own key, but it
+        // cannot displace an attached account's reading.
+        let key = (row.entry.provider.as_str(), account.is_some(), identity);
+        match chosen.entry(key) {
+            std::collections::btree_map::Entry::Vacant(slot) => {
+                slot.insert(row);
+            }
+            std::collections::btree_map::Entry::Occupied(mut slot) => {
+                seen_twice.insert(key);
+                let kept = *slot.get();
+                if lane_order_key(row) > lane_order_key(kept) {
+                    discarded.insert(kept.position);
+                    slot.insert(row);
+                } else {
+                    discarded.insert(row.position);
+                }
+            }
+        }
+    }
+    for key @ (provider, _, account) in seen_twice {
+        let source = chosen[&key].entry.source.as_deref().unwrap_or("unknown");
+        let note = format!("{provider} account {account}: kept the {source} lane");
+        tracing::info!(note = %note, "account quota: duplicate Insula lanes");
+    }
+    envelope
+        .entries
+        .retain(|row| !discarded.contains(&row.position));
+    discarded
 }
 
 /// Merge one provider's poll into `readings`. Accounts in the reply replace
@@ -550,55 +537,33 @@ fn lane_order_key(
 /// for less than 30 minutes from its producer date. Omitted accounts keep their reading; only
 /// when Insula lists the provider in `completeProviders` are they tombstoned,
 /// and even then the row and its source date are kept.
-pub fn merge_provider_poll(
+fn merge_provider_poll(
     readings: &mut AccountReadings,
     provider: &str,
     envelope: &DecodedEnvelope,
     received_at_ms: i64,
 ) -> MergeOutcome {
     let mut outcome = MergeOutcome::default();
-    let mut chosen: BTreeMap<String, (&AccountEntry, &Value)> = BTreeMap::new();
-    let mut seen_twice = BTreeSet::new();
-    for (entry, raw) in &envelope.entries {
+    let mut present = BTreeSet::new();
+    for DecodedEntry { entry, raw, .. } in &envelope.entries {
         if entry.provider != provider {
             continue;
         }
         let Some(account) = entry.reading_account_id() else {
             continue;
         };
-        match chosen.get(account) {
-            Some((kept, kept_raw)) => {
-                seen_twice.insert(account.to_string());
-                if lane_order_key(entry, raw) > lane_order_key(kept, kept_raw) {
-                    chosen.insert(account.to_string(), (entry, raw));
-                }
-            }
-            None => {
-                chosen.insert(account.to_string(), (entry, raw));
-            }
-        }
-    }
-    for account in seen_twice {
-        let source = chosen
-            .get(&account)
-            .and_then(|(entry, _)| entry.source.clone())
-            .unwrap_or_else(|| "unknown".into());
-        outcome.duplicate_lanes.push(format!(
-            "{provider} account {account}: kept the {source} lane"
-        ));
-    }
-    for (account, (entry, raw)) in &chosen {
-        let key = (provider.to_string(), account.clone());
+        present.insert(account);
+        let key = (provider.to_owned(), account.to_owned());
         let entry = readings
             .readings
             .get(&key)
             .and_then(|previous| keep_last_good(previous, entry, received_at_ms))
-            .unwrap_or_else(|| (*raw).clone());
+            .unwrap_or_else(|| raw.clone());
         readings.readings.insert(
             key.clone(),
             StoredReading {
                 provider: provider.to_string(),
-                account_id: account.clone(),
+                account_id: key.1.clone(),
                 entry,
                 received_at_ms,
                 tombstoned_at_ms: None,
@@ -606,6 +571,7 @@ pub fn merge_provider_poll(
         );
         outcome.updated.push(key);
     }
+    outcome.updated.sort_unstable();
     let complete = envelope
         .complete_providers
         .iter()
@@ -615,7 +581,7 @@ pub fn merge_provider_poll(
     if complete && envelope.undecodable_entries.is_empty() {
         for (key, reading) in readings.readings.iter_mut() {
             if key.0 == provider
-                && !chosen.contains_key(&key.1)
+                && !present.contains(key.1.as_str())
                 && reading.tombstoned_at_ms.is_none()
             {
                 reading.tombstoned_at_ms = Some(received_at_ms);
@@ -1915,7 +1881,7 @@ fn resolve_credential_refs(
     envelope: &mut DecodedEnvelope,
     identities: &BTreeMap<String, CredentialIdentity>,
 ) {
-    for (entry, _) in &mut envelope.entries {
+    for DecodedEntry { entry, .. } in &mut envelope.entries {
         if entry.account_id().is_some() {
             continue;
         }
@@ -1950,7 +1916,7 @@ pub fn apply_provider_reply(
     String,
 > {
     let mut envelope = decode_usage_envelope(body)?;
-    resolve_credential_refs(&mut envelope, &state.credential_identities);
+    let _ = choose_usage_readings(state, &mut envelope);
     if !envelope.undecodable_entries.is_empty() {
         tracing::warn!(
             provider,
@@ -1963,9 +1929,6 @@ pub fn apply_provider_reply(
     state
         .recent_pace
         .update(&state.readings, &outcome, received_at_ms);
-    for note in &outcome.duplicate_lanes {
-        tracing::info!(note = %note, "account quota: duplicate Insula lanes");
-    }
     Ok(rows_to_persist(&state.readings, provider, &outcome))
 }
 
@@ -1983,25 +1946,25 @@ pub fn apply_usage_reply(
     ),
     String,
 > {
-    let envelope = decode_usage_envelope(body)?;
+    let mut envelope = decode_usage_envelope(body)?;
     bindings::stage_new_bindings(state, &envelope);
+    let _ = choose_usage_readings(state, &mut envelope);
     state.stable_readings = Default::default();
     Ok(apply_decoded_usage_reply(state, envelope, received_at_ms))
 }
 
 pub(super) fn apply_decoded_usage_reply(
     state: &mut AccountQuotaState,
-    mut envelope: DecodedEnvelope,
+    envelope: DecodedEnvelope,
     received_at_ms: i64,
 ) -> (
     Vec<PersistedAccountReading>,
     Vec<PersistedProviderCompleteness>,
 ) {
-    resolve_credential_refs(&mut envelope, &state.credential_identities);
     let providers: BTreeSet<_> = envelope
         .entries
         .iter()
-        .map(|(entry, _)| entry.provider.clone())
+        .map(|row| row.entry.provider.clone())
         .chain(envelope.complete_providers.iter().cloned())
         .chain(state.readings.completeness.keys().cloned())
         .collect();
@@ -2018,9 +1981,6 @@ pub(super) fn apply_decoded_usage_reply(
         state
             .recent_pace
             .update(&state.readings, &outcome, received_at_ms);
-        for note in &outcome.duplicate_lanes {
-            tracing::info!(note = %note, "account quota: duplicate Insula lanes");
-        }
         let (provider_rows, provider_completeness) =
             rows_to_persist(&state.readings, &provider, &outcome);
         rows.extend(provider_rows);
@@ -3057,7 +3017,7 @@ mod tests {
             Some(NOON_MS + 500)
         );
         assert_eq!(parse_rfc3339_ms("2026-09-29T07:00:00-05:00"), Some(NOON_MS));
-        assert_eq!(parse_rfc3339_ms("2026-09-29T12:00:00"), None);
+        assert_eq!(parse_rfc3339_ms("2026-09-29T12:00:00"), Some(NOON_MS));
         assert_eq!(parse_rfc3339_ms("not a date"), None);
     }
 

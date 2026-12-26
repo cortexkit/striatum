@@ -339,7 +339,7 @@ impl ClassContext {
                     .entry
                     .get("fetchedAt")
                     .and_then(Value::as_str)
-                    .and_then(account_quota::parse_rfc3339_ms);
+                    .and_then(striatum_core::quota_extract::parse_rfc3339_ms);
                 let record = ReadingRecord {
                     reading: reading.clone(),
                     decoded,
@@ -1584,7 +1584,7 @@ impl ClassContext {
                     crate::credential_fences::latest_reading_for_account(&quota, &account)
                 })
                 .and_then(|reading| reading.entry.get("fetchedAt").and_then(Value::as_str))
-                .and_then(account_quota::parse_rfc3339_ms);
+                .and_then(striatum_core::quota_extract::parse_rfc3339_ms);
                 let newer = fetched
                     .zip(latest_reports.get(&fence.credential_id))
                     .is_some_and(|(fetched, reported)| fetched > *reported);
@@ -3987,7 +3987,7 @@ fn add_credit_inputs(
     let Some(at) = entry
         .get("fetchedAt")
         .and_then(Value::as_str)
-        .and_then(account_quota::parse_rfc3339_ms)
+        .and_then(striatum_core::quota_extract::parse_rfc3339_ms)
     else {
         return;
     };

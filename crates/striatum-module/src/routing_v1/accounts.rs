@@ -29,7 +29,7 @@ use super::{
 };
 use crate::account_refusal_log::{because, checking};
 use crate::account_selection::{self, saved_reset, OpReply};
-use crate::{account_quota, config_overrides};
+use crate::config_overrides;
 
 /// A store or serialization failure inside `route.account_for`. The contract
 /// has no `store_error` or `internal_error` for this op; a router that cannot
@@ -1277,7 +1277,7 @@ fn account_for_answer(
     let ms = |value: &Value| {
         value
             .as_str()
-            .and_then(account_quota::parse_rfc3339_ms)
+            .and_then(striatum_core::quota_extract::parse_rfc3339_ms)
             .map(|ms| ms.max(0) as u64)
     };
     let missing = |what: &str| {

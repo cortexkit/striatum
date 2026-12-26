@@ -209,7 +209,7 @@ fn provider_reset_fence_preserves_a_monthly_reset() {
 #[test]
 fn xai_spending_limit_with_fresh_zero_usage_is_a_non_quota_refusal() {
     use striatum_core::route_state_store::ProviderOutcome;
-    let now = account_quota::parse_rfc3339_ms("2026-11-10T13:57:00Z").unwrap();
+    let now = striatum_core::quota_extract::parse_rfc3339_ms("2026-11-10T13:57:00Z").unwrap();
     for used in [0.0, 100.0] {
         let rig = Rig::new("xai-contradictory-quota");
         let store: SharedStore = Arc::new(rig.open_store());

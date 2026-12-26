@@ -136,7 +136,7 @@ pub(crate) fn account_status_with_windows(
                         .entry
                         .get("fetchedAt")
                         .and_then(Value::as_str)
-                        .and_then(account_quota::parse_rfc3339_ms),
+                        .and_then(striatum_core::quota_extract::parse_rfc3339_ms),
                     &reading.provider,
                 )
             })
@@ -215,7 +215,7 @@ pub(crate) fn account_status_with_windows(
                 window
                     .resets_at
                     .as_deref()
-                    .and_then(account_quota::parse_rfc3339_ms)
+                    .and_then(striatum_core::quota_extract::parse_rfc3339_ms)
                     .is_some_and(|reset| reset <= ctx.now_ms)
             })
         {

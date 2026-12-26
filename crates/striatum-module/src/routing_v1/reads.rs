@@ -396,7 +396,7 @@ pub(super) fn account_key_status(
             .flatten()
             .filter(|window| window["kind"] == answer["reason"]["window"])
             .filter_map(|window| window["resets_at"].as_str())
-            .filter_map(crate::account_quota::parse_rfc3339_ms)
+            .filter_map(striatum_core::quota_extract::parse_rfc3339_ms)
             .filter(|reset| *reset > ctx.now_ms)
             .max()
         {

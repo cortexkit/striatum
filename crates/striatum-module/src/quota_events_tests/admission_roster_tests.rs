@@ -1,8 +1,12 @@
 use super::*;
+use crate::account_selection::roster::allocator_roster;
 use crate::account_selection::{handle, rfc3339, Ctx, OpReply, ACCOUNT_FOR_OP};
 use crate::config_overrides::AccountSelectionFlags;
 use cortexkit_claustrum_client::{ListedCredential, ScopedCredentialListing};
-use striatum_core::accounts::AllocatorPolicy;
+use striatum_core::accounts::{AllocatorPolicy, ResetTime};
+use striatum_core::model_router::ModelRouteStateSnapshot;
+use striatum_core::quota::merge_quota_overlay;
+use striatum_core::RouteStateStore as _;
 
 #[path = "supply_tests.rs"]
 mod supply_tests;
@@ -101,6 +105,257 @@ async fn ingest_snapshot(live: &LiveQuota, at: i64, entries: &[Value], complete:
         ..Default::default()
     };
     assert!(snapshot(&mut source, live).await);
+}
+
+fn selection_overlay(windows: &[crate::ProviderUsage], at: i64) -> ModelRouteStateSnapshot {
+    let mut snapshot = ModelRouteStateSnapshot {
+        now: at as f64,
+        ..Default::default()
+    };
+    let facts = [crate::tests::fact("anthropic", "synthetic-model")];
+    merge_quota_overlay(&mut snapshot, windows, &facts, &[]);
+    snapshot
+}
+
+fn live_selection_overlay(live: &LiveQuota, at: i64) -> ModelRouteStateSnapshot {
+    selection_overlay(&live.cache.lock().unwrap().windows, at)
+}
+
+#[tokio::test]
+async fn timestamps_agree_in_overlay_roster_and_reading_log() {
+    const BASE: i64 = 1_767_225_600_000; // 2026-01-01T00:00:00Z
+    let at = BASE + 60_000;
+    for (timestamp, expected) in [
+        (Some("2026-01-01T00:02:00Z"), Some(BASE + 120_000)),
+        (Some("2026-01-01T00:02:00z"), Some(BASE + 120_000)),
+        (
+            Some("2026-01-01T02:02:00.123999999999+02:00"),
+            Some(BASE + 120_123),
+        ),
+        (Some("2025-12-31T19:02:00-05:00"), Some(BASE + 120_000)),
+        (Some("2026-01-01T00:02:00.5"), Some(BASE + 120_500)),
+        (Some("2026-01-01T00:00:00z"), Some(BASE)),
+        (Some("1969-12-31T23:59:59.9999Z"), Some(-1)),
+        (Some("2026-02-31T00:02:00Z"), None),
+        (Some("2026-01-01T00:02:00Zextra"), None),
+        (Some("2026-01-01T00:02:00+02"), None),
+        (Some("2026-01-01X00:02:00Z"), None),
+        (Some("2026-01-01T00:02:00."), None),
+        (None, None),
+    ] {
+        let (_scratch, live) = fixture();
+        list_logins(&live, false);
+        let mut entry = claude(A, at);
+        entry["fetchedAt"] = json!(timestamp);
+        entry["usage"] = json!({"primary": {
+            "usedPercent": 100.0, "windowMinutes": 300, "resetsAt": timestamp,
+        }});
+        ingest_snapshot(&live, at, &[entry], true).await;
+
+        let overlay = live_selection_overlay(&live, at);
+        let expected_wall = match expected {
+            Some(reset) if reset <= at => None,
+            Some(reset) => Some(reset as f64),
+            None => Some((at + 15 * 60_000) as f64),
+        };
+        assert_eq!(
+            overlay
+                .by_capacity
+                .get("anthropic/synthetic-model")
+                .and_then(|state| state.quota_exhausted_until),
+            expected_wall,
+            "overlay: {timestamp:?}"
+        );
+
+        let roster = allocator_roster(&live.accounts.lock().unwrap(), "anthropic", at)
+            .roster
+            .unwrap();
+        let quota = roster
+            .accounts
+            .into_iter()
+            .find(|row| row.account_id == A)
+            .unwrap()
+            .quota
+            .unwrap();
+        assert_eq!(quota.observed_at_ms, expected, "roster: {timestamp:?}");
+        let window = quota.five_hour.unwrap();
+        let expected_reset = match (timestamp, expected) {
+            (_, Some(reset)) => ResetTime::At(reset),
+            (Some(_), None) => ResetTime::Unparsable,
+            (None, None) => ResetTime::Missing,
+        };
+        assert_eq!(window.resets_at, expected_reset, "roster: {timestamp:?}");
+        assert_eq!(window.used_percent, 100.0);
+
+        let log = live
+            .store
+            .get_quota_readings(&format!("anthropic/{A}"))
+            .unwrap();
+        assert_eq!(log.len(), 1, "log: {timestamp:?}");
+        assert_eq!(log[0].fetched_at, expected, "log: {timestamp:?}");
+        assert_eq!(log[0].resets_at, expected, "log: {timestamp:?}");
+        assert_eq!(log[0].used_percent, 100.0);
+    }
+}
+
+#[tokio::test]
+async fn duplicate_lanes_share_one_winner_for_accounts_picks_log_and_coverage() {
+    let mut winner = claude(A, NOW);
+    winner["epoch"] = json!("epoch-winner");
+    winner["seq"] = json!(10);
+    winner["source"] = json!("first-lane");
+    let mut loser = winner.clone();
+    loser["seq"] = json!(20);
+    loser["usage"]["primary"]["usedPercent"] = json!(100.0);
+    for (fetched_at, source) in [
+        (NOW - 60_000, "earlier-lane"),
+        (NOW, "second-lane"),
+        (NOW, "first-lane"),
+    ] {
+        loser["fetchedAt"] = json!(rfc3339(fetched_at));
+        loser["source"] = json!(source);
+        for entries in [
+            [loser.clone(), winner.clone()],
+            [winner.clone(), loser.clone()],
+        ] {
+            let (_scratch, live) = fixture();
+            ingest_snapshot(&live, NOW, &entries, true).await;
+            let rows = stored_rows(&live);
+            assert_eq!(rows.len(), 1);
+            assert_eq!(
+                serde_json::from_str::<Value>(&rows[0].entry_json).unwrap(),
+                winner
+            );
+
+            let expected: crate::ProviderUsage = serde_json::from_value(winner.clone()).unwrap();
+            assert_eq!(
+                live.cache.lock().unwrap().windows.as_slice(),
+                std::slice::from_ref(&expected)
+            );
+            assert_eq!(
+                live_selection_overlay(&live, NOW),
+                selection_overlay(&[expected], NOW)
+            );
+
+            let coverage = live.snapshot_baseline.lock().unwrap();
+            assert_eq!(coverage.entries.len(), 1);
+            let watermark = &coverage.entries[&("claude".into(), Some(A.into()))].watermark;
+            assert_eq!(
+                watermark
+                    .as_ref()
+                    .map(|(epoch, seq)| (epoch.as_str(), *seq)),
+                Some(("epoch-winner", 10))
+            );
+
+            let log = live
+                .store
+                .get_quota_readings(&format!("anthropic/{A}"))
+                .unwrap();
+            assert_eq!(log.len(), 2);
+            assert!(log.iter().all(|row| row.used_percent == 5.0), "{log:?}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn complete_inventory_omissions_leave_the_same_overlay_as_a_fresh_healthy_inventory() {
+    let reset = NOW + 12 * 60 * 60_000;
+    let window = |account, used| {
+        let mut row = claude(account, NOW);
+        row["usage"] = json!({"secondary": {
+            "usedPercent": used, "windowMinutes": 10080, "resetsAt": rfc3339(reset),
+        }});
+        row
+    };
+    let idle = window(A, 0.0);
+    let busy = window(B, 100.0);
+    let mut cache_only = idle.clone();
+    cache_only["account"] = Value::Null;
+    cache_only["credentialRef"] = json!("oauth:anthropic:unlisted");
+    let (_scratch, live) = fixture();
+    ingest_snapshot(&live, NOW, &[idle, busy.clone(), cache_only], true).await;
+    assert_eq!(stored_rows(&live).len(), 2);
+
+    let at = NOW + 60_000;
+    ingest_snapshot(&live, at, std::slice::from_ref(&busy), false).await;
+    assert_eq!(live.cache.lock().unwrap().windows.len(), 3);
+    assert_eq!(
+        live_selection_overlay(&live, at).by_capacity["anthropic/synthetic-model"]
+            .quota_exhausted_until,
+        None
+    );
+
+    let undecodable = json!({"provider": "claude", "account": "unreadable", "usage": false});
+    ingest_snapshot(&live, at, &[busy.clone(), undecodable], true).await;
+    assert!(stored_rows(&live)
+        .iter()
+        .all(|row| row.tombstoned_at_ms.is_none()));
+    assert_eq!(
+        live_selection_overlay(&live, at).by_capacity["anthropic/synthetic-model"]
+            .quota_exhausted_until,
+        None
+    );
+
+    let mut degraded = busy.clone();
+    degraded["usage"] = Value::Null;
+    degraded["error"] = json!("upstream read timed out");
+    degraded["errorClass"] = json!("upstream_failed");
+    ingest_snapshot(&live, at, &[degraded], true).await;
+    let removed = stored_rows(&live)
+        .into_iter()
+        .find(|row| row.account_id == A)
+        .unwrap();
+    assert_eq!(removed.tombstoned_at_ms, Some(at));
+    assert_eq!(live.cache.lock().unwrap().windows.len(), 1);
+    assert_eq!(
+        live_selection_overlay(&live, at).by_capacity["anthropic/synthetic-model"]
+            .quota_exhausted_until,
+        Some(reset as f64)
+    );
+
+    ingest_snapshot(&live, at, std::slice::from_ref(&busy), true).await;
+    let (_fresh_scratch, fresh) = fixture();
+    ingest_snapshot(&fresh, at, &[busy], true).await;
+    let expected = live_selection_overlay(&fresh, at);
+    assert_eq!(
+        expected.by_capacity["anthropic/synthetic-model"].quota_exhausted_until,
+        Some(reset as f64)
+    );
+    assert_eq!(live_selection_overlay(&live, at), expected);
+    assert_eq!(
+        live.cache.lock().unwrap().windows.as_slice(),
+        fresh.cache.lock().unwrap().windows.as_slice()
+    );
+}
+
+#[tokio::test]
+async fn complete_inventory_keeps_only_the_winning_spelling_of_a_resolved_login() {
+    let (_scratch, live) = fixture();
+    list_logins(&live, false);
+    let explicit = claude(A, NOW);
+    ingest_snapshot(&live, NOW, std::slice::from_ref(&explicit), true).await;
+
+    let at = NOW + 60_000;
+    let mut credential_only = claude(A, at);
+    credential_only["account"] = Value::Null;
+    ingest_snapshot(&live, at, &[credential_only.clone(), explicit], true).await;
+
+    let rows = stored_rows(&live);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].account_id, A);
+    assert_eq!(rows[0].tombstoned_at_ms, None);
+    assert_eq!(
+        serde_json::from_str::<Value>(&rows[0].entry_json).unwrap(),
+        credential_only
+    );
+    let cache = live.cache.lock().unwrap();
+    assert_eq!(cache.windows.len(), 1);
+    assert_eq!(cache.windows[0].account_identity(), Some(CRED_A));
+    let coverage = live.snapshot_baseline.lock().unwrap();
+    assert_eq!(coverage.entries.len(), 1);
+    assert!(coverage
+        .entries
+        .contains_key(&("claude".into(), Some(CRED_A.into()))));
 }
 
 async fn ingest_sample(live: &LiveQuota, at: i64, sample: Value) {
