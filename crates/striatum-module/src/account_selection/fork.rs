@@ -44,6 +44,9 @@ pub(super) fn unqualified_refusal(
     ))
 }
 
+/// `None` when the renewed run has ended since `parsed` was judged to extend it.
+/// Nothing was decided then, and the request has to be prepared as one without a
+/// run: it may use fewer logins, and nothing may get it past a block.
 pub(super) fn prepare_and_admit(
     mut parsed: AccountForParams,
     principal: &str,
@@ -52,7 +55,7 @@ pub(super) fn prepare_and_admit(
     request_fingerprint: String,
     finish: &mut Option<crate::routing_v1::accounts::AdmissionRecord>,
     limits: Option<&crate::routing_v1::resolved_limits::CallerBearingLimits>,
-) -> Result<OpReply, OpReply> {
+) -> Result<Option<OpReply>, OpReply> {
     let (class, selection) = decision_class(&parsed, ctx)?;
     let priced = class == striatum_core::accounts::AllowedAccountClass::PricedPerTokenOnly;
     let bound = BoundTier::read(&parsed, ctx, &provider, selection.as_ref())?;
@@ -150,12 +153,17 @@ pub(super) fn prepare_and_admit(
         limits.and_then(|limits| limits.bind(selection.as_ref(), &provider, &parsed.model));
     let principal = principal.to_owned();
     let finish = finish.take();
+    #[cfg(test)]
+    super::admission::run_after_roster_hook(&parsed.admission_id);
     Ok(crate::account_writer::execute_with_error(
         ctx.store,
         striatum_store::AccountCommandKind::Admit,
         move |tx| {
             tx.release_expired(command_ctx.now_ms)?;
             tx.release_expired_continuations(command_ctx.now_ms)?;
+            if renewal::run_has_ended(tx, &parsed, &principal, &provider, command_ctx.now_ms) {
+                return Ok(None);
+            }
             let mut details = ServeDetails::default();
             let reply = serve_with_details(
                 tx,
@@ -182,14 +190,14 @@ pub(super) fn prepare_and_admit(
                 command_ctx.now_ms,
                 command_ctx.classes.as_ref(),
             )?;
-            Ok(echo_requested_decision(
+            Ok(Some(echo_requested_decision(
                 reply,
                 parsed.decision_id.as_deref(),
                 details.replayed_move,
-            ))
+            )))
         },
     )
-    .unwrap_or_else(admission_error))
+    .unwrap_or_else(|error| Some(admission_error(error))))
 }
 
 pub(super) fn resolve(

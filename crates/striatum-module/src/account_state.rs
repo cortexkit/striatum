@@ -665,6 +665,22 @@ impl AccountCommand<'_> {
         })
     }
 
+    /// As [`Published::run_on_pin`], after everything that was committed since
+    /// that was read. `now` is the request's own time, so only such a change can
+    /// make the two differ.
+    pub(crate) fn run_on_pin(
+        &self,
+        principal: &str,
+        provider: &str,
+        pin: (&str, u64),
+        now: i64,
+        hash: impl FnOnce(&str) -> String,
+    ) -> Option<PinnedRun> {
+        let state = self.state.as_deref()?;
+        let conversation = hash(state.selection_salt.as_deref()?);
+        state.run_on_pin(principal, provider, &conversation, pin, now)
+    }
+
     /// The admission that the newest live run of a conversation on `account`
     /// was admitted with. A run that an earlier `continue` moved has a
     /// reservation there; its own admission is the one it started with.

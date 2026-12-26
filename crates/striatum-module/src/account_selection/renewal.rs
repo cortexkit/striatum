@@ -86,3 +86,24 @@ pub(super) fn renewed_run(
         }),
     }
 }
+
+/// Whether the run that `params` was judged to extend has ended meanwhile. Its
+/// end can be committed after that judgement and before the writer's turn.
+pub(super) fn run_has_ended(
+    tx: &AccountCommand<'_>,
+    params: &AccountForParams,
+    principal: &str,
+    provider: &str,
+    now: i64,
+) -> bool {
+    params.renewed_run.running().is_some()
+        && params
+            .pin_to_renew()
+            .and_then(|pin| {
+                tx.run_on_pin(principal, provider, pin, now, |salt| {
+                    conversation_hash(salt, principal, &params.conversation_key)
+                })
+            })
+            // On another pin, the writer answers that the pin has changed.
+            .is_some_and(|renewed| renewed.running.is_none())
+}

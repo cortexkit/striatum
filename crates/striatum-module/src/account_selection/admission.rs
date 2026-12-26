@@ -1187,8 +1187,24 @@ pub(super) fn prepare_and_admit(
         return Err(retired_model_refusal(&provider, &parsed.model));
     }
     if parsed.keeps_login() {
-        return fork::prepare_and_admit(
+        let (again, record) = (parsed.clone(), finish.clone());
+        let reply = fork::prepare_and_admit(
             parsed,
+            principal,
+            ctx,
+            provider.clone(),
+            request_fingerprint.clone(),
+            finish,
+            limits,
+        )?;
+        if let Some(reply) = reply {
+            return Ok(reply);
+        }
+        // The renewed run ended meanwhile. The account state says so by now, so
+        // the request is judged and prepared again as one without a run.
+        *finish = record;
+        return prepare_and_admit(
+            again,
             principal,
             ctx,
             provider,

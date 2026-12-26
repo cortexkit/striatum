@@ -204,6 +204,74 @@ async fn a_renewal_of_a_finished_run_follows_the_rules_of_a_new_request() {
     }
 }
 
+/// The run ends after the renewal was judged to extend it, just before the
+/// renewal's turn in the writer. The renewal is then judged once more, like one
+/// that was sent after the end.
+#[tokio::test]
+async fn a_renewal_whose_run_ends_meanwhile_follows_the_rules_of_a_new_request() {
+    for (block, code) in [
+        (
+            json!({"kind":"account_limit_exhausted", "limit_window":"five_hour",
+                "resets_at_ms":NOW+3_600_000, "resets_at_source":"header"}),
+            Some("account_pool_exhausted"),
+        ),
+        (
+            json!({"kind":"model_retired", "provider":"anthropic", "model":MODEL,
+                "provider_code":"ModelDeprecated", "status":410}),
+            Some("account_unservable"),
+        ),
+        // Nothing is wrong with the account.
+        (json!({"kind":"attempt"}), None),
+    ] {
+        let _clock = crate::InjectedClock::set(NOW);
+        let (harness, _) = fixture();
+        let runner = harness.bind(reserved("class-runner"), None).await;
+        let running = parent(&runner).await;
+        report(&runner, block.clone()).await;
+        let ending = harness.clone();
+        crate::account_selection::admission::after_roster_prepared("meanwhile", move || {
+            crate::account_writer::execute(
+                ending.store(),
+                striatum_store::AccountCommandKind::Repair,
+                |tx| {
+                    let principal = "reserved:class-runner";
+                    let run = tx.admission(principal, "parent")?.unwrap();
+                    let ended = tx.finish_run(principal, &run, Some("head-run"), NOW as i64)?;
+                    assert!(ended.is_some());
+                    Ok(())
+                },
+            )
+            .unwrap();
+        });
+        let granted = || {
+            crate::account_state::snapshot(harness.store())
+                .unwrap()
+                .admissions
+                .open_admission("reserved:class-runner", "meanwhile")
+                .is_some()
+        };
+        let reply = runner
+            .call("route.account_for", &renewal("meanwhile", &running))
+            .await;
+        match code {
+            Some(code) => {
+                assert_eq!(reply.0, FrameType::Error, "{block}: {}", reply.1);
+                assert_eq!(reply.1["code"], code, "{block}: {}", reply.1);
+            }
+            None => {
+                assert_kept(&reply, &running);
+                let repeated = runner
+                    .call("route.account_for", &renewal("meanwhile", &running))
+                    .await;
+                assert_eq!(repeated.1, reply.1);
+            }
+        }
+        assert_eq!(granted(), code.is_none(), "{block}");
+        let _open = crate::InjectedClock::set(NOW + 1);
+        crate::account_state::assert_published_equals_fresh_load(harness.store(), "meanwhile");
+    }
+}
+
 #[tokio::test]
 async fn a_renewal_of_a_finished_run_is_granted_on_a_healthy_account() {
     let _clock = crate::InjectedClock::set(NOW);

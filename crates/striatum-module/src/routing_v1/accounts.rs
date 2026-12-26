@@ -910,6 +910,7 @@ fn login_not_required() -> Refusal {
 
 /// Public replay data captured before enqueue; persisted atomically with the
 /// allocator's grant so a lost reply cannot leave only half an admission.
+#[derive(Clone)]
 pub(crate) struct AdmissionRecord {
     principal: String,
     request: AccountForRequest,
