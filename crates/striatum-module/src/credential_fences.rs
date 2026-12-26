@@ -247,16 +247,28 @@ fn headroom_after(
 /// A typed quota refusal contradicted by current headroom is not a measured
 /// quota wall. Keep it as a non-quota refusal until a request proves recovery;
 /// otherwise every telemetry refresh would immediately reopen a billing wall.
+///
+/// Only the windows that the refused model draws on can contradict it: `route`
+/// is its provider and id.
 pub(crate) fn quota_refusal_contradicted(
     quota: &crate::account_quota::AccountQuotaState,
-    credentials: &crate::broca_credentials::BrocaCredentials,
+    accounts: &crate::broca_credentials::CredentialAccounts,
     credential: &str,
+    route: (&str, &str),
     now: i64,
     policy: &striatum_core::accounts::AllocatorPolicy,
+    model_pools: &[striatum_core::quota_extract::ModelPool],
 ) -> bool {
-    let accounts = credentials.quota_account_ids(quota);
-    credential_account_id(&accounts, credential).is_some_and(|account| {
-        fresh_headroom_after_for_account(quota, &account, i64::MIN, now, policy)
+    credential_account_id(accounts, credential).is_some_and(|account| {
+        crate::account_selection::block_recovery::model_has_room(
+            quota,
+            &account,
+            route,
+            i64::MIN,
+            now,
+            policy,
+            model_pools,
+        )
     })
 }
 

@@ -4,7 +4,7 @@
 use crate::storage_fault::carried;
 use crate::{err, AccountTx, SqliteRouteStateStore};
 use rusqlite::{params, Connection, OptionalExtension};
-use striatum_core::blocks::{Block, Cause, LifetimeClass, Origin, Scope};
+use striatum_core::blocks::{Block, Cause, Kind, LifetimeClass, Origin, QuotaWindows, Scope};
 use striatum_core::RouteStateResult;
 
 #[cfg(any(test, feature = "test-support"))]
@@ -76,6 +76,11 @@ impl FenceRecheck {
             lifetime: LifetimeClass::from_quota(self.quota),
             cleared_models: &self.cleared_models,
         }
+    }
+
+    /// The quota windows whose readings end this block or hold back its test.
+    pub fn quota_windows(&self) -> QuotaWindows {
+        Kind::parse(&self.kind).map_or(QuotaWindows::Account, |kind| kind.meaning().windows)
     }
 
     pub fn quota_group_due<'a>(

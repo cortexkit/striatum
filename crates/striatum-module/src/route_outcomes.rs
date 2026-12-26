@@ -667,12 +667,14 @@ pub(super) fn record_provider_reset_fence(
             credentials.lock().ok().is_some_and(|credentials| {
                 credential_fences::quota_refusal_contradicted(
                     quota,
-                    &credentials,
+                    &credentials.quota_account_ids(quota),
                     &credential,
+                    (&provider_id, &model),
                     now,
                     &config
                         .map(|config| config.allocator_policy(&provider_id))
                         .unwrap_or_default(),
+                    config.map_or(&[][..], |config| config.quota_model_pools_ref()),
                 )
             })
         });
@@ -856,10 +858,12 @@ pub(super) async fn handle_record_cooldown(
                     credentials.lock().ok().is_some_and(|credentials| {
                         credential_fences::quota_refusal_contradicted(
                             &quota,
-                            &credentials,
+                            &credentials.quota_account_ids(&quota),
                             credential,
+                            (provider, model),
                             now,
                             &config.allocator_policy(provider),
+                            config.quota_model_pools_ref(),
                         )
                     })
                 });
