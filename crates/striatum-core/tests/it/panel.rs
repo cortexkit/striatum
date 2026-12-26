@@ -177,7 +177,7 @@ fn roster_package_refusal_names_binding_seat_limits_and_zero_fitting_width() {
     let panel = select_panel(input).unwrap();
     let refusal = panel.shortfall.unwrap();
     assert_eq!(refusal.code, PanelShortfallCode::PackageUnmeetable);
-    assert_eq!(refusal.detail, "The evidence package is 500,000 tokens; none of the 2 panel seats can read that much. p/kept can read up to 460,000 tokens. p/small can read up to 210,000 tokens. A seat gives evidence half of its context window after reserving room for its answer and prompt; the other half is kept for the panel's discussion. Narrow the evidence (line ranges or fewer includes) or set a smaller roster in the project's athena.members setting. Nothing was sent to a model and no evidence was cut.");
+    assert_eq!(refusal.detail, "The evidence package is 500,000 tokens; none of the 2 panel seats can read that much. p/kept can read up to 460,000 tokens. p/small can read up to 210,000 tokens. A seat gives evidence half of its context window after reserving room for its answer and prompt; the other half is kept for the panel's discussion. Narrow the evidence (line ranges or fewer includes) or lower the number of models for this kind of panel in the AI Model Routing settings. Nothing was sent to a model and no evidence was cut.");
     assert!(panel.members.is_empty());
     for (model, detail) in [
         (
@@ -211,7 +211,7 @@ fn automatic_package_refusal_names_binding_seat_limits_and_fitting_width() {
     assert_eq!(panel.members.len(), 2);
     let refusal = panel.shortfall.unwrap();
     assert_eq!(refusal.code, PanelShortfallCode::PackageUnmeetable);
-    assert_eq!(refusal.detail, "The evidence package is 227,000 tokens; only 2 of the 4 panel seats can read that much. p/small can read up to 210,000 tokens. A seat gives evidence half of its context window after reserving room for its answer and prompt; the other half is kept for the panel's discussion. Narrow the evidence (line ranges or fewer includes) or set a smaller roster in the project's athena.members setting. Nothing was sent to a model and no evidence was cut.");
+    assert_eq!(refusal.detail, "The evidence package is 227,000 tokens; only 2 of the 4 panel seats can read that much. p/small can read up to 210,000 tokens. A seat gives evidence half of its context window after reserving room for its answer and prompt; the other half is kept for the panel's discussion. Narrow the evidence (line ranges or fewer includes) or lower the number of models for this kind of panel in the AI Model Routing settings. Nothing was sent to a model and no evidence was cut.");
 }
 
 #[test]
@@ -230,7 +230,7 @@ fn package_refusal_bounds_the_rejected_seat_listing_in_selection_order() {
     let panel = select_panel(input).unwrap();
     let refusal = panel.shortfall.unwrap();
     assert_eq!(refusal.code, PanelShortfallCode::PackageUnmeetable);
-    assert_eq!(refusal.detail, "The evidence package is 1,234,567 tokens; none of the 6 panel seats can read that much. p/small-1 can read up to 26,000 tokens. p/small-2 can read up to 26,000 tokens. p/small-3 can read up to 26,000 tokens. p/small-4 can read up to 26,000 tokens. 2 more seats are too small. A seat gives evidence half of its context window after reserving room for its answer and prompt; the other half is kept for the panel's discussion. Narrow the evidence (line ranges or fewer includes) or set a smaller roster in the project's athena.members setting. Nothing was sent to a model and no evidence was cut.");
+    assert_eq!(refusal.detail, "The evidence package is 1,234,567 tokens; none of the 6 panel seats can read that much. p/small-1 can read up to 26,000 tokens. p/small-2 can read up to 26,000 tokens. p/small-3 can read up to 26,000 tokens. p/small-4 can read up to 26,000 tokens. 2 more seats are too small. A seat gives evidence half of its context window after reserving room for its answer and prompt; the other half is kept for the panel's discussion. Narrow the evidence (line ranges or fewer includes) or lower the number of models for this kind of panel in the AI Model Routing settings. Nothing was sent to a model and no evidence was cut.");
 }
 
 #[test]

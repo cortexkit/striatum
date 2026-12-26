@@ -11310,7 +11310,7 @@
               }
             ],
             "code": "package_unmeetable",
-            "detail": "The evidence package is 500,000 tokens; none of the 3 panel seats can read that much. p/largest can read up to 485,000 tokens. A seat gives evidence half of its context window after reserving room for its answer and prompt; the other half is kept for the panel's discussion. Narrow the evidence (line ranges or fewer includes) or set a smaller roster in the project's athena.members setting. Nothing was sent to a model and no evidence was cut.",
+            "detail": "The evidence package is 500,000 tokens; none of the 3 panel seats can read that much. p/largest can read up to 485,000 tokens. A seat gives evidence half of its context window after reserving room for its answer and prompt; the other half is kept for the panel's discussion. Narrow the evidence (line ranges or fewer includes) or lower the number of models for this kind of panel in the AI Model Routing settings. Nothing was sent to a model and no evidence was cut.",
             "funnel": {
               "adequacyEligible": 0,
               "callerAdmitted": 1,
@@ -11460,7 +11460,7 @@
               }
             ],
             "code": "package_unmeetable",
-            "detail": "The evidence package is 500,000 tokens; none of the 3 panel seats can read that much. p/largest can read up to 485,000 tokens. A seat gives evidence half of its context window after reserving room for its answer and prompt; the other half is kept for the panel's discussion. Narrow the evidence (line ranges or fewer includes) or set a smaller roster in the project's athena.members setting. Nothing was sent to a model and no evidence was cut.",
+            "detail": "The evidence package is 500,000 tokens; none of the 3 panel seats can read that much. p/largest can read up to 485,000 tokens. A seat gives evidence half of its context window after reserving room for its answer and prompt; the other half is kept for the panel's discussion. Narrow the evidence (line ranges or fewer includes) or lower the number of models for this kind of panel in the AI Model Routing settings. Nothing was sent to a model and no evidence was cut.",
             "funnel": {
               "adequacyEligible": 0,
               "callerAdmitted": 1,
@@ -11610,7 +11610,7 @@
               }
             ],
             "code": "package_unmeetable",
-            "detail": "The evidence package is 500,000 tokens; none of the 3 panel seats can read that much. p/largest can read up to 485,000 tokens. A seat gives evidence half of its context window after reserving room for its answer and prompt; the other half is kept for the panel's discussion. Narrow the evidence (line ranges or fewer includes) or set a smaller roster in the project's athena.members setting. Nothing was sent to a model and no evidence was cut.",
+            "detail": "The evidence package is 500,000 tokens; none of the 3 panel seats can read that much. p/largest can read up to 485,000 tokens. A seat gives evidence half of its context window after reserving room for its answer and prompt; the other half is kept for the panel's discussion. Narrow the evidence (line ranges or fewer includes) or lower the number of models for this kind of panel in the AI Model Routing settings. Nothing was sent to a model and no evidence was cut.",
             "funnel": {
               "adequacyEligible": 0,
               "callerAdmitted": 1,
@@ -11760,7 +11760,7 @@
               }
             ],
             "code": "package_unmeetable",
-            "detail": "The evidence package is 500,000 tokens; none of the 3 panel seats can read that much. p/largest can read up to 485,000 tokens. A seat gives evidence half of its context window after reserving room for its answer and prompt; the other half is kept for the panel's discussion. Narrow the evidence (line ranges or fewer includes) or set a smaller roster in the project's athena.members setting. Nothing was sent to a model and no evidence was cut.",
+            "detail": "The evidence package is 500,000 tokens; none of the 3 panel seats can read that much. p/largest can read up to 485,000 tokens. A seat gives evidence half of its context window after reserving room for its answer and prompt; the other half is kept for the panel's discussion. Narrow the evidence (line ranges or fewer includes) or lower the number of models for this kind of panel in the AI Model Routing settings. Nothing was sent to a model and no evidence was cut.",
             "funnel": {
               "adequacyEligible": 0,
               "callerAdmitted": 1,
@@ -11902,7 +11902,7 @@
               }
             ],
             "code": "package_unmeetable",
-            "detail": "The evidence package is 500,000 tokens; none of the 1 panel seats can read that much. p/largest can read up to 485,000 tokens. A seat gives evidence half of its context window after reserving room for its answer and prompt; the other half is kept for the panel's discussion. Narrow the evidence (line ranges or fewer includes) or set a smaller roster in the project's athena.members setting. Nothing was sent to a model and no evidence was cut.",
+            "detail": "The evidence package is 500,000 tokens; none of the 1 panel seats can read that much. p/largest can read up to 485,000 tokens. A seat gives evidence half of its context window after reserving room for its answer and prompt; the other half is kept for the panel's discussion. Narrow the evidence (line ranges or fewer includes) or lower the number of models for this kind of panel in the AI Model Routing settings. Nothing was sent to a model and no evidence was cut.",
             "funnel": {
               "adequacyEligible": 0,
               "callerAdmitted": 1,
@@ -12958,7 +12958,7 @@
               }
             ],
             "code": "package_unmeetable",
-            "detail": "The evidence package is 67,667 tokens; none of the 1 panel seats can read that much. p/largest can read up to 60,000 tokens. A seat gives evidence half of its context window after reserving room for its answer and prompt; the other half is kept for the panel's discussion. Narrow the evidence (line ranges or fewer includes) or set a smaller roster in the project's athena.members setting. Nothing was sent to a model and no evidence was cut.",
+            "detail": "The evidence package is 67,667 tokens; none of the 1 panel seats can read that much. p/largest can read up to 60,000 tokens. A seat gives evidence half of its context window after reserving room for its answer and prompt; the other half is kept for the panel's discussion. Narrow the evidence (line ranges or fewer includes) or lower the number of models for this kind of panel in the AI Model Routing settings. Nothing was sent to a model and no evidence was cut.",
             "funnel": {
               "adequacyEligible": 0,
               "callerAdmitted": 1,
@@ -14709,7 +14709,7 @@
               }
             ],
             "code": "package_unmeetable",
-            "detail": "The evidence package is 227,334 tokens; only 2 of the 4 panel seats can read that much. p/small can read up to 210,000 tokens. A seat gives evidence half of its context window after reserving room for its answer and prompt; the other half is kept for the panel's discussion. Narrow the evidence (line ranges or fewer includes) or set a smaller roster in the project's athena.members setting. Nothing was sent to a model and no evidence was cut.",
+            "detail": "The evidence package is 227,334 tokens; only 2 of the 4 panel seats can read that much. p/small can read up to 210,000 tokens. A seat gives evidence half of its context window after reserving room for its answer and prompt; the other half is kept for the panel's discussion. Narrow the evidence (line ranges or fewer includes) or lower the number of models for this kind of panel in the AI Model Routing settings. Nothing was sent to a model and no evidence was cut.",
             "funnel": {
               "adequacyEligible": 3,
               "callerAdmitted": 4,

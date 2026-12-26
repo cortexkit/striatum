@@ -726,7 +726,7 @@ fn package_refusal(
     if too_small.len() > 4 {
         sentences.push(format!("{} more seats are too small.", too_small.len() - 4));
     }
-    sentences.push("A seat gives evidence half of its context window after reserving room for its answer and prompt; the other half is kept for the panel's discussion. Narrow the evidence (line ranges or fewer includes) or set a smaller roster in the project's athena.members setting. Nothing was sent to a model and no evidence was cut.".to_string());
+    sentences.push("A seat gives evidence half of its context window after reserving room for its answer and prompt; the other half is kept for the panel's discussion. Narrow the evidence (line ranges or fewer includes) or lower the number of models for this kind of panel in the AI Model Routing settings. Nothing was sent to a model and no evidence was cut.".to_string());
     sentences.join(" ")
 }
 

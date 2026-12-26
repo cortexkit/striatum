@@ -14,6 +14,14 @@ use super::conformance_tests::{install_catalog, install_panel_families, reserved
 
 const NOW: u64 = 1_800_000_000_000;
 
+/// The advice in the answer about a package that is too large.
+const ADVICE: &str =
+    "or lower the number of models for this kind of panel in the AI Model Routing settings.";
+/// The advice that the published sample holds. It names a setting that these
+/// panels never read, so routing gives another one now. The sample stays as it
+/// was published, because its readers compare their copies byte for byte.
+const PUBLISHED_ADVICE: &str = "or set a smaller roster in the project's athena.members setting.";
+
 async fn configured() -> (Arc<Harness>, Route) {
     let harness = Harness::new("panel-estimate");
     let mut catalog = fixture::catalog();
@@ -439,21 +447,24 @@ async fn panel_estimate_serving_bytes_match_vectors() {
         pair.extend_from_slice(b",\"reply\":");
         pair.extend_from_slice(&reply.body);
         pair.push(b'}');
+        let mut pair = String::from_utf8(pair).unwrap();
+        if name == "shortfall" {
+            // Only this sentence may differ from the published sample.
+            assert_eq!(pair.matches(ADVICE).count(), 1, "{pair}");
+            pair = pair.replace(ADVICE, PUBLISHED_ADVICE);
+        }
         samples.insert(format!("{name}.json"), pair);
     }
     let mut sums = String::new();
-    for (name, bytes) in &samples {
+    for (name, sample) in &samples {
         let path = directory.join(name);
         if update {
             std::fs::create_dir_all(&directory).unwrap();
-            std::fs::write(&path, bytes).unwrap();
+            std::fs::write(&path, sample).unwrap();
         }
-        assert_eq!(
-            std::fs::read(path).unwrap(),
-            *bytes,
-            "{name}: wire byte drift"
-        );
-        sums.push_str(&format!("{:x}  {name}\n", Sha256::digest(bytes)));
+        let published = std::fs::read(path).unwrap();
+        assert_eq!(published, sample.as_bytes(), "{name}: wire byte drift");
+        sums.push_str(&format!("{:x}  {name}\n", Sha256::digest(&published)));
     }
     let sums_path = directory.join("SHA256SUMS");
     if update {
