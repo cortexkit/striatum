@@ -8,7 +8,7 @@ publish = false
 description = "Pure model-routing core for Alfonso: the saturating-adequacy quality gate + cost-primary objective scorer, the model-facts and route-state types, quota, account and failure-backoff policy, and the RouteStateStore trait that striatum-store implements over SQLite. Wire-agnostic and rusqlite-free: knows nothing about subc."
 
 [features]
-# Counters that the tests of the other crates read.
+# Counters and lookups that only tests read.
 test-support = []
 
 [dependencies]
@@ -18,3 +18,8 @@ serde_json = { workspace = true }
 # anthropic-auth) and the golden-vector fixture digest check.
 sha2 = { workspace = true }
 time = { version = "0.3", default-features = false, features = ["parsing"] }
+
+[dev-dependencies]
+# Integration tests compile the library as a dependency, without cfg(test);
+# this turns on the test-support items they read.
+striatum-core = { path = ".", features = ["test-support"] }

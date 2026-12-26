@@ -558,6 +558,7 @@ impl Decision {
         }
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub fn account_note(&self, account_id: &str) -> Option<&AccountNote> {
         self.explanation
             .accounts

@@ -194,6 +194,7 @@ impl SqliteRouteStateStore {
     /// otherwise an older replacement timestamp can look like an expired fence
     /// imported from a store that never recorded scheduled retries.
     /// Admitting a retry uses the separate claim operation, not this setter.
+    #[cfg(any(test, feature = "test-support"))]
     pub fn touch_credential_entitlement_fence(
         &self,
         provider_id: &str,
@@ -768,16 +769,13 @@ impl crate::AccountTx<'_> {
         })
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub fn touch_credential_entitlement_fence(
         &self,
         provider_id: &str,
         credential_id: &str,
         observed_at_ms: i64,
     ) -> RouteStateResult<usize> {
-        #[cfg(any(test, feature = "test-support"))]
-        let _writer_entry = crate::writer_entry_trace::enter(
-            "account_tx::route_state::touch_credential_entitlement_fence",
-        );
         self.command_sql(|c: &Connection| {
             let tx = c;
             let state = self.current_blocks().map_err(storage_fault::carried)?;
